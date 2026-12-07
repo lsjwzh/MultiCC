@@ -215,7 +215,29 @@ async fn target_head(
         if !shares_root_commit(source, target).await {
             return Err("WORKTREE_MIGRATION_UNRELATED_REPO".into());
         }
-        let source = source.to_str().ok_or("WORKTREE_MIGRATION_INVALID_SOURCE")?;
+        let source_raw = source.to_str().ok_or("WORKTREE_MIGRATION_INVALID_SOURCE")?;
+        let source_arg: std::borrow::Cow<'_, str> = {
+            #[cfg(windows)]
+            {
+                if let Some(unc) = source_raw.strip_prefix(r"\\?\UNC\") {
+                    std::borrow::Cow::Owned(format!(r"\\{unc}"))
+                } else if let Some(drive) = source_raw.strip_prefix(r"\\?\") {
+                    let bytes = drive.as_bytes();
+                    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1..3] == *b":\\"
+                    {
+                        std::borrow::Cow::Borrowed(drive)
+                    } else {
+                        std::borrow::Cow::Borrowed(source_raw)
+                    }
+                } else {
+                    std::borrow::Cow::Borrowed(source_raw)
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                std::borrow::Cow::Borrowed(source_raw)
+            }
+        };
         git_run(
             target,
             &[
@@ -223,7 +245,7 @@ async fn target_head(
                 "--no-tags",
                 "--no-write-fetch-head",
                 "--",
-                source,
+                source_arg.as_ref(),
                 head,
             ],
         )

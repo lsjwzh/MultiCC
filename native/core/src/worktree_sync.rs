@@ -36,11 +36,28 @@ fn outcome(
     }
 }
 
+fn strip_windows_verbatim(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(windows)]
+    if let Some(text) = path.to_str() {
+        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+            return std::borrow::Cow::Owned(std::path::PathBuf::from(format!(r"\\{unc}")));
+        }
+        if let Some(drive) = text.strip_prefix(r"\\?\") {
+            let bytes = drive.as_bytes();
+            if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1..3] == *b":\\" {
+                return std::borrow::Cow::Owned(std::path::PathBuf::from(drive));
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
 // Git only touches local refs. Bound every subprocess and drain its pipes on
 // worker threads so neither large output nor a stuck helper can pin admission.
 fn git(cwd: &Path, args: &[&str], env: &BTreeMap<String, String>) -> Result<String, String> {
+    let cwd = strip_windows_verbatim(cwd);
     let mut child = Command::new("git")
-        .current_dir(cwd)
+        .current_dir(cwd.as_ref())
         .args(["-c", "core.hooksPath=", "-c", "commit.gpgSign=false"])
         .args(args)
         .envs(env)
@@ -117,7 +134,8 @@ pub fn materialize_planned(
         .try_exists()
         .map_err(|_| "workspace_path_unresolved")?
     {
-        let path = worktree.to_str().ok_or("workspace_path_unresolved")?;
+        let worktree_arg = strip_windows_verbatim(worktree);
+        let path = worktree_arg.to_str().ok_or("workspace_path_unresolved")?;
         let base = read(
             repo,
             &[

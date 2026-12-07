@@ -215,21 +215,49 @@ fn parse_registrations(raw: &[u8], nul_delimited: bool) -> Vec<Registration> {
     rows
 }
 
+async fn canonicalize_registration_path(path: PathBuf) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(&path).await {
+        return canonical;
+    }
+    let mut missing = Vec::new();
+    let mut cursor = path.as_path();
+    while let (Some(parent), Some(name)) = (cursor.parent(), cursor.file_name()) {
+        missing.push(name.to_os_string());
+        if let Ok(mut canonical) = fs::canonicalize(parent).await {
+            for part in missing.into_iter().rev() {
+                canonical.push(part);
+            }
+            return canonical;
+        }
+        cursor = parent;
+    }
+    path
+}
+
+async fn canonicalize_registrations(rows: Vec<Registration>) -> Vec<Registration> {
+    let mut out = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        row.path = canonicalize_registration_path(row.path).await;
+        out.push(row);
+    }
+    out
+}
+
 async fn registrations(repo: &Path) -> Result<Vec<Registration>, String> {
     if !WORKTREE_LIST_Z_UNSUPPORTED.load(Ordering::Relaxed) {
         match git_output(repo, &["worktree", "list", "--porcelain", "-z"]).await {
-            Ok(raw) => return Ok(parse_registrations(&raw, true)),
+            Ok(raw) => return Ok(canonicalize_registrations(parse_registrations(&raw, true)).await),
             Err(first_err) => {
                 if let Ok(raw) = git_output(repo, &["worktree", "list", "--porcelain"]).await {
                     WORKTREE_LIST_Z_UNSUPPORTED.store(true, Ordering::Relaxed);
-                    return Ok(parse_registrations(&raw, false));
+                    return Ok(canonicalize_registrations(parse_registrations(&raw, false)).await);
                 }
                 return Err(first_err);
             }
         }
     }
     let raw = git_output(repo, &["worktree", "list", "--porcelain"]).await?;
-    Ok(parse_registrations(&raw, false))
+    Ok(canonicalize_registrations(parse_registrations(&raw, false)).await)
 }
 
 async fn common_dir(repo: &Path) -> Result<PathBuf, String> {
@@ -887,12 +915,11 @@ mod tests {
         let plain_raw = git_output(&repo, &["worktree", "list", "--porcelain"])
             .await
             .unwrap();
-        let from_plain = parse_registrations(&plain_raw, false);
+        let from_plain = canonicalize_registrations(parse_registrations(&plain_raw, false)).await;
 
         assert_eq!(live, from_plain);
         assert!(live.iter().any(|entry| {
-            entry.branch.as_deref() == Some("refs/heads/multicc/compat1")
-                && entry.path.canonicalize().is_ok_and(|path| path == wt)
+            entry.branch.as_deref() == Some("refs/heads/multicc/compat1") && entry.path == wt
         }));
 
         let _ = std::fs::remove_dir_all(&repo);
