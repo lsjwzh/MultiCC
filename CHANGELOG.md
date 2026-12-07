@@ -2,6 +2,13 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.6 - Plain-language turn progress explainer and Windows worktree relocation fix (2026-12-07)
+
+- Fix Windows worktree registration matching (`WORKTREE_NOT_REGISTERED`) by canonicalizing `git worktree list` paths in the gateway and stripping the Windows `\\?\` verbatim prefix before handing paths to Git in `worktree_sync` and `directory_migration`. The `v2.27.3`, `v2.27.4`, and `v2.27.5` tags were created while resolving full release gate regressions and did not publish.
+- Ship the on-demand plain-language turn progress explainer ("说人话") via `POST /api/sessions/:id/explain-progress`, with a draggable, collapsible floating overlay in both Web chat and the Flutter app and deterministic fallback when no Aux helper model is configured.
+- Classify `app/test/turn_progress_card_test.dart` in `tests/test-tiers.json`, clean up `rustfmt`/`clippy` across the turn-progress, chat gateway, and workspace permit modules, and restore full release gates after the one-time `v2.27.2` hotfix.
+- Upgrade the Android and iOS app version to **2.50.14 (build 218)**.
+
 ## v2.27.5 - Plain-language turn progress explainer and cross-platform release gate (2026-12-07)
 
 - Fix a Windows-only `unused_variables` clippy error in `workspace_permit.rs` tests so the full Linux/macOS/Windows `rust-kernels` release gate passes. The `v2.27.3` and `v2.27.4` tags were created but did not publish.
