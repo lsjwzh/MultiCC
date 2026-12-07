@@ -127,6 +127,9 @@ String? directoryHintErrorKey(String code) {
       return 'taskDirectoryHintTargetMissing';
     case 'task_deleting':
       return 'taskDirectoryHintDeleting';
+    case 'WORKTREE_MIGRATION_SOURCE_DIRTY':
+    case 'dirty':
+      return 'airErrMoveDirty';
     default:
       return null;
   }

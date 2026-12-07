@@ -862,8 +862,9 @@ const REVIEWED_EXEMPTIONS = Object.freeze({
     // Claude Agent SDK 协议基线提示与版本对齐操作，重跑 scripts/generate-i18n.js 实测 11330/738701。
     // +1 双语键及本机设置指引，生成物实测 11332/738867。
     // +2 双语键用于电源卡本机地址提示，生成物实测 11336/739296。
+    // +1 双语键（airErrMoveDirty）与跨目录迁移未提交改动提示文案，生成物实测 11336/739609。
     maxLines: 11336,
-    maxBytes: 739296,
+    maxBytes: 739609,
     reason: 'generated bilingual dictionary (scripts/generate-i18n.js) — data, not hand-written source',
   }),
 });

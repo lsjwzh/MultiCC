@@ -171,6 +171,24 @@ async fn prepare(migration: WorktreeMigration) -> Result<PreparedWorktree, Strin
     })
 }
 
+async fn shares_root_commit(source: &Path, target: &Path) -> bool {
+    let Some(source_roots) = git(source, &["rev-list", "--max-parents=0", "HEAD"]).await else {
+        return false;
+    };
+    let Some(target_roots) = git(target, &["rev-list", "--max-parents=0", "HEAD"]).await else {
+        return false;
+    };
+    let roots: HashSet<&str> = source_roots
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    target_roots
+        .lines()
+        .map(str::trim)
+        .any(|line| !line.is_empty() && roots.contains(line))
+}
+
 async fn target_head(
     source: &Path,
     target: &Path,
@@ -194,6 +212,9 @@ async fn target_head(
     .await
     .is_none()
     {
+        if !shares_root_commit(source, target).await {
+            return Err("WORKTREE_MIGRATION_UNRELATED_REPO".into());
+        }
         let source = source.to_str().ok_or("WORKTREE_MIGRATION_INVALID_SOURCE")?;
         git_run(
             target,
@@ -457,4 +478,90 @@ fn identical(from: &Path, to: &Path, mut remaining: u64) -> io::Result<bool> {
         remaining -= count as u64;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn run_git(repo: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn init_repo(dir: &Path, file: &str, content: &str) {
+        sync_fs::create_dir_all(dir).unwrap();
+        run_git(dir, &["init", "-b", "main"]);
+        run_git(dir, &["config", "user.email", "test@example.com"]);
+        run_git(dir, &["config", "user.name", "Test"]);
+        sync_fs::write(dir.join(file), content).unwrap();
+        run_git(dir, &["add", "."]);
+        run_git(dir, &["commit", "-m", "init"]);
+    }
+
+    #[tokio::test]
+    async fn target_head_refuses_fetching_unrelated_repo_when_target_base_is_none() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "multicc-dir-migration-unrelated-{}-{nanos}",
+            std::process::id()
+        ));
+        let source = root.join("source");
+        let target = root.join("target");
+        init_repo(&source, "src.txt", "source repo\n");
+        init_repo(&target, "dst.txt", "target repo\n");
+
+        let source_wt = source.join(WORKTREE_SUBDIR).join("s1");
+        sync_fs::create_dir_all(source_wt.parent().unwrap()).unwrap();
+        run_git(
+            &source,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "multicc/s1",
+                source_wt.to_str().unwrap(),
+                "main",
+            ],
+        );
+        let source_head = run_git(&source_wt, &["rev-parse", "HEAD"]);
+
+        let err = prepare_worktree_migration(WorktreeMigration {
+            source_repo: source.clone(),
+            source_worktree: source_wt,
+            source_branch: "multicc/s1".into(),
+            target_repo: target.clone(),
+            target_session_id: "s1".into(),
+            target_base: None,
+            carry_dirty: false,
+        })
+        .await
+        .err()
+        .expect("unrelated repo migration without target_base must be refused");
+
+        assert_eq!(err, "WORKTREE_MIGRATION_UNRELATED_REPO");
+        assert!(
+            git(&target, &["cat-file", "-t", &source_head])
+                .await
+                .is_none(),
+            "source commit must not be fetched into unrelated target repo"
+        );
+        let _ = sync_fs::remove_dir_all(&root);
+    }
 }

@@ -1214,7 +1214,7 @@ class _MoveTaskDialogState extends State<_MoveTaskDialog> {
         mainAxisSize: MainAxisSize.min,
         children: [
           const Text(
-            '选择目标工作目录。工作区会迁到目标仓库，未提交的改动和新文件一起带走；正在执行的任务不能移动。',
+            '选择目标工作目录。任务将在目标仓库新建干净的工作区；若有未提交的代码，请先提交或放弃改动后再迁移。正在执行的任务不能移动。',
             style: TextStyle(
               color: AppColors.muted,
               fontSize: 12.5,

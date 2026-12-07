@@ -100,6 +100,8 @@ const Map<String, String> airTaskActionErrors = {
   'shell_workspace_referenced': '工作区被其他会话引用，无法删除。',
   'task_shell_shared': '任务的会话壳还挂着别的任务，不能整体移动。',
   'carry_apply_failed': '未提交改动套用到目标仓库失败（两个目录的代码上下文不兼容），任务仍留在原处。',
+  'WORKTREE_MIGRATION_SOURCE_DIRTY': '当前工作区有未提交的代码，请先提交或放弃未提交的改动后再跨目录迁移。',
+  'dirty': '当前工作区有未提交的代码，请先提交或放弃未提交的改动后再跨目录迁移。',
   'active': '会话仍活跃，请稍后再试。',
   'unmerged': '还有未合并到基分支的提交：请先在任务详情里合并，再移动。',
 };

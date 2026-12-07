@@ -1007,9 +1007,22 @@ class SessionCard extends StatelessWidget {
       final result = await SessionService(
         settings: settings,
       ).relocateSession(session.id, targetId);
+      final reasons = result['reasons'] is List
+          ? (result['reasons'] as List).map((e) => '$e').toList()
+          : const <String>[];
+      final errorCode = '${result['error'] ?? ''}';
       final msg = result['ok'] == true
           ? t('relocatedSession')
-          : t('relocateFailed', {'error': '${result['error'] ?? ''}'});
+          : (errorCode == 'WORKTREE_MIGRATION_SOURCE_DIRTY' ||
+                    reasons.contains('dirty'))
+                ? t('airErrMoveDirty')
+                : reasons.contains('unmerged')
+                      ? t('airErrUnmergedMove')
+                      : t('relocateFailed', {
+                          'error': errorCode.isNotEmpty
+                              ? errorCode
+                              : reasons.join(', '),
+                        });
       messenger.hideCurrentSnackBar();
       messenger.showSnackBar(SnackBar(content: Text(msg)));
     } catch (e) {

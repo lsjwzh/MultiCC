@@ -2231,6 +2231,7 @@ dialog { border-color: var(--hairline); border-radius: 22px; box-shadow: var(--s
 .move-task-dialog .move-task-target input { flex: 0 0 auto; width: 16px; height: 16px; margin: 3px 0 0; padding: 0; border: 0; border-radius: 0; background: transparent; accent-color: var(--accent); }
 .move-task-dialog .move-task-target > span { display: grid; gap: 2px; min-width: 0; }
 .move-task-dialog .move-task-target small { color: var(--muted); overflow-wrap: anywhere; }
+.move-task-dialog .move-task-error { min-height: 18px; margin: 9px 0 0; color: #a6533c; }
 .move-task-dialog .move-task-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
 .move-task-dialog .move-task-footer button.primary { color: #146dcc; background: #eaf4ff; }
 .rename-task-dialog { max-width: 470px; }

@@ -1966,6 +1966,8 @@
     shell_workspace_referenced: t('airErrShellWorkspaceReferenced'),
     task_shell_shared: t('airErrShellShared'),
     carry_apply_failed: t('airErrCarryApplyFailed'),
+    WORKTREE_MIGRATION_SOURCE_DIRTY: t('airErrMoveDirty'),
+    dirty: t('airErrMoveDirty'),
     active: t('airErrSessionActive'),
     unmerged: t('airErrUnmergedMove'),
   };
@@ -2070,31 +2072,29 @@
       list.append(option);
     }
     form.append(list);
+    const errorEl = node('p', '', 'move-task-error'); errorEl.setAttribute('role', 'alert');
     const footer = node('div', null, 'move-task-footer');
-    const cancel = node('button', t('cancel'));
-    cancel.type = 'submit';
+    const cancel = node('button', t('cancel')); cancel.type = 'submit';
     const confirm = node('button', t('airMoveConfirm'));
     confirm.type = 'button'; confirm.disabled = true; confirm.classList.add('primary');
     confirm.onclick = async () => {
       if (!chosen) return;
-      confirm.disabled = true;
+      confirm.disabled = true; errorEl.textContent = '';
       try {
         const result = await api(`/api/task-board/tasks/${encodeURIComponent(taskId)}/relocate`, { dirId: chosen });
         dialog.close();
         const directory = data.directories.find(item => item.id === chosen);
-        const carried = result.carried
-          ? (result.carried.files ? t('airMoveCarriedWithFiles', { n: result.carried.files }) : t('airMoveCarried'))
-          : '';
-        await refresh();
-        navigate(chosen, taskId);
+        const carried = result.carried ? (result.carried.files ? t('airMoveCarriedWithFiles', { n: result.carried.files }) : t('airMoveCarried')) : '';
+        await refresh(); navigate(chosen, taskId);
         notice(t('airMoveDone', { dir: directory?.name || t('airMoveTargetFallback'), carried }));
       } catch (error) {
-        notice(taskActionError(error));
+        const msg = taskActionError(error);
+        errorEl.textContent = msg; notice(msg);
         confirm.disabled = false;
       }
     };
     footer.append(cancel, confirm);
-    form.append(footer);
+    form.append(errorEl, footer);
     dialog.onclose = () => dialog.remove();
     dialog.append(form);
     document.body.append(dialog);

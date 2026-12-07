@@ -899,20 +899,6 @@ fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
     git_with_index(repo, args, None)
 }
 
-fn git_raw(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = Command::new("git")
-        .current_dir(repo)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    Ok(out.stdout)
-}
-
 fn git_with_index(repo: &Path, args: &[&str], index: Option<&OsStr>) -> Result<String, String> {
     let mut command = Command::new("git");
     command
@@ -1017,16 +1003,6 @@ fn worktree_disposal(
     rows: &[V],
     force: bool,
 ) -> Result<Option<(PathBuf, PathBuf, String)>, String> {
-    worktree_disposal_with_carry(dir, record, rows, force, false)
-}
-
-fn worktree_disposal_with_carry(
-    dir: &Value,
-    record: &Value,
-    rows: &[V],
-    force: bool,
-    allow_dirty: bool,
-) -> Result<Option<(PathBuf, PathBuf, String)>, String> {
     if rows
         .iter()
         .any(|row| js::to_serde(row)["workspaceOwnerSessionId"] == record["id"])
@@ -1072,7 +1048,7 @@ fn worktree_disposal_with_carry(
         {
             return Err(fail(409, "workspace_identity_conflict"));
         }
-        if !force && !allow_dirty && !git(&path, &["status", "--porcelain"])?.is_empty() {
+        if !force && !git(&path, &["status", "--porcelain"])?.is_empty() {
             return Err(refusal(
                 409,
                 json!({"ok":false,"blocked":true,"reasons":["dirty"]}),
@@ -2881,252 +2857,7 @@ async fn persist_workspace_recovery(
     .await
 }
 
-fn safe_carry_relative(relative: &str) -> bool {
-    if relative.is_empty() || relative.contains('\0') || relative.contains('\\') {
-        return false;
-    }
-    let bytes = relative.as_bytes();
-    if bytes[0] == b'/' || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-    {
-        return false;
-    }
-    relative
-        .split('/')
-        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
-}
-
-fn contained_carry_destination(root: &Path, relative: &str) -> std::io::Result<PathBuf> {
-    if !safe_carry_relative(relative) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "invalid carry path",
-        ));
-    }
-    let target = root.join(relative);
-    let mut ancestor = target.parent();
-    while let Some(path) = ancestor {
-        if path == root {
-            return Ok(target);
-        }
-        if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("carry path crosses a symbolic link: {}", path.display()),
-            ));
-        }
-        ancestor = path.parent();
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::InvalidInput,
-        "invalid carry destination",
-    ))
-}
-
-#[cfg(unix)]
-fn copy_carry_link(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(std::fs::read_link(from)?, to)
-}
-
-#[cfg(windows)]
-fn copy_carry_link(from: &Path, to: &Path) -> std::io::Result<()> {
-    let link = std::fs::read_link(from)?;
-    if from.is_dir() {
-        std::os::windows::fs::symlink_dir(link, to)
-    } else {
-        std::os::windows::fs::symlink_file(link, to)
-    }
-}
-
-fn copy_carry_entry(from: &Path, to: &Path) -> std::io::Result<()> {
-    if let Some(parent) = to.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let meta = std::fs::symlink_metadata(from)?;
-    if let Ok(dest) = std::fs::symlink_metadata(to) {
-        if !(meta.is_dir() && dest.is_dir()) {
-            if meta.is_file()
-                && dest.is_file()
-                && meta.len() == dest.len()
-                && std::fs::read(from)? == std::fs::read(to)?
-            {
-                return Ok(());
-            }
-            if meta.is_symlink()
-                && dest.is_symlink()
-                && std::fs::read_link(from)? == std::fs::read_link(to)?
-            {
-                return Ok(());
-            }
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                format!("carry destination already exists: {}", to.display()),
-            ));
-        }
-    }
-    if meta.is_symlink() {
-        return copy_carry_link(from, to);
-    }
-    if meta.is_dir() {
-        std::fs::create_dir_all(to)?;
-        for entry in std::fs::read_dir(from)? {
-            let entry = entry?;
-            copy_carry_entry(&entry.path(), &to.join(entry.file_name()))?;
-        }
-        std::fs::set_permissions(to, meta.permissions())?;
-    } else if meta.is_file() {
-        let mut dest = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(to)?;
-        let mut source = std::fs::File::open(from)?;
-        std::io::copy(&mut source, &mut dest)?;
-        std::fs::set_permissions(to, meta.permissions())?;
-    } else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "unsupported untracked file type",
-        ));
-    }
-    Ok(())
-}
-
-struct CarryPatchFile(PathBuf);
-
-impl CarryPatchFile {
-    fn new(data: &[u8]) -> std::io::Result<Self> {
-        use std::io::Write as _;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("multicc-carry-{}-{id}.patch", std::process::id()));
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            match options.open(&path) {
-                Ok(mut file) => {
-                    let tmp = Self(path);
-                    file.write_all(data)?;
-                    return Ok(tmp);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
-            }
-        }
-    }
-}
-
-impl Drop for CarryPatchFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-struct CarryPayload {
-    source_worktree: PathBuf,
-    patch: Vec<u8>,
-    untracked: Vec<String>,
-}
-
-impl CarryPayload {
-    fn has_content(&self) -> bool {
-        !self.patch.iter().all(|byte| byte.is_ascii_whitespace()) || !self.untracked.is_empty()
-    }
-}
-
-fn collect_carry_payload(source_worktree: &Path) -> Result<CarryPayload, String> {
-    let patch = git_raw(
-        source_worktree,
-        &["diff", "--binary", "--full-index", "HEAD"],
-    )?;
-    let listing = git_raw(
-        source_worktree,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-    )?;
-    let untracked: Vec<String> = listing
-        .split(|byte| *byte == 0)
-        .filter(|slice| !slice.is_empty())
-        .filter_map(|slice| std::str::from_utf8(slice).ok())
-        .filter(|name| safe_carry_relative(name))
-        .map(str::to_owned)
-        .collect();
-    Ok(CarryPayload {
-        source_worktree: source_worktree.to_owned(),
-        patch,
-        untracked,
-    })
-}
-
-fn apply_carry_payload(target_worktree: &Path, payload: &CarryPayload) -> Result<Value, String> {
-    if !payload.patch.iter().all(|byte| byte.is_ascii_whitespace()) {
-        let tmp = CarryPatchFile::new(&payload.patch).map_err(|error| {
-            refusal(
-                409,
-                json!({
-                    "ok": false,
-                    "blocked": true,
-                    "code": "carry_apply_failed",
-                    "reasons": ["carry_apply_failed"],
-                    "error": format!("failed to stage carry patch: {error}"),
-                }),
-            )
-        })?;
-        let tmp_str = tmp.0.to_string_lossy().into_owned();
-        if let Err(err) = git(target_worktree, &["apply", "--whitespace=nowarn", &tmp_str]) {
-            return Err(refusal(
-                409,
-                json!({
-                    "ok": false,
-                    "blocked": true,
-                    "code": "carry_apply_failed",
-                    "reasons": ["carry_apply_failed"],
-                    "error": format!("carry patch does not apply to the target repository: {err}"),
-                }),
-            ));
-        }
-    }
-    for name in &payload.untracked {
-        let from = payload.source_worktree.join(name);
-        let to = contained_carry_destination(target_worktree, name).map_err(|error| {
-            refusal(
-                409,
-                json!({
-                    "ok": false,
-                    "blocked": true,
-                    "code": "carry_apply_failed",
-                    "reasons": ["carry_apply_failed"],
-                    "error": format!("carry untracked path rejected ({name}): {error}"),
-                }),
-            )
-        })?;
-        copy_carry_entry(&from, &to).map_err(|error| {
-            refusal(
-                409,
-                json!({
-                    "ok": false,
-                    "blocked": true,
-                    "code": "carry_apply_failed",
-                    "reasons": ["carry_apply_failed"],
-                    "error": format!("carry untracked file failed ({name}): {error}"),
-                }),
-            )
-        })?;
-    }
-    Ok(json!({
-        "ok": true,
-        "files": payload.untracked.len(),
-        "appliedFiles": payload.untracked,
-        "patchBytes": payload.patch.len(),
-    }))
-}
-
 async fn relocate(app: &App, id: &str, body: &Value, force: bool) -> Result<Value, String> {
-    let carry = body["carry"] == true;
     let target = trimmed(body, "dirId")?;
     let target = target
         .as_str()
@@ -3193,23 +2924,12 @@ async fn relocate(app: &App, id: &str, body: &Value, force: bool) -> Result<Valu
     let (record, cwd, carried_report) = {
         let old = current.clone();
         let dir = directory.clone();
-        let (target_repo, expected, branch, old_tree, carry_payload) = blocking(move || {
+        let (target_repo, expected, branch, old_tree) = blocking(move || {
             let rows =
                 table.read(|tables| tables.sessions.values().cloned().collect::<Vec<_>>())?;
-            let old_tree = worktree_disposal_with_carry(&source_dir, &old, &rows, force, carry)?;
-            let carry_payload = if carry {
-                match old_tree.as_ref() {
-                    Some((_, src_path, _)) if src_path.is_dir() => {
-                        let payload = collect_carry_payload(src_path)?;
-                        payload.has_content().then_some(payload)
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
+            let old_tree = worktree_disposal(&source_dir, &old, &rows, force)?;
             let (repo, path, branch, _) = checkout(&dir, &session_id)?;
-            Ok((repo, path, branch, old_tree, carry_payload))
+            Ok((repo, path, branch, old_tree))
         })
         .await?;
         let cwd = directory_list::create_worktree(&target_repo, id, text(&directory["baseBranch"]))
@@ -3217,24 +2937,7 @@ async fn relocate(app: &App, id: &str, body: &Value, force: bool) -> Result<Valu
         if cwd != expected {
             return Err("workspace_identity_conflict".into());
         }
-        let carried_report = if let Some(payload) = carry_payload {
-            let apply_cwd = cwd.clone();
-            let rollback_repo = target_repo.clone();
-            let rollback_cwd = cwd.clone();
-            let rollback_branch = branch.clone();
-            match blocking(move || apply_carry_payload(&apply_cwd, &payload)).await {
-                Ok(report) => report,
-                Err(error) => {
-                    let _ = blocking(move || {
-                        remove_checkout(&rollback_repo, &rollback_cwd, &rollback_branch, true)
-                    })
-                    .await;
-                    return Err(error);
-                }
-            }
-        } else {
-            Value::Null
-        };
+        let carried_report = Value::Null;
         if terminal {
             stop_terminal(app, id).await?;
         }
@@ -3259,6 +2962,9 @@ async fn relocate(app: &App, id: &str, body: &Value, force: bool) -> Result<Valu
             row["dirId"] = dir_id;
             row["workspaceBaseCommit"] = Value::Null;
             row["workspaceId"] = Value::Null;
+            row["hibernatedAt"] = Value::Null;
+            row["hibernateSnapshot"] = Value::Null;
+            row["hibernateRemovedIgnored"] = Value::Null;
             if let Some(retired) = retired_to_save {
                 row["retiredWorktrees"] = json!([retired]);
             }
@@ -3283,12 +2989,11 @@ async fn relocate(app: &App, id: &str, body: &Value, force: bool) -> Result<Valu
             }
         };
         if let Some((repo, path, branch)) = old_tree {
-            let remove_force = force || carry;
             let cleanup = blocking(move || {
                 if force {
                     backup_worktree(&repo, &path, &branch)?;
                 }
-                remove_checkout(&repo, &path, &branch, remove_force)
+                remove_checkout(&repo, &path, &branch, force)
             })
             .await;
             if let Err(error) = cleanup {

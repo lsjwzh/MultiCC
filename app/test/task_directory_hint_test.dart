@@ -127,6 +127,11 @@ void main() {
         directoryHintErrorKey('task_deleting'),
         'taskDirectoryHintDeleting',
       );
+      expect(
+        directoryHintErrorKey('WORKTREE_MIGRATION_SOURCE_DIRTY'),
+        'airErrMoveDirty',
+      );
+      expect(directoryHintErrorKey('dirty'), 'airErrMoveDirty');
     });
 
     test('unknown codes fall through to the generic failure copy', () {
