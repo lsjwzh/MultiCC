@@ -215,7 +215,9 @@
         s.fps = s.fps ? s.fps * 0.7 + (1000 / dt) * 0.3 : 1000 / dt;
         // 错误提示停留 3 秒再被帧率覆盖。
         if (Date.now() - s.errAt > 3000) {
-          status(`${s.viewRegion ? '局部清晰 · ' : ''}${s.screenW}×${s.screenH} · ${tr('rsFps', '{fps} 帧/秒', { fps: s.fps.toFixed(1) })}`);
+          const dispW = s.screenW || s.img.naturalWidth || 0;
+          const dispH = s.screenH || s.img.naturalHeight || 0;
+          status(`${s.viewRegion ? '局部清晰 · ' : ''}${dispW}×${dispH} · ${tr('rsFps', '{fps} 帧/秒', { fps: s.fps.toFixed(1) })}`);
         }
       } catch (error) {
         status(String(error.message || error), true);
@@ -502,11 +504,12 @@
   function toScreen(ev) {
     const r = s.img.getBoundingClientRect();
     const iw = s.img.naturalWidth || s.screenW, ih = s.img.naturalHeight || s.screenH;
+    if (!(iw > 0 && ih > 0)) return null;
     // object-fit: contain 的实际绘制区域
     const scale = Math.min(r.width / iw, r.height / ih);
     const dw = iw * scale, dh = ih * scale;
     const ox = r.left + (r.width - dw) / 2, oy = r.top + (r.height - dh) / 2;
-    const area = s.viewRegion || { x: 0, y: 0, width: s.screenW, height: s.screenH };
+    const area = s.viewRegion || { x: 0, y: 0, width: s.screenW || iw, height: s.screenH || ih };
     const u = (ev.clientX - ox) / dw, v = (ev.clientY - oy) / dh;
     if (u < 0 || v < 0 || u > 1 || v > 1) return null;
     const x = area.x + u * area.width, y = area.y + v * area.height;
@@ -816,7 +819,9 @@
   const WHEEL_STEP = 16, WHEEL_W = 36;
   const touchDevice = () => !!(global.matchMedia?.('(any-pointer: coarse)').matches || navigator.maxTouchPoints > 0);
   function wheelPoint() {
-    const area = s.viewRegion || (s.screenW ? { x: 0, y: 0, width: s.screenW, height: s.screenH } : null);
+    const w = s.screenW || s.img?.naturalWidth || 0;
+    const h = s.screenH || s.img?.naturalHeight || 0;
+    const area = s.viewRegion || (w && h ? { x: 0, y: 0, width: w, height: h } : null);
     const p = s.cursorPt;
     if (p && (!s.viewRegion || (p.x >= area.x && p.y >= area.y && p.x < area.x + area.width && p.y < area.y + area.height))) return p;
     return area && { x: Math.round(area.x + area.width / 2), y: Math.round(area.y + area.height / 2) };

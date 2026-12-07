@@ -195,6 +195,22 @@ pub fn ws_path(path: &str) -> bool {
     )
 }
 
+pub(crate) fn allowed_response_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "content-type"
+            | "etag"
+            | "last-modified"
+            | "content-disposition"
+            | "content-range"
+            | "accept-ranges"
+            | "x-request-id"
+            | "x-correlation-id"
+    ) || lower.starts_with("x-screen-")
+        || lower.starts_with("x-region-")
+}
+
 pub async fn request(
     origin: &str,
     path: &str,
@@ -286,21 +302,17 @@ pub async fn request(
             "电脑地址发生跳转，请填写最终访问地址后重新连接",
         ));
     }
-    let mut headers = json!({});
-    for name in [
-        "content-type",
-        "etag",
-        "last-modified",
-        "content-disposition",
-        "content-range",
-        "accept-ranges",
-        "x-request-id",
-        "x-correlation-id",
-    ] {
-        if let Some(value) = response.headers().get(name).and_then(|h| h.to_str().ok()) {
-            headers[name] = json!(value);
+    let mut headers = serde_json::Map::new();
+    for (name, value) in response.headers() {
+        let lower = name.as_str();
+        if !allowed_response_header(lower) || headers.contains_key(lower) {
+            continue;
+        }
+        if let Ok(value) = value.to_str() {
+            headers.insert(lower.to_string(), json!(value));
         }
     }
+    let headers = Value::Object(headers);
     if response
         .content_length()
         .is_some_and(|size| size > BODY_LIMIT as u64)

@@ -1519,6 +1519,13 @@ func capture(_ path: String, rect: [Int]?, forced: String?) -> [String: Any] {
     }
     if let e = err { tried.append("\(backend): \(e)"); continue }
     var r: [String: Any] = ["ok": true, "path": path, "backend": backend]
+    if rect == nil {
+      let bounds = CGDisplayBounds(CGMainDisplayID())
+      if bounds.width > 0 && bounds.height > 0 {
+        r["width"] = Int(bounds.width.rounded())
+        r["height"] = Int(bounds.height.rounded())
+      }
+    }
     if !tried.isEmpty { r["fellBackFrom"] = tried }
     return r
   }
