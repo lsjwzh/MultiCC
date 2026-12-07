@@ -248,11 +248,65 @@ impl CaptureInfo {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod mac_display {
+    use super::Size;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayBounds(display: u32) -> CGRect;
+    }
+
+    /// 主屏逻辑点尺寸（与 CGEvent 鼠标坐标同一个域，不依赖 Finder AppleEvents 授权，
+    /// 1× 非 Retina 如 MacBook Air 2017 1440×900 与 2× Retina 均准确）。
+    pub(super) fn main_display_logical_size() -> Option<Size> {
+        // SAFETY: CoreGraphics C API，无指针入参，按值返回主屏逻辑矩形。
+        let rect = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        if rect.size.width.is_finite()
+            && rect.size.height.is_finite()
+            && rect.size.width > 0.0
+            && rect.size.height > 0.0
+        {
+            Some(Size {
+                width: rect.size.width.round(),
+                height: rect.size.height.round(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
 pub struct Host {
     pub profile: Profile,
     is_mac: bool,
     /// 只成功取到过才缓存；两个来源都失败时不缓存，下一次会重试。
     logical: Mutex<Option<Size>>,
+    /// macOS 进程内主屏逻辑尺寸探测（CoreGraphics）；单测构造的 Host::new 留 None，
+    /// 保持注入 exec/osascript 的确定性。
+    native_logical_size: Option<fn() -> Option<Size>>,
     exec: Exec,
     /// Linux 的截图要走 agent 的 snap（抓屏 + 裁剪 + 编码一次做完），
     /// 而 socket 客户端不在这里 —— 由调用方注入，避免 host 里再实现一遍。
@@ -266,6 +320,7 @@ impl Host {
             profile,
             is_mac,
             logical: Mutex::new(None),
+            native_logical_size: None,
             exec,
             call,
         }
@@ -276,7 +331,25 @@ impl Host {
         let env = process_env();
         let platform = target_platform();
         let profile = profile_for(&platform, &home_dir(&env), &env);
-        Self::new(profile, default_exec(), call)
+        let mut host = Self::new(profile, default_exec(), call);
+        #[cfg(target_os = "macos")]
+        {
+            if host.is_mac {
+                host.native_logical_size = Some(mac_display::main_display_logical_size);
+            }
+        }
+        host
+    }
+
+    pub fn with_native_logical_size(mut self, probe: fn() -> Option<Size>) -> Self {
+        self.native_logical_size = Some(probe);
+        self
+    }
+
+    pub fn record_logical_size(&self, width: f64, height: f64) -> Size {
+        let size = Size { width, height };
+        *self.logical.lock().unwrap() = Some(size);
+        size
     }
 
     pub fn unsupported(&self) -> AppError {
@@ -291,7 +364,8 @@ impl Host {
         }
     }
 
-    /// 逻辑点尺寸。macOS：Finder 桌面 bounds，失败按 Retina 物理宽 / 2。
+    /// 逻辑点尺寸。macOS：优先 CoreGraphics 主屏 bounds（不依赖 Finder 自动化授权，
+    /// 正确区分 1× 非 Retina 与 2× Retina），不可用时退回 Finder 桌面 bounds，再失败才按物理宽 / 2。
     /// Linux：**逻辑点 == 像素** —— X11 下的缩放是切 XRandR 模式，不是把一帧更大的
     /// 图缩下来，两个域本来就是同一个。如实返回物理尺寸，前端那句「图上 1px = 1pt」
     /// 才成立（乘任何系数都会让坐标整体偏移）。
@@ -301,6 +375,14 @@ impl Host {
                 width: 0.0,
                 height: 0.0,
             };
+        }
+        if self.is_mac {
+            if let Some(probe) = self.native_logical_size {
+                if let Some(size) = probe() {
+                    *self.logical.lock().unwrap() = Some(size);
+                    return size;
+                }
+            }
         }
         if let Some(cached) = *self.logical.lock().unwrap() {
             return cached;

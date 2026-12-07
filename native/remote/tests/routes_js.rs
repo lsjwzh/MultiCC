@@ -1415,3 +1415,113 @@ async fn clipboard_on_an_old_agent_is_a_single_actionable_code() {
     assert_eq!(body["error"], json!("clipboard-unavailable"));
     assert!(body["message"].as_str().unwrap().contains("Agent"));
 }
+
+#[tokio::test]
+async fn macos_non_retina_display_uses_native_logical_size_without_halving() {
+    let commands: Arc<std::sync::Mutex<Vec<Vec<String>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let logged = commands.clone();
+    let exec: host::Exec = Arc::new(move |cmd, args, _timeout| {
+        let logged = logged.clone();
+        Box::pin(async move {
+            let mut row = vec![cmd.clone()];
+            row.extend(args.clone());
+            logged.lock().unwrap().push(row);
+            match cmd.as_str() {
+                // 模拟目标 Mac 上 Finder AppleEvents 未授权时 osascript 失败。
+                "osascript" => Err("osascript: exit 1".to_string()),
+                "sips" if args.first().map(String::as_str) == Some("-g") => {
+                    Ok("  pixelWidth: 1440\n  pixelHeight: 900\n".to_string())
+                }
+                "sips" => {
+                    if let Some(pos) = args.iter().position(|a| a == "--out") {
+                        let _ = std::fs::write(&args[pos + 1], b"FRAME-1X");
+                    }
+                    Ok(String::new())
+                }
+                _ => Ok(String::new()),
+            }
+        })
+    });
+    let agent = FakeAgent::new(|req| {
+        if req["op"] == json!("snap") {
+            let _ = std::fs::write(req["path"].as_str().unwrap(), b"PNG-1X");
+        }
+        json!({ "ok": true })
+    });
+    let profile = host::profile_for("darwin", "/Users/x", &HashMap::new());
+    let host = Arc::new(Host::new(profile, exec, None).with_native_logical_size(|| {
+        Some(host::Size {
+            width: 1440.0,
+            height: 900.0,
+        })
+    }));
+    let state = AppState::new(temp_dir("mac-1x"), host.clone(), agent, "secret").with_p2p(None);
+
+    let response = routes::frame(State(state), query(&[])).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-screen-width"], "1440");
+    assert_eq!(response.headers()["x-screen-height"], "900");
+    assert_eq!(
+        host.cached_logical_size(),
+        Some(host::Size {
+            width: 1440.0,
+            height: 900.0,
+        })
+    );
+    let log = commands.lock().unwrap();
+    assert!(
+        !log.iter().any(|c| c[0] == "osascript"),
+        "CoreGraphics 探到主屏逻辑尺寸后不应再调 osascript"
+    );
+    assert!(
+        !log.iter().any(|c| c.iter().any(|a| a == "--resampleWidth")),
+        "1× 非 Retina 屏 1440×900 不应被误当 2× 缩小到 720×450"
+    );
+}
+
+#[tokio::test]
+async fn macos_agent_snap_dimensions_override_osascript_and_avoid_halving() {
+    let commands: Arc<std::sync::Mutex<Vec<Vec<String>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let logged = commands.clone();
+    let exec: host::Exec = Arc::new(move |cmd, args, _timeout| {
+        let logged = logged.clone();
+        Box::pin(async move {
+            let mut row = vec![cmd.clone()];
+            row.extend(args.clone());
+            logged.lock().unwrap().push(row);
+            match cmd.as_str() {
+                "osascript" => Err("osascript: exit 1".to_string()),
+                "sips" if args.first().map(String::as_str) == Some("-g") => {
+                    Ok("  pixelWidth: 1440\n  pixelHeight: 900\n".to_string())
+                }
+                "sips" => {
+                    if let Some(pos) = args.iter().position(|a| a == "--out") {
+                        let _ = std::fs::write(&args[pos + 1], b"FRAME-AGENT");
+                    }
+                    Ok(String::new())
+                }
+                _ => Ok(String::new()),
+            }
+        })
+    });
+    let agent = FakeAgent::new(|req| {
+        if req["op"] == json!("snap") {
+            let _ = std::fs::write(req["path"].as_str().unwrap(), b"PNG-1X");
+            return json!({ "ok": true, "width": 1440, "height": 900 });
+        }
+        json!({ "ok": true })
+    });
+    let profile = host::profile_for("darwin", "/Users/x", &HashMap::new());
+    let host = Arc::new(Host::new(profile, exec, None));
+    let state = AppState::new(temp_dir("mac-snap-dims"), host, agent, "secret").with_p2p(None);
+
+    let response = routes::frame(State(state), query(&[])).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-screen-width"], "1440");
+    assert_eq!(response.headers()["x-screen-height"], "900");
+    let log = commands.lock().unwrap();
+    assert!(!log.iter().any(|c| c[0] == "osascript"));
+    assert!(!log.iter().any(|c| c.iter().any(|a| a == "--resampleWidth")));
+}

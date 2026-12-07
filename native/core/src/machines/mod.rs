@@ -668,4 +668,79 @@ mod tests {
         assert!(!grant_active(root_str, &id));
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn proxy_response_headers_preserve_remote_screen_geometry_and_strip_unsafe() {
+        for name in [
+            "content-type",
+            "x-screen-width",
+            "X-Screen-Height",
+            "x-region-x",
+            "x-region-y",
+            "x-region-width",
+            "x-region-height",
+        ] {
+            assert!(
+                network::allowed_response_header(name),
+                "expected {name} allowed"
+            );
+        }
+        for name in ["set-cookie", "x-secret-leak", "x-screenx", "x-regionx"] {
+            assert!(
+                !network::allowed_response_header(name),
+                "expected {name} blocked"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_request_forwards_remote_screen_geometry_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            let response = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: image/jpeg\r\n",
+                "X-Screen-Width: 1440\r\n",
+                "X-Screen-Height: 900\r\n",
+                "X-Region-X: 100\r\n",
+                "X-Region-Y: 80\r\n",
+                "X-Region-Width: 400\r\n",
+                "X-Region-Height: 240\r\n",
+                "Set-Cookie: sid=secret\r\n",
+                "Content-Length: 4\r\n",
+                "Connection: close\r\n\r\n",
+                "JPEG"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+        let reply = network::request(
+            &origin,
+            "/api/remote-screen/frame",
+            "GET",
+            ("x-multicc-machine-grant", "grant-token"),
+            None,
+            &json!({}),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(reply["status"], json!(200));
+        assert_eq!(reply["headers"]["content-type"], json!("image/jpeg"));
+        assert_eq!(reply["headers"]["x-screen-width"], json!("1440"));
+        assert_eq!(reply["headers"]["x-screen-height"], json!("900"));
+        assert_eq!(reply["headers"]["x-region-x"], json!("100"));
+        assert_eq!(reply["headers"]["x-region-y"], json!("80"));
+        assert_eq!(reply["headers"]["x-region-width"], json!("400"));
+        assert_eq!(reply["headers"]["x-region-height"], json!("240"));
+        assert!(reply["headers"].get("set-cookie").is_none());
+    }
 }

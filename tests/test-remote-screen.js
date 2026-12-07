@@ -566,6 +566,14 @@ test('web crops use image letterboxing and nested origins; view-only sends no in
   const p = probe.toScreen({ clientX: 210, clientY: 220 });
   assert.deepEqual([p.x, p.y], [400, 200]);
   assert.equal(probe.toScreen({ clientX: 210, clientY: 50 }), null, 'letterbox does not map to an input');
+  // Missing X-Screen-Width/Height headers must fall back to image natural dimensions, never collapsing to (0, 0).
+  const noHeader = { ...state, screenW: 0, screenH: 0, viewRegion: null };
+  probe.set(noHeader);
+  assert.deepEqual(
+    (({ x, y }) => [x, y])(probe.toScreen({ clientX: 210, clientY: 220 })),
+    [400, 200],
+  );
+  probe.set(state);
   context.fetch = () => { throw new Error('view-only must not send'); };
   // Image occupies stage y=100..300. Selecting its middle quarter crops at the source.
   await probe.applyBoxZoom({ x: 100, y: 150 }, { x: 300, y: 250 });

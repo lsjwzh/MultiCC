@@ -106,7 +106,21 @@ impl Screen {
         }
         let phys = self.host.image_size(&raw_str).await?;
         // 先按原生像素裁，再编码：局部放大因此保留原始细节（v2.4.1）。
-        let size = self.host.logical_size(phys.width, phys.height).await;
+        // 新版 macOS Agent 的 snap 会直接回主屏逻辑点尺寸（CGDisplayBounds，1× 非 Retina 也准确）；
+        // 老版 Agent 没带时走 host.logical_size。
+        let size = match (
+            reply
+                .get("width")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite() && *v > 0.0),
+            reply
+                .get("height")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite() && *v > 0.0),
+        ) {
+            (Some(width), Some(height)) => self.host.record_logical_size(width, height),
+            _ => self.host.logical_size(phys.width, phys.height).await,
+        };
         let mut source = raw_str.clone();
         let mut area: Option<Value> = None;
         if let Some(region) = region {
