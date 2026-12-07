@@ -256,6 +256,76 @@ impl Host {
         self.role_snapshots.lock().await.get(id).cloned()
     }
 
+    /// Snapshot the active (or specified historical) turn's execution trace
+    /// for the on-demand "explain in plain language" endpoint.
+    pub(crate) async fn explain_progress_context(
+        &self,
+        id: &str,
+        message_id: Option<&str>,
+    ) -> Option<Value> {
+        let session = self.loaded(id).await?;
+        let state = session.lock().await;
+        let cli = store::cli(&state.stored.record);
+        let latest_user_before = |end_idx: usize| -> String {
+            state.stored.messages[..end_idx]
+                .iter()
+                .rev()
+                .find(|row| {
+                    is_role(row, "user")
+                        && !store::text(row, "content").trim_start().starts_with('🔇')
+                })
+                .map(|row| store::text(row, "content"))
+                .unwrap_or_default()
+        };
+
+        let target_id = message_id.map(str::trim).filter(|s| !s.is_empty());
+        if target_id.is_none() {
+            if let Some(active) = state.active.as_ref() {
+                let mut ctx = active.live_trace.explain_context();
+                ctx["cli"] = json!(cli);
+                ctx["isStreaming"] = json!(true);
+                ctx["userPrompt"] = json!(latest_user_before(state.stored.messages.len()));
+                if !active.content.is_empty() || !active.delta.is_empty() {
+                    let preview: String = format!("{}{}", active.content, active.delta)
+                        .chars()
+                        .take(400)
+                        .collect();
+                    ctx["replyPreview"] = json!(preview);
+                }
+                return Some(ctx);
+            }
+        }
+
+        let found_idx = if let Some(mid) = target_id {
+            state
+                .stored
+                .messages
+                .iter()
+                .rposition(|row| store::optional_text(row, "id").as_deref() == Some(mid))
+        } else {
+            state
+                .stored
+                .messages
+                .iter()
+                .rposition(|row| is_role(row, "assistant"))
+        };
+        let idx = found_idx?;
+        let row = &state.stored.messages[idx];
+        let tools_val = row
+            .get("tools")
+            .map(js::to_serde)
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        let content = store::text(row, "content");
+        let mut ctx = multicc_core::turn_progress::live_trace::explain_context_from_history_tools(
+            &tools_val, &content,
+        );
+        ctx["cli"] = json!(cli);
+        ctx["isStreaming"] = json!(false);
+        ctx["userPrompt"] = json!(latest_user_before(idx));
+        Some(ctx)
+    }
+
     /// Snapshot a loaded session without starting a new worker for a file browse.
     pub(crate) async fn active_cwd(&self, id: &str) -> Option<PathBuf> {
         let session = self.loaded(id).await?;

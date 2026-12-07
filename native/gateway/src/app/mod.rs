@@ -23,6 +23,7 @@ pub(crate) mod aux_transport;
 pub(crate) mod cdpd_provisioner;
 pub mod claude_models;
 pub mod cli_switch;
+pub mod turn_explain;
 pub mod cli_tools_native;
 mod codebuddy_accounts;
 mod cron_calendar;
@@ -296,6 +297,7 @@ pub enum Route {
     SessionAdmin(session_admin::Route),
     SessionRoutes(session_routes::Route),
     CliSwitch(cli_switch::Route),
+    TurnExplain(turn_explain::Route),
     ShareMachine(share_machine_routes::Route),
     TaskRoutes(task_routes::Route),
     Push(push_routes::Route),
@@ -549,6 +551,9 @@ pub fn claim(method: &Method, path: &str) -> Option<Route> {
     // (`POST /api/sessions/:id/switch-cli`), disjoint from the other clusters.
     if let Some(route) = cli_switch::claim(method, path) {
         return Some(Route::CliSwitch(route));
+    }
+    if let Some(route) = turn_explain::claim(method, path) {
+        return Some(Route::TurnExplain(route));
     }
     // Before Air: `POST /api/air/tasks/mark-achieved` is a literal this cluster
     // owns, while Air keeps `GET /api/air/tasks/:id`. Express registered the
@@ -1459,6 +1464,9 @@ pub async fn handle(
             return cli_switch::handle_native(&app, route, &ctx, body).await;
         }
         return cli_switch::handle(route, &ctx, body, host).await;
+    }
+    if let Route::TurnExplain(route) = route {
+        return turn_explain::handle(&app, route, &ctx, body).await;
     }
     // The ticket route sits in front of the global `express.json` with its
     // own `express.json({ limit: '4kb' })`; everything else gets the global one.

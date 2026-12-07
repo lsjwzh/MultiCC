@@ -120,6 +120,24 @@
     head.appendChild(stage);
     if (meta.textContent) head.appendChild(meta);
 
+    const explainApi = (typeof window !== 'undefined' && window.MultiCCChatTurnExplain)
+      || (typeof globalThis !== 'undefined' && globalThis.MultiCCChatTurnExplain)
+      || null;
+    if (explainApi && typeof explainApi.createTriggerButton === 'function') {
+      const explainBtn = explainApi.createTriggerButton(document, {
+        getProgress: () => panel._multiccProgress || p,
+        getMessageId: () => {
+          let cur = contentEl;
+          while (cur) {
+            if (cur.dataset?.msgId) return cur.dataset.msgId;
+            cur = cur.parentNode || null;
+          }
+          return '';
+        },
+      });
+      if (explainBtn) head.appendChild(explainBtn);
+    }
+
     const children = [head];
 
     if (p.thought) {

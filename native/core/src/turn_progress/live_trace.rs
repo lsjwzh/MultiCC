@@ -112,6 +112,8 @@ struct ToolRecord {
     category: Category,
     title: String,
     target_hint: String,
+    input_preview: String,
+    result_preview: String,
     outcome: String,
     status: ToolStatus,
     started_at: f64,
@@ -468,6 +470,64 @@ impl LiveTrace {
         Some(snapshot)
     }
 
+    pub fn explain_context(&self) -> Value {
+        let (phase, stage_label) = self.current_phase();
+        let visible_tools: Vec<&ToolRecord> = self
+            .tools
+            .iter()
+            .filter(|t| t.category != Category::Plan)
+            .collect();
+        let total_tools = visible_tools.len();
+        let running_tools = visible_tools
+            .iter()
+            .filter(|t| t.status == ToolStatus::Running)
+            .count();
+        let failed_tools = visible_tools
+            .iter()
+            .filter(|t| t.status == ToolStatus::Failed)
+            .count();
+        let recent_start = visible_tools.len().saturating_sub(18);
+        let steps: Vec<Value> = visible_tools[recent_start..]
+            .iter()
+            .enumerate()
+            .map(|(offset, t)| {
+                let mut item = json!({
+                    "seq": recent_start + offset + 1,
+                    "toolName": t.tool_name,
+                    "category": t.category.as_str(),
+                    "title": t.title,
+                    "status": t.status.as_str(),
+                    "outcome": t.outcome,
+                    "inputPreview": t.input_preview,
+                    "resultPreview": t.result_preview,
+                });
+                if let Some(ended) = t.ended_at {
+                    if ended >= t.started_at {
+                        item["durationMs"] = json!((ended - t.started_at).round() as u64);
+                    }
+                }
+                item
+            })
+            .collect();
+        let raw_thought = self
+            .active_thought_key
+            .as_deref()
+            .and_then(|k| self.thought_blocks.get(k))
+            .map(|s| truncate_tail_chars(s, 900))
+            .unwrap_or_else(|| self.thought_summary.clone());
+        json!({
+            "turnId": self.turn_id,
+            "phase": phase,
+            "stageLabel": stage_label,
+            "totalTools": total_tools,
+            "runningTools": running_tools,
+            "failedTools": failed_tools,
+            "thoughtSummary": self.thought_summary,
+            "thoughtDetail": raw_thought,
+            "steps": steps,
+        })
+    }
+
     pub fn snapshot(&self, _now_ms: f64) -> Option<Value> {
         let visible_tools: Vec<&ToolRecord> = self
             .tools
@@ -591,6 +651,7 @@ impl LiveTrace {
         now_ms: f64,
     ) -> bool {
         let (category, title, target_hint) = describe_tool(name, input);
+        let input_preview = input.map(summarize_raw_input).unwrap_or_default();
         if let Some(&idx) = self.index_by_id.get(id) {
             if let Some(existing) = self.tools.get_mut(idx) {
                 let mut changed = false;
@@ -606,6 +667,9 @@ impl LiveTrace {
                     existing.target_hint = target_hint;
                     changed = true;
                 }
+                if !input_preview.is_empty() {
+                    existing.input_preview = input_preview;
+                }
                 return changed;
             }
         }
@@ -619,6 +683,8 @@ impl LiveTrace {
             category,
             title,
             target_hint,
+            input_preview,
+            result_preview: String::new(),
             outcome: String::new(),
             status: ToolStatus::Running,
             started_at: now_ms,
@@ -669,11 +735,85 @@ impl LiveTrace {
             tool.status != next_status || tool.outcome != outcome || tool.ended_at.is_none();
         tool.status = next_status;
         tool.outcome = outcome;
+        tool.result_preview = truncate_chars(result_text.trim(), 420);
         if tool.ended_at.is_none() {
             tool.ended_at = Some(now_ms);
         }
         changed
     }
+}
+
+/// Build an explain-progress context from persisted history tools when the
+/// user asks to explain a completed assistant turn.
+pub fn explain_context_from_history_tools(tools: &[Value], content: &str) -> Value {
+    let mut trace = LiveTrace::new("history");
+    for (idx, tool) in tools.iter().enumerate() {
+        let id = tool
+            .get("id")
+            .or_else(|| tool.get("tool_use_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("hist_{idx}"));
+        let name = tool
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("Tool");
+        let input = tool.get("input").filter(|v| v.is_object());
+        let started_at = tool
+            .get("startedAt")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        if is_thinking_tool_name(name) {
+            if let Some(text) = input.and_then(|v| v.get("text")).and_then(Value::as_str) {
+                trace.push_thought(&id, text, true);
+            }
+            continue;
+        }
+        trace.upsert_tool(&id, name, input, started_at);
+        let is_error = tool.get("is_error") == Some(&Value::Bool(true))
+            || tool.get("isError") == Some(&Value::Bool(true));
+        let result_text = extract_result_text(tool.get("result"));
+        let ended_at = tool
+            .get("endedAt")
+            .and_then(Value::as_f64)
+            .unwrap_or(started_at);
+        trace.settle_tool(&id, &result_text, is_error, ended_at);
+    }
+    if !content.trim().is_empty() {
+        trace.has_text_output = true;
+    }
+    let mut ctx = trace.explain_context();
+    if !content.trim().is_empty() {
+        ctx["replyPreview"] = json!(truncate_chars(content.trim(), 500));
+    }
+    ctx
+}
+
+fn summarize_raw_input(input: &Value) -> String {
+    if let Some(obj) = input.as_object() {
+        if let Some(cmd) = first_str(obj, &["command", "CommandLine", "cmd"]) {
+            return truncate_chars(cmd, 360);
+        }
+        if let Some(path) = first_str(obj, &["file_path", "path", "Path", "TargetFile", "AbsolutePath"]) {
+            if let Some(query) = first_str(obj, &["pattern", "Query", "query"]) {
+                return truncate_chars(&format!("{query} in {path}"), 240);
+            }
+            return truncate_chars(path, 240);
+        }
+        if let Some(prompt) = first_str(obj, &["description", "toolSummary", "prompt", "Prompt", "query", "Query", "url"]) {
+            return truncate_chars(prompt, 320);
+        }
+    }
+    truncate_chars(&input.to_string(), 280)
+}
+
+fn truncate_tail_chars(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.to_owned();
+    }
+    s.chars().skip(total - max_chars).collect()
 }
 
 fn has_parent_tool_use(event: &Value) -> bool {
