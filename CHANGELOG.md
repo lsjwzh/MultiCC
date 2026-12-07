@@ -2,6 +2,13 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.1 - Workspace admission recovery for upgraded sessions (2026-12-07)
+
+- Fix `workspace_admission_required` after upgrading to the Rust server. Existing chat sessions recover missing workspace registrations and reconcile recorded workspace state before a turn starts.
+- Improve workspace diagnostics in the chat doctor and include `scripts/repair-workspace-admission.py` for administrators repairing existing installations.
+- Clarify task and session relocation errors when the source workspace has uncommitted changes or commits that need to be merged.
+- Upgrade the Android and iOS app version to **2.50.9 (build 213)**.
+
 ## v2.27.0 - Air workbenches, native browser tooling, and runtime reliability (2026-12-07)
 
 - Add desktop workbench layouts for the Air console and workspace home, including a resizable task list that adjusts page size to the available space and keeps the current rows visible while loading.
