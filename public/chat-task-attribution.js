@@ -225,6 +225,7 @@
       if (code === 'task_busy') return t('airErrTaskBusy');
       if (code === 'task_archived') return t('airErrTaskArchived');
       if (code === 'task_shell_shared') return t('airErrShellShared');
+      if (code === 'WORKTREE_MIGRATION_SOURCE_DIRTY' || code === 'dirty') return t('airErrMoveDirty');
       const detail = text(error?.message || code || error);
       return detail ? `${t('airErrActionFailed')} · ${detail}` : t('airErrActionFailed');
     }

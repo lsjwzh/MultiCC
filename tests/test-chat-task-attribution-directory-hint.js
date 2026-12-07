@@ -71,6 +71,7 @@ const MESSAGES = {
   taskAttributionDismiss: '忽略',
   taskAttributionDismissed: '已忽略这条建议',
   airErrTaskBusy: '任务正在执行或排队中，等它空闲下来再操作。',
+  airErrMoveDirty: '当前工作区有未提交的代码，请先提交或放弃未提交的改动后再跨目录迁移。',
   airErrActionFailed: '操作失败',
   airMoveDone: '任务已移动到 {dir}{carried}。',
 };
@@ -219,6 +220,26 @@ test('a busy task explains why and keeps the hint for a later retry', async () =
   assert.equal(summary.dataset.tone, 'warn');
   assert.equal(f.messages.children.length, 2, 'the inline card stays in place');
   assert.equal(f.messages.children[1].className, 'task-attribution-inline');
+  controller.dispose();
+});
+
+test('a dirty source worktree prompts the user to commit or discard changes before moving', async () => {
+  const dirty = Object.assign(new Error('WORKTREE_MIGRATION_SOURCE_DIRTY'), {
+    code: 'WORKTREE_MIGRATION_SOURCE_DIRTY',
+  });
+  const { f, calls, controller, relocated } = controllerFor({ relocateError: dirty });
+  f.messages.append(turn('s1', 't1', 'tsk_web', 'WEB1'));
+  await settle(); await settle();
+  f.messages.children[1].children[1].onclick();
+  await settle(); await settle();
+
+  assert.equal(calls.some(call => call.path.endsWith('/dismiss')), false,
+    'a dirty-worktree refusal must not dismiss the directory hint');
+  assert.deepEqual(relocated, []);
+  const summary = f.doc.body.children[1].children
+    .find(node => node.className === 'task-attribution-summary');
+  assert.equal(summary.textContent, MESSAGES.airErrMoveDirty);
+  assert.equal(summary.dataset.tone, 'error');
   controller.dispose();
 });
 

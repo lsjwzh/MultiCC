@@ -891,6 +891,55 @@ void main() {
       client.close();
     });
 
+    testWidgets('有未提交改动时移动被拒，明确提示先提交或放弃改动', (tester) async {
+      final settings = await settingsFor();
+      final client = MockClient((request) async {
+        if (request.method == 'POST' && request.url.path.endsWith('/relocate')) {
+          return http.Response(
+            jsonEncode({
+              'ok': false,
+              'error': 'WORKTREE_MIGRATION_SOURCE_DIRTY',
+            }),
+            409,
+          );
+        }
+        return ok(details());
+      });
+      String? movedTo;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AirTaskDetailsPanel(
+              taskId: 't1',
+              service: AirService(settings: settings, httpClient: client),
+              directories: directories,
+              dirId: 'dir-a',
+              onTaskMoved: (dirId) => movedTo = dirId,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const ValueKey('air-details-move')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('请先提交或放弃改动后再迁移'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('air-details-move-target-dir-b')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('air-details-move-confirm')));
+      await tester.pumpAndSettle();
+
+      expect(movedTo, isNull);
+      expect(
+        find.text('当前工作区有未提交的代码，请先提交或放弃未提交的改动后再跨目录迁移。'),
+        findsOneWidget,
+      );
+
+      await tester.pumpWidget(const SizedBox());
+      client.close();
+    });
+
     testWidgets('只读任务不给移动入口，风险 worktree 要二次确认才强制删除', (tester) async {
       final settings = await settingsFor();
       final writes = <String>[];

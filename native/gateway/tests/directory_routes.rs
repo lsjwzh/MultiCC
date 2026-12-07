@@ -1309,3 +1309,140 @@ fn orphan_scanner_removes_an_unclaimed_checkout_and_preserves_record_claims() {
         json!(retained)
     );
 }
+
+#[test]
+fn cross_repo_task_relocation_requires_clean_worktree_and_uses_target_base_branch() {
+    let mut gateway = Gateway::start("relocate-cross-repo");
+    let source_repo = gateway.repo("source-repo");
+    for idx in 1..=3 {
+        fs::write(
+            source_repo.join(format!("s{idx}.txt")),
+            format!("src {idx}\n"),
+        )
+        .unwrap();
+        gateway.git(&source_repo, &["add", "."]);
+        gateway.git(
+            &source_repo,
+            &["commit", "-m", &format!("source commit {idx}")],
+        );
+    }
+    let target_repo = gateway.repo("target-repo");
+    let target_main = gateway.git(&target_repo, &["rev-parse", "refs/heads/main"]);
+
+    let source_dir = gateway.register(&source_repo, "Source");
+    let target_dir = gateway.register(&target_repo, "Target");
+    let source_dir_id = source_dir["id"].as_str().unwrap().to_owned();
+    let target_dir_id = target_dir["id"].as_str().unwrap().to_owned();
+
+    let created = gateway
+        .post(
+            "/api/air/tasks",
+            json!({
+                "dirId": source_dir_id,
+                "title": "Cross-repo relocate test",
+                "clientMsgId": "relocate-test-1",
+            }),
+        )
+        .json(200);
+    let task_id = created["taskId"]
+        .as_str()
+        .or_else(|| created["task"]["id"].as_str())
+        .unwrap_or_else(|| panic!("missing taskId in {created}"))
+        .to_owned();
+    let session_id = created["sessionId"]
+        .as_str()
+        .or_else(|| created["task"]["chatSessionId"].as_str())
+        .unwrap_or_else(|| panic!("missing sessionId in {created}"))
+        .to_owned();
+
+    // Materialize a real worktree in source_repo and mark the session awake with
+    // a stale hibernateSnapshot pointing to source_repo's HEAD.
+    let source_wt = gateway.checkout(&source_repo, &session_id);
+    let source_head = gateway.git(&source_wt, &["rev-parse", "HEAD"]);
+    gateway.stop();
+    let mut sessions = gateway.state("sessions");
+    let row = sessions
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["id"] == session_id)
+        .expect("task session record");
+    row["worktreePath"] = json!(source_wt);
+    row["branch"] = json!(format!("multicc/{session_id}"));
+    row["workspaceState"] = json!("awake");
+    row["workspaceBaseCommit"] = json!(source_head);
+    row["hibernateSnapshot"] = json!(source_head);
+    gateway.seed("sessions", &sessions);
+    gateway.launch(false, false);
+
+    // Uncommitted changes must block cross-directory relocation even if carry:true is sent.
+    fs::write(source_wt.join("uncommitted.txt"), "wip\n").unwrap();
+    let url = format!("/api/task-board/tasks/{task_id}/relocate");
+    let dirty_refusal = gateway
+        .post(&url, json!({"dirId": target_dir_id}))
+        .json(409);
+    assert_eq!(
+        dirty_refusal,
+        json!({"ok": false, "error": "WORKTREE_MIGRATION_SOURCE_DIRTY"})
+    );
+    let carry_refusal = gateway
+        .post(&url, json!({"dirId": target_dir_id, "carry": true}))
+        .json(409);
+    assert_eq!(
+        carry_refusal,
+        json!({"ok": false, "error": "WORKTREE_MIGRATION_SOURCE_DIRTY"})
+    );
+    let expected_target_wt = target_repo.join(".multicc-worktrees").join(&session_id);
+    assert!(!expected_target_wt.exists());
+
+    // Once the user commits (or discards) the uncommitted changes, relocation succeeds
+    // and builds the new worktree cleanly from target_repo's base branch (main),
+    // without fetching source_repo's commits into target_repo.
+    gateway.git(&source_wt, &["add", "uncommitted.txt"]);
+    gateway.git(&source_wt, &["commit", "-m", "commit before move"]);
+    let committed_source_head = gateway.git(&source_wt, &["rev-parse", "HEAD"]);
+
+    let moved = gateway
+        .post(&url, json!({"dirId": target_dir_id}))
+        .json(200);
+    assert_eq!(moved["ok"], true);
+    assert_eq!(moved["dirId"], target_dir_id);
+    assert_eq!(moved["carried"], Value::Null);
+    assert!(expected_target_wt.is_dir());
+
+    assert_eq!(
+        gateway.git(&expected_target_wt, &["rev-parse", "HEAD"]),
+        target_main
+    );
+    assert_eq!(
+        gateway.git(&expected_target_wt, &["rev-list", "--count", "HEAD"]),
+        "1"
+    );
+    assert_eq!(
+        gateway.git(&expected_target_wt, &["rev-list", "--count", "main..HEAD"]),
+        "0"
+    );
+    let cat_status = gateway
+        .command("git")
+        .current_dir(&target_repo)
+        .args(["cat-file", "-t", &committed_source_head])
+        .output()
+        .unwrap()
+        .status;
+    assert!(
+        !cat_status.success(),
+        "source repo commit must never be fetched into unrelated target repo"
+    );
+
+    let saved = gateway
+        .state("sessions")
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == session_id)
+        .unwrap()
+        .clone();
+    assert_eq!(saved["dirId"], target_dir_id);
+    assert_eq!(saved["workspaceBaseCommit"], target_main);
+    assert_eq!(saved["hibernateSnapshot"], Value::Null);
+}

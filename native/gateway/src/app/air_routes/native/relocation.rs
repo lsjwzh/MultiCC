@@ -41,7 +41,9 @@ pub(crate) async fn relocate_task(
 
 async fn relocate(app: &Arc<App>, request: Value) -> Result<Value> {
     let target_id = js_trim(text(&request["body"]["dirId"])).to_owned();
-    let carry = request["body"]["carry"] == true;
+    // Cross-directory relocation never carries uncommitted changes across repos;
+    // users must commit or discard local changes before migrating.
+    let carry = false;
     let owner = app.clone();
     let initial =
         tokio::task::spawn_blocking(move || {
@@ -162,7 +164,7 @@ async fn relocate(app: &Arc<App>, request: Value) -> Result<Value> {
                 Err(error) => return Err(error.to_string().into()),
             }
         }
-        if !planned && !carry && source["workspaceState"] != "hibernated" {
+        if !planned && source["workspaceState"] != "hibernated" {
             let status = crate::app::directory_list::git(
                 &old_path,
                 &["status", "--porcelain", "--ignore-submodules=none"],
@@ -238,8 +240,8 @@ async fn relocate(app: &Arc<App>, request: Value) -> Result<Value> {
                 source_branch: old_branch.to_owned(),
                 target_repo: target.path.clone(),
                 target_session_id: session.to_owned(),
-                target_base: None,
-                carry_dirty: carry,
+                target_base: Some(target.base_branch.clone()),
+                carry_dirty: false,
             })
             .await
             .map_err(|code| refusal(&code))?;
@@ -317,6 +319,8 @@ async fn relocate(app: &Arc<App>, request: Value) -> Result<Value> {
         record["workspaceStateUpdatedAt"] = json!(shared::now());
         record["workspaceStateErrorCode"] = Value::Null;
         record["hibernatedAt"] = Value::Null;
+        record["hibernateSnapshot"] = Value::Null;
+        record["hibernateRemovedIgnored"] = Value::Null;
         record["cliSessionId"] = Value::Null;
         if let Some(fields) = record.as_object_mut() {
             fields.shift_remove("_streamSessionId");
