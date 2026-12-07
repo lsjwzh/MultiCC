@@ -2,6 +2,13 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.3 - Plain-language turn progress explainer and full release gate (2026-12-07)
+
+- Add on-demand plain-language turn progress explanations ("说人话") via `POST /api/sessions/:id/explain-progress`, translating active or historical tool traces into concise summaries with automatic deterministic fallback when no Aux helper model is configured.
+- Add a draggable, collapsible floating turn-explain overlay in both Web chat and the Flutter app, wired into live turn progress cards and historical tool details.
+- Classify `app/test/turn_progress_card_test.dart` in `tests/test-tiers.json` and remove the one-time `v2.27.2` expedited gate overrides so standard release gates run on every tag.
+- Upgrade the Android and iOS app version to **2.50.11 (build 215)**.
+
 ## v2.27.2 - Workspace admission hotfix (2026-12-07)
 
 - Fix `workspace_admission_required` when an existing chat session starts after an upgrade to the Rust server. Rebuild missing workspace registrations and reconcile recorded workspace state.
