@@ -13,6 +13,7 @@
 //! Timeline state is keyed by session name (not hung on the live `cs` object)
 //! and is cleared by `Timelines::forget` from the chat-session delete path.
 pub mod heartbeat;
+pub mod live_trace;
 pub mod probe;
 pub mod timeline;
 pub mod timing;

@@ -65,13 +65,22 @@ pub(super) fn history_page(
         }
     };
     if let Some(active) = session.active.as_ref().filter(|_| !scoped) {
-        if !active.content.is_empty() || !active.delta.is_empty() || !active.tools.is_empty() {
+        let now = auth_runtime::now_ms();
+        let progress = active.live_trace.snapshot(now);
+        if !active.content.is_empty()
+            || !active.delta.is_empty()
+            || !active.tools.is_empty()
+            || progress.is_some()
+        {
             let mut message = value(
                 json!({"role":"assistant", "content":format!("{}{}", active.content,active.delta),
-                "ts":auth_runtime::now_ms(), "streaming":true}),
+                "ts":now, "streaming":true}),
             );
             if !active.tools.is_empty() {
                 quota_guard::set(&mut message, "tools", value(json!(active.tools)));
+            }
+            if let Some(progress) = progress {
+                quota_guard::set(&mut message, "turnProgress", value(progress));
             }
             if page
                 .last()

@@ -469,6 +469,23 @@ class ChatService {
         _emit('part_delta', msg);
         break;
 
+      case 'turn_progress':
+        _emit('part_delta', {
+          'delta': {'type': 'turn_progress', 'progress': msg},
+        });
+        break;
+
+      case 'reasoning':
+        _emit('part_delta', {
+          'delta': {
+            'type': 'cli_reasoning',
+            'id': msg['id'],
+            'text': msg['text'],
+            'snapshot': msg['snapshot'] == true,
+          },
+        });
+        break;
+
       case 'user':
         _emit('user', msg);
         break;

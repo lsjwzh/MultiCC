@@ -23,6 +23,7 @@ import '../utils/user_message_media.dart';
 import '../screens/remote_screen_screen.dart';
 import 'image_annotate_screen.dart';
 import 'tool_card.dart';
+import 'turn_progress_card.dart';
 
 /// Resolve a markdown link href and open it externally.
 ///
@@ -795,14 +796,23 @@ class _AssistantBubble extends StatelessWidget {
                     ),
                   if (hasTools && (message.isStreaming || !hasText))
                     _LiveStepsCard(toolCalls: message.toolCalls),
+                  if (message.turnProgress != null &&
+                      (message.isStreaming || !hasText))
+                    TurnProgressCard(
+                      progress: message.turnProgress!,
+                      settled: !message.isStreaming,
+                    ),
                   if (hasTools)
                     _BasicToolSummary(
                       toolCalls: message.toolCalls,
                       durationMs: message.durationMs,
                       timeline: message.timeline,
                       showTrajectory: !advancedMode,
+                      isStreaming: message.isStreaming,
                     ),
-                  if (hasTools && message.isStreaming)
+                  if (hasTools &&
+                      message.isStreaming &&
+                      message.turnProgress == null)
                     _LiveRunningToolRow(toolCalls: message.toolCalls),
                   if ((hasTools || hasTimeline) && advancedMode)
                     ToolTrajectory(
@@ -813,7 +823,10 @@ class _AssistantBubble extends StatelessWidget {
                           ? message.modelAttribution
                           : null,
                     ),
-                  if (!hasText && !hasTools && message.isStreaming)
+                  if (!hasText &&
+                      !hasTools &&
+                      message.turnProgress == null &&
+                      message.isStreaming)
                     const _StreamingDot(),
                   // Token usage line
                   if (message.usage != null && !message.usage!.isEmpty)
@@ -1093,11 +1106,13 @@ class _BasicToolSummary extends StatefulWidget {
     this.durationMs,
     this.timeline,
     this.showTrajectory = true,
+    this.isStreaming = false,
   });
   final List<ToolCall> toolCalls;
   final int? durationMs;
   final TurnTimeline? timeline;
   final bool showTrajectory;
+  final bool isStreaming;
 
   @override
   State<_BasicToolSummary> createState() => _BasicToolSummaryState();
@@ -1108,7 +1123,8 @@ class _BasicToolSummaryState extends State<_BasicToolSummary> {
 
   @override
   Widget build(BuildContext context) {
-    final running = widget.toolCalls.any((tool) => !tool.isDone);
+    final running =
+        widget.isStreaming || widget.toolCalls.any((tool) => !tool.isDone);
     final failed = widget.toolCalls.any((tool) => tool.isError);
     final statusColor = failed
         ? const Color(0xFFb64e43)
