@@ -1,5 +1,5 @@
 # MultiCC Windows one-click installer (standalone package)
-# MultiCC version 2.27.7
+# MultiCC version 2.27.8
 
 [CmdletBinding()]
 param(
@@ -16,8 +16,31 @@ param(
     [switch]$NoService,
     [switch]$NoShortcut,
     [switch]$NoStart,
-    [switch]$NoOpen
+    [switch]$NoOpen,
+    [switch]$Help
 )
+
+if ($Help -or $InstallDir -ceq '--help') {
+    Write-Output @'
+MultiCC Windows one-click installer (standalone package)
+
+Usage: pwsh -File ./install.ps1 [options]
+  -InstallDir <path>   Installation directory (default: ~/MultiCC)
+  -Version <version>   Release tag or latest (default: this installer's release)
+  -AccessToken <value> Set the server access token
+  -Port <number>       Set the server port (default: 3000)
+  -From <path|url>     Install from a local bundle or download URL
+  -AdoptData <path>    Import data from another MultiCC installation
+  -Yes                 Confirm an upgrade without prompting
+  -NoData              Skip bringing data forward during an upgrade
+  -NoService           Skip setting up startup at login
+  -NoShortcut          Skip creating a desktop shortcut
+  -NoStart             Install without starting MultiCC
+  -NoOpen              Start MultiCC without opening a browser
+  -Help, --help        Show this help
+'@
+    return
+}
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
@@ -27,7 +50,7 @@ $ProgressPreference = 'SilentlyContinue'
 
 # Keep this in sync with package.json when cutting a release. The stable raw
 # URL and the release asset are intentionally pinned to the same immutable tag.
-$InstallerVersion = '2.27.7'
+$InstallerVersion = '2.27.8'
 $Repository = 'lsjwzh/MultiCC'
 $ReleasesUrl = "https://github.com/$Repository/releases"
 $LatestApi = "https://api.github.com/repos/$Repository/releases/latest"
