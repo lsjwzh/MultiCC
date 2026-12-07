@@ -3784,7 +3784,8 @@ async fn observe(host: &Host, id: &str, session: &Mutex<Session>, turn_id: &str,
                     if block["type"].as_str() != Some("tool_result") {
                         continue;
                     }
-                    let Some(tool_id) = block["tool_use_id"].as_str().filter(|s| !s.is_empty()) else {
+                    let Some(tool_id) = block["tool_use_id"].as_str().filter(|s| !s.is_empty())
+                    else {
                         continue;
                     };
                     if let Some(existing) = turn

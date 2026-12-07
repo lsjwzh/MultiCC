@@ -82,12 +82,7 @@ fn decoded_session_id(ctx: &RequestCtx) -> Result<String, Response<Body>> {
         .ok_or_else(|| express::error(ctx, 400, "Failed to decode param"))
 }
 
-pub async fn handle(
-    app: &App,
-    route: Route,
-    ctx: &RequestCtx,
-    body: Body,
-) -> Response<Body> {
+pub async fn handle(app: &App, route: Route, ctx: &RequestCtx, body: Body) -> Response<Body> {
     let session_id = match decoded_session_id(ctx) {
         Ok(id) => id,
         Err(resp) => return resp,
@@ -217,7 +212,11 @@ pub async fn handle(
     }
 }
 
-fn load_context_from_disk(root: &Path, session_id: &str, message_id: Option<&str>) -> Option<Value> {
+fn load_context_from_disk(
+    root: &Path,
+    session_id: &str,
+    message_id: Option<&str>,
+) -> Option<Value> {
     if safe_stem(session_id.encode_utf16()) != session_id {
         return None;
     }
@@ -233,8 +232,9 @@ fn load_context_from_disk(root: &Path, session_id: &str, message_id: Option<&str
         rows.iter()
             .rposition(|r| matches!(r.get("id"), Some(V::String(s)) if s.to_string_lossy() == mid))
     } else {
-        rows.iter()
-            .rposition(|r| matches!(r.get("role"), Some(V::String(s)) if s.to_string_lossy() == "assistant"))
+        rows.iter().rposition(
+            |r| matches!(r.get("role"), Some(V::String(s)) if s.to_string_lossy() == "assistant"),
+        )
     }?;
     let row = &rows[target_idx];
     let tools = row
@@ -250,7 +250,8 @@ fn load_context_from_disk(root: &Path, session_id: &str, message_id: Option<&str
         .iter()
         .rev()
         .find_map(|r| {
-            let is_user = matches!(r.get("role"), Some(V::String(s)) if s.to_string_lossy() == "user");
+            let is_user =
+                matches!(r.get("role"), Some(V::String(s)) if s.to_string_lossy() == "user");
             if !is_user {
                 return None;
             }
@@ -268,10 +269,7 @@ fn load_context_from_disk(root: &Path, session_id: &str, message_id: Option<&str
 }
 
 fn context_from_client_progress(progress: &Value) -> Value {
-    let entries = progress["entries"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let entries = progress["entries"].as_array().cloned().unwrap_or_default();
     let steps: Vec<Value> = entries
         .into_iter()
         .enumerate()
@@ -303,7 +301,11 @@ fn context_from_client_progress(progress: &Value) -> Value {
 
 fn build_user_prompt(ctx: &Value) -> String {
     let mut out = String::new();
-    if let Some(user_prompt) = ctx["userPrompt"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(user_prompt) = ctx["userPrompt"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let clipped: String = user_prompt.chars().take(400).collect();
         out.push_str(&format!("【用户需求】\n{clipped}\n\n"));
     }
@@ -352,7 +354,11 @@ fn build_user_prompt(ctx: &Value) -> String {
         }
     }
 
-    if let Some(reply) = ctx["replyPreview"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(reply) = ctx["replyPreview"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         out.push_str(&format!("\n【已有正文输出片段】\n{reply}\n"));
     }
     out
@@ -369,10 +375,7 @@ struct ExplainResult {
 fn strip_code_fences(raw: &str) -> &str {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("```") {
-        let after_lang = rest
-            .find('\n')
-            .map(|idx| &rest[idx + 1..])
-            .unwrap_or(rest);
+        let after_lang = rest.find('\n').map(|idx| &rest[idx + 1..]).unwrap_or(rest);
         if let Some(body) = after_lang.strip_suffix("```") {
             return body.trim();
         }
@@ -515,7 +518,11 @@ fn build_local_fallback(ctx: &Value) -> ExplainResult {
             continue;
         }
         if status == "failed" || matches!(cat, "verify" | "git" | "edit") {
-            let prefix = if status == "failed" { "失败" } else { "通过" };
+            let prefix = if status == "failed" {
+                "失败"
+            } else {
+                "通过"
+            };
             let line = if outcome.is_empty() {
                 format!("[{prefix}] {title}")
             } else {
@@ -564,7 +571,10 @@ mod tests {
             claim(&Method::OPTIONS, "/api/sessions/s1/explain-progress"),
             Some(Route::Options)
         );
-        assert_eq!(claim(&Method::GET, "/api/sessions/s1/explain-progress"), None);
+        assert_eq!(
+            claim(&Method::GET, "/api/sessions/s1/explain-progress"),
+            None
+        );
         assert_eq!(claim(&Method::POST, "/api/sessions/s1/other"), None);
     }
 

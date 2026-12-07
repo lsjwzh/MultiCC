@@ -23,7 +23,6 @@ pub(crate) mod aux_transport;
 pub(crate) mod cdpd_provisioner;
 pub mod claude_models;
 pub mod cli_switch;
-pub mod turn_explain;
 pub mod cli_tools_native;
 mod codebuddy_accounts;
 mod cron_calendar;
@@ -91,6 +90,7 @@ pub mod session_routes;
 pub mod share_entry;
 mod share_machine_routes;
 pub mod skill_sync_native;
+pub mod turn_explain;
 pub(crate) use share_machine_routes::{
     claim_proxy as claims_machine_proxy, handle_proxy as handle_machine_proxy,
 };

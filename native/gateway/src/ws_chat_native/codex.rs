@@ -962,7 +962,10 @@ fn file_change_result(item: &Value) -> Value {
     let paths = file_change_paths(item);
     let summary = if failed {
         item.get("error")
-            .and_then(|e| e.as_str().or_else(|| e.get("message").and_then(Value::as_str)))
+            .and_then(|e| {
+                e.as_str()
+                    .or_else(|| e.get("message").and_then(Value::as_str))
+            })
             .unwrap_or("file change failed")
             .to_owned()
     } else if paths.is_empty() {
@@ -992,7 +995,10 @@ fn mcp_tool_result(item: &Value) -> Value {
     let failed = item["status"] == "failed" || !item["error"].is_null();
     let content = if failed {
         item.get("error")
-            .and_then(|e| e.as_str().or_else(|| e.get("message").and_then(Value::as_str)))
+            .and_then(|e| {
+                e.as_str()
+                    .or_else(|| e.get("message").and_then(Value::as_str))
+            })
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| item["error"].to_string())
     } else if let Some(result) = item.get("result") {
@@ -1299,7 +1305,10 @@ mod tests {
             panic!("expected fileChange tool_use");
         };
         assert_eq!(fc["message"]["content"][0]["name"], "Edit");
-        assert_eq!(fc["message"]["content"][0]["input"]["file_path"], "src/main.rs");
+        assert_eq!(
+            fc["message"]["content"][0]["input"]["file_path"],
+            "src/main.rs"
+        );
 
         let Event::Frame(mcp) = decoder
             .decode(json!({

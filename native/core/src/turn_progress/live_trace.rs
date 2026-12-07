@@ -191,10 +191,8 @@ impl LiveTrace {
                                     .and_then(Value::as_str)
                                     .unwrap_or("")
                                     .to_owned();
-                                let name = block
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("Tool");
+                                let name =
+                                    block.get("name").and_then(Value::as_str).unwrap_or("Tool");
                                 if !id.is_empty() && !is_thinking_tool_name(name) {
                                     self.stream_index_to_id.insert(index, id.clone());
                                     self.stream_partial_json.insert(index, String::new());
@@ -237,18 +235,17 @@ impl LiveTrace {
                                     }
                                 }
                             }
-                            "text_delta" => {
+                            "text_delta"
                                 if delta
                                     .get("text")
                                     .and_then(Value::as_str)
-                                    .is_some_and(|t| !t.trim().is_empty())
-                                {
-                                    let was_output = self.has_text_output;
-                                    self.in_thinking_block = false;
-                                    self.has_text_output = true;
-                                    if !was_output && !self.tools.is_empty() {
-                                        structural = true;
-                                    }
+                                    .is_some_and(|t| !t.trim().is_empty()) =>
+                            {
+                                let was_output = self.has_text_output;
+                                self.in_thinking_block = false;
+                                self.has_text_output = true;
+                                if !was_output && !self.tools.is_empty() {
+                                    structural = true;
                                 }
                             }
                             _ => {}
@@ -317,13 +314,13 @@ impl LiveTrace {
                             Some("tool_use") => {
                                 self.in_thinking_block = false;
                                 let id = block.get("id").and_then(Value::as_str).unwrap_or("");
-                                let name = block
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("Tool");
+                                let name =
+                                    block.get("name").and_then(Value::as_str).unwrap_or("Tool");
                                 if is_thinking_tool_name(name) {
-                                    if let Some(text) =
-                                        block.get("input").and_then(|i| i.get("text")).and_then(Value::as_str)
+                                    if let Some(text) = block
+                                        .get("input")
+                                        .and_then(|i| i.get("text"))
+                                        .and_then(Value::as_str)
                                     {
                                         if self.push_thought(id, text, true) {
                                             delta_updated = true;
@@ -600,7 +597,10 @@ impl LiveTrace {
             .rev()
             .find(|t| t.status == ToolStatus::Running && t.category != Category::Plan)
         {
-            return (running.category.as_str(), running.category.running_stage_label());
+            return (
+                running.category.as_str(),
+                running.category.running_stage_label(),
+            );
         }
         if self.has_text_output {
             return ("output", "正在整理输出");
@@ -643,13 +643,7 @@ impl LiveTrace {
         true
     }
 
-    fn upsert_tool(
-        &mut self,
-        id: &str,
-        name: &str,
-        input: Option<&Value>,
-        now_ms: f64,
-    ) -> bool {
+    fn upsert_tool(&mut self, id: &str, name: &str, input: Option<&Value>, now_ms: f64) -> bool {
         let (category, title, target_hint) = describe_tool(name, input);
         let input_preview = input.map(summarize_raw_input).unwrap_or_default();
         if let Some(&idx) = self.index_by_id.get(id) {
@@ -755,15 +749,9 @@ pub fn explain_context_from_history_tools(tools: &[Value], content: &str) -> Val
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| format!("hist_{idx}"));
-        let name = tool
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("Tool");
+        let name = tool.get("name").and_then(Value::as_str).unwrap_or("Tool");
         let input = tool.get("input").filter(|v| v.is_object());
-        let started_at = tool
-            .get("startedAt")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
+        let started_at = tool.get("startedAt").and_then(Value::as_f64).unwrap_or(0.0);
         if is_thinking_tool_name(name) {
             if let Some(text) = input.and_then(|v| v.get("text")).and_then(Value::as_str) {
                 trace.push_thought(&id, text, true);
@@ -795,13 +783,27 @@ fn summarize_raw_input(input: &Value) -> String {
         if let Some(cmd) = first_str(obj, &["command", "CommandLine", "cmd"]) {
             return truncate_chars(cmd, 360);
         }
-        if let Some(path) = first_str(obj, &["file_path", "path", "Path", "TargetFile", "AbsolutePath"]) {
+        if let Some(path) = first_str(
+            obj,
+            &["file_path", "path", "Path", "TargetFile", "AbsolutePath"],
+        ) {
             if let Some(query) = first_str(obj, &["pattern", "Query", "query"]) {
                 return truncate_chars(&format!("{query} in {path}"), 240);
             }
             return truncate_chars(path, 240);
         }
-        if let Some(prompt) = first_str(obj, &["description", "toolSummary", "prompt", "Prompt", "query", "Query", "url"]) {
+        if let Some(prompt) = first_str(
+            obj,
+            &[
+                "description",
+                "toolSummary",
+                "prompt",
+                "Prompt",
+                "query",
+                "Query",
+                "url",
+            ],
+        ) {
             return truncate_chars(prompt, 320);
         }
     }
@@ -845,7 +847,13 @@ fn describe_tool(name: &str, input: Option<&Value>) -> (Category, String, String
 
     if matches!(
         lower.as_str(),
-        "update_steps" | "todowrite" | "todo_write" | "update_plan" | "todo_list" | "taskcreate" | "taskupdate"
+        "update_steps"
+            | "todowrite"
+            | "todo_write"
+            | "update_plan"
+            | "todo_list"
+            | "taskcreate"
+            | "taskupdate"
     ) {
         return (Category::Plan, "更新执行步骤".into(), String::new());
     }
@@ -880,7 +888,12 @@ fn describe_tool(name: &str, input: Option<&Value>) -> (Category, String, String
     match lower.as_str() {
         "read" | "read_file" | "view_file" | "view_file_outline" | "view_code_item" => {
             let path = obj
-                .and_then(|m| first_str(m, &["file_path", "path", "Path", "AbsolutePath", "TargetFile"]))
+                .and_then(|m| {
+                    first_str(
+                        m,
+                        &["file_path", "path", "Path", "AbsolutePath", "TargetFile"],
+                    )
+                })
                 .unwrap_or("");
             let short = short_path(path);
             let title = if short.is_empty() {
@@ -906,7 +919,14 @@ fn describe_tool(name: &str, input: Option<&Value>) -> (Category, String, String
                 .and_then(|m| {
                     first_str(
                         m,
-                        &["pattern", "Pattern", "DirectoryPath", "SearchPath", "path", "Path"],
+                        &[
+                            "pattern",
+                            "Pattern",
+                            "DirectoryPath",
+                            "SearchPath",
+                            "path",
+                            "Path",
+                        ],
                     )
                 })
                 .unwrap_or("");
@@ -918,11 +938,20 @@ fn describe_tool(name: &str, input: Option<&Value>) -> (Category, String, String
             };
             (Category::Explore, title, short)
         }
-        "edit" | "edit_file" | "multiedit" | "replace_file_content" | "multi_replace_file_content"
-        | "apply_patch" | "filechange" | "file_change" => {
+        "edit"
+        | "edit_file"
+        | "multiedit"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "apply_patch"
+        | "filechange"
+        | "file_change" => {
             let path = obj
                 .and_then(|m| {
-                    first_str(m, &["file_path", "path", "Path", "TargetFile", "AbsolutePath"])
+                    first_str(
+                        m,
+                        &["file_path", "path", "Path", "TargetFile", "AbsolutePath"],
+                    )
                 })
                 .unwrap_or("");
             let short = short_path(path);
@@ -936,7 +965,10 @@ fn describe_tool(name: &str, input: Option<&Value>) -> (Category, String, String
         "write" | "write_file" | "write_to_file" => {
             let path = obj
                 .and_then(|m| {
-                    first_str(m, &["file_path", "path", "Path", "TargetFile", "AbsolutePath"])
+                    first_str(
+                        m,
+                        &["file_path", "path", "Path", "TargetFile", "AbsolutePath"],
+                    )
                 })
                 .unwrap_or("");
             let short = short_path(path);
@@ -969,7 +1001,12 @@ fn describe_tool(name: &str, input: Option<&Value>) -> (Category, String, String
         }
         "agent" | "task" | "invoke_subagent" | "run_workflow" => {
             let desc = obj
-                .and_then(|m| first_str(m, &["description", "Role", "Description", "prompt", "Prompt"]))
+                .and_then(|m| {
+                    first_str(
+                        m,
+                        &["description", "Role", "Description", "prompt", "Prompt"],
+                    )
+                })
                 .unwrap_or("");
             let title = if desc.is_empty() {
                 "执行子任务".into()
@@ -1027,11 +1064,12 @@ fn classify_command(raw_cmd: &str, hint: Option<&str>) -> (Category, String) {
     if looks_like_inline_script(trimmed, &lower) {
         if let Some(cap) = RE_API_PATH.captures(trimmed) {
             let api = cap.get(1).map(|m| m.as_str()).unwrap_or("/api");
-            let verb = if lower.contains("post") || lower.contains("delete") || lower.contains("put") {
-                "调用接口"
-            } else {
-                "探测接口"
-            };
+            let verb =
+                if lower.contains("post") || lower.contains("delete") || lower.contains("put") {
+                    "调用接口"
+                } else {
+                    "探测接口"
+                };
             return (category, format!("{verb} {api}"));
         }
         if let Some(comment) = extract_script_comment(trimmed) {
@@ -1085,7 +1123,8 @@ fn classify_command(raw_cmd: &str, hint: Option<&str>) -> (Category, String) {
     if lower.contains("flutter build") {
         return (Category::Verify, "构建 Flutter 应用".into());
     }
-    if lower.contains("node --test") || lower.contains("npm test") || lower.contains("npm run test") {
+    if lower.contains("node --test") || lower.contains("npm test") || lower.contains("npm run test")
+    {
         let target = extract_test_file_hint(trimmed);
         return (
             Category::Verify,
@@ -1145,10 +1184,16 @@ fn classify_command(raw_cmd: &str, hint: Option<&str>) -> (Category, String) {
 
     // Search / listing commands
     if core_lower.starts_with("rg ") || core_lower.starts_with("grep ") {
-        return (Category::Explore, format!("检索文本 · {}", truncate_chars(core, 44)));
+        return (
+            Category::Explore,
+            format!("检索文本 · {}", truncate_chars(core, 44)),
+        );
     }
     if core_lower.starts_with("ls ") || core_lower == "ls" || core_lower.starts_with("find ") {
-        return (Category::Explore, format!("查看目录 · {}", truncate_chars(core, 44)));
+        return (
+            Category::Explore,
+            format!("查看目录 · {}", truncate_chars(core, 44)),
+        );
     }
 
     let single_line = core.lines().next().unwrap_or(core).trim();
@@ -1387,7 +1432,10 @@ fn extract_outcome(tool_name: &str, category: Category, raw: &str, is_error: boo
                 return format!("{failed} failed");
             }
         }
-        if trimmed.contains("Finished `") || trimmed.contains("Finished dev") || trimmed.contains("Finished release") {
+        if trimmed.contains("Finished `")
+            || trimmed.contains("Finished dev")
+            || trimmed.contains("Finished release")
+        {
             return "编译通过".into();
         }
         if trimmed.contains("No issues found!") {
@@ -1436,8 +1484,14 @@ fn extract_outcome(tool_name: &str, category: Category, raw: &str, is_error: boo
     if matches!(lower_name.as_str(), "read" | "read_file" | "view_file") {
         if let Some(cap) = RE_SHOWING_LINES.captures(trimmed) {
             if let (Ok(a), Ok(b)) = (
-                cap.get(1).map(|m| m.as_str()).unwrap_or("0").parse::<usize>(),
-                cap.get(2).map(|m| m.as_str()).unwrap_or("0").parse::<usize>(),
+                cap.get(1)
+                    .map(|m| m.as_str())
+                    .unwrap_or("0")
+                    .parse::<usize>(),
+                cap.get(2)
+                    .map(|m| m.as_str())
+                    .unwrap_or("0")
+                    .parse::<usize>(),
             ) {
                 if b >= a {
                     return format!("读取 {} 行", b - a + 1);
@@ -1603,7 +1657,12 @@ fn build_grouped_entries(tools: &[&ToolRecord]) -> Vec<Value> {
                 let detail = if targets.is_empty() {
                     String::new()
                 } else {
-                    let preview = targets.iter().take(3).copied().collect::<Vec<_>>().join("、");
+                    let preview = targets
+                        .iter()
+                        .take(3)
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join("、");
                     if targets.len() > 3 {
                         format!("{preview} 等")
                     } else {
@@ -1684,7 +1743,10 @@ fn short_path(raw: &str) -> String {
         return truncate_chars(trimmed, 40);
     }
     if parts.len() >= 2 {
-        truncate_chars(&format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]), 44)
+        truncate_chars(
+            &format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]),
+            44,
+        )
     } else {
         truncate_chars(parts[0], 44)
     }
@@ -1815,7 +1877,10 @@ mod tests {
         assert_eq!(entries[0]["detail"], "a/foo.rs、b/bar.rs、c/baz.rs");
 
         assert_eq!(entries[1]["kind"], "tool");
-        assert_eq!(entries[1]["title"], "运行 Rust 测试 (multicc-core::live_trace)");
+        assert_eq!(
+            entries[1]["title"],
+            "运行 Rust 测试 (multicc-core::live_trace)"
+        );
         assert_eq!(entries[1]["outcome"], "14 passed");
         assert_eq!(entries[1]["durationMs"], 1600);
     }
