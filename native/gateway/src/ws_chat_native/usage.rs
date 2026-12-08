@@ -360,6 +360,7 @@ pub(super) fn role(usage: &Value, provider: &str, name: &str, model: &Value) -> 
 #[derive(Default)]
 pub(super) struct ObservedRoles {
     messages: BTreeMap<(bool, String), (String, Counts)>,
+    main_order: Vec<String>,
 }
 
 impl ObservedRoles {
@@ -378,8 +379,44 @@ impl ObservedRoles {
         let sub = event["parent_tool_use_id"]
             .as_str()
             .is_some_and(|id| !id.is_empty());
+        if !sub && !self.messages.contains_key(&(false, id.to_owned())) {
+            self.main_order.push(id.to_owned());
+        }
         self.messages
             .insert((sub, id.to_owned()), (model.to_owned(), counts));
+    }
+
+    pub(super) fn request_metrics(
+        &self,
+        cli: &str,
+        thread_id: &str,
+        at_ms: i64,
+        model_context_window: Option<u64>,
+    ) -> Option<multicc_core::auto_context_rollover::LastContextUsage> {
+        use multicc_core::auto_context_rollover::{LastContextUsage, RequestUsageSnapshot};
+        let last_id = self.main_order.last()?;
+        let (last_model, last_counts) = self.messages.get(&(false, last_id.clone()))?;
+        let first_request = self.main_order.first().and_then(|first_id| {
+            self.messages.get(&(false, first_id.clone())).map(|(_, c)| {
+                RequestUsageSnapshot::from_counts(c.fresh, c.read, c.write, c.output)
+            })
+        });
+        let last_request = RequestUsageSnapshot::from_counts(
+            last_counts.fresh,
+            last_counts.read,
+            last_counts.write,
+            last_counts.output,
+        );
+        Some(LastContextUsage {
+            cli: cli.to_owned(),
+            thread_id: thread_id.to_owned(),
+            at_ms,
+            request_count: self.main_order.len() as u32,
+            first_request,
+            last_request,
+            model_context_window,
+            model: (last_model != "_default_").then(|| last_model.clone()),
+        })
     }
 
     pub(super) fn snapshot(

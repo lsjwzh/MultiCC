@@ -7,6 +7,8 @@ pub const AUTO_ON: &str = r###"[AutoCommit status as of this message] The page-h
 pub const AUTO_OFF: &str = r###"[AutoCommit status as of this message] The page-header AutoCommit switch for this session is currently OFF. This is a factual status readout, not an instruction: nothing outside this conversation will commit your changes after this turn. Do not commit or merge in this prompt unless the user explicitly asked you to in this message -- keep your own statements about committing consistent with this status rather than assuming the opposite.
 
 "###;
+pub const AUTO_ON_COMPACT: &str = "[AutoCommit status: ON]\n\n";
+pub const AUTO_OFF_COMPACT: &str = "[AutoCommit status: OFF]\n\n";
 pub const VOICE_PLAIN: &str = r###"[Voice input] The user message below was dictated and transcribed by speech recognition and has not been proofread by the user. Expect homophone/near-homophone errors (Chinese), English technical terms split or transliterated into Chinese (e.g. "work tree" -> worktree, "瑞迪斯" -> Redis), misheard numbers/file/function/branch names, and wrong punctuation.
 - Infer the intended words from the current conversation, the files being worked on, and identifiers that have already appeared.
 - If you act on a corrected reading, state it in one line at the top of your reply, e.g. "（按语音纠正理解为：…）". Say nothing if no correction was needed.
@@ -83,5 +85,8 @@ mod tests {
             .any(|w| w == raw.as_units()));
         assert!(AUTO_ON.contains("unless the user explicitly asked"));
         assert!(AUTO_OFF.contains("currently OFF"));
+        assert_eq!(AUTO_ON_COMPACT, "[AutoCommit status: ON]\n\n");
+        assert_eq!(AUTO_OFF_COMPACT, "[AutoCommit status: OFF]\n\n");
+        assert!(AUTO_ON_COMPACT.len() * 10 < AUTO_ON.len());
     }
 }

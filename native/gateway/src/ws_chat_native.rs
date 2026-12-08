@@ -16,6 +16,7 @@ mod launch;
 #[path = "app/session_routes/native_state.rs"]
 pub(crate) mod lifecycle;
 pub(crate) mod orchestration;
+mod prompt_assembly;
 pub(crate) mod provider;
 mod question;
 pub(crate) mod question_delivery;
@@ -231,6 +232,7 @@ struct Active {
     tools: Vec<Value>,
     tools_bytes: usize,
     observed_roles: usage::ObservedRoles,
+    pending_ledger: Option<multicc_core::prompt_ledger::PendingLedgerUpdate>,
     error: Option<String>,
     timeline: Option<multicc_core::turn_progress::timeline::Timeline>,
     live_trace: multicc_core::turn_progress::live_trace::LiveTrace,
@@ -1964,6 +1966,13 @@ async fn prepare_turn(
             lifecycle::refresh_live(state, updated, None).await;
         }
     }
+    if let Err(error) =
+        history::auto_rotate_idle_if_needed(app, id, state, answer.is_some()).await
+    {
+        eprintln!("[multicc-gateway] auto idle context rollover skipped ({id}): {error}");
+    }
+    let is_system_session = prompt_assembly::is_system_session(&state.stored.record);
+    let has_pending_checkpoint = history::pending_checkpoint(&state.stored.record).is_some();
     let (turn_id, message_id, prompt_uuid) = (
         previous
             .as_ref()
@@ -1992,15 +2001,17 @@ async fn prepare_turn(
         let role = delivery
             .and_then(|delivery| delivery.role_prompt.clone())
             .or_else(|| optional_text(&state.stored.record, "rolePrompt"));
-        let context = match role.filter(|_| thread.is_empty()) {
-            Some(role) => format!("[Role prompt]\n{role}\n[End of role prompt]\n\n"),
-            None => String::new(),
-        };
-        let mut context = context;
+        let channel = prompt_assembly::assemble_channel_prompts(
+            "codex",
+            thread.is_empty(),
+            role.as_deref(),
+            is_system_session,
+        );
+        let mut context = channel.first_turn_prefix;
         if let Some(delivery) = delivery {
             context.push_str(
                 &delivery
-                    .reference_seed(thread.is_empty())
+                    .reference_seed(thread.is_empty(), has_pending_checkpoint)
                     .await
                     .map_err(|error| ("task_shell_context_unavailable", error))?,
             );
@@ -2011,10 +2022,11 @@ async fn prepare_turn(
         let reference = match delivery {
             Some(delivery) => {
                 if let Some(role) = delivery.role_prompt.as_ref() {
-                    options.launch.system_prompt_append = Some(role.to_owned());
+                    options.launch.system_prompt_append =
+                        launch::compose_claude_system_prompt(Some(role), is_system_session);
                 }
                 delivery
-                    .reference_seed(!options.launch.resume)
+                    .reference_seed(!options.launch.resume, has_pending_checkpoint)
                     .await
                     .map_err(|error| ("task_shell_context_unavailable", error))?
             }
@@ -2029,12 +2041,23 @@ async fn prepare_turn(
         let role = delivery
             .and_then(|delivery| delivery.role_prompt.clone())
             .or_else(|| optional_text(&state.stored.record, "rolePrompt"));
+        let channel = prompt_assembly::assemble_channel_prompts(
+            &cli,
+            is_first_turn,
+            role.as_deref(),
+            is_system_session,
+        );
         let cli_account_id = state
             .stored
             .record
             .get("cliAccounts")
             .and_then(|accounts| optional_text(accounts, &cli));
         let options = cli_runner::Launch {
+            role_prompt: if prompt_assembly::uses_native_append_system_prompt(&cli) {
+                channel.system_prompt_append
+            } else {
+                role.clone()
+            },
             cli,
             cwd: state.stored.cwd.clone(),
             home: app.home_dir.clone(),
@@ -2044,65 +2067,69 @@ async fn prepare_turn(
             model: optional_text(&state.stored.record, "model"),
             effort: optional_text(&state.stored.record, "effort"),
             agent: optional_text(&state.stored.record, "agent"),
-            role_prompt: role.clone(),
             cli_account_id,
             vendor_env: Vec::new(),
             redactions: Vec::new(),
             artifact_env: Vec::new(),
         };
-        let mut context =
-            match role.filter(|_| is_first_turn && !options.uses_append_system_prompt()) {
-                Some(role) => format!("[Role prompt]\n{role}\n[End of role prompt]\n\n"),
-                None => String::new(),
-            };
+        let mut context = channel.first_turn_prefix;
         if let Some(delivery) = delivery {
             context.push_str(
                 &delivery
-                    .reference_seed(is_first_turn)
+                    .reference_seed(is_first_turn, has_pending_checkpoint)
                     .await
                     .map_err(|error| ("task_shell_context_unavailable", error))?,
             );
         }
         (TurnRunner::Cli(Box::new(options)), context)
     };
+    let fresh_native_turn = match &runner {
+        TurnRunner::Claude(options) => !options.launch.resume,
+        TurnRunner::Codex(options) => options.thread.is_none(),
+        TurnRunner::Cli(options) => options.is_first_turn,
+    };
     if let Some(handoff) = history::pending_checkpoint(&state.stored.record) {
-        let fresh = match &runner {
-            TurnRunner::Claude(options) => !options.launch.resume,
-            TurnRunner::Codex(options) => options.thread.is_none(),
-            TurnRunner::Cli(options) => options.is_first_turn,
-        };
-        if fresh || history::pending_rotation(&state.stored.record).is_none() {
+        if fresh_native_turn || history::pending_rotation(&state.stored.record).is_none() {
             let checkpoint = multicc_core::cli_switch::render_handoff_prompt(Some(handoff))
                 .map_err(|error| ("NATIVE_CONTEXT_ROTATION_FAILED", error))?;
             reference_seed.insert_str(0, &checkpoint.as_str_lossy());
         }
     }
-    let is_system_session = matches!(
-        store::text(&state.stored.record, "type").as_str(),
-        "aux" | "gateway"
-    );
-    if !is_system_session && state.stored.record.get("autoCommit") == Some(&V::Bool(true)) {
-        reference_seed.push_str(multicc_core::message_composer::AUTO_ON);
-    }
-    if let Some(dir_id) = optional_text(&state.stored.record, "dirId") {
-        let mem_root = crate::app::memory_auto::resolve_memory_root(app);
-        let prompt_owned = prompt.to_owned();
-        if let Ok(Some(curated)) = tokio::task::spawn_blocking(move || {
-            crate::app::memory_auto::retrieve_curated_memory_prompt(
-                &mem_root,
-                &dir_id,
-                &prompt_owned,
-            )
-        })
-        .await
-        {
-            if !reference_seed.is_empty() && !reference_seed.ends_with('\n') {
-                reference_seed.push('\n');
-            }
-            reference_seed.push_str(&curated);
-            reference_seed.push_str("\n\n");
+    let curated_lines = if !is_system_session {
+        if let Some(dir_id) = optional_text(&state.stored.record, "dirId") {
+            let mem_root = crate::app::memory_auto::resolve_memory_root(app);
+            let prompt_owned = prompt.to_owned();
+            tokio::task::spawn_blocking(move || {
+                crate::app::memory_auto::retrieve_curated_memory_lines(
+                    &mem_root,
+                    &dir_id,
+                    &prompt_owned,
+                )
+            })
+            .await
+            .unwrap_or_default()
+        } else {
+            Vec::new()
         }
-    }
+    } else {
+        Vec::new()
+    };
+    let active_cli = store::cli(&state.stored.record);
+    let stored_ledger = prompt_assembly::load_ledger(&state.stored.record);
+    let effective_ledger = multicc_core::prompt_ledger::effective_ledger(
+        stored_ledger.as_ref(),
+        &active_cli,
+        &state.stored.native_id,
+        !fresh_native_turn,
+    );
+    let auto_commit_on = state.stored.record.get("autoCommit") == Some(&V::Bool(true));
+    let pending_ledger = prompt_assembly::apply_turn_dedup_overlays(
+        &mut reference_seed,
+        effective_ledger,
+        is_system_session,
+        auto_commit_on,
+        &curated_lines,
+    );
     let smart_waiting = matches!(runner, TurnRunner::Claude(_))
         && provider::Provider::uses_smart_routing(&app.data_root, &state.stored.record);
     if smart_waiting {
@@ -2361,6 +2388,7 @@ async fn prepare_turn(
         tools: Vec::new(),
         tools_bytes: 0,
         observed_roles: usage::ObservedRoles::default(),
+        pending_ledger: (!is_system_session).then_some(pending_ledger),
         error: None,
         timeline: (!claude)
             .then(|| multicc_core::turn_progress::timeline::Timeline::new(auth_runtime::now_ms())),
@@ -3011,7 +3039,10 @@ async fn run_turn(
                     state.native_started = true;
                     let mut options = launch::launch_options(&state);
                     if let Some(role) = launched.role_prompt.as_ref() {
-                        options.launch.system_prompt_append = Some(role.to_owned());
+                        options.launch.system_prompt_append = launch::compose_claude_system_prompt(
+                            Some(role),
+                            prompt_assembly::is_system_session(&state.stored.record),
+                        );
                     }
                     let next_contract = Some(launch::resident_contract(
                         &options,
@@ -3179,7 +3210,10 @@ async fn run_turn(
                     let state = session.lock().await;
                     let mut options = launch::launch_options(&state);
                     if let Some(role) = launched.role_prompt.as_ref() {
-                        options.launch.system_prompt_append = Some(role.to_owned());
+                        options.launch.system_prompt_append = launch::compose_claude_system_prompt(
+                            Some(role),
+                            prompt_assembly::is_system_session(&state.stored.record),
+                        );
                     }
                     let contract = Some(launch::resident_contract(
                         &options,
@@ -3281,6 +3315,17 @@ async fn run_turn(
                         .role_prompt
                         .clone()
                         .or_else(|| optional_text(&state.stored.record, "rolePrompt"));
+                    let role_prompt = if prompt_assembly::uses_native_append_system_prompt(&cli) {
+                        prompt_assembly::assemble_channel_prompts(
+                            &cli,
+                            is_first_turn,
+                            role.as_deref(),
+                            prompt_assembly::is_system_session(&state.stored.record),
+                        )
+                        .system_prompt_append
+                    } else {
+                        role
+                    };
                     let cli_account_id = state
                         .stored
                         .record
@@ -3296,7 +3341,7 @@ async fn run_turn(
                         model: optional_text(&state.stored.record, "model"),
                         effort: optional_text(&state.stored.record, "effort"),
                         agent: optional_text(&state.stored.record, "agent"),
-                        role_prompt: role,
+                        role_prompt,
                         cli_account_id,
                         vendor_env: Vec::new(),
                         redactions: Vec::new(),
@@ -3926,6 +3971,12 @@ async fn finish(
     };
     let mut api_error = V::Null;
     let mut durable = true;
+    let mut completed_context_usage: Option<multicc_core::auto_context_rollover::LastContextUsage> =
+        None;
+    let mut completed_ledger_update: Option<(
+        Option<multicc_core::prompt_ledger::ThreadPromptLedger>,
+        bool,
+    )> = None;
     let phase = match outcome {
         Outcome::Result(event)
             if chat_turn_host::completed_result(&event) && turn.error.is_none() =>
@@ -3990,6 +4041,24 @@ async fn finish(
                             eprintln!("[multicc-gateway] context checkpoint consumption failed ({id}): {error}");
                         }
                     }
+                    let active_cli = store::cli(&state.stored.record);
+                    let active_thread_id = state.stored.native_id.clone();
+                    let now_done = auth_runtime::now_ms() as i64;
+                    completed_context_usage = prompt_assembly::extract_last_context_usage(
+                        &active_cli,
+                        &active_thread_id,
+                        now_done,
+                        &turn.observed_roles,
+                        &event_usage,
+                        optional_text(&state.stored.record, "model").as_deref(),
+                    );
+                    completed_ledger_update = Some(prompt_assembly::finalize_turn_ledger(
+                        &state.stored.record,
+                        &active_cli,
+                        &active_thread_id,
+                        turn.pending_ledger.as_ref(),
+                        completed_context_usage.as_ref(),
+                    ));
                     let count = state
                         .stored
                         .messages
@@ -4228,6 +4297,8 @@ async fn finish(
         let updated = async {
             let owner = app.session_records()?;
             let task_for_record = task_opt.clone();
+            let persisted_context_usage = completed_context_usage.clone();
+            let persisted_ledger_update = completed_ledger_update.clone();
             shell::blocking(move || {
                 store::update_record(&owner, &session_id, |record| {
                     let mut state = record
@@ -4260,6 +4331,20 @@ async fn finish(
                     quota_guard::set(record, "taskState", state);
                     if let Some(auto_route) = auto_route {
                         quota_guard::set(record, "autoProviderLastRoute", auto_route);
+                    }
+                    if let Some(context_usage) = persisted_context_usage {
+                        quota_guard::set(
+                            record,
+                            "lastContextUsage",
+                            js::from_serde(&json!(context_usage)),
+                        );
+                    }
+                    if let Some((next_ledger, _compacted)) = persisted_ledger_update {
+                        quota_guard::set(
+                            record,
+                            "nativePromptLedger",
+                            next_ledger.map_or(V::Null, |ledger| js::from_serde(&json!(ledger))),
+                        );
                     }
                 })
             })

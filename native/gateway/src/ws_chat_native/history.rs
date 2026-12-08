@@ -19,7 +19,9 @@ mod context_level;
 mod rotation;
 
 pub(crate) use context_level::context_level;
-pub(super) use rotation::{consume_rotation, pending_checkpoint, pending_rotation};
+pub(super) use rotation::{
+    auto_rotate_idle_if_needed, consume_rotation, pending_checkpoint, pending_rotation,
+};
 
 use super::{error_frame, frames, store, value, App, Host, HISTORY_PAGE};
 

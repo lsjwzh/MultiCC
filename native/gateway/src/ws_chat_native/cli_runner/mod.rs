@@ -104,13 +104,13 @@ pub(super) struct Launch {
     pub artifact_env: Vec<(&'static str, OsString)>,
 }
 
-impl Launch {
-    /// Whether this CLI accepts `--append-system-prompt` natively rather than
-    /// prepending `[Role prompt]` to the user message on the first turn.
-    pub(super) fn uses_append_system_prompt(&self) -> bool {
-        matches!(self.cli.as_str(), "qoder" | "codebuddy" | "pi")
-    }
+/// Whether a non-Claude `cli_runner` CLI accepts `--append-system-prompt`
+/// natively rather than prepending `[Role prompt]` to the first-turn user message.
+pub(super) fn uses_append_system_prompt_cli(cli: &str) -> bool {
+    matches!(cli, "qoder" | "codebuddy" | "pi")
+}
 
+impl Launch {
     fn build_command(
         &self,
         protocol: Protocol,

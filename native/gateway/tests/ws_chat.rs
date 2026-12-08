@@ -1475,13 +1475,13 @@ while IFS= read -r line; do
             printf '{"id":%s,"result":{"turn":{"id":"turn-fixture"}}}\n' "$id"
             printf '%s\n' '{"method":"turn/started","params":{"threadId":"codex-fixture-thread","turn":{"id":"turn-fixture"}}}'
             case "$line" in
-                *'"text":"hold"'*) reply='等待取消'; complete=no ;;
-                *'"text":"managed"'*)
+                *'"text":"hold"'*|*'\n\nhold"'*) reply='等待取消'; complete=no ;;
+                *'"text":"managed"'*|*'\n\nmanaged"'*)
                     [ -n "$endpoint" ] && [ -n "$MULTICC_CODEX_ROUTE_KEY" ] && [ ! -e "$CODEX_HOME/auth.json" ] || exit 93
                     response=$(/usr/bin/curl --noproxy '*' --silent --show-error --max-time 5 -H "Authorization: Bearer $MULTICC_CODEX_ROUTE_KEY" -H 'Content-Type: application/json' -d '{"model":"fixture-model","input":[],"stream":false}' "$endpoint/responses")
                     [ "$response" = '{"echo":"[REDACTED_PROVIDER_ROUTE]","text":"ok"}' ] || exit 94
                     reply='已走托管代理'; complete=yes ;;
-                *'"text":"fail"'*)
+                *'"text":"fail"'*|*'\n\nfail"'*)
                     printf '%s\n' '{"method":"turn/completed","params":{"threadId":"codex-fixture-thread","turn":{"id":"turn-fixture","status":"failed","error":{"message":"fixture Codex upstream timeout"}}}}'
                     continue ;;
                 *) complete=yes; if [ "$resume" = yes ]; then reply='沿用上下文'; else reply='首次回复'; fi ;;
@@ -3887,8 +3887,8 @@ async fn unverified_stop_preserves_fencing_then_self_heals_after_descendant_rele
     // (> 3s STOP_PROOF_GRACE), then exit so the session enters unverified_stop
     // and must keep fencing until the descendant exits, then self-heal.
     let fixture = NATIVE_CODEX.replace(
-        r#"*'"text":"fail"'*)"#,
-        r#"*'"text":"leak-guard"'*)
+        r#"*'"text":"fail"'*|*'\n\nfail"'*)"#,
+        r#"*'leak-guard'*)
                     /usr/bin/python3 -c 'import os, time
 r, w = os.pipe()
 if os.fork() == 0:
@@ -3903,7 +3903,7 @@ os.read(r, 1)
 os.close(r)' </dev/null >/dev/null 2>&1
                     printf '%s\n' '{"method":"turn/completed","params":{"threadId":"codex-fixture-thread","turn":{"id":"turn-fixture","status":"failed","error":{"message":"fixture leaked guard descendant"}}}}'
                     continue ;;
-                *'"text":"fail"'*)"#,
+                *'"text":"fail"'*|*'\n\nfail"'*)"#,
     );
     let binary = gateway.dir.join("codex-fixture");
     fs::write(&binary, fixture).unwrap();
@@ -3994,7 +3994,7 @@ async fn task_shell_unverified_stop_self_heals_and_drains_queued_followup() {
     let mut gateway = Gateway::start_native();
     gateway.stop_native();
     let fixture = NATIVE_CODEX.replace(
-        r#"*'"text":"fail"'*)"#,
+        r#"*'"text":"fail"'*|*'\n\nfail"'*)"#,
         r#"*'leak-guard'*)
                     /usr/bin/python3 -c 'import os, time
 r, w = os.pipe()
@@ -4010,7 +4010,7 @@ os.read(r, 1)
 os.close(r)' </dev/null >/dev/null 2>&1
                     printf '%s\n' '{"method":"turn/completed","params":{"threadId":"codex-fixture-thread","turn":{"id":"turn-fixture","status":"failed","error":{"message":"fixture shell leaked guard descendant"}}}}'
                     continue ;;
-                *'"text":"fail"'*)"#,
+                *'"text":"fail"'*|*'\n\nfail"'*)"#,
     );
     let binary = gateway.dir.join("codex-fixture");
     fs::write(&binary, fixture).unwrap();
