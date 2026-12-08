@@ -10,6 +10,9 @@ All notable changes to MultiCC are documented in this file.
 - Render images and file attachments inside user messages on Web and Air with inline previews and a click-to-preview overlay, matching the Flutter app.
 - Show saved CLI references when deleting a provider route and clear those references when an eligible session is detached. Update the provider management experience in Web and Flutter.
 - Report the specific reason an Auto Provider selection was rejected when saving a provider route, instead of a generic invalid-selection error.
+- Expand the Auto Provider smart-switching pool to 100 routes, with the Web editor mirroring the server's truncation and rejection details.
+- Merge token usage split across stream events so providers like Kimi report accurate prompt and cache totals in native chat sessions.
+- Show a transient chat notice while a send waits for the previous turn's writer lock to release, instead of failing silently.
 - Show scheduled tasks and their paused state in Air on Web and Flutter, including tasks linked to existing schedules.
 - Prevent false file-deletion triggers when a directory scan is truncated, and improve cron handling for schedules near minute boundaries.
 - Restore tokenless loopback access and return HTTP 404 for unmatched routes in the Rust gateway. Improve session history writes, orchestration recovery, readiness reporting, and Feishu rich-text posts.
