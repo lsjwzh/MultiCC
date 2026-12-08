@@ -33,6 +33,19 @@ impl Runtime {
             transport: Transport::new().map_err(|e| e.to_string())?,
         })
     }
+
+    pub fn enabled_routes(&self) -> Vec<serde_json::Value> {
+        let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .list()
+            .get("routes")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|route| route["enabled"] == true)
+            .collect()
+    }
 }
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Route {

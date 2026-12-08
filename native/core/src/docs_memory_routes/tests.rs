@@ -489,3 +489,190 @@ fn is_inside_uses_the_platform_separator_boundary() {
     // string test itself only knows the separator boundary.
     assert!(is_inside("/store", "/store/../a"));
 }
+
+#[test]
+fn worktree_path_helpers_and_service_warning_respect_boundaries() {
+    assert_eq!(
+        worktree_session_id("/repo/.multicc-worktrees/task-abc"),
+        Some("task-abc".into())
+    );
+    assert_eq!(
+        worktree_session_id("/repo/.multicc-worktrees/task-abc/sub/dir"),
+        Some("task-abc".into())
+    );
+    assert_eq!(worktree_session_id("/repo"), None);
+    assert_eq!(worktree_session_id("/.multicc-worktrees/task-abc"), None);
+    assert_eq!(worktree_session_id("relative/.multicc-worktrees/task-abc"), None);
+    assert_eq!(worktree_session_id("/repo/.multicc-worktrees/.."), None);
+
+    assert!(is_worktree_path("/repo/.multicc-worktrees/task-abc"));
+    assert!(!is_worktree_path("/repo"));
+
+    assert!(path_within_worktree(
+        "/repo/.multicc-worktrees/task-1",
+        "/repo/.multicc-worktrees/task-1"
+    ));
+    assert!(path_within_worktree(
+        "/repo/.multicc-worktrees/task-1/tools/app/",
+        "/repo/.multicc-worktrees/task-1/"
+    ));
+    assert!(!path_within_worktree(
+        "/repo/.multicc-worktrees/task-10",
+        "/repo/.multicc-worktrees/task-1"
+    ));
+    assert!(!path_within_worktree(
+        "/repo",
+        "/repo/.multicc-worktrees/task-1"
+    ));
+
+    let wt_service = json!({
+        "kind": "service",
+        "title": "Demo",
+        "cwd": "/repo/.multicc-worktrees/task-1"
+    });
+    let warning = service_worktree_warning(&wt_service).expect("warning for worktree service");
+    assert!(warning.contains("/repo/.multicc-worktrees/task-1"));
+    assert!(warning.contains("/repo"));
+
+    let main_service = json!({
+        "kind": "service",
+        "title": "Demo",
+        "cwd": "/repo"
+    });
+    assert_eq!(service_worktree_warning(&main_service), None);
+
+    let wt_page = json!({
+        "kind": "page",
+        "title": "Doc",
+        "cwd": "/repo/.multicc-worktrees/task-1"
+    });
+    assert_eq!(service_worktree_warning(&wt_page), None);
+}
+
+#[test]
+fn find_blocking_service_guards_active_and_routed_worktree_services() {
+    let wt = "/repo/.multicc-worktrees/task-1";
+    let identity = |p: &str| p.to_owned();
+
+    // 1. Active status ("up") blocks hibernation.
+    let up_row = json!({
+        "id": "doc_1",
+        "kind": "service",
+        "title": "Pool",
+        "url": "http://127.0.0.1:8798/",
+        "port": 8798,
+        "cwd": "/repo/.multicc-worktrees/task-1/tools",
+        "status": "up"
+    });
+    let blocker = find_blocking_service(wt, &[up_row], &[], identity, |_| false, |_| false)
+        .expect("up service should block");
+    assert_eq!(blocker.id, "doc_1");
+    assert_eq!(blocker.reason, "status_active");
+
+    // 2. Service whose cwd moved to main repo does NOT block, even if sessionId matches.
+    let main_row = json!({
+        "id": "doc_2",
+        "kind": "service",
+        "title": "Pool Main",
+        "url": "/services/ip-copy-pool/",
+        "port": 8798,
+        "sessionId": "task-1",
+        "cwd": "/repo",
+        "status": "up"
+    });
+    assert_eq!(
+        find_blocking_service(wt, &[main_row], &[], identity, |_| true, |_| true),
+        None
+    );
+
+    // 3. Sibling worktree (task-10) does NOT block task-1.
+    let sibling_row = json!({
+        "id": "doc_3",
+        "kind": "service",
+        "title": "Sibling",
+        "port": 8799,
+        "cwd": "/repo/.multicc-worktrees/task-10",
+        "status": "up"
+    });
+    assert_eq!(
+        find_blocking_service(wt, &[sibling_row], &[], identity, |_| true, |_| true),
+        None
+    );
+
+    // 4. Stopped service with NO listening port, NO live PID, NO enabled route does NOT block.
+    let down_row = json!({
+        "id": "doc_4",
+        "kind": "service",
+        "title": "Stopped",
+        "url": "http://127.0.0.1:8798/",
+        "port": 8798,
+        "cwd": wt,
+        "status": "down"
+    });
+    let disabled_route = json!({
+        "name": "ip-copy-pool",
+        "target": "http://127.0.0.1:8798",
+        "enabled": false
+    });
+    assert_eq!(
+        find_blocking_service(
+            wt,
+            std::slice::from_ref(&down_row),
+            &[disabled_route],
+            identity,
+            |_| false,
+            |_| false
+        ),
+        None
+    );
+
+    // 5. Same stopped row blocks if listening port is live.
+    let port_blocker = find_blocking_service(
+        wt,
+        std::slice::from_ref(&down_row),
+        &[],
+        identity,
+        |port| port == 8798,
+        |_| false,
+    )
+    .expect("listening port should block");
+    assert_eq!(port_blocker.reason, "port_listening");
+
+    // 6. Same stopped row blocks if an enabled service route points to its port or /services/<name>.
+    let enabled_route = json!({
+        "name": "ip-copy-pool",
+        "target": "http://127.0.0.1:8798",
+        "enabled": true
+    });
+    let route_blocker = find_blocking_service(
+        wt,
+        std::slice::from_ref(&down_row),
+        &[enabled_route],
+        identity,
+        |_| false,
+        |_| false,
+    )
+    .expect("enabled route should block");
+    assert_eq!(route_blocker.reason, "service_route_enabled");
+
+    // 7. Live spawned PID blocks even if status is stale/down.
+    let pid_row = json!({
+        "id": "doc_5",
+        "kind": "service",
+        "title": "Spawned",
+        "cwd": wt,
+        "status": "down",
+        "pid": 4242,
+        "pidSource": "spawned"
+    });
+    let pid_blocker = find_blocking_service(
+        wt,
+        &[pid_row],
+        &[],
+        identity,
+        |_| false,
+        |pid| pid == 4242,
+    )
+    .expect("alive spawned pid should block");
+    assert_eq!(pid_blocker.reason, "process_alive");
+}

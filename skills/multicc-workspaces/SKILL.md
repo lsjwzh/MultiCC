@@ -20,4 +20,9 @@ description: MultiCC 工作区约定：worktree 会被休眠回收，被 .gitign
 
 worktree 里确需临时环境文件时，用 `ln -s` 指向主仓文件，或启动脚本临时 `cp`，用毕即删。
 
+## 长期后台服务约定
+
+- 临时开发预览可以先在 worktree 里启动服务，并按规则登记进 `/api/docs-registry`（MultiCC 休眠器会自动跳过仍有活跃登记服务或启用服务路由的 worktree，防止目录被抽空导致 404）。
+- 但对于**长期运行或经 `/services/<名称>/` 对外发布的服务**，一旦代码合入主仓，**必须从主仓根目录启动并把主仓路径登记为 `cwd`**，避免长期占用临时 worktree。若注册/更新 `service` 时 `cwd` 仍在 `.multicc-worktrees/` 下，`/api/docs-registry` 会返回 `warning` 提示。
+
 详见 [references/shared-files-rule.md](references/shared-files-rule.md)。

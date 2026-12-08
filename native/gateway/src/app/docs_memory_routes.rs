@@ -589,6 +589,30 @@ async fn standalone(
             return ReplyError::storage(error).response(ctx);
         }
     }
+    if route == Route::DocsStartPost {
+        let root = app.data_root.clone();
+        let entry_id = id.clone();
+        if let Ok(Some((sessions, cwd))) = tokio::task::spawn_blocking(move || {
+            registry::worktree_cwd_needing_restore(&root, &entry_id)
+        })
+        .await
+        {
+            for session_id in sessions {
+                match crate::app::air_routes::native::workspace::restore(app, &session_id).await {
+                    Ok(Some(_)) => {
+                        eprintln!(
+                            "[multicc/docs-registry] auto-thawed worktree {session_id} before starting service {id} ({cwd})"
+                        );
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(error) => eprintln!(
+                        "[multicc/docs-registry] could not auto-thaw worktree {session_id} for service {id}: {error}"
+                    ),
+                }
+            }
+        }
+    }
     let rel = query_rel(ctx);
     let dir = q_json(ctx, "dirId").filter(truthy).as_ref().map(js_string);
     let body = request_value(body);

@@ -32,7 +32,7 @@ description: multicc 自带「服务发布」技能。当你为用户做出并�
 
 在 MultiCC 里调用 MCP 工具 `wait_for_user_answer`（旧名 `request_user_input`），然后把同样的问题作为本轮最后一段回复并结束本轮：
 
-- question：`服务「<标题>」已在 127.0.0.1:<端口> 运行并登记。要不要通过 MultiCC 对外提供？发布后可在手机/外网通过 MultiCC 入口的 /services/<名称>/ 访问。`
+- question：`服务「<标题>」已在 127.0.0.1:<端口> 运行并登记。要不要通过 MultiCC 对外提供？发布后可在手机/外网通过 MultiCC 入口的 /services/<名称>/ 访问。`（若服务当前仍运行在临时任务 worktree 且改动尚未合入主仓，可在问题末尾顺带附一句：当前运行在临时任务 worktree 中，运行期间系统会暂停该 worktree 自动休眠，后续合入主仓后再切回主仓运行。）
 - options：
   1. `发布（访问需登录 MultiCC，推荐）`
   2. `发布为免密码公开访问（任何能访问 MultiCC 入口的人都能用）`
@@ -46,7 +46,14 @@ description: multicc 自带「服务发布」技能。当你为用户做出并�
 
 `<名称>` 只能是 1–48 位小写字母、数字、连字符，且以字母或数字开头（如 `sales-dashboard`）。从服务标题或项目目录名派生，先查 `GET /api/service-routes`，避免覆盖别人已有的同名路由（同名 PUT 会直接替换）。
 
-### 2. 确认服务能在子路径下工作（最常见的坑）
+### 2. 确认运行目录不在临时 worktree（避免依赖临时工作树）
+
+先检查该服务的运行目录和登记表里的 `cwd` 是否落在 `<主仓>/.multicc-worktrees/task-*`：
+
+- **如果代码已合入主仓**：停掉 worktree 里的进程，改从**主仓根目录**重新启动，并把主仓绝对路径 PATCH 回登记表的 `cwd`（避免长期服务绑定临时 worktree、阻止 worktree 休眠回收）。
+- **如果代码尚未合入主仓**：可先继续在 worktree 中运行并发布（MultiCC 休眠器会自动跳过仍有活跃登记服务或启用服务路由的 worktree，不会抽空目录）；待确认可用并合入主仓后，再切回主仓根目录启动并更新 `cwd`。
+
+### 3. 确认服务能在子路径下工作（最常见的坑）
 
 代理会把 `/services/<名称>/foo` 转成上游的 `/foo`，并带上请求头 `X-Forwarded-Prefix: /services/<名称>`。页面里如果用**根路径绝对地址**（`/assets/app.js`、`fetch('/api/x')`），浏览器会去请求 MultiCC 的 `/assets/...`，结果白屏或 404。按框架处理：
 
@@ -63,9 +70,9 @@ description: multicc 自带「服务发布」技能。当你为用户做出并�
 | Flask / Django | 用 `url_for`/`{% url %}` 生成链接，并开启信任 `X-Forwarded-Prefix`（Flask: `ProxyFix(app.wsgi_app, x_prefix=1)`） |
 | 自写前端 | 资源与接口一律用相对路径（`./app.js`、`fetch('api/x')`） |
 
-改了启动参数就重启服务，并把新的完整命令 PATCH 回登记表的 `startCmd`（见第 5 步），否则面板「一键启动」会用旧命令。
+改了启动参数就重启服务，并把新的完整命令 PATCH 回登记表的 `startCmd`（见第 6 步），否则面板「一键启动」会用旧命令。
 
-### 3. 创建服务路由
+### 4. 创建服务路由
 
 ```bash
 curl -s -X PUT "$MULTICC_BASE_URL/api/service-routes/<名称>" -H 'Content-Type: application/json' \
@@ -76,7 +83,7 @@ curl -s -X PUT "$MULTICC_BASE_URL/api/service-routes/<名称>" -H 'Content-Type:
 - 用户**明确选了免密码公开**时才用 `"access":"public","acknowledgePublicRisk":true`；没有 `acknowledgePublicRisk:true` 时服务端会拒绝 public。
 - 不要带 `Origin` 请求头（跨源写入会被 403 拒绝）。
 
-### 4. 验证
+### 5. 验证
 
 ```bash
 # 首页应为 200（或服务自身的 30x）；502 = 上游没起来或端口不对；404 = 路由名不对/未启用
@@ -84,9 +91,9 @@ curl -s -o /tmp/svc-index.html -w '%{http_code}\n' "$MULTICC_BASE_URL/services/<
 # 再从首页里挑一个 JS/CSS/接口地址，按 /services/<名称>/<相对地址> 请求一次，确认不是 404
 ```
 
-首页 200 但静态资源 404，几乎都是第 2 步的子路径问题，修好再交付。验证不通过时如实告诉用户卡在哪，不要说「已发布」。
+首页 200 但静态资源 404，几乎都是第 3 步的子路径问题，修好再交付。验证不通过时如实告诉用户卡在哪，不要说「已发布」。
 
-### 5. 把登记表条目指向发布后的地址
+### 6. 把登记表条目指向发布后的地址
 
 让「服务与文档」面板里的链接在手机/外网也能点开：找到该服务条目的 `id`，把 `url` 改成相对路径（`port` 不变，探活照常按端口进行）：
 
@@ -97,7 +104,7 @@ curl -s -X PATCH "$MULTICC_BASE_URL/api/docs-registry/<id>" -H 'Content-Type: ap
   -d '{"url":"/services/<名称>/","note":"已通过 MultiCC 服务路由发布（private）；上游 http://127.0.0.1:<端口>/"}'
 ```
 
-### 6. 交付给用户
+### 7. 交付给用户
 
 回复里给**相对链接**（和 artifact 一样，前端会按用户当前的 MultiCC 入口打开，内网/外网/手机通用）：
 

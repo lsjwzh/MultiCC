@@ -1,13 +1,20 @@
 use super::{creation, millis, session_run_state, shared, text, truth, App, Failure, Result};
-use crate::{app::directory_list, ws_chat_native::lifecycle};
+use crate::{
+    app::{directory_list, docs_memory_routes},
+    ws_chat_native::lifecycle,
+};
 use multicc_core::{
-    docs_memory_routes::WORKTREE_SUBDIR, js, orchestration_store, task_store::TaskStore,
+    docs_memory_routes::{find_blocking_service, WorktreeServiceBlocker, WORKTREE_SUBDIR},
+    js, orchestration_store, service_routes,
+    task_store::TaskStore,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    net::{Ipv4Addr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 const SESSION_FENCE: &str = "task-employee:session-fence";
@@ -149,6 +156,41 @@ fn canonical_workspace_path(raw: &str) -> String {
         resolved.push(part);
     }
     resolved.to_string_lossy().into_owned()
+}
+
+async fn active_worktree_service(app: &App, worktree: &Path) -> Option<WorktreeServiceBlocker> {
+    let root = app.data_root.clone();
+    let worktree = worktree.to_string_lossy().into_owned();
+    let cached_routes = app.services.get().map(|runtime| runtime.enabled_routes());
+    tokio::task::spawn_blocking(move || {
+        let entries = docs_memory_routes::load_docs_registry(&root).ok()?;
+        if entries.is_empty() {
+            return None;
+        }
+        let enabled_routes = cached_routes.unwrap_or_else(|| {
+            service_routes::Store::load(root.join("service-routes.json"))
+                .ok()
+                .and_then(|store| store.list().get("routes").and_then(Value::as_array).cloned())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|route| route["enabled"] == true)
+                .collect()
+        });
+        find_blocking_service(
+            &worktree,
+            &entries,
+            &enabled_routes,
+            canonical_workspace_path,
+            |port| {
+                let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+                TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
+            },
+            service_routes::process::is_managed_group_alive,
+        )
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 pub(super) fn reserve(
@@ -328,6 +370,25 @@ async fn maintain_paused(app: &App, record: Value, operation: Operation) -> Resu
         .map_err(pause_failure)?;
     if matches!(operation, Operation::Hibernate) {
         idle(app, session).await?;
+        if record["workspaceState"] != "hibernating" {
+            if let Some(blocker) = active_worktree_service(app, &path).await {
+                eprintln!(
+                    "[multicc/hibernation] skipping worktree {} (occupied by active service {} '{}' [{}])",
+                    path.display(),
+                    blocker.id,
+                    blocker.title,
+                    blocker.reason
+                );
+                return Err(Failure::new(
+                    409,
+                    "workspace_service_active",
+                    format!(
+                        "工作区正被运行中的服务「{}」占用，已跳过休眠",
+                        blocker.title
+                    ),
+                ));
+            }
+        }
     }
     let root = app.data_root.clone();
     let prior = record.clone();
