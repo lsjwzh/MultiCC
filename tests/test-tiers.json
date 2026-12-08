@@ -1878,6 +1878,15 @@
       "lane": "live"
     },
     {
+      "path": "tests/test-user-message-media.js",
+      "tier": "flow",
+      "lane": "deterministic",
+      "owner": "npm:test:security",
+      "entrypoints": [
+        "npm:test:security"
+      ]
+    },
+    {
       "path": "tests/test-vendored-assets.js",
       "tier": "flow",
       "lane": "deterministic",

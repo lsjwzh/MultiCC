@@ -29,12 +29,14 @@
       : String(fallback);
   }
 
+  function formatApi() {
+    return (root && root.MultiCCFormat)
+      || (typeof require === 'function' ? require('./format.js') : null);
+  }
+
   function formatBytes(bytes) {
-    const n = Number(bytes);
-    if (!Number.isFinite(n) || n < 0) return '';
-    if (n < 1024) return `${n} B`;
-    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+    const fmt = formatApi();
+    return fmt ? fmt.formatBytes(bytes) : '';
   }
 
   function resolveInlineUrl(item, opts) {
