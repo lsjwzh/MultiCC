@@ -94,6 +94,19 @@ fn group_exists(pid: i32) -> bool {
     !matches!(signal_group(pid, 0), Err(error) if error.raw_os_error() == Some(libc::ESRCH))
 }
 
+/// True when a `setsid`-spawned managed service process group is still alive.
+pub fn is_managed_group_alive(pid: i32) -> bool {
+    #[cfg(unix)]
+    {
+        pid > 1 && group_exists(pid)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn process_birth(pid: i32) -> Option<String> {
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
@@ -174,6 +187,25 @@ pub fn start(
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| Error::new(400, "no startCmd registered — cannot start"))?;
+    if let Some(cwd) = row["cwd"].as_str().filter(|cwd| !cwd.is_empty()) {
+        if !Path::new(cwd).is_dir() {
+            if crate::docs_memory_routes::is_worktree_path(cwd) {
+                let hint = match crate::docs_memory_routes::normalize_dir_text(cwd) {
+                    Some(main_dir) => {
+                        format!("；如代码已合入主仓，请将服务的 cwd 改为 {main_dir} 后重试")
+                    }
+                    None => "；如代码已合入主仓，请将服务的 cwd 改为主仓目录后重试".to_owned(),
+                };
+                return Err(Error::new(
+                    409,
+                    format!(
+                        "工作目录不存在（临时任务 worktree 已被回收且无法自动解冻）：{cwd}{hint}"
+                    ),
+                ));
+            }
+            return Err(Error::new(400, format!("工作目录不存在：{cwd}")));
+        }
+    }
     let spawn = || {
         match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => {}
@@ -314,4 +346,51 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |time| time.as_millis() as i64)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_reports_clear_error_for_missing_worktree_and_regular_cwd() {
+        let root = std::env::temp_dir().join(format!(
+            "multicc-process-cwd-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let missing_wt = root
+            .join("repo")
+            .join(".multicc-worktrees")
+            .join("task-dead");
+        let wt_row = json!({
+            "id": "doc_wt",
+            "kind": "service",
+            "startCmd": "echo ok",
+            "cwd": missing_wt.to_string_lossy(),
+        });
+        let err = start(&root, &wt_row, |_| Ok(())).unwrap_err();
+        assert_eq!(err.status, 409);
+        assert!(err.message.contains("worktree"), "{}", err.message);
+        assert!(
+            err.message.contains(&root.join("repo").to_string_lossy().to_string()),
+            "{}",
+            err.message
+        );
+
+        let missing_dir = root.join("does-not-exist");
+        let regular_row = json!({
+            "id": "doc_reg",
+            "kind": "service",
+            "startCmd": "echo ok",
+            "cwd": missing_dir.to_string_lossy(),
+        });
+        let err = start(&root, &regular_row, |_| Ok(())).unwrap_err();
+        assert_eq!(err.status, 400);
+        assert!(err.message.contains("工作目录不存在"), "{}", err.message);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

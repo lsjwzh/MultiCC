@@ -5,9 +5,9 @@ use futures_util::{stream, StreamExt};
 use multicc_core::artifact_retention::retained;
 use multicc_core::{
     docs_memory_routes::{
-        artifact_id_from_url, doc_id, iso_time, normalize_dir, sanitize_incoming, sort_views,
-        task_id_for, url_needs_host, valid_artifact_id, validate_entry, view, ResolvedUrl,
-        ViewFacts, MAX_ENTRIES,
+        artifact_id_from_url, doc_id, is_worktree_path, iso_time, normalize_dir, sanitize_incoming,
+        service_worktree_warning, sort_views, task_id_for, url_needs_host, valid_artifact_id,
+        validate_entry, view, worktree_session_id, ResolvedUrl, ViewFacts, MAX_ENTRIES,
     },
     js::{self, serde::truthy, JsString},
     service_routes::process,
@@ -273,9 +273,39 @@ fn view_entry(
         .ok_or_else(|| ReplyError::storage("entry view missing"))
 }
 
+pub(super) fn worktree_cwd_needing_restore(root: &Path, id: &str) -> Option<(Vec<String>, String)> {
+    let rows = load(root).ok()?;
+    let row = rows.into_iter().find(|row| row["id"] == id)?;
+    if row["kind"] != "service" {
+        return None;
+    }
+    let cwd = row["cwd"].as_str().filter(|s| !s.is_empty())?;
+    if !is_worktree_path(cwd) || Path::new(cwd).is_dir() {
+        return None;
+    }
+    let mut sessions = Vec::new();
+    if let Some(name) = worktree_session_id(cwd) {
+        sessions.push(name);
+    }
+    if let Some(sid) = row["sessionId"].as_str().filter(|s| !s.is_empty()) {
+        if !sessions.iter().any(|existing| existing == sid) {
+            sessions.push(sid.to_owned());
+        }
+    }
+    if sessions.is_empty() {
+        return None;
+    }
+    Some((sessions, cwd.to_owned()))
+}
+
 fn commit_view(app: &App, roots: &[PathBuf], rows: &[Value], entry: &Value, status: u16) -> Reply {
-    let view = view_entry(app, roots, rows, entry)?;
+    let mut view = view_entry(app, roots, rows, entry)?;
     save(&app.data_root, rows).map_err(ReplyError::storage)?;
+    if let Some(warning) = service_worktree_warning(entry) {
+        if let Some(object) = view.as_object_mut() {
+            object.insert("warning".into(), json!(warning));
+        }
+    }
     Ok((status, view))
 }
 

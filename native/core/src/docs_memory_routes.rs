@@ -735,5 +735,224 @@ pub fn trimmed_text(value: Option<&Value>) -> String {
     js_trim(&text).to_string()
 }
 
+fn split_normalized_path(path: &str) -> Option<Vec<&str>> {
+    let trimmed = js_trim(path);
+    if trimmed.is_empty() || !is_absolute(trimmed) {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts)
+}
+
+/// Extract the worktree directory/session name immediately after `.multicc-worktrees`,
+/// e.g. `/repo/.multicc-worktrees/task-abc/sub` -> `Some("task-abc")`.
+pub fn worktree_session_id(path: &str) -> Option<String> {
+    let parts = split_normalized_path(path)?;
+    let idx = parts.iter().position(|part| *part == WORKTREE_SUBDIR)?;
+    if idx == 0 {
+        return None;
+    }
+    let name = *parts.get(idx + 1)?;
+    if name.is_empty() || name == "." || name == ".." {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+/// True when `path` is an absolute path inside `<project>/.multicc-worktrees/<name>`.
+pub fn is_worktree_path(path: &str) -> bool {
+    worktree_session_id(path).is_some()
+}
+
+/// True when `candidate` equals `worktree` or is a subdirectory inside it.
+/// Boundary-safe: `/repo/.multicc-worktrees/task-10` does NOT match `task-1`.
+pub fn path_within_worktree(candidate: &str, worktree: &str) -> bool {
+    let (Some(cand_parts), Some(wt_parts)) = (
+        split_normalized_path(candidate),
+        split_normalized_path(worktree),
+    ) else {
+        return false;
+    };
+    if cand_parts.len() < wt_parts.len() {
+        return false;
+    }
+    if cfg!(windows) {
+        wt_parts
+            .iter()
+            .zip(cand_parts.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    } else {
+        wt_parts.iter().zip(cand_parts.iter()).all(|(a, b)| a == b)
+    }
+}
+
+/// Warning returned on `POST`/`PATCH /api/docs-registry` when a registered
+/// `service` uses a temporary task worktree as its `cwd`.
+pub fn service_worktree_warning(entry: &Value) -> Option<String> {
+    if entry.get("kind").and_then(Value::as_str) != Some("service") {
+        return None;
+    }
+    let cwd = entry.get("cwd").and_then(Value::as_str)?;
+    if !is_worktree_path(cwd) {
+        return None;
+    }
+    let suggestion = match normalize_dir_text(cwd) {
+        Some(main_dir) => format!(
+            "长期服务建议在改动合入主仓后将 cwd 改为 {main_dir} 并从主仓重启；运行期间系统会自动跳过该 worktree 休眠。"
+        ),
+        None => {
+            "长期服务建议在改动合入主仓后改用主仓根目录作为 cwd 并重启；运行期间系统会自动跳过该 worktree 休眠。"
+                .to_owned()
+        }
+    };
+    Some(format!("cwd 位于临时任务 worktree 中（{cwd}）；{suggestion}"))
+}
+
+/// Effective localhost port of a `docs-registry` service row (`port` field or `url` port).
+pub fn service_port(entry: &Value) -> Option<u16> {
+    entry
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|port| u16::try_from(port).ok())
+        .or_else(|| {
+            entry
+                .get("url")
+                .and_then(Value::as_str)
+                .and_then(|raw| url::Url::parse(raw).ok())
+                .and_then(|url| url.port())
+        })
+        .filter(|port| *port != 0)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
+/// True when an enabled `service-routes.json` route points to this service row,
+/// either by `/services/<name>` URL prefix or by matching localhost target port.
+pub fn service_route_matches(route: &Value, entry: &Value) -> bool {
+    if route.get("enabled") != Some(&Value::Bool(true)) {
+        return false;
+    }
+    if let (Some(route_name), Some(entry_url)) = (
+        route.get("name").and_then(Value::as_str),
+        entry.get("url").and_then(Value::as_str),
+    ) {
+        let path = entry_url.split(['?', '#']).next().unwrap_or(entry_url);
+        if !route_name.is_empty() && crate::service_routes::proxy_name(path) == Some(route_name) {
+            return true;
+        }
+    }
+    if let (Some(port), Some(target)) = (
+        service_port(entry),
+        route.get("target").and_then(Value::as_str),
+    ) {
+        if let Ok(parsed) = url::Url::parse(target) {
+            if parsed.host_str().is_some_and(is_loopback_host)
+                && parsed.port_or_known_default() == Some(port)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Active or published registered service occupying a worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeServiceBlocker {
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+    pub port: Option<u16>,
+    pub reason: &'static str,
+}
+
+/// Find the first registered service whose `cwd` resides inside `worktree` and
+/// is currently active (running status, live managed PID, listening port, or
+/// backed by an enabled `/services/<name>/` route).
+pub fn find_blocking_service<F, P, C>(
+    worktree: &str,
+    entries: &[Value],
+    enabled_routes: &[Value],
+    canonicalize: C,
+    is_port_listening: F,
+    is_pid_alive: P,
+) -> Option<WorktreeServiceBlocker>
+where
+    C: Fn(&str) -> String,
+    F: Fn(u16) -> bool,
+    P: Fn(i32) -> bool,
+{
+    let worktree_norm = canonicalize(worktree);
+    for entry in entries {
+        if entry.get("kind").and_then(Value::as_str) != Some("service") {
+            continue;
+        }
+        let Some(raw_cwd) = entry.get("cwd").and_then(Value::as_str) else {
+            continue;
+        };
+        if raw_cwd.is_empty() {
+            continue;
+        }
+        let cwd_norm = canonicalize(raw_cwd);
+        if !path_within_worktree(&cwd_norm, &worktree_norm)
+            && !path_within_worktree(raw_cwd, worktree)
+        {
+            continue;
+        }
+        let port = service_port(entry);
+        let status = entry.get("status").and_then(Value::as_str).unwrap_or("");
+        let spawned_alive = entry.get("pidSource").and_then(Value::as_str) == Some("spawned")
+            && entry
+                .get("pid")
+                .and_then(Value::as_u64)
+                .and_then(|pid| i32::try_from(pid).ok())
+                .filter(|pid| *pid > 1)
+                .is_some_and(&is_pid_alive);
+        let reason = if matches!(status, "up" | "starting") {
+            Some("status_active")
+        } else if spawned_alive {
+            Some("process_alive")
+        } else if port.is_some_and(&is_port_listening) {
+            Some("port_listening")
+        } else if enabled_routes
+            .iter()
+            .any(|route| service_route_matches(route, entry))
+        {
+            Some("service_route_enabled")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            let id = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let title = entry
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&id)
+                .to_owned();
+            return Some(WorktreeServiceBlocker {
+                id,
+                title,
+                cwd: raw_cwd.to_owned(),
+                port,
+                reason,
+            });
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests;
