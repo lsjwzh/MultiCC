@@ -9,6 +9,7 @@ All notable changes to MultiCC are documented in this file.
 - Preserve in-progress chat text when reconnecting to a task, and keep AGY turns active while their own subagents are still writing.
 - Show saved CLI references when deleting a provider route and clear those references when an eligible session is detached. Update the provider management experience in Web and Flutter.
 - Show scheduled tasks and their paused state in Air on Web and Flutter, including tasks linked to existing schedules.
+- Prevent false file-deletion triggers when a directory scan is truncated, and improve cron handling for schedules near minute boundaries.
 - Restore tokenless loopback access and return HTTP 404 for unmatched routes in the Rust gateway. Improve session history writes, orchestration recovery, readiness reporting, and Feishu rich-text posts.
 - Serve the Android APK as a single-stream download to prevent corrupt files from parallel range requests.
 - Upgrade Android and iOS to **2.50.17 (build 221)**.
