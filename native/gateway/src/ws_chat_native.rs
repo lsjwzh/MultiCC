@@ -882,7 +882,11 @@ where
         )
         .await;
         let mut frames = frames;
-        if state.active.is_none() && turn_runtime::pending_writer(&question.category).is_some() {
+        if should_report_unverified_writer_on_attach(
+            state.active.is_some(),
+            state.shell_worker,
+            &question.category,
+        ) {
             if let Some(frame) = wire(&error_frame(
                 "writer_stop_unverified",
                 "The prior turn still owns its writer",
@@ -4865,4 +4869,48 @@ async fn save_assistant(
     save_row(&mut state.stored, row.clone()).await?;
     host.publish(id, metadata(&row), false);
     Ok(())
+}
+
+/// Only warn a connecting client about an unverified writer fence when neither
+/// an active turn nor the task-shell pump owns the session. Task-shell turns
+/// clear `state.active` in `finish()` before `writer.stop()`/`park()` (which
+/// scans worktree revisions) and `completeNativeWriter` finish clearing
+/// `nativeWriter`, so `state.shell_worker == true` is a normal teardown window.
+fn should_report_unverified_writer_on_attach(
+    has_active: bool,
+    shell_worker: bool,
+    category: &V,
+) -> bool {
+    !has_active && !shell_worker && turn_runtime::pending_writer(category).is_some()
+}
+
+#[cfg(test)]
+mod attach_writer_fence_tests {
+    use super::*;
+
+    #[test]
+    fn suppresses_writer_fence_warning_while_shell_worker_is_tearing_down() {
+        let with_writer = value(json!({
+            "nativeWriter": {
+                "turnId": "turn_test_1",
+                "transport": "stopped"
+            }
+        }));
+        assert!(
+            !should_report_unverified_writer_on_attach(false, true, &with_writer),
+            "task-shell teardown owns nativeWriter until completeNativeWriter finishes"
+        );
+        assert!(
+            !should_report_unverified_writer_on_attach(true, false, &with_writer),
+            "active turn owns its writer"
+        );
+        assert!(
+            should_report_unverified_writer_on_attach(false, false, &with_writer),
+            "idle session with lingering nativeWriter still surfaces writer_stop_unverified"
+        );
+        let cleared = value(json!({ "nativeWriter": null }));
+        assert!(!should_report_unverified_writer_on_attach(
+            false, false, &cleared
+        ));
+    }
 }

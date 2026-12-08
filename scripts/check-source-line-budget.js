@@ -868,8 +868,9 @@ const REVIEWED_EXEMPTIONS = Object.freeze({
     // Provider 删除弹窗补齐保存的 CLI、虚拟成员、默认子代理及手动解绑提示。
     // +7 双语键（attachClickToPreview / attachPreview*）：输入框与消息列表附件预览弹窗文案，
     // 重跑 scripts/generate-i18n.js 实测 11366/741933。
-    maxLines: 11366,
-    maxBytes: 741933,
+    // +1 双语键（writerStopUnverifiedNotice）：上一轮写锁未释放提示文案，重跑实测 11368/742208。
+    maxLines: 11368,
+    maxBytes: 742208,
     reason: 'generated bilingual dictionary (scripts/generate-i18n.js) — data, not hand-written source',
   }),
 });

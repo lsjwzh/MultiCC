@@ -5036,6 +5036,7 @@
   "doctorTitle": "会话医生：让小 AI 自动分析本会话异常（按住 Shift 点击 = 允许它在 main 主仓内自动修复）",
   "doctorOffer": "🩺 诊断此异常",
   "doctorOfferTitle": "让会话医生自动分析这次异常（按住 Shift 点击 = 允许自动修复）",
+  "writerStopUnverifiedNotice": "上一轮写锁尚未释放（后台进程退出后会自动恢复）：{detail}",
   "doctorNoSession": "当前没有会话，无法诊断",
   "doctorStarted": "🩺 会话医生已开始（只读）…",
   "doctorStartedFix": "🩺 会话医生已开始（含自动修复）…",

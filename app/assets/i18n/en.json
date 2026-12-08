@@ -5035,6 +5035,7 @@
   "doctorTitle": "Session doctor: a small AI analyses this session's problem (Shift-click lets it auto-fix in the main checkout)",
   "doctorOffer": "🩺 Diagnose this error",
   "doctorOfferTitle": "Let the session doctor analyse this error (Shift-click allows auto-fix)",
+  "writerStopUnverifiedNotice": "Waiting for the prior turn to release its writer lock (recovers automatically once background processes exit): {detail}",
   "doctorNoSession": "No session, cannot diagnose",
   "doctorStarted": "🩺 Session doctor started (read-only)…",
   "doctorStartedFix": "🩺 Session doctor started (auto-fix enabled)…",

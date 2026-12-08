@@ -2932,3 +2932,39 @@ test('FIFO 自动接续广播 claimed/started 时补画用户气泡且不被队�
   const queueRenders = fixture.calls.filter(call => Array.isArray(call) && call[0] === 'queue');
   assert.deepEqual(queueRenders.at(-1)[1], [], 'dock excludes the started entry');
 });
+
+test('writer_stop_unverified 提示展示中文说明、去重，并在自愈/新轮开始后自动移除', () => {
+  const doctorCalls = [];
+  const fixture = controllerFixture({
+    addSystemMsg(text) {
+      const node = new FakeElement('div');
+      node.textContent = text;
+      fixture.messages.appendChild(node);
+      return node;
+    },
+    offerDoctor(node) { doctorCalls.push(node); },
+  });
+  const gen = fixture.controller.beginGeneration();
+  const fenceNodes = () => fixture.messages.children.filter(n => n.dataset?.writerFence === '1');
+  const fenceEvt = { type: 'error', code: 'writer_stop_unverified', error: 'The prior turn still owns its writer' };
+
+  fixture.controller.handleEvent(fenceEvt, gen);
+  assert.equal(fenceNodes().length, 1);
+  assert.ok(fenceNodes()[0].textContent.includes('上一轮写锁尚未释放') && fenceNodes()[0].textContent.includes('The prior turn still owns its writer'));
+  assert.equal(doctorCalls.length, 1);
+
+  fixture.controller.handleEvent(fenceEvt, gen);
+  assert.equal(fenceNodes().length, 1, 'duplicate writer_stop_unverified notices are deduped');
+
+  fixture.controller.handleEvent({ type: 'stream_end' }, gen);
+  assert.equal(fenceNodes().length, 0, 'stream_end removes healed writer_stop_unverified notice');
+
+  fixture.controller.handleEvent(fenceEvt, gen);
+  assert.equal(fenceNodes().length, 1);
+  fixture.controller.handleEvent({ type: 'stream_start' }, gen);
+  assert.equal(fenceNodes().length, 0, 'stream_start removes stale writer_stop_unverified notice');
+
+  fixture.controller.handleEvent({ type: 'error', code: 'chat_provider_error', error: 'upstream 500' }, gen);
+  fixture.controller.handleEvent({ type: 'stream_end' }, gen);
+  assert.equal(fixture.messages.children.filter(n => n.textContent === 'Error: upstream 500').length, 1);
+});
