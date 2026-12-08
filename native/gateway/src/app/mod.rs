@@ -1217,24 +1217,20 @@ fn options(ctx: &RequestCtx, allow: &str) -> Response<Body> {
     )
 }
 
-/// `--no-node` with no local authentication runtime: the honest shape of "this
-/// route needs an auth runtime and this front door has none" (no Node child and
-/// no usable `ACCESS_TOKEN` in `.env`). Same status, content type, `Connection`
-/// and `code` as the forwarded-route refusal in `crate::forward`, but the
-/// `error` names the missing state instead of pretending the request would have
-/// gone to Node. No Express headers or log line: nothing ran, exactly like the
-/// fallback refusal.
-const AUTH_RUNTIME_ABSENT_BODY: &str = concat!(
-    r#"{"error":"Authentication state is held by the Node runtime, which this front door was started without (--no-node).","#,
-    r#""code":"node_runtime_absent"}"#
+/// Standalone mode when a configured `ACCESS_TOKEN` failed validation so no
+/// local authentication runtime was installed. Auth-gated routes fail closed
+/// with 503 instead of silently degrading to tokenless access.
+pub(crate) const AUTH_RUNTIME_UNAVAILABLE_BODY: &str = concat!(
+    r#"{"error":"Authentication runtime is unavailable because ACCESS_TOKEN failed validation.","#,
+    r#""code":"auth_runtime_unavailable"}"#
 );
 
-fn auth_runtime_absent() -> Response<Body> {
+pub(crate) fn auth_runtime_unavailable() -> Response<Body> {
     Response::builder()
         .status(503)
         .header("Content-Type", "application/json")
         .header("Connection", "close")
-        .body(Body::from(AUTH_RUNTIME_ABSENT_BODY))
+        .body(Body::from(AUTH_RUNTIME_UNAVAILABLE_BODY))
         .expect("static response parts")
 }
 
@@ -1326,7 +1322,7 @@ pub async fn handle(
                 return server_core::handle_public_probe(&app, route, &ctx, &peer);
             }
         }
-        return auth_runtime_absent();
+        return auth_runtime_unavailable();
     }
     let snapshot = match app.auth.snapshot().await {
         Ok(snapshot) => snapshot,

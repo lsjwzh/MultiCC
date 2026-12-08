@@ -96,8 +96,18 @@ impl Bridge {
     }
 
     /// Initialize the standalone owners before accepting requests.
-    /// The vault is also available to the separate turn capability owner when
-    /// public HTTP authentication has no usable access token.
+    ///
+    /// When `ACCESS_TOKEN` is absent or empty, installs a local [`AuthRuntime`]
+    /// with an empty secret so loopback clients (`127.0.0.1`/`::1`) work in
+    /// tokenless mode while non-local requests are rejected by `http_gate`
+    /// (`403 AUTH_REQUIRED` / `302 /login`), matching the historical Node
+    /// contract. When `ACCESS_TOKEN` is present but invalid (e.g. exceeds the
+    /// control frame limit), leaves the runtime uninstalled so auth-gated
+    /// routes fail closed with 503 `auth_runtime_unavailable`.
+    ///
+    /// Returns `Ok(true)` when a non-empty token is configured, `Ok(false)` for
+    /// tokenless loopback-only mode, and `Err(...)` when a supplied token
+    /// failed validation.
     pub fn initialize_native(
         &self,
         data_root: &Path,
@@ -107,17 +117,17 @@ impl Bridge {
         let valid = secret
             .as_deref()
             .map_or(Ok(()), AuthRuntime::validate_secret);
-        let runtime = secret
-            .filter(|_| valid.is_ok())
-            .map(|secret| Arc::new(Mutex::new(AuthRuntime::new(secret))));
-        let has_authentication = runtime.is_some();
+        let has_token = secret.is_some() && valid.is_ok();
+        let runtime = valid
+            .is_ok()
+            .then(|| Arc::new(Mutex::new(AuthRuntime::new(secret.unwrap_or_default()))));
         self.local
             .set(LocalOwner {
                 runtime: Mutex::new(runtime),
                 vault: Some(Arc::new(FileVault::new(data_root))),
             })
             .map_err(|_| "local authentication and vault owners are already installed")?;
-        valid.map(|()| has_authentication)
+        valid.map(|()| has_token)
     }
 
     pub fn local_runtime(&self) -> Option<Arc<Mutex<AuthRuntime>>> {
@@ -463,6 +473,28 @@ mod tests {
         // No owner: the request still goes to the (absent) Node stream and
         // fails instead of being answered by a default credential.
         assert!(bridge.snapshot().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn initialize_native_installs_loopback_mode_without_token_and_fails_closed_on_oversized()
+    {
+        let temp = std::env::temp_dir().join(format!(
+            "multicc-auth-control-native-{}",
+            std::process::id()
+        ));
+        let tokenless = Bridge::default();
+        assert_eq!(tokenless.initialize_native(&temp, None), Ok(false));
+        assert!(tokenless.has_local());
+        let snap = tokenless.snapshot().await.unwrap();
+        assert!(snap.secret.is_empty());
+        assert!(!snap.shutting_down);
+
+        let oversized = Bridge::default();
+        assert!(oversized
+            .initialize_native(&temp, Some("x".repeat(wire::MAX_FRAME)))
+            .is_err());
+        assert!(!oversized.has_local());
+        assert!(oversized.snapshot().await.is_err());
     }
 
     #[tokio::test]

@@ -27,16 +27,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const GATEWAY_BIN: &str = env!("CARGO_BIN_EXE_multicc-gateway");
 
-const NODE_ABSENT_BODY: &str = concat!(
-    r#"{"error":"This route is served by the Node runtime, which this front door was started without (--no-node).","#,
-    r#""code":"node_runtime_absent"}"#
-);
-/// A claimed route still needs the authentication snapshot, and that state is
-/// held by the Node child; the refusal says so instead of pretending the
-/// request would have been forwarded.
-const AUTH_ABSENT_BODY: &str = concat!(
-    r#"{"error":"Authentication state is held by the Node runtime, which this front door was started without (--no-node).","#,
-    r#""code":"node_runtime_absent"}"#
+const NOT_FOUND_BODY: &str = r#"{"error":"Not found","code":"not_found"}"#;
+/// When an explicit `ACCESS_TOKEN` fails validation, auth-gated routes fail
+/// closed with 503 `auth_runtime_unavailable`.
+const AUTH_UNAVAILABLE_BODY: &str = concat!(
+    r#"{"error":"Authentication runtime is unavailable because ACCESS_TOKEN failed validation.","#,
+    r#""code":"auth_runtime_unavailable"}"#
 );
 
 fn unique(tag: &str) -> PathBuf {
@@ -272,28 +268,23 @@ impl Response {
     }
 }
 
-fn assert_node_absent(response: &Response, what: &str) {
-    assert_eq!(response.status, 503, "{what}: {}", response.text());
+fn assert_not_found(response: &Response, what: &str) {
+    assert_eq!(response.status, 404, "{what}: {}", response.text());
     assert_eq!(
         response.header("content-type").as_deref(),
-        Some("application/json"),
+        Some("application/json; charset=utf-8"),
         "{what}: content type"
     );
-    assert_eq!(
-        response.header("connection").as_deref(),
-        Some("close"),
-        "{what}: the client connection must be closed and not reused"
-    );
-    assert_eq!(response.text(), NODE_ABSENT_BODY, "{what}: body");
+    assert_eq!(response.text(), NOT_FOUND_BODY, "{what}: body");
 }
 
 #[test]
-fn a_no_node_front_door_serves_rust_routes_and_fails_node_routes_closed() {
+fn a_no_node_front_door_serves_rust_routes_and_answers_404_for_unknown_paths() {
     let gateway = Gateway::start("serve");
     let log = gateway.log();
     assert!(
         log.contains(
-            "node runtime disabled (--no-node): routes not owned by Rust answer 503 node_runtime_absent"
+            "node runtime disabled (--no-node): pure-Rust mode active; unmatched routes answer 404"
         ),
         "missing the documented log line:\n{log}"
     );
@@ -310,15 +301,34 @@ fn a_no_node_front_door_serves_rust_routes_and_fails_node_routes_closed() {
         "multicc-gateway: answered by the rust front door\n"
     );
 
-    // Ordinary HTTP that the router would forward to Node.
-    assert_node_absent(&gateway.get("/api/not-owned-by-rust"), "http fallback");
+    // Unmatched HTTP route returns standard 404 Not Found.
+    assert_not_found(&gateway.get("/api/not-owned-by-rust"), "http fallback");
 
-    // The same request as a WebSocket upgrade: still refused immediately.
+    // 404 preserves HTTP/1.1 Keep-Alive: a second request succeeds on the same socket.
+    let keepalive = gateway.request(
+        "GET /api/not-owned-by-rust HTTP/1.1\r\nHost: test\r\n\r\n\
+         GET /__gateway_test/native HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(keepalive.status, 404);
+    let second_raw = String::from_utf8_lossy(&keepalive.body);
+    assert!(
+        second_raw.contains("HTTP/1.1 200 OK")
+            && second_raw.contains("multicc-gateway: answered by the rust front door"),
+        "404 must keep connection alive for pipelined/keep-alive request: {second_raw}"
+    );
+
+    // Unmatched HEAD returns 404 with empty body.
+    let head = gateway
+        .request("HEAD /api/not-owned-by-rust HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
+    assert_eq!(head.status, 404, "{}", head.text());
+    assert!(head.body.is_empty(), "HEAD 404 must have empty body");
+
+    // Unmatched WebSocket upgrade also returns 404 Not Found.
     let upgrade = gateway.request(
-        "GET /ws/meta HTTP/1.1\r\nHost: test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+        "GET /ws/not-owned-by-rust HTTP/1.1\r\nHost: test\r\nConnection: Upgrade, close\r\nUpgrade: websocket\r\n\
          Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
     );
-    assert_node_absent(&upgrade, "websocket upgrade");
+    assert_not_found(&upgrade, "unmatched websocket upgrade");
 
     // Nothing was ever spawned, so the process is still alive.
     assert!(!log.contains("cannot start"));
@@ -335,24 +345,30 @@ fn refusal_limit() -> Duration {
     }
 }
 
-/// The machines bridge is terminated by the front door, but redeeming its
-/// one-use ticket still needs an authentication owner. With neither a Node
-/// child nor a local token the refusal must stay the immediate HTTP 503, not
-/// an accepted upgrade that only fails once the control wire times out.
+/// When an oversized `ACCESS_TOKEN` fails validation, the machines bridge has
+/// no authentication runtime and fails closed at once with HTTP 503.
 #[test]
 #[cfg_attr(
     windows,
     ignore = "known Windows defect: without an authentication owner the refusal takes ~3s on Windows (3.01s measured), i.e. it waits for the control-wire timeout"
 )]
 fn the_machines_ws_bridge_fails_closed_without_an_authentication_owner() {
-    let gateway = Gateway::start("ws-machines");
+    let dir = unique("ws-machines-bad-token");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(".env"),
+        format!("ACCESS_TOKEN={}\n", "x".repeat(70_000)),
+    )
+    .unwrap();
+    let gateway = Gateway::spawn_in(dir, false);
     let started = Instant::now();
     let upgrade = gateway.request(
         "GET /ws/machines/m1?ticket=nope HTTP/1.1\r\nHost: test\r\nConnection: Upgrade\r\n\
          Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
     );
-    assert_node_absent(&upgrade, "machines websocket upgrade");
+    assert_eq!(upgrade.status, 503, "{}", upgrade.text());
+    assert_eq!(upgrade.text(), AUTH_UNAVAILABLE_BODY);
     assert!(
         started.elapsed() < refusal_limit(),
         "the refusal must not wait for a control-wire timeout: {:?}",
@@ -365,11 +381,33 @@ fn the_machines_ws_bridge_fails_closed_without_an_authentication_owner() {
     windows,
     ignore = "known Windows defect: without a local token the refusal takes ~3s (2.94s measured), i.e. it does wait for the control-stream timeout; tracked for a gateway fix, not a test tolerance"
 )]
-fn a_claimed_route_that_needs_the_node_auth_runtime_fails_closed_at_once() {
-    let gateway = Gateway::start("auth-runtime");
-    // A real native claim (`app::claim`) that runs after the auth snapshot.
+fn tokenless_standalone_allows_loopback_and_rejects_non_local_requests() {
+    let gateway = Gateway::start("auth-loopback");
+    // Without ACCESS_TOKEN, loopback requests (`Host: localhost`) work locally.
+    let local_ok = gateway
+        .request("GET /api/claude/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert_eq!(local_ok.status, 200, "{}", local_ok.text());
+
+    // Non-local Host (`Host: test`) is rejected with 403 AUTH_REQUIRED.
+    let non_local = gateway.get("/api/claude/models");
+    assert_eq!(non_local.status, 403, "{}", non_local.text());
+    assert!(
+        non_local.text().contains("\"AUTH_REQUIRED\""),
+        "expected AUTH_REQUIRED for non-local tokenless request: {}",
+        non_local.text()
+    );
+
+    // Oversized ACCESS_TOKEN still fails closed with 503 auth_runtime_unavailable.
+    let dir = unique("auth-invalid-token");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(".env"),
+        format!("ACCESS_TOKEN={}\n", "x".repeat(70_000)),
+    )
+    .unwrap();
+    let broken = Gateway::spawn_in(dir, false);
     let started = Instant::now();
-    let response = gateway.get("/api/claude/models");
+    let response = broken.get("/api/claude/models");
     let elapsed = started.elapsed();
     assert_eq!(response.status, 503, "{}", response.text());
     assert_eq!(
@@ -384,13 +422,10 @@ fn a_claimed_route_that_needs_the_node_auth_runtime_fails_closed_at_once() {
     );
     assert_eq!(
         response.text(),
-        AUTH_ABSENT_BODY,
+        AUTH_UNAVAILABLE_BODY,
         "auth-runtime refusal: body"
     );
     assert!(
-        // Same load tolerance as the host-port refusal below: 2s still proves
-        // the refusal did not wait for the 3s control-stream timeout, while a
-        // parallel full-suite run can starve this process past 1s.
         elapsed < refusal_limit(),
         "the auth-runtime refusal took {elapsed:?}; it must not wait for the 3s control-stream timeout"
     );

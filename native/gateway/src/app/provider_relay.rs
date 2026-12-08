@@ -169,7 +169,7 @@ pub(crate) async fn admission_for_app(
         return admission(ctx, peer, host).await;
     }
     if !app.auth.has_local() {
-        return Err(Box::new(super::auth_runtime_absent()));
+        return Err(Box::new(super::auth_runtime_unavailable()));
     }
     admission_native(app, ctx, peer).await
 }
@@ -1099,11 +1099,11 @@ pub async fn handle_inference(
         }
     } else {
         if !app.auth.has_local() {
-            return super::auth_runtime_absent();
+            return super::auth_runtime_unavailable();
         }
         let snapshot = match app.auth.snapshot().await {
             Ok(s) => s,
-            Err(_) => return super::auth_runtime_absent(),
+            Err(_) => return super::auth_runtime_unavailable(),
         };
         if snapshot.shutting_down {
             return express::json(

@@ -25,14 +25,12 @@ use serde_json::Value;
 
 const GATEWAY_BIN: &str = env!("CARGO_BIN_EXE_multicc-gateway");
 
-const NODE_ABSENT_BODY: &str = concat!(
-    r#"{"error":"This route is served by the Node runtime, which this front door was started without (--no-node).","#,
-    r#""code":"node_runtime_absent"}"#
-);
-/// No Node child and no usable local token: the snapshot has no owner.
-const AUTH_ABSENT_BODY: &str = concat!(
-    r#"{"error":"Authentication state is held by the Node runtime, which this front door was started without (--no-node).","#,
-    r#""code":"node_runtime_absent"}"#
+const NOT_FOUND_BODY: &str = r#"{"error":"Not found","code":"not_found"}"#;
+/// Oversized/invalid token: local auth runtime is not installed so auth-gated
+/// routes fail closed with 503 `auth_runtime_unavailable`.
+const AUTH_UNAVAILABLE_BODY: &str = concat!(
+    r#"{"error":"Authentication runtime is unavailable because ACCESS_TOKEN failed validation.","#,
+    r#""code":"auth_runtime_unavailable"}"#
 );
 const TOKEN: &str = "local-secret-123";
 
@@ -97,9 +95,9 @@ fn rust_ws_probe_is_not_registered_without_the_test_flag() {
         Some("ACCESS_TOKEN=local-secret-123\n"),
         &[("MULTICC_GATEWAY_TEST_ROUTES", "0")],
     );
-    let response = gateway.request("GET /__gateway_test/ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
-    assert_eq!(response.status, 503);
-    assert_eq!(response.text(), NODE_ABSENT_BODY);
+    let response = gateway.request("GET /__gateway_test/ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade, close\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    assert_eq!(response.status, 404);
+    assert_eq!(response.text(), NOT_FOUND_BODY);
 }
 
 fn unique(tag: &str) -> PathBuf {
@@ -354,9 +352,9 @@ impl Response {
     }
 }
 
-fn assert_node_absent(response: &Response, what: &str) {
-    assert_eq!(response.status, 503, "{what}: {}", response.text());
-    assert_eq!(response.text(), NODE_ABSENT_BODY, "{what}: body");
+fn assert_not_found(response: &Response, what: &str) {
+    assert_eq!(response.status, 404, "{what}: {}", response.text());
+    assert_eq!(response.text(), NOT_FOUND_BODY, "{what}: body");
 }
 
 fn assert_auth_required(response: &Response, what: &str) {
@@ -454,10 +452,10 @@ fn a_local_access_token_answers_the_same_auth_shapes_as_node() {
     ));
     assert_auth_required(&denied_ticket, "ws-ticket without credential");
 
-    // (e) The fail-closed shapes for everything that still needs Node.
-    assert_node_absent(
+    // (e) Unmatched paths return 404 Not Found; dead host-port probe still fails fast.
+    assert_not_found(
         &gateway.get("/api/not-owned-by-rust", &[]),
-        "forwarded route",
+        "unmatched route",
     );
     let host_port = gateway.get("/__gateway_test/host-port", &[]);
     assert_eq!(host_port.status, 503, "{}", host_port.text());
@@ -552,13 +550,16 @@ fn the_public_health_probes_answer_without_a_node_child() {
     assert_eq!(head.status, 200);
     assert!(head.body.is_empty(), "{:?}", head.text());
 
-    // Protected routes require an authentication owner before reading state.
+    // Non-local requests without ACCESS_TOKEN are rejected by http_gate
+    // (302 /login for browser GET /metrics, 403 AUTH_REQUIRED for /api/*).
     let metrics = gateway.get("/metrics", &[]);
-    assert_eq!(metrics.status, 503, "{}", metrics.text());
-    assert_eq!(metrics.text(), AUTH_ABSENT_BODY);
+    assert_eq!(metrics.status, 302, "{}", metrics.text());
+    assert!(metrics
+        .header("location")
+        .unwrap_or_default()
+        .starts_with("/login"));
     let operation = gateway.get("/api/repo-operations/op-1", &[]);
-    assert_eq!(operation.status, 503, "{}", operation.text());
-    assert_eq!(operation.text(), AUTH_ABSENT_BODY);
+    assert_auth_required(&operation, "non-local api route without token");
     assert!(!gateway.log().contains("panicked"), "{}", gateway.log());
 }
 
@@ -611,18 +612,22 @@ fn the_health_probes_stay_public_with_a_local_auth_runtime() {
 }
 
 #[test]
-fn a_missing_access_token_keeps_the_original_refusal() {
+fn a_missing_access_token_runs_in_loopback_only_mode() {
     let gateway = Gateway::start("no-token", None, &[]);
-    let response = gateway.get("/api/claude/models", &[]);
-    assert_eq!(response.status, 503, "{}", response.text());
-    assert_eq!(
-        response.text(),
-        AUTH_ABSENT_BODY,
-        "the missing-token refusal must not change"
-    );
+    // Non-local Host (`Host: test`) is rejected with 403 AUTH_REQUIRED.
+    let non_local = gateway.get("/api/claude/models", &[]);
+    assert_auth_required(&non_local, "non-local without token");
+
+    // Loopback Host (`Host: localhost`) is allowed in tokenless local mode.
+    let local = gateway
+        .request("GET /api/claude/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert_eq!(local.status, 200, "{}", local.text());
+
     let log = gateway.log();
     assert!(
-        log.contains("no ACCESS_TOKEN for the local authentication runtime"),
+        log.contains(
+            "no ACCESS_TOKEN configured: authentication runtime owned locally in loopback-only mode"
+        ),
         "missing the diagnostic line:\n{log}"
     );
     assert!(
@@ -645,7 +650,7 @@ fn an_unrepresentable_access_token_fails_closed() {
     );
     let response = gateway.get("/api/claude/models", &[]);
     assert_eq!(response.status, 503, "{}", response.text());
-    assert_eq!(response.text(), AUTH_ABSENT_BODY);
+    assert_eq!(response.text(), AUTH_UNAVAILABLE_BODY);
     let log = gateway.log();
     assert!(
         log.contains("cannot install the local authentication runtime"),

@@ -51,12 +51,8 @@ pub const HOST_PORT_TEST_ROUTE: &str = "/__gateway_test/host-port";
 const HOST_PORT_TEST_BODY: &str =
     r#"{"error":"host port unavailable","code":"rust_backend_unavailable"}"#;
 
-/// docs/gateway.md §8.1: the answer for every request the Rust front door does
-/// not own when it was started with `--no-node`. No retry window is entered.
-const NODE_ABSENT_BODY: &str = concat!(
-    r#"{"error":"This route is served by the Node runtime, which this front door was started without (--no-node).","#,
-    r#""code":"node_runtime_absent"}"#
-);
+/// Standard 404 answer for unmatched routes in pure-Rust standalone mode.
+const NOT_FOUND_BODY: &str = r#"{"error":"Not found","code":"not_found"}"#;
 
 /// Why a forwarded request could not reach Node.
 enum ForwardError {
@@ -296,7 +292,7 @@ async fn dispatch(
         // Node-dependent route answers — not a 101 followed by a close frame
         // once the control wire times out.
         if upstream.node_absent() && !app.auth.has_local() {
-            return forward(upstream, request, None).await;
+            return crate::app::auth_runtime_unavailable();
         }
         return crate::ws_machines::handle_for_peer(app, upstream.addresses().0.ip(), request)
             .await;
@@ -383,7 +379,7 @@ async fn dispatch(
         // there is nobody who can redeem the ticket, so keep the immediate
         // `node_runtime_absent` answer instead of a 101 followed by a close.
         if upstream.node_absent() && !app.auth.has_local() {
-            return forward(upstream, request, None).await;
+            return crate::app::auth_runtime_unavailable();
         }
         let Some(screen) = app.remote_ws.get().cloned() else {
             // Unreachable in production: `daemon::serve` installs the bridge
@@ -592,7 +588,7 @@ pub(crate) async fn forward(
     // ordinary HTTP and WebSocket upgrades alike: the upgrade request is a
     // request like any other up to the point where Node would answer 101.
     if upstream.node_absent() {
-        return node_runtime_absent();
+        return not_found_response(request.method() == hyper::Method::HEAD);
     }
     // Taken before the request is forwarded: the upgrade belongs to the client
     // connection, not to Node's request extensions.
@@ -648,16 +644,20 @@ pub(crate) async fn forward(
     response.map(Body::new)
 }
 
-/// §8.1: the synthetic answer for a request the front door would have
-/// forwarded to Node, when it runs `--no-node`. `Connection: close` tears the
-/// client connection down afterwards, exactly like the 503 upstream answer.
-fn node_runtime_absent() -> Response<Body> {
+/// Standard 404 Not Found response for unmatched routes in pure-Rust mode.
+/// Preserves HTTP/1.1 Keep-Alive (no forced `Connection: close`).
+fn not_found_response(is_head: bool) -> Response<Body> {
+    let body = if is_head {
+        Body::empty()
+    } else {
+        Body::from(NOT_FOUND_BODY)
+    };
     Response::builder()
-        .status(StatusCode::SERVICE_UNAVAILABLE)
-        .header("content-type", "application/json")
-        .header("connection", "close")
-        .body(Body::from(NODE_ABSENT_BODY))
-        .expect("static node-absent response")
+        .status(StatusCode::NOT_FOUND)
+        .header("content-type", "application/json; charset=utf-8")
+        .header("content-length", NOT_FOUND_BODY.len().to_string())
+        .body(body)
+        .expect("static not-found response")
 }
 
 /// Fail-closed answer for a `/ws/remote-screen` upgrade when the daemon did not

@@ -116,9 +116,9 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         }
     ));
     if !options.node_enabled() {
-        // docs/gateway.md §8.1: the exact wording the no-node smoke test and
-        // operators look for.
-        log("node runtime disabled (--no-node): routes not owned by Rust answer 503 node_runtime_absent");
+        log(
+            "node runtime disabled (--no-node): pure-Rust mode active; unmatched routes answer 404",
+        );
     }
 
     let upstream_wait = upstream_wait();
@@ -133,12 +133,11 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         })
         .await;
     }
-    // §8.1: `--no-node` has no child to own the access token, shutdown flag,
-    // revision or WS-ticket table, so this process owns them itself. A missing
-    // or unrepresentable token installs nothing: the auth-gated routes keep
-    // their 503 `node_runtime_absent` answer instead of accepting a default
-    // credential. `--node` never installs a local owner, so Node stays the one
-    // owner.
+    // Standalone pure-Rust mode owns the access token, shutdown flag, revision
+    // and WS-ticket table locally. Without ACCESS_TOKEN the runtime runs in
+    // tokenless loopback-only mode (non-local peers are rejected by http_gate).
+    // An unrepresentable token installs no runtime so auth-gated routes fail
+    // closed with 503 `auth_runtime_unavailable`.
     if options.node_enabled() {
         debug_assert!(
             !app.auth.has_local(),
@@ -149,10 +148,10 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         match app.auth.initialize_native(&app.data_root, std::env::var("ACCESS_TOKEN").ok()) {
             Ok(true) => log("authentication runtime owned locally (--no-node)"),
             Ok(false) => log(
-                "no ACCESS_TOKEN for the local authentication runtime: auth-gated routes answer 503 node_runtime_absent",
+                "no ACCESS_TOKEN configured: authentication runtime owned locally in loopback-only mode",
             ),
             Err(error) => log(&format!(
-                "cannot install the local authentication runtime: {error}; auth-gated routes answer 503 node_runtime_absent"
+                "cannot install the local authentication runtime: {error}; auth-gated routes answer 503 auth_runtime_unavailable"
             )),
         }
     }

@@ -108,15 +108,7 @@ pub async fn handle_standalone_request(
     let peer = client.ip().to_string();
 
     if !app.node_enabled && !app.auth.has_local() {
-        return Response::builder()
-            .status(503)
-            .header("Content-Type", "application/json")
-            .header("Connection", "close")
-            .body(Body::from(concat!(
-                r#"{"error":"Authentication state is held by the Node runtime, which this front door was started without (--no-node).","#,
-                r#""code":"node_runtime_absent"}"#
-            )))
-            .expect("static auth absent response");
+        return super::super::auth_runtime_unavailable();
     }
 
     let snapshot = match app.auth.snapshot().await {

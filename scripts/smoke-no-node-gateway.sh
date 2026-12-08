@@ -109,20 +109,13 @@ grep -q 'multicc-gateway: answered by the rust front door' "$tmp/body" \
     || fail "Rust-owned route body was not the Rust answer"
 
 status=$(http /api/not-owned-by-rust)
-[ "$status" = 503 ] || fail "Node-owned route answered $status, expected 503"
-grep -q 'node_runtime_absent' "$tmp/body" \
-    || fail "Node-owned route body is not node_runtime_absent"
-grep -q 'started without (--no-node)' "$tmp/body" \
-    || fail "Node-owned route body is not the documented text"
+[ "$status" = 404 ] || fail "unmatched route answered $status, expected 404"
+grep -q '"code":"not_found"' "$tmp/body" \
+    || fail "unmatched route body is not not_found"
 
-# A real native claim still needs the authentication snapshot, and that state
-# is held by the Node child, so it refuses with the same code but its own text.
+# Without ACCESS_TOKEN, loopback requests succeed in tokenless local mode.
 status=$(http /api/claude/models)
-[ "$status" = 503 ] || fail "claimed auth route answered $status, expected 503"
-grep -q 'node_runtime_absent' "$tmp/body" \
-    || fail "claimed auth route body is not node_runtime_absent"
-grep -q 'Authentication state is held by the Node runtime' "$tmp/body" \
-    || fail "claimed auth route body does not name the missing auth state"
+[ "$status" = 200 ] || fail "loopback auth route answered $status, expected 200"
 
 # The two public server-core probes need neither Node nor a token: with no
 # child the front door is the service whose liveness/readiness is probed.
@@ -137,12 +130,11 @@ status=$(http /readyz)
 grep -q '"status":"ready"' "$tmp/body" \
     || fail "/readyz body is not the ready shape"
 
-# This smoke starts without a token. Reading gateway metrics requires a
-# configured authentication runtime.
+# Loopback metrics read works without ACCESS_TOKEN in tokenless local mode.
 status=$(http /metrics)
-[ "$status" = 503 ] || fail "/metrics answered $status, expected 503"
-grep -q 'node_runtime_absent' "$tmp/body" \
-    || fail "/metrics body is not node_runtime_absent"
+[ "$status" = 200 ] || fail "/metrics answered $status, expected 200"
+grep -q 'multicc_ready 1' "$tmp/body" \
+    || fail "/metrics body missing multicc_ready"
 
 kill -TERM "$pid"
 code=0
@@ -161,7 +153,6 @@ printf '%s\n' \
     "  listening:       127.0.0.1:$port" \
     "  rust route:      200 /__gateway_test/native" \
     "  health probes:   200 /healthz, 200 /readyz (front-door facts, no token)" \
-    "  metrics route:   503 node_runtime_absent /metrics (no configured token)" \
-    "  auth route:      503 node_runtime_absent /api/claude/models (no configured token)" \
-    "  node route:      503 node_runtime_absent /api/not-owned-by-rust" \
+    "  loopback mode:   200 /metrics, 200 /api/claude/models (no token, 127.0.0.1)" \
+    "  unmatched route: 404 not_found /api/not-owned-by-rust" \
     "  SIGTERM:         exit 0"
