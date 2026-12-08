@@ -108,12 +108,14 @@ const MIGRATION_DEBT = Object.freeze({
   // agy 这一格现在也归那笔 vendor-quota 集群，拆出去落回 <= 3000 就删掉这条。
   // 2026-12-02 第四次越线：AGY 额度取数带上会话 accountId（6c56a4ba3，修跨账号误取），
   // 实测 3094 行 / 125089 字节，按棘轮重新登记；拆分条件不变（vendor-quota 集群）。
-  'app/lib/providers/chat_provider.dart': Object.freeze({
-    ceiling: 3094,
-    byteCeiling: 124984,
-    target: 3000,
-    reason: 'extract the vendor-quota cluster (the ark/kimi/qoder/agy fetchers, their in-flight and backoff state, and their *QuotaView getters) into its own collaborator to return under 3k',
-  }),
+  // 2026-12-08 聊天重连/FIFO 补画气泡修复把文件抬到 3167，第五次越线。这次没有再抬
+  // 天花板，而是把整个 staged-send 顶层集群（_isRecoverableCodexReconnectErrorText、
+  // StagedUserSend/StagedResolution/StagedVerdict、resolveStagedQueueEvent、
+  // userBubbleInsertIndex、applyActionSchedule、StagedSendTracker，共 284 行）搬进
+  // part 'chat_provider_staged_send.dart'（与 chat_provider_history/quota_sync 同一
+  // 库，符号与私有访问不变），实测降到 2883 行 —— 这条登记按闸的要求退休，别再把它
+  // 加回来。该拆的仍是那笔 ~200 行的 vendor-quota 集群（ark/kimi/qoder/agy 取数器、
+  // in-flight/backoff 状态与各 *QuotaView getter）。
   // public/chat.js 越过 3000：2026-09-27 产出链接优化（fixupLocalFileLinks +
   // stripServerOrigin：agent 输出的本地文件链接改走 /api/download，不再 404）和
   // FIFO 暂存消息双击改正文（createEditHandler + configure 的 onEdit）各加了十几行。
