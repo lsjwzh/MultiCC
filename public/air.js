@@ -894,26 +894,18 @@
     return crypto.randomUUID ? crypto.randomUUID() : `air-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   }
 
-  async function uploadQuickTaskFiles(files) {
-    $('quick-task-attach').disabled = true;
-    for (const file of Array.from(files || [])) {
-      const chip = node('span', t('airQuickUploading', { name: file.name }), 'quick-task-file');
-      $('quick-task-files').append(chip);
-      try {
-        const form = new FormData(); form.append('file', file, file.name);
-        const response = await fetch('/api/upload', { method: 'POST', body: form });
-        const result = await response.json();
-        if (!response.ok || !result.path) throw new Error(result.error || `HTTP ${response.status}`);
-        chip.textContent = file.name;
-        chip.dataset.path = result.path;
-        const remove = node('button', '×'); remove.type = 'button'; remove.setAttribute('aria-label', t('airQuickRemoveFile', { name: file.name }));
-        remove.onclick = () => chip.remove(); chip.append(remove);
-      } catch (error) {
-        chip.classList.add('error'); chip.textContent = `${file.name} · ${error.message}`;
-      }
-    }
-    $('quick-task-file-input').value = '';
-    $('quick-task-attach').disabled = !directoryId;
+  function uploadQuickTaskFiles(files) {
+    const helper = window.MultiCCAttachmentPreview;
+    if (!helper || typeof helper.uploadQuickTaskFiles !== 'function') return Promise.resolve();
+    return helper.uploadQuickTaskFiles(files, {
+      document, container: $('quick-task-files'), attachButton: $('quick-task-attach'),
+      fileInput: $('quick-task-file-input'), fetch: window.fetch.bind(window), t,
+      isAttachEnabled: () => !!directoryId,
+      uploadUrl: () => {
+        const remote = window.MultiCCAirQuickMachine?.selected?.();
+        return remote ? `/api/machines/${encodeURIComponent(remote.id)}/proxy/api/upload` : '/api/upload';
+      },
+    });
   }
 
   // ── New-task composer, at chat parity ─────────────────────────────────────
@@ -1215,7 +1207,7 @@
       // lastRuntime 同步接管 —— 它带回来的正是刚刚钉进任务的这套。
       quickRuntimeDirty = false;
       renderQuickPills();
-      $('quick-task-files').replaceChildren();
+      window.MultiCCAttachmentPreview?.clearContainer ? window.MultiCCAttachmentPreview.clearContainer($('quick-task-files')) : $('quick-task-files').replaceChildren();
       // 折叠模块（air-quick-fold.js）盯着这个：盒子已经清空了，就没有什么还
       // 需要替它撑着的了，回到那条细杠。
       $('quick-task-form').dispatchEvent(new CustomEvent('air:quick-task-created'));

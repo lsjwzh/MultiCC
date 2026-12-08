@@ -5672,7 +5672,14 @@ window.MULTICC_I18N_CATALOG = {
     "airEmpAssignBtn": "指派员工",
     "airEmpAssignNote": "切换或解除虚拟员工会在下一轮自动生效，并保留当前任务历史上下文。任务运行中不可切换。",
     "airEmpAssignSave": "保存指派",
-    "airEmpViewProfile": "查看员工档案"
+    "airEmpViewProfile": "查看员工档案",
+    "attachClickToPreview": "点击预览",
+    "attachPreviewRemove": "移除附件",
+    "attachPreviewOpenTab": "新标签打开",
+    "attachPreviewLoadFailed": "无法加载预览，可下载后查看",
+    "attachPreviewUnsupported": "此文件类型不支持页内直接渲染，可下载或打开查看",
+    "attachPreviewEmptyFile": "（空文件）",
+    "attachPreviewTruncated": "文件较大，仅展示前 200 KB 内容"
   },
   "en": {
     "newDirectory": "New Workspace",
@@ -11346,6 +11353,13 @@ window.MULTICC_I18N_CATALOG = {
     "airEmpAssignBtn": "Assign employee",
     "airEmpAssignNote": "Changing or clearing the assigned employee takes effect on the next turn while preserving task history. Unavailable while running.",
     "airEmpAssignSave": "Save assignment",
-    "airEmpViewProfile": "View profile"
+    "airEmpViewProfile": "View profile",
+    "attachClickToPreview": "Click to preview",
+    "attachPreviewRemove": "Remove attachment",
+    "attachPreviewOpenTab": "Open in new tab",
+    "attachPreviewLoadFailed": "Unable to load preview; download to view",
+    "attachPreviewUnsupported": "Inline preview is not available for this file type; download or open to view",
+    "attachPreviewEmptyFile": "(Empty file)",
+    "attachPreviewTruncated": "Large file; showing first 200 KB only"
   }
 };

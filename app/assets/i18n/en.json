@@ -5670,5 +5670,12 @@
   "airEmpAssignBtn": "Assign employee",
   "airEmpAssignNote": "Changing or clearing the assigned employee takes effect on the next turn while preserving task history. Unavailable while running.",
   "airEmpAssignSave": "Save assignment",
-  "airEmpViewProfile": "View profile"
+  "airEmpViewProfile": "View profile",
+  "attachClickToPreview": "Click to preview",
+  "attachPreviewRemove": "Remove attachment",
+  "attachPreviewOpenTab": "Open in new tab",
+  "attachPreviewLoadFailed": "Unable to load preview; download to view",
+  "attachPreviewUnsupported": "Inline preview is not available for this file type; download or open to view",
+  "attachPreviewEmptyFile": "(Empty file)",
+  "attachPreviewTruncated": "Large file; showing first 200 KB only"
 }

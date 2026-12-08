@@ -1774,19 +1774,37 @@ function onFileSaved({ tempId, path: filePath, name }) {
   }
 }
 
-function createChip(name, thumbUrl, filePath) {
+function createChip(name, thumbUrl, filePath, fileMeta) {
   const chip = document.createElement('div');
   chip.className = 'attach-chip';
   if (filePath) { chip.dataset.path = filePath; chip.title = t('termClickInsertPath', { path: filePath }); }
 
+  const openPreview = (e) => {
+    e.stopPropagation();
+    window.MultiCCAttachmentPreview?.open?.({
+      file: fileMeta?.file || null,
+      name,
+      mime: fileMeta?.mime || '',
+      size: fileMeta?.size,
+      path: chip.dataset.path || '',
+      url: thumbUrl || '',
+      onRemove: () => chip.remove(),
+    });
+  };
+
   if (thumbUrl) {
     const img = document.createElement('img');
     img.src = thumbUrl;
+    img.title = t('attachClickToPreview');
+    img.style.cursor = 'zoom-in';
+    img.onclick = openPreview;
     chip.appendChild(img);
   } else {
     const icon = document.createElement('span');
-    icon.style.cssText = 'font-size:16px;width:22px;height:22px;display:flex;align-items:center;justify-content:center;flex-shrink:0;';
+    icon.style.cssText = 'font-size:16px;width:22px;height:22px;display:flex;align-items:center;justify-content:center;flex-shrink:0;cursor:pointer;';
     icon.textContent = getFileIcon(name);
+    icon.title = t('attachClickToPreview');
+    icon.onclick = openPreview;
     chip.appendChild(icon);
   }
 
@@ -1805,7 +1823,7 @@ function createChip(name, thumbUrl, filePath) {
   // Click body → type path into terminal
   chip.onclick = (e) => {
     if (e.target === rm) return;
-    if (!chip.dataset.path) return;
+    if (!chip.dataset.path) { openPreview(e); return; }
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'input', data: chip.dataset.path }));
     }
@@ -2340,13 +2358,15 @@ function uploadFile(file) {
     return;
   }
   const reader = new FileReader();
-  const isImage = file.type.startsWith('image/');
+  const name = file.name || `upload_${Date.now()}`;
+  const isImage = window.MultiCCUserMessageMedia
+    ? window.MultiCCUserMessageMedia.isImageAttachmentPath(name, file.type)
+    : file.type.startsWith('image/');
   reader.onload = (ev) => {
     const dataUrl = ev.target.result;
     const base64  = dataUrl.split(',')[1];
     const tempId  = `up_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-    const name    = file.name || `upload_${Date.now()}`;
-    const chip = createChip(name, isImage ? dataUrl : null, null);
+    const chip = createChip(name, isImage ? dataUrl : null, null, { file, mime: file.type || '', size: file.size });
     chip.classList.add('pending');
     pendingChips.set(tempId, chip);
     if (ws && ws.readyState === WebSocket.OPEN) {

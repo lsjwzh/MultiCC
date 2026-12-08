@@ -17,6 +17,9 @@
   const TURN_PROGRESS = (typeof window !== 'undefined' && window.MultiCCChatTurnProgress)
     || (typeof globalThis !== 'undefined' && globalThis.MultiCCChatTurnProgress)
     || (typeof require === 'function' ? require('./chat-turn-progress.js') : null);
+  const USER_MEDIA = (typeof window !== 'undefined' && window.MultiCCUserMessageMedia)
+    || (typeof globalThis !== 'undefined' && globalThis.MultiCCUserMessageMedia)
+    || (typeof require === 'function' ? require('./shared/user-message-media.js') : null);
   const TOOL_ICONS = Object.freeze({
     Bash: '>', run_command: '>',
     Read: '📄', read_file: '📄',
@@ -416,6 +419,10 @@
       ? settings.attachQuoteButton : function noop() {};
     const warn = typeof settings.warn === 'function' ? settings.warn : function noop() {};
     const translate = typeof settings.translate === 'function' ? settings.translate : null;
+    const withToken = typeof settings.withToken === 'function' ? settings.withToken : url => url;
+    const openLightbox = typeof settings.openLightbox === 'function' ? settings.openLightbox : null;
+    const openAttachmentPreview = typeof settings.openAttachmentPreview === 'function' ? settings.openAttachmentPreview : null;
+    const onMediaLayoutChange = typeof settings.onMediaLayoutChange === 'function' ? settings.onMediaLayoutChange : null;
 
     function truncate(value, limit) {
       const text = asText(value);
@@ -1038,6 +1045,140 @@
       return node;
     }
 
+    function userMediaUrl(ref, inline) {
+      if (USER_MEDIA && typeof USER_MEDIA.buildDownloadUrl === 'function') {
+        const built = USER_MEDIA.buildDownloadUrl(ref.path, { inline, withToken });
+        if (built) return built;
+      }
+      if (ref.remoteUrl && /^https?:\/\//i.test(ref.remoteUrl)) return ref.remoteUrl;
+      return '';
+    }
+
+    function openUserFileMedia(ref) {
+      const inlineUrl = userMediaUrl(ref, true);
+      if (openAttachmentPreview) {
+        openAttachmentPreview({ path: ref.path, name: ref.displayName, url: inlineUrl });
+        return;
+      }
+      const downloadUrl = userMediaUrl(ref, false) || inlineUrl;
+      if (downloadUrl && typeof window !== 'undefined' && typeof window.open === 'function') {
+        window.open(downloadUrl, '_blank', 'noopener');
+      }
+    }
+
+    function renderUserMediaInto(node, rawText) {
+      const parser = USER_MEDIA && typeof USER_MEDIA.parseUserMessageMedia === 'function'
+        ? USER_MEDIA.parseUserMessageMedia
+        : null;
+      const parsed = parser ? parser(rawText) : null;
+      if (!parsed || !parsed.media || !parsed.media.length) {
+        node.textContent = rawText;
+        return;
+      }
+      node.dataset.rawText = rawText;
+      node.classList.add('has-media');
+
+      if (parsed.displayText) {
+        const textEl = document.createElement('div');
+        textEl.className = 'user-msg-text';
+        textEl.textContent = parsed.displayText;
+        node.appendChild(textEl);
+      }
+
+      const images = parsed.media.filter(ref => ref.kind === 'image');
+      const files = parsed.media.filter(ref => ref.kind !== 'image');
+
+      if (images.length) {
+        const grid = document.createElement('div');
+        grid.className = 'user-msg-images ' + (images.length === 1 ? 'is-single' : 'is-multi');
+        for (const ref of images) {
+          const url = userMediaUrl(ref, true);
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'user-msg-image-btn';
+          btn.title = ref.displayName;
+          btn.dataset.path = ref.path;
+          if (typeof btn.setAttribute === 'function') btn.setAttribute('aria-label', ref.displayName);
+
+          let failed = false;
+          const showFallback = () => {
+            if (failed) return;
+            failed = true;
+            btn.className = 'user-msg-file-chip';
+            const icon = document.createElement('span');
+            icon.className = 'user-msg-file-icon';
+            icon.textContent = '🖼';
+            const label = document.createElement('span');
+            label.className = 'user-msg-file-name';
+            label.textContent = ref.displayName;
+            if (typeof btn.replaceChildren === 'function') btn.replaceChildren(icon, label);
+            else { btn.textContent = ''; btn.appendChild(icon); btn.appendChild(label); }
+          };
+
+          if (url) {
+            const img = document.createElement('img');
+            img.src = url;
+            img.alt = ref.displayName;
+            img.loading = 'lazy';
+            if (typeof img.addEventListener === 'function') {
+              img.addEventListener('load', () => { if (onMediaLayoutChange) onMediaLayoutChange(); }, { once: true });
+              img.addEventListener('error', showFallback, { once: true });
+            }
+            btn.appendChild(img);
+            if (images.length === 1) {
+              const zoom = document.createElement('span');
+              zoom.className = 'user-msg-image-zoom';
+              zoom.textContent = '🔍';
+              btn.appendChild(zoom);
+            }
+          } else {
+            showFallback();
+          }
+
+          btn.onclick = event => {
+            if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+            if (!failed && url && openLightbox) {
+              openLightbox(url, ref.displayName);
+            } else if (openAttachmentPreview) {
+              openAttachmentPreview({ kind: 'image', url, path: ref.path, name: ref.displayName });
+            } else {
+              openUserFileMedia(ref);
+            }
+          };
+          grid.appendChild(btn);
+        }
+        node.appendChild(grid);
+      }
+
+      if (files.length) {
+        const list = document.createElement('div');
+        list.className = 'user-msg-files';
+        for (const ref of files) {
+          const chip = document.createElement('button');
+          chip.type = 'button';
+          chip.className = 'user-msg-file-chip';
+          chip.title = ref.path;
+          chip.dataset.path = ref.path;
+          const icon = document.createElement('span');
+          icon.className = 'user-msg-file-icon';
+          icon.textContent = USER_MEDIA && typeof USER_MEDIA.fileIconFor === 'function'
+            ? USER_MEDIA.fileIconFor(ref.path)
+            : '📎';
+          const label = document.createElement('span');
+          label.className = 'user-msg-file-name';
+          label.textContent = ref.displayName;
+          chip.appendChild(icon);
+          chip.appendChild(label);
+          chip.onclick = event => {
+            if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+            openUserFileMedia(ref);
+          };
+          list.appendChild(chip);
+        }
+        node.appendChild(list);
+      }
+    }
+
     function createUserNode(text, clientMsgId) {
       const unattended = parseUnattendedMarker(text);
       if (unattended) return renderUnattendedNode(unattended.text, { clientMsgId });
@@ -1045,7 +1186,7 @@
       const node = injected ? renderSystemInject(injected) : document.createElement('div');
       if (!injected) {
         node.className = 'msg user';
-        node.textContent = asText(text);
+        renderUserMediaInto(node, asText(text));
       }
       if (clientMsgId) node.dataset.clientMsgId = clientMsgId;
       return node;

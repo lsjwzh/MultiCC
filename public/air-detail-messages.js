@@ -76,12 +76,68 @@ window.MultiCCAirDetailMessages = (() => {
         const id = key(preview);
         const m = s.expanded.get(id) || preview;
         const article = document.createElement('article');
-        const body = document.createElement('pre');
-        body.textContent = [typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
-          m.toolsExcerpt || (m.tools?.length ? JSON.stringify(m.tools, null, 2) : '')].filter(Boolean).join('\n');
         const role = document.createElement('strong');
         role.textContent = m.role || '';
-        article.append(role, body);
+        article.append(role);
+
+        const mediaHelper = window.MultiCCUserMessageMedia;
+        const previewHelper = window.MultiCCAttachmentPreview;
+        const rawContent = typeof m.content === 'string' ? m.content : JSON.stringify(m.content);
+        const parsed = m.role === 'user' && typeof m.content === 'string' && mediaHelper
+          ? mediaHelper.parseUserMessageMedia(rawContent)
+          : null;
+        const toolsText = m.toolsExcerpt || (m.tools?.length ? JSON.stringify(m.tools, null, 2) : '');
+        const bodyText = [parsed && parsed.media.length ? parsed.displayText : rawContent, toolsText].filter(Boolean).join('\n');
+        if (bodyText) {
+          const body = document.createElement('pre');
+          body.textContent = bodyText;
+          article.append(body);
+        }
+        if (parsed && parsed.media.length) {
+          const images = parsed.media.filter(ref => ref.kind === 'image');
+          const files = parsed.media.filter(ref => ref.kind !== 'image');
+          if (images.length) {
+            const grid = document.createElement('div');
+            grid.className = 'user-msg-images ' + (images.length === 1 ? 'is-single' : 'is-multi');
+            for (const ref of images) {
+              const url = mediaHelper.buildDownloadUrl(ref.path, { inline: true });
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.className = 'user-msg-image-btn';
+              btn.title = ref.displayName;
+              const img = document.createElement('img');
+              img.src = url;
+              img.alt = ref.displayName;
+              img.loading = 'lazy';
+              img.onerror = () => {
+                btn.className = 'user-msg-file-chip';
+                btn.textContent = `🖼 ${ref.displayName}`;
+              };
+              btn.append(img);
+              btn.onclick = () => previewHelper?.open?.({ kind: 'image', url, path: ref.path, name: ref.displayName });
+              grid.append(btn);
+            }
+            article.append(grid);
+          }
+          if (files.length) {
+            const list = document.createElement('div');
+            list.className = 'user-msg-files';
+            for (const ref of files) {
+              const chip = document.createElement('button');
+              chip.type = 'button';
+              chip.className = 'user-msg-file-chip';
+              chip.title = ref.path;
+              chip.textContent = `${mediaHelper.fileIconFor(ref.path)} ${ref.displayName}`;
+              chip.onclick = () => previewHelper?.open?.({
+                path: ref.path,
+                name: ref.displayName,
+                url: mediaHelper.buildDownloadUrl(ref.path, { inline: true }),
+              });
+              list.append(chip);
+            }
+            article.append(list);
+          }
+        }
         if (m.truncated && m.canExpand !== false && id && !s.expanded.has(id)) {
           article.append(button(t('airDetailExpandMessage'), async () => {
             try {

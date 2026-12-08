@@ -1378,8 +1378,9 @@
     // 异常对话的手动重试：断掉当前这一轮 → 等几秒 → 把原数据重新提交。按钮只负责
     // 表态和倒计时，真正的断开/重发在 composer（它手里有最后一次发出的原始负载）。
     function lastUserText() {
-      const nodes = messagesEl ? messagesEl.querySelectorAll('.msg.user') : [];
+      const nodes = messagesEl ? messagesEl.querySelectorAll('.msg.user:not(.system-inject)') : [];
       const node = nodes.length ? nodes[nodes.length - 1] : null;
+      if (node && node.dataset && node.dataset.rawText) return String(node.dataset.rawText).trim();
       const first = node && node.firstChild;
       return first && first.nodeType === 3 ? String(first.nodeValue || '').trim() : '';
     }
