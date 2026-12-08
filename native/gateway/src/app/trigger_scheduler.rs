@@ -10,7 +10,7 @@
 //!   non-firing baseline on first observation, accumulating created/modified/deleted
 //!   matches across `debounceMs`, and firing through `event_engine`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -24,11 +24,11 @@ use serde_json::Value;
 
 use super::{event_engine, now_ms, App};
 
-const SCHEDULE_POLL_INTERVAL: Duration = Duration::from_secs(15);
+const SCHEDULE_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const FILE_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
-pub(crate) const MAX_SCAN_DEPTH: usize = 8;
-pub(crate) const MAX_SCAN_FILES: usize = 5_000;
+pub(crate) const MAX_SCAN_DEPTH: usize = 20;
+pub(crate) const MAX_SCAN_FILES: usize = 20_000;
 const MIN_DEBOUNCE_MS: i64 = 500;
 const MAX_DEBOUNCE_MS: i64 = 60_000;
 const DEFAULT_DEBOUNCE_MS: i64 = 3_000;
@@ -43,6 +43,8 @@ pub(crate) const IGNORED_DIRS: &[&str] = &[
     "dist",
     ".next",
     "vendor",
+    ".venv",
+    "__pycache__",
 ];
 
 // ── Cron Expression Parser & Matcher (5-field & 6-field) ────────────────────
@@ -178,11 +180,13 @@ impl CronExpr {
         }
     }
 
-    /// Check whether this expression is due at `dt` under the 15-second poll
-    /// loop. For 5-field expressions this checks minute/hour/dom/mon/dow. For
-    /// 6-field expressions it waits until at least one matching second has been
-    /// reached within the minute (or fires on the final poll window `>= 45s` so
-    /// seconds `46..=59` are never skipped between 15s ticks).
+    /// Check whether this expression is due at `dt` under the 5-second poll
+    /// loop (deduplicated at minute granularity — AI turns are minute-scale,
+    /// not sub-minute). For 5-field expressions this checks minute/hour/dom/mon/dow.
+    /// For 6-field expressions it waits until a matching second has been reached
+    /// within the minute (with a narrow final `>= 55s` catch-up window so
+    /// seconds `56..=59` are never skipped between 5s ticks without firing 14s
+    /// early).
     pub(crate) fn matches_minute_due<Z: TimeZone>(&self, dt: &DateTime<Z>) -> bool {
         if !self.matches_minute_fields(
             dt.minute(),
@@ -198,7 +202,7 @@ impl CronExpr {
         };
         let sec = dt.second().min(59);
         let upto_mask = (1u64 << (sec + 1)) - 1;
-        (sec_mask & upto_mask) != 0 || (sec >= 45 && sec_mask != 0)
+        (sec_mask & upto_mask) != 0 || (sec >= 55 && sec_mask != 0)
     }
 
     #[cfg(test)]
@@ -408,31 +412,48 @@ fn is_ignored_dir(name: &str) -> bool {
     IGNORED_DIRS.contains(&name)
 }
 
-/// Bounded iterative directory walk producing relative-path `(len, mtime_ms)`
-/// entries for files matching any regex in `matchers`.
-pub(crate) fn scan_workspace_snapshot(
+/// Bounded directory snapshot with explicit truncation tracking so partial
+/// scans on huge workspaces never misreport unvisited files as deleted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WorkspaceSnapshot {
+    pub(crate) files: HashMap<PathBuf, (u64, i64)>,
+    pub(crate) truncated: bool,
+}
+
+/// Bounded iterative BFS directory walk producing relative-path `(len, mtime_ms)`
+/// entries for files matching any regex in `matchers`. Entries in each directory
+/// are sorted by name so scans remain deterministic even when capped.
+pub(crate) fn scan_workspace_snapshot(root: &Path, matchers: &[Regex]) -> WorkspaceSnapshot {
+    scan_workspace_snapshot_with_budget(root, matchers, MAX_SCAN_DEPTH, MAX_SCAN_FILES)
+}
+
+pub(crate) fn scan_workspace_snapshot_with_budget(
     root: &Path,
     matchers: &[Regex],
-) -> HashMap<PathBuf, (u64, i64)> {
-    let mut snapshot = HashMap::new();
+    max_depth: usize,
+    max_files: usize,
+) -> WorkspaceSnapshot {
+    let mut snapshot = WorkspaceSnapshot::default();
     if matchers.is_empty() || !root.is_dir() {
         return snapshot;
     }
 
     let mut visited_files = 0usize;
-    let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
+    let mut queue: VecDeque<(PathBuf, String, usize)> =
+        VecDeque::from([(root.to_path_buf(), String::new(), 0)]);
 
-    while let Some((dir, rel_prefix, depth)) = stack.pop() {
-        if visited_files >= MAX_SCAN_FILES {
+    while let Some((dir, rel_prefix, depth)) = queue.pop_front() {
+        if visited_files >= max_files {
+            snapshot.truncated = true;
             break;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
             continue;
         };
-        for entry in entries.flatten() {
-            if visited_files >= MAX_SCAN_FILES {
-                break;
-            }
+        let mut entries: Vec<_> = read_dir.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+
+        for entry in entries {
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
@@ -445,7 +466,11 @@ pub(crate) fn scan_workspace_snapshot(
                 continue;
             };
             if file_type.is_dir() {
-                if is_ignored_dir(name) || depth >= MAX_SCAN_DEPTH {
+                if is_ignored_dir(name) {
+                    continue;
+                }
+                if depth >= max_depth {
+                    snapshot.truncated = true;
                     continue;
                 }
                 let next_prefix = if rel_prefix.is_empty() {
@@ -453,10 +478,14 @@ pub(crate) fn scan_workspace_snapshot(
                 } else {
                     format!("{rel_prefix}/{name}")
                 };
-                stack.push((entry.path(), next_prefix, depth + 1));
+                queue.push_back((entry.path(), next_prefix, depth + 1));
             } else if file_type.is_file() {
                 if name == ".DS_Store" {
                     continue;
+                }
+                if visited_files >= max_files {
+                    snapshot.truncated = true;
+                    break;
                 }
                 visited_files += 1;
                 let rel_path = if rel_prefix.is_empty() {
@@ -468,7 +497,7 @@ pub(crate) fn scan_workspace_snapshot(
                     continue;
                 }
                 if let Ok(meta) = entry.metadata() {
-                    snapshot.insert(
+                    snapshot.files.insert(
                         PathBuf::from(&rel_path),
                         (meta.len(), metadata_mtime_ms(&meta)),
                     );
@@ -485,20 +514,24 @@ fn path_to_slash_string(path: &Path) -> String {
 }
 
 /// Compute sorted relative paths that were created, modified, or deleted
-/// between `prev` and `curr`.
-pub(crate) fn diff_snapshots(
-    prev: &HashMap<PathBuf, (u64, i64)>,
-    curr: &HashMap<PathBuf, (u64, i64)>,
+/// between `prev` and `curr`. When either snapshot was truncated by the scan
+/// budget, missing keys are NOT reported as deletions so large workspaces never
+/// emit spurious delete storms.
+pub(crate) fn diff_workspace_snapshots(
+    prev: &WorkspaceSnapshot,
+    curr: &WorkspaceSnapshot,
 ) -> Vec<String> {
     let mut changed = BTreeSet::new();
-    for (path, sig) in curr {
-        if prev.get(path) != Some(sig) {
+    for (path, sig) in &curr.files {
+        if prev.files.get(path) != Some(sig) {
             changed.insert(path_to_slash_string(path));
         }
     }
-    for path in prev.keys() {
-        if !curr.contains_key(path) {
-            changed.insert(path_to_slash_string(path));
+    if !prev.truncated && !curr.truncated {
+        for path in prev.files.keys() {
+            if !curr.files.contains_key(path) {
+                changed.insert(path_to_slash_string(path));
+            }
         }
     }
     changed.into_iter().collect()
@@ -555,7 +588,7 @@ impl ScheduleDeduper {
 struct FileWatchEntry {
     root: PathBuf,
     patterns: Vec<String>,
-    snapshot: HashMap<PathBuf, (u64, i64)>,
+    snapshot: WorkspaceSnapshot,
     pending_changes: BTreeSet<String>,
     last_change_ms: Option<i64>,
 }
@@ -571,12 +604,12 @@ impl FileWatchTracker {
     ///   ONLY and never fires.
     /// * Subsequent observations accumulate diffs and return `Some(files)` once
     ///   no new changes arrive for at least `debounce_ms`.
-    pub(crate) fn observe_snapshot(
+    pub(crate) fn observe_workspace_snapshot(
         &mut self,
         key: TriggerKey,
         root: PathBuf,
         patterns: Vec<String>,
-        snapshot: HashMap<PathBuf, (u64, i64)>,
+        snapshot: WorkspaceSnapshot,
         debounce_ms: i64,
         now: i64,
     ) -> Option<Vec<String>> {
@@ -599,7 +632,7 @@ impl FileWatchTracker {
         }
 
         let entry = self.entries.get_mut(&key)?;
-        let changes = diff_snapshots(&entry.snapshot, &snapshot);
+        let changes = diff_workspace_snapshots(&entry.snapshot, &snapshot);
         entry.snapshot = snapshot;
         if !changes.is_empty() {
             for rel in changes {
@@ -621,6 +654,29 @@ impl FileWatchTracker {
         }
 
         None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_snapshot(
+        &mut self,
+        key: TriggerKey,
+        root: PathBuf,
+        patterns: Vec<String>,
+        files: HashMap<PathBuf, (u64, i64)>,
+        debounce_ms: i64,
+        now: i64,
+    ) -> Option<Vec<String>> {
+        self.observe_workspace_snapshot(
+            key,
+            root,
+            patterns,
+            WorkspaceSnapshot {
+                files,
+                truncated: false,
+            },
+            debounce_ms,
+            now,
+        )
     }
 
     pub(crate) fn retain_active(&mut self, active: &HashSet<TriggerKey>) {
@@ -899,7 +955,7 @@ async fn run_file_change_sweep(app: &Arc<App>, file_watches: &mut FileWatchTrack
 
     let now = now_ms();
     for (target, snapshot) in scanned {
-        let Some(changed_files) = file_watches.observe_snapshot(
+        let Some(changed_files) = file_watches.observe_workspace_snapshot(
             target.key.clone(),
             target.root,
             target.patterns,
@@ -1026,12 +1082,14 @@ mod tests {
         assert!(!six.matches_minute_due(&dt_early));
         assert!(six.matches_minute_due(&dt_due));
 
-        // Late second (55s) still fires on the final >=45s poll window
-        let late = CronExpr::parse("55 0 9 * * *").expect("valid late 6-field");
+        // Late second (59s) must NOT fire early at 45s; fires in the final >=55s window
+        let late = CronExpr::parse("59 0 9 * * *").expect("valid late 6-field");
         let dt_30 = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 30).unwrap();
         let dt_45 = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 45).unwrap();
+        let dt_55 = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 55).unwrap();
         assert!(!late.matches_minute_due(&dt_30));
-        assert!(late.matches_minute_due(&dt_45));
+        assert!(!late.matches_minute_due(&dt_45));
+        assert!(late.matches_minute_due(&dt_55));
 
         // Timezone evaluation via chrono_tz
         let tz: Tz = "Asia/Shanghai".parse().unwrap();
@@ -1129,8 +1187,9 @@ mod tests {
         let matchers = compile_globs(&["**/*.rs".to_string()]);
         let snap1 = scan_workspace_snapshot(root, &matchers);
 
-        assert_eq!(snap1.len(), 1);
-        assert!(snap1.contains_key(Path::new("src/lib.rs")));
+        assert!(!snap1.truncated);
+        assert_eq!(snap1.files.len(), 1);
+        assert!(snap1.files.contains_key(Path::new("src/lib.rs")));
 
         // Modify existing, create new, and write into ignored dirs
         std::fs::write(root.join("src/lib.rs"), "fn a() { println!(\"changed\"); }").unwrap();
@@ -1139,14 +1198,51 @@ mod tests {
         std::fs::write(root.join("target/debug/other.rs"), "still ignored").unwrap();
 
         let snap2 = scan_workspace_snapshot(root, &matchers);
-        let diff12 = diff_snapshots(&snap1, &snap2);
+        let diff12 = diff_workspace_snapshots(&snap1, &snap2);
         assert_eq!(diff12, vec!["src/lib.rs", "src/new.rs"]);
 
         // Delete a file
         std::fs::remove_file(root.join("src/lib.rs")).unwrap();
         let snap3 = scan_workspace_snapshot(root, &matchers);
-        let diff23 = diff_snapshots(&snap2, &snap3);
+        let diff23 = diff_workspace_snapshots(&snap2, &snap3);
         assert_eq!(diff23, vec!["src/lib.rs"]);
+    }
+
+    #[test]
+    fn snapshot_scan_captures_deep_trees_and_truncation_suppresses_false_deletes() {
+        let dir = TempDirGuard::new("deep-and-trunc");
+        let root = dir.path();
+
+        // 10-level deep file is captured under MAX_SCAN_DEPTH = 20
+        let deep = root.join("d1/d2/d3/d4/d5/d6/d7/d8/d9/d10");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(root.join("root.rs"), "fn root() {}").unwrap();
+        std::fs::write(deep.join("leaf.rs"), "fn leaf() {}").unwrap();
+
+        let matchers = compile_globs(&["**/*.rs".to_string()]);
+        let full = scan_workspace_snapshot(root, &matchers);
+        assert!(!full.truncated);
+        assert!(full.files.contains_key(Path::new("root.rs")));
+        assert!(full
+            .files
+            .contains_key(Path::new("d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/leaf.rs")));
+
+        // Budget-capped scan marks truncated=true and never misreports unvisited files as deleted
+        std::fs::write(root.join("a.rs"), "a").unwrap();
+        std::fs::write(root.join("b.rs"), "b").unwrap();
+        std::fs::write(root.join("c.rs"), "c").unwrap();
+        let capped = scan_workspace_snapshot_with_budget(root, &matchers, MAX_SCAN_DEPTH, 2);
+        assert!(capped.truncated);
+        assert_eq!(capped.files.len(), 2);
+
+        // Diffing full -> capped must NOT claim unvisited files were deleted
+        let diff = diff_workspace_snapshots(&full, &capped);
+        assert!(
+            !diff
+                .iter()
+                .any(|p| p == "d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/leaf.rs"),
+            "truncated scan must not report unvisited deep file as deleted: {diff:?}"
+        );
     }
 
     #[test]

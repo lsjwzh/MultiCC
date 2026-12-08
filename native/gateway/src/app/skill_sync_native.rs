@@ -137,6 +137,9 @@ impl SyncSnapshot {
                 "queueLength": 0,
                 "items": [],
                 "timerActive": false,
+                "mode": "mechanical_only",
+                "supported": false,
+                "retired": true,
             },
             "warnings": self.warnings,
             "error": self.error,
@@ -1172,5 +1175,15 @@ mod tests {
         );
         let sig_after_add = skills_dir_signature(home);
         assert_ne!(sig_initial, sig_after_add);
+    }
+
+    #[test]
+    fn status_json_explicitly_marks_ai_queue_as_mechanical_only_and_retired() {
+        let json = SyncSnapshot::default().to_json(false);
+        assert_eq!(json["aiQueue"]["queueLength"], 0);
+        assert_eq!(json["aiQueue"]["timerActive"], false);
+        assert_eq!(json["aiQueue"]["mode"], "mechanical_only");
+        assert_eq!(json["aiQueue"]["supported"], false);
+        assert_eq!(json["aiQueue"]["retired"], true);
     }
 }
