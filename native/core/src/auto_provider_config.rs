@@ -59,6 +59,8 @@ const MODEL_ID_PATTERN: &str = r"^[A-Za-z0-9._:/\[\]-]{1,100}$";
 const ROUTING_MODEL_ID_PATTERN: &str = r"^[A-Za-z0-9._:/\[\]~-]{1,100}$";
 const AUTO_PROVIDER_ID_PATTERN: &str = r"(?i)^auto(?::|$)";
 const MAX_CANDIDATES: usize = 12;
+/// candidate.priority 的上界；同时是智能池的实际容量（超出按池内顺序截断）。
+const MAX_CANDIDATE_PRIORITY: usize = 100;
 // Legacy wire ceiling. `maxAttempts` used to cap a turn's physical attempts at
 // four (default three); it is now derived from the enabled candidate count, so
 // the stored/wire value is accepted only for compatibility and never limits a
@@ -1481,9 +1483,9 @@ fn validate_candidate(
         Some(value) if value.is_null() => (index + 1) as f64,
         Some(value) => js_number(value),
     };
-    if !is_safe_integer(priority) || priority < 1.0 || priority > 100.0 {
+    if !is_safe_integer(priority) || priority < 1.0 || priority > MAX_CANDIDATE_PRIORITY as f64 {
         return Ok(candidate_failure(format!(
-            "candidate {display_index} priority must be an integer from 1 to 100"
+            "candidate {display_index} priority must be an integer from 1 to {MAX_CANDIDATE_PRIORITY}"
         )));
     }
     let tier = match get(raw, "tier") {
@@ -1793,10 +1795,16 @@ fn run_selection(
         };
         return Ok(fail_with_code(requirement, "invalid_provider_candidates"));
     }
-    let candidates_input = candidates_value
+    let mut candidates_input = candidates_value
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    // 智能池超过 priority 上限（100）时按池内顺序保留前 100 条，而不是整个拒绝
+    //（2026-12-08 用户裁决：「不用拒绝，取前 100」）。非智能池上限 12，到不了这里。
+    // priority 缺省按行号填，截断后 1..=100 恒成立。
+    if is_smart_input && candidates_input.len() > MAX_CANDIDATE_PRIORITY {
+        candidates_input.truncate(MAX_CANDIDATE_PRIORITY);
+    }
     let allow_cross_trust = value_is(get(&input, "allowCrossTrust"), &Value::Bool(true));
     let cross_cli = candidates_input.iter().any(|raw| {
         truthy(raw)
@@ -2006,15 +2014,18 @@ fn run_selection(
     // as a safe integer between 2 and max(legacy ceiling, pool size) so a
     // malformed caller is told — a stored 3 or 4 with a two-line pool keeps
     // validating even though the normalized value is that pool's count.
+    // 智能池跳过这个范围校验：超过 100 的池子在前面已按池内顺序截断，调用方
+    // 拿着截断前的条数填 maxAttempts 是合法的；归一化值反正恒等于池子大小。
     let max_attempts_cap = MAX_ATTEMPTS.max(enabled_count);
     let max_attempts = match get(&input, "maxAttempts") {
         None => enabled_count as f64,
         Some(value) if value.is_null() => enabled_count as f64,
         Some(value) => js_number(value),
     };
-    if !is_safe_integer(max_attempts)
-        || max_attempts < 2.0
-        || max_attempts > max_attempts_cap as f64
+    if !is_smart_input
+        && (!is_safe_integer(max_attempts)
+            || max_attempts < 2.0
+            || max_attempts > max_attempts_cap as f64)
     {
         return Ok(fail_with_code(
             format!("maxAttempts must be between 2 and {max_attempts_cap}"),
@@ -2970,6 +2981,30 @@ mod tests {
             detail["selection"]["candidates"].as_array().unwrap().len(),
             57
         );
+        assert!(detail["error"].is_null() && detail["code"].is_null());
+
+        // 超过 priority 上限（100）也不拒：按池内顺序截断取前 100，调用方拿着
+        // 截断前条数填的 maxAttempts（120）一并容忍，归一化值恒等于池子大小。
+        let over_priority = json!({
+            "version": 1,
+            "mode": "auto",
+            "maxAttempts": 120,
+            "candidates": (1..=120).map(|i| json!({
+                "providerId": format!("line-{i}"), "cli": "claude",
+                "autoModel": true, "effort": "auto",
+            })).collect::<Vec<_>>(),
+            "routing": { "version": 1, "provider": "smart", "tiering": "intelligence" },
+        });
+        let req = json!({ "facts": facts.clone(), "input": over_priority });
+        let detail: Value = serde_json::from_str(
+            &normalize_stored_provider_selection_detail(&req.to_string()).unwrap(),
+        )
+        .unwrap();
+        let kept = detail["selection"]["candidates"].as_array().unwrap();
+        assert_eq!(kept.len(), MAX_CANDIDATE_PRIORITY);
+        assert_eq!(kept[0]["providerId"], json!("line-1"));
+        assert_eq!(kept[99]["providerId"], json!("line-100"));
+        assert_eq!(detail["selection"]["maxAttempts"], json!(100));
         assert!(detail["error"].is_null() && detail["code"].is_null());
 
         // 合法输入：selection 有值，error/code 为 null。
