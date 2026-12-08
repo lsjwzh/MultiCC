@@ -1258,28 +1258,28 @@ pub async fn handle(
     // original peer when the live host validates mcr1/fleet credentials.
     if matches!(route, Route::AgyRelayPing) {
         drop(body);
-        return crate::ws_agy_relay::handle_ping(&app, &ctx, &peer, host).await;
+        return crate::ws_agy_relay::handle_ping(&app, &ctx, &peer).await;
     }
     if matches!(route, Route::AgyRelayQuota) {
         drop(body);
-        return crate::ws_agy_relay::handle_quota(&app, &ctx, &peer, host).await;
+        return crate::ws_agy_relay::handle_quota(&app, &ctx, &peer).await;
     }
     if matches!(route, Route::AgyRelayModels) {
         drop(body);
-        return crate::ws_agy_relay::handle_models(&app, &ctx, &peer, host).await;
+        return crate::ws_agy_relay::handle_models(&app, &ctx, &peer).await;
     }
     if matches!(route, Route::ClaudeCliRelayPing) {
         drop(body);
-        return crate::ws_claude_relay::handle_ping(&app, &ctx, &peer, host).await;
+        return crate::ws_claude_relay::handle_ping(&app, &ctx, &peer).await;
     }
     if matches!(route, Route::CodexCliRelayPing) {
         drop(body);
-        return crate::ws_codex_relay::handle_ping(&app, &ctx, &peer, host).await;
+        return crate::ws_codex_relay::handle_ping(&app, &ctx, &peer).await;
     }
     if matches!(route, Route::ProviderRelay(_))
         || matches!(route, Route::ProviderBalance(route) if provider_balance::is_relay(route))
     {
-        let admission = provider_relay::admission_for_app(&app, &ctx, &peer, host).await;
+        let admission = provider_relay::admission_for_app(&app, &ctx, &peer).await;
         let headers = match admission {
             Ok(headers) => headers,
             Err(response) => return *response,
@@ -1288,13 +1288,8 @@ pub async fn handle(
         // ignores its body. Parsing here would reject formerly accepted reads.
         drop(body);
         let mut response = match route {
-            Route::ProviderRelay(route) if !app.node_enabled => {
-                provider_relay::handle_native(&app, route, &ctx).await
-            }
-            Route::ProviderRelay(route) => provider_relay::handle(route, &ctx, host).await,
-            Route::ProviderBalance(route) => {
-                provider_balance::handle(&app, route, &ctx, host).await
-            }
+            Route::ProviderRelay(route) => provider_relay::handle_native(&app, route, &ctx).await,
+            Route::ProviderBalance(route) => provider_balance::handle(&app, route, &ctx).await,
             _ => unreachable!(),
         };
         provider_relay::append_headers(&mut response, &headers);
@@ -1547,11 +1542,11 @@ pub async fn handle(
         Route::SecretsOptionsRename => return options(&ctx, "POST"),
         Route::SecretsOptionsItem => return options(&ctx, "DELETE"),
         Route::SecretsOptionsValue => return options(&ctx, "GET,HEAD"),
-        Route::SecretsList => return secrets_vault::list(&app, &ctx, host).await,
-        Route::SecretsCreate => return secrets_vault::create(&app, &ctx, &body, host).await,
-        Route::SecretsRename => return secrets_vault::rename(&app, &ctx, &body, host).await,
-        Route::SecretsDelete => return secrets_vault::remove(&app, &ctx, host).await,
-        Route::SecretsReveal => return secrets_vault::reveal(&app, &ctx, host).await,
+        Route::SecretsList => return secrets_vault::list(&app, &ctx).await,
+        Route::SecretsCreate => return secrets_vault::create(&app, &ctx, &body).await,
+        Route::SecretsRename => return secrets_vault::rename(&app, &ctx, &body).await,
+        Route::SecretsDelete => return secrets_vault::remove(&app, &ctx).await,
+        Route::SecretsReveal => return secrets_vault::reveal(&app, &ctx).await,
         Route::PresetsOptions | Route::QuotaGuardOptions => return options(&ctx, "GET,HEAD,PUT"),
         Route::IntelligenceCatalogOptions => return options(&ctx, "GET,HEAD"),
         Route::IntelligenceCatalogRefreshOptions => return options(&ctx, "POST"),
@@ -1668,11 +1663,9 @@ pub async fn handle(
             return turn_ledger::native_codex_trust_for_app(&app, &ctx).await;
         }
         Route::FilesGet => return file_transfer::files(&app, &ctx, host).await,
-        Route::SubagentDefaultsGet => return subagent_defaults::get(&app, &ctx, host).await,
-        Route::SubagentDefaultsSync => {
-            return subagent_defaults::sync(&app, &ctx, &body, host).await
-        }
-        Route::Providers(route) => return providers::handle(&app, route, &ctx, &body, host).await,
+        Route::SubagentDefaultsGet => return subagent_defaults::get(&app, &ctx).await,
+        Route::SubagentDefaultsSync => return subagent_defaults::sync(&app, &ctx, &body).await,
+        Route::Providers(route) => return providers::handle(&app, route, &ctx, &body).await,
         Route::SessionGit(route) => {
             return session_git::handle(&app, route, &ctx, &body, host).await
         }
@@ -1688,19 +1681,15 @@ pub async fn handle(
         }
         Route::Push(route) => return push_routes::handle(&app, route, &ctx, &body, host).await,
         Route::Air(route) => return air_routes::handle(&app, route, &ctx, &body, host).await,
-        Route::AgyAccounts(route) => {
-            return agy_accounts::handle(&app, &ctx, route, &body, host).await
-        }
+        Route::AgyAccounts(route) => return agy_accounts::handle(&app, &ctx, route, &body).await,
         Route::CodebuddyAccounts(route) => {
             return codebuddy_accounts::handle(&app, &ctx, route, &body).await
         }
         Route::SshTunnel(route) => {
             return ssh_tunnel::handle(&app, &ctx, route, &body, &peer).await
         }
-        Route::Quota(route) => return quota_routes::handle(&app, route, &ctx, &body, host).await,
-        Route::Account(route) => {
-            return account_routes::handle(&app, route, &ctx, &body, host).await
-        }
+        Route::Quota(route) => return quota_routes::handle(&app, route, &ctx, &body).await,
+        Route::Account(route) => return account_routes::handle(&app, route, &ctx, &body).await,
         Route::Events(route) => return event_routes::handle(&app, route, &ctx, &body, host).await,
         Route::DocsMemory(route) => {
             return docs_memory_routes::handle(&app, route, &ctx, &body, host).await
@@ -1711,9 +1700,7 @@ pub async fn handle(
             })
             .await;
         }
-        Route::ProviderBalance(route) => {
-            return provider_balance::handle(&app, route, &ctx, host).await
-        }
+        Route::ProviderBalance(route) => return provider_balance::handle(&app, route, &ctx).await,
         Route::AutoProviderRouting(route) => {
             return auto_provider_routing::handle(&app, route, &ctx, &body).await
         }

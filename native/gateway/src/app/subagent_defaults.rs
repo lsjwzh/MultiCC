@@ -29,14 +29,10 @@ use serde_json::{json, Map, Value};
 
 use crate::app::express::{self, RequestCtx};
 use crate::app::App;
-use crate::host_port;
 
 /// Response is a UI payload, not an export: a 400-session fleet must not turn
 /// one dialog into a multi-megabyte frame.
 pub const MAX_RESULTS: usize = 200;
-
-/// The host port the Node child serves (`src/routes/subagent-defaults-host.js`).
-const HOST_PATH: &str = "/api/__host/subagent-defaults";
 
 fn family_for_cli(cli: &str) -> Option<&'static str> {
     match cli {
@@ -223,21 +219,14 @@ fn clean_patch_detail(error: &str) -> String {
 }
 
 /// `GET /api/subagent-defaults`: the stored defaults, normalized by Rust.
-pub async fn get(app: &Arc<App>, ctx: &RequestCtx, host: u16) -> Response<Body> {
+pub async fn get(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
     let _serialized = app.subagent_defaults.lock().await;
-    let stored = if !app.node_enabled {
-        let root = app.data_root.clone();
+    let root = app.data_root.clone();
+    let stored =
         match tokio::task::spawn_blocking(move || read_native_subagent_defaults(&root)).await {
             Ok(Ok(value)) => value,
             _ => return express::error(ctx, 500, "subagent defaults read failed"),
-        }
-    } else {
-        let state = match host_port::call(host, HOST_PATH, &json!({ "op": "state" })).await {
-            Ok(value) => value,
-            Err(_) => return unavailable(ctx),
         };
-        state.get("subagent").cloned().unwrap_or(Value::Null)
-    };
     let normalized = match subagent_defaults::normalize(&json!({ "stored": stored }).to_string()) {
         Ok(text) => text,
         Err(_) => return unavailable(ctx),
@@ -283,7 +272,7 @@ fn dry_run(body: Option<&Map<String, Value>>) -> bool {
 }
 
 /// `POST /api/subagent-defaults/sync`.
-pub async fn sync(app: &Arc<App>, ctx: &RequestCtx, body: &Value, host: u16) -> Response<Body> {
+pub async fn sync(app: &Arc<App>, ctx: &RequestCtx, body: &Value) -> Response<Body> {
     let _serialized = app.subagent_defaults.lock().await;
     let object = object_or_empty(body);
     let cli = match object.and_then(|object| object.get("cli")) {
@@ -302,7 +291,7 @@ pub async fn sync(app: &Arc<App>, ctx: &RequestCtx, body: &Value, host: u16) -> 
         Value,
         Value,
         std::collections::HashMap<String, Value>,
-    ) = if !app.node_enabled {
+    ) = {
         let root = app.data_root.clone();
         let owner = match app.session_records() {
             Ok(owner) => owner,
@@ -328,57 +317,27 @@ pub async fn sync(app: &Arc<App>, ctx: &RequestCtx, body: &Value, host: u16) -> 
             Ok(Ok(tuple)) => tuple,
             _ => return express::error(ctx, 500, "subagent defaults state read failed"),
         }
-    } else {
-        let state = match host_port::call(host, HOST_PATH, &json!({ "op": "state" })).await {
-            Ok(value) => value,
-            Err(_) => return unavailable(ctx),
-        };
-        (
-            state.get("subagent").cloned().unwrap_or(Value::Null),
-            state
-                .get("sessions")
-                .cloned()
-                .unwrap_or_else(|| Value::Array(Vec::new())),
-            std::collections::HashMap::new(),
-        )
     };
 
-    // Host facts only: the provider store and the Codex HTTP-proxy capability.
     let mut provider_valid = false;
     let mut provider_proxyable = false;
     let mut provider_official = false;
     if let (Some(family), false) = (family, raw_provider.is_empty()) {
-        if !app.node_enabled {
-            let root = app.data_root.clone();
-            let home = app.home_dir.clone();
-            let family = family.to_owned();
-            let provider_id = raw_provider.clone();
-            match tokio::task::spawn_blocking(move || {
-                native_provider_facts(&root, &home, &family, &provider_id)
-            })
-            .await
-            {
-                Ok(Ok((valid, proxyable, official))) => {
-                    provider_valid = valid;
-                    provider_proxyable = proxyable;
-                    provider_official = official;
-                }
-                _ => return express::error(ctx, 500, "provider facts read failed"),
+        let root = app.data_root.clone();
+        let home = app.home_dir.clone();
+        let family = family.to_owned();
+        let provider_id = raw_provider.clone();
+        match tokio::task::spawn_blocking(move || {
+            native_provider_facts(&root, &home, &family, &provider_id)
+        })
+        .await
+        {
+            Ok(Ok((valid, proxyable, official))) => {
+                provider_valid = valid;
+                provider_proxyable = proxyable;
+                provider_official = official;
             }
-        } else {
-            let facts = match host_port::call(
-                host,
-                HOST_PATH,
-                &json!({ "op": "facts", "family": family, "providerId": raw_provider }),
-            )
-            .await
-            {
-                Ok(value) => value,
-                Err(_) => return unavailable(ctx),
-            };
-            provider_valid = facts.get("valid").and_then(Value::as_bool) == Some(true);
-            provider_proxyable = facts.get("proxyable").and_then(Value::as_bool) == Some(true);
-            provider_official = facts.get("official").and_then(Value::as_bool) == Some(true);
+            _ => return express::error(ctx, 500, "provider facts read failed"),
         }
     }
 
@@ -430,25 +389,15 @@ pub async fn sync(app: &Arc<App>, ctx: &RequestCtx, body: &Value, host: u16) -> 
     // Persist first: a failed write must leave the file and every session
     // exactly as they were, so the defaults land before the first PATCH.
     if !dry {
-        let ok = if !app.node_enabled {
-            let root = app.data_root.clone();
-            let to_save = planned_defaults.clone();
-            matches!(
-                tokio::task::spawn_blocking(move || {
-                    persist_native_subagent_defaults(&root, &to_save)
-                })
-                .await,
-                Ok(Ok(()))
-            )
-        } else {
-            let saved = host_port::call(
-                host,
-                HOST_PATH,
-                &json!({ "op": "persist", "defaults": planned_defaults.clone() }),
-            )
-            .await;
-            matches!(saved, Ok(ref value) if value.get("ok").and_then(Value::as_bool) == Some(true))
-        };
+        let root = app.data_root.clone();
+        let to_save = planned_defaults.clone();
+        let ok = matches!(
+            tokio::task::spawn_blocking(move || {
+                persist_native_subagent_defaults(&root, &to_save)
+            })
+            .await,
+            Ok(Ok(()))
+        );
         if !ok {
             return express::json(
                 ctx,
@@ -465,9 +414,6 @@ pub async fn sync(app: &Arc<App>, ctx: &RequestCtx, body: &Value, host: u16) -> 
     let mut unchanged: Vec<Value> = Vec::new();
     let mut kept: Vec<Value> = Vec::new();
 
-    // One session failing (rejected, or its patch throwing) must not hide what
-    // already happened to the others: by now the defaults are saved and earlier
-    // sessions are patched, so every failure is reported per session instead.
     for entry in plan
         .get("targets")
         .and_then(Value::as_array)
@@ -480,98 +426,45 @@ pub async fn sync(app: &Arc<App>, ctx: &RequestCtx, body: &Value, host: u16) -> 
         }
         let base = base_entry(entry, session_id);
         let pending = entry.get("pending").and_then(Value::as_bool) == Some(true);
-        if !app.node_enabled {
-            let Some(row) = native_rows.get(session_id) else {
-                skipped.push(session_entry(
-                    &base,
-                    "skipped",
-                    Some("patch_rejected"),
-                    Some("session not found"),
-                ));
-                continue;
-            };
-            let patch_body = match target_route.as_ref() {
-                Some(route) => json!({ "subagent": route, "subagentInherited": true }),
-                None => json!({ "subagent": Value::Null }),
-            };
-            let outcome = super::session_routes::patch_provider_session(
-                app,
-                session_id,
-                row,
-                &patch_body,
-                dry,
-                false,
-            )
-            .await;
-            match outcome {
-                Ok(value)
-                    if (dry && pending)
-                        || value.get("deferred").and_then(Value::as_bool) == Some(true) =>
-                {
-                    deferred.push(session_entry(&base, "deferred", None, None));
-                }
-                Ok(_) => applied.push(session_entry(&base, "applied", None, None)),
-                Err(error) => {
-                    let detail = clean_patch_detail(&error);
-                    skipped.push(session_entry(
-                        &base,
-                        "skipped",
-                        Some("patch_rejected"),
-                        Some(&detail),
-                    ));
-                }
-            }
-            continue;
-        }
-        let outcome = host_port::call(
-            host,
-            HOST_PATH,
-            &json!({
-                "op": "patch",
-                "sessionId": session_id,
-                "subagent": target_route.clone().unwrap_or(Value::Null),
-                "dryRun": dry,
-            }),
-        )
-        .await;
-        match outcome {
-            // The host has no preview runtime: the one deferral a dry run can
-            // know without it is an already staged configuration.
-            Ok(value) if value.get("compat").and_then(Value::as_bool) == Some(true) => {
-                if dry && pending {
-                    deferred.push(session_entry(&base, "deferred", None, None));
-                } else {
-                    applied.push(session_entry(&base, "applied", None, None));
-                }
-            }
-            Ok(value) if value.get("status").and_then(Value::as_u64) != Some(200) => {
-                let detail = value
-                    .get("detail")
-                    .and_then(Value::as_str)
-                    .filter(|text| !text.is_empty())
-                    .unwrap_or("session patch rejected");
-                skipped.push(session_entry(
-                    &base,
-                    "skipped",
-                    Some("patch_rejected"),
-                    Some(detail),
-                ));
-            }
-            Ok(value)
-                if (dry && pending)
-                    || (!dry && value.get("deferred").and_then(Value::as_bool) == Some(true)) =>
-            {
-                deferred.push(session_entry(&base, "deferred", None, None));
-            }
-            // A transport failure is an error from the patcher's point of view;
-            // it reads exactly like a patch that threw.
-            Err(_) => skipped.push(session_entry(
+        let Some(row) = native_rows.get(session_id) else {
+            skipped.push(session_entry(
                 &base,
                 "skipped",
                 Some("patch_rejected"),
-                Some("session patch rejected"),
-            )),
+                Some("session not found"),
+            ));
+            continue;
+        };
+        let patch_body = match target_route.as_ref() {
+            Some(route) => json!({ "subagent": route, "subagentInherited": true }),
+            None => json!({ "subagent": Value::Null }),
+        };
+        let outcome = super::session_routes::patch_provider_session(
+            app,
+            session_id,
+            row,
+            &patch_body,
+            dry,
+            false,
+        )
+        .await;
+        match outcome {
+            Ok(value)
+                if (dry && pending)
+                    || value.get("deferred").and_then(Value::as_bool) == Some(true) =>
+            {
+                deferred.push(session_entry(&base, "deferred", None, None));
+            }
             Ok(_) => applied.push(session_entry(&base, "applied", None, None)),
+            Err(error) => {
+                let detail = clean_patch_detail(&error);
+                skipped.push(session_entry(
+                    &base,
+                    "skipped",
+                    Some("patch_rejected"),
+                    Some(&detail),
+                ));
+            }
         }
     }
     for entry in plan

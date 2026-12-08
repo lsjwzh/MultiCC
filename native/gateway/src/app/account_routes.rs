@@ -25,12 +25,10 @@ use axum::body::Body;
 use axum::http::{Method, Response};
 pub use multicc_core::account_routes::Route;
 use multicc_core::account_routes::{self, segments};
-use multicc_core::http_gate::error_dto;
 use serde_json::{json, Map, Value};
 
 use crate::app::express::{self, RequestCtx};
 use crate::app::App;
-use crate::host_port;
 use multicc_core::official_accounts::Vendor;
 
 mod cli_auth;
@@ -68,9 +66,6 @@ pub async fn refresh_account(app: &Arc<App>, vendor: Vendor, id: &str, force: bo
     refresh::check(app, vendor, id, force).await
 }
 
-/// The host port the Node child serves (`src/routes/account-routes-host.js`).
-const HOST_PATH: &str = "/api/__host/account-routes";
-
 pub fn claim(method: &Method, path: &str) -> Option<Route> {
     account_routes::claim(method.as_str(), path)
 }
@@ -89,84 +84,11 @@ fn decoded(ctx: &RequestCtx, raw: &str) -> Result<String, Response<Body>> {
         .ok_or_else(|| express::error(ctx, 400, "Failed to decode param"))
 }
 
-fn unavailable(ctx: &RequestCtx) -> Response<Body> {
-    express::json(
-        ctx,
-        503,
-        &json!({
-            "error": "账号管理接口尚未就绪，请更新原生模块",
-            "code": "rust_backend_unavailable",
-        }),
-        &[],
-    )
-}
-
-/// The host answered a non-200: the operation ran and threw, which the retired
-/// `safeErrorHandler` rendered as a 500. Anything else (connect refusal, reset,
-/// timeout, truncated reply) means we never got a complete answer: the 503.
-fn answered_but_failed(error: &std::io::Error) -> bool {
-    if error.kind() != std::io::ErrorKind::InvalidData {
-        return false;
-    }
-    let text = error.to_string();
-    text.starts_with("host port: status ") || text == "host port: chunked reply"
-}
-
-fn host_failed(ctx: &RequestCtx) -> Response<Body> {
-    express::error(ctx, 500, "account route failed")
-}
-
-/// One host round trip carrying the op, the decoded parameters and the body the
-/// retired handler read (`{}` when body-parser produced no body, `null` for a
-/// JSON `null`, exactly as Express left `req.body`). The host answers
-/// `{ ok: true, value }`; `value` is the `{ status, body }` (or `{ threw, … }`)
-/// the retired handler produced.
-#[allow(clippy::result_large_err)]
-// the Err is the Express-style error response value
-async fn call(ctx: &RequestCtx, host: u16, payload: Value) -> Result<Value, Response<Body>> {
-    match host_port::call(host, HOST_PATH, &payload).await {
-        Ok(answer) if answer.get("ok") == Some(&Value::Bool(true)) => {
-            Ok(answer.get("value").cloned().unwrap_or(Value::Null))
-        }
-        Ok(_) => Err(host_failed(ctx)),
-        Err(error) => {
-            if answered_but_failed(&error) {
-                Err(host_failed(ctx))
-            } else {
-                Err(unavailable(ctx))
-            }
-        }
-    }
-}
-
-/// Relay the `{ status, body }` the retired handler produced. A handler that
-/// threw out of its own `try` (the old `safeErrorHandler` path) carries
-/// `threw:true` plus the DTO fields; the front door builds the same envelope
-/// with its own request ids, never leaking the thrown message.
-fn relay(ctx: &RequestCtx, answer: Value) -> Response<Body> {
-    if answer.get("threw") == Some(&Value::Bool(true)) {
-        let status = answer.get("status").and_then(Value::as_u64).unwrap_or(500) as u16;
-        let code = answer
-            .get("code")
-            .and_then(Value::as_str)
-            .unwrap_or("internal_error");
-        let message = answer
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("internal_error");
-        return express::json(ctx, status, &error_dto(code, message, &[], &ctx.ids), &[]);
-    }
-    let status = answer.get("status").and_then(Value::as_u64).unwrap_or(500) as u16;
-    let body = answer.get("body").cloned().unwrap_or(Value::Null);
-    express::json(ctx, status, &body, &[])
-}
-
 pub async fn handle(
     app: &Arc<App>,
     route: Route,
     ctx: &RequestCtx,
     body: &Value,
-    host: u16,
 ) -> Response<Body> {
     // Vendor login runs its own subprocess, independently of credential file writes.
     let exclusive =
@@ -176,16 +98,10 @@ pub async fn handle(
     } else {
         None
     };
-    answer(app, ctx, route, body, host).await
+    answer(app, ctx, route, body).await
 }
 
-async fn answer(
-    app: &Arc<App>,
-    ctx: &RequestCtx,
-    route: Route,
-    body: &Value,
-    host: u16,
-) -> Response<Body> {
+async fn answer(app: &Arc<App>, ctx: &RequestCtx, route: Route, body: &Value) -> Response<Body> {
     if route == Route::Options {
         let allow = account_routes::allow_for(&ctx.path).unwrap_or_default();
         return super::options(ctx, &allow);
@@ -209,9 +125,6 @@ async fn answer(
             .unwrap_or("")
             .to_owned()
     };
-    if app.node_enabled && !matches!(route, Route::KimiAuthLogin | Route::ZcodeAuthLogin) {
-        return legacy(ctx, host, route, parameters, body).await;
-    }
     let response = if let Some(vendor) = official::vendor(route) {
         official::handle(app, route, vendor, parameter("id"), body).await
     } else {
@@ -236,30 +149,6 @@ async fn answer(
     match response {
         Ok((status, body)) => express::json(ctx, status, &body, &[]),
         Err(_) => express::error(ctx, 500, "account route failed"),
-    }
-}
-
-async fn legacy(
-    ctx: &RequestCtx,
-    host: u16,
-    route: Route,
-    mut payload: Map<String, Value>,
-    body: &Value,
-) -> Response<Body> {
-    let Some(op) = route.op() else {
-        return express::error(ctx, 500, "native route has no host op");
-    };
-    payload.insert("op".into(), json!(op));
-    payload.insert("method".into(), json!(ctx.method.as_str()));
-    // `body` is what `express::json_body` parsed: `{}` when body-parser would
-    // have left `req.body` empty, `Value::Null` for a JSON `null`. The host sets
-    // `req.body = payload.body`, so the retired handler sees the same value —
-    // including the `req.body.providerId` TypeError that a JSON `null` causes.
-    payload.insert("body".into(), body.clone());
-
-    match call(ctx, host, Value::Object(payload)).await {
-        Ok(answer) => relay(ctx, answer),
-        Err(response) => response,
     }
 }
 

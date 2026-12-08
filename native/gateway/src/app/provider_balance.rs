@@ -348,7 +348,7 @@ async fn query_all(app: &Arc<App>) -> Result<Value, String> {
     Ok(json!({ "ok":true, "results":rows }))
 }
 
-pub async fn handle(app: &Arc<App>, route: Route, ctx: &RequestCtx, _port: u16) -> Response<Body> {
+pub async fn handle(app: &Arc<App>, route: Route, ctx: &RequestCtx) -> Response<Body> {
     match route {
         Route::ResetCardsOptions => return super::options(ctx, "POST"),
         Route::AllOptions | Route::OneOptions => return super::options(ctx, "GET,HEAD"),
