@@ -24,7 +24,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 const GATEWAY_BIN: &str = env!("CARGO_BIN_EXE_multicc-gateway");
-const FIXTURE_JS: &str = include_str!("fixtures/upstream.js");
 const GOLDEN: &str = include_str!("fixtures/claude-models.json");
 const TOKEN: &str = "secret-token-1";
 const CACHE_FILE: &str = "claude-models-cache.json";
@@ -97,13 +96,12 @@ impl Gateway {
         let dir = unique(tag);
         let data = dir.join("data");
         let home = dir.join("home");
-        let state = dir.join("state");
-        for path in [&dir, &data, &home, &state] {
+        for path in [&dir, &data, &home] {
             fs::create_dir_all(path).unwrap();
         }
         write_home(&home, &golden, home_key);
         // Shadow any host CLI (including macOS's standard Homebrew prefixes)
-        // with an executable containing no catalog. Keep Node on PATH.
+        // with an executable containing no catalog.
         let bin = dir.join("bin");
         fs::create_dir(&bin).unwrap();
         let command_name = format!("claude{}", std::env::consts::EXE_SUFFIX);
@@ -118,26 +116,21 @@ impl Gateway {
         let search_path =
             std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&host_path)))
                 .unwrap();
-        fs::write(dir.join("server.js"), FIXTURE_JS).unwrap();
         let log = fs::File::create(dir.join("gateway.log")).unwrap();
         let mut command = Command::new(GATEWAY_BIN);
         command
             .arg("serve")
             .arg("--cwd")
             .arg(&dir)
-            .arg("--node")
-            .arg(std::env::var("MULTICC_TEST_NODE").unwrap_or_else(|_| "node".to_string()))
+            .arg("--no-node")
             .arg("--ephemeral-loopback")
-            .arg("server.js")
             .env_clear()
             .env("PATH", search_path)
             .env("ACCESS_TOKEN", TOKEN)
             .env("HOME", &home)
             .env("MULTICC_DATA_DIR", &data)
-            .env("MULTICC_GATEWAY_UPSTREAM_WAIT_MS", "3000")
-            .env("MULTICC_GATEWAY_BACKOFF_SCALE", "0.01")
-            .env("FIXTURE_MODE", "echo")
-            .env("FIXTURE_STATE_DIR", &state)
+            .env("MULTICC_LAN_DISCOVERY", "0")
+            .env("MULTICC_HIBERNATION_DISABLED", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(log));
@@ -165,24 +158,38 @@ impl Gateway {
             child,
         };
         let deadline = Instant::now() + Duration::from_secs(15);
-        while !state.join("ready").exists() {
-            assert!(
-                Instant::now() < deadline,
-                "gateway never became ready\n{}",
-                gateway.log()
-            );
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = gateway.child.try_wait() {
+                panic!("gateway exited early ({status})\n{}", gateway.log());
+            }
+            if let Some(port) = gateway
+                .log()
+                .lines()
+                .find_map(|line| line.strip_prefix("[multicc-gateway] listening on 127.0.0.1:"))
+                .and_then(|port| port.split_whitespace().next())
+                .and_then(|port| port.parse::<u16>().ok())
+                .filter(|port| *port != 0)
+            {
+                if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    if stream
+                        .write_all(
+                            b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                        )
+                        .is_ok()
+                    {
+                        let mut reply = Vec::new();
+                        let _ = stream.read_to_end(&mut reply);
+                        if reply.starts_with(b"HTTP/1.1 200") {
+                            gateway.port = port;
+                            return gateway;
+                        }
+                    }
+                }
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
-        // Read the port the gateway already owns; never probe and release it.
-        gateway.port = gateway
-            .log()
-            .lines()
-            .find_map(|line| line.strip_prefix("[multicc-gateway] listening on 127.0.0.1:"))
-            .and_then(|port| port.split_whitespace().next())
-            .and_then(|port| port.parse::<u16>().ok())
-            .filter(|port| *port != 0)
-            .expect("gateway reported its actual loopback port");
-        gateway
+        panic!("gateway never became ready\n{}", gateway.log());
     }
 
     fn log(&self) -> String {

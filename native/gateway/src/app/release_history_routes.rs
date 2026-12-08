@@ -45,7 +45,7 @@
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, Uri};
+use axum::http::{HeaderMap, HeaderValue, Method, Response, Uri};
 use base64::Engine;
 use multicc_core::auth_runtime::Snapshot;
 use multicc_core::http_gate::{self, error_dto, is_private_network_address, query_value};
@@ -197,7 +197,6 @@ pub async fn handle(
     body: Body,
     peer: &str,
     snapshot: &Snapshot,
-    upstream: crate::forward::UpstreamHandle,
 ) -> Response<Body> {
     // Node's `gate('peer')` runs for every path, public ones included.
     if app.lan_only && !is_private_network_address(peer) {
@@ -364,7 +363,7 @@ pub async fn handle(
             } else {
                 serde_json::json!({"status":404,"bare":true,"headers":[["Cache-Control","no-store"]]})
             };
-            apk_download(app, ctx, answer, upstream).await
+            apk_download(app, ctx, answer).await
         }
         Route::Options { .. } => unreachable!("handled above"),
     }
@@ -384,12 +383,7 @@ pub async fn handle(
 ///   unclaimed request takes.
 /// * a verified release -> `res.redirect(302, url)` after two `res.set`s.
 /// * every other state -> `res.set('Cache-Control', 'no-store')` + a bare 404.
-async fn apk_download(
-    app: &Arc<App>,
-    ctx: &RequestCtx,
-    answer: Value,
-    upstream: crate::forward::UpstreamHandle,
-) -> Response<Body> {
+async fn apk_download(app: &Arc<App>, ctx: &RequestCtx, answer: Value) -> Response<Body> {
     if answer.get("fellThrough") == Some(&Value::Bool(true)) {
         if let Ok(uri) = Uri::try_from(ctx.original_url.as_str()) {
             if let Some(route) = super::static_assets_routes::claim(&ctx.method, uri.path()) {
@@ -409,7 +403,7 @@ async fn apk_download(
                 return super::static_web_root::handle(app, ctx, Some(&resolved)).await;
             }
         }
-        return crate::forward::forward(upstream, forward_request(ctx), None).await;
+        return crate::forward::not_found_response(ctx.method == Method::HEAD);
     }
     if let Some(redirect) = answer.get("redirect").and_then(Value::as_object) {
         let status = redirect
@@ -438,27 +432,6 @@ async fn apk_download(
         return response;
     }
     relay(ctx, answer)
-}
-
-/// The request as [`crate::forward::forward`] would have received it, rebuilt
-/// after `express.json` consumed it: the body is gone, and the hop-by-hop
-/// headers with it.
-fn forward_request(ctx: &RequestCtx) -> Request<Body> {
-    let mut builder = Request::builder()
-        .method(ctx.method.clone())
-        .uri(ctx.original_url.as_str());
-    for name in ctx.headers.names() {
-        if matches!(
-            name,
-            "connection" | "content-length" | "transfer-encoding" | "upgrade"
-        ) {
-            continue;
-        }
-        if let Some(value) = ctx.headers.get(name) {
-            builder = builder.header(name, value);
-        }
-    }
-    builder.body(Body::empty()).expect("static request parts")
 }
 
 #[cfg(test)]

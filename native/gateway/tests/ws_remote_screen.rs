@@ -98,9 +98,6 @@ fn app(token: &str) -> Arc<App> {
     let dir = temp_dir("app");
     let options = ServeOptions {
         cwd: dir,
-        node: None,
-        script: "server.js".to_string(),
-        script_args: Vec::new(),
         stdin_lifeline: false,
         ephemeral_loopback: false,
     };

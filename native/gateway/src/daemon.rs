@@ -1,14 +1,12 @@
-//! The front door itself: bind the public port, spawn and supervise Node on a
-//! loopback internal port, and serve each client connection over HTTP/1 with a
-//! router whose fallback forwards to Node 1:1 with a PROXY v1 header in front.
+//! The pure-Rust gateway daemon: binds the public port, initializes all native
+//! subsystems and background workers, and serves each accepted client
+//! connection over HTTP/1 + WebSocket.
 
 use std::io;
-use std::net::{TcpListener as StdListener, ToSocketAddrs};
+use std::net::ToSocketAddrs;
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use multicc_core::network_policy::{find_available_port, resolve_network_policy};
 use serde_json::{Map, Value};
@@ -16,14 +14,10 @@ use tokio::net::{TcpListener, TcpSocket};
 
 use crate::app::App;
 use crate::args::ServeOptions;
-use crate::backoff::RestartPolicy;
 use crate::forward::{native_routes, serve_connection, UpstreamHandle};
 
-const DEFAULT_UPSTREAM_WAIT_MS: u64 = 30_000;
-/// §6: while Node is down, retry the upstream connection every 100ms.
-const UPSTREAM_RETRY: Duration = Duration::from_millis(100);
-/// How often the supervisor looks at the child.
-const TICK: Duration = Duration::from_millis(50);
+/// Backoff after a transient `accept()` error.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
 fn log(message: &str) {
     // eprintln! panics when stderr is gone (a closed pipe); a log line must
@@ -32,7 +26,7 @@ fn log(message: &str) {
     let _ = writeln!(io::stderr(), "[multicc-gateway] {message}");
 }
 
-/// `--version` of the front door, printed by `main.rs`.
+/// Pure-Rust `multicc-gateway serve` entry point.
 pub async fn serve(mut options: ServeOptions) -> i32 {
     if let Err(error) = std::env::set_current_dir(&options.cwd) {
         log(&format!("cannot enter {}: {error}", options.cwd.display()));
@@ -47,11 +41,7 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
             return 1;
         }
     };
-    let env_file = if options.node_enabled() {
-        options.cwd.join(".env")
-    } else {
-        multicc_core::dotenv::config_path(&options.cwd)
-    };
+    let env_file = multicc_core::dotenv::config_path(&options.cwd);
     let dotenv_keys = load_dotenv(&env_file);
     prepare_windows_path();
     crate::egress_runtime::publish_host_runtime_manifest_default();
@@ -115,17 +105,10 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
             ""
         }
     ));
-    if !options.node_enabled() {
-        log(
-            "node runtime disabled (--no-node): pure-Rust mode active; unmatched routes answer 404",
-        );
-    }
+    log("node runtime disabled (--no-node): pure-Rust mode active; unmatched routes answer 404");
 
-    let upstream_wait = upstream_wait();
-    // One router for every client connection; the per-connection upstream
-    // handle is attached to each request by `serve_connection`.
     let app = Arc::new(App::from_env(&options, &policy));
-    if !options.node_enabled() {
+    {
         let data_root = app.data_root.clone();
         let package_root = app.package_root.clone();
         let _ = tokio::task::spawn_blocking(move || {
@@ -133,27 +116,23 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         })
         .await;
     }
-    // Standalone pure-Rust mode owns the access token, shutdown flag, revision
-    // and WS-ticket table locally. Without ACCESS_TOKEN the runtime runs in
+    // Pure-Rust mode owns the access token, shutdown flag, revision and
+    // WS-ticket table locally. Without ACCESS_TOKEN the runtime runs in
     // tokenless loopback-only mode (non-local peers are rejected by http_gate).
     // An unrepresentable token installs no runtime so auth-gated routes fail
     // closed with 503 `auth_runtime_unavailable`.
-    if options.node_enabled() {
-        debug_assert!(
-            !app.auth.has_local(),
-            "a --node front door must not own a second auth runtime"
-        );
-    } else {
-        app.host_lifecycle.remember_dotenv_keys(dotenv_keys.clone());
-        match app.auth.initialize_native(&app.data_root, std::env::var("ACCESS_TOKEN").ok()) {
-            Ok(true) => log("authentication runtime owned locally (--no-node)"),
-            Ok(false) => log(
-                "no ACCESS_TOKEN configured: authentication runtime owned locally in loopback-only mode",
-            ),
-            Err(error) => log(&format!(
-                "cannot install the local authentication runtime: {error}; auth-gated routes answer 503 auth_runtime_unavailable"
-            )),
-        }
+    app.host_lifecycle.remember_dotenv_keys(dotenv_keys);
+    match app
+        .auth
+        .initialize_native(&app.data_root, std::env::var("ACCESS_TOKEN").ok())
+    {
+        Ok(true) => log("authentication runtime owned locally (--no-node)"),
+        Ok(false) => log(
+            "no ACCESS_TOKEN configured: authentication runtime owned locally in loopback-only mode",
+        ),
+        Err(error) => log(&format!(
+            "cannot install the local authentication runtime: {error}; auth-gated routes answer 503 auth_runtime_unavailable"
+        )),
     }
     let root = app.data_root.clone();
     match tokio::task::spawn_blocking(move || crate::app::services::Runtime::load(&root)).await {
@@ -172,7 +151,7 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         ));
         return 1;
     }
-    let orchestration_worker = if !options.node_enabled() {
+    let orchestration_worker = {
         let root = app.data_root.clone();
         if let Err(error) = crate::router_tools::install(&app, bound) {
             log(&format!("cannot install native Router tools: {error}"));
@@ -267,42 +246,31 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
             }
         }
         match crate::app::orchestration_routes::start(&app, recovered_turns).await {
-            Ok(worker) => Some(worker),
+            Ok(worker) => worker,
             Err(error) => {
                 log(&format!("cannot start native orchestration: {error}"));
                 return 1;
             }
         }
-    } else {
-        None
     };
-    let remote_dispatch_worker = orchestration_worker.is_some().then(|| {
-        tokio::spawn(crate::app::cross_machine_dispatch::recover_remote(
-            Arc::downgrade(&app),
-        ))
-    });
-    let background_worker = if orchestration_worker.is_some() {
+    let remote_dispatch_worker = tokio::spawn(crate::app::cross_machine_dispatch::recover_remote(
+        Arc::downgrade(&app),
+    ));
+    let background_worker =
         match crate::app::orchestration_routes::background_delivery::start(&app).await {
-            Ok(worker) => Some(worker),
+            Ok(worker) => worker,
             Err(error) => {
                 log(&format!("cannot start native background delivery: {error}"));
                 return 1;
             }
-        }
-    } else {
-        None
-    };
+        };
     let aux_worker = app
         .aux_jobs
         .get()
         .map(|rt| tokio::spawn(rt.clone().run(app.clone())));
-    let classify_scan_worker = (!options.node_enabled())
-        .then(|| crate::app::turn_classify::start_periodic_scan(app.clone()));
-    let message_search_worker =
-        (!options.node_enabled()).then(|| crate::app::message_search_worker::start(app.clone()));
-    let cron_worker = if options.node_enabled() {
-        None
-    } else {
+    let classify_scan_worker = crate::app::turn_classify::start_periodic_scan(app.clone());
+    let message_search_worker = crate::app::message_search_worker::start(app.clone());
+    let cron_worker = {
         let records = match app.session_records() {
             Ok(records) => records,
             Err(error) => {
@@ -316,62 +284,45 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
             log(&format!("cannot recover unattended work: {error}"));
             return 1;
         }
-        Some(tokio::spawn(crate::app::cron_runtime::run(
-            app.clone(),
-            records,
-        )))
+        tokio::spawn(crate::app::cron_runtime::run(app.clone(), records))
     };
-    let trigger_worker = (!options.node_enabled()).then(|| {
-        tokio::spawn(crate::app::trigger_scheduler::run_trigger_loop(Arc::clone(
-            &app,
-        )))
-    });
-    let account_worker =
-        (!options.node_enabled()).then(|| crate::app::account_routes::start_refresh(&app));
-    let orphan_worker = (!options.node_enabled()).then(|| {
-        Arc::new(crate::app::directory_list::OrphanScanner::default())
-            .start(app.clone(), crate::app::task_routes::task_worktree_paths)
-    });
-    let docs_probe_worker = (!app.node_enabled).then(|| {
-        tokio::spawn(crate::app::docs_memory_routes::run_service_probes(
-            app.clone(),
-        ))
-    });
-    let channel_worker = if options.node_enabled() {
-        None
-    } else {
-        Some(crate::app::resident_channels::start(&app, port).await)
-    };
-    let plugin_catalog_worker = (!options.node_enabled())
-        .then(|| tokio::spawn(crate::app::plugins::catalog::run(app.clone())));
-    let archive_worker = (!options.node_enabled() && !options.ephemeral_loopback).then(|| {
+    let trigger_worker = tokio::spawn(crate::app::trigger_scheduler::run_trigger_loop(Arc::clone(
+        &app,
+    )));
+    let account_worker = crate::app::account_routes::start_refresh(&app);
+    let orphan_worker = Arc::new(crate::app::directory_list::OrphanScanner::default())
+        .start(app.clone(), crate::app::task_routes::task_worktree_paths);
+    let docs_probe_worker = tokio::spawn(crate::app::docs_memory_routes::run_service_probes(
+        app.clone(),
+    ));
+    let channel_worker = crate::app::resident_channels::start(&app, port).await;
+    let plugin_catalog_worker = tokio::spawn(crate::app::plugins::catalog::run(app.clone()));
+    let archive_worker = (!options.ephemeral_loopback).then(|| {
         tokio::spawn(crate::app::air_routes::native::run_archive_inactive_loop(
             app.clone(),
         ))
     });
-    let maintenance_workers =
-        (!options.node_enabled()).then(|| crate::app::maintenance::start(Arc::clone(&app)));
-    let extra_maintenance_workers = (!options.node_enabled() && !options.ephemeral_loopback)
+    let maintenance_workers = crate::app::maintenance::start(Arc::clone(&app));
+    let extra_maintenance_workers = (!options.ephemeral_loopback)
         .then(|| crate::app::maintenance_extra::start_extra_workers(Arc::clone(&app)));
-    let tunnel_monitor_worker =
-        (!options.node_enabled() && !options.ephemeral_loopback).then(|| {
-            tokio::spawn(crate::app::tunnel_settings::run_monitor_loop(Arc::clone(
-                &app,
-            )))
-        });
-    let skill_sync_worker = (!options.node_enabled() && !options.ephemeral_loopback).then(|| {
+    let tunnel_monitor_worker = (!options.ephemeral_loopback).then(|| {
+        tokio::spawn(crate::app::tunnel_settings::run_monitor_loop(Arc::clone(
+            &app,
+        )))
+    });
+    let skill_sync_worker = (!options.ephemeral_loopback).then(|| {
         tokio::spawn(crate::app::skill_sync_native::run_periodic_loop(
             Arc::clone(&app),
         ))
     });
-    let pricing_worker = (!options.node_enabled() && !options.ephemeral_loopback)
-        .then(|| crate::app::quota_routes::start_pricing(&app));
-    let lan_discovery_handle = if !options.node_enabled() && !options.ephemeral_loopback {
+    let pricing_worker =
+        (!options.ephemeral_loopback).then(|| crate::app::quota_routes::start_pricing(&app));
+    let lan_discovery_handle = if !options.ephemeral_loopback {
         crate::lan_discovery::start_with_host(Arc::clone(&app), &policy.host, port).await
     } else {
         None
     };
-    if !options.node_enabled() && !options.ephemeral_loopback {
+    if !options.ephemeral_loopback {
         crate::app::cli_tools_native::start_update_watch(Arc::clone(&app), app.cli_tools.clone());
         let app_agent = Arc::clone(&app);
         tokio::spawn(async move {
@@ -388,14 +339,7 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
             });
         }
     }
-    // One supervisor for the front door's own `multicc-remote` child. The HTTP
-    // forwarder, the WS bridge and the annotation relay all share this `Arc`:
-    // the process contract has exactly one owner of the child's stdin lifeline,
-    // so a per-surface supervisor would spawn a second child and split the
-    // loopback port/secret. `RemoteChild::new` does not spawn — the child starts
-    // on the first `ensure()` — so constructing it here costs nothing until a
-    // remote-screen request arrives, and `--no-node` gets it too because the
-    // child belongs to the front door, not to Node.
+    // One supervisor for the front door's own `multicc-remote` child.
     let remote_dir =
         crate::remote_child::remote_screen_dir(&app.data_root, &app.package_root, &app.home_dir);
     let remote_child = Arc::new(crate::remote_child::RemoteChild::new(
@@ -416,20 +360,6 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         crate::app::remote_annotation::RemoteAnnotation::new(remote_child, remote_dir),
     ));
     let router = native_routes(Arc::clone(&app));
-    // `--no-node`: no child is ever constructed, polled or restarted. The
-    // supervisor is `None` and each connection gets a fail-closed upstream.
-    let mut supervisor = options.node_enabled().then(|| {
-        Supervisor::new(
-            &options,
-            port,
-            RestartPolicy::new(backoff_scale()),
-            dotenv_keys,
-            Arc::clone(&app.auth),
-        )
-    });
-    if let Some(supervisor) = supervisor.as_mut() {
-        supervisor.start();
-    }
     let mut signals = match Signals::new() {
         Ok(signals) => signals,
         Err(error) => {
@@ -438,11 +368,7 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         }
     };
     let mut parent_lifeline = options.stdin_lifeline.then(watch_stdin);
-    let power_worker = if options.node_enabled() {
-        None
-    } else {
-        app.power.start().await
-    };
+    let power_worker = app.power.start().await;
     let assist_dir =
         crate::remote_child::assist_dir(&app.data_root, &app.package_root, &app.home_dir);
     let (stop_assist, stopped) = tokio::sync::oneshot::channel();
@@ -459,17 +385,7 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
                 match accepted {
                     Ok((stream, peer)) => {
                         let local = stream.local_addr().unwrap_or(peer);
-                        let upstream = match supervisor.as_mut() {
-                            Some(supervisor) => UpstreamHandle::new(
-                                supervisor.upstream_port(),
-                                upstream_wait,
-                                peer,
-                                local,
-                            ),
-                            // No child exists at all: the fallback answers 503
-                            // `node_runtime_absent` without waiting.
-                            None => UpstreamHandle::absent(peer, local),
-                        };
+                        let upstream = UpstreamHandle::new(peer, local);
                         let router = router.clone();
                         tokio::spawn(async move {
                             let _ = stream.set_nodelay(true);
@@ -478,11 +394,11 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
                     }
                     Err(error) => {
                         log(&format!("accept failed: {error}"));
-                        tokio::time::sleep(UPSTREAM_RETRY).await;
+                        tokio::time::sleep(ACCEPT_RETRY).await;
                     }
                 }
             }
-            _ = app.host_lifecycle.wait(), if !shutting_down && !options.node_enabled() => {
+            _ = app.host_lifecycle.wait(), if !shutting_down => {
                 shutting_down = true;
                 app.host_lifecycle.begin_shutdown();
                 app.auth.begin_shutdown();
@@ -496,24 +412,10 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
                         if !shutting_down {
                             shutting_down = true;
                             app.host_lifecycle.begin_shutdown();
-                            // `--no-node`: publish the stop in the local
-                            // snapshot before we exit, so in-flight requests
-                            // still inside the router see SERVER_SHUTTING_DOWN.
                             app.auth.begin_shutdown();
-                            if supervisor.is_some() {
-                                log("stop signal received; forwarding it to node and no longer accepting");
-                            } else {
-                                log("stop signal received; no node to stop, no longer accepting");
-                            }
+                            log("stop signal received; no node to stop");
                         }
-                        // `request_stop` is false when there is no Node to
-                        // wait for: with `--no-node` we are done immediately.
-                        if !supervisor
-                            .as_mut()
-                            .is_some_and(|supervisor| supervisor.request_stop(signal))
-                        {
-                            exit_code = Some(0);
-                        }
+                        exit_code = Some(0);
                     }
                 }
             }
@@ -522,125 +424,58 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
                 if !shutting_down {
                     shutting_down = true;
                     app.host_lifecycle.begin_shutdown();
-                    if !options.node_enabled() {
-                        app.host_lifecycle.response_grace().await;
-                    }
-                    // Same as a stop signal: the local snapshot learns first.
+                    app.host_lifecycle.response_grace().await;
                     app.auth.begin_shutdown();
-                    if supervisor.is_some() {
-                        log("stdin closed by our parent; stopping node and no longer accepting");
-                    } else {
-                        log("stdin closed by our parent; no node to stop, no longer accepting");
-                    }
+                    log("stdin closed by our parent; no node to stop");
                 }
-                if !supervisor
-                    .as_mut()
-                    .is_some_and(|supervisor| supervisor.request_stop(GatewaySignal::Interrupt))
-                {
-                    exit_code = Some(0);
-                }
-            }
-            _ = tokio::time::sleep(TICK) => {}
-        }
-
-        if let Some(supervisor) = supervisor.as_mut() {
-            if let Some((code, ran_for)) = supervisor.poll() {
-                if shutting_down {
-                    log(&format!("node exited with {code}"));
-                    exit_code = Some(code);
-                } else if code == 0 {
-                    // §7: Node only exits 0 on its own when it was asked to stop
-                    // for good (/api/desktop-shutdown) or to be restarted by
-                    // whoever started us (/api/restart in desktop mode). Either
-                    // way the decision is our parent's, exactly as it was before a
-                    // front door stood in between.
-                    log("node exited with 0 on its own; stopping");
-                    exit_code = Some(0);
-                } else {
-                    log(&format!("node exited with {code}; scheduling a restart"));
-                    supervisor.schedule_restart(code, ran_for);
-                }
-            }
-            // A restart that falls due in the same tick as a stop signal must not
-            // spawn a Node we are about to abandon.
-            if !shutting_down {
-                supervisor.start_if_due();
+                exit_code = Some(0);
             }
         }
         if exit_code.is_some() {
             break;
         }
     }
-    // Drain the front door's own remote child after Node has already been asked
-    // to stop and reaped, so the two children's stop order is unchanged: closing
-    // its stdin is the lifeline the process contract watches
-    // (docs/remote-screen-process.md §1), so it exits with the front door
-    // instead of lingering as an orphan. `--no-node` reaches here too, having no
-    // Node to wait for.
+
     if let Some((stop, worker)) = power_worker {
         let _ = stop.send(());
         let _ = worker.await;
     }
     app.host_doctors.shutdown().await;
     app.voice_native.shutdown().await;
-    if let Some(worker) = classify_scan_worker {
-        worker.abort();
-        let _ = worker.await;
-    }
-    if let Some(worker) = message_search_worker {
-        worker.abort();
-        let _ = worker.await;
-    }
+    classify_scan_worker.abort();
+    let _ = classify_scan_worker.await;
+    message_search_worker.abort();
+    let _ = message_search_worker.await;
     if let Some(worker) = aux_worker {
         worker.abort();
         let _ = worker.await;
     }
-    if let Some(worker) = background_worker {
-        worker.abort();
-        let _ = worker.await;
-    }
-    if let Some(worker) = remote_dispatch_worker {
-        worker.abort();
-        let _ = worker.await;
-    }
-    if let Some(worker) = cron_worker {
-        worker.abort();
-        let _ = worker.await;
-    }
-    if let Some(worker) = trigger_worker {
-        worker.abort();
-        let _ = worker.await;
-    }
-    if !options.node_enabled() && !app.native_chat.drain(&app).await {
+    background_worker.abort();
+    let _ = background_worker.await;
+    remote_dispatch_worker.abort();
+    let _ = remote_dispatch_worker.await;
+    cron_worker.abort();
+    let _ = cron_worker.await;
+    trigger_worker.abort();
+    let _ = trigger_worker.await;
+    if !app.native_chat.drain(&app).await {
         log("native chat writers still require exit verification");
     }
-    if let Some(worker) = orchestration_worker {
-        worker.abort();
-        let _ = worker.await;
-    }
-    if let Some(worker) = account_worker {
-        worker.abort();
-        let _ = worker.await;
-    }
-    if let Some(worker) = orphan_worker {
-        worker.abort();
-        let _ = worker.await;
-    }
-    if let Some(worker) = docs_probe_worker {
-        worker.abort();
-        let _ = worker.await;
-    }
-    if let Some(worker) = plugin_catalog_worker {
-        worker.abort();
-        let _ = worker.await;
-    }
+    orchestration_worker.abort();
+    let _ = orchestration_worker.await;
+    account_worker.abort();
+    let _ = account_worker.await;
+    orphan_worker.abort();
+    let _ = orphan_worker.await;
+    docs_probe_worker.abort();
+    let _ = docs_probe_worker.await;
+    plugin_catalog_worker.abort();
+    let _ = plugin_catalog_worker.await;
     if let Some(worker) = archive_worker {
         worker.abort();
         let _ = worker.await;
     }
-    if let Some(workers) = maintenance_workers {
-        workers.stop().await;
-    }
+    maintenance_workers.stop().await;
     if let Some(workers) = extra_maintenance_workers {
         for worker in workers {
             worker.abort();
@@ -662,9 +497,7 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
     if let Some(handle) = lan_discovery_handle {
         handle.stop().await;
     }
-    if let Some(worker) = channel_worker {
-        worker.stop().await;
-    }
+    channel_worker.stop().await;
     app.ops_terminal.shutdown().await;
     if let Err(error) = app.terminals.shutdown().await {
         log(&format!("terminal shutdown failed: {error}"));
@@ -684,15 +517,10 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
     exit_code.unwrap_or(0)
 }
 
-/// §2: returns the keys this front door took from `.env`, so the child does
-/// not inherit them: Node reads `.env` itself, and a value the UI rewrote
-/// there (ACCESS_TOKEN) must win when Node is relaunched.
 fn load_dotenv(path: &Path) -> Vec<String> {
-    // §2: a missing .env is not an error.
     let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
     };
-    // Node's readFileSync(path, 'utf8') replaces invalid sequences.
     let text = String::from_utf8_lossy(&bytes);
     multicc_core::dotenv::apply_to_process_env(&text)
         .into_iter()
@@ -757,23 +585,8 @@ fn current_env() -> Map<String, Value> {
         .collect()
 }
 
-fn upstream_wait() -> Duration {
-    let milliseconds = std::env::var("MULTICC_GATEWAY_UPSTREAM_WAIT_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(DEFAULT_UPSTREAM_WAIT_MS);
-    Duration::from_millis(milliseconds)
-}
-
-fn backoff_scale() -> f64 {
-    std::env::var("MULTICC_GATEWAY_BACKOFF_SCALE")
-        .ok()
-        .and_then(|value| value.parse::<f64>().ok())
-        .unwrap_or(1.0)
-}
-
-/// Node's `server.listen` uses a backlog of 511; std's default is 128.
-const NODE_BACKLOG: u32 = 511;
+/// Listen backlog matching historical server behavior (std's default is 128).
+const LISTEN_BACKLOG: u32 = 511;
 
 fn bind_public(host: &str, port: u16) -> io::Result<TcpListener> {
     let mut last_error = None;
@@ -784,11 +597,10 @@ fn bind_public(host: &str, port: u16) -> io::Result<TcpListener> {
             } else {
                 TcpSocket::new_v6()?
             };
-            // libuv sets SO_REUSEADDR on every Unix listener.
             #[cfg(unix)]
             socket.set_reuseaddr(true)?;
             socket.bind(address)?;
-            socket.listen(NODE_BACKLOG)
+            socket.listen(LISTEN_BACKLOG)
         };
         match attempt() {
             Ok(listener) => return Ok(listener),
@@ -799,243 +611,7 @@ fn bind_public(host: &str, port: u16) -> io::Result<TcpListener> {
         .unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no address to bind")))
 }
 
-/// §3: bind `127.0.0.1:0`, keep the number, release the probe socket.
-fn reserve_internal_port() -> io::Result<u16> {
-    let listener = StdListener::bind(("127.0.0.1", 0))?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
-    Ok(port)
-}
-
-/// Exit 75 means "this internal port is taken", so the replacement must not be
-/// the same number. The probe for the old port was released before Node even
-/// started, so a fresh `:0` bind can hand it back; retry a few times.
-fn reserve_other_internal_port(previous: u16) -> io::Result<u16> {
-    for _ in 0..64 {
-        let port = reserve_internal_port()?;
-        if port != previous {
-            return Ok(port);
-        }
-    }
-    reserve_internal_port()
-}
-
-// ── supervision ─────────────────────────────────────────────────────────────
-
-struct Node {
-    _auth: crate::auth_control::Registration,
-    child: Child,
-    started: Instant,
-    /// Node's stdin. Never written: it only has to stay open. Whenever this
-    /// process goes away (clean exit, panic, SIGKILL) the kernel closes it and
-    /// Node reads EOF and shuts itself down, so it can never outlive us as an
-    /// orphan still running every timer and CLI turn (docs/gateway.md §3).
-    /// Windows has no signals: closing it on purpose is how a stop reaches Node.
-    #[cfg_attr(unix, allow(dead_code))]
-    lifeline: Option<ChildStdin>,
-}
-
-struct Supervisor<'a> {
-    options: &'a ServeOptions,
-    public_port: u16,
-    internal_port: u16,
-    upstream_port: Arc<AtomicU16>,
-    node: Option<Node>,
-    restart_at: Option<Instant>,
-    policy: RestartPolicy,
-    dotenv_keys: Vec<String>,
-    auth: Arc<crate::auth_control::Bridge>,
-}
-
-impl<'a> Supervisor<'a> {
-    fn new(
-        options: &'a ServeOptions,
-        public_port: u16,
-        policy: RestartPolicy,
-        dotenv_keys: Vec<String>,
-        auth: Arc<crate::auth_control::Bridge>,
-    ) -> Self {
-        // No child exists yet: any value will do until `start` reserves one.
-        Self {
-            options,
-            public_port,
-            internal_port: 0,
-            upstream_port: Arc::new(AtomicU16::new(0)),
-            node: None,
-            restart_at: None,
-            policy,
-            dotenv_keys,
-            auth,
-        }
-    }
-
-    fn upstream_port(&self) -> Arc<AtomicU16> {
-        Arc::clone(&self.upstream_port)
-    }
-
-    /// Passes a stop on to Node: the same signal on Unix, EOF on its lifeline
-    /// on Windows (both end in Node's graceful shutdown). False when there is
-    /// no Node to wait for.
-    fn request_stop(&mut self, signal: GatewaySignal) -> bool {
-        let Some(node) = self.node.as_mut() else {
-            return false;
-        };
-        #[cfg(unix)]
-        forward_signal(node.child.id(), signal);
-        #[cfg(not(unix))]
-        {
-            let _ = signal;
-            node.lifeline = None;
-        }
-        true
-    }
-
-    fn start(&mut self) {
-        if self.internal_port == 0 {
-            match reserve_internal_port() {
-                Ok(port) => self.internal_port = port,
-                Err(error) => {
-                    log(&format!("cannot reserve an internal port: {error}"));
-                    self.restart_at = Some(Instant::now() + Duration::from_millis(500));
-                    return;
-                }
-            }
-        }
-        self.upstream_port
-            .store(self.internal_port, Ordering::SeqCst);
-        let auth = match self.auth.open() {
-            Ok(auth) => auth,
-            Err(_) => {
-                log("cannot bind authentication control channel");
-                self.restart_at = Some(Instant::now() + Duration::from_millis(500));
-                return;
-            }
-        };
-        match spawn_node(
-            self.options,
-            self.public_port,
-            self.internal_port,
-            &self.dotenv_keys,
-            &auth,
-        ) {
-            Ok(mut child) => {
-                log(&format!(
-                    "node started (pid {}), internal port {}",
-                    child.id(),
-                    self.internal_port
-                ));
-                let lifeline = child.stdin.take();
-                self.node = Some(Node {
-                    _auth: auth,
-                    child,
-                    started: Instant::now(),
-                    lifeline,
-                });
-                self.restart_at = None;
-            }
-            Err(error) => {
-                log(&format!(
-                    "cannot start {}: {error}",
-                    self.options.node.as_deref().unwrap_or("node")
-                ));
-                self.restart_at =
-                    Some(Instant::now() + self.policy.next_delay(Some(1), Duration::ZERO));
-            }
-        }
-    }
-
-    fn start_if_due(&mut self) {
-        if self.node.is_some() {
-            return;
-        }
-        if let Some(at) = self.restart_at {
-            if Instant::now() >= at {
-                self.restart_at = None;
-                self.start();
-            }
-        }
-    }
-
-    /// Returns the child's exit code and how long it ran, and clears it.
-    fn poll(&mut self) -> Option<(i32, Duration)> {
-        let node = self.node.as_mut()?;
-        match node.child.try_wait() {
-            Ok(Some(status)) => {
-                let code = exit_status_code(status);
-                let ran_for = node.started.elapsed();
-                self.node = None;
-                // Until the replacement starts, the old internal port belongs
-                // to nobody; another process could take it and receive client
-                // bytes. Clients wait on 0 instead.
-                self.upstream_port.store(0, Ordering::SeqCst);
-                Some((code, ran_for))
-            }
-            Ok(None) => None,
-            Err(error) => {
-                log(&format!("cannot poll node: {error}"));
-                None
-            }
-        }
-    }
-
-    fn schedule_restart(&mut self, code: i32, ran_for: Duration) {
-        // §4/§7: exit 75 means the internal port was taken; pick a new one.
-        if code == 75 {
-            match reserve_other_internal_port(self.internal_port) {
-                Ok(port) => {
-                    self.internal_port = port;
-                    log(&format!("internal port collision; trying {port} next"));
-                }
-                Err(error) => log(&format!("cannot reserve a new internal port: {error}")),
-            }
-        }
-        self.restart_at = Some(Instant::now() + self.policy.next_delay(Some(code), ran_for));
-    }
-}
-
-fn spawn_node(
-    options: &ServeOptions,
-    public_port: u16,
-    internal_port: u16,
-    dotenv_keys: &[String],
-    auth: &crate::auth_control::Registration,
-) -> io::Result<Child> {
-    let Some(node) = options.node.as_deref() else {
-        return Err(io::Error::other("node runtime disabled (--no-node)"));
-    };
-    let mut command = Command::new(node);
-    for key in dotenv_keys {
-        command.env_remove(key);
-    }
-    command
-        .current_dir(&options.cwd)
-        .arg(&options.script)
-        .args(&options.script_args)
-        .env("MULTICC_GATEWAY_CHILD", "1")
-        .env("MULTICC_GATEWAY_AUTH_PORT", auth.port.to_string())
-        .env("MULTICC_GATEWAY_AUTH_CAPABILITY", &auth.capability)
-        .env_remove("MULTICC_GATEWAY_SOURCE_PORT")
-        .env_remove("MULTICC_GATEWAY_SOURCE_CAPABILITY")
-        .env_remove("MULTICC_GATEWAY_CHAT_PORT")
-        .env_remove("MULTICC_GATEWAY_CHAT_CAPABILITY")
-        .env("MULTICC_GATEWAY_INTERNAL_PORT", internal_port.to_string())
-        .env("MULTICC_GATEWAY_PID", std::process::id().to_string())
-        .env("PORT", public_port.to_string())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-    // A desktop launcher starts us without a console. Without this flag
-    // Windows would give the Node console program a new, visible one.
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    command.spawn()
-}
-
-/// §7 `--stdin-lifeline`: a blocking reader thread that reports EOF (or a read
+/// `--stdin-lifeline`: a blocking reader thread that reports EOF (or a read
 /// error) once. The bytes themselves mean nothing.
 fn watch_stdin() -> tokio::sync::oneshot::Receiver<()> {
     let (gone, receiver) = tokio::sync::oneshot::channel();
@@ -1060,20 +636,6 @@ async fn parent_gone(lifeline: &mut Option<tokio::sync::oneshot::Receiver<()>>) 
         }
         None => std::future::pending().await,
     }
-}
-
-fn exit_status_code(status: ExitStatus) -> i32 {
-    if let Some(code) = status.code() {
-        return code;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if let Some(signal) = status.signal() {
-            return 128 + signal;
-        }
-    }
-    1
 }
 
 // ── signals ─────────────────────────────────────────────────────────────────
@@ -1124,18 +686,5 @@ impl Signals {
     pub async fn next(&mut self) -> GatewaySignal {
         let _ = tokio::signal::ctrl_c().await;
         GatewaySignal::Interrupt
-    }
-}
-
-#[cfg(unix)]
-fn forward_signal(pid: u32, signal: GatewaySignal) {
-    let number = match signal {
-        GatewaySignal::Interrupt => libc::SIGINT,
-        GatewaySignal::Terminate => libc::SIGTERM,
-        GatewaySignal::Hangup => libc::SIGHUP,
-    };
-    // SAFETY: kill(2) with a pid we spawned and a signal number from libc.
-    unsafe {
-        libc::kill(pid as libc::pid_t, number);
     }
 }

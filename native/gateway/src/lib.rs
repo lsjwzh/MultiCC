@@ -1,12 +1,4 @@
-//! `multicc-gateway` — the Rust front door that owns the public port and
-//! supervises the Node server behind it.
-//!
-//! It is an L7 HTTP front door: hyper's HTTP/1 server answers native routes
-//! (none in production yet) and forwards everything else to Node over one
-//! dedicated upstream connection per client connection, with a PROXY v1 header
-//! written before the first request. The contract (command line, port policy,
-//! child environment, PROXY line, forwarding, supervision) is
-//! `docs/gateway.md`.
+//! `multicc-gateway` — the pure-Rust MultiCC HTTP/WebSocket server.
 
 pub mod acp_bridge;
 pub mod agy_relay_client;
@@ -16,8 +8,6 @@ pub mod agy_resident;
 pub mod app;
 pub mod args;
 pub mod auth_control;
-pub mod backoff;
-pub mod chat_bridge;
 pub mod claude_relay_client;
 pub mod claude_sdk_bridge;
 pub mod cli_bin;
@@ -33,11 +23,9 @@ pub mod effort_catalog_update;
 pub mod egress_runtime;
 pub mod forward;
 pub mod host_exec;
-pub mod host_port;
 pub mod intelligence_catalog_update;
 pub mod lan_discovery;
 pub mod outbound;
-pub mod proxy_header;
 pub mod remote_child;
 pub mod router_mcp;
 pub mod router_tools;

@@ -168,13 +168,13 @@ pub fn claim(app: &App, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opti
     let (relative, index) = match static_web::path_plan(stripped) {
         PathPlan::Index { directory } => (directory, true),
         PathPlan::File { relative } => (relative, false),
-        PathPlan::Fallthrough { .. } => return (!app.node_enabled).then_some(Resolved::Denied),
+        PathPlan::Fallthrough { .. } => return Some(Resolved::Denied),
     };
     if relative
         .split(['/', '\\'])
         .any(|part| part.starts_with('.'))
     {
-        return (!app.node_enabled).then_some(Resolved::Denied);
+        return Some(Resolved::Denied);
     }
     let roots = served_roots(app);
     let location = static_web::directory_location(original);

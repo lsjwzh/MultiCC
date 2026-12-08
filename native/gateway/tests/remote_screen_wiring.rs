@@ -26,7 +26,7 @@ use common::fixture;
 use serde_json::Value;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::ExitStatus;
@@ -42,14 +42,9 @@ use tokio_tungstenite::{
 };
 
 const GATEWAY_BIN: &str = env!("CARGO_BIN_EXE_multicc-gateway");
-const UPSTREAM: &str = include_str!("fixtures/upstream.js");
 const TOKEN: &str = "wiring-token";
 
 type Ws = WebSocketStream<MaybeTlsStream<TokioTcp>>;
-
-fn node_binary() -> String {
-    std::env::var("MULTICC_TEST_NODE").unwrap_or_else(|_| "node".to_string())
-}
 
 fn unique(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -62,84 +57,40 @@ fn unique(tag: &str) -> PathBuf {
     ))
 }
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
-
 struct Gateway {
     dir: PathBuf,
-    state: PathBuf,
     home: PathBuf,
     port: u16,
     child: Child,
 }
 
 impl Gateway {
-    /// `--node` against the Node fixture; `MULTICC_REMOTE_BIN` points at the
-    /// fake `multicc-remote` so the front door spawns it on demand.
-    fn start_node(tag: &str, extra: &[(&str, String)]) -> Self {
-        for _ in 0..5 {
-            match Self::try_spawn(tag, true, extra) {
-                Some(gateway) => return gateway,
-                None => continue,
-            }
-        }
-        panic!("could not find a free public port after 5 attempts");
-    }
-
-    /// `--no-node`: no Node child exists, but the front door still owns its
-    /// `multicc-remote` child and a local auth runtime (from `ACCESS_TOKEN`), so
-    /// tickets and the gated routes work without Node.
+    /// Pure-Rust `--no-node`: the front door owns its `multicc-remote` child
+    /// and a local auth runtime (from `ACCESS_TOKEN`).
     fn start_no_node(tag: &str, extra: &[(&str, String)]) -> Self {
-        Self::try_spawn(tag, false, extra).expect("--no-node spawn")
-    }
-
-    fn try_spawn(tag: &str, with_node: bool, extra: &[(&str, String)]) -> Option<Self> {
         let dir = unique(tag);
-        let state = dir.join("state");
         let home = dir.join("home");
         let empty = dir.join("empty-path");
-        fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&empty).unwrap();
-        fs::write(dir.join("server.js"), if with_node { UPSTREAM } else { "" }).unwrap();
         let remote_bin = fixture();
         let log = fs::File::create(dir.join("gateway.log")).unwrap();
-        let port = if with_node { free_port() } else { 0 };
 
         let mut command = Command::new(GATEWAY_BIN);
         command
             .arg("serve")
             .arg("--cwd")
             .arg(&dir)
+            .arg("--no-node")
+            .arg("--ephemeral-loopback")
             .env_clear()
             .env("MULTICC_REMOTE_BIN", &remote_bin)
-            .env("MULTICC_GATEWAY_UPSTREAM_WAIT_MS", "3000")
-            .env("MULTICC_GATEWAY_BACKOFF_SCALE", "0.01")
-            .env("FIXTURE_STATE_DIR", &state)
+            .env("PATH", &empty)
+            .env("MULTICC_LAN_DISCOVERY", "0")
+            .env("MULTICC_HIBERNATION_DISABLED", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(log));
-        if with_node {
-            command
-                .arg("--node")
-                .arg(node_binary())
-                .arg("server.js")
-                .env(
-                    "PATH",
-                    std::env::var_os("PATH")
-                        .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
-                )
-                .env("PORT", port.to_string());
-        } else {
-            command
-                .arg("--no-node")
-                .arg("--ephemeral-loopback")
-                .env("PATH", &empty);
-        }
-        // Windows needs its system variables even in a cleared environment;
-        // HOME/SYSTEMROOT drive the child's `os.homedir()` and Winsock.
         for key in [
             "SystemRoot",
             "SYSTEMROOT",
@@ -155,8 +106,6 @@ impl Gateway {
                 command.env(key, value);
             }
         }
-        // After the system vars, so the front door's data root is deterministic
-        // (the annotation path check depends on it).
         command
             .env("ACCESS_TOKEN", TOKEN)
             .env("HOME", &home)
@@ -169,45 +118,29 @@ impl Gateway {
         let child = command.spawn().expect("spawn multicc-gateway");
         let mut gateway = Gateway {
             dir,
-            state,
             home,
-            port,
+            port: 0,
             child,
         };
-        if with_node {
-            // The public listener binds before Node starts, but gated routes
-            // need Node's control channel (`state/ready` is its marker).
-            if !gateway.wait_for(&gateway.state.join("ready"), Duration::from_secs(15)) {
-                if gateway.log().contains("cannot bind") {
-                    return None;
-                }
-                panic!(
-                    "gateway/node never became ready\n--- log ---\n{}",
-                    gateway.log()
-                );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let port = loop {
+            if let Some(port) = parse_listening(&gateway.log()) {
+                break port;
             }
-        } else {
-            // `--ephemeral-loopback`: learn the port from the listening line.
-            let deadline = Instant::now() + Duration::from_secs(20);
-            let port = loop {
-                if let Some(port) = parse_listening(&gateway.log()) {
-                    break port;
-                }
-                assert!(
-                    gateway.child.try_wait().unwrap().is_none(),
-                    "gateway exited before listening\n{}",
-                    gateway.log()
-                );
-                assert!(
-                    Instant::now() < deadline,
-                    "gateway never listened\n--- log ---\n{}",
-                    gateway.log()
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            };
-            gateway.port = port;
-        }
-        Some(gateway)
+            assert!(
+                gateway.child.try_wait().unwrap().is_none(),
+                "gateway exited before listening\n{}",
+                gateway.log()
+            );
+            assert!(
+                Instant::now() < deadline,
+                "gateway never listened\n--- log ---\n{}",
+                gateway.log()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        gateway.port = port;
+        gateway
     }
 
     fn log(&self) -> String {
@@ -257,6 +190,7 @@ impl Gateway {
     }
 
     /// Poll a path for existence (the fixture writes markers out of band).
+    #[cfg(unix)]
     fn wait_for(&self, path: &Path, limit: Duration) -> bool {
         let deadline = Instant::now() + limit;
         while Instant::now() < deadline {
@@ -266,11 +200,6 @@ impl Gateway {
             std::thread::sleep(Duration::from_millis(20));
         }
         path.exists()
-    }
-
-    /// The Node fixture's request log (one JSON line per request it received).
-    fn node_requests(&self) -> Vec<Value> {
-        jsonl(&self.state.join("requests.log"))
     }
 }
 
@@ -430,9 +359,9 @@ fn process_alive(pid: libc::pid_t) -> bool {
 // ── (a) HTTP reaches the Rust forwarder, not Node ───────────────────────────
 
 #[test]
-fn http_remote_screen_reaches_the_rust_forwarder_not_node() {
+fn http_remote_screen_reaches_the_rust_forwarder() {
     let requests = unique("remote-requests");
-    let gateway = Gateway::start_node(
+    let gateway = Gateway::start_no_node(
         "http",
         &[(
             "FIXTURE_REQUESTS_FILE",
@@ -457,22 +386,13 @@ fn http_remote_screen_reaches_the_rust_forwarder_not_node() {
         Some("fixture")
     );
 
-    // The forwarder really reached the multicast-remote fixture.
+    // The forwarder really reached the multicc-remote fixture.
     let recorded = jsonl(&requests);
     assert!(
         recorded
             .iter()
             .any(|record| record["target"] == "/api/remote-screen/capabilities"),
         "the fake remote did not receive the forward: {recorded:?}"
-    );
-    // ...and Node never saw it.
-    assert!(
-        gateway.node_requests().iter().all(|record| !record["url"]
-            .as_str()
-            .unwrap_or("")
-            .starts_with("/api/remote-screen")),
-        "the request was forwarded to Node: {:?}",
-        gateway.node_requests()
     );
     let _ = fs::remove_file(&requests);
 }
@@ -520,16 +440,10 @@ async fn ws_remote_screen_refuses_ticketless_and_bridges_a_ticket() {
     assert_eq!(echoed, Message::Text("hello".into()));
 }
 
-/// The production default is `--node`: Node owns the authentication runtime and
-/// the front door reaches it over the control channel. A public peer carrying a
-/// valid credential must be admitted there exactly as under `--no-node`; the
-/// admission facts may not depend on the front door owning a local runtime.
-/// (A peer on the loopback host is admitted regardless, which is why only a
-/// public `Host` can tell the two apart.)
 #[tokio::test]
-async fn ws_remote_screen_admits_a_credentialed_public_peer_under_node() {
-    let gateway = Gateway::start_node(
-        "ws-node",
+async fn ws_remote_screen_admits_a_credentialed_public_peer() {
+    let gateway = Gateway::start_no_node(
+        "ws-legacy-token",
         &[
             ("FIXTURE_WS", "echo".to_string()),
             ("MULTICC_ALLOW_LEGACY_WS_TOKEN", "1".to_string()),
@@ -537,8 +451,7 @@ async fn ws_remote_screen_admits_a_credentialed_public_peer_under_node() {
     );
     let addr = gateway.addr();
 
-    // Control: no credential is still refused, so a pass below cannot be
-    // "everything is admitted".
+    // Control: no credential is still refused.
     let mut refused = connect_ws(addr, "", "box.example.com").await;
     let (code, reason) = next_close(&mut refused, Duration::from_secs(8))
         .await
@@ -552,37 +465,49 @@ async fn ws_remote_screen_admits_a_credentialed_public_peer_under_node() {
         .expect("send text");
     let echoed = next_data(&mut admitted, Duration::from_secs(8))
         .await
-        .expect("a credentialed public peer must be bridged under --node");
+        .expect("a credentialed public peer must be bridged");
     assert_eq!(echoed, Message::Text("hello".into()));
 }
 
-/// The app's path: it asks for a one-use ticket and connects with it. Under
-/// `--node` the redemption goes over the control channel to Node, so a public
-/// peer's ticket must be redeemed there, once, for this very path. The fixture
-/// redeems `fixture-ticket` for `/ws/remote-screen` a single time.
 #[tokio::test]
-async fn ws_remote_screen_redeems_a_ticket_over_the_control_channel_once() {
-    let gateway = Gateway::start_node("ws-node-ticket", &[("FIXTURE_WS", "echo".to_string())]);
+async fn ws_remote_screen_redeems_a_ticket_once() {
+    let gateway = Gateway::start_no_node("ws-ticket-once", &[("FIXTURE_WS", "echo".to_string())]);
     let addr = gateway.addr();
 
-    let mut admitted = connect_ws(addr, "?ticket=fixture-ticket", "box.example.com").await;
+    let ticket_response = gateway.raw(&http_request(
+        "POST",
+        "/api/auth/ws-ticket",
+        &format!("127.0.0.1:{}", gateway.port),
+        &[
+            ("Content-Type", "application/json"),
+            ("X-Access-Token", TOKEN),
+        ],
+        r#"{"path":"/ws/remote-screen"}"#,
+    ));
+    assert_eq!(ticket_response.status, 200, "{}", ticket_response.text());
+    let ticket = ticket_response.json()["ticket"]
+        .as_str()
+        .expect("ticket")
+        .to_string();
+
+    let mut admitted = connect_ws(addr, &format!("?ticket={ticket}"), "box.example.com").await;
     admitted
         .send(Message::Text("hello".into()))
         .await
         .expect("send text");
     let echoed = next_data(&mut admitted, Duration::from_secs(8))
         .await
-        .expect("a ticket Node redeems for this path must be bridged under --node");
+        .expect("a valid one-use ticket must be bridged");
     assert_eq!(echoed, Message::Text("hello".into()));
 
-    // The same ticket again: Node already spent it, so the front door refuses.
-    let mut replay = connect_ws(addr, "?ticket=fixture-ticket", "box.example.com").await;
+    // Replaying the spent ticket is refused.
+    let mut replay = connect_ws(addr, &format!("?ticket={ticket}"), "box.example.com").await;
     let (code, reason) = next_close(&mut replay, Duration::from_secs(8))
         .await
         .expect("a refusal close frame");
     assert_eq!(code, 4003, "reason={reason}");
 
-    // A ticket Node does not know is refused as well.
+    // A forged ticket is refused as well.
     let mut forged = connect_ws(addr, "?ticket=not-a-ticket", "box.example.com").await;
     let (code, reason) = next_close(&mut forged, Duration::from_secs(8))
         .await
@@ -590,28 +515,14 @@ async fn ws_remote_screen_redeems_a_ticket_over_the_control_channel_once() {
     assert_eq!(code, 4003, "reason={reason}");
 }
 
-// ── (c) annotation: own-shot bypasses the Node host; a miss keeps it ─────────
+// ── (c) annotation: own-shot relays to remote child; miss falls through ────
 
 #[test]
-fn annotation_own_shot_skips_the_node_host_but_a_miss_keeps_it() {
-    let script = unique("host-script");
-    fs::write(
-        &script,
-        r#"{"events":{"ops":{"annotation-relay":{"relayed":1,"results":[{"ok":true,"text":"host"}]}}}}"#,
-    )
-    .unwrap();
-    let gateway = Gateway::start_node(
-        "annotation",
-        &[
-            ("FIXTURE_ANNOTATION", "ok".to_string()),
-            ("FIXTURE_HOST_SCRIPT", script.to_string_lossy().into_owned()),
-        ],
-    );
-    let events = gateway.state.join("events-calls.jsonl");
+fn annotation_own_shot_relays_to_remote_child_and_miss_falls_through() {
+    let gateway = Gateway::start_no_node("annotation", &[("FIXTURE_ANNOTATION", "ok".to_string())]);
     let dir = gateway.remote_dir();
 
-    // Own shot: `src` resolves inside DIR as `shot-<digits>.png` (the file need
-    // not exist). The child answers, the Node host is never asked.
+    // Own shot: `src` resolves inside DIR as `shot-<digits>.png`.
     let own = dir.join("shot-42.png");
     let body = format!(
         r#"{{"sessionId":"s1","src":{},"width":10,"height":10,"kind":"shot","a":null,"b":null}}"#,
@@ -630,19 +541,9 @@ fn annotation_own_shot_skips_the_node_host_but_a_miss_keeps_it() {
     assert_eq!(response.status, 200, "{}", response.text());
     let answer = response.json();
     assert_eq!(answer["relayed"], 1, "{}", response.text());
-    // The child's fixture answer, not the host's.
     assert_eq!(answer["results"][0]["text"], "done", "{}", response.text());
-    // The Node host may see other traffic, but never an annotation relay for a
-    // shot the front door recognised as the remote screen's own.
-    assert!(
-        jsonl(&events)
-            .iter()
-            .all(|call| call["op"] != "annotation-relay"),
-        "the Node host was called for an own-shot: {:?}",
-        jsonl(&events)
-    );
 
-    // Miss: a `src` outside DIR goes to the Node host exactly as before.
+    // Miss: a `src` outside DIR falls through to the native annotation relay (no webhooks configured -> relayed: 0).
     let outside = gateway.home.join("elsewhere").join("shot-7.png");
     let body = format!(
         r#"{{"sessionId":"s1","src":{},"width":10,"height":10,"kind":"shot","a":null,"b":null}}"#,
@@ -659,13 +560,7 @@ fn annotation_own_shot_skips_the_node_host_but_a_miss_keeps_it() {
         &body,
     ));
     assert_eq!(response.status, 200, "{}", response.text());
-    assert_eq!(response.json()["results"][0]["text"], "host");
-    let calls = jsonl(&events);
-    assert!(
-        calls.iter().any(|call| call["op"] == "annotation-relay"),
-        "the Node host was not called for a non-own-shot: {calls:?}"
-    );
-    let _ = fs::remove_file(&script);
+    assert_eq!(response.json()["relayed"], 0, "{}", response.text());
 }
 
 // ── (d) a stop signal drains the multicast-remote child ─────────────────────

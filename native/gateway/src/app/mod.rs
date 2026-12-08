@@ -792,11 +792,6 @@ pub struct App {
     pub lan_only: bool,
     pub allow_remote: bool,
     pub allow_legacy_token_query: bool,
-    /// `--node` was given. The authentication runtime (access token, sessions,
-    /// WS tickets, shutdown flag) lives in that Node child; `--no-node` owns a
-    /// local copy when `.env` supplied a usable ACCESS_TOKEN. A route that needs
-    /// the snapshot with neither owner fails closed (docs/gateway.md §8.1).
-    pub node_enabled: bool,
     git_push_states: directory_list::PushStates,
     pub(crate) ws_clients: repo_operations::Gauge,
     battery: host_battery::Reader,
@@ -940,12 +935,9 @@ pub struct App {
     /// The front door's single outbound HTTP exit: proxy discovery, NO_PROXY
     /// and loopback rules are the Node runtime's (`src/network/outbound.js`).
     pub outbound: crate::outbound::Outbound,
-    /// The Node package root (the directory of the script we run): the
-    /// version-check route reads package.json and .multicc_channel from it.
+    /// The package root (`--cwd`): version-check reads `package.json` and
+    /// `.multicc_channel` from it.
     pub package_root: PathBuf,
-    /// `--node <executable>` passed to `multicc-gateway serve` (used by Host
-    /// CLI relays to spawn the packaged Router MCP entry).
-    pub node_bin: Option<String>,
     /// `os.homedir()`: the official-account store lives under it.
     pub home_dir: PathBuf,
     /// The Node child's `process.cwd()` (physical path): what `path.resolve`
@@ -976,14 +968,7 @@ impl App {
     }
 
     pub fn package_root(options: &ServeOptions) -> PathBuf {
-        if !options.node_enabled() {
-            return options.cwd.clone();
-        }
-        let script = options.cwd.join(&options.script);
-        std::fs::canonicalize(&script)
-            .ok()
-            .and_then(|path| path.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| options.cwd.clone())
+        options.cwd.clone()
     }
 
     pub(crate) fn data_root_from_env(package_root: &Path) -> PathBuf {
@@ -1023,16 +1008,13 @@ impl App {
             router_tools: Default::default(),
             terminals: Default::default(),
             ops_terminal: Default::default(),
-            host_lifecycle: host_lifecycle::Lifecycle::new(
-                !options.node_enabled() && options.stdin_lifeline,
-            ),
+            host_lifecycle: host_lifecycle::Lifecycle::new(options.stdin_lifeline),
             host_doctors: host_doctor::Doctors::default(),
             scan_history: scan::ScanHistory::default(),
             codex_proxy_trace: system::ProxyTrace::default(),
             lan_only: policy.lan_only,
             allow_remote: policy.allow_remote,
             allow_legacy_token_query: env_enabled(&env_text("MULTICC_ALLOW_LEGACY_TOKEN_QUERY")),
-            node_enabled: options.node_enabled(),
             git_push_states: directory_list::PushStates::default(),
             ws_clients: Default::default(),
             battery: host_battery::Reader::default(),
@@ -1091,7 +1073,6 @@ impl App {
             account_subscription: subscriptions,
             outbound: crate::outbound::Outbound::from_process(),
             package_root,
-            node_bin: options.node.clone(),
             home_dir,
             node_cwd: physical_dir(&options.cwd),
         }
@@ -1240,8 +1221,6 @@ pub async fn handle(
     route: Route,
     request: Request<Body>,
     client: SocketAddr,
-    _host: u16,
-    upstream: crate::forward::UpstreamHandle,
 ) -> Response<Body> {
     if let Route::ExternalWorkspaces(route) = route {
         return external_workspaces::handle(app, route, request, client).await;
@@ -1306,11 +1285,10 @@ pub async fn handle(
     // 503. `--node` keeps the old behavior exactly; the re-snapshots in
     // `auth.rs` are only reachable after this point, so they need no separate
     // guard.
-    if !app.node_enabled && !app.auth.has_local() {
+    if !app.auth.has_local() {
         // `/healthz` and `/readyz` are public paths whose facts this process
-        // owns when there is no child (`server_core::local_healthz`), so a
-        // Rust-only start still answers a deployment's liveness and readiness
-        // probes with no authentication owner at all. Everything else keeps
+        // owns, so a start with an invalid ACCESS_TOKEN still answers a
+        // deployment's liveness and readiness probes. Everything else keeps
         // failing closed.
         if let Route::ServerCore(route) = route {
             if server_core::is_public_probe(route) {
@@ -1365,8 +1343,7 @@ pub async fn handle(
     // Release assets / iOS OTA / chat history: the OTA fetchers cannot log in, so
     // this cluster decides gate-or-not itself from the shared HTTP-entry rule.
     if let Route::ReleaseHistory(route) = route {
-        return release_history_routes::handle(&app, route, &ctx, body, &peer, &snapshot, upstream)
-            .await;
+        return release_history_routes::handle(&app, route, &ctx, body, &peer, &snapshot).await;
     }
     // Server core: `/healthz` and `/readyz` are public (the shared HTTP-entry
     // exemption); `/metrics` and `/api/repo-operations` keep the ordinary gate.

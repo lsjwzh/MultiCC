@@ -107,7 +107,7 @@ pub async fn handle_standalone_request(
     let ctx = RequestCtx::new(&parts);
     let peer = client.ip().to_string();
 
-    if !app.node_enabled && !app.auth.has_local() {
+    if !app.auth.has_local() {
         return super::super::auth_runtime_unavailable();
     }
 

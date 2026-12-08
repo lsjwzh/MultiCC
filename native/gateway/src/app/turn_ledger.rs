@@ -6,16 +6,9 @@
 //!
 //! Path matching (including the decoded `:id`), the `Allow` lists, the 409 for a
 //! session that is not a launched Codex terminal, the snapshot DTO (field
-//! order, the `liveness` projection and the `reason` fallback) and the error
-//! mapping are decided here. What stays in Node is exactly what the front door
-//! cannot see: the in-process `launches` table, the TurnLedger's per-session
-//! record, and the `codex app-server` JSON-RPC calls behind the trust pair.
-//! They are reached through one host port, [`crate::host_port`], served by
-//! `src/routes/host-read-host.js`.
-//!
-//! The trust routes ask the host for the launch first, decide the 409 here, and
-//! then pass the validated `codexHome`/`cwd` back with the trust call, so the
-//! validation that used to be inline in `launchFor` has one owner.
+//! order, the `liveness` projection and the `reason` fallback), the native
+//! turn-ledger queries and `codex app-server` trust calls, and error mapping
+//! are all owned natively in Rust.
 
 use axum::body::Body;
 use axum::http::{Method, Response};
