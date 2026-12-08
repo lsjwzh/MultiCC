@@ -154,7 +154,10 @@ fn agy_has_recent_brain_activity(
     conversation_id: Option<&str>,
     since: SystemTime,
 ) -> bool {
-    let Some(conv_id) = conversation_id.map(str::trim).filter(|id| is_safe_brain_id(id)) else {
+    let Some(conv_id) = conversation_id
+        .map(str::trim)
+        .filter(|id| is_safe_brain_id(id))
+    else {
         return false;
     };
     let brain_root = agy_home.join(".gemini/antigravity-cli/brain");
@@ -166,7 +169,9 @@ fn agy_has_recent_brain_activity(
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(cand_id) = name.to_str().filter(|id| *id != conv_id && is_safe_brain_id(id))
+        let Some(cand_id) = name
+            .to_str()
+            .filter(|id| *id != conv_id && is_safe_brain_id(id))
         else {
             continue;
         };
