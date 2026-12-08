@@ -371,7 +371,8 @@ mod tests {
 
         // Turn 1: fresh thread -> full AUTO_ON + m1.
         let mut seed1 = String::new();
-        let u1 = apply_turn_dedup_overlays(&mut seed1, None, false, true, &[m1.clone()]);
+        let u1 =
+            apply_turn_dedup_overlays(&mut seed1, None, false, true, std::slice::from_ref(&m1));
         assert!(seed1.contains(AUTO_ON));
         assert!(seed1.contains(&m1));
 
@@ -390,7 +391,8 @@ mod tests {
         let stored2 = load_ledger(&record);
         let eff2 = prompt_ledger::effective_ledger(stored2.as_ref(), "claude", "u1", true);
         let mut seed2 = String::new();
-        let u2 = apply_turn_dedup_overlays(&mut seed2, eff2, false, true, &[m1.clone()]);
+        let u2 =
+            apply_turn_dedup_overlays(&mut seed2, eff2, false, true, std::slice::from_ref(&m1));
         assert_eq!(seed2, AUTO_ON_COMPACT);
         assert!(!seed2.contains("[Curated Memory]"));
 
