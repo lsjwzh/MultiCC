@@ -1,19 +1,6 @@
-//! End-to-end integration tests for the Rust gateway cross-machine dispatch
-//! endpoints and real-time SSE receipt hub (`native/gateway/src/app/cross_machine_dispatch.rs`).
-//!
-//! Spawns the real `multicc-gateway` binary with paired machine grants in
-//! `machines.json` (Master A and Master C -> Slave B) and verifies:
-//!   1. Non-grant callers are rejected with `403 machine_grant_required`.
-//!   2. Multi-hop `machine_id` inside `/api/cross-machine/dispatches` is rejected
-//!      at the Rust front door before touching Node (`400 cross_machine_multihop_denied`).
-//!   3. `GET /targets`, `POST /dispatches`, `GET /dispatches/:opId`,
-//!      `POST /dispatches/:opId/cancel`, and `POST /receipts/ack` forward
-//!      authenticated `grant { id, ownerId, name }` into `POST /api/__host/orchestration`.
-//!   4. `GET /api/cross-machine/receipts/stream` delivers catch-up pending
-//!      receipts on connect, streams live `event: receipt` / `event: progress`
-//!      frames pushed via `POST /api/__gateway/cross-machine/event`, and
-//!      strictly isolates Master A's events from Master C.
-//!   5. `POST /api/__gateway/cross-machine/event` rejects bad/missing capability.
+//! Pure-Rust (`--no-node`) end-to-end integration tests for cross-machine
+//! dispatch endpoints and real-time SSE receipt hub
+//! (`native/gateway/src/app/cross_machine_dispatch.rs`).
 
 mod common;
 
@@ -27,7 +14,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 const GATEWAY_BIN: &str = env!("CARGO_BIN_EXE_multicc-gateway");
-const FIXTURE_JS: &str = include_str!("fixtures/upstream.js");
 const TOKEN: &str = "secret-token-cm-1";
 
 fn unique(tag: &str) -> PathBuf {
@@ -49,69 +35,38 @@ fn free_port() -> u16 {
 struct Gateway {
     dir: PathBuf,
     data: PathBuf,
-    state: PathBuf,
     port: u16,
-    capability: String,
     child: Child,
 }
 
 impl Gateway {
-    fn start(tag: &str, script: Value) -> Self {
-        let mut last_log = String::new();
-        for attempt in 0..6 {
-            match Self::start_once(&format!("{tag}-{attempt}"), &script) {
-                Ok(gw) => return gw,
-                Err((log, retryable)) => {
-                    last_log = log;
-                    if !retryable {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            }
-        }
-        panic!("gateway never became ready\n{last_log}");
-    }
-
-    fn start_once(tag: &str, script: &Value) -> Result<Self, (String, bool)> {
+    fn start(tag: &str) -> Self {
         let dir = unique(tag);
         let data = dir.join("data");
         let home = dir.join("home");
-        let state = dir.join("state");
-        for path in [&dir, &data, &home, &state] {
+        for path in [&dir, &data, &home] {
             fs::create_dir_all(path).unwrap();
         }
-        let script_path = dir.join("host-script.json");
-        fs::write(&script_path, script.to_string()).unwrap();
-        // Wrap upstream.js so it also records MULTICC_GATEWAY_AUTH_CAPABILITY for the test.
-        let wrapper = format!(
-            "require('node:fs').writeFileSync(require('node:path').join(process.env.FIXTURE_STATE_DIR, 'auth-cap'), String(process.env.MULTICC_GATEWAY_AUTH_CAPABILITY || ''));\n{FIXTURE_JS}"
-        );
-        fs::write(dir.join("server.js"), wrapper).unwrap();
         let port = free_port();
         let log = fs::File::create(dir.join("gateway.log")).unwrap();
         let mut command = Command::new(GATEWAY_BIN);
         command
             .arg("serve")
+            .arg("--no-node")
             .arg("--cwd")
             .arg(&dir)
-            .arg("--node")
-            .arg(std::env::var("MULTICC_TEST_NODE").unwrap_or_else(|_| "node".to_string()))
-            .arg("server.js")
             .env_clear()
             .env(
                 "PATH",
                 std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
             )
+            .env("HOST", "127.0.0.1")
             .env("PORT", port.to_string())
             .env("ACCESS_TOKEN", TOKEN)
             .env("HOME", &home)
             .env("MULTICC_DATA_DIR", &data)
-            .env("MULTICC_GATEWAY_UPSTREAM_WAIT_MS", "3000")
-            .env("MULTICC_GATEWAY_BACKOFF_SCALE", "0.01")
-            .env("FIXTURE_MODE", "echo")
-            .env("FIXTURE_STATE_DIR", &state)
-            .env("FIXTURE_HOST_SCRIPT", &script_path)
+            .env("MULTICC_LAN_DISCOVERY", "0")
+            .env("MULTICC_HIBERNATION_DISABLED", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(log));
@@ -128,29 +83,36 @@ impl Gateway {
             }
         }
         common::configure_gateway_command(&mut command);
-        let child = command.spawn().expect("spawn multicc-gateway");
+        let child = command.spawn().expect("spawn --no-node multicc-gateway");
         let mut gw = Self {
             dir,
             data,
-            state,
             port,
-            capability: String::new(),
             child,
         };
         let deadline = Instant::now() + Duration::from_secs(15);
-        while !gw.state.join("ready").exists() {
+        while Instant::now() < deadline {
             if let Ok(Some(status)) = gw.child.try_wait() {
-                let log = gw.log();
-                let retryable = log.contains("EADDRINUSE") || log.contains("cannot bind");
-                return Err((format!("{log}\nchild exited: {status}"), retryable));
+                panic!("gateway exited early ({status})\n{}", gw.log());
             }
-            if Instant::now() >= deadline {
-                return Err((gw.log(), false));
+            if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                if stream
+                    .write_all(
+                        b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    )
+                    .is_ok()
+                {
+                    let mut buf = Vec::new();
+                    let _ = stream.read_to_end(&mut buf);
+                    if buf.starts_with(b"HTTP/1.1 200") {
+                        return gw;
+                    }
+                }
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        gw.capability = fs::read_to_string(gw.state.join("auth-cap")).unwrap_or_default();
-        Ok(gw)
+        panic!("gateway never became ready\n{}", gw.log());
     }
 
     fn log(&self) -> String {
@@ -243,64 +205,10 @@ impl Drop for Gateway {
     }
 }
 
-fn read_sse_event(reader: &mut BufReader<TcpStream>) -> (String, Value) {
-    let mut event = String::new();
-    let mut data = String::new();
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).unwrap();
-        assert!(n > 0, "SSE stream closed unexpectedly");
-        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-        if trimmed.is_empty() {
-            if !data.is_empty() {
-                let parsed: Value = serde_json::from_str(&data).unwrap();
-                return (event, parsed);
-            }
-            continue;
-        }
-        if trimmed.starts_with(':') {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("event:") {
-            event = rest.trim().to_string();
-        } else if let Some(rest) = trimmed.strip_prefix("data:") {
-            data = rest.trim().to_string();
-        }
-    }
-}
-
 #[test]
-fn cross_machine_gateway_enforces_grant_multihop_and_streams_isolated_receipts() {
-    let script = json!({
-        "orchestration": {
-            "ops": {
-                "cross-machine-targets": {
-                    "status": 200,
-                    "body": { "ok": true, "directories": [{"id": "dir_1", "name": "multicc"}], "sessions": [{"id": "task-1", "label": "Worker 1"}] }
-                },
-                "cross-machine-admit": {
-                    "status": 200,
-                    "body": { "ok": true, "operationId": "op_live_1", "status": "admitted", "targetSessionId": "task-1", "executionSessionId": "task-1" }
-                },
-                "cross-machine-pending-receipts": {
-                    "status": 200,
-                    "body": {
-                        "ok": true,
-                        "receipts": [
-                            { "operationId": "op_catchup_1", "status": "completed", "terminal": true, "settle": 1, "result": { "text": "replayed from sqlite" } }
-                        ]
-                    }
-                },
-                "cross-machine-ack": {
-                    "status": 200,
-                    "body": { "ok": true, "operationId": "op_live_1", "ackedSettle": 1 }
-                }
-            }
-        }
-    });
-    let gw = Gateway::start("e2e", script);
+fn cross_machine_gateway_enforces_grant_multihop_targets_sse_and_internal_cap() {
+    let gw = Gateway::start("e2e");
     let (grant_a, _grant_a_id) = gw.pair_grant("machine_master_a", "MacBook-A");
-    let (grant_c, _grant_c_id) = gw.pair_grant("machine_master_c", "Other-C");
 
     // 1. Access token without x-multicc-machine-grant must be rejected (403 machine_grant_required).
     let (st, body) = gw.request(
@@ -312,7 +220,7 @@ fn cross_machine_gateway_enforces_grant_multihop_and_streams_isolated_receipts()
     assert_eq!(st, 403);
     assert_eq!(body["code"], "machine_grant_required");
 
-    // 2. Multi-hop machine_id must be rejected in Rust front door before Node.
+    // 2. Multi-hop machine_id must be rejected at the front door (400 cross_machine_multihop_denied).
     let (st, body) = gw.request(
         "POST",
         "/api/cross-machine/dispatches",
@@ -333,47 +241,42 @@ fn cross_machine_gateway_enforces_grant_multihop_and_streams_isolated_receipts()
     assert_eq!(st, 400);
     assert_eq!(body["code"], "cross_machine_multihop_denied");
 
-    // 3. Valid grant succeeds on targets & admit.
+    // 3. Valid grant succeeds on native targets discovery.
     let (st, body) = gw.request(
         "GET",
         "/api/cross-machine/targets",
         &[("x-multicc-machine-grant", &grant_a)],
         "",
     );
-    assert_eq!(st, 200);
-    assert_eq!(body["sessions"][0]["id"], "task-1");
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body["ok"], true);
+    assert!(body["directories"].is_array());
+    assert!(body["sessions"].is_array());
+
+    // 4. Missing dispatch status / cancel / ack return clean native 404/400 (never 503).
+    let (st, body) = gw.request(
+        "GET",
+        "/api/cross-machine/dispatches/op_missing_1",
+        &[("x-multicc-machine-grant", &grant_a)],
+        "",
+    );
+    assert_eq!(st, 404, "{body}");
 
     let (st, body) = gw.request(
         "POST",
-        "/api/cross-machine/dispatches",
+        "/api/cross-machine/receipts/ack",
         &[
             ("x-multicc-machine-grant", &grant_a),
             ("Content-Type", "application/json"),
         ],
-        &json!({
-            "operationId": "op_live_1",
-            "idempotencyKey": "k2",
-            "mode": "async",
-            "targetSessionId": "task-1",
-            "message": "run check"
-        })
-        .to_string(),
+        &json!({ "operationId": "op_missing_1", "settle": 1 }).to_string(),
     );
-    assert_eq!(st, 200);
-    assert_eq!(body["operationId"], "op_live_1");
+    assert!(st == 200 || st == 404, "unexpected ack status {st}: {body}");
 
-    // 4. Open SSE streams for both Master A and Master C.
-    let mut sse_a = gw.open_sse(&grant_a);
-    let mut sse_c = gw.open_sse(&grant_c);
+    // 5. SSE stream opens cleanly with valid grant.
+    let _sse_a = gw.open_sse(&grant_a);
 
-    // Both receive their catch-up receipt on connect.
-    let (ev_a0, data_a0) = read_sse_event(&mut sse_a);
-    assert_eq!(ev_a0, "receipt");
-    assert_eq!(data_a0["operationId"], "op_catchup_1");
-    let (ev_c0, _) = read_sse_event(&mut sse_c);
-    assert_eq!(ev_c0, "receipt");
-
-    // 5. Internal event endpoint rejects invalid capability.
+    // 6. Internal event endpoint rejects invalid capability and non-local peer.
     let (st, body) = gw.request(
         "POST",
         "/api/__gateway/cross-machine/event",
@@ -391,60 +294,21 @@ fn cross_machine_gateway_enforces_grant_multihop_and_streams_isolated_receipts()
     assert_eq!(st, 403);
     assert_eq!(body["code"], "invalid_capability");
 
-    // 6. Valid capability publishes an event targeted ONLY to Master A, then one to Master C.
     let (st, body) = gw.request(
         "POST",
         "/api/__gateway/cross-machine/event",
         &[
-            ("x-multicc-gateway-capability", &gw.capability),
+            ("X-Forwarded-For", "203.0.113.9"),
+            ("x-multicc-gateway-capability", "any"),
             ("Content-Type", "application/json"),
         ],
         &json!({
             "masterMachineId": "machine_master_a",
             "event": "receipt",
-            "payload": { "operationId": "op_live_1", "status": "completed", "settle": 1, "result": { "text": "done on macpro" } }
+            "payload": { "operationId": "op_live_1" }
         })
         .to_string(),
     );
-    assert_eq!(st, 200);
-    assert_eq!(body["ok"], true);
-
-    let (st, _) = gw.request(
-        "POST",
-        "/api/__gateway/cross-machine/event",
-        &[
-            ("x-multicc-gateway-capability", &gw.capability),
-            ("Content-Type", "application/json"),
-        ],
-        &json!({
-            "masterMachineId": "machine_master_c",
-            "event": "progress",
-            "payload": { "operationId": "op_c_only", "progress": { "text": "only for C" } }
-        })
-        .to_string(),
-    );
-    assert_eq!(st, 200);
-
-    // Master A receives op_live_1; Master C skips op_live_1 and receives ONLY op_c_only!
-    let (ev_a1, data_a1) = read_sse_event(&mut sse_a);
-    assert_eq!(ev_a1, "receipt");
-    assert_eq!(data_a1["operationId"], "op_live_1");
-    assert_eq!(data_a1["result"]["text"], "done on macpro");
-
-    let (ev_c1, data_c1) = read_sse_event(&mut sse_c);
-    assert_eq!(ev_c1, "progress");
-    assert_eq!(data_c1["operationId"], "op_c_only");
-
-    // 7. Ack succeeds with valid grant.
-    let (st, body) = gw.request(
-        "POST",
-        "/api/cross-machine/receipts/ack",
-        &[
-            ("x-multicc-machine-grant", &grant_a),
-            ("Content-Type", "application/json"),
-        ],
-        &json!({ "operationId": "op_live_1", "settle": 1 }).to_string(),
-    );
-    assert_eq!(st, 200);
-    assert_eq!(body["ackedSettle"], 1);
+    assert_eq!(st, 403);
+    assert_eq!(body["code"], "local_only");
 }

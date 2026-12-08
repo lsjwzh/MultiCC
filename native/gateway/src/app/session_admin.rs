@@ -53,10 +53,6 @@ use serde_json::{json, Map, Value};
 
 use crate::app::express::{self, RequestCtx};
 use crate::app::App;
-use crate::host_port;
-
-/// The host port the Node child serves (`src/routes/session-admin-host.js`).
-const HOST_PATH: &str = "/api/__host/session-admin";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Route {
@@ -462,18 +458,6 @@ pub(crate) async fn guard_native(app: &App, id: &str) -> Result<Guarded, ()> {
     })
 }
 
-pub(crate) async fn guard_for_app(
-    app: &App,
-    host: u16,
-    id: &str,
-    method: &str,
-) -> Result<Guarded, ()> {
-    if app.node_enabled {
-        return guard_facts(host, id, method).await;
-    }
-    guard_native(app, id).await
-}
-
 /// Check a public session path natively before running the route or returning its Allow header.
 pub(crate) async fn guard_public_path_native(
     app: &App,
@@ -489,51 +473,6 @@ pub(crate) async fn guard_public_path_native(
         return Err(guarded_404(ctx, v1));
     }
     Ok(id)
-}
-
-/// Check a public session path before running the route or returning its Allow header.
-pub(crate) async fn guard_public_path(
-    app: &App,
-    ctx: &RequestCtx,
-    host: u16,
-    raw_id: &str,
-    v1: bool,
-) -> Result<String, Response<Body>> {
-    let id = decoded(ctx, raw_id)?;
-    let found = guard_for_app(app, host, &id, ctx.method.as_str())
-        .await
-        .map_err(|_| {
-            if !app.node_enabled {
-                error_json(ctx, 500, "session records unavailable")
-            } else {
-                unavailable(ctx)
-            }
-        })?;
-    if found.internal {
-        return Err(guarded_404(ctx, v1));
-    }
-    Ok(id)
-}
-
-/// The guard round trip with the 503 left to the caller, so a cluster that
-/// mounts the same `app.use` layer (the trigger routes) reports its own
-/// `rust_backend_unavailable` message.
-pub(crate) async fn guard_facts(host: u16, id: &str, method: &str) -> Result<Guarded, ()> {
-    let answer = host_port::call(
-        host,
-        HOST_PATH,
-        &payload(
-            "guard-record",
-            vec![("id", json!(id)), ("method", json!(method))],
-        ),
-    )
-    .await
-    .map_err(|_| ())?;
-    Ok(Guarded {
-        record: member(&answer, "record"),
-        internal: matches!(answer.get("internal"), Some(Value::Bool(true))),
-        task_state_writable: matches!(answer.get("taskStateWritable"), Some(Value::Bool(true))),
-    })
 }
 
 /// The two 404 shapes: the v1 error DTO under `/api/v1/`, the bare shape

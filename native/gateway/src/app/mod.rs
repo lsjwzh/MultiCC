@@ -1191,7 +1191,7 @@ pub fn now_ms() -> i64 {
 /// public-session access guard, that `app.use` layer runs before the automatic
 /// answer, so an internal execution slot still gets the same 404 as a missing
 /// session. The guard uses the same records as the session routes.
-async fn auto_options(app: &App, ctx: &RequestCtx, host: u16) -> Response<Body> {
+async fn auto_options(app: &App, ctx: &RequestCtx) -> Response<Body> {
     let allow = options_allow(&ctx.path).unwrap_or_default();
     let Some(index) = guard_segment(&ctx.path) else {
         return options(ctx, &allow);
@@ -1199,7 +1199,7 @@ async fn auto_options(app: &App, ctx: &RequestCtx, host: u16) -> Response<Body> 
     let parts = path_segments(&ctx.path).unwrap_or_default();
     let raw = parts.get(index).copied().unwrap_or("");
     if let Err(response) =
-        session_admin::guard_public_path(app, ctx, host, raw, is_v1_path(&ctx.path)).await
+        session_admin::guard_public_path_native(app, ctx, raw, is_v1_path(&ctx.path)).await
     {
         return response;
     }
@@ -1240,7 +1240,7 @@ pub async fn handle(
     route: Route,
     request: Request<Body>,
     client: SocketAddr,
-    host: u16,
+    _host: u16,
     upstream: crate::forward::UpstreamHandle,
 ) -> Response<Body> {
     if let Route::ExternalWorkspaces(route) = route {
@@ -1349,10 +1349,10 @@ pub async fn handle(
     // (`/share/:token` and the `/api/share/:token/*` reads), so this cluster
     // decides public-vs-gated itself, exactly like `auth.rs`.
     if let Route::ShareMachine(route) = route {
-        return share_machine_routes::handle(&app, route, &ctx, body, &peer, &snapshot, host).await;
+        return share_machine_routes::handle(&app, route, &ctx, body, &peer, &snapshot).await;
     }
     if let Route::HostOps(route) = route {
-        return host_ops_routes::handle(&app, route, &ctx, body, &peer, &snapshot, host).await;
+        return host_ops_routes::handle(&app, route, &ctx, body, &peer, &snapshot).await;
     }
     // Orchestration / unattended: same host-port shape; it decides the session
     // guard (both envelopes) itself.
@@ -1360,22 +1360,19 @@ pub async fn handle(
         return orchestration_routes::handle(&app, route, &ctx, body, &peer, &snapshot).await;
     }
     if let Route::CrossMachine(route) = route {
-        return cross_machine_dispatch::handle(&app, route, &ctx, body, &peer, &snapshot, host)
-            .await;
+        return cross_machine_dispatch::handle(&app, route, &ctx, body, &peer).await;
     }
     // Release assets / iOS OTA / chat history: the OTA fetchers cannot log in, so
     // this cluster decides gate-or-not itself from the shared HTTP-entry rule.
     if let Route::ReleaseHistory(route) = route {
-        return release_history_routes::handle(
-            &app, route, &ctx, body, &peer, &snapshot, host, upstream,
-        )
-        .await;
+        return release_history_routes::handle(&app, route, &ctx, body, &peer, &snapshot, upstream)
+            .await;
     }
     // Server core: `/healthz` and `/readyz` are public (the shared HTTP-entry
     // exemption); `/metrics` and `/api/repo-operations` keep the ordinary gate.
     // The cluster runs the peer allowlist itself for every path.
     if let Route::ServerCore(route) = route {
-        return server_core::handle(&app, route, &ctx, &peer, &snapshot, host).await;
+        return server_core::handle(&app, route, &ctx, &peer, &snapshot).await;
     }
     // Temp artifacts: `/artifacts/<id>` is a capability path the Node gate
     // lets through (`http_entry::public_path`), so this cluster runs the peer
@@ -1399,7 +1396,7 @@ pub async fn handle(
     // recheck pair stays behind the ordinary gate below.
     if let Route::Plugins(route) = route {
         if plugins::is_file_route(route) {
-            return plugins::handle_file(&app, route, &ctx, &peer, &snapshot, host).await;
+            return plugins::handle_file(&app, route, &ctx, &peer, &snapshot).await;
         }
     }
     // `public/` static files and the `.apk`/`.ipa` guard: Node's auth gate lets
@@ -1484,28 +1481,16 @@ pub async fn handle(
             };
             return cron_list::handle(&app, &records, &ctx, read, body).await;
         }
-        Route::Plugins(plugins::Route::Channels) if !app.node_enabled => {
-            return resident_channels::list(&app, &ctx).await
-        }
-        Route::Plugins(plugins::Route::Recheck) if !app.node_enabled => {
-            return plugins::recheck_native(&app, &ctx, &body, &peer).await
-        }
-        Route::Plugins(plugins::Route::ChannelTargets) if !app.node_enabled => {
-            return plugins::targets_native(&app, &ctx).await
-        }
         Route::CliTools(route) => {
             return cli_tools_native::handle_with_state(&app, &app.cli_tools, route, &ctx, &body)
                 .await;
         }
-        Route::Plugins(plugins::Route::Management(op)) => {
-            return plugins::handle_management(&app, op, &ctx, &body, &peer).await;
-        }
         Route::ImChannel(route) => {
             return resident_channels::im::handle(&app, route, &ctx, &body).await;
         }
-        Route::Plugins(route) => return plugins::handle(route, &ctx, &body, &peer, host).await,
+        Route::Plugins(route) => return plugins::handle(&app, route, &ctx, &body, &peer).await,
         Route::Employees(route) => return employees::handle(&app, route, &ctx, &body).await,
-        Route::AutoOptions => return auto_options(&app, &ctx, host).await,
+        Route::AutoOptions => return auto_options(&app, &ctx).await,
         Route::ModelCatalogOptions(_)
         | Route::ProviderModelsOptions
         | Route::CodexModelsOptions => return options(&ctx, "GET,HEAD"),
@@ -1662,7 +1647,7 @@ pub async fn handle(
         Route::TurnLedger(turn_ledger::Route::TrustGet | turn_ledger::Route::TrustPost) => {
             return turn_ledger::native_codex_trust_for_app(&app, &ctx).await;
         }
-        Route::FilesGet => return file_transfer::files(&app, &ctx, host).await,
+        Route::FilesGet => return file_transfer::files(&app, &ctx).await,
         Route::SubagentDefaultsGet => return subagent_defaults::get(&app, &ctx).await,
         Route::SubagentDefaultsSync => return subagent_defaults::sync(&app, &ctx, &body).await,
         Route::Providers(route) => return providers::handle(&app, route, &ctx, &body).await,
@@ -1673,7 +1658,7 @@ pub async fn handle(
             return session_routes::handle(&app, route, &ctx, &body).await
         }
         Route::TaskRoutes(route) => return task_routes::handle(&app, route, &ctx, &body).await,
-        Route::Push(route) => return push_routes::handle(&app, route, &ctx, &body, host).await,
+        Route::Push(route) => return push_routes::handle(&app, route, &ctx, &body).await,
         Route::Air(route) => return air_routes::handle(&app, route, &ctx, &body).await,
         Route::AgyAccounts(route) => return agy_accounts::handle(&app, &ctx, route, &body).await,
         Route::CodebuddyAccounts(route) => {
@@ -1684,9 +1669,9 @@ pub async fn handle(
         }
         Route::Quota(route) => return quota_routes::handle(&app, route, &ctx, &body).await,
         Route::Account(route) => return account_routes::handle(&app, route, &ctx, &body).await,
-        Route::Events(route) => return event_routes::handle(&app, route, &ctx, &body, host).await,
+        Route::Events(route) => return event_routes::handle(&app, route, &ctx, &body).await,
         Route::DocsMemory(route) => {
-            return docs_memory_routes::handle(&app, route, &ctx, &body, host).await
+            return docs_memory_routes::handle(&app, route, &ctx, &body).await
         }
         Route::Directory(route) => {
             return directory_routes::handle(&app, route, &ctx, &body, |app, session, force| {

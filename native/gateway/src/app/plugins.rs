@@ -68,16 +68,12 @@ use multicc_core::plugin_routes::{self, Item, PluginFileError};
 use serde_json::{json, Value};
 
 use crate::app::express::{self, RequestCtx};
-use crate::host_port;
 
 pub(crate) mod catalog;
 mod command;
 pub(crate) mod discovery;
 mod install;
 mod management;
-
-/// The host port the Node child serves (`src/routes/plugins-host.js`).
-const HOST_PATH: &str = "/api/__host/plugins";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
@@ -485,18 +481,6 @@ pub(crate) async fn handle_management(
     management::handle(app, op, ctx, body, peer).await
 }
 
-fn unavailable(ctx: &RequestCtx) -> Response<Body> {
-    express::json(
-        ctx,
-        503,
-        &json!({
-            "error": "插件接口尚未就绪，请更新原生模块",
-            "code": "rust_backend_unavailable",
-        }),
-        &[],
-    )
-}
-
 fn error_json(ctx: &RequestCtx, status: u16, message: &str) -> Response<Body> {
     express::json(ctx, status, &json!({ "error": message }), &[])
 }
@@ -622,171 +606,13 @@ pub(crate) async fn recheck_native(
     )
 }
 
-async fn recheck(ctx: &RequestCtx, body: &Value, peer: &str, host: u16) -> Response<Body> {
-    // `isLocalRequest(req)`: the real client address, not the Host header.
-    if !http_gate::is_local_request(peer, &ctx.headers) {
-        return error_json(ctx, 403, plugin_routes::ERR_LOCAL_ONLY);
-    }
-    let items = plugin_routes::normalize_recheck_items(body);
-    // `items.filter(...)` empty means the registry is never asked.
-    let active = if items.is_empty() {
-        Vec::new()
-    } else {
-        match still_active(ctx, host, &items).await {
-            Ok(active) => active,
-            Err(response) => return response,
-        }
-    };
-    express::send(
-        ctx,
-        200,
-        "application/json; charset=utf-8",
-        plugin_routes::recheck_response(&items, &active).into_bytes(),
-        &[("Cache-Control", plugin_routes::RECHECK_CACHE_CONTROL)],
-    )
-}
-
-/// One `channelStillActive` round trip. The transport form is lossy UTF-8: a
-/// lone surrogate left by a 128/32-unit cut reaches Node as U+FFFD, exactly
-/// like the retired JS→Rust JSON edge did; the rendered response still carries
-/// the original code unit.
-async fn still_active(
-    ctx: &RequestCtx,
-    host: u16,
-    items: &[Item],
-) -> Result<Vec<bool>, Response<Body>> {
-    let payload = json!({
-        "op": "channelStillActive",
-        "items": items
-            .iter()
-            .map(|item| json!({
-                "sessionId": item.session_id.to_string_lossy(),
-                "category": item.category.to_string_lossy(),
-            }))
-            .collect::<Vec<Value>>(),
-    });
-    let answer = host_port::call(host, HOST_PATH, &payload)
-        .await
-        .map_err(|_| unavailable(ctx))?;
-    if answer.get("ok") != Some(&Value::Bool(true)) {
-        return Err(unavailable(ctx));
-    }
-    let values = answer
-        .get("active")
-        .and_then(Value::as_array)
-        .ok_or_else(|| unavailable(ctx))?;
-    // Same length, same order, booleans only.
-    if values.len() != items.len() {
-        return Err(unavailable(ctx));
-    }
-    values
-        .iter()
-        .map(Value::as_bool)
-        .collect::<Option<Vec<bool>>>()
-        .ok_or_else(|| unavailable(ctx))
-}
-
-// ── GET|HEAD /api/channels ─────────────────────────────────────────────────
-
-/// The two host facts the retired handler read in-process plus the projected
-/// plugin list.
-struct ChannelFacts {
-    available: bool,
-    plugins: Vec<Value>,
-}
-
-/// One `channelsStatus` round trip. `{ok:false}`, a non-bool `available`, a
-/// non-array `plugins`/`usage`, or a non-object plugin element is the route's
-/// 503 — the same contract as the other host-port clusters.
-async fn channel_status(ctx: &RequestCtx, host: u16) -> Result<ChannelFacts, Response<Body>> {
-    let answer = host_port::call(host, HOST_PATH, &json!({ "op": "channelsStatus" }))
-        .await
-        .map_err(|_| unavailable(ctx))?;
-    if answer.get("ok") != Some(&Value::Bool(true)) {
-        return Err(unavailable(ctx));
-    }
-    let available = answer
-        .get("available")
-        .and_then(Value::as_bool)
-        .ok_or_else(|| unavailable(ctx))?;
-    let plugins = answer
-        .get("plugins")
-        .and_then(Value::as_array)
-        .ok_or_else(|| unavailable(ctx))?;
-    let usage = answer
-        .get("usage")
-        .and_then(Value::as_array)
-        .ok_or_else(|| unavailable(ctx))?;
-    let plugins = plugin_routes::shape_channels(plugins, usage).map_err(|_| unavailable(ctx))?;
-    Ok(ChannelFacts { available, plugins })
-}
-
-async fn channels(ctx: &RequestCtx, host: u16) -> Response<Body> {
-    let facts = match channel_status(ctx, host).await {
-        Ok(facts) => facts,
-        Err(response) => return response,
-    };
-    express::send(
-        ctx,
-        200,
-        "application/json; charset=utf-8",
-        plugin_routes::channels_response(facts.available, &facts.plugins).into_bytes(),
-        &[("Cache-Control", plugin_routes::CHANNELS_CACHE_CONTROL)],
-    )
-}
-
 // ── GET|HEAD /plugins/:id/* ────────────────────────────────────────────────
 
 struct PluginFact {
     /// `found.dir`, unresolved: the front door realpaths it itself.
     dir: String,
-    /// `found.manifest.ui || 'ui/index.html'` as the host port reported it.
+    /// `found.manifest.ui || 'ui/index.html'`.
     ui: String,
-}
-
-async fn find_plugin(
-    ctx: &RequestCtx,
-    host: u16,
-    id: &str,
-) -> Result<Option<PluginFact>, Response<Body>> {
-    let answer = host_port::call(host, HOST_PATH, &json!({ "op": "findPlugin", "id": id }))
-        .await
-        .map_err(|_| unavailable(ctx))?;
-    match answer.get("ok") {
-        Some(Value::Bool(true)) => {}
-        Some(Value::Bool(false)) => {
-            // A manifest whose `ui` is a truthy non-string: the retired
-            // `path.dirname(found.manifest.ui || 'ui/index.html')` threw a
-            // TypeError and `safeErrorHandler` answered 500. The message is
-            // log-only, like every other 500 detail.
-            let detail = answer
-                .get("error")
-                .and_then(|error| error.get("message"))
-                .and_then(Value::as_str)
-                .unwrap_or("invalid plugin manifest ui");
-            return Err(express::error(ctx, 500, detail));
-        }
-        _ => return Err(unavailable(ctx)),
-    }
-    match answer.get("found") {
-        Some(Value::Bool(false)) => Ok(None),
-        Some(Value::Bool(true)) => {
-            let dir = answer
-                .get("dir")
-                .and_then(Value::as_str)
-                .ok_or_else(|| unavailable(ctx))?;
-            let ui = match answer.get("ui") {
-                None | Some(Value::Null) => plugin_routes::DEFAULT_UI.to_string(),
-                Some(Value::String(ui)) => ui.clone(),
-                Some(_) => return Err(unavailable(ctx)),
-            };
-            Ok(Some(PluginFact {
-                dir: dir.to_string(),
-                ui,
-            }))
-        }
-        _ => Err(unavailable(ctx)),
-    }
 }
 
 enum FileOutcome {
@@ -834,12 +660,10 @@ fn read_plugin_file(dir: String, ui: String, relative: String) -> FileOutcome {
     }
 }
 
-async fn serve_file(app: &super::App, ctx: &RequestCtx, host: u16) -> Response<Body> {
+async fn serve_file(app: &super::App, ctx: &RequestCtx) -> Response<Body> {
     let Some((id_raw, wildcard_raw)) = file_params(&ctx.path) else {
         return express::error(ctx, 500, "plugins route claimed without path parameters");
     };
-    // Express decodes every captured parameter while routing, `:id` first and
-    // the anonymous `(.*)` second, before the handler runs.
     let id = match decoded(ctx, id_raw) {
         Ok(id) => id,
         Err(response) => return response,
@@ -848,32 +672,25 @@ async fn serve_file(app: &super::App, ctx: &RequestCtx, host: u16) -> Response<B
         Ok(wildcard) => wildcard,
         Err(response) => return response,
     };
-    let fact = if app.node_enabled {
-        match find_plugin(ctx, host, &id).await {
-            Ok(fact) => fact,
-            Err(response) => return response,
+    let roots = discovery::roots(app);
+    let name = id.clone();
+    let fact = match tokio::task::spawn_blocking(move || discovery::find(&roots, &name)).await {
+        Ok(Some(plugin)) => {
+            let raw = &plugin.manifest["ui"];
+            let ui = if !multicc_core::js::serde::truthy(raw) {
+                plugin_routes::DEFAULT_UI
+            } else if let Some(ui) = raw.as_str() {
+                ui
+            } else {
+                return express::error(ctx, 500, "invalid plugin manifest ui");
+            };
+            Some(PluginFact {
+                dir: plugin.dir.to_string_lossy().into_owned(),
+                ui: ui.to_owned(),
+            })
         }
-    } else {
-        let roots = discovery::roots(app);
-        let name = id.clone();
-        match tokio::task::spawn_blocking(move || discovery::find(&roots, &name)).await {
-            Ok(Some(plugin)) => {
-                let raw = &plugin.manifest["ui"];
-                let ui = if !multicc_core::js::serde::truthy(raw) {
-                    plugin_routes::DEFAULT_UI
-                } else if let Some(ui) = raw.as_str() {
-                    ui
-                } else {
-                    return express::error(ctx, 500, "invalid plugin manifest ui");
-                };
-                Some(PluginFact {
-                    dir: plugin.dir.to_string_lossy().into_owned(),
-                    ui: ui.to_owned(),
-                })
-            }
-            Ok(None) => None,
-            Err(e) => return express::error(ctx, 500, &e.to_string()),
-        }
+        Ok(None) => None,
+        Err(e) => return express::error(ctx, 500, &e.to_string()),
     };
     let Some(fact) = fact else {
         return error_json(ctx, 404, &plugin_routes::plugin_not_found_message(&id));
@@ -954,7 +771,6 @@ pub async fn handle_file(
     ctx: &RequestCtx,
     peer: &str,
     snapshot: &multicc_core::auth_runtime::Snapshot,
-    host: u16,
 ) -> Response<Body> {
     match file_admission(
         app.lan_only,
@@ -978,36 +794,28 @@ pub async fn handle_file(
     }
     match route {
         Route::FileOptions => super::options(ctx, "GET,HEAD"),
-        _ => serve_file(app, ctx, host).await,
+        _ => serve_file(app, ctx).await,
     }
 }
 
 pub async fn handle(
+    app: &std::sync::Arc<super::App>,
     route: Route,
     ctx: &RequestCtx,
     body: &Value,
     peer: &str,
-    host: u16,
 ) -> Response<Body> {
     match route {
-        Route::Recheck => recheck(ctx, body, peer, host).await,
+        Route::Recheck => recheck_native(app, ctx, body, peer).await,
         Route::RecheckOptions => super::options(ctx, "POST"),
-        Route::Channels => channels(ctx, host).await,
+        Route::Channels => super::resident_channels::list(app, ctx).await,
         Route::ChannelsOptions => super::options(ctx, "GET,HEAD"),
         Route::ChannelTargetsOptions => super::options(ctx, "GET,HEAD"),
-        Route::ChannelTargets => {
-            express::error(ctx, 500, "channel targets route reached the legacy handler")
-        }
-        // The file routes are answered by `handle_file` before the global gate;
-        // reaching here would be a dispatch bug, not a request.
+        Route::ChannelTargets => targets_native(app, ctx).await,
         Route::File | Route::FileOptions => {
             express::error(ctx, 500, "plugin file route reached the gated handler")
         }
-        Route::Management(_) => express::error(
-            ctx,
-            500,
-            "plugin management route reached the legacy handler",
-        ),
+        Route::Management(op) => handle_management(app, op, ctx, body, peer).await,
     }
 }
 

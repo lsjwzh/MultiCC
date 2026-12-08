@@ -51,33 +51,17 @@ use multicc_core::auth_runtime::Snapshot;
 use multicc_core::http_gate::{self, error_dto, is_private_network_address, query_value};
 pub use multicc_core::release_history_routes::Route;
 use multicc_core::release_history_routes::{
-    self, guard_index, raw_precheck, segments, RawError, QUERY_KEYS, UDID_CALLBACK_LIMIT,
+    self, guard_index, raw_precheck, segments, RawError, UDID_CALLBACK_LIMIT,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::app::express::{self, RequestCtx};
-use crate::app::orchestration_routes::{
-    answered_but_failed, host_failed, query_json_value, relay_headers,
-};
-use crate::app::session_admin::{guard_for_app, guarded_404};
+use crate::app::orchestration_routes::relay_headers;
+use crate::app::session_admin::{guard_native, guarded_404};
 use crate::app::App;
-use crate::host_port;
 
 mod apk;
 mod ios_ota;
-
-/// The host port the Node child serves (`src/routes/release-history-host.js`).
-const HOST_PATH: &str = "/api/__host/release-history";
-
-/// Lowercase names of the request headers forwarded to the host: the caller's
-/// own origin (`absoluteBaseUrl` reads `X-Forwarded-*` then `Host`) and the
-/// cross-site check on the profile download. Credentials never go.
-const FORWARDED_HEADERS: &[&str] = &[
-    "host",
-    "x-forwarded-proto",
-    "x-forwarded-host",
-    "sec-fetch-site",
-];
 
 pub fn claim(method: &Method, path: &str) -> Option<Route> {
     release_history_routes::claim(method.as_str(), path)
@@ -102,59 +86,7 @@ fn decoded(ctx: &RequestCtx, raw: &str) -> Result<String, Response<Body>> {
         .ok_or_else(|| express::error(ctx, 400, "Failed to decode param"))
 }
 
-fn unavailable(ctx: &RequestCtx) -> Response<Body> {
-    express::json(
-        ctx,
-        503,
-        &json!({
-            "error": "发布资产与聊天历史接口尚未就绪，请更新原生模块",
-            "code": "rust_backend_unavailable",
-        }),
-        &[],
-    )
-}
-
-fn query_json(ctx: &RequestCtx) -> Value {
-    let mut object = Map::new();
-    for name in QUERY_KEYS {
-        if let Some(value) = query_json_value(&query_value(&ctx.original_url, name)) {
-            object.insert((*name).to_string(), value);
-        }
-    }
-    Value::Object(object)
-}
-
-fn request_headers(ctx: &RequestCtx) -> Value {
-    let mut headers = Map::new();
-    for name in FORWARDED_HEADERS {
-        if let Some(value) = ctx.headers.get(name) {
-            headers.insert((*name).to_string(), Value::String(value.to_string()));
-        }
-    }
-    Value::Object(headers)
-}
-
-async fn call(ctx: &RequestCtx, host: u16, payload: Value) -> Result<Value, Response<Body>> {
-    match host_port::call(host, HOST_PATH, &payload).await {
-        Ok(answer) if answer.get("ok") == Some(&Value::Bool(true)) => {
-            Ok(answer.get("value").cloned().unwrap_or(Value::Null))
-        }
-        Ok(_) => Err(host_failed(ctx)),
-        Err(error) => {
-            if answered_but_failed(&error) {
-                Err(host_failed(ctx))
-            } else {
-                Err(unavailable(ctx))
-            }
-        }
-    }
-}
-
-/// Relay the answer the retired handler produced. A handler that threw (the old
-/// `safeErrorHandler` path) carries `threw:true` plus the DTO fields; the front
-/// door builds the same envelope with its own request ids, never leaking the
-/// thrown message. A body-less `res.status(n).end()` is `bare`: no Content-Type
-/// and no ETag, but the headers the handler set (a 301's `Location`) stay.
+/// Relay a native route's structured answer (`{ status, body | contentType + body | bare, headers }`).
 fn relay(ctx: &RequestCtx, answer: Value) -> Response<Body> {
     if answer.get("threw") == Some(&Value::Bool(true)) {
         let status = answer.get("status").and_then(Value::as_u64).unwrap_or(500) as u16;
@@ -200,12 +132,10 @@ async fn guarded(
     ctx: &RequestCtx,
     index: usize,
     parts: &[&str],
-    host: u16,
 ) -> Result<(String, Value), Response<Body>> {
     let id = decoded(ctx, parts.get(index).copied().unwrap_or(""))?;
-    let found = match guard_for_app(app, host, &id, ctx.method.as_str()).await {
+    let found = match guard_native(app, &id).await {
         Ok(found) => found,
-        Err(_) if app.node_enabled => return Err(unavailable(ctx)),
         Err(_) => return Err(express::error(ctx, 500, "session record read failed")),
     };
     if found.internal {
@@ -260,10 +190,6 @@ async fn callback_body(ctx: &RequestCtx, body: Body) -> Result<Value, Response<B
     }
 }
 
-// The eighth argument is the upstream handle a `fellThrough` decision needs to
-// continue down the retired chain; the other seven are the shared pre-gate
-// inputs every arm in this file already took.
-#[allow(clippy::too_many_arguments)]
 pub async fn handle(
     app: &Arc<App>,
     route: Route,
@@ -271,7 +197,6 @@ pub async fn handle(
     body: Body,
     peer: &str,
     snapshot: &Snapshot,
-    host: u16,
     upstream: crate::forward::UpstreamHandle,
 ) -> Response<Body> {
     // Node's `gate('peer')` runs for every path, public ones included.
@@ -304,7 +229,7 @@ pub async fn handle(
     let mut session_id = None;
     let mut record = Value::Null;
     if let Some(index) = guard_segment {
-        match guarded(app, ctx, index, &parts, host).await {
+        match guarded(app, ctx, index, &parts).await {
             Ok((id, r)) => {
                 session_id = Some(id);
                 record = r;
@@ -325,87 +250,74 @@ pub async fn handle(
 
     // Every route here sits after the global `express.json`; only the device
     // callback has its own raw parser behind it.
-    let mut request_body = Value::Null;
     let mut raw_body = None;
     if route == Route::UdidCallback {
         match callback_body(ctx, body).await {
             Ok(state) => raw_body = Some(state),
             Err(refusal) => return refusal,
         }
-    } else {
-        match express::json_body(ctx, body, express::JSON_LIMIT).await {
-            Ok(value) => request_body = value,
-            Err(error) => return express::error(ctx, error.status, error.reason),
-        }
+    } else if let Err(error) = express::json_body(ctx, body, express::JSON_LIMIT).await {
+        return express::error(ctx, error.status, error.reason);
     }
 
-    if route == Route::History {
-        if record.is_null() {
-            return express::json(
-                ctx,
-                404,
-                &serde_json::json!({"error":"session not found"}),
-                &[],
-            );
-        }
-        let scope = multicc_core::message_page::Scope {
-            session_ids: session_id.into_iter().collect(),
-            ..Default::default()
-        };
-        return super::message_page::serve(
-            app,
-            ctx,
-            serde_json::json!({}),
-            scope,
-            multicc_core::cli_capability::name_of(record["cli"].as_str().unwrap_or_default())
-                == "codex",
-        )
-        .await;
-    }
-
-    if route == Route::MessageDelete && !app.node_enabled {
-        let Some(session) = session_id.as_deref().filter(|_| !record.is_null()) else {
-            return express::json(ctx, 404, &json!({"error":"session not found"}), &[]);
-        };
-        let message = match decoded(ctx, parts.get(4).copied().unwrap_or("")) {
-            Ok(message) => message,
-            Err(response) => return response,
-        };
-        return super::message_page::delete_message(app, ctx, session, &message).await;
-    }
-
-    if route == Route::ContextLevel && !app.node_enabled {
-        let Some(session) = session_id.as_deref().filter(|_| !record.is_null()) else {
-            return express::json(ctx, 404, &json!({"error":"session not found"}), &[]);
-        };
-        use multicc_core::http_gate::QueryValue;
-        let plan = matches!(query_value(&ctx.original_url, "plan"),
-            QueryValue::Text(value) if value == "1" || value == "true");
-        return match crate::ws_chat_native::history::context_level(app, session, record, plan).await
-        {
-            Ok(level) => express::json(ctx, 200, &level, &[]),
-            Err(error) => {
-                eprintln!("[message-page] context level failed: {error}");
-                express::json(ctx, 500, &json!({"error":"context level failed"}), &[])
+    match route {
+        Route::History => {
+            if record.is_null() {
+                return express::json(
+                    ctx,
+                    404,
+                    &serde_json::json!({"error":"session not found"}),
+                    &[],
+                );
             }
-        };
-    }
-
-    if route == Route::Root {
-        // `GET /` only claims when it redirects.
-        let Some(location) = release_history_routes::root_redirect(&ctx.original_url) else {
-            return express::error(ctx, 500, "root route claimed without a redirect");
-        };
-        return express::redirect(ctx, location);
-    }
-
-    // The OTA infos and the manifest read the published sidecars directly;
-    // nothing in them needs a Node child.
-    if !app.node_enabled && matches!(route, Route::IosOtaInfo | Route::ManifestPlist) {
-        if route == Route::IosOtaInfo {
-            return express::json(ctx, 200, &ios_ota::info(app).await, &[]);
+            let scope = multicc_core::message_page::Scope {
+                session_ids: session_id.into_iter().collect(),
+                ..Default::default()
+            };
+            super::message_page::serve(
+                app,
+                ctx,
+                serde_json::json!({}),
+                scope,
+                multicc_core::cli_capability::name_of(record["cli"].as_str().unwrap_or_default())
+                    == "codex",
+            )
+            .await
         }
-        return relay(
+        Route::MessageDelete => {
+            let Some(session) = session_id.as_deref().filter(|_| !record.is_null()) else {
+                return express::json(ctx, 404, &json!({"error":"session not found"}), &[]);
+            };
+            let message = match decoded(ctx, parts.get(4).copied().unwrap_or("")) {
+                Ok(message) => message,
+                Err(response) => return response,
+            };
+            super::message_page::delete_message(app, ctx, session, &message).await
+        }
+        Route::ContextLevel => {
+            let Some(session) = session_id.as_deref().filter(|_| !record.is_null()) else {
+                return express::json(ctx, 404, &json!({"error":"session not found"}), &[]);
+            };
+            use multicc_core::http_gate::QueryValue;
+            let plan = matches!(query_value(&ctx.original_url, "plan"),
+                QueryValue::Text(value) if value == "1" || value == "true");
+            match crate::ws_chat_native::history::context_level(app, session, record, plan).await {
+                Ok(level) => express::json(ctx, 200, &level, &[]),
+                Err(error) => {
+                    eprintln!("[message-page] context level failed: {error}");
+                    express::json(ctx, 500, &json!({"error":"context level failed"}), &[])
+                }
+            }
+        }
+        Route::Root => {
+            // `GET /` only claims when it redirects.
+            let Some(location) = release_history_routes::root_redirect(&ctx.original_url) else {
+                return express::error(ctx, 500, "root route claimed without a redirect");
+            };
+            express::redirect(ctx, location)
+        }
+        Route::IosOtaInfo => express::json(ctx, 200, &ios_ota::info(app).await, &[]),
+        Route::ManifestPlist => relay(
             ctx,
             ios_ota::manifest(
                 app,
@@ -414,99 +326,48 @@ pub async fn handle(
                 ctx.headers.get("host"),
             )
             .await,
-        );
-    }
-    if !app.node_enabled
-        && matches!(
-            route,
-            Route::UdidProfile | Route::UdidCallback | Route::UdidResult
-        )
-    {
-        let answer = match route {
-            Route::UdidProfile => super::ios_udid_native::profile(ctx).await,
-            Route::UdidCallback => {
-                let token = match decoded(ctx, parts.get(3).copied().unwrap_or("")) {
-                    Ok(token) => token,
-                    Err(response) => return response,
-                };
-                super::ios_udid_native::callback(&token, raw_body.as_ref()).await
-            }
-            Route::UdidResult => {
-                let token = match decoded(ctx, parts.get(3).copied().unwrap_or("")) {
-                    Ok(token) => token,
-                    Err(response) => return response,
-                };
-                super::ios_udid_native::result(&token, ctx).await
-            }
-            _ => unreachable!("UDID route"),
-        };
-        return relay(ctx, answer);
-    }
-    if !app.node_enabled && matches!(route, Route::ApkInfo | Route::ApkDownload) {
-        let info = apk::info(app).await;
-        if route == Route::ApkInfo {
-            return express::json(ctx, 200, &info, &[]);
-        }
-        let answer = if info["localExists"] == true {
-            serde_json::json!({"fellThrough":true})
-        } else if info["source"] == "release"
-            || (info["remoteState"] == "unknown" && info["releaseUrl"].is_string())
-        {
-            let location = info["downloadUrl"]
-                .as_str()
-                .or_else(|| info["releaseUrl"].as_str());
-            serde_json::json!({"redirect":{"status":302,"location":location},
-                "headers":[["Cache-Control","no-store, no-cache, must-revalidate"],["Referrer-Policy","no-referrer"]]})
-        } else {
-            serde_json::json!({"status":404,"bare":true,"headers":[["Cache-Control","no-store"]]})
-        };
-        return apk_download(app, ctx, answer, upstream).await;
-    }
-
-    let Some(op) = route.op() else {
-        return express::error(ctx, 500, "native route has no host op");
-    };
-    let mut payload = Map::new();
-    payload.insert("op".into(), Value::String(op.to_string()));
-    payload.insert(
-        "method".into(),
-        Value::String(ctx.method.as_str().to_string()),
-    );
-    payload.insert(
-        "originalUrl".into(),
-        Value::String(ctx.original_url.clone()),
-    );
-    for (name, index) in route.params() {
-        let value = match (*name, &session_id) {
-            ("id", Some(id)) => id.clone(),
-            _ => match decoded(ctx, parts.get(*index).copied().unwrap_or("")) {
-                Ok(value) => value,
+        ),
+        Route::UdidProfile => relay(ctx, super::ios_udid_native::profile(ctx).await),
+        Route::UdidCallback => {
+            let token = match decoded(ctx, parts.get(3).copied().unwrap_or("")) {
+                Ok(token) => token,
                 Err(response) => return response,
-            },
-        };
-        payload.insert((*name).to_string(), Value::String(value));
+            };
+            relay(
+                ctx,
+                super::ios_udid_native::callback(&token, raw_body.as_ref()).await,
+            )
+        }
+        Route::UdidResult => {
+            let token = match decoded(ctx, parts.get(3).copied().unwrap_or("")) {
+                Ok(token) => token,
+                Err(response) => return response,
+            };
+            relay(ctx, super::ios_udid_native::result(&token, ctx).await)
+        }
+        Route::ApkInfo => {
+            let info = apk::info(app).await;
+            express::json(ctx, 200, &info, &[])
+        }
+        Route::ApkDownload => {
+            let info = apk::info(app).await;
+            let answer = if info["localExists"] == true {
+                serde_json::json!({"fellThrough":true})
+            } else if info["source"] == "release"
+                || (info["remoteState"] == "unknown" && info["releaseUrl"].is_string())
+            {
+                let location = info["downloadUrl"]
+                    .as_str()
+                    .or_else(|| info["releaseUrl"].as_str());
+                serde_json::json!({"redirect":{"status":302,"location":location},
+                    "headers":[["Cache-Control","no-store, no-cache, must-revalidate"],["Referrer-Policy","no-referrer"]]})
+            } else {
+                serde_json::json!({"status":404,"bare":true,"headers":[["Cache-Control","no-store"]]})
+            };
+            apk_download(app, ctx, answer, upstream).await
+        }
+        Route::Options { .. } => unreachable!("handled above"),
     }
-    payload.insert("query".into(), query_json(ctx));
-    payload.insert("headers".into(), request_headers(ctx));
-    payload.insert("body".into(), request_body);
-    if let Some(state) = raw_body {
-        payload.insert("rawBody".into(), state);
-    }
-    payload.insert(
-        "local".into(),
-        Value::Bool(http_gate::is_local_request(peer, &ctx.headers)),
-    );
-    payload.insert("requestId".into(), Value::String(ctx.ids.0.clone()));
-    payload.insert("correlationId".into(), Value::String(ctx.ids.1.clone()));
-
-    let answer = match call(ctx, host, Value::Object(payload)).await {
-        Ok(answer) => answer,
-        Err(response) => return response,
-    };
-    if route == Route::ApkDownload {
-        return apk_download(app, ctx, answer, upstream).await;
-    }
-    relay(ctx, answer)
 }
 
 /// `GET|HEAD /multicc.apk`. The retired handler had three outcomes, and only

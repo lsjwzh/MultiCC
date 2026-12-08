@@ -44,10 +44,7 @@ use serde_json::{json, Map, Value};
 
 use crate::app::express::{self, RequestCtx};
 use crate::app::App;
-use crate::host_port;
 
-/// The host port the Node child serves (`src/routes/server-core-host.js`).
-const HOST_PATH: &str = "/api/__host/server-core";
 const METRICS_CONTENT_TYPE: &str = "text/plain; charset=utf-8; version=0.0.4";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,18 +104,6 @@ fn operation_segment(path: &str) -> Option<&str> {
         return None;
     }
     Some(tail)
-}
-
-fn unavailable(ctx: &RequestCtx) -> Response<Body> {
-    express::json(
-        ctx,
-        503,
-        &json!({
-            "error": "服务核心接口尚未就绪，请更新原生模块",
-            "code": "rust_backend_unavailable",
-        }),
-        &[],
-    )
 }
 
 /// Differential-only mutations. `docs/rust-migration/differential/server-core.js`
@@ -277,88 +262,7 @@ fn local_readyz(app: &App, ctx: &RequestCtx) -> Response<Body> {
     )
 }
 
-/// The host's `{ op: "health" }` answer, or the standard 503 when the child is
-/// absent or answers a shape this route cannot trust.
-async fn health_facts(host: u16) -> Option<Value> {
-    let value = host_port::call(host, HOST_PATH, &json!({ "op": "health" }))
-        .await
-        .ok()?;
-    if value.get("ok").and_then(Value::as_bool) != Some(true) {
-        return None;
-    }
-    Some(value)
-}
-
-async fn healthz(ctx: &RequestCtx, host: u16) -> Response<Body> {
-    let Some(value) = health_facts(host).await else {
-        return unavailable(ctx);
-    };
-    let Some(uptime) = value.get("uptimeSeconds").filter(|v| v.is_number()) else {
-        return unavailable(ctx);
-    };
-    express::json(
-        ctx,
-        200,
-        &json!({
-            "status": "ok",
-            "uptimeSeconds": uptime,
-            "requestId": &ctx.ids.0,
-        }),
-        &[("Cache-Control", "no-store")],
-    )
-}
-
-async fn readyz(ctx: &RequestCtx, host: u16) -> Response<Body> {
-    let Some(value) = health_facts(host).await else {
-        return unavailable(ctx);
-    };
-    let Some(ready) = value.get("ready").and_then(Value::as_bool) else {
-        return unavailable(ctx);
-    };
-    let mut body = Map::new();
-    body.insert(
-        "status".to_string(),
-        Value::String(if ready { "ready" } else { "not_ready" }.to_string()),
-    );
-    body.insert("requestId".to_string(), Value::String(ctx.ids.0.clone()));
-    // `if (checks && typeof checks === 'object') body.checks = checks;` —
-    // appended after requestId, so the key order stays status, requestId, checks.
-    if let Some(checks) = value.get("checks") {
-        if checks.is_object() || checks.is_array() {
-            body.insert("checks".to_string(), checks.clone());
-        }
-    }
-    express::json(
-        ctx,
-        if ready { 200 } else { 503 },
-        &Value::Object(body),
-        &[("Cache-Control", "no-store")],
-    )
-}
-
-async fn metrics(ctx: &RequestCtx, host: u16) -> Response<Body> {
-    let value = match host_port::call(host, HOST_PATH, &json!({ "op": "metrics" })).await {
-        Ok(value) => value,
-        Err(_) => return unavailable(ctx),
-    };
-    let Some(table) = value.get("metrics").and_then(Value::as_object) else {
-        return unavailable(ctx);
-    };
-    // Every value must be a JSON number; a stale child that sends anything else
-    // is a shape this route cannot reproduce, so answer the standard 503.
-    if table.values().any(|value| !value.is_number()) {
-        return unavailable(ctx);
-    }
-    express::send(
-        ctx,
-        200,
-        metrics_content_type(),
-        render_metrics(table).into_bytes(),
-        &[],
-    )
-}
-
-async fn repo_operation(app: &App, ctx: &RequestCtx, host: u16) -> Response<Body> {
+async fn repo_operation(app: &App, ctx: &RequestCtx) -> Response<Body> {
     let Some(raw) = operation_segment(&ctx.path) else {
         // Claimed only when the matcher accepted it.
         return express::error(ctx, 500, "repo-operation route claimed without a segment");
@@ -368,30 +272,9 @@ async fn repo_operation(app: &App, ctx: &RequestCtx, host: u16) -> Response<Body
     let Some(id) = super::download::decode_uri_component(raw) else {
         return express::error(ctx, 400, "Failed to decode param");
     };
-    if !app.node_enabled {
-        return match app.git_push_states.operations.status(&id) {
-            Some(row) => express::json(ctx, 200, &row, &[]),
-            None => express::json(ctx, 404, &json!({"error":not_found_message()}), &[]),
-        };
-    }
-    let answer = host_port::call(
-        host,
-        HOST_PATH,
-        &json!({ "op": "repoOperation", "operationId": id }),
-    )
-    .await;
-    match answer {
-        Ok(value) if value.get("ok").and_then(Value::as_bool) == Some(true) => {
-            match value.get("operation") {
-                Some(Value::Null) => {
-                    express::json(ctx, 404, &json!({ "error": not_found_message() }), &[])
-                }
-                Some(operation @ Value::Object(_)) => express::json(ctx, 200, operation, &[]),
-                _ => unavailable(ctx),
-            }
-        }
-        Ok(_) => unavailable(ctx),
-        Err(_) => unavailable(ctx),
+    match app.git_push_states.operations.status(&id) {
+        Some(row) => express::json(ctx, 200, &row, &[]),
+        None => express::json(ctx, 404, &json!({"error":not_found_message()}), &[]),
     }
 }
 
@@ -401,7 +284,6 @@ pub async fn handle(
     ctx: &RequestCtx,
     peer: &str,
     snapshot: &Snapshot,
-    host: u16,
 ) -> Response<Body> {
     // Node's `gate('peer')` runs for every path, public ones included.
     if app.lan_only && !is_private_network_address(peer) {
@@ -422,14 +304,9 @@ pub async fn handle(
         }
     }
     match route {
-        // `--no-node`: the host port that owns these facts does not exist, so
-        // the probes answer from this process instead of the cluster's 503.
-        // `--node` keeps asking the child, byte for byte.
-        Route::Healthz if !app.node_enabled => local_healthz(app, ctx),
-        Route::Readyz if !app.node_enabled => local_readyz(app, ctx),
-        Route::Healthz => healthz(ctx, host).await,
-        Route::Readyz => readyz(ctx, host).await,
-        Route::Metrics if !app.node_enabled => {
+        Route::Healthz => local_healthz(app, ctx),
+        Route::Readyz => local_readyz(app, ctx),
+        Route::Metrics => {
             let ready = i32::from(app.orchestration.health().0);
             let table = Map::from_iter([
                 (
@@ -451,8 +328,7 @@ pub async fn handle(
                 &[],
             )
         }
-        Route::Metrics => metrics(ctx, host).await,
-        Route::RepoOperation => repo_operation(app, ctx, host).await,
+        Route::RepoOperation => repo_operation(app, ctx).await,
         Route::Options { .. } => super::options(ctx, "GET,HEAD"),
     }
 }

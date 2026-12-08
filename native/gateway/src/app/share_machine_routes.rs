@@ -51,31 +51,13 @@ use multicc_core::share_machine_routes::{self, segments, BodyParser};
 use serde_json::{json, Map, Value};
 
 use crate::app::express::{self, RequestCtx};
-use crate::app::session_admin::guard_facts;
 use crate::app::App;
-use crate::host_port;
 
 mod machines_native;
 pub(crate) use machines_native::{claim_proxy, handle_proxy};
 
-/// The host port the Node child serves (`src/routes/share-machines-host.js`).
-const HOST_PATH: &str = "/api/__host/share-machines";
-
 /// The query keys any retired handler in this cluster read.
 const QUERY_KEYS: &[&str] = &["before", "around", "limit", "orphans"];
-
-/// The request headers the retired handlers read: `req.get('host')` and
-/// `req.get('x-forwarded-proto')` build share links, `req.headers.cookie`
-/// carries the share password cookie, `x-access-token` guards pairing and
-/// `x-multicc-machine-grant` is the scoped credential
-/// `DELETE /api/machines/connection` re-resolves. Nothing else is forwarded.
-const HEADER_KEYS: &[&str] = &[
-    "host",
-    "x-forwarded-proto",
-    "cookie",
-    "x-access-token",
-    "x-multicc-machine-grant",
-];
 
 pub fn claim(method: &Method, path: &str) -> Option<Route> {
     share_machine_routes::claim(method.as_str(), path)
@@ -132,21 +114,6 @@ fn unavailable(ctx: &RequestCtx) -> Response<Body> {
     )
 }
 
-/// The host answered a non-200: the operation ran and threw, which the retired
-/// `safeErrorHandler` rendered as a 500. Anything else (connect refusal, reset,
-/// timeout, truncated reply) means we never got a complete answer: the 503.
-fn answered_but_failed(error: &std::io::Error) -> bool {
-    if error.kind() != std::io::ErrorKind::InvalidData {
-        return false;
-    }
-    let text = error.to_string();
-    text.starts_with("host port: status ") || text == "host port: chunked reply"
-}
-
-fn host_failed(ctx: &RequestCtx) -> Response<Body> {
-    express::error(ctx, 500, "share route failed")
-}
-
 /// `req.query[name]` as the retired handlers read it:
 /// `req.query.x && String(req.query.x)`. A repeated or nested key keeps qs's
 /// shape and `String()` coercion, so `?around=a&around=b` still yields `a,b`.
@@ -161,38 +128,6 @@ fn query_json(ctx: &RequestCtx) -> Value {
         }
     }
     Value::Object(object)
-}
-
-/// The handful of request headers the retired handlers read, under their
-/// lower-case names.
-fn headers_json(ctx: &RequestCtx) -> Value {
-    let mut object = Map::new();
-    for name in HEADER_KEYS {
-        if let Some(value) = ctx.headers.get(name) {
-            object.insert((*name).to_string(), Value::String(value.to_string()));
-        }
-    }
-    Value::Object(object)
-}
-
-/// One host round trip carrying the op, the decoded parameters and the facts
-/// the retired handler read. The host answers `{ ok: true, value }`; `value` is
-/// the `{ status, body, headers }` (or `{ threw, … }`) the retired handler
-/// produced.
-async fn call(ctx: &RequestCtx, host: u16, payload: Value) -> Result<Value, Response<Body>> {
-    match host_port::call(host, HOST_PATH, &payload).await {
-        Ok(answer) if answer.get("ok") == Some(&Value::Bool(true)) => {
-            Ok(answer.get("value").cloned().unwrap_or(Value::Null))
-        }
-        Ok(_) => Err(host_failed(ctx)),
-        Err(error) => {
-            if answered_but_failed(&error) {
-                Err(host_failed(ctx))
-            } else {
-                Err(unavailable(ctx))
-            }
-        }
-    }
 }
 
 /// The response headers the retired handler set through `res.set`/`res.type`
@@ -245,27 +180,17 @@ async fn guarded(
     ctx: &RequestCtx,
     index: usize,
     parts: &[&str],
-    host: u16,
 ) -> Option<Response<Body>> {
-    let id = parts.get(index).copied().unwrap_or("");
-    if !app.node_enabled {
-        let id = match decoded(ctx, id) {
-            Ok(id) => id,
-            Err(response) => return Some(response),
-        };
-        return match super::share_entry::guard(app, &id).await {
-            Ok(true) => Some(super::session_admin::guarded_404(ctx, false)),
-            Ok(false) => None,
-            Err(()) => Some(unavailable(ctx)),
-        };
-    }
-    let found = match guard_facts(host, id, ctx.method.as_str()).await {
-        Ok(found) => found,
-        Err(_) => return Some(unavailable(ctx)),
+    let raw_id = parts.get(index).copied().unwrap_or("");
+    let id = match decoded(ctx, raw_id) {
+        Ok(id) => id,
+        Err(response) => return Some(response),
     };
-    found
-        .internal
-        .then(|| super::session_admin::guarded_404(ctx, false))
+    match super::share_entry::guard(app, &id).await {
+        Ok(true) => Some(super::session_admin::guarded_404(ctx, false)),
+        Ok(false) => None,
+        Err(()) => Some(unavailable(ctx)),
+    }
 }
 
 pub async fn handle(
@@ -275,7 +200,6 @@ pub async fn handle(
     body: Body,
     peer: &str,
     snapshot: &Snapshot,
-    host: u16,
 ) -> Response<Body> {
     // Node's `gate('peer')` runs for every path, public ones included.
     if app.lan_only && !is_private_network_address(peer) {
@@ -290,8 +214,7 @@ pub async fn handle(
     // exactly these paths public for every method. Everything else keeps the
     // ordinary gate (machine grants, fleet grants, cookie or access token).
     let public = http_entry::public_path(ctx.method.as_str(), &JsString::from(ctx.path.as_str()));
-    let standalone_disconnect = !app.node_enabled
-        && route == Route::MachinesConnectionDelete
+    let standalone_disconnect = route == Route::MachinesConnectionDelete
         && ctx
             .headers
             .get("x-multicc-machine-grant")
@@ -314,18 +237,17 @@ pub async fn handle(
         _ => share_machine_routes::guard_index(&parts),
     };
     if let Some(index) = guard_segment {
-        if let Some(refusal) = guarded(app, ctx, index, &parts, host).await {
+        if let Some(refusal) = guarded(app, ctx, index, &parts).await {
             return refusal;
         }
     }
 
     // Inbound registry writes already have a file transaction. They must not
     // wait behind a local outbound request which may be pairing the other way.
-    let local_registry_write = !app.node_enabled
-        && matches!(
-            route,
-            Route::MachinesPair | Route::MachinesConnectionDelete | Route::MachinesGrantRevoke
-        );
+    let local_registry_write = matches!(
+        route,
+        Route::MachinesPair | Route::MachinesConnectionDelete | Route::MachinesGrantRevoke
+    );
     let _serialized = if route.is_write() && !local_registry_write {
         Some(app.share_machine_write.lock().await)
     } else {
@@ -389,50 +311,35 @@ pub async fn handle(
             Err(response) => return response,
         }
     }
-    if !app.node_enabled {
-        if route == Route::WorkspacesOverview {
-            return match super::air_routes::native::workspace::overview(app).await {
-                Ok(value) => express::json(ctx, 200, &value, &[]),
-                Err(error) => express::json(ctx, 500, &json!({ "error": error }), &[]),
-            };
-        }
-        if route == Route::WorkspacesSweep {
-            let include_orphans = query_string(&query_value(&ctx.original_url, "orphans")) == "1";
-            return match super::air_routes::native::workspace::sweep(app, include_orphans).await {
-                Ok(value) => express::json(ctx, 200, &value, &[]),
-                Err(error) => express::json(ctx, 500, &json!({ "ok": false, "error": error }), &[]),
-            };
-        }
-        if super::share_entry::claims(route) {
-            return super::share_entry::handle(
-                app,
-                ctx,
-                route,
-                Value::Object(payload),
-                request_body,
-                query_json(ctx),
-            )
-            .await;
-        }
-        if let Some(operation) = machines_native::operation(route) {
-            return machines_native::handle(
-                app,
-                ctx,
-                operation,
-                &Value::Object(payload),
-                request_body,
-            )
-            .await;
-        }
+    if route == Route::WorkspacesOverview {
+        return match super::air_routes::native::workspace::overview(app).await {
+            Ok(value) => express::json(ctx, 200, &value, &[]),
+            Err(error) => express::json(ctx, 500, &json!({ "error": error }), &[]),
+        };
     }
-    payload.insert("query".into(), query_json(ctx));
-    payload.insert("headers".into(), headers_json(ctx));
-    payload.insert("body".into(), request_body);
-
-    match call(ctx, host, Value::Object(payload)).await {
-        Ok(answer) => relay(ctx, answer),
-        Err(response) => response,
+    if route == Route::WorkspacesSweep {
+        let include_orphans = query_string(&query_value(&ctx.original_url, "orphans")) == "1";
+        return match super::air_routes::native::workspace::sweep(app, include_orphans).await {
+            Ok(value) => express::json(ctx, 200, &value, &[]),
+            Err(error) => express::json(ctx, 500, &json!({ "ok": false, "error": error }), &[]),
+        };
     }
+    if super::share_entry::claims(route) {
+        return super::share_entry::handle(
+            app,
+            ctx,
+            route,
+            Value::Object(payload),
+            request_body,
+            query_json(ctx),
+        )
+        .await;
+    }
+    if let Some(operation) = machines_native::operation(route) {
+        return machines_native::handle(app, ctx, operation, &Value::Object(payload), request_body)
+            .await;
+    }
+    express::error(ctx, 500, "unhandled share/machine route")
 }
 
 #[cfg(test)]

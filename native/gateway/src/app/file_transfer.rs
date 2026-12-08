@@ -34,10 +34,6 @@ use serde_json::{json, Value};
 
 use super::express::{self, RequestCtx};
 use super::uploads;
-use crate::host_port;
-
-/// The host port the Node child serves (`src/routes/file-transfer-host.js`).
-const HOST_PATH: &str = "/api/__host/file-transfer";
 
 const MIB: usize = 1024 * 1024;
 /// `UPLOAD_LIMITS` in the retired `src/upload-middleware.js`.
@@ -129,7 +125,7 @@ fn internal(ctx: &RequestCtx, detail: &str) -> Response<Body> {
     express::error(ctx, 500, detail)
 }
 
-pub async fn files(app: &super::App, ctx: &RequestCtx, host: u16) -> Response<Body> {
+pub async fn files(app: &super::App, ctx: &RequestCtx) -> Response<Body> {
     let path = match query_text(ctx, "path") {
         Ok(path) => path,
         Err(message) => return internal(ctx, &message),
@@ -138,46 +134,7 @@ pub async fn files(app: &super::App, ctx: &RequestCtx, host: u16) -> Response<Bo
         Ok(session) => session,
         Err(message) => return internal(ctx, &message),
     };
-    if !app.node_enabled {
-        return native_files(app, ctx, path, session).await;
-    }
-    let answer = match host_port::call(
-        host,
-        HOST_PATH,
-        &json!({ "op": "files", "path": path, "session": session }),
-    )
-    .await
-    {
-        Ok(answer) => answer,
-        Err(_) => return internal(ctx, "file transfer host port unavailable"),
-    };
-    if answer.get("ok") != Some(&Value::Bool(true)) {
-        // `res.status(400).json({ error: error.message })` for a listing that
-        // threw in Node; anything else is a host-side fault.
-        return match answer.get("message").and_then(Value::as_str) {
-            Some(message) => express::json(ctx, 400, &json!({ "error": message }), &[]),
-            None => internal(ctx, "file transfer host port returned no answer"),
-        };
-    }
-    let dir = answer
-        .get("dir")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let parent = match parent_of(&dir) {
-        Some(parent) => Value::String(parent),
-        None => Value::Null,
-    };
-    let files = answer
-        .get("entries")
-        .cloned()
-        .unwrap_or_else(|| Value::Array(Vec::new()));
-    express::json(
-        ctx,
-        200,
-        &json!({ "path": dir, "parent": parent, "files": files }),
-        &[],
-    )
+    native_files(app, ctx, path, session).await
 }
 
 /// `dirPath !== path.parse(dirPath).root ? path.dirname(dirPath) : null`.
