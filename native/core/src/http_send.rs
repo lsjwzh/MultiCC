@@ -2424,33 +2424,38 @@ pub fn plan_with_preset(
     let mut status = 200u16;
     let mut start = 0u64;
     let mut len = stat.size;
+    let ranges_enabled = !current_value(&headers, "Accept-Ranges")
+        .trim()
+        .eq_ignore_ascii_case("none");
 
-    if let Some(range_header) = header("range").as_deref().filter(|v| !v.is_empty()) {
-        if is_bytes_range(range_header) {
-            let mut parsed = parse_range(len as f64, range_header);
-            if !is_range_fresh(truthy(if_range.as_ref()), &etag_value, &last_modified) {
-                parsed = ParsedRange::Invalid;
-            }
-            match parsed {
-                ParsedRange::Unsatisfiable => {
-                    headers.push(Header::new("Content-Range", &format!("bytes */{len}")));
-                    return SendPlan::Error {
-                        status: 416,
-                        headers,
-                    };
+    if ranges_enabled {
+        if let Some(range_header) = header("range").as_deref().filter(|v| !v.is_empty()) {
+            if is_bytes_range(range_header) {
+                let mut parsed = parse_range(len as f64, range_header);
+                if !is_range_fresh(truthy(if_range.as_ref()), &etag_value, &last_modified) {
+                    parsed = ParsedRange::Invalid;
                 }
-                ParsedRange::Invalid => {}
-                ParsedRange::Ranges(ranges) if ranges.len() == 1 => {
-                    let range = ranges[0];
-                    status = 206;
-                    headers.push(Header::new(
-                        "Content-Range",
-                        &format!("bytes {}-{}/{}", range.start, range.end, len),
-                    ));
-                    start += range.start;
-                    len = range.end - range.start + 1;
+                match parsed {
+                    ParsedRange::Unsatisfiable => {
+                        headers.push(Header::new("Content-Range", &format!("bytes */{len}")));
+                        return SendPlan::Error {
+                            status: 416,
+                            headers,
+                        };
+                    }
+                    ParsedRange::Invalid => {}
+                    ParsedRange::Ranges(ranges) if ranges.len() == 1 => {
+                        let range = ranges[0];
+                        status = 206;
+                        headers.push(Header::new(
+                            "Content-Range",
+                            &format!("bytes {}-{}/{}", range.start, range.end, len),
+                        ));
+                        start += range.start;
+                        len = range.end - range.start + 1;
+                    }
+                    ParsedRange::Ranges(_) => {}
                 }
-                ParsedRange::Ranges(_) => {}
             }
         }
     }
@@ -2809,6 +2814,41 @@ mod tests {
                 ("Content-Length", "6".to_string()),
             ]
         );
+    }
+
+    /// A preset `Accept-Ranges: none` suppresses both `206` partial slicing and
+    /// `416` range errors so clients always stream the complete representation.
+    #[test]
+    fn plan_with_preset_accept_ranges_none_ignores_range_header() {
+        let stat = FileStat {
+            size: 6,
+            mtime_ms: 1_700_000_000_000.0,
+        };
+        let preset = vec![
+            Header::new("Content-Type", "application/vnd.android.package-archive"),
+            Header::new("Accept-Ranges", "none"),
+        ];
+        for range in ["bytes=0-2", "bytes=999-"] {
+            let header = header_of(&[("range", range)]);
+            let plan = plan_with_preset("/p/multicc.apk", &stat, "GET", &header, &preset);
+            let SendPlan::File {
+                status,
+                headers,
+                start,
+                end,
+                content_length,
+                ..
+            } = plan
+            else {
+                panic!("expected a full 200 file response for {range}");
+            };
+            assert_eq!(status, 200);
+            assert_eq!(start, 0);
+            assert_eq!(end, 5);
+            assert_eq!(content_length, 6);
+            assert_eq!(current_value(&headers, "Accept-Ranges"), "none");
+            assert!(!already_set(&headers, "Content-Range"));
+        }
     }
 
     /// A conditional request still reads the response's own ETag, and the 304

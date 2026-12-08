@@ -469,13 +469,15 @@ pub fn version_html(html: &str, mtime: &dyn Fn(&str) -> Option<f64>) -> String {
     out
 }
 
-/// The retired mount's `setHeaders` hook: the two canonical release binaries
-/// are the only `.apk`/`.ipa` names the guard lets through, and both are sent
-/// as a no-store attachment. The order is the hook's `res.set` order, which is
-/// the order Node writes them.
+/// The release-binary response headers for the two canonical `.apk`/`.ipa`
+/// names that the guard lets through: both are sent as a no-store attachment.
+/// `.apk` additionally advertises `Accept-Ranges: none` so mobile browsers
+/// (notably Chrome Android Parallel Downloading) stream it over a single
+/// connection instead of stitching multi-range chunks, which can leave
+/// zero-filled holes and fail APK v2 signature verification.
 pub fn download_headers(path: &str) -> Vec<Header> {
-    let named = |content_type: &str, filename: &str| {
-        vec![
+    let named = |content_type: &str, filename: &str, disable_ranges: bool| {
+        let mut headers = vec![
             Header::new("Content-Type", content_type),
             Header::new(
                 "Content-Disposition",
@@ -484,13 +486,21 @@ pub fn download_headers(path: &str) -> Vec<Header> {
             Header::new("Cache-Control", "no-store, no-cache, must-revalidate"),
             Header::new("Pragma", "no-cache"),
             Header::new("Expires", "0"),
-        ]
+        ];
+        if disable_ranges {
+            headers.push(Header::new("Accept-Ranges", "none"));
+        }
+        headers
     };
     if path.ends_with(".apk") {
-        return named("application/vnd.android.package-archive", "multicc.apk");
+        return named(
+            "application/vnd.android.package-archive",
+            "multicc.apk",
+            true,
+        );
     }
     if path.ends_with(".ipa") {
-        return named("application/octet-stream", "multicc-ios.ipa");
+        return named("application/octet-stream", "multicc-ios.ipa", false);
     }
     Vec::new()
 }
@@ -658,10 +668,8 @@ mod tests {
 
     #[test]
     fn download_headers_cover_only_the_two_release_binaries() {
-        let names: Vec<String> = download_headers("/p/multicc.apk")
-            .iter()
-            .map(|header| header.name.clone())
-            .collect();
+        let apk = download_headers("/p/multicc.apk");
+        let names: Vec<String> = apk.iter().map(|header| header.name.clone()).collect();
         assert_eq!(
             names,
             vec![
@@ -669,9 +677,11 @@ mod tests {
                 "Content-Disposition",
                 "Cache-Control",
                 "Pragma",
-                "Expires"
+                "Expires",
+                "Accept-Ranges",
             ]
         );
+        assert_eq!(String::from_utf8_lossy(&apk[5].value), "none");
         let ipa = download_headers("/p/multicc-ios.ipa");
         assert_eq!(
             String::from_utf8_lossy(&ipa[0].value),
@@ -681,6 +691,9 @@ mod tests {
             String::from_utf8_lossy(&ipa[1].value),
             "attachment; filename=\"multicc-ios.ipa\""
         );
+        assert!(!ipa
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case("Accept-Ranges")));
         assert!(download_headers("/p/air.css").is_empty());
     }
 
