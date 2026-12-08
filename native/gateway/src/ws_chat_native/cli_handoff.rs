@@ -266,6 +266,7 @@ pub(super) fn apply(
     row["cli"] = json!(target);
     row["pendingCliHandoff"] = handoff;
     row["pendingConfiguration"] = Value::Null;
+    row["nativePromptLedger"] = Value::Null;
     if let Some(ts) = row["taskState"].as_object_mut() {
         ts.insert("apiError".into(), Value::Null);
         if ts.get("runState").and_then(Value::as_str) == Some("error") {

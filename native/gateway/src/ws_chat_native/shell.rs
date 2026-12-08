@@ -1180,7 +1180,11 @@ impl Delivery {
         Ok(())
     }
 
-    pub async fn reference_seed(&self, first: bool) -> Result<String, String> {
+    pub async fn reference_seed(
+        &self,
+        first: bool,
+        skip_own_snapshot: bool,
+    ) -> Result<String, String> {
         if !first {
             return Ok(String::new());
         }
@@ -1189,7 +1193,11 @@ impl Delivery {
         blocking(move || {
             let mut tasks = task_store(&root)?;
             let seed = tasks.shell_context_seed(&task, true, "", || {
-                store::session_snapshot(&root, &session, &task, None)
+                if skip_own_snapshot {
+                    Ok(multicc_core::js::JsValue::Null)
+                } else {
+                    store::session_snapshot(&root, &session, &task, None)
+                }
             })?;
             let Some(receipt_id) = receipt_id else {
                 return Ok(seed);

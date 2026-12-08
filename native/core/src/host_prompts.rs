@@ -20,6 +20,7 @@ const EXECUTION_EFFICIENCY: &str = "\
 - Parallelize independent reads and searches: emit all independent Read, Grep, Glob, or Bash queries in ONE response rather than 1-by-1 serial calls; chain dependent shell steps with `&&` and independent checks with `;`.
 - Scope reads before opening files: locate targets with Grep/Glob first, then read only the needed line ranges instead of dumping whole large files into context.
 - Merge edits per file: plan all hunks for a file before editing rather than splitting changes across many tiny sequential Edit round-trips; do not re-read unchanged files or re-run passing checks without new edits.
+- Run non-interactive commands to completion in one call and return their structured final status instead of splitting execution into short-interval status-polling loops; return early only when user input, cancellation, or error intervention is needed.
 - Offload broad fan-out exploration, multi-file scans, or noisy test/log triage to read-only/Explore sub-agents (in parallel when independent) so raw search output does not bloat the main conversation prefix.";
 
 const PLAN_FULL: &str = "\
@@ -35,6 +36,56 @@ const PLAN_REMINDER: &str = "\
 
 pub fn execution_efficiency_prompt() -> &'static str {
     EXECUTION_EFFICIENCY
+}
+
+/// Marker prefix used to detect whether execution efficiency steering is
+/// already present in an assembled system prompt or first-turn prefix.
+pub const EXECUTION_EFFICIENCY_MARKER: &str = "[Execution efficiency - batch calls & scope reads]";
+
+/// Compose the stable system prompt appendix for CLIs that accept a native
+/// append-system-prompt channel (Claude `initialize.appendSystemPrompt`,
+/// Qoder/Codebuddy/Pi `--append-system-prompt`).
+///
+/// System sessions (`aux`, `gateway`) pass `include_efficiency = false`.
+pub fn compose_system_prompt(role_prompt: Option<&str>, include_efficiency: bool) -> Option<String> {
+    let role = role_prompt.map(str::trim).filter(|s| !s.is_empty());
+    let mut parts: Vec<&str> = Vec::with_capacity(2);
+    if let Some(role) = role {
+        parts.push(role);
+    }
+    if include_efficiency
+        && !role.is_some_and(|text| text.contains(EXECUTION_EFFICIENCY_MARKER))
+    {
+        parts.push(EXECUTION_EFFICIENCY);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
+    }
+}
+
+/// Compose the first-turn prefix for CLIs that do NOT expose a safe additive
+/// system-prompt channel (Codex, where `developerInstructions` overwrites user
+/// `config.toml`, and Agy/OpenCode/Grok/ZCode/Kimi/DSH/CommandCode).
+///
+/// Only called on the first turn of a fresh native thread so existing cached
+/// prefixes are never mutated mid-conversation.
+pub fn compose_first_turn_prefix(role_prompt: Option<&str>, include_efficiency: bool) -> String {
+    let role = role_prompt.map(str::trim).filter(|s| !s.is_empty());
+    let mut out = String::new();
+    if include_efficiency
+        && !role.is_some_and(|text| text.contains(EXECUTION_EFFICIENCY_MARKER))
+    {
+        out.push_str(EXECUTION_EFFICIENCY);
+        out.push_str("\n\n");
+    }
+    if let Some(role) = role {
+        out.push_str("[Role prompt]\n");
+        out.push_str(role);
+        out.push_str("\n[End of role prompt]\n\n");
+    }
+    out
 }
 
 pub fn subagent_provider_hint(provider_id: &str, model: &str) -> String {
@@ -209,12 +260,55 @@ mod tests {
         assert!(hint.contains("Parallelize independent reads and searches"));
         assert!(hint.contains("Scope reads before opening files"));
         assert!(hint.contains("Merge edits per file"));
+        assert!(hint.contains("Run non-interactive commands to completion"));
         assert!(!hint.contains("Sub-agent provider configured"));
         assert!(
             hint.len() < 7600,
             "expected slimmed host hint, got {} chars",
             hint.len()
         );
+    }
+
+    #[test]
+    fn compose_system_prompt_handles_role_efficiency_and_idempotency() {
+        assert_eq!(compose_system_prompt(None, false), None);
+        assert_eq!(compose_system_prompt(Some("   "), false), None);
+        assert_eq!(
+            compose_system_prompt(Some("Be concise"), false),
+            Some("Be concise".to_string())
+        );
+
+        let eff_only = compose_system_prompt(None, true).expect("efficiency prompt");
+        assert!(eff_only.contains(EXECUTION_EFFICIENCY_MARKER));
+        assert!(eff_only.contains("Run non-interactive commands to completion"));
+
+        let both = compose_system_prompt(Some("Role A"), true).expect("role + efficiency");
+        assert!(both.starts_with("Role A\n\n"));
+        assert!(both.contains(EXECUTION_EFFICIENCY_MARKER));
+
+        // Idempotent if called again on already-composed prompt.
+        let again = compose_system_prompt(Some(&both), true).expect("idempotent");
+        assert_eq!(again, both);
+        assert_eq!(again.matches(EXECUTION_EFFICIENCY_MARKER).count(), 1);
+    }
+
+    #[test]
+    fn compose_first_turn_prefix_handles_codex_and_generic_clis() {
+        assert_eq!(compose_first_turn_prefix(None, false), "");
+        assert_eq!(
+            compose_first_turn_prefix(Some("Reviewer"), false),
+            "[Role prompt]\nReviewer\n[End of role prompt]\n\n"
+        );
+
+        let eff_only = compose_first_turn_prefix(None, true);
+        assert!(eff_only.starts_with(EXECUTION_EFFICIENCY_MARKER));
+        assert!(eff_only.ends_with("\n\n"));
+        assert!(!eff_only.contains("[Role prompt]"));
+
+        let both = compose_first_turn_prefix(Some("Reviewer"), true);
+        assert!(both.contains(EXECUTION_EFFICIENCY_MARKER));
+        assert!(both.contains("[Role prompt]\nReviewer\n[End of role prompt]\n\n"));
+        assert_eq!(both.matches(EXECUTION_EFFICIENCY_MARKER).count(), 1);
     }
 
     #[test]

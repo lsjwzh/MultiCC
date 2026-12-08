@@ -953,9 +953,15 @@ pub fn render_handoff_prompt(handoff: Option<&JsValue>) -> Result<JsString, Stri
         ));
         lines.push(checkpoint_line());
     } else if is_auto_rotation {
-        lines.push(JsString::from_rust_str(
-            "[MultiCC context checkpoint v1]\nThe native CLI context approached its model context limit, so MultiCC automatically started a fresh native session.\nThe full MultiCC display history is preserved. Use the verified bounded checkpoint below as prior context.",
-        ));
+        let is_idle_rollover = matches!(
+            js_field(Some(checkpoint), "trigger"),
+            Some(JsValue::String(s)) if s.as_str_lossy() == "idle_cache_expired"
+        );
+        lines.push(JsString::from_rust_str(if is_idle_rollover {
+            "[MultiCC context checkpoint v1]\nThe prior native CLI session had been idle past its prompt cache window with a large accumulated context, so MultiCC automatically started a fresh native session to avoid full cold replay.\nThe full MultiCC display history is preserved. Use the verified bounded checkpoint below as prior context."
+        } else {
+            "[MultiCC context checkpoint v1]\nThe native CLI context approached its model context limit, so MultiCC automatically started a fresh native session.\nThe full MultiCC display history is preserved. Use the verified bounded checkpoint below as prior context."
+        }));
         lines.push(checkpoint_line());
     } else if is_resume_recovery {
         lines.push(JsString::from_rust_str(

@@ -610,6 +610,9 @@ pub(super) struct Decoder {
     turn_id: Option<String>,
     deltas: HashSet<String>,
     usage: Value,
+    first_request: Option<multicc_core::auto_context_rollover::RequestUsageSnapshot>,
+    last_request: Option<multicc_core::auto_context_rollover::RequestUsageSnapshot>,
+    request_count: u32,
     error: Option<String>,
 }
 
@@ -768,7 +771,12 @@ impl Decoder {
             }
             "turn/completed" if self.turn_id.as_deref().is_some_and(|id| turn["id"] == id) => {
                 return Err(match turn["status"].as_str() {
-                    Some("completed") => completion(self.usage.take()),
+                    Some("completed") => completion(
+                        self.usage.take(),
+                        self.first_request.take(),
+                        self.last_request.take(),
+                        std::mem::take(&mut self.request_count),
+                    ),
                     Some("interrupted") => Outcome::Cancelled,
                     status => Outcome::Failed(
                         turn["error"]["message"]
@@ -794,12 +802,25 @@ impl Decoder {
             .unwrap_or(usage);
         let get = |key: &str| last[key].as_u64().unwrap_or(0);
         let cached = get("cachedInputTokens");
+        let fresh = get("inputTokens").saturating_sub(cached);
+        let write = get("cacheWriteInputTokens");
+        let output = get("outputTokens");
+        let snapshot = multicc_core::auto_context_rollover::RequestUsageSnapshot::from_counts(
+            fresh, cached, write, output,
+        );
+        if snapshot.context_tokens > 0 || output > 0 {
+            if self.first_request.is_none() {
+                self.first_request = Some(snapshot.clone());
+            }
+            self.last_request = Some(snapshot);
+            self.request_count = self.request_count.saturating_add(1);
+        }
         for (key, count) in [
-            ("input_tokens", get("inputTokens").saturating_sub(cached)),
+            ("input_tokens", fresh),
             ("cached_input_tokens", cached),
             ("cache_read_input_tokens", cached),
-            ("cache_creation_input_tokens", get("cacheWriteInputTokens")),
-            ("output_tokens", get("outputTokens")),
+            ("cache_creation_input_tokens", write),
+            ("output_tokens", output),
             ("reasoning_output_tokens", get("reasoningOutputTokens")),
         ] {
             let previous = self.usage[key].as_u64().unwrap_or(0);
@@ -870,7 +891,12 @@ fn text_frame(text: &Value) -> Value {
     json!({"type":"assistant","message":{"content":[{"type":"text","text":text}]}})
 }
 
-fn completion(mut usage: Value) -> Outcome {
+fn completion(
+    mut usage: Value,
+    first_request: Option<multicc_core::auto_context_rollover::RequestUsageSnapshot>,
+    last_request: Option<multicc_core::auto_context_rollover::RequestUsageSnapshot>,
+    request_count: u32,
+) -> Outcome {
     if !usage.is_object() {
         usage = json!({});
     }
@@ -892,6 +918,14 @@ fn completion(mut usage: Value) -> Outcome {
                 sum.saturating_add(usage[key].as_u64().unwrap_or(0))
             });
             usage["total_tokens"] = json!(total);
+        }
+        if let Some(last) = last_request {
+            usage["context_tokens"] = json!(last.context_tokens);
+            usage["request_count"] = json!(request_count);
+            usage["last_request_usage"] = json!(last);
+            if let Some(first) = first_request {
+                usage["first_request_usage"] = json!(first);
+            }
         }
     }
     Outcome::Result(json!({"type":"result","subtype":"success","is_error":false,"usage":usage}))
@@ -1328,5 +1362,61 @@ mod tests {
             mcp["message"]["content"][0]["name"],
             "mcp__multicc_router__dispatch_task"
         );
+    }
+
+    #[test]
+    fn multi_request_token_usage_preserves_single_request_watermark_separately_from_turn_total() {
+        let mut decoder = Decoder::default();
+        assert!(decoder
+            .decode(json!({"method": "turn/started", "params": {"turn": {"id": "turn_9"}}}))
+            .ok()
+            .unwrap()
+            .is_none());
+
+        // Simulate 3 sequential model round-trips in a single turn (total input ~310K, last request ~105K).
+        for (input, cached, out) in [
+            (100_000_u64, 98_000_u64, 300_u64),
+            (102_500_u64, 100_000_u64, 400_u64),
+            (105_000_u64, 103_000_u64, 500_u64),
+        ] {
+            assert!(decoder
+                .decode(json!({
+                    "method": "thread/tokenUsage/updated",
+                    "params": {
+                        "turnId": "turn_9",
+                        "tokenUsage": {
+                            "modelContextWindow": 258_400,
+                            "last": {
+                                "inputTokens": input,
+                                "cachedInputTokens": cached,
+                                "outputTokens": out
+                            }
+                        }
+                    }
+                }))
+                .ok()
+                .unwrap()
+                .is_none());
+        }
+
+        let Err(Outcome::Result(result)) = decoder.decode(json!({
+            "method": "turn/completed",
+            "params": {"turn": {"id": "turn_9", "status": "completed"}}
+        })) else {
+            panic!("expected completion outcome");
+        };
+        let usage = &result["usage"];
+        // Cumulative turn totals remain intact for billing/stats:
+        assert_eq!(usage["input_tokens"], 2000 + 2500 + 2000);
+        assert_eq!(usage["cache_read_input_tokens"], 98_000 + 100_000 + 103_000);
+        assert_eq!(usage["output_tokens"], 1200);
+        // Single-request watermark is NOT inflated by 3x tool round-trips:
+        assert_eq!(usage["context_tokens"], 105_000);
+        assert_eq!(usage["request_count"], 3);
+        assert_eq!(usage["first_request_usage"]["contextTokens"], 100_000);
+        assert_eq!(usage["first_request_usage"]["cacheReadTokens"], 98_000);
+        assert_eq!(usage["last_request_usage"]["contextTokens"], 105_000);
+        assert_eq!(usage["last_request_usage"]["cacheReadTokens"], 103_000);
+        assert_eq!(usage["model_context_window"], 258_400);
     }
 }

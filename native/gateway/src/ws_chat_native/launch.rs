@@ -83,8 +83,19 @@ pub(super) fn resident_contract(
     }))
 }
 
+pub(super) fn compose_claude_system_prompt(
+    role_prompt: Option<&str>,
+    is_system_session: bool,
+) -> Option<String> {
+    multicc_core::host_prompts::compose_system_prompt(role_prompt, !is_system_session)
+}
+
 pub(super) fn launch_options(state: &Session) -> StartInput {
     let record = &state.stored.record;
+    let is_system_session = matches!(
+        super::store::text(record, "type").as_str(),
+        "aux" | "gateway"
+    );
     let env = std::env::vars()
         .filter(|(key, _)| {
             key.starts_with("ANTHROPIC_")
@@ -126,7 +137,10 @@ pub(super) fn launch_options(state: &Session) -> StartInput {
             claude_workflow: record.get("claudeWorkflow")
                 == Some(&multicc_core::js::JsValue::Bool(true)),
             agent: optional_text(record, "agent"),
-            system_prompt_append: optional_text(record, "rolePrompt"),
+            system_prompt_append: compose_claude_system_prompt(
+                optional_text(record, "rolePrompt").as_deref(),
+                is_system_session,
+            ),
             env,
             include_partial_messages: true,
             permission_mode: Some("bypassPermissions".into()),

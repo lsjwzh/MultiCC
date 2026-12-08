@@ -292,18 +292,18 @@ async fn run_employee_distill(app: Arc<App>, session_id: String) {
 /// Uses [`multicc_core::curated_memory::retrieval::inventory`] over the directory's
 /// shared, project, and machine memory scopes so symlinks, oversized files, and
 /// prompt-injection patterns are automatically rejected.
-pub(crate) fn retrieve_curated_memory_prompt(
+pub(crate) fn retrieve_curated_memory_lines(
     root: &Path,
     dir_id: &str,
     user_prompt: &str,
-) -> Option<String> {
+) -> Vec<String> {
     let dir_id = dir_id.trim();
     let query = user_prompt.trim();
     if dir_id.is_empty() || query.is_empty() || !files::safe_segment(dir_id) {
-        return None;
+        return Vec::new();
     }
     if !root.is_dir() {
-        return None;
+        return Vec::new();
     }
 
     let project_dir = root.join(dir_id);
@@ -323,7 +323,7 @@ pub(crate) fn retrieve_curated_memory_prompt(
         }
     }
     if scopes.is_empty() {
-        return None;
+        return Vec::new();
     }
 
     let rules = Rules(
@@ -384,6 +384,16 @@ pub(crate) fn retrieve_curated_memory_prompt(
         }
     }
 
+    lines
+}
+
+#[allow(dead_code)]
+pub(crate) fn retrieve_curated_memory_prompt(
+    root: &Path,
+    dir_id: &str,
+    user_prompt: &str,
+) -> Option<String> {
+    let lines = retrieve_curated_memory_lines(root, dir_id, user_prompt);
     if lines.is_empty() {
         return None;
     }
