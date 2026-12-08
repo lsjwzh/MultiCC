@@ -5197,3 +5197,128 @@ async fn native_result_only_reply_publishes_assistant_snapshot_before_chat_msg_m
         "expected rescued reply persisted to chat history:\n{history}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scoped_shell_reconnect_preserves_full_inflight_stream_past_replay_capacity() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut gateway = Gateway::start_native();
+    let fake_bin_dir = gateway.state.join("fake-agy-long-stream-bin");
+    std::fs::create_dir_all(&fake_bin_dir).unwrap();
+    let fake_agy = fake_bin_dir.join("agy");
+    std::fs::write(
+        &fake_agy,
+        "#!/bin/sh\n\
+         for arg in \"$@\"; do\n\
+           if [ \"$arg\" = \"--help\" ]; then\n\
+             echo 'usage: agy --input-format stream-json --output-format stream-json'\n\
+             exit 0\n\
+           fi\n\
+         done\n\
+         IFS= read -r _line\n\
+         printf '{\"event\":\"init\",\"conversation_id\":\"conv-long-stream\"}\\n'\n\
+         printf '{\"event\":\"step_update\",\"step_update\":{\"step_index\":1,\"step_type\":\"agent_response\",\"state\":\"RUNNING\",\"text_delta\":\"HEAD_MARKER-\"}}\\n'\n\
+         i=1\n\
+         while [ \"$i\" -le 518 ]; do\n\
+           printf '{\"event\":\"step_update\",\"step_update\":{\"step_index\":1,\"step_type\":\"agent_response\",\"state\":\"RUNNING\",\"text_delta\":\"c%03d-\"}}\\n' \"$i\"\n\
+           i=$((i + 1))\n\
+         done\n\
+         printf '{\"event\":\"step_update\",\"step_update\":{\"step_index\":1,\"step_type\":\"agent_response\",\"state\":\"RUNNING\",\"text_delta\":\"TAIL_MARKER\"}}\\n'\n\
+         sleep 30\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin_dir.display());
+    let agy_bin = fake_agy.display().to_string();
+
+    gateway.stop_native();
+    mutate_native_records(&gateway, |rows| {
+        let bound = rows.iter_mut().find(|row| row["id"] == "bound").unwrap();
+        bound["cli"] = Value::from("agy");
+        bound["cliSessionId"] = Value::Null;
+        bound["provider"] = Value::Null;
+        bound["model"] = Value::Null;
+        bound["providerSelection"] = Value::Null;
+    });
+    gateway.restart_native_with_env(&path_env, &[("MULTICC_AGY_BIN", agy_bin.as_str())]);
+
+    let mut primary = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    until(&mut primary, "session_queue").await;
+    send_text(
+        &mut primary,
+        r#"{"type":"user_message","taskShell":true,"clientMsgId":"long-stream-1","text":"请输出长内容"}"#,
+    )
+    .await;
+
+    // Wait until all 520 text_delta frames (> REPLAY_CAPACITY=500) have reached the primary socket.
+    loop {
+        let Message::Text(raw) = next_data(&mut primary).await else {
+            continue;
+        };
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        if frame["type"] == "stream_event"
+            && frame["event"]["delta"]["text"].as_str() == Some("TAIL_MARKER")
+        {
+            break;
+        }
+    }
+
+    // 1) An unscoped client connects mid-turn (which also triggers ClearBuffer on ChatHub).
+    let mut unscoped = gateway.connect_with("/ws/chat?session=bound", &[]).await;
+    let unscoped_init = native_frame(&mut unscoped, "system").await;
+    assert_eq!(unscoped_init["is_streaming"], true);
+    let unscoped_history = native_frame(&mut unscoped, "chat_history").await;
+    let unscoped_tail = unscoped_history["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .expect("unscoped streaming tail");
+    assert_eq!(unscoped_tail["role"], "assistant");
+    assert_eq!(unscoped_tail["streaming"], true);
+    let unscoped_text = unscoped_tail["content"].as_str().unwrap();
+    assert!(unscoped_text.starts_with("HEAD_MARKER-c001-"));
+    assert!(unscoped_text.ends_with("-c518-TAIL_MARKER"));
+    drop(unscoped);
+
+    // 2) A scoped /air Task Shell client reconnects mid-turn after >500 deltas AND ClearBuffer.
+    let mut scoped = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    let scoped_init = native_frame(&mut scoped, "system").await;
+    assert_eq!(scoped_init["is_streaming"], true);
+    let scoped_history = native_frame(&mut scoped, "chat_history").await;
+    let scoped_tail = scoped_history["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .expect("scoped streaming tail");
+    assert_eq!(scoped_tail["role"], "assistant");
+    assert_eq!(scoped_tail["streaming"], true);
+    assert_eq!(scoped_tail["sourceSessionId"], "bound");
+    let scoped_text = scoped_tail["content"].as_str().unwrap();
+    assert!(
+        scoped_text.starts_with("HEAD_MARKER-c001-"),
+        "scoped reconnect must not chop prefix past REPLAY_CAPACITY: {}",
+        &scoped_text[..scoped_text.len().min(120)]
+    );
+    assert!(scoped_text.ends_with("-c518-TAIL_MARKER"));
+    assert_eq!(scoped_text, unscoped_text);
+
+    // Must not emit duplicate buffered stream_event frames after the authoritative streaming tail.
+    native_frame(&mut scoped, "background_tasks").await;
+    native_frame(&mut scoped, "unattended_state").await;
+    native_frame(&mut scoped, "session_queue").await;
+
+    // Cleanly cancel the sleeping fixture turn.
+    let turn_id = scoped_init["turnId"].as_str().expect("scoped init turnId");
+    send_text(
+        &mut primary,
+        &serde_json::json!({"type":"cancel","taskShell":true,"clientMsgId":"cancel-long-stream","turnId":turn_id}).to_string(),
+    )
+    .await;
+    until(&mut primary, "stream_end").await;
+}

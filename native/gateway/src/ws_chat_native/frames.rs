@@ -15,10 +15,11 @@ use multicc_core::{
 use serde_json::{json, Value};
 
 pub(super) fn history_page(
+    id: &str,
     session: &Session,
     archive: bool,
     shell_history: Option<Vec<V>>,
-) -> (Vec<V>, bool, bool, V) {
+) -> (Vec<V>, bool, bool, bool, V) {
     let stored = &session.stored;
     let record = &stored.record;
     let codex = store::is_codex(record);
@@ -64,7 +65,8 @@ pub(super) fn history_page(
             (page, visible.next().is_some(), false)
         }
     };
-    if let Some(active) = session.active.as_ref().filter(|_| !scoped) {
+    let mut appended_live_tail = false;
+    if let Some(active) = session.active.as_ref() {
         let now = auth_runtime::now_ms();
         let progress = active.live_trace.snapshot(now);
         if !active.content.is_empty()
@@ -76,16 +78,26 @@ pub(super) fn history_page(
                 json!({"role":"assistant", "content":format!("{}{}", active.content,active.delta),
                 "ts":now, "streaming":true}),
             );
+            if scoped {
+                quota_guard::set(&mut message, "sourceSessionId", V::from(id));
+                if !active.id.is_empty() {
+                    quota_guard::set(&mut message, "turnId", V::from(active.id.as_str()));
+                }
+                if let Some(task_id) = active.task.as_deref().filter(|task| !task.is_empty()) {
+                    quota_guard::set(&mut message, "taskId", V::from(task_id));
+                }
+            }
             if !active.tools.is_empty() {
                 quota_guard::set(&mut message, "tools", value(json!(active.tools)));
             }
             if let Some(progress) = progress {
                 quota_guard::set(&mut message, "turnProgress", value(progress));
             }
-            if page
-                .last()
-                .is_some_and(|row| is_role(row, "assistant") && js::truthy_opt(row.get("_interim")))
-            {
+            if page.last().is_some_and(|row| {
+                is_role(row, "assistant")
+                    && js::truthy_opt(row.get("_interim"))
+                    && (!scoped || optional_text(row, "sourceSessionId").as_deref() == Some(id))
+            }) {
                 let tail = page.last_mut().expect("interim message");
                 if let V::Object(fields) = message {
                     for (key, value) in fields {
@@ -95,9 +107,10 @@ pub(super) fn history_page(
             } else {
                 page.push(message);
             }
+            appended_live_tail = true;
         }
     }
-    (page, has_more, scoped, token_usage)
+    (page, has_more, scoped, appended_live_tail, token_usage)
 }
 
 // The opening burst carries every stream handle the chat frame needs in one hop.
@@ -241,7 +254,8 @@ pub(super) async fn initial_frames(
         "providerTokenWindows":windows, "cliAccounts":raw["cliAccounts"],
         "cliStates":cli_states, "cliAvailability":cli_availability, "pendingCliHandoff":null,
     }))];
-    let (page, has_more, scoped, token_usage) = history_page(session, archive, shell_history);
+    let (page, has_more, scoped, appended_live_tail, token_usage) =
+        history_page(id, session, archive, shell_history);
     let fitted = chat_history_frame::fit(&page, has_more, &Default::default());
     let persisted_serde = stored.record.get("taskState").map(js::to_serde);
     let work_category_serde = work_category.map(js::to_serde);
@@ -258,10 +272,13 @@ pub(super) async fn initial_frames(
     let seed = chat_task_state_frame::seed(reconciled_js.as_ref(), &seed_facts);
     let facts = chat_connect_replay::Facts {
         replay_messages: fitted.messages.len(),
-        // A scoped page currently contains durable rows from multiple
-        // executions. Its final assistant is not proof that this socket has
-        // seen the active session's in-progress tail.
-        last_message_is_assistant: !scoped
+        // A scoped page can merge durable rows from multiple executions, so a
+        // prior assistant row is not proof that this socket has seen the active
+        // session's in-progress tail. Once `history_page` appends/promotes the
+        // active execution's streaming tail, treat it as the authoritative tail
+        // so reconnects neither duplicate text nor drop prefixes past
+        // `REPLAY_CAPACITY`.
+        last_message_is_assistant: (!scoped || appended_live_tail)
             && fitted
                 .messages
                 .last()
