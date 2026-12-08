@@ -18,7 +18,6 @@ use std::sync::Arc;
 use axum::body::{to_bytes, Body};
 use axum::http::{Method, Response, StatusCode};
 use futures_util::stream;
-use multicc_core::auth_runtime::Snapshot;
 pub use multicc_core::cross_machine_dispatch::Route;
 use multicc_core::cross_machine_dispatch::{
     self as core, format_sse, operation_id_in, validate_ack_body, validate_admit_body,
@@ -31,7 +30,6 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::app::express::{self, RequestCtx};
 use crate::app::{options, App};
-use crate::host_port;
 
 mod native;
 mod outgoing;
@@ -42,8 +40,6 @@ pub(crate) use outgoing::{
 };
 pub(crate) use router::router;
 
-/// Reuses the existing orchestration host port (zero new Node Express routes).
-const HOST_PATH: &str = "/api/__host/orchestration";
 const MAX_BODY_BYTES: usize = 512 * 1024;
 
 pub fn claim(method: &Method, path: &str) -> Option<Route> {
@@ -131,28 +127,11 @@ async fn read_json_body(ctx: &RequestCtx, body: Body) -> Result<Value, Box<Respo
 async fn dispatch_call(
     app: &Arc<App>,
     ctx: &RequestCtx,
-    host: u16,
     grant: &AuthorizedGrant,
-    mut payload: Value,
+    payload: Value,
 ) -> Response<Body> {
-    if !app.node_enabled {
-        let (status, body) = native::handle(app, grant, payload).await;
-        return express::json(ctx, status, &body, &[("Cache-Control", "no-store")]);
-    }
-    payload["grant"] = json!({"id":grant.id,"ownerId":grant.owner_id,"name":grant.name});
-    match host_port::call(host, HOST_PATH, &payload).await {
-        Ok(reply) => {
-            let inner = reply.get("value").unwrap_or(&reply);
-            let status = inner
-                .get("status")
-                .and_then(Value::as_u64)
-                .and_then(|s| u16::try_from(s).ok())
-                .unwrap_or(200);
-            let body = inner.get("body").cloned().unwrap_or_else(|| json!({}));
-            express::json(ctx, status, &body, &[("Cache-Control", "no-store")])
-        }
-        Err(_) => host_unavailable(ctx),
-    }
+    let (status, body) = native::handle(app, grant, payload).await;
+    express::json(ctx, status, &body, &[("Cache-Control", "no-store")])
 }
 
 /// Internal loopback push from the slave Node/addon process into the gateway
@@ -225,8 +204,6 @@ pub async fn handle(
     ctx: &RequestCtx,
     body: Body,
     peer: &str,
-    snapshot: &Snapshot,
-    host: u16,
 ) -> Response<Body> {
     if route == Route::Options {
         let allow = options_share(&ctx.path).unwrap_or_else(|| "GET,HEAD,POST".to_string());
@@ -240,13 +217,6 @@ pub async fn handle(
             &[],
         );
     }
-    // Standalone peer RPCs have exactly one admission credential. Compatibility
-    // keeps the outer Express gate and its existing denial envelope.
-    if app.node_enabled {
-        if let Some(rejected) = app.gate(ctx, peer, snapshot).await {
-            return rejected;
-        }
-    }
     let grant = match require_grant(app, ctx).await {
         Ok(g) => g,
         Err(resp) => return *resp,
@@ -256,7 +226,6 @@ pub async fn handle(
             dispatch_call(
                 app,
                 ctx,
-                host,
                 &grant,
                 json!({
                     "op": "cross-machine-targets",
@@ -280,7 +249,6 @@ pub async fn handle(
             dispatch_call(
                 app,
                 ctx,
-                host,
                 &grant,
                 json!({
                     "op": "cross-machine-admit",
@@ -301,7 +269,6 @@ pub async fn handle(
             dispatch_call(
                 app,
                 ctx,
-                host,
                 &grant,
                 json!({
                     "op": "cross-machine-status",
@@ -326,7 +293,6 @@ pub async fn handle(
             dispatch_call(
                 app,
                 ctx,
-                host,
                 &grant,
                 json!({
                     "op": "cross-machine-cancel",
@@ -355,7 +321,6 @@ pub async fn handle(
             dispatch_call(
                 app,
                 ctx,
-                host,
                 &grant,
                 json!({
                     "op": "cross-machine-ack",
@@ -365,33 +330,8 @@ pub async fn handle(
             )
             .await
         }
-        Route::ReceiptsStreamGet => handle_receipts_stream(app, ctx, grant, host).await,
+        Route::ReceiptsStreamGet => handle_receipts_stream(app, ctx, grant).await,
         Route::InternalEventPost | Route::Options => unreachable!(),
-    }
-}
-
-async fn fetch_pending_receipts(host: u16, grant: &AuthorizedGrant) -> Vec<Value> {
-    if host == 0 {
-        return Vec::new();
-    }
-    let payload = json!({
-        "op": "cross-machine-pending-receipts",
-        "grant": {
-            "id": grant.id,
-            "ownerId": grant.owner_id,
-            "name": grant.name,
-        },
-    });
-    match host_port::call(host, HOST_PATH, &payload).await {
-        Ok(reply) => reply
-            .get("value")
-            .unwrap_or(&reply)
-            .get("body")
-            .and_then(|b| b.get("receipts"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
     }
 }
 
@@ -399,71 +339,12 @@ async fn handle_receipts_stream(
     app: &Arc<App>,
     ctx: &RequestCtx,
     grant: AuthorizedGrant,
-    host: u16,
 ) -> Response<Body> {
-    if !app.node_enabled {
-        let initial = match native::pending(app, &grant.owner_id).await {
-            Ok(rows) => rows,
-            Err(_) => return host_unavailable(ctx),
-        };
-        return stream_native(app, grant, initial);
-    }
-    // Subscribe BEFORE fetching catch-up receipts so no settlement occurring
-    // during catch-up can be missed between SQLite read and live subscription.
-    let mut rx = app.cross_machine_hub.subscribe();
-    let initial_receipts = fetch_pending_receipts(host, &grant).await;
-    let data_root = app.data_root.to_string_lossy().into_owned();
-
-    let (tx, stream_rx) = mpsc::channel::<String>(64);
-    tokio::spawn(async move {
-        if tx.send(": connected\n\n".to_string()).await.is_err() {
-            return;
-        }
-        for receipt in initial_receipts {
-            if tx.send(format_sse("receipt", &receipt)).await.is_err() {
-                return;
-            }
-        }
-        let mut ticker = tokio::time::interval(SSE_HEARTBEAT_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await;
-        loop {
-            tokio::select! {
-                msg = rx.recv() => {
-                    match msg {
-                        Ok(ev) => {
-                            if ev.master_machine_id != grant.owner_id {
-                                continue;
-                            }
-                            if tx.send(format_sse(&ev.event, &ev.payload)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let missed = fetch_pending_receipts(host, &grant).await;
-                            for receipt in missed {
-                                if tx.send(format_sse("receipt", &receipt)).await.is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-                _ = ticker.tick() => {
-                    if !machines::grant_active(&data_root, &grant.id) {
-                        let _ = tx.send(format_sse("revoked", &json!({ "code": "machine_grant_revoked" }))).await;
-                        break;
-                    }
-                    if tx.send(": heartbeat\n\n".to_string()).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    sse_response(stream_rx)
+    let initial = match native::pending(app, &grant.owner_id).await {
+        Ok(rows) => rows,
+        Err(_) => return host_unavailable(ctx),
+    };
+    stream_native(app, grant, initial)
 }
 
 fn stream_native(app: &Arc<App>, grant: AuthorizedGrant, initial: Vec<Value>) -> Response<Body> {

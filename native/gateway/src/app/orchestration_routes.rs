@@ -70,17 +70,6 @@ fn unavailable(ctx: &RequestCtx) -> Response<Body> {
     )
 }
 
-/// The host answered a non-200: the operation ran and threw, which the retired
-/// `safeErrorHandler` rendered as a 500. Anything else (connect refusal, reset,
-/// timeout, truncated reply) means we never got a complete answer: the 503.
-pub(super) fn answered_but_failed(error: &std::io::Error) -> bool {
-    if error.kind() != std::io::ErrorKind::InvalidData {
-        return false;
-    }
-    let text = error.to_string();
-    text.starts_with("host port: status ") || text == "host port: chunked reply"
-}
-
 pub(super) fn host_failed(ctx: &RequestCtx) -> Response<Body> {
     express::error(ctx, 500, "host operation failed")
 }

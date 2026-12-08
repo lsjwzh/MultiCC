@@ -29,15 +29,12 @@ use axum::http::{Method, Response};
 use multicc_core::auth_runtime::Snapshot;
 pub use multicc_core::host_ops_routes::Route;
 use multicc_core::host_ops_routes::{self, segments, BodyParser};
-use multicc_core::http_gate::{
-    self, error_dto, is_private_network_address, query_string, query_value, QueryValue,
-};
+use multicc_core::http_gate::{self, is_private_network_address, query_string, query_value};
 use serde_json::{json, Map, Value};
 
 use crate::app::express::{self, RequestCtx};
-use crate::app::session_admin::guard_for_app;
+use crate::app::session_admin::guard_native;
 use crate::app::App;
-use crate::host_port;
 mod agent_install;
 mod developer_tools;
 pub(crate) mod ops_terminal;
@@ -54,13 +51,6 @@ pub async fn ensure_agent_on_start(app: &App) -> Value {
 pub async fn resolve_git_executable(home: &std::path::Path) -> Option<std::path::PathBuf> {
     developer_tools::toolchain(home).await.git
 }
-
-/// The host port the Node child serves (`native/addon/src/host_ops_host.rs`).
-const HOST_PATH: &str = "/api/__host/host-ops";
-
-/// The only query key a retired handler in this cluster read:
-/// `GET /api/system/ops-run` takes `req.query.from` as its output offset.
-const QUERY_KEYS: &[&str] = &["from"];
 
 pub fn claim(method: &Method, path: &str) -> Option<Route> {
     host_ops_routes::claim(method.as_str(), path)
@@ -90,54 +80,8 @@ fn unavailable(ctx: &RequestCtx) -> Response<Body> {
     )
 }
 
-/// The host answered a non-200: the operation ran and threw, which the retired
-/// `safeErrorHandler` rendered as a 500. Anything else (connect refusal, reset,
-/// timeout, truncated reply) means we never got a complete answer: the 503.
-fn answered_but_failed(error: &std::io::Error) -> bool {
-    if error.kind() != std::io::ErrorKind::InvalidData {
-        return false;
-    }
-    let text = error.to_string();
-    text.starts_with("host port: status ") || text == "host port: chunked reply"
-}
-
 fn host_failed(ctx: &RequestCtx) -> Response<Body> {
     express::error(ctx, 500, "host operation failed")
-}
-
-/// `req.query[name]` as the retired `GET /api/system/ops-run` read it:
-/// `req.query && req.query.from`. A repeated key keeps qs's comma join.
-fn query_json(ctx: &RequestCtx) -> Value {
-    let mut object = Map::new();
-    for name in QUERY_KEYS {
-        match query_value(&ctx.original_url, name) {
-            QueryValue::Missing => {}
-            value => {
-                object.insert((*name).to_string(), Value::String(query_string(&value)));
-            }
-        }
-    }
-    Value::Object(object)
-}
-
-/// One host round trip carrying the op, the decoded parameters and the facts
-/// the retired handler read. The host answers `{ ok: true, value }`; `value` is
-/// the `{ status, body, headers }` (or `{ threw, … }`) the retired handler
-/// produced.
-async fn call(ctx: &RequestCtx, host: u16, payload: Value) -> Result<Value, Response<Body>> {
-    match host_port::call(host, HOST_PATH, &payload).await {
-        Ok(answer) if answer.get("ok") == Some(&Value::Bool(true)) => {
-            Ok(answer.get("value").cloned().unwrap_or(Value::Null))
-        }
-        Ok(_) => Err(host_failed(ctx)),
-        Err(error) => {
-            if answered_but_failed(&error) {
-                Err(host_failed(ctx))
-            } else {
-                Err(unavailable(ctx))
-            }
-        }
-    }
 }
 
 /// Doctor services own jobs, probes and cancellation in the live host. Only
@@ -171,9 +115,6 @@ fn doctor_input(route: &Route, params: &Map<String, Value>, body: &Value) -> Opt
 
 fn doctor_response(ctx: &RequestCtx, route: &Route, answer: Value) -> Response<Body> {
     use multicc_core::js::serde::truthy;
-    if answer["threw"] == true {
-        return relay(ctx, answer);
-    }
     let result = &answer["result"];
     let (status, body) = match route {
         Route::EnvDoctorStart | Route::SessionDoctorStart if result.is_null() => {
@@ -216,63 +157,6 @@ fn doctor_response(ctx: &RequestCtx, route: &Route, answer: Value) -> Response<B
     express::json(ctx, status, &body, &[])
 }
 
-/// The response headers the retired handler set through `res.set`
-/// (`Cache-Control: no-store` on the Agent permission/install reads).
-fn relay_headers(answer: &Value) -> Vec<(&str, &str)> {
-    answer
-        .get("headers")
-        .and_then(Value::as_array)
-        .map(|pairs| {
-            pairs
-                .iter()
-                .filter_map(|pair| {
-                    let pair = pair.as_array()?;
-                    Some((pair.first()?.as_str()?, pair.get(1)?.as_str()?))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Relay the answer the retired handler produced. A handler that threw out of
-/// its own `try` (the old `safeErrorHandler` path) carries `threw:true` plus the
-/// DTO fields; the front door builds the same envelope with its own request ids,
-/// never leaking the thrown message.
-fn relay(ctx: &RequestCtx, answer: Value) -> Response<Body> {
-    if answer.get("threw") == Some(&Value::Bool(true)) {
-        let status = answer.get("status").and_then(Value::as_u64).unwrap_or(500) as u16;
-        let code = answer
-            .get("code")
-            .and_then(Value::as_str)
-            .unwrap_or("internal_error");
-        let message = answer
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("internal_error");
-        return express::json(ctx, status, &error_dto(code, message, &[], &ctx.ids), &[]);
-    }
-    let status = answer.get("status").and_then(Value::as_u64).unwrap_or(500) as u16;
-    let headers = relay_headers(&answer);
-    // A body-less `res.status(500).end()`: no Content-Type and no ETag.
-    if answer.get("bare") == Some(&Value::Bool(true)) {
-        let mut builder = express::with_base_headers(Response::builder().status(status), ctx);
-        builder = express::header(builder, "Content-Length", "0");
-        express::log_request(ctx, status);
-        return builder.body(Body::empty()).expect("static response parts");
-    }
-    if let Some(content_type) = answer.get("contentType").and_then(Value::as_str) {
-        let body = answer
-            .get("body")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .as_bytes()
-            .to_vec();
-        return express::send(ctx, status, content_type, body, &headers);
-    }
-    let body = answer.get("body").cloned().unwrap_or(Value::Null);
-    express::json(ctx, status, &body, &headers)
-}
-
 /// `publicSessionAccessGuard`'s internal execution-slot refusal for the two
 /// `/api/sessions/:id/doctor` routes — before the handler and before OPTIONS,
 /// exactly like the `app.use` mount it replaces.
@@ -281,18 +165,13 @@ async fn guarded(
     ctx: &RequestCtx,
     index: usize,
     parts: &[&str],
-    host: u16,
 ) -> Option<Response<Body>> {
     let raw_id = parts.get(index).copied().unwrap_or("");
-    let id = if app.node_enabled {
-        raw_id.to_owned()
-    } else {
-        match decoded(ctx, raw_id) {
-            Ok(id) => id,
-            Err(response) => return Some(response),
-        }
+    let id = match decoded(ctx, raw_id) {
+        Ok(id) => id,
+        Err(response) => return Some(response),
     };
-    let found = match guard_for_app(app, host, &id, ctx.method.as_str()).await {
+    let found = match guard_native(app, &id).await {
         Ok(found) => found,
         Err(_) => return Some(unavailable(ctx)),
     };
@@ -308,7 +187,6 @@ pub async fn handle(
     body: Body,
     peer: &str,
     snapshot: &Snapshot,
-    host: u16,
 ) -> Response<Body> {
     // Node's `gate('peer')` runs for every path, public ones included.
     if app.lan_only && !is_private_network_address(peer) {
@@ -329,7 +207,7 @@ pub async fn handle(
         _ => host_ops_routes::guard_index(&parts),
     };
     if let Some(index) = guard_segment {
-        if let Some(refusal) = guarded(app, ctx, index, &parts, host).await {
+        if let Some(refusal) = guarded(app, ctx, index, &parts).await {
             return refusal;
         }
     }
@@ -353,289 +231,259 @@ pub async fn handle(
     };
 
     let local = http_gate::is_local_request(peer, &ctx.headers);
-    if !app.node_enabled {
-        let offset = |value: f64| {
-            if value.is_finite() && value > 0.0 {
-                value as u64
-            } else {
-                0
-            }
-        };
-        match route {
-            Route::SettingsNotify => {
-                return super::notification_reads::save(app, ctx, request_body).await;
-            }
-            Route::SettingsTunnel => {
-                return super::tunnel_settings::save(
-                    app,
-                    ctx,
-                    request_body,
-                    serialized.expect("settings POST holds the host write lock"),
-                )
-                .await;
-            }
-            Route::TunnelRestart => {
-                let raw = parts.get(2).copied().unwrap_or("");
-                let provider = match decoded(ctx, raw) {
-                    Ok(provider) => provider,
-                    Err(response) => return response,
-                };
-                return match super::tunnel_settings::restart_provider(app, &provider).await {
-                    Ok(result) => express::json(ctx, 200, &result, &[]),
-                    Err((status, message)) => {
-                        let error_code = if message == "unknown provider" {
-                            "unknown provider"
-                        } else {
-                            "tunnel_restart_failed"
-                        };
-                        express::json(
-                            ctx,
-                            status,
-                            &json!({
-                                "ok": false,
-                                "error": error_code,
-                                "message": message,
-                            }),
-                            &[],
-                        )
-                    }
-                };
-            }
-            Route::TunnelSakurafrpPublicUrl => {
-                if !local {
-                    return express::json(ctx, 403, &json!({ "error": "仅可在本机修改" }), &[]);
-                }
-                return match super::tunnel_settings::set_sakurafrp_public_url(app, &request_body)
-                    .await
-                {
-                    Ok(result) => express::json(ctx, 200, &result, &[]),
-                    Err((status, detail)) => {
-                        let known_reason = matches!(
-                            detail.as_str(),
-                            "no_token"
-                                | "no_tunnel"
-                                | "bound_domain_required"
-                                | "underivable"
-                                | "api_error"
-                        );
-                        let reason = if known_reason {
-                            detail.as_str()
-                        } else {
-                            "invalid_url"
-                        };
-                        express::json(
-                            ctx,
-                            status,
-                            &json!({
-                                "ok": false,
-                                "reason": reason,
-                                "error": detail,
-                                "message": detail,
-                            }),
-                            &[],
-                        )
-                    }
-                };
-            }
-            Route::TunnelFunnel => {
-                return match super::tunnel_settings::toggle_funnel(app, &request_body).await {
-                    Ok(result) => express::json(ctx, 200, &result, &[]),
-                    Err((status, message)) => express::json(
+    let offset = |value: f64| {
+        if value.is_finite() && value > 0.0 {
+            value as u64
+        } else {
+            0
+        }
+    };
+    match route {
+        Route::SettingsNotify => {
+            return super::notification_reads::save(app, ctx, request_body).await;
+        }
+        Route::SettingsTunnel => {
+            return super::tunnel_settings::save(
+                app,
+                ctx,
+                request_body,
+                serialized.expect("settings POST holds the host write lock"),
+            )
+            .await;
+        }
+        Route::TunnelRestart => {
+            let raw = parts.get(2).copied().unwrap_or("");
+            let provider = match decoded(ctx, raw) {
+                Ok(provider) => provider,
+                Err(response) => return response,
+            };
+            return match super::tunnel_settings::restart_provider(app, &provider).await {
+                Ok(result) => express::json(ctx, 200, &result, &[]),
+                Err((status, message)) => {
+                    let error_code = if message == "unknown provider" {
+                        "unknown provider"
+                    } else {
+                        "tunnel_restart_failed"
+                    };
+                    express::json(
                         ctx,
                         status,
                         &json!({
                             "ok": false,
-                            "error": message,
+                            "error": error_code,
                             "message": message,
                         }),
                         &[],
-                    ),
-                };
-            }
-            Route::SkillSyncStatus => {
-                return express::json(ctx, 200, &super::skill_sync_native::status(app).await, &[]);
-            }
-            Route::SkillSyncRun => {
-                return match super::skill_sync_native::run(app, &request_body).await {
-                    Ok(result) => {
-                        express::json(ctx, 200, &json!({ "ok": true, "result": result }), &[])
-                    }
-                    Err(err) if err == "SKILL_SYNC_RUNNING" => express::json(
-                        ctx,
-                        409,
-                        &json!({ "ok": false, "error": "sync already running" }),
-                        &[],
-                    ),
-                    Err(err) => express::json(ctx, 500, &json!({ "ok": false, "error": err }), &[]),
-                };
-            }
-            Route::SettingsAccessToken => {
-                if !local {
-                    return express::json(
-                        ctx,
-                        403,
-                        &json!({ "error": "访问密码仅可在本机 (localhost) 打开本页时修改" }),
-                        &[],
-                    );
-                }
-                let Some(raw) = request_body.get("token").and_then(Value::as_str) else {
-                    return express::json(ctx, 400, &json!({ "error": "无有效改动" }), &[]);
-                };
-                if raw.contains("****")
-                    || raw.contains(['\r', '\n', '\0'])
-                    || multicc_core::js::string::utf16_len(raw) > 4096
-                {
-                    return express::json(ctx, 400, &json!({ "error": "无有效改动" }), &[]);
-                }
-                let token = multicc_core::js::string::js_trim(raw).to_owned();
-                if token.is_empty()
-                    && (app.allow_remote
-                        || match super::tunnel_settings::public_enabled(app).await {
-                            Ok(enabled) => enabled,
-                            Err(_) => {
-                                return express::error(ctx, 500, "cannot read tunnel settings")
-                            }
-                        })
-                {
-                    return express::json(
-                        ctx,
-                        400,
-                        &json!({ "error": "当前已允许远程/公网访问，请先关闭外网入口再清空 ACCESS_TOKEN" }),
-                        &[],
-                    );
-                }
-                if let Err(reason) =
-                    multicc_core::auth_runtime::AuthRuntime::validate_secret(&token)
-                {
-                    return express::json(ctx, 400, &json!({ "error": reason }), &[]);
-                }
-                let env_path = multicc_core::dotenv::config_path(&app.package_root);
-                let previous = snapshot.secret.clone();
-                let next_token = token.clone();
-                let persisted = tokio::task::spawn_blocking(move || {
-                    super::notification_reads::persist_env(
-                        &env_path,
-                        &[("ACCESS_TOKEN", &next_token)],
                     )
-                })
-                .await;
-                if !matches!(persisted, Ok(Ok(()))) {
-                    return express::error(ctx, 500, "access token persistence failed");
                 }
-                if let Err(reason) = app.auth.set_local_secret(token.clone()) {
-                    let rollback_path = multicc_core::dotenv::config_path(&app.package_root);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        super::notification_reads::persist_env(
-                            &rollback_path,
-                            &[("ACCESS_TOKEN", &previous)],
-                        )
-                    })
-                    .await;
-                    return express::error(ctx, 500, reason);
+            };
+        }
+        Route::TunnelSakurafrpPublicUrl => {
+            if !local {
+                return express::json(ctx, 403, &json!({ "error": "仅可在本机修改" }), &[]);
+            }
+            return match super::tunnel_settings::set_sakurafrp_public_url(app, &request_body).await
+            {
+                Ok(result) => express::json(ctx, 200, &result, &[]),
+                Err((status, detail)) => {
+                    let known_reason = matches!(
+                        detail.as_str(),
+                        "no_token"
+                            | "no_tunnel"
+                            | "bound_domain_required"
+                            | "underivable"
+                            | "api_error"
+                    );
+                    let reason = if known_reason {
+                        detail.as_str()
+                    } else {
+                        "invalid_url"
+                    };
+                    express::json(
+                        ctx,
+                        status,
+                        &json!({
+                            "ok": false,
+                            "reason": reason,
+                            "error": detail,
+                            "message": detail,
+                        }),
+                        &[],
+                    )
                 }
+            };
+        }
+        Route::TunnelFunnel => {
+            return match super::tunnel_settings::toggle_funnel(app, &request_body).await {
+                Ok(result) => express::json(ctx, 200, &result, &[]),
+                Err((status, message)) => express::json(
+                    ctx,
+                    status,
+                    &json!({
+                        "ok": false,
+                        "error": message,
+                        "message": message,
+                    }),
+                    &[],
+                ),
+            };
+        }
+        Route::SkillSyncStatus => {
+            return express::json(ctx, 200, &super::skill_sync_native::status(app).await, &[]);
+        }
+        Route::SkillSyncRun => {
+            return match super::skill_sync_native::run(app, &request_body).await {
+                Ok(result) => {
+                    express::json(ctx, 200, &json!({ "ok": true, "result": result }), &[])
+                }
+                Err(err) if err == "SKILL_SYNC_RUNNING" => express::json(
+                    ctx,
+                    409,
+                    &json!({ "ok": false, "error": "sync already running" }),
+                    &[],
+                ),
+                Err(err) => express::json(ctx, 500, &json!({ "ok": false, "error": err }), &[]),
+            };
+        }
+        Route::SettingsAccessToken => {
+            if !local {
                 return express::json(
                     ctx,
-                    200,
-                    &json!({ "ok": true, "hasToken": !token.is_empty() }),
+                    403,
+                    &json!({ "error": "访问密码仅可在本机 (localhost) 打开本页时修改" }),
                     &[],
                 );
             }
-            Route::SettingsTaskAttribution => {
-                if !local {
-                    return express::json(
-                        ctx,
-                        403,
-                        &json!({
-                            "error": "任务归因模式仅可在本机 (localhost) 修改",
-                            "code": "local_only",
-                        }),
-                        &[],
-                    );
-                }
-                let raw = request_body.get("mode").and_then(|v| match v {
-                    Value::String(s) => Some(s.clone()),
-                    Value::Null => None,
-                    other => Some(multicc_core::js::serde::js_string(other)),
-                });
-                let root = app.data_root.clone();
-                let outcome = tokio::task::spawn_blocking(move || {
-                    super::task_routes::write_attribution_mode(&root, raw.as_deref())
+            let Some(raw) = request_body.get("token").and_then(Value::as_str) else {
+                return express::json(ctx, 400, &json!({ "error": "无有效改动" }), &[]);
+            };
+            if raw.contains("****")
+                || raw.contains(['\r', '\n', '\0'])
+                || multicc_core::js::string::utf16_len(raw) > 4096
+            {
+                return express::json(ctx, 400, &json!({ "error": "无有效改动" }), &[]);
+            }
+            let token = multicc_core::js::string::js_trim(raw).to_owned();
+            if token.is_empty()
+                && (app.allow_remote
+                    || match super::tunnel_settings::public_enabled(app).await {
+                        Ok(enabled) => enabled,
+                        Err(_) => return express::error(ctx, 500, "cannot read tunnel settings"),
+                    })
+            {
+                return express::json(
+                    ctx,
+                    400,
+                    &json!({ "error": "当前已允许远程/公网访问，请先关闭外网入口再清空 ACCESS_TOKEN" }),
+                    &[],
+                );
+            }
+            if let Err(reason) = multicc_core::auth_runtime::AuthRuntime::validate_secret(&token) {
+                return express::json(ctx, 400, &json!({ "error": reason }), &[]);
+            }
+            let env_path = multicc_core::dotenv::config_path(&app.package_root);
+            let previous = snapshot.secret.clone();
+            let next_token = token.clone();
+            let persisted = tokio::task::spawn_blocking(move || {
+                super::notification_reads::persist_env(&env_path, &[("ACCESS_TOKEN", &next_token)])
+            })
+            .await;
+            if !matches!(persisted, Ok(Ok(()))) {
+                return express::error(ctx, 500, "access token persistence failed");
+            }
+            if let Err(reason) = app.auth.set_local_secret(token.clone()) {
+                let rollback_path = multicc_core::dotenv::config_path(&app.package_root);
+                let _ = tokio::task::spawn_blocking(move || {
+                    super::notification_reads::persist_env(
+                        &rollback_path,
+                        &[("ACCESS_TOKEN", &previous)],
+                    )
                 })
                 .await;
-                return match outcome {
-                    Ok(Ok(mode)) => {
-                        express::json(ctx, 200, &json!({ "ok": true, "mode": mode }), &[])
-                    }
-                    Ok(Err((status, body))) => express::json(ctx, status, &body, &[]),
-                    Err(_) => express::error(ctx, 500, "task attribution persistence failed"),
-                };
+                return express::error(ctx, 500, reason);
             }
-            Route::UpdateStatus => return super::update_status::read(app, ctx).await,
-            Route::Update => {
-                return super::update_start::start(
-                    app,
+            return express::json(
+                ctx,
+                200,
+                &json!({ "ok": true, "hasToken": !token.is_empty() }),
+                &[],
+            );
+        }
+        Route::SettingsTaskAttribution => {
+            if !local {
+                return express::json(
                     ctx,
-                    &request_body,
-                    snapshot.shutting_down || app.host_lifecycle.pending(),
-                )
-                .await;
+                    403,
+                    &json!({
+                        "error": "任务归因模式仅可在本机 (localhost) 修改",
+                        "code": "local_only",
+                    }),
+                    &[],
+                );
             }
-            Route::OpsEnv => {
-                return express::json(ctx, 200, &ops::environment(&app.home_dir).await, &[]);
-            }
-            Route::OpsRunStart => {
-                let (status, result) = app.ops_terminal.start(&request_body, &app.home_dir);
-                return express::json(ctx, status, &result, &[]);
-            }
-            Route::OpsRunStatus => {
-                let from = query_string(&query_value(&ctx.original_url, "from"));
-                let from = offset(multicc_core::js::serde::js_string_to_number(&from));
-                return express::json(ctx, 200, &app.ops_terminal.status(from), &[]);
-            }
-            Route::OpsRunStop => {
-                let from = offset(multicc_core::js::serde::js_to_number(&request_body["from"]));
-                return express::json(ctx, 200, &app.ops_terminal.stop(from), &[]);
-            }
-            _ => {}
+            let raw = request_body.get("mode").and_then(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Null => None,
+                other => Some(multicc_core::js::serde::js_string(other)),
+            });
+            let root = app.data_root.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                super::task_routes::write_attribution_mode(&root, raw.as_deref())
+            })
+            .await;
+            return match outcome {
+                Ok(Ok(mode)) => express::json(ctx, 200, &json!({ "ok": true, "mode": mode }), &[]),
+                Ok(Err((status, body))) => express::json(ctx, status, &body, &[]),
+                Err(_) => express::error(ctx, 500, "task attribution persistence failed"),
+            };
         }
-        if let Some(response) =
-            super::host_lifecycle::handle(app, route, ctx, &request_body, snapshot.shutting_down)
-                .await
-        {
-            return response;
+        Route::UpdateStatus => return super::update_status::read(app, ctx).await,
+        Route::Update => {
+            return super::update_start::start(
+                app,
+                ctx,
+                &request_body,
+                snapshot.shutting_down || app.host_lifecycle.pending(),
+            )
+            .await;
         }
-        if let Some(response) =
-            super::host_power::handle(app, route, ctx, &request_body, local).await
-        {
-            return response;
+        Route::OpsEnv => {
+            return express::json(ctx, 200, &ops::environment(&app.home_dir).await, &[]);
         }
-        if let Some(response) =
-            super::host_system::handle(app, route, ctx, &request_body, local).await
-        {
-            return response;
+        Route::OpsRunStart => {
+            let (status, result) = app.ops_terminal.start(&request_body, &app.home_dir);
+            return express::json(ctx, status, &result, &[]);
         }
-        if let Some(response) = developer_tools::handle(app, ctx, route, &app.ops_terminal).await {
-            return response;
+        Route::OpsRunStatus => {
+            let from = query_string(&query_value(&ctx.original_url, "from"));
+            let from = offset(multicc_core::js::serde::js_string_to_number(&from));
+            return express::json(ctx, 200, &app.ops_terminal.status(from), &[]);
         }
-        if let Some(response) =
-            agent_install::handle(app, ctx, route, local, &app.ops_terminal).await
-        {
-            return response;
+        Route::OpsRunStop => {
+            let from = offset(multicc_core::js::serde::js_to_number(&request_body["from"]));
+            return express::json(ctx, 200, &app.ops_terminal.stop(from), &[]);
         }
+        _ => {}
     }
-    let Some(op) = route.op() else {
-        return express::error(ctx, 500, "native route has no host op");
-    };
+    if let Some(response) =
+        super::host_lifecycle::handle(app, route, ctx, &request_body, snapshot.shutting_down).await
+    {
+        return response;
+    }
+    if let Some(response) = super::host_power::handle(app, route, ctx, &request_body, local).await {
+        return response;
+    }
+    if let Some(response) = super::host_system::handle(app, route, ctx, &request_body, local).await
+    {
+        return response;
+    }
+    if let Some(response) = developer_tools::handle(app, ctx, route, &app.ops_terminal).await {
+        return response;
+    }
+    if let Some(response) = agent_install::handle(app, ctx, route, local, &app.ops_terminal).await {
+        return response;
+    }
     let mut payload = Map::new();
-    payload.insert("op".into(), Value::String(op.to_string()));
-    payload.insert(
-        "method".into(),
-        Value::String(ctx.method.as_str().to_string()),
-    );
-    payload.insert(
-        "originalUrl".into(),
-        Value::String(ctx.original_url.clone()),
-    );
     for (name, index) in route.params() {
         let raw = parts.get(*index).copied().unwrap_or("");
         match decoded(ctx, raw) {
@@ -646,32 +494,14 @@ pub async fn handle(
         }
     }
     if let Some(input) = doctor_input(&route, &payload, &request_body) {
-        if !app.node_enabled {
-            let result = if matches!(route, Route::EnvDoctorStart | Route::SessionDoctorStart) {
-                app.host_doctors.start(app, route, input).await
-            } else {
-                app.host_doctors.result(route, &input)
-            };
-            return doctor_response(ctx, &route, json!({"result":result}));
-        }
-        return match call(ctx, host, json!({ "op": op, "input": input })).await {
-            Ok(answer) => doctor_response(ctx, &route, answer),
-            Err(response) => response,
+        let result = if matches!(route, Route::EnvDoctorStart | Route::SessionDoctorStart) {
+            app.host_doctors.start(app, route, input).await
+        } else {
+            app.host_doctors.result(route, &input)
         };
+        return doctor_response(ctx, &route, json!({"result":result}));
     }
-    payload.insert("query".into(), query_json(ctx));
-    payload.insert("body".into(), request_body);
-    // The Node child sees every host-port call as loopback; the decision is
-    // made here on the real client address and passed as one fact.
-    payload.insert("local".into(), Value::Bool(local));
-    // `req.id` is echoed by the restart/update failure DTOs. Both sides derive
-    // it from the same `X-Request-Id` rule (`http_gate::request_ids`).
-    payload.insert("requestId".into(), Value::String(ctx.ids.0.clone()));
-
-    match call(ctx, host, Value::Object(payload)).await {
-        Ok(answer) => relay(ctx, answer),
-        Err(response) => response,
-    }
+    express::error(ctx, 500, "unhandled host ops route")
 }
 
 #[cfg(test)]
@@ -723,16 +553,5 @@ mod tests {
             Some("POST,GET,HEAD")
         );
         assert_eq!(options_share("/api/not-a-route"), None);
-    }
-
-    #[test]
-    fn relay_headers_keeps_the_handler_pairs() {
-        let answer = json!({
-            "status": 200,
-            "body": {},
-            "headers": [["Cache-Control", "no-store"]],
-        });
-        assert_eq!(relay_headers(&answer), vec![("Cache-Control", "no-store")]);
-        assert!(relay_headers(&json!({ "status": 200 })).is_empty());
     }
 }
