@@ -329,8 +329,12 @@ done
                 .find(|row| row["id"] == sid)
                 .expect("session exists");
             f(row);
-            multicc_core::durable_state::save(&file, "sessions", &multicc_core::js::from_serde(&data))
-                .unwrap();
+            multicc_core::durable_state::save(
+                &file,
+                "sessions",
+                &multicc_core::js::from_serde(&data),
+            )
+            .unwrap();
         }
     }
 
@@ -383,7 +387,9 @@ done
                 Ok(Some(Ok(msg))) => msg,
                 other => {
                     let log = fs::read_to_string(h.dir.join("gateway.log")).unwrap_or_default();
-                    panic!("turn failed ({client_msg_id}): {other:?}\nframes={frames:#?}\nlog:\n{log}");
+                    panic!(
+                        "turn failed ({client_msg_id}): {other:?}\nframes={frames:#?}\nlog:\n{log}"
+                    );
                 }
             };
             if let Message::Text(raw) = msg {
@@ -394,9 +400,8 @@ done
                 if frame["type"] == "stream_end" {
                     saw_stream_end = true;
                 }
-                let idle_after_end = saw_stream_end
-                    && frame["type"] == "session_queue"
-                    && frame["state"] == "idle";
+                let idle_after_end =
+                    saw_stream_end && frame["type"] == "session_queue" && frame["state"] == "idle";
                 let pre_stream_err = !saw_stream_start && frame["type"] == "error";
                 frames.push(frame);
                 if idle_after_end || pre_stream_err {
@@ -455,8 +460,7 @@ done
 
         // Turn 1: fresh Claude thread.
         run_ws_turn(&h, &sid, "check alpha deployment", "c-1").await;
-        let original_claude_id = h
-            .read_session_record(&sid)["cliSessionId"]
+        let original_claude_id = h.read_session_record(&sid)["cliSessionId"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -492,8 +496,14 @@ done
         );
 
         let rec1 = h.read_session_record(&sid);
-        assert_eq!(rec1["lastContextUsage"]["lastRequest"]["contextTokens"], 75000);
-        assert_eq!(rec1["lastContextUsage"]["firstRequest"]["contextTokens"], 35000);
+        assert_eq!(
+            rec1["lastContextUsage"]["lastRequest"]["contextTokens"],
+            75000
+        );
+        assert_eq!(
+            rec1["lastContextUsage"]["firstRequest"]["contextTokens"],
+            35000
+        );
         assert_eq!(rec1["lastContextUsage"]["requestCount"], 2);
         assert!(
             !rec1["nativePromptLedger"]["deliveredMemoryHashes"]
@@ -517,7 +527,10 @@ done
             !p2.contains("[Curated Memory]"),
             "Turn 2 must deduplicate unchanged curated memory: {p2}"
         );
-        assert_eq!(h.read_session_record(&sid)["cliSessionId"], original_claude_id);
+        assert_eq!(
+            h.read_session_record(&sid)["cliSessionId"],
+            original_claude_id
+        );
 
         // Turn 3: toggle AutoCommit OFF and ask about postgres schema migration.
         let patched = h.send_json(
@@ -535,8 +548,7 @@ done
             "Turn 3 after ON->OFF toggle must emit full AUTO_OFF: {p3}"
         );
         assert!(
-            p3.contains("postgres schema migration")
-                && !p3.contains("alpha deployment workflow"),
+            p3.contains("postgres schema migration") && !p3.contains("alpha deployment workflow"),
             "Turn 3 must deliver ONLY newly matched postgres memory: {p3}"
         );
 
@@ -568,8 +580,7 @@ done
             "Strategy A must allocate a fresh Claude session UUID"
         );
         assert_eq!(
-            rec4["cliStates"]["codex"]["cliSessionId"],
-            "preserved-codex-thread-id",
+            rec4["cliStates"]["codex"]["cliSessionId"], "preserved-codex-thread-id",
             "Strategy A must NOT wipe other CLIs' cliStates"
         );
         assert!(
@@ -596,7 +607,8 @@ done
     }
 
     #[tokio::test]
-    async fn codex_wire_contract_first_turn_efficiency_no_config_override_dedup_and_idle_rollover() {
+    async fn codex_wire_contract_first_turn_efficiency_no_config_override_dedup_and_idle_rollover()
+    {
         let mut h = Harness::start("codex-wire");
         let created = h.send_json(
             "POST",
@@ -643,8 +655,14 @@ done
         let rec1 = h.read_session_record(&sid);
         assert_eq!(rec1["cliSessionId"], "codex-thread-1");
         // 3 requests of 80K/83K/85K -> single-request watermark is 85K (NOT 248K sum!).
-        assert_eq!(rec1["lastContextUsage"]["lastRequest"]["contextTokens"], 85000);
-        assert_eq!(rec1["lastContextUsage"]["firstRequest"]["contextTokens"], 80000);
+        assert_eq!(
+            rec1["lastContextUsage"]["lastRequest"]["contextTokens"],
+            85000
+        );
+        assert_eq!(
+            rec1["lastContextUsage"]["firstRequest"]["contextTokens"],
+            80000
+        );
         assert_eq!(rec1["lastContextUsage"]["requestCount"], 3);
 
         // Turn 2: immediate follow-up -> resume same thread, no duplicate efficiency/role/memory.
@@ -657,9 +675,18 @@ done
         let turns = read_jsonl(&h.state.join("codex-turns.jsonl"));
         assert_eq!(turns.len(), 2);
         let t2 = turns[1]["params"]["input"][0]["text"].as_str().unwrap();
-        assert!(!t2.contains("[Execution efficiency"), "Turn 2 must not repeat efficiency: {t2}");
-        assert!(!t2.contains("[Role prompt]"), "Turn 2 must not repeat role prompt: {t2}");
-        assert!(!t2.contains("[Curated Memory]"), "Turn 2 must deduplicate memory: {t2}");
+        assert!(
+            !t2.contains("[Execution efficiency"),
+            "Turn 2 must not repeat efficiency: {t2}"
+        );
+        assert!(
+            !t2.contains("[Role prompt]"),
+            "Turn 2 must not repeat role prompt: {t2}"
+        );
+        assert!(
+            !t2.contains("[Curated Memory]"),
+            "Turn 2 must deduplicate memory: {t2}"
+        );
 
         // Turn 3: 60 minutes idle -> must PROTECT Codex's observed 60m hot cache (NO rollover!).
         h.stop();
@@ -676,7 +703,10 @@ done
             threads[2]["method"], "thread/resume",
             "60m idle on Codex must keep hot thread (threshold is 90m)"
         );
-        assert_eq!(h.read_session_record(&sid)["cliSessionId"], "codex-thread-1");
+        assert_eq!(
+            h.read_session_record(&sid)["cliSessionId"],
+            "codex-thread-1"
+        );
 
         // Turn 4: 100 minutes idle (> 90m Codex threshold) with 85K context -> Strategy A rolls over!
         h.stop();
@@ -701,15 +731,17 @@ done
         let rec4 = h.read_session_record(&sid);
         assert_eq!(rec4["cliSessionId"], "codex-thread-2");
         assert_eq!(
-            rec4["cliStates"]["claude"]["cliSessionId"],
-            "preserved-claude-uuid",
+            rec4["cliStates"]["claude"]["cliSessionId"], "preserved-claude-uuid",
             "Codex Strategy A rollover must preserve Claude's cliStates"
         );
 
         let turns = read_jsonl(&h.state.join("codex-turns.jsonl"));
         assert_eq!(turns.len(), 4);
         let t4 = turns[3]["params"]["input"][0]["text"].as_str().unwrap();
-        assert!(t4.contains("[MultiCC context checkpoint v1]"), "Turn 4 missing checkpoint: {t4}");
+        assert!(
+            t4.contains("[MultiCC context checkpoint v1]"),
+            "Turn 4 missing checkpoint: {t4}"
+        );
         assert!(
             t4.contains("[Execution efficiency - batch calls & scope reads]"),
             "Fresh rotated Codex thread must re-inject EXECUTION_EFFICIENCY: {t4}"

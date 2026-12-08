@@ -811,7 +811,9 @@ pub fn service_worktree_warning(entry: &Value) -> Option<String> {
                 .to_owned()
         }
     };
-    Some(format!("cwd 位于临时任务 worktree 中（{cwd}）；{suggestion}"))
+    Some(format!(
+        "cwd 位于临时任务 worktree 中（{cwd}）；{suggestion}"
+    ))
 }
 
 /// Effective localhost port of a `docs-registry` service row (`port` field or `url` port).

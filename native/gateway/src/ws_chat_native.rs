@@ -1966,8 +1966,7 @@ async fn prepare_turn(
             lifecycle::refresh_live(state, updated, None).await;
         }
     }
-    if let Err(error) =
-        history::auto_rotate_idle_if_needed(app, id, state, answer.is_some()).await
+    if let Err(error) = history::auto_rotate_idle_if_needed(app, id, state, answer.is_some()).await
     {
         eprintln!("[multicc-gateway] auto idle context rollover skipped ({id}): {error}");
     }

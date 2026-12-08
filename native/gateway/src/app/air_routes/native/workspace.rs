@@ -170,7 +170,13 @@ async fn active_worktree_service(app: &App, worktree: &Path) -> Option<WorktreeS
         let enabled_routes = cached_routes.unwrap_or_else(|| {
             service_routes::Store::load(root.join("service-routes.json"))
                 .ok()
-                .and_then(|store| store.list().get("routes").and_then(Value::as_array).cloned())
+                .and_then(|store| {
+                    store
+                        .list()
+                        .get("routes")
+                        .and_then(Value::as_array)
+                        .cloned()
+                })
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|route| route["enabled"] == true)

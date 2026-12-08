@@ -207,7 +207,10 @@ pub fn evaluate_idle_rollover(
             }
             (usage.at_ms, usage.last_request.context_tokens)
         }
-        None => match (input.fallback_last_activity_ms, input.fallback_estimated_tokens) {
+        None => match (
+            input.fallback_last_activity_ms,
+            input.fallback_estimated_tokens,
+        ) {
             (Some(at_ms), Some(tokens)) => (at_ms, tokens),
             _ => {
                 return IdleRolloverDecision::Skip {
@@ -258,7 +261,12 @@ mod tests {
 
     const MIN: i64 = 60 * 1000;
 
-    fn sample_input(cli: &str, thread_id: &str, idle_minutes: i64, context_tokens: u64) -> IdleRolloverInput {
+    fn sample_input(
+        cli: &str,
+        thread_id: &str,
+        idle_minutes: i64,
+        context_tokens: u64,
+    ) -> IdleRolloverInput {
         let now_ms = 1_800_000_000_000;
         let last_at = now_ms - idle_minutes * MIN;
         IdleRolloverInput {
@@ -279,8 +287,18 @@ mod tests {
                 thread_id: thread_id.to_string(),
                 at_ms: last_at,
                 request_count: 6,
-                first_request: Some(RequestUsageSnapshot::from_counts(500, context_tokens - 500, 0, 200)),
-                last_request: RequestUsageSnapshot::from_counts(1000, context_tokens - 1000, 0, 400),
+                first_request: Some(RequestUsageSnapshot::from_counts(
+                    500,
+                    context_tokens - 500,
+                    0,
+                    200,
+                )),
+                last_request: RequestUsageSnapshot::from_counts(
+                    1000,
+                    context_tokens - 1000,
+                    0,
+                    400,
+                ),
                 model_context_window: Some(200_000),
                 model: Some("test-model".to_string()),
             }),
