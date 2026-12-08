@@ -8,8 +8,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
-const MAX_LIST_ITEMS: usize = 64;
-const MAX_SMART_CANDIDATES: usize = 32;
 /// 仅借用别家 provider 协议的 CLI（无独立托管池），智能切换中只保留主 CLI 配原始 provider。
 const BORROWED_ONLY_CLIS: [&str; 2] = ["zcode", "kimi"];
 pub const DEFAULT_REEVAL_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -156,7 +154,8 @@ fn clean_list(raw: Option<&Value>, lowercase: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     if let Some(items) = raw.and_then(Value::as_array) {
-        for item in items.iter().take(MAX_LIST_ITEMS) {
+        // 不设条数上限（2026-12-08 起，与会话级归一化一致）；trim/去重/长度过滤保留。
+        for item in items.iter() {
             if let Some(text) = item
                 .as_str()
                 .map(str::trim)
@@ -463,12 +462,8 @@ pub fn build_selection(
                 item["model"] = p["model"].clone();
             }
             candidates.push(item);
-            let max_candidates = if config.strategy == "smart" {
-                MAX_SMART_CANDIDATES
-            } else {
-                12
-            };
-            if candidates.len() >= max_candidates {
+            // 智能池不设条数上限（2026-12-08 起，与会话级归一化一致）；非智能维持 12。
+            if config.strategy != "smart" && candidates.len() >= 12 {
                 break;
             }
         }

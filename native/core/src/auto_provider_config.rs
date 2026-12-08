@@ -59,8 +59,6 @@ const MODEL_ID_PATTERN: &str = r"^[A-Za-z0-9._:/\[\]-]{1,100}$";
 const ROUTING_MODEL_ID_PATTERN: &str = r"^[A-Za-z0-9._:/\[\]~-]{1,100}$";
 const AUTO_PROVIDER_ID_PATTERN: &str = r"(?i)^auto(?::|$)";
 const MAX_CANDIDATES: usize = 12;
-const MAX_SMART_CANDIDATES: usize = 32;
-const MAX_EXCLUDED_PROVIDERS: usize = 64;
 // Legacy wire ceiling. `maxAttempts` used to cap a turn's physical attempts at
 // four (default three); it is now derived from the enabled candidate count, so
 // the stored/wire value is accepted only for compatibility and never limits a
@@ -1092,7 +1090,9 @@ fn validate_routing(facts: &Facts, input: Option<&Value>, candidates: &[Value]) 
                     ));
                 };
                 let mut seen = HashSet::new();
-                for item in items.iter().take(MAX_EXCLUDED_PROVIDERS) {
+                // 排除清单不设条数上限（2026-12-08 去掉 MAX_EXCLUDED_PROVIDERS=64）；
+                // 单项的 trim/去重/长度过滤保留。
+                for item in items.iter() {
                     if let Some(text) = item
                         .as_str()
                         .map(js_trim)
@@ -1778,20 +1778,20 @@ fn run_selection(
             let t = js_trim(&js_string_or_empty(get(r, "tiering"))).to_lowercase();
             p == "smart" || t == "intelligence"
         });
-    let max_candidates = if is_smart_input {
-        MAX_SMART_CANDIDATES
-    } else {
-        MAX_CANDIDATES
-    };
+    // 智能池不设条数上限：候选数就是单轮 failover 预算，池子多大由用户自己
+    // 权衡（2026-12-08 去掉 MAX_SMART_CANDIDATES=32）；非智能池维持 12。
     let candidates_value = get(&input, "candidates");
     let candidates_len = array_length(candidates_value);
     if candidates_value.is_none_or(|value| !value.is_array())
-        || !(2..=max_candidates).contains(&candidates_len)
+        || candidates_len < 2
+        || (!is_smart_input && candidates_len > MAX_CANDIDATES)
     {
-        return Ok(fail_with_code(
-            format!("Auto Provider requires 2-{max_candidates} candidates"),
-            "invalid_provider_candidates",
-        ));
+        let requirement = if is_smart_input {
+            "Auto Provider requires at least 2 candidates".to_string()
+        } else {
+            format!("Auto Provider requires 2-{MAX_CANDIDATES} candidates")
+        };
+        return Ok(fail_with_code(requirement, "invalid_provider_candidates"));
     }
     let candidates_input = candidates_value
         .and_then(Value::as_array)
@@ -2881,7 +2881,7 @@ mod tests {
                 "excludedProviders": ["claude:ignored-1", "codex-exp:ignored-2", "claude:ignored-1"],
             }
         });
-        let req = json!({ "facts": facts.clone(), "input": smart_input });
+        let req = json!({ "facts": facts.clone(), "input": smart_input.clone() });
         let out: Value =
             serde_json::from_str(&normalize_stored_provider_selection(&req.to_string()).unwrap())
                 .unwrap();
@@ -2890,6 +2890,24 @@ mod tests {
         assert_eq!(
             out["routing"]["excludedProviders"],
             json!(["claude:ignored-1", "codex-exp:ignored-2"])
+        );
+
+        // 排除清单不设条数上限（2026-12-08 起）：70 条全保留、去重照旧。
+        let excluded: Vec<Value> = (1..=70)
+            .map(|i| json!(format!("claude:excluded-{i}")))
+            .collect();
+        let mut wide = smart_input.clone();
+        wide["routing"]["excludedProviders"] = Value::Array(excluded);
+        let req = json!({ "facts": facts.clone(), "input": wide });
+        let out: Value =
+            serde_json::from_str(&normalize_stored_provider_selection(&req.to_string()).unwrap())
+                .unwrap();
+        assert_eq!(
+            out["routing"]["excludedProviders"]
+                .as_array()
+                .unwrap()
+                .len(),
+            70
         );
 
         // 非智能模式仍维持 12 条上限，保持旧契约兼容
@@ -2910,17 +2928,14 @@ mod tests {
     #[test]
     fn normalize_detail_keeps_the_rejection_reason() {
         let facts = sample_facts();
-        // 超出智能池上限（真实场景：官方「全局智能」预设在装满线路的机器上会
-        // 收集 50+ 条候选）——调用方要能看到具体原因，而不是一句光秃秃的
+        // 非智能池超 12 条上限——调用方要能看到具体原因，而不是一句光秃秃的
         // "invalid provider selection"。
         let oversized = json!({
             "version": 1,
             "mode": "auto",
-            "candidates": (1..=33).map(|i| json!({
+            "candidates": (1..=13).map(|i| json!({
                 "providerId": format!("line-{i}"), "cli": "claude",
-                "autoModel": true, "effort": "auto",
             })).collect::<Vec<_>>(),
-            "routing": { "version": 1, "provider": "smart", "tiering": "intelligence" },
         });
         let req = json!({ "facts": facts.clone(), "input": oversized });
         let detail: Value = serde_json::from_str(
@@ -2931,10 +2946,31 @@ mod tests {
         assert_eq!(
             detail["error"],
             json!(format!(
-                "Auto Provider requires 2-{MAX_SMART_CANDIDATES} candidates"
+                "Auto Provider requires 2-{MAX_CANDIDATES} candidates"
             ))
         );
         assert_eq!(detail["code"], json!("invalid_provider_candidates"));
+
+        // 智能池不设上限（2026-12-08 起）：57 条全量线路池合法。
+        let smart_full = json!({
+            "version": 1,
+            "mode": "auto",
+            "candidates": (1..=57).map(|i| json!({
+                "providerId": format!("line-{i}"), "cli": "claude",
+                "autoModel": true, "effort": "auto",
+            })).collect::<Vec<_>>(),
+            "routing": { "version": 1, "provider": "smart", "tiering": "intelligence" },
+        });
+        let req = json!({ "facts": facts.clone(), "input": smart_full });
+        let detail: Value = serde_json::from_str(
+            &normalize_stored_provider_selection_detail(&req.to_string()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            detail["selection"]["candidates"].as_array().unwrap().len(),
+            57
+        );
+        assert!(detail["error"].is_null() && detail["code"].is_null());
 
         // 合法输入：selection 有值，error/code 为 null。
         let valid = json!({
