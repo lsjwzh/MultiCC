@@ -3710,7 +3710,6 @@ pub(super) async fn import_bundle_with_zip(
         .and_then(|r| r["worktreePath"].as_str())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    let root = app.data_root.clone();
     let mem_base = memory_root(app);
     let agents_skills_dir = app.home_dir.join(".agents").join("skills");
     let merge_mode = mode == "merge";
@@ -3718,7 +3717,7 @@ pub(super) async fn import_bundle_with_zip(
     let dir_id_opt = target_dir_id.clone();
 
     let (
-        messages_restored,
+        pending_history_rows,
         written_memory_files,
         memory_scopes_report,
         skill_results,
@@ -3764,14 +3763,14 @@ pub(super) async fn import_bundle_with_zip(
         };
 
         // 3) Session-scoped context: session memory files, assets, chat history, git.bundle, HANDOFF.md.
-        let mut restored_msgs = 0usize;
+        let mut pending_history_rows: Vec<V> = Vec::new();
         let mut written_session_files: Vec<String> = Vec::new();
         let mut asset_mapping = json!([]);
         let mut assets_restored = 0usize;
         let mut assets_skipped = 0usize;
         let mut assets_bytes = 0u64;
 
-        let git_outcome = if let Some(sid) = sid_opt.as_deref() {
+        let git_outcome = if sid_opt.is_some() {
             // 3a) Session memoryFiles (supports v1 flat map + v2/v3 memoryScopes.session.files object or array).
             let mut raw_memory = payload["memoryFiles"]
                 .as_object()
@@ -3845,7 +3844,10 @@ pub(super) async fn import_bundle_with_zip(
                 assets_bytes = extracted.bytes;
             }
 
-            // 3c) Chat history restoration with task-stamp stripping and asset path rewriting.
+            // 3c) Prepare imported chat history rows (task-stamp stripping and asset path rewriting).
+            // The actual merge write goes through `app.native_chat.append_imported_messages`
+            // after this blocking step so it shares the single-writer lock, legacy-format
+            // reader, retention budget, index, and live-session snapshot boundary.
             let raw_messages = payload
                 .get("messages")
                 .and_then(Value::as_array)
@@ -3858,20 +3860,6 @@ pub(super) async fn import_bundle_with_zip(
                 .cloned()
                 .unwrap_or_default();
             if !raw_messages.is_empty() {
-                let history_root = root.join("chat_history");
-                let transcript = chat_history_file::transcript_path(&history_root, sid);
-                let mut rows: Vec<V> = if transcript.is_file() {
-                    let existing_bytes = std::fs::read(&transcript).unwrap_or_default();
-                    let text_raw = String::from_utf8_lossy(&existing_bytes);
-                    text_raw
-                        .lines()
-                        .filter(|line| !line.trim().is_empty())
-                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                        .map(|v| js::from_serde(&v))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
                 let has_mapping = asset_mapping.as_array().is_some_and(|a| !a.is_empty());
                 for msg in raw_messages {
                     if msg.is_object() {
@@ -3884,19 +3872,8 @@ pub(super) async fn import_bundle_with_zip(
                                 clean["content"] = Value::String(rewritten);
                             }
                         }
-                        rows.push(js::from_serde(&clean));
-                        restored_msgs += 1;
+                        pending_history_rows.push(js::from_serde(&clean));
                     }
-                }
-                if restored_msgs > 0 {
-                    let (encoded, _) = chat_history_file::encode_rows(&rows);
-                    multicc_core::state_file::write_bytes_atomic(
-                        &transcript,
-                        &encoded,
-                        0o600,
-                        0o700,
-                    )
-                    .map_err(|e| e.to_string())?;
                 }
             }
 
@@ -3979,7 +3956,7 @@ pub(super) async fn import_bundle_with_zip(
         };
 
         Ok((
-            restored_msgs,
+            pending_history_rows,
             written_session_files,
             memory_scopes_report,
             skill_results,
@@ -3990,6 +3967,15 @@ pub(super) async fn import_bundle_with_zip(
         ))
     })
     .await?;
+
+    let messages_restored = match (session_id.as_deref(), pending_history_rows.is_empty()) {
+        (Some(sid), false) => app
+            .native_chat
+            .append_imported_messages(&app.data_root, sid, pending_history_rows)
+            .await
+            .map_err(|error| fail(500, &error))?,
+        _ => 0,
+    };
 
     let memory_files_restored = written_memory_files.len();
     let mut restored_obj = json!({

@@ -218,6 +218,72 @@ impl Host {
         .await
     }
 
+    /// Unified write boundary for appending imported/handoff messages to a
+    /// session transcript. Serializes against active turns and visibility
+    /// mutations, reads legacy formatted JSON arrays and JSONL through
+    /// `store::read_messages` (failing closed on corrupted files), updates the
+    /// live in-memory session snapshot when loaded, and persists via
+    /// `store::write_history` (retention budget, byte index, and cache
+    /// invalidation).
+    pub(crate) async fn append_imported_messages(
+        &self,
+        data_root: &Path,
+        session_id: &str,
+        imported: Vec<V>,
+    ) -> Result<usize, String> {
+        if imported.is_empty() {
+            return Ok(0);
+        }
+        if file::safe_stem(session_id.encode_utf16()) != session_id {
+            return Err("invalid chat session id".into());
+        }
+        let count = imported.len();
+        let _lifecycle = self.lock_lifecycle(session_id).await;
+        let _history_order = self.history_order.lock().await;
+        let mut loaded = match self.loaded(session_id).await {
+            Some(state) => Some(state.lock_owned().await),
+            None => None,
+        };
+        if let Some(ref mut state) = loaded {
+            let mut messages = std::mem::take(&mut state.stored.messages);
+            let prev_len = messages.len();
+            let path = state.stored.history_path.clone();
+            messages.extend(imported);
+            let (mut messages, saved) = tokio::task::spawn_blocking(move || {
+                let saved = store::write_history(&path, &mut messages);
+                (messages, saved)
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            let pre_rename_failure = saved.as_ref().is_err_and(|failure| {
+                !matches!(
+                    failure.stage,
+                    WriteStage::ChmodTarget
+                        | WriteStage::OpenDirectory
+                        | WriteStage::FsyncDirectory
+                )
+            });
+            if pre_rename_failure {
+                messages.truncate(prev_len);
+            }
+            state.stored.messages = messages;
+            saved.map_err(|failure| format!("{:?}: {}", failure.stage, failure.error))?;
+            return Ok(count);
+        }
+
+        let path = file::transcript_path(&data_root.join("chat_history"), session_id);
+        let sid = session_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut messages = store::read_messages(&path, &sid)?;
+            messages.extend(imported);
+            store::write_history(&path, &mut messages)
+                .map_err(|failure| format!("{:?}: {}", failure.stage, failure.error))
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        Ok(count)
+    }
+
     async fn change_history(
         &self,
         app: &App,
@@ -586,5 +652,140 @@ pub(super) async fn clear(
             )
             .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-history-merge-{}-{tag}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("chat_history")).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn append_imported_messages_preserves_formatted_legacy_json_array() {
+        let root = temp_root("legacy-array");
+        let sid = "sess_legacy_merge";
+        let path = file::transcript_path(&root.join("chat_history"), sid);
+        let legacy = serde_json::to_string_pretty(&json!([
+            {"id": "m1", "role": "user", "content": "first legacy", "ts": 1000},
+            {"id": "m2", "role": "assistant", "content": "second legacy", "ts": 2000}
+        ]))
+        .unwrap();
+        std::fs::write(&path, legacy).unwrap();
+
+        let host = Host::default();
+        let imported = vec![js::from_serde(&json!({
+            "id": "m3",
+            "role": "user",
+            "content": "imported msg",
+            "ts": 3000
+        }))];
+        let count = host
+            .append_imported_messages(&root, sid, imported)
+            .await
+            .expect("merge into formatted legacy JSON array must succeed");
+        assert_eq!(count, 1);
+
+        let disk_rows = file::read_transcript(&path).expect("read merged transcript");
+        assert_eq!(disk_rows.len(), 3);
+        assert_eq!(
+            disk_rows
+                .iter()
+                .map(|r| js::to_serde(r)["content"].as_str().unwrap_or("").to_owned())
+                .collect::<Vec<_>>(),
+            vec!["first legacy", "second legacy", "imported msg"]
+        );
+
+        let cached_rows = store::read_messages(&path, sid).expect("read via store cache");
+        assert_eq!(cached_rows.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn append_imported_messages_fails_closed_on_corrupted_transcript() {
+        let root = temp_root("corrupt");
+        let sid = "sess_corrupt_merge";
+        let path = file::transcript_path(&root.join("chat_history"), sid);
+        let broken = "{ not valid json at all";
+        std::fs::write(&path, broken).unwrap();
+
+        let host = Host::default();
+        let imported = vec![js::from_serde(&json!({
+            "id": "m1",
+            "role": "user",
+            "content": "should not overwrite",
+            "ts": 1000
+        }))];
+        let err = host
+            .append_imported_messages(&root, sid, imported)
+            .await
+            .expect_err("corrupted transcript must refuse merge");
+        assert!(err.contains("cannot read chat history"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            broken,
+            "corrupted file must remain untouched on disk"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn append_imported_messages_merges_single_line_array_and_jsonl() {
+        let root = temp_root("jsonl-and-compact");
+        let host = Host::default();
+
+        // Single-line legacy JSON array
+        let sid_compact = "sess_compact_arr";
+        let p_compact = file::transcript_path(&root.join("chat_history"), sid_compact);
+        std::fs::write(
+            &p_compact,
+            r#"[{"id":"a1","role":"user","content":"one","ts":1},{"id":"a2","role":"assistant","content":"two","ts":2}]"#,
+        )
+        .unwrap();
+        host.append_imported_messages(
+            &root,
+            sid_compact,
+            vec![js::from_serde(
+                &json!({"id":"a3","role":"user","content":"three","ts":3}),
+            )],
+        )
+        .await
+        .unwrap();
+        assert_eq!(file::read_transcript(&p_compact).unwrap().len(), 3);
+
+        // Existing JSONL transcript
+        let sid_jsonl = "sess_jsonl";
+        let p_jsonl = file::transcript_path(&root.join("chat_history"), sid_jsonl);
+        std::fs::write(
+            &p_jsonl,
+            "{\"id\":\"j1\",\"role\":\"user\",\"content\":\"u1\",\"ts\":1}\n{\"id\":\"j2\",\"role\":\"assistant\",\"content\":\"a1\",\"ts\":2}\n",
+        )
+        .unwrap();
+        host.append_imported_messages(
+            &root,
+            sid_jsonl,
+            vec![js::from_serde(
+                &json!({"id":"j3","role":"user","content":"u2","ts":3}),
+            )],
+        )
+        .await
+        .unwrap();
+        assert_eq!(file::read_transcript(&p_jsonl).unwrap().len(), 3);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

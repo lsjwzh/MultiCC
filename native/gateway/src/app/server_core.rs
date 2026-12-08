@@ -219,7 +219,7 @@ pub fn handle_public_probe(
     }
     match route {
         Route::Healthz => local_healthz(app, ctx),
-        Route::Readyz => local_readyz(ctx),
+        Route::Readyz => local_readyz(app, ctx),
         // `claim` only ever pairs the public flag with these three routes.
         _ => super::options(ctx, "GET,HEAD"),
     }
@@ -242,19 +242,36 @@ fn local_healthz(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
     )
 }
 
-/// `--no-node`: a bound, serving front door is ready. There is no Node
-/// `serviceReady` flag, shutdown flag or commander-migration snapshot to
-/// describe, so the optional `checks` key stays absent — the exact shape
-/// `src/health.js` produced when `readinessDetails()` returned nothing.
-/// The stop path stops accepting before it exits, so this never has to report
-/// `not_ready` for a shutdown that is already refusing connections.
-fn local_readyz(ctx: &RequestCtx) -> Response<Body> {
+/// `--no-node`: reports real readiness of the gateway's critical dependencies
+/// (currently the orchestration SQLite owner). When everything is healthy, the
+/// optional `checks` key stays absent to preserve the exact existing 200 shape.
+/// When the orchestration owner is disconnected, returns 503 `not_ready` with
+/// diagnostic `checks` so supervisors and probes detect partial outages.
+fn local_readyz(app: &App, ctx: &RequestCtx) -> Response<Body> {
+    let (orch_ok, orch_error) = app.orchestration.health();
+    if orch_ok {
+        return express::json(
+            ctx,
+            200,
+            &json!({
+                "status": "ready",
+                "requestId": &ctx.ids.0,
+            }),
+            &[("Cache-Control", "no-store")],
+        );
+    }
     express::json(
         ctx,
-        200,
+        503,
         &json!({
-            "status": "ready",
+            "status": "not_ready",
             "requestId": &ctx.ids.0,
+            "checks": {
+                "orchestrationOwner": {
+                    "ok": false,
+                    "error": orch_error.unwrap_or_else(|| "orchestration owner unavailable".into()),
+                }
+            },
         }),
         &[("Cache-Control", "no-store")],
     )
@@ -409,10 +426,11 @@ pub async fn handle(
         // the probes answer from this process instead of the cluster's 503.
         // `--node` keeps asking the child, byte for byte.
         Route::Healthz if !app.node_enabled => local_healthz(app, ctx),
-        Route::Readyz if !app.node_enabled => local_readyz(ctx),
+        Route::Readyz if !app.node_enabled => local_readyz(app, ctx),
         Route::Healthz => healthz(ctx, host).await,
         Route::Readyz => readyz(ctx, host).await,
         Route::Metrics if !app.node_enabled => {
+            let ready = i32::from(app.orchestration.health().0);
             let table = Map::from_iter([
                 (
                     "multicc_active_turns".into(),
@@ -423,7 +441,7 @@ pub async fn handle(
                     json!(app.git_push_states.operations.depth.value()),
                 ),
                 ("multicc_ws_clients".into(), json!(app.ws_clients.value())),
-                ("multicc_ready".into(), json!(1)),
+                ("multicc_ready".into(), json!(ready)),
             ]);
             express::send(
                 ctx,

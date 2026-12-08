@@ -211,6 +211,75 @@ fn fragments(packet: &mut Packet, waiting: &mut Fragments) -> Result<bool, Failu
     }
 }
 
+fn extract_post_text(body: &Value) -> Option<String> {
+    // Feishu `post` payloads arrive either wrapped by locale (`zh_cn` / `en_us`
+    // / any locale key containing a `content` paragraph matrix) or directly as
+    // `{ title?, content: [[...]] }` in event callbacks.
+    let locale = body
+        .get("zh_cn")
+        .filter(|v| v.is_object())
+        .or_else(|| body.get("en_us").filter(|v| v.is_object()))
+        .or_else(|| {
+            if body.get("content").is_some_and(Value::is_array) {
+                Some(body)
+            } else {
+                body.as_object().and_then(|map| {
+                    map.values()
+                        .find(|v| v.get("content").is_some_and(Value::is_array))
+                })
+            }
+        })?;
+
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(title) = locale
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(title.to_owned());
+    }
+    if let Some(paragraphs) = locale.get("content").and_then(Value::as_array) {
+        for paragraph in paragraphs {
+            let Some(segments) = paragraph.as_array() else {
+                continue;
+            };
+            let mut line = String::new();
+            for seg in segments {
+                let tag = seg.get("tag").and_then(Value::as_str).unwrap_or("");
+                if let Some(text) = seg.get("text").and_then(Value::as_str) {
+                    line.push_str(text);
+                } else if tag == "at" {
+                    if let Some(name) = seg
+                        .get("user_name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        line.push('@');
+                        line.push_str(name);
+                    }
+                }
+            }
+            lines.push(line);
+        }
+    }
+    let text = lines.join("\n").trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+fn extract_message_text(msg_type: &str, content_raw: &str) -> Option<String> {
+    let body: Value = serde_json::from_str(content_raw).ok()?;
+    match msg_type {
+        "text" => {
+            let text = body["text"].as_str()?;
+            (!text.trim().is_empty()).then(|| text.to_owned())
+        }
+        "post" => extract_post_text(&body),
+        _ => None,
+    }
+}
+
 fn message(data: &Value) -> Option<Incoming> {
     if data["header"]["event_type"] != "im.message.receive_v1"
         || data["event"]["sender"]["sender_type"] != "user"
@@ -219,16 +288,14 @@ fn message(data: &Value) -> Option<Incoming> {
     }
     let event = &data["event"];
     let msg = &event["message"];
-    if msg["message_type"] != "text" {
-        return None;
-    }
-    let body: Value = serde_json::from_str(msg["content"].as_str()?).ok()?;
+    let msg_type = msg["message_type"].as_str()?;
+    let text = extract_message_text(msg_type, msg["content"].as_str()?)?;
     Incoming::new(
         identifier(&msg["message_id"])?,
         identifier(&event["sender"]["sender_id"]["open_id"])?,
         identifier(&msg["chat_id"])?,
         "",
-        body["text"].as_str()?,
+        &text,
     )
 }
 
@@ -318,5 +385,84 @@ impl Transport {
                 _ => (),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event_payload(msg_type: &str, content: Value) -> Value {
+        json!({
+            "header": { "event_type": "im.message.receive_v1" },
+            "event": {
+                "sender": {
+                    "sender_type": "user",
+                    "sender_id": { "open_id": "ou_123" }
+                },
+                "message": {
+                    "message_id": "om_456",
+                    "chat_id": "oc_789",
+                    "message_type": msg_type,
+                    "content": content.to_string()
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn extracts_plain_text_and_localized_or_direct_post_rich_text() {
+        let plain = message(&event_payload("text", json!({ "text": "hello" })))
+            .expect("plain text must be extracted");
+        assert_eq!(plain.text, "hello");
+
+        let post_zh = message(&event_payload(
+            "post",
+            json!({
+                "zh_cn": {
+                    "title": "标题",
+                    "content": [
+                        [
+                            { "tag": "text", "text": "hello " },
+                            { "tag": "a", "text": "world", "href": "https://example.com" }
+                        ],
+                        [
+                            { "tag": "at", "user_id": "ou_1", "user_name": "Alice" },
+                            { "tag": "text", "text": " 第二行" }
+                        ]
+                    ]
+                }
+            }),
+        ))
+        .expect("zh_cn post must be extracted");
+        assert_eq!(post_zh.text, "标题\nhello world\n@Alice 第二行");
+
+        let post_en = message(&event_payload(
+            "post",
+            json!({
+                "en_us": {
+                    "content": [[{ "tag": "text", "text": "hello" }]]
+                }
+            }),
+        ))
+        .expect("en_us post must be extracted");
+        assert_eq!(post_en.text, "hello");
+
+        let post_direct = message(&event_payload(
+            "post",
+            json!({
+                "title": "Direct",
+                "content": [[{ "tag": "text", "text": "body" }]]
+            }),
+        ))
+        .expect("unwrapped post payload must be extracted");
+        assert_eq!(post_direct.text, "Direct\nbody");
+
+        assert!(message(&event_payload(
+            "post",
+            json!({ "zh_cn": { "content": [] } })
+        ))
+        .is_none());
+        assert!(message(&event_payload("image", json!({ "image_key": "img_1" }))).is_none());
     }
 }
