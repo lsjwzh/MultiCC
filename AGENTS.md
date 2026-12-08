@@ -6,6 +6,11 @@
 - 发布说明继续从当前版本的 `CHANGELOG.md` 条目生成；历史 Git 记录不重写。
 - 与用户的聊天、进度、报错解释和交付说明使用中文。
 
+## Rust 格式检查
+
+- 改动 Rust 源码或 Rust 测试时，在提交前运行 `cargo fmt --all --manifest-path native/Cargo.toml --check`，与 GitHub Actions 的 Rust kernels 门禁使用同一命令。
+- 将同一命令纳入发版预检，检查本次发布候选中的全部 Rust 改动。检查失败时，在专用 worktree 执行 `cargo fmt --all --manifest-path native/Cargo.toml`，审阅差异后重跑格式检查及 `git diff --check`。
+
 ## 提交身份
 
 - 本机提交身份由 Git 根据用户自己的设置决定，不在项目或产品中固定个人姓名或邮箱，也不额外校验作者与提交者是否相同。
