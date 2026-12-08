@@ -137,24 +137,7 @@
     if (className) element.className = className;
     return element;
   };
-  const stripLeadingAlarm = value => String(value || '').replace(/^⏰\uFE0F?\s*/, '');
-  const isScheduledTask = task => Boolean(task?.scheduled || task?.cronJobId);
-  const alarmIconNode = (enabled = true) => {
-    const icon = node('span', '⏰', `task-schedule-icon${enabled === false ? ' is-paused' : ''}`);
-    icon.setAttribute('aria-hidden', 'true');
-    icon.title = enabled === false ? t('airSchedulePaused') : t('airScheduledTasks');
-    return icon;
-  };
-  const fillTaskTitle = (element, task, fallback = '') => {
-    const raw = task?.title || fallback;
-    if (isScheduledTask(task)) {
-      element.replaceChildren(alarmIconNode(task.scheduleEnabled), document.createTextNode(stripLeadingAlarm(raw) || raw));
-    } else {
-      element.textContent = raw;
-    }
-    return element;
-  };
-  const taskTitleNode = (tag, task, fallback = '', className = '') => fillTaskTitle(node(tag, null, className), task, fallback);
+  const { isScheduledTask, fillTaskTitle, taskTitleNode, applyTaskTitleEditing } = window.MultiCCAirTaskTitle;
   const stored = (key, fallback) => {
     try {
       const value = JSON.parse(localStorage.getItem(key));
@@ -1466,22 +1449,6 @@
     if (name) name.textContent = on ? t('airUnpin') : t('airPinToTop');
   }
 
-  function applyTaskTitleEditing(task = null) {
-    const titleEditable = !!(taskId && task);
-    $('task-title').classList.toggle('editable', titleEditable);
-    if (titleEditable) {
-      $('task-title').title = t('airTitleEditHint');
-      $('task-title').tabIndex = 0;
-      $('task-title').setAttribute('aria-keyshortcuts', 'Enter F2');
-      $('task-title').setAttribute('aria-label', t('airTitleEditAria', { title: task.title }));
-    } else {
-      $('task-title').removeAttribute('title');
-      $('task-title').removeAttribute('tabindex');
-      $('task-title').removeAttribute('aria-keyshortcuts');
-      $('task-title').removeAttribute('aria-label');
-    }
-  }
-
   function renderHeader(dir) {
     const selectedEntry = entry?.task?.id === taskId ? entry : null;
     const listedTask = taskId ? data?.tasks?.find(task => task.id === taskId) : null;
@@ -1564,7 +1531,7 @@
       $('task-title').textContent = dir?.name || t('airHeaderNoDirectory');
       $('task-state').textContent = dir?.path || t('airHeaderNoDirectoryHint');
     }
-    applyTaskTitleEditing(selectedTask || null);
+    applyTaskTitleEditing($('task-title'), selectedTask, taskId);
     $('directory-memo').hidden = !dir || mode !== 'tasks' || !!taskId;
     for (const id of ['quick-merge', 'quick-auto-commit', 'quick-share', 'pin-task',
       'todo-task', 'details-toggle', 'chat-more']) $(id).hidden = !taskId;
@@ -2613,7 +2580,7 @@
       if (taskId !== selected) return;
       entry = result;
       $('task-title').textContent = entry.task.title;
-      applyTaskTitleEditing(entry.task);
+      applyTaskTitleEditing($('task-title'), entry.task, taskId);
       renderStateSummary($('task-state'), taskStateSegments(entry));
       renderDelivery(entry);
       renderDetails(entry);
