@@ -9,6 +9,7 @@ import '../../theme.dart';
 import '../workspace_navigation_drawer.dart';
 import 'air_ops.dart';
 import 'air_ops_store.dart';
+import 'air_panels.dart';
 import 'air_task_status.dart';
 
 /// Air 的侧栏（Web `public/air.html` 的 `#sidebar`）。
@@ -667,10 +668,11 @@ class _TaskRow extends StatelessWidget {
                   // 同一行（`#tasks strong`）是自由换行的。折两行是对齐，也是这条
                   // 带子上唯一必须读全的字段；上限两行是别让一条长标题吃掉整条带子。
                   // 标题占满整行宽度 —— 徽标移到下面那一行去（同 Web 的 `.task-meta`）。
-                  Text(
-                    task.title,
+                  AirTaskTitleText(
+                    title: task.title,
+                    scheduled: task.scheduled,
+                    scheduleEnabled: task.scheduleEnabled,
                     maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       color: AppColors.text,
                       fontSize: 13,

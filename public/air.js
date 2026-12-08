@@ -137,6 +137,24 @@
     if (className) element.className = className;
     return element;
   };
+  const stripLeadingAlarm = value => String(value || '').replace(/^⏰\uFE0F?\s*/, '');
+  const isScheduledTask = task => Boolean(task?.scheduled || task?.cronJobId);
+  const alarmIconNode = (enabled = true) => {
+    const icon = node('span', '⏰', `task-schedule-icon${enabled === false ? ' is-paused' : ''}`);
+    icon.setAttribute('aria-hidden', 'true');
+    icon.title = enabled === false ? t('airSchedulePaused') : t('airScheduledTasks');
+    return icon;
+  };
+  const fillTaskTitle = (element, task, fallback = '') => {
+    const raw = task?.title || fallback;
+    if (isScheduledTask(task)) {
+      element.replaceChildren(alarmIconNode(task.scheduleEnabled), document.createTextNode(stripLeadingAlarm(raw) || raw));
+    } else {
+      element.textContent = raw;
+    }
+    return element;
+  };
+  const taskTitleNode = (tag, task, fallback = '', className = '') => fillTaskTitle(node(tag, null, className), task, fallback);
   const stored = (key, fallback) => {
     try {
       const value = JSON.parse(localStorage.getItem(key));
@@ -374,6 +392,8 @@
       tasks.push({
         kind: 'task', dirId: task.dirId, id: task.id,
         title: task.title || t('airUntitledTask'),
+        scheduled: isScheduledTask(task),
+        scheduleEnabled: task.scheduleEnabled,
         // 命中片段优先：它就答了「为什么搜出这条」。没有片段（本地筛选、目录命中）
         // 才回到「目录 · 状态」。
         detail: hits.get(task.id)?.text || `${directoryName(task.dirId)} · ${label(taskStatus(task))}`,
@@ -389,7 +409,7 @@
       const button = node('button', null, index === paletteIndex ? 'active' : '');
       button.type = 'button';
       const copy = node('span', null, 'palette-copy');
-      copy.append(node('strong', item.title), node('small', item.detail));
+      copy.append(item.kind === 'task' ? taskTitleNode('strong', item, item.title) : node('strong', item.title), node('small', item.detail));
       button.append(node('span', item.kind === 'task' ? '◆' : '▣', 'palette-mark'), copy,
         node('span', item.kind === 'task' ? t('airKindTask') : t('airKindDirectory'), 'palette-kind'));
       button.onclick = () => choosePalette(index);
@@ -637,7 +657,7 @@
       const extra = [task.providerName, stage, detail, worktree].filter(part => part && !taskBadgeWord(task).includes(part)).join(' · ');
       if (worktree) meta.title = task.resource.path;
       if (extra) meta.append(node('em', extra, 'task-note'));
-      copy.append(node('strong', task.title || t('airUntitledTask')), meta);
+      copy.append(taskTitleNode('strong', task, t('airUntitledTask')), meta);
       // 正文/历史轮次里命中时，这一行是「为什么搜出它」的唯一解释（标题里没有查询词）。
       const snippet = window.MultiCCTaskSearch?.snippetNode?.(snippets.get(task.id));
       if (snippet) copy.append(snippet);
@@ -1266,7 +1286,7 @@
       // 信息量低还占地方；阶段/资源只在徽标没说过、且确实有话要说时才落到下面那行小字。
       const head = node('span', null, 'task-head');
       head.append(statusBadge(task, { showLabel: false }));
-      const title = node('strong', task.title);
+      const title = taskTitleNode('strong', task, t('airUntitledTask'));
       if (isPinned(task.id)) title.append(node('span', '📌', 'task-pin'));
       const worktreeBadge = window.MultiCCAirAdmin?.worktreeChangeBadge?.(task);
       if (worktreeBadge) title.append(worktreeBadge);
@@ -1389,7 +1409,7 @@
     if (phoneLayout() || !taskPins.length) { container.replaceChildren(); container.hidden = true; pinSignature = ''; return; }
     // 15 秒一次的轮询不许拆掉悬停中的卡：内容没变就不重建（悬停不改内容）。
     const tasks = pinnedTasks();
-    const signature = tasks.map(task => [task.id, task.title, taskStatus(task), isRunningTask(task), directoryName(task.dirId), task.workflowStage || ''].join('\u0001')).join('\u0002');
+    const signature = tasks.map(task => [task.id, task.title, isScheduledTask(task), task.scheduleEnabled !== false, taskStatus(task), isRunningTask(task), directoryName(task.dirId), task.workflowStage || ''].join('\u0001')).join('\u0002');
     container.hidden = false;
     if (signature === pinSignature) return;
     pinSignature = signature;
@@ -1412,13 +1432,13 @@
       const go = node('button', t('airOpenTask'), 'pin-panel-open');
       go.type = 'button';
       go.onclick = () => navigate(directoryId, task.id);
-      panel.append(node('strong', task.title || t('airUntitledTask'), 'pin-panel-title'), panelMeta, go);
+      panel.append(taskTitleNode('strong', task, t('airUntitledTask'), 'pin-panel-title'), panelMeta, go);
       open.setAttribute('aria-expanded', 'false');
       open.setAttribute('aria-controls', panel.id);
       const status = node('span', null, 'pin-status');
       status.append(statusBadge(task));
       const copy = node('span', null, 'pin-copy');
-      copy.append(node('strong', task.title || t('airUntitledTask'), 'pin-title'));
+      copy.append(taskTitleNode('strong', task, t('airUntitledTask'), 'pin-title'));
       open.append(status, copy);
       open.onclick = () => setPinPanelOpen(tab, !tab.classList.contains('is-open'));
       const remove = node('button', '×', 'pin-x');
@@ -1468,7 +1488,13 @@
     const headerEntry = selectedEntry && listedTask ? {
       ...selectedEntry,
       status: selectedEntry.task.status ? selectedEntry.status : null,
-      task: { ...selectedEntry.task, title: listedTask.title || selectedEntry.task.title },
+      task: {
+        ...selectedEntry.task,
+        title: listedTask.title || selectedEntry.task.title,
+        scheduled: isScheduledTask(listedTask) || isScheduledTask(selectedEntry.task),
+        scheduleEnabled: listedTask.scheduleEnabled ?? selectedEntry.task.scheduleEnabled,
+        cronJobId: listedTask.cronJobId || selectedEntry.task.cronJobId,
+      },
       execution: {
         ...selectedEntry.execution,
         busy: isRunningTask(listedTask),
@@ -1524,7 +1550,7 @@
       $('task-state').textContent = t('airHeaderSchedulesHint');
     } else if (taskId) {
       $('task-breadcrumb').textContent = t('airCrumbDirTask', { dir: dir?.name || t('airWorkspace') });
-      $('task-title').textContent = selectedTask?.title || t('airHeaderLoadingTask');
+      fillTaskTitle($('task-title'), selectedTask, t('airHeaderLoadingTask'));
       if (headerEntry) renderStateSummary($('task-state'), taskStateSegments(headerEntry));
       else if (listedTask) renderStateSummary($('task-state'), taskStateSegments({
         task: listedTask, messages: [], execution: {

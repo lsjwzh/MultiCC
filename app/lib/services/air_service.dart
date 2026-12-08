@@ -442,6 +442,9 @@ class AirTask {
     this.assigneeEmployeeId,
     this.assigneeName,
     this.assigneeAvatar,
+    this.scheduled = false,
+    this.scheduleEnabled = true,
+    this.cronJobId,
   });
 
   final String id;
@@ -493,6 +496,9 @@ class AirTask {
   final String? assigneeEmployeeId;
   final String? assigneeName;
   final String? assigneeAvatar;
+  final bool scheduled;
+  final bool scheduleEnabled;
+  final String? cronJobId;
 
   static AirTask fromJson(
     Map<String, dynamic> json, {
@@ -527,6 +533,11 @@ class AirTask {
       assigneeEmployeeId: json['assigneeEmployeeId'] as String?,
       assigneeName: assignee?['name'] as String?,
       assigneeAvatar: assignee?['avatar'] as String?,
+      scheduled:
+          json['scheduled'] == true ||
+          ((json['cronJobId'] as String?)?.isNotEmpty ?? false),
+      scheduleEnabled: json['scheduleEnabled'] != false,
+      cronJobId: json['cronJobId'] as String?,
     );
   }
 
@@ -555,6 +566,9 @@ class AirTask {
         assigneeEmployeeId: assigneeEmployeeId,
         assigneeName: assigneeName,
         assigneeAvatar: assigneeAvatar,
+        scheduled: scheduled,
+        scheduleEnabled: scheduleEnabled,
+        cronJobId: cronJobId,
       );
 
   /// 「完成」在 Air 里有两个词：工作流阶段走 done，归档走 archived。

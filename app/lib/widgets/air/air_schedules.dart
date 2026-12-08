@@ -13,6 +13,7 @@ import '../../theme.dart';
 import '../../utils/cli_display.dart';
 import '../cron_run_history.dart';
 import '../hook_list_view.dart';
+import 'air_panels.dart';
 import 'air_task_status.dart';
 
 /// 定时任务中心 —— Web `public/air.js` 的 `renderSchedules`（`#schedule-center`）。
@@ -705,8 +706,10 @@ class _ScheduleCard extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 3),
-            Text(
-              task.name,
+            AirTaskTitleText(
+              title: task.name,
+              scheduled: true,
+              scheduleEnabled: task.enabled,
               style: const TextStyle(
                 color: AppColors.text,
                 fontSize: 15,
@@ -788,10 +791,11 @@ class _ScheduleCard extends StatelessWidget {
           style: TextStyle(color: AppColors.faint, fontSize: 9.5),
         ),
         const SizedBox(height: 2),
-        Text(
-          task.taskTitle.isEmpty ? task.name : task.taskTitle,
+        AirTaskTitleText(
+          title: task.taskTitle.isEmpty ? task.name : task.taskTitle,
+          scheduled: true,
+          scheduleEnabled: task.enabled,
           maxLines: 1,
-          overflow: TextOverflow.ellipsis,
           style: const TextStyle(
             color: AppColors.text,
             fontSize: 12.5,

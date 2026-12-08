@@ -347,6 +347,74 @@ class _DirectoryCard extends StatelessWidget {
 /// （和 `air.js` 的 `directory-task-row` 一样），Web 那边同一处也照这个改了。
 ///
 /// 侧栏、当前目录、控制台都用这一行。Web 那边同样只有一份 `taskRow`：行长得
+final RegExp _leadingAlarmPattern = RegExp(r'^⏰\uFE0F?\s*');
+
+/// 去掉标题里已经带有的前导 ⏰，避免与 UI 闹钟图标重复显示。
+String stripLeadingAlarm(String raw) =>
+    raw.replaceFirst(_leadingAlarmPattern, '');
+
+/// 任务 / 定时任务标题文本：当 [scheduled] 为真时在标题前内联渲染闹钟图标，
+/// 同时自动去掉已有的前导 `⏰`。
+class AirTaskTitleText extends StatelessWidget {
+  const AirTaskTitleText({
+    super.key,
+    required this.title,
+    required this.style,
+    this.titleKey,
+    this.scheduled = false,
+    this.scheduleEnabled = true,
+    this.maxLines,
+    this.overflow = TextOverflow.ellipsis,
+  });
+
+  final String title;
+  final TextStyle style;
+  final Key? titleKey;
+  final bool scheduled;
+  final bool scheduleEnabled;
+  final int? maxLines;
+  final TextOverflow overflow;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!scheduled) {
+      return Text(
+        title,
+        key: titleKey,
+        maxLines: maxLines,
+        overflow: overflow,
+        style: style,
+      );
+    }
+    final clean = stripLeadingAlarm(title);
+    final display = clean.isEmpty ? title : clean;
+    final iconSize = (style.fontSize ?? 14) + 1;
+    final iconColor = scheduleEnabled ? AppColors.accent : AppColors.faint;
+    return Text.rich(
+      TextSpan(
+        children: [
+          WidgetSpan(
+            alignment: PlaceholderAlignment.middle,
+            child: Padding(
+              padding: const EdgeInsets.only(right: 4),
+              child: Icon(
+                Icons.alarm_rounded,
+                size: iconSize,
+                color: iconColor,
+              ),
+            ),
+          ),
+          TextSpan(text: display),
+        ],
+      ),
+      key: titleKey,
+      maxLines: maxLines,
+      overflow: overflow,
+      style: style,
+    );
+  }
+}
+
 /// 不一样的地方，状态就会各说各话。
 class AirTaskTile extends StatelessWidget {
   const AirTaskTile({
@@ -421,11 +489,12 @@ class AirTaskTile extends StatelessWidget {
               Row(
                 children: [
                   Expanded(
-                    child: Text(
-                      task.title,
-                      key: ValueKey('air-task-title-${task.id}'),
+                    child: AirTaskTitleText(
+                      title: task.title,
+                      titleKey: ValueKey('air-task-title-${task.id}'),
+                      scheduled: task.scheduled,
+                      scheduleEnabled: task.scheduleEnabled,
                       maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
                         color: AppColors.text,
                         fontSize: 14.5,

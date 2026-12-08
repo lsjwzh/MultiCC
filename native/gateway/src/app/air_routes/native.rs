@@ -419,6 +419,7 @@ fn project(
     store: &mut TaskStore,
     inputs: &Inputs,
     lists: &sources::AirLists,
+    schedules: &std::collections::HashMap<String, crate::app::cron_list::TaskScheduleMeta>,
     at: f64,
 ) -> Result<(Value, Option<f64>)> {
     let records = records_map(inputs);
@@ -504,6 +505,11 @@ fn project(
                 "deadlineAt":unattended["deadlineAt"].as_f64().filter(|at| *at > 0.),
                 "evaluating":unattended["evaluating"] == true,
             });
+        }
+        if let Some(sched) = schedules.get(id) {
+            card["scheduled"] = json!(true);
+            card["scheduleEnabled"] = json!(sched.enabled);
+            card["cronJobId"] = json!(sched.cron_job_id);
         }
         tasks.push(card);
     }
@@ -620,12 +626,15 @@ impl Index {
                 &mut store.db,
             )?;
             let history_root = app.data_root.join("chat_history");
+            let schedules =
+                crate::app::cron_list::bound_task_schedules(&app.data_root, &app.package_root);
             let (snapshot, deadline) = project(
                 &history_root,
                 &mut self.transcript_ts_cache,
                 &mut store.db,
                 &inputs,
                 &version.lists,
+                &schedules,
                 now as f64,
             )?;
             if sources::Version::capture(app, store)?.as_ref() != Some(&version) {
@@ -1626,12 +1635,14 @@ mod tests {
             ignores: vec![],
         };
         let mut ts_cache = LastMessageTsCache::default();
+        let no_schedules = std::collections::HashMap::new();
         let (snap1, _) = project(
             &history_root,
             &mut ts_cache,
             &mut store,
             &inputs,
             &lists,
+            &no_schedules,
             4000.0,
         )
         .unwrap();
@@ -1663,6 +1674,7 @@ mod tests {
             &mut store,
             &inputs,
             &lists,
+            &no_schedules,
             5000.0,
         )
         .unwrap();
@@ -1671,6 +1683,93 @@ mod tests {
         assert_eq!(tasks2[0]["lastMessageAt"], json!(4200.0));
         assert_eq!(tasks2[1]["id"], "tsk_a");
         assert_eq!(tasks2[1]["lastMessageAt"], json!(3500.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn air_projection_marks_cron_bound_tasks_including_legacy_titles() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-air-cron-mark-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let history_root = dir.join("chat_history");
+        std::fs::create_dir_all(&history_root).unwrap();
+
+        std::fs::write(
+            dir.join("scheduled_tasks.json"),
+            serde_json::to_string(&json!([
+                {"id": "cron_old", "kind": "agent", "name": "每日投放数据", "taskId": "tsk_a", "enabled": false},
+                {"id": "cron_active", "kind": "agent", "name": "每日投放数据(主)", "taskId": "tsk_a", "enabled": true},
+                {"id": "cron_script", "kind": "script", "name": "脚本检查", "taskId": "tsk_b", "enabled": true}
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let board = json!({
+            "version": 1,
+            "revision": 1,
+            "modules": {
+                "mod_1": {"id": "mod_1", "name": "待归类", "source": "classify", "dirId": "dir_1"}
+            },
+            "tasks": {
+                "tsk_a": {
+                    "id": "tsk_a",
+                    "moduleId": "mod_1",
+                    "title": "GapaSea 每日投放数据日报",
+                    "status": "active",
+                    "chatSessionId": "sess_a",
+                    "createdAt": 1000,
+                    "updatedAt": 1000
+                },
+                "tsk_b": {
+                    "id": "tsk_b",
+                    "moduleId": "mod_1",
+                    "title": "普通任务",
+                    "status": "active",
+                    "chatSessionId": "sess_b",
+                    "createdAt": 2000,
+                    "updatedAt": 2000
+                }
+            }
+        });
+        let sessions = vec![
+            json!({"id": "sess_a", "dirId": "dir_1", "kind": "chat", "cli": "claude"}),
+            json!({"id": "sess_b", "dirId": "dir_1", "kind": "chat", "cli": "claude"}),
+        ];
+        let directories =
+            vec![json!({"id": "dir_1", "name": "repo", "path": dir.to_string_lossy()})];
+
+        let mut store = shared::store(&dir).unwrap();
+        let inputs = Inputs::from_snapshot(&dir, board, sessions, directories, &mut store).unwrap();
+        let lists = sources::AirLists {
+            pins: vec![],
+            todos: vec![],
+            ignores: vec![],
+        };
+        let schedules = crate::app::cron_list::bound_task_schedules(&dir, &dir);
+        let mut ts_cache = LastMessageTsCache::default();
+        let (snap, _) = project(
+            &history_root,
+            &mut ts_cache,
+            &mut store,
+            &inputs,
+            &lists,
+            &schedules,
+            5000.0,
+        )
+        .unwrap();
+        let tasks = snap["tasks"].as_array().unwrap();
+        let task_a = tasks.iter().find(|t| t["id"] == "tsk_a").unwrap();
+        let task_b = tasks.iter().find(|t| t["id"] == "tsk_b").unwrap();
+
+        assert_eq!(task_a["scheduled"], json!(true));
+        assert_eq!(task_a["scheduleEnabled"], json!(true));
+        assert_eq!(task_a["cronJobId"], json!("cron_active"));
+        assert!(task_b.get("scheduled").is_none());
+        assert!(task_b.get("cronJobId").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
