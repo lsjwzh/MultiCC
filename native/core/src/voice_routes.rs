@@ -40,8 +40,6 @@ use crate::js::string::{js_trim, utf16_len, utf16_prefix, utf16_suffix, JsString
 /// Machine code for an unavailable recogniser.
 pub const NOT_READY: &str = "voice_not_ready";
 
-pub const HOST_PATH: &str = "/api/__host/voice";
-
 pub const REFINE_ALLOW: &str = "POST";
 pub const FEEDBACK_ALLOW: &str = "POST";
 pub const CONFIRM_ALLOW: &str = "POST";

@@ -20,8 +20,6 @@ use crate::api_contract;
 use crate::js::serde::{from_serde, to_serde, truthy};
 use crate::js::JsValue as V;
 
-pub const HOST_PATH: &str = "/api/__host/voice-gateway";
-
 /// Express's automatic `OPTIONS` answer for `.../voice-gateways` (one GET route,
 /// whose HEAD is implicit).
 pub const LIST_ALLOW: &str = "GET,HEAD";

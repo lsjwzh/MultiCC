@@ -1717,13 +1717,9 @@ pub async fn handle(
         Route::AutoProviderRouting(route) => {
             return auto_provider_routing::handle(&app, route, &ctx, &body).await
         }
-        Route::VoiceGateway(route) => {
-            return voice_gateway::handle(&app, route, &ctx, &body, host).await
-        }
-        Route::Voice(route) => return voice_routes::handle(&app, route, &ctx, &body, host).await,
-        Route::VoiceRuntime(route) => {
-            return voice_runtime::handle(&app, route, &ctx, &body, host).await
-        }
+        Route::VoiceGateway(route) => return voice_gateway::handle(&app, route, &ctx, &body).await,
+        Route::Voice(route) => return voice_routes::handle(&app, route, &ctx, &body).await,
+        Route::VoiceRuntime(route) => return voice_runtime::handle(&app, route, &ctx, &body).await,
         Route::ClaudeSubscriptionGet => {
             return account_subscription::get(&app, "claude", &ctx).await
         }
