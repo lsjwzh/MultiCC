@@ -1357,7 +1357,7 @@ pub async fn handle(
     // Orchestration / unattended: same host-port shape; it decides the session
     // guard (both envelopes) itself.
     if let Route::Orchestration(route) = route {
-        return orchestration_routes::handle(&app, route, &ctx, body, &peer, &snapshot, host).await;
+        return orchestration_routes::handle(&app, route, &ctx, body, &peer, &snapshot).await;
     }
     if let Route::CrossMachine(route) = route {
         return cross_machine_dispatch::handle(&app, route, &ctx, body, &peer, &snapshot, host)
@@ -1666,21 +1666,15 @@ pub async fn handle(
         Route::SubagentDefaultsGet => return subagent_defaults::get(&app, &ctx).await,
         Route::SubagentDefaultsSync => return subagent_defaults::sync(&app, &ctx, &body).await,
         Route::Providers(route) => return providers::handle(&app, route, &ctx, &body).await,
-        Route::SessionGit(route) => {
-            return session_git::handle(&app, route, &ctx, &body, host).await
-        }
-        Route::TaskShell(route) => return task_shell::handle(&app, route, &ctx, &body, host).await,
-        Route::SessionAdmin(route) => {
-            return session_admin::handle(&app, route, &ctx, &body, host).await
-        }
+        Route::SessionGit(route) => return session_git::handle(&app, route, &ctx, &body).await,
+        Route::TaskShell(route) => return task_shell::handle(&app, route, &ctx, &body).await,
+        Route::SessionAdmin(route) => return session_admin::handle(&app, route, &ctx, &body).await,
         Route::SessionRoutes(route) => {
-            return session_routes::handle(&app, route, &ctx, &body, host).await
+            return session_routes::handle(&app, route, &ctx, &body).await
         }
-        Route::TaskRoutes(route) => {
-            return task_routes::handle(&app, route, &ctx, &body, host).await
-        }
+        Route::TaskRoutes(route) => return task_routes::handle(&app, route, &ctx, &body).await,
         Route::Push(route) => return push_routes::handle(&app, route, &ctx, &body, host).await,
-        Route::Air(route) => return air_routes::handle(&app, route, &ctx, &body, host).await,
+        Route::Air(route) => return air_routes::handle(&app, route, &ctx, &body).await,
         Route::AgyAccounts(route) => return agy_accounts::handle(&app, &ctx, route, &body).await,
         Route::CodebuddyAccounts(route) => {
             return codebuddy_accounts::handle(&app, &ctx, route, &body).await

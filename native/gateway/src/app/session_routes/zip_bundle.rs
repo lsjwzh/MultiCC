@@ -33,7 +33,7 @@ use serde_json::{json, Map, Value};
 use super::native;
 use super::{part, query_json, segments, Route};
 use crate::app::express::{self, RequestCtx};
-use crate::app::session_admin::guard_public_path;
+use crate::app::session_admin::guard_public_path_native;
 use crate::app::App;
 
 /// Maximum raw ZIP upload size accepted by `POST /api/sessions/import-zip`
@@ -1486,7 +1486,7 @@ fn handoff_filename(exported_at: &str) -> String {
 
 async fn handle_export_zip(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
     let parts = segments(&ctx.path).unwrap_or_default();
-    let id = match guard_public_path(app, ctx, 0, part(&parts, 1), false).await {
+    let id = match guard_public_path_native(app, ctx, part(&parts, 1), false).await {
         Ok(id) => id,
         Err(response) => return response,
     };
