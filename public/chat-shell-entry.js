@@ -78,13 +78,53 @@
         ? [...(message.items || []), message.active].filter(Boolean) : [])];
     }
 
+    function hasPendingUserMessage() {
+      for (const pending of awaiting.values()) {
+        if (pending?.type === 'user_message') return true;
+      }
+      return false;
+    }
+
+    function recordText(record) {
+      if (!record || typeof record !== 'object') return '';
+      if (typeof record.content === 'string') return record.content;
+      if (typeof record.message === 'string') return record.message;
+      if (record.message && typeof record.message === 'object' && typeof record.message.content === 'string') {
+        return record.message.content;
+      }
+      if (typeof record.text === 'string') return record.text;
+      return '';
+    }
+
     // 一条事件只要带着还没认领的回执 id（服务端把 task-shell 的投递写成
     // clientMsgId = receipt.id），就不能现在放出去：不然它会先按回执 id 渲染
     // 一个气泡，回执到了再按浏览器 id 渲染第二个。
+    //
+    // 但只有「可能属于本标签页刚发出去的 user_message」才需要暂存：
+    // - `chat_history` 是权威全量页，里面常含早先页面的 sr_ 历史，绝不能被挡住；
+    // - 仅有 `cancel` 在途时不会产生用户消息回执，绝不能阻塞 FIFO 接续的
+    //   `chat_msg_meta` / `session_queue`；
+    // - 如果事件自带文本且与任何在途 user_message 的文本都不匹配（说明它来自
+    //   更早排队的 FIFO 或其他标签页，本标签页永远不会收到它的 task_shell_routed），
+    //   也应立刻放行，不能永久卡死在 buffered 里。
     function unmappedReceipt(event) {
-      return recordsOf(event).some(record => {
+      if (!hasPendingUserMessage()) return false;
+      const unmapped = recordsOf(event).filter(record => {
         const id = text(record?.clientMsgId);
         return id.startsWith('sr_') && !receiptClients.has(id);
+      });
+      if (!unmapped.length) return false;
+      if (event?.type === 'chat_history') return true;
+      const pendingTexts = new Set();
+      for (const pending of awaiting.values()) {
+        if (pending?.type === 'user_message' && typeof pending.text === 'string') {
+          pendingTexts.add(pending.text);
+        }
+      }
+      if (!pendingTexts.size) return true;
+      return unmapped.some(record => {
+        const body = recordText(record);
+        return !body || pendingTexts.has(body);
       });
     }
 
@@ -105,13 +145,27 @@
       return mapped;
     }
 
+    function drainBuffered() {
+      const events = [];
+      buffered = buffered.filter(event => {
+        if (event.type === 'session_queue' && event !== latestQueue
+            && event.queued !== false && event.event !== 'started' && event.event !== 'claimed') {
+          return false;
+        }
+        if (unmappedReceipt(event)) return true;
+        events.push(remap(event));
+        return false;
+      });
+      return events;
+    }
+
     function ingest(message) {
       if (typeof message?.turnId === 'string' && message.turnId) controlTurnId = message.turnId;
       if (message?.type === 'system' && message.subtype === 'init' && 'is_streaming' in message) {
         enabled = message.taskShell === true;
       }
       if (message?.type === 'session_queue') latestQueue = message;
-      if (awaiting.size && unmappedReceipt(message)) { buffered.push(message); return { events: [] }; }
+      if (unmappedReceipt(message)) { buffered.push(message); return { events: [] }; }
       if (message?.type === 'task_shell_routed') {
         const receiptId = text(message.receiptId);
         const clientMsgId = text(message.clientMsgId);
@@ -121,23 +175,16 @@
         }
         // 只放行这一份回执认领过的：还在等自己回执的那些继续压着，否则它们会
         // 先用回执 id 露面。
-        const events = [];
-        buffered = buffered.filter(event => {
-          if (event.type === 'session_queue' && event !== latestQueue && event.queued !== false) return false;
-          if (awaiting.size && unmappedReceipt(event)) return true;
-          events.push(remap(event));
-          return false;
-        });
+        const events = drainBuffered();
         // Receipt mapping can release an older queue frame after a newer
         // claimed/started frame. Finish with the latest snapshot, including
         // nested identities, so an ACK never resurrects a departed FIFO row.
-        if (latestQueue && !(awaiting.size && unmappedReceipt(latestQueue))) {
+        if (latestQueue && !unmappedReceipt(latestQueue)) {
           events.push(remap({ ...latestQueue, event: 'snapshot' }));
         }
         return { events, routeSessionId: message.sessionId ? String(message.sessionId) : '' };
       }
-      if (message?.type === 'error' && message.notDelivered === true
-          && awaiting.has(text(message.clientMsgId))) {
+      if (message?.type === 'error' && awaiting.has(text(message.clientMsgId))) {
         const receiptId = text(message.receiptId);
         awaiting.delete(text(message.clientMsgId));
         const failedReceipt = receiptId.startsWith('sr_') ? receiptId : `sr_${receiptId}`;
@@ -148,8 +195,11 @@
           const ids = recordsOf(event).map(record => text(record?.clientMsgId));
           // 这条没能投出去：它自己的回显（按回执 id 认）直接丢掉。
           if (receiptId && ids.includes(failedReceipt)) return false;
-          // 落库的权威历史照放行 —— 重连页里可能夹着更早、再也不会有回执的条目。
-          if (['chat_msg_meta', 'chat_history'].includes(event.type)) { events.push(remap(event)); return false; }
+          // 落库的权威历史以及不再受 awaiting 阻塞的缓冲事件照放行。
+          if (['chat_msg_meta', 'chat_history'].includes(event.type) || !unmappedReceipt(event)) {
+            events.push(remap(event));
+            return false;
+          }
           return true;
         });
         return { events: [...events, remap(message)] };

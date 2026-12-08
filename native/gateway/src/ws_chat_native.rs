@@ -2312,12 +2312,16 @@ async fn prepare_turn(
             let _ = crate::app::air_routes::native::refresh_after_write(&app_refresh).await;
         });
     }
-    if let Some(delivery) = delivery {
-        delivery
-            .handoff()
-            .await
-            .map_err(|message| ("chat_handoff_failed", message))?;
-    }
+    let handoff_schedule = if let Some(delivery) = delivery {
+        Some(
+            delivery
+                .handoff()
+                .await
+                .map_err(|message| ("chat_handoff_failed", message))?,
+        )
+    } else {
+        None
+    };
     let session_id = id.to_owned();
     let record = state.stored.record.clone();
     let admission_record = record.clone();
@@ -2361,7 +2365,26 @@ async fn prepare_turn(
     }
     let codex = store::is_codex(&state.stored.record);
     let claude = store::is_claude(&state.stored.record);
-    if !claude {
+    if let (Some(delivery), Some(started)) = (delivery, handoff_schedule.as_ref()) {
+        // Emit an authoritative CLI-agnostic `session_queue` `started` transition
+        // whenever a queued FIFO continuation begins (including Claude). Idle
+        // immediate Claude sends skip the extra queue frame and proceed straight
+        // to `chat_msg_meta` / `stream_start`, while non-Claude lanes still emit
+        // their `queued: false` ACK with `entryId`.
+        if delivery.was_queued {
+            host.publish(
+                id,
+                delivery.queue_event_frame("started", started, None),
+                false,
+            );
+        } else if !claude {
+            host.publish(
+                id,
+                delivery.queue_event_frame("queued", started, Some(false)),
+                false,
+            );
+        }
+    } else if !claude {
         if let Some(ack) = codex_input_ack(app, id, &user).await {
             host.publish(id, ack, false);
         }

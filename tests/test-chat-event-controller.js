@@ -2870,3 +2870,65 @@ test('reasoning 思考卡后接 content_block_delta 文本复用同一气泡并�
   assert.ok(Number.isFinite(thinkingTool.endedAt), 'text_delta settles open Thinking card');
   assert.deepEqual(rendered, [{ text: '不会伤害缓存。', final: false }]);
 });
+
+test('FIFO 自动接续广播 claimed/started 时补画用户气泡且不被队列面板误删', () => {
+  const fixture = controllerFixture();
+  const generation = fixture.controller.beginGeneration();
+
+  // 1) Message enters FIFO while previous turn is running -> dock shows it.
+  fixture.controller.handleEvent({
+    type: 'session_queue',
+    event: 'queued',
+    queued: true,
+    state: 'running',
+    entryId: 'entry-fifo-2',
+    clientMsgId: 'client-fifo-2',
+    message: '多问一句。这是 agy 特有的 bug 吗',
+    items: [{ entryId: 'entry-fifo-2', position: 1, clientMsgId: 'client-fifo-2', text: '多问一句。这是 agy 特有的 bug 吗' }],
+  }, generation);
+  assert.equal(fixture.calls.filter(c => Array.isArray(c) && c[0] === 'user').length, 0, 'queued:true does not draw a user bubble yet');
+
+  // 2) Turn 1 ends and scheduler claims + starts the FIFO head -> user bubble is promoted once
+  //    and the dock drops entry-fifo-2 even if a stale items copy still listed it.
+  fixture.controller.handleEvent({
+    type: 'session_queue',
+    event: 'claimed',
+    state: 'starting',
+    entryId: 'entry-fifo-2',
+    clientMsgId: 'client-fifo-2',
+    message: '多问一句。这是 agy 特有的 bug 吗',
+    active: { entryId: 'entry-fifo-2', clientMsgId: 'client-fifo-2', text: '多问一句。这是 agy 特有的 bug 吗', startedAt: null },
+    items: [],
+  }, generation);
+  assert.deepEqual(
+    fixture.calls.filter(c => Array.isArray(c) && c[0] === 'user'),
+    [['user', '多问一句。这是 agy 特有的 bug 吗', 'client-fifo-2']],
+  );
+
+  fixture.controller.handleEvent({
+    type: 'session_queue',
+    event: 'started',
+    state: 'running',
+    entryId: 'entry-fifo-2',
+    clientMsgId: 'client-fifo-2',
+    message: '多问一句。这是 agy 特有的 bug 吗',
+    active: { entryId: 'entry-fifo-2', startedAt: Date.now() },
+    items: [{ entryId: 'entry-fifo-2', position: 1, clientMsgId: 'client-fifo-2', text: '多问一句。这是 agy 特有的 bug 吗' }],
+  }, generation);
+  assert.equal(
+    fixture.calls.filter(c => Array.isArray(c) && c[0] === 'user').length,
+    1,
+    'started does not duplicate the user bubble',
+  );
+  assert.ok(
+    !fixture.calls.some(call => Array.isArray(call) && call[0] === 'user-removed' && call[1] === 'client-fifo-2'),
+    'started entry must never be removed as queued',
+  );
+  assert.ok(
+    fixture.messages.children.some(child => child?.dataset?.clientMsgId === 'client-fifo-2')
+      || fixture.calls.some(call => Array.isArray(call) && call[0] === 'user' && call[2] === 'client-fifo-2'),
+    'promoted user bubble stays present',
+  );
+  const queueRenders = fixture.calls.filter(call => Array.isArray(call) && call[0] === 'queue');
+  assert.deepEqual(queueRenders.at(-1)[1], [], 'dock excludes the started entry');
+});

@@ -605,9 +605,12 @@
 
     function reconcileSessionQueue(message) {
       queueSnapshot = message;
+      const departingEntry = message.queued === false
+        || message.event === 'started'
+        || message.event === 'claimed';
       const visibleItems = (Array.isArray(message.items) ? message.items : []).filter(item => {
         if (item?.entryId && (item.entryId === message.active?.entryId
-            || (message.queued === false && item.entryId === message.entryId))) return false;
+            || (departingEntry && item.entryId === message.entryId))) return false;
         // Durable transcript input already belongs to a started turn. A late
         // queue snapshot must neither delete it nor put it back in the FIFO.
         return !historyView.findByClientMsgId?.(item?.clientMsgId)?.dataset?.msgId;
@@ -981,16 +984,20 @@
             host.addUserMessage?.(activeInput.text, activeInput.clientMsgId);
           }
           // Immediate input keeps its optimistic bubble; queued input moves to
-          // the FIFO until the scheduler claims it. Reconcile every snapshot,
-          // not only the original ACK, so reconnects and edits behave alike.
-          if (message.event === 'queued') {
-            const text = message.message;
-            const clientMsgId = message.clientMsgId;
-            if (message.queued === false && text && clientMsgId) {
+          // the FIFO until the scheduler claims/starts it. Promote the user
+          // bubble symmetrically on immediate `queued: false` and on FIFO
+          // `claimed` / `started` continuations before reconciling the dock.
+          if (message.event === 'queued' || message.event === 'started' || message.event === 'claimed') {
+            const text = typeof message.message === 'string' ? message.message : '';
+            const clientMsgId = typeof message.clientMsgId === 'string' ? message.clientMsgId.trim() : '';
+            const promoted = (message.event === 'queued' && message.queued === false)
+              || message.event === 'started'
+              || message.event === 'claimed';
+            if (promoted && text && clientMsgId) {
               if (!historyView.findByClientMsgId?.(clientMsgId)) host.addUserMessage?.(text, clientMsgId);
             }
             if (clientMsgId && pendingAdmissionIds.delete(clientMsgId) && !state.isStreaming) {
-              if (message.queued === false) liveUi.showThinking(tr(ADMISSION_PROGRESS_LABELS.starting));
+              if (promoted) liveUi.showThinking(tr(ADMISSION_PROGRESS_LABELS.starting));
               else if (pendingAdmissionIds.size === 0) liveUi.hideThinking();
             }
           }
