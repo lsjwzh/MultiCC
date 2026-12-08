@@ -6,7 +6,9 @@ All notable changes to MultiCC are documented in this file.
 
 - Reduce repeated prompt context for native Claude and Codex sessions, and rotate eligible idle threads with a checkpoint when the prompt cache is no longer warm.
 - Restore the live assistant bubble when streamed text arrives after a provider switch.
+- Preserve in-progress chat text when reconnecting to a task, and keep AGY turns active while their own subagents are still writing.
 - Show saved CLI references when deleting a provider route and clear those references when an eligible session is detached. Update the provider management experience in Web and Flutter.
+- Show scheduled tasks and their paused state in Air on Web and Flutter, including tasks linked to existing schedules.
 - Restore tokenless loopback access and return HTTP 404 for unmatched routes in the Rust gateway. Improve session history writes, orchestration recovery, readiness reporting, and Feishu rich-text posts.
 - Serve the Android APK as a single-stream download to prevent corrupt files from parallel range requests.
 - Upgrade Android and iOS to **2.50.17 (build 221)**.
