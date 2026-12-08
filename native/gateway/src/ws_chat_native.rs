@@ -3874,15 +3874,20 @@ async fn observe(host: &Host, id: &str, session: &Mutex<Session>, turn_id: &str,
             }
             event["message"]["textSnapshot"] = Value::Bool(true);
         }
-        Some("stream_event") if event["event"]["delta"]["type"] == "text_delta" => {
-            let delta_text = event["event"]["delta"]["text"].as_str().unwrap_or("");
-            if !delta_text.is_empty() {
-                turn.error = None;
+        Some("stream_event") => {
+            if store::text(&turn.route.scope, "cli").starts_with("claude") {
+                turn.observed_roles.observe_stream_event(&event);
             }
-            let previous = turn.delta.len();
-            append_text(&mut turn.delta, delta_text);
-            if let Some(progress) = &turn.remote_progress {
-                progress.text_delta(turn_id, &turn.delta[previous..]);
+            if event["event"]["delta"]["type"] == "text_delta" {
+                let delta_text = event["event"]["delta"]["text"].as_str().unwrap_or("");
+                if !delta_text.is_empty() {
+                    turn.error = None;
+                }
+                let previous = turn.delta.len();
+                append_text(&mut turn.delta, delta_text);
+                if let Some(progress) = &turn.remote_progress {
+                    progress.text_delta(turn_id, &turn.delta[previous..]);
+                }
             }
         }
         Some("user") => {

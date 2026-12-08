@@ -182,6 +182,69 @@ struct Counts {
 }
 
 impl Counts {
+    fn merge_usage(prev: Option<Self>, usage: &Value) -> Option<Self> {
+        let obj = usage.as_object()?;
+        let has_input = obj.get("input_tokens").is_some_and(|v| !v.is_null());
+        let has_read = obj
+            .get("cache_read_input_tokens")
+            .is_some_and(|v| !v.is_null());
+        let has_write = obj
+            .get("cache_creation_input_tokens")
+            .is_some_and(|v| !v.is_null());
+        let has_output = obj.get("output_tokens").is_some_and(|v| !v.is_null());
+        if !(has_input || has_read || has_write || has_output) {
+            return prev;
+        }
+        let raw_fresh = count(&usage["input_tokens"]);
+        let raw_read = count(&usage["cache_read_input_tokens"]);
+        let raw_write = count(&usage["cache_creation_input_tokens"]);
+        let raw_output = count(&usage["output_tokens"]);
+        let Some(mut cur) = prev else {
+            let input = sum(sum(raw_fresh, raw_read), raw_write);
+            return (input != 0 || raw_output != 0).then_some(Self {
+                input,
+                fresh: raw_fresh,
+                read: raw_read,
+                write: raw_write,
+                output: raw_output,
+                turns: 1,
+                known: true,
+            });
+        };
+        let prev_cache = sum(cur.read, cur.write);
+        let new_cache = sum(raw_read, raw_write);
+        let new_prompt = sum(raw_fresh, new_cache);
+        // Upstreams like Kimi send unsplit total prompt tokens in `input_tokens`
+        // (with cache_read=0, output=0) at `message_start`, then emit the true
+        // fresh/cache_read split and output_tokens in `message_delta`.
+        if new_prompt > 0 && new_cache > prev_cache {
+            if has_input {
+                cur.fresh = raw_fresh;
+            }
+            if has_read {
+                cur.read = raw_read;
+            }
+            if has_write {
+                cur.write = raw_write;
+            }
+        } else {
+            if has_input && raw_fresh > cur.fresh && (prev_cache == 0 || new_cache == prev_cache) {
+                cur.fresh = raw_fresh;
+            }
+            if has_read {
+                cur.read = cur.read.max(raw_read);
+            }
+            if has_write {
+                cur.write = cur.write.max(raw_write);
+            }
+        }
+        if has_output {
+            cur.output = cur.output.max(raw_output);
+        }
+        cur.input = sum(sum(cur.fresh, cur.read), cur.write);
+        Some(cur)
+    }
+
     fn result(value: &Value) -> Option<Self> {
         let fresh = count(&value["input_tokens"]);
         let read = count(&value["cache_read_input_tokens"]);
@@ -361,15 +424,33 @@ pub(super) fn role(usage: &Value, provider: &str, name: &str, model: &Value) -> 
 pub(super) struct ObservedRoles {
     messages: BTreeMap<(bool, String), (String, Counts)>,
     main_order: Vec<String>,
+    active_streams: HashMap<Option<String>, (bool, String, String)>,
 }
 
 impl ObservedRoles {
+    fn record_message(&mut self, sub: bool, id: &str, model: &str, usage: &Value) {
+        let key = (sub, id.to_owned());
+        let prev = self.messages.get(&key).map(|(_, counts)| *counts);
+        let Some(counts) = Counts::merge_usage(prev, usage) else {
+            return;
+        };
+        if !sub && !self.messages.contains_key(&key) {
+            self.main_order.push(id.to_owned());
+        }
+        let resolved_model = if model != "_default_" {
+            model.to_owned()
+        } else {
+            self.messages
+                .get(&key)
+                .map(|(existing, _)| existing.clone())
+                .unwrap_or_else(|| "_default_".to_owned())
+        };
+        self.messages.insert(key, (resolved_model, counts));
+    }
+
     pub(super) fn observe(&mut self, event: &Value) {
         let message = &event["message"];
         let Some(id) = message["id"].as_str().filter(|id| !id.is_empty()) else {
-            return;
-        };
-        let Some(counts) = Counts::result(&message["usage"]) else {
             return;
         };
         let model = message["model"]
@@ -379,11 +460,47 @@ impl ObservedRoles {
         let sub = event["parent_tool_use_id"]
             .as_str()
             .is_some_and(|id| !id.is_empty());
-        if !sub && !self.messages.contains_key(&(false, id.to_owned())) {
-            self.main_order.push(id.to_owned());
+        self.record_message(sub, id, model, &message["usage"]);
+    }
+
+    pub(super) fn observe_stream_event(&mut self, event: &Value) {
+        let inner = &event["event"];
+        let Some(kind) = inner["type"].as_str() else {
+            return;
+        };
+        let parent = event["parent_tool_use_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        match kind {
+            "message_start" => {
+                let message = &inner["message"];
+                let Some(id) = message["id"].as_str().filter(|id| !id.is_empty()) else {
+                    return;
+                };
+                if message["model"].as_str() == Some("<synthetic>") {
+                    return;
+                }
+                let model = message["model"]
+                    .as_str()
+                    .filter(|model| !model.is_empty())
+                    .unwrap_or("_default_");
+                let sub = parent.is_some();
+                self.active_streams
+                    .insert(parent, (sub, id.to_owned(), model.to_owned()));
+                self.record_message(sub, id, model, &message["usage"]);
+            }
+            "message_delta" => {
+                let Some((sub, id, model)) = self.active_streams.get(&parent).cloned() else {
+                    return;
+                };
+                self.record_message(sub, &id, &model, &inner["usage"]);
+            }
+            "message_stop" => {
+                self.active_streams.remove(&parent);
+            }
+            _ => {}
         }
-        self.messages
-            .insert((sub, id.to_owned()), (model.to_owned(), counts));
     }
 
     pub(super) fn request_metrics(

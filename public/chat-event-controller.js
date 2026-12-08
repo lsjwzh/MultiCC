@@ -1059,6 +1059,8 @@
           liveUi.clearApiError?.();
           pendingAdmissionIds.clear();
           state.isStreaming = true;
+          state.roleTokens = { main: null, sub: null, subByProvider: [], mainByProvider: [] };
+          state.liveStreamUsage = null;
           state.lastFinishedText = '';
           state.lastFinishedToolIds = null;
           liveUi.showThinking(tr(ADMISSION_PROGRESS_LABELS.processing));
@@ -1232,7 +1234,7 @@
           if (event.message?.usage) {
             // One request's own prompt accounting — the exact context size.
             host.noteRequestUsage?.(event.message.usage);
-            state.liveStreamUsage = liveUi.accumulateLiveUsage(event.message.usage, state.liveStreamUsage);
+            state.liveStreamUsage = liveUi.accumulateLiveUsage(event.message.usage, state.liveStreamUsage, 'start');
             liveUi.attachUsageLine(state.currentMsgEl, null, state.roleTokens.main
               ? state.roleTokens : { main: state.liveStreamUsage, sub: null, subByProvider: [] });
           }
@@ -1283,7 +1285,7 @@
           if (event.usage) {
             host.tokenRate?.noteUsage(event.usage.output_tokens);
             host.updateContextBar?.(event.usage);
-            state.liveStreamUsage = liveUi.accumulateLiveUsage(event.usage, state.liveStreamUsage);
+            state.liveStreamUsage = liveUi.accumulateLiveUsage(event.usage, state.liveStreamUsage, 'delta');
             if (state.currentMsgEl) {
               liveUi.attachUsageLine(state.currentMsgEl, null, state.roleTokens.main
                 ? state.roleTokens : { main: state.liveStreamUsage, sub: null, subByProvider: [] });
