@@ -1773,6 +1773,8 @@ dialog [role="alert"] { margin: 10px 0; color: #b34128; line-height: 1.6; white-
 /* 侧栏任务行上的「已 Pin」标记：手机上的 pin 就是靠它把「为什么这几个排在最上面」
    说出来（桌面那边页头那排 tab 已经把话说完了，但这几行也带着标记并不冲突）。 */
 .task-pin { font-size: 9px; line-height: 1; }
+.task-schedule-icon { display: inline-block; margin-right: 4px; font-style: normal; font-weight: 400; line-height: 1; vertical-align: -0.05em; }
+.task-schedule-icon.is-paused { opacity: .55; }
 .task-todo-mark { margin-left: 4px; font-size: 9px; line-height: 1; }
 .task-todo-flags { display: inline-flex; align-items: center; gap: 2px; }
 .task-ignored-badge { margin-left: 4px; padding: 0 4px; border: 1px solid #e9ddc8; border-radius: 6px; color: #8a6a3a; background: #fbf6ec; font-size: 9px; line-height: 14px; white-space: nowrap; }

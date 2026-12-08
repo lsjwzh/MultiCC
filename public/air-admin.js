@@ -409,7 +409,18 @@
     const where = options.dir === false ? '' : context.directoryName(task.dirId);
     const note = [where, task.providerName, taskDetail(task, context)].filter(Boolean).join(' · ');
     if (note) meta.append(make('em', note, 'task-note'));
-    copy.append(make('strong', task.title || t('airAdminUntitledTask')), meta);
+    const stripLeadingAlarm = value => String(value || '').replace(/^⏰\uFE0F?\s*/, '');
+    const titleEl = make('strong');
+    const rawTitle = task.title || t('airAdminUntitledTask');
+    if (task.scheduled || task.cronJobId) {
+      const icon = make('span', '⏰', `task-schedule-icon${task.scheduleEnabled === false ? ' is-paused' : ''}`);
+      icon.setAttribute('aria-hidden', 'true');
+      icon.title = task.scheduleEnabled === false ? t('airSchedulePaused') : t('airScheduledTasks');
+      titleEl.append(icon, document.createTextNode(stripLeadingAlarm(rawTitle) || rawTitle));
+    } else {
+      titleEl.textContent = rawTitle;
+    }
+    copy.append(titleEl, meta);
     // 全文检索命中时把命中的那段原文摆出来：标题里没有查询词、却在正文/历史轮次里
     // 命中时，这一行就是「为什么它被搜出来」的唯一解释。
     const snippet = window.MultiCCTaskSearch?.snippetNode?.(options.snippet);
@@ -877,7 +888,17 @@
         const actions = make('div', null, 'console-priority-actions');
         const todoAction = root.MultiCCAirTaskTodo?.rowButton?.(task, 'console-priority-ignore');
         actions.append(action(t(error ? 'airOpenFailure' : 'airOpenReply'), () => navigate(task.dirId, task.id)), ...(todoAction ? [todoAction] : []));
-        card.append(statusBadge(task), make('h3', task.title || t('airAdminUntitledTask')),
+        const heading = make('h3');
+        const rawTitle = task.title || t('airAdminUntitledTask');
+        if (task.scheduled || task.cronJobId) {
+          const icon = make('span', '⏰', `task-schedule-icon${task.scheduleEnabled === false ? ' is-paused' : ''}`);
+          icon.setAttribute('aria-hidden', 'true');
+          icon.title = task.scheduleEnabled === false ? t('airSchedulePaused') : t('airScheduledTasks');
+          heading.append(icon, document.createTextNode(String(rawTitle).replace(/^⏰\uFE0F?\s*/, '') || rawTitle));
+        } else {
+          heading.textContent = rawTitle;
+        }
+        card.append(statusBadge(task), heading,
           make('p', t(error ? 'airFailureHint' : 'airWaitingHint')), meta, actions);
         return card;
       }));

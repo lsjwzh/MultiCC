@@ -18,7 +18,66 @@ use multicc_core::{
     task_store::TaskStore,
 };
 use serde_json::{json, Value};
-use std::{path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TaskScheduleMeta {
+    pub cron_job_id: String,
+    pub enabled: bool,
+}
+
+pub(crate) fn store_path(root: &Path, package: &Path) -> PathBuf {
+    let path = root.join("scheduled_tasks.json");
+    let legacy = package.join("plugins/cron/scheduled_tasks.json");
+    if !path.exists() && legacy.exists() {
+        legacy
+    } else {
+        path
+    }
+}
+
+/// Build a lookup map of `taskId -> TaskScheduleMeta` from `scheduled_tasks.json`
+/// so Air task projections can mark both legacy and newly created cron-bound tasks.
+pub(crate) fn bound_task_schedules(
+    root: &Path,
+    package: &Path,
+) -> HashMap<String, TaskScheduleMeta> {
+    let source = store_path(root, package);
+    let Ok(bytes) = std::fs::read(&source) else {
+        return HashMap::new();
+    };
+    let Ok(Value::Array(rules)) = serde_json::from_slice::<Value>(&bytes) else {
+        return HashMap::new();
+    };
+    let mut out: HashMap<String, TaskScheduleMeta> = HashMap::new();
+    for rule in rules {
+        if rule["kind"].as_str() == Some("script") {
+            continue;
+        }
+        let task_id = rule["taskId"].as_str().unwrap_or("").trim();
+        let cron_id = rule["id"].as_str().unwrap_or("").trim();
+        if task_id.is_empty() || cron_id.is_empty() {
+            continue;
+        }
+        let enabled = truthy(&rule["enabled"]);
+        out.entry(task_id.to_owned())
+            .and_modify(|meta| {
+                if enabled && !meta.enabled {
+                    meta.cron_job_id = cron_id.to_owned();
+                    meta.enabled = true;
+                }
+            })
+            .or_insert_with(|| TaskScheduleMeta {
+                cron_job_id: cron_id.to_owned(),
+                enabled,
+            });
+    }
+    out
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Read {
     List,
@@ -533,13 +592,8 @@ fn load(
     delete: bool,
 ) -> Result<(u16, js::JsValue), String> {
     let path = root.join("scheduled_tasks.json");
-    let legacy = package.join("plugins/cron/scheduled_tasks.json");
-    let source = if !path.exists() && legacy.exists() {
-        &legacy
-    } else {
-        &path
-    };
-    let raw = match std::fs::read(source) {
+    let source = store_path(root, package);
+    let raw = match std::fs::read(&source) {
         Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
             .ok()
             .filter(Value::is_array)
@@ -549,7 +603,7 @@ fn load(
     };
     let mut tasks = raw.as_array().cloned().unwrap_or_default();
     if read == Read::Runs {
-        if source != &path {
+        if source != path {
             state_file::write_json_atomic(&path, &json!(tasks)).map_err(|e| e.to_string())?;
         }
         return history(&tasks, param);
@@ -730,7 +784,7 @@ fn load(
             rows.push(view(t, dir, &summary, now)?);
         }
     }
-    if raw.as_array() != Some(&tasks) || source != &path {
+    if raw.as_array() != Some(&tasks) || source != path {
         state_file::write_json_atomic(&path, &json!(tasks)).map_err(|e| e.to_string())?;
     }
     if read == Read::Calendar {
@@ -828,7 +882,7 @@ pub(crate) async fn handle(
     .await;
     match result {
         Ok(Ok(Ok((status, body)))) => {
-            if status == 200 && matches!(read, Read::Create | Read::Rebind) {
+            if status == 200 && matches!(read, Read::Create | Read::Rebind | Read::Modify) {
                 tokio::spawn(async move {
                     let _ = super::air_routes::native::refresh_after_write(&app_after).await;
                 });

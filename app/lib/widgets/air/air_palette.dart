@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../../services/air_service.dart';
 import '../../services/air_sync_service.dart';
 import '../../theme.dart';
+import 'air_panels.dart';
 import 'air_task_status.dart';
 
 /// ⌘K —— 目录和任务一起搜（Web `public/air.js` 的 `#palette`）。
@@ -45,6 +46,8 @@ class AirPaletteItem {
     required this.title,
     required this.detail,
     this.taskId = '',
+    this.scheduled = false,
+    this.scheduleEnabled = true,
   });
 
   final AirPaletteKind kind;
@@ -54,6 +57,8 @@ class AirPaletteItem {
 
   /// 只有 [AirPaletteKind.task] 有。
   final String taskId;
+  final bool scheduled;
+  final bool scheduleEnabled;
 
   String get kindLabel => kind == AirPaletteKind.task ? '任务' : '目录';
 }
@@ -98,6 +103,8 @@ List<AirPaletteItem> airPaletteCandidates(
         taskId: task.id,
         title: title,
         detail: '${nameOf(task.dirId)} · ${airTaskSpec(task).label}',
+        scheduled: task.scheduled,
+        scheduleEnabled: task.scheduleEnabled,
       ),
     );
     if (tasks.length >= (needle.isEmpty ? 6 : 8)) break;
@@ -322,10 +329,11 @@ class _ItemRow extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text(
-                        item.title,
+                      AirTaskTitleText(
+                        title: item.title,
+                        scheduled: task && item.scheduled,
+                        scheduleEnabled: item.scheduleEnabled,
                         maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
                           color: AppColors.text,
                           fontSize: 14,

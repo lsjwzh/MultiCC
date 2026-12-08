@@ -114,12 +114,21 @@
     return history;
   }
 
+  function scheduleTitleNode(tag, raw, enabled) {
+    const el = node(tag);
+    const icon = node('span', '⏰', `task-schedule-icon${enabled === false ? ' is-paused' : ''}`);
+    icon.setAttribute('aria-hidden', 'true');
+    const clean = String(raw || '').replace(/^⏰\uFE0F?\s*/, '');
+    el.append(icon, document.createTextNode(clean || String(raw || '')));
+    return el;
+  }
+
   function card(task) {
     const script = isScript(task);
     const article = node('article', null, `schedule-card ${script ? 'script' : ''}`.trim());
     const head = node('header', null, 'schedule-card-head');
     const title = node('div');
-    title.append(node('span', script ? 'SCRIPT' : 'SCHEDULE', 'eyebrow'), node('h3', task.name));
+    title.append(node('span', script ? 'SCRIPT' : 'SCHEDULE', 'eyebrow'), scheduleTitleNode('h3', task.name, task.enabled));
     head.append(title, node('span', task.enabled ? t('airScheduleEnabled') : t('airScheduleDisabled'), `schedule-badge ${task.enabled ? 'enabled' : ''}`));
 
     const timing = node('div', null, 'schedule-timing');
@@ -134,7 +143,7 @@
       middle.type = 'button';
       middle.disabled = !task.taskId;
       const fixedCopy = node('span');
-      fixedCopy.append(node('small', t('airScheduleFixedTask')), node('strong', task.taskTitle || task.name),
+      fixedCopy.append(node('small', t('airScheduleFixedTask')), scheduleTitleNode('strong', task.taskTitle || task.name, task.enabled),
         node('small', task.taskBindingError || (task.taskId ? `${task.taskId} · ${scheduleRuntime(task)}` : t('airScheduleBinding'))));
       middle.append(node('span', task.taskBindingError ? '!' : '↗', 'schedule-task-mark'), fixedCopy);
       if (task.taskId) middle.onclick = () => ctx.navigate?.(task.dirId, task.taskId);

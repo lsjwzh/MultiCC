@@ -6,6 +6,7 @@ import '../services/session_service.dart';
 import '../services/settings_service.dart';
 import '../theme.dart';
 import '../utils/cli_display.dart';
+import '../widgets/air/air_panels.dart';
 import '../widgets/cron_run_history.dart';
 import '../widgets/hook_list_view.dart';
 
@@ -273,8 +274,11 @@ class _CronCard extends StatelessWidget {
           Row(
             children: [
               Expanded(
-                child: Text(
-                  task.name,
+                child: AirTaskTitleText(
+                  title: task.name,
+                  scheduled: true,
+                  scheduleEnabled: task.enabled,
+                  maxLines: 1,
                   style: TextStyle(
                     color: task.enabled
                         ? AppColors.textBright
@@ -282,7 +286,6 @@ class _CronCard extends StatelessWidget {
                     fontWeight: FontWeight.w700,
                     fontSize: 15,
                   ),
-                  overflow: TextOverflow.ellipsis,
                 ),
               ),
               Switch(value: task.enabled, onChanged: (_) => onToggle()),

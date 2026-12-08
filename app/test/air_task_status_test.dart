@@ -73,6 +73,67 @@ void main() {
     expect(find.textContaining('默认线路'), findsNothing);
   });
 
+  testWidgets('定时任务行在标题前显示闹钟图标，并自动去掉重复的前导 ⏰', (tester) async {
+    final legacyCron = AirTask.fromJson({
+      'id': 'cron-legacy',
+      'dirId': 'd1',
+      'title': '每日投放数据',
+      'status': 'active',
+      'recordType': '',
+      'updatedAt': 0,
+      'readOnly': false,
+      'scheduled': true,
+      'scheduleEnabled': true,
+      'cronJobId': 'cron_1',
+    });
+    final prefixedCron = AirTask.fromJson({
+      'id': 'cron-prefixed',
+      'dirId': 'd1',
+      'title': '⏰ 盘中监控',
+      'status': 'active',
+      'recordType': '',
+      'updatedAt': 0,
+      'readOnly': false,
+      'scheduled': true,
+      'scheduleEnabled': false,
+      'cronJobId': 'cron_2',
+    });
+    final normal = AirTask.fromJson({
+      'id': 'normal',
+      'dirId': 'd1',
+      'title': '普通任务',
+      'status': 'active',
+      'recordType': '',
+      'updatedAt': 0,
+      'readOnly': false,
+    });
+    expect(legacyCron.scheduled, isTrue);
+    expect(legacyCron.scheduleEnabled, isTrue);
+    expect(legacyCron.cronJobId, 'cron_1');
+    expect(prefixedCron.scheduled, isTrue);
+    expect(prefixedCron.scheduleEnabled, isFalse);
+    expect(normal.scheduled, isFalse);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Column(
+            children: [
+              AirTaskTile(task: legacyCron, onTap: () {}),
+              AirTaskTile(task: prefixedCron, onTap: () {}),
+              AirTaskTile(task: normal, onTap: () {}),
+            ],
+          ),
+        ),
+      ),
+    );
+    expect(find.byIcon(Icons.alarm_rounded), findsNWidgets(2));
+    expect(find.textContaining('每日投放数据'), findsOneWidget);
+    expect(find.textContaining('盘中监控'), findsOneWidget);
+    expect(find.textContaining('⏰'), findsNothing);
+    expect(find.text('普通任务'), findsOneWidget);
+  });
+
   testWidgets('任务行未显式传 timeAt 时默认展示 lastMessageAt，缺失再回退 updatedAt', (tester) async {
     final now = DateTime.now().millisecondsSinceEpoch;
     final recentMessageAt = now - const Duration(minutes: 2).inMilliseconds;

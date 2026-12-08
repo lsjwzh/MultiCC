@@ -138,6 +138,7 @@ pub(super) struct Version {
     store_epoch: Value,
     orchestration_revision: u64,
     history: HistoryVersion,
+    schedules: Option<(u64, i64)>,
     pub records: (Vec<Value>, Vec<Value>),
     pub lists: AirLists,
 }
@@ -171,6 +172,10 @@ impl Version {
         // The owner supplies the snapshot, so no file read can hide those changes.
         let records = shared::records(app)?;
         let history = HistoryVersion::capture(&app.data_root, &records.0);
+        let schedules = chat_history_index_db::path_stamp(&crate::app::cron_list::store_path(
+            &app.data_root,
+            &app.package_root,
+        ));
         let lists = AirLists::load(&app.data_root)?;
         Ok(Some(Self {
             board,
@@ -178,6 +183,7 @@ impl Version {
             store_epoch,
             orchestration_revision,
             history,
+            schedules,
             records,
             lists,
         }))

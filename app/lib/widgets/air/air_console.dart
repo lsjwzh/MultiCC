@@ -1529,10 +1529,11 @@ class _StreamTaskRow extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Text(
-                      task.title,
+                    AirTaskTitleText(
+                      title: task.title,
+                      scheduled: task.scheduled,
+                      scheduleEnabled: task.scheduleEnabled,
                       maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
                         color: AppColors.text,
                         fontSize: 13,
