@@ -201,12 +201,16 @@ def _apk_download(ctx, port, payload):
                 and info.get("versionCode") == 97401 and info.get("downloadUrl") == "/multicc.apk"
                 and info.get("size") == len(payload), "本地 APK 信息读取发布文件和版本清单")
     response = ctx.http("GET", "/multicc.apk", port=port)
-    ctx.require(response.status == 200 and response.content == payload, "APK 下载返回完整文件字节")
+    resp_headers = {name.lower(): value for name, value in response.headers.items()}
+    ctx.require(response.status == 200 and response.content == payload
+                and resp_headers.get("accept-ranges") == "none",
+                "APK 下载返回完整文件字节并声明 Accept-Ranges: none")
     partial = ctx.http("GET", "/multicc.apk", port=port, headers={"Range": "bytes=2-8"})
     headers = {name.lower(): value for name, value in partial.headers.items()}
-    ctx.require(partial.status == 206 and partial.content == payload[2:9]
-                and headers.get("content-range") == f"bytes 2-8/{len(payload)}",
-                "APK Range 下载返回精确切片及 Content-Range")
+    ctx.require(partial.status == 200 and partial.content == payload
+                and headers.get("accept-ranges") == "none"
+                and "content-range" not in headers,
+                "APK 忽略 Range 请求头，强制单流返回完整文件")
 
 
 def _incomplete_archive():

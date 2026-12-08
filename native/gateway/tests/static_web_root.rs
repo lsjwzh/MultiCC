@@ -378,7 +378,15 @@ fn the_release_binaries_keep_the_set_headers_hook() {
     );
     assert_eq!(apk.header("pragma"), Some("no-cache"));
     assert_eq!(apk.header("expires"), Some("0"));
-    assert_eq!(apk.header("accept-ranges"), Some("bytes"));
+    assert_eq!(apk.header("accept-ranges"), Some("none"));
+
+    for range in ["bytes=0-2", "bytes=999-"] {
+        let ranged_apk = gateway.exchange("GET", "/multicc.apk", &[("Range", range)]);
+        assert_eq!(ranged_apk.status, 200, "Range {range}\n{}", gateway.log());
+        assert_eq!(ranged_apk.body, "APKAPK");
+        assert_eq!(ranged_apk.header("accept-ranges"), Some("none"));
+        assert_eq!(ranged_apk.header("content-range"), None);
+    }
 
     let ipa = gateway.get("/multicc-ios.ipa");
     assert_eq!(ipa.status, 200);
@@ -387,6 +395,7 @@ fn the_release_binaries_keep_the_set_headers_hook() {
         ipa.header("content-disposition"),
         Some("attachment; filename=\"multicc-ios.ipa\"")
     );
+    assert_eq!(ipa.header("accept-ranges"), Some("bytes"));
 }
 
 // ── Anonymous (external) admission ─────────────────────────────────────────
@@ -406,6 +415,16 @@ fn an_external_anonymous_client_can_fetch_the_release_binaries() {
         let head = gateway.exchange("HEAD", path, &external);
         assert_eq!(head.status, 200, "HEAD {path}\n{}", gateway.log());
     }
+    let ranged_apk = gateway.exchange(
+        "GET",
+        "/multicc.apk",
+        &[("X-Forwarded-For", EXTERNAL_IP), ("Range", "bytes=0-2")],
+    );
+    assert_eq!(ranged_apk.status, 200);
+    assert_eq!(ranged_apk.body, "APKAPK");
+    assert_eq!(ranged_apk.header("accept-ranges"), Some("none"));
+    assert_eq!(ranged_apk.header("content-range"), None);
+
     let ranged = gateway.exchange(
         "GET",
         "/multicc-ios.ipa",
