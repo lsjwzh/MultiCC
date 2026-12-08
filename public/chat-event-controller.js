@@ -249,6 +249,16 @@
     // The "Jev is judging…" line of the message being admitted; the turn's
     // selected route rewrites it in place into the verdict.
     let autoRouteNoteEl = null;
+    // Transient `writer_stop_unverified` notice: deduped in place and removed
+    // automatically once background self-heal settles (`stream_end`) or a new
+    // turn starts streaming.
+    let writerFenceErrorEl = null;
+    function clearWriterFenceError() {
+      if (!writerFenceErrorEl) return;
+      const el = writerFenceErrorEl;
+      writerFenceErrorEl = null;
+      el.remove?.();
+    }
     // Every label this controller paints is chrome, so it goes through the
     // page's t() (i18n.js). The host owns the page; a Node caller without one
     // gets the key back, which is what the unit tests assert against.
@@ -273,8 +283,8 @@
       state.activeProviderRoute = null;
       state.providerRouteHighWater = null;
     }
-    function beginGeneration() { generation += 1; resetProviderRouteGate(); return generation; }
-    function invalidateGeneration() { generation += 1; resetProviderRouteGate(); return generation; }
+    function beginGeneration() { generation += 1; writerFenceErrorEl = null; resetProviderRouteGate(); return generation; }
+    function invalidateGeneration() { generation += 1; writerFenceErrorEl = null; resetProviderRouteGate(); return generation; }
     // Dead-socket defense: a user_input_resolved broadcast sent while we were
     // disconnected is lost, so drop the stale card — the server's connect-time
     // replay re-delivers the authoritative state (required or resolved).
@@ -776,7 +786,10 @@
           }
           host.loadSessionModel?.();
           break;
-        case 'stream_event': handleStreamEvent(message.event, expectedGeneration); break;
+        case 'stream_event':
+          clearWriterFenceError();
+          handleStreamEvent(message.event, expectedGeneration);
+          break;
         case 'assistant':
           applyAssistantProviderModel(message);
           finalizeAssistantMsg(message.message);
@@ -789,7 +802,10 @@
           if (message.tool_use_result || message.message?.content) handleToolResult(message);
           break;
         case 'held_query_boundary': handleHeldQueryBoundary(message); break;
-        case 'result': handleResult(message); break;
+        case 'result':
+          clearWriterFenceError();
+          handleResult(message);
+          break;
         case 'provider_token_stats':
           if (message.windows) { state.providerTokenWindows = message.windows; host.updateContextBar?.(); }
           break;
@@ -1051,6 +1067,7 @@
           break;
         }
         case 'stream_start':
+          clearWriterFenceError();
           // Server-broadcast turn begin (all CLIs; adapter CLIs like opencode
           // have no native message_start, so without this their isStreaming
           // stayed false all turn and isStreaming-gated guards misfired).
@@ -1068,6 +1085,7 @@
           host.updateUI?.();
           break;
         case 'stream_end':
+          clearWriterFenceError();
           if (state.isStreaming) {
             state.isStreaming = false;
             finishStreaming();
@@ -1129,12 +1147,25 @@
           // A refusal that carries its own reason is shown as prose: the bare
           // code tells the person waiting to send nothing they can act on.
           {
-            const errorLine = host.addSystemMsg?.(`Error: ${message.error === 'task_switching'
+            const isWriterFence = message.code === 'writer_stop_unverified';
+            if (isWriterFence) clearWriterFenceError();
+            const rawError = message.error === 'task_switching'
               ? host.translate?.('taskSwitchingRefused') || message.error
-              : (message.error || 'Unknown chat error')}`);
+              : (message.error || 'Unknown chat error');
+            const localizedFence = isWriterFence && typeof host.translate === 'function'
+              ? host.translate('writerStopUnverifiedNotice', { detail: rawError })
+              : '';
+            const lineText = isWriterFence && localizedFence && localizedFence !== 'writerStopUnverifiedNotice'
+              ? localizedFence
+              : `Error: ${rawError}`;
+            const errorLine = host.addSystemMsg?.(lineText);
             // Same key as the persisted history record (src/chat/error-persistence.js),
             // so a replay adopts this line instead of drawing the error twice.
             if (errorLine?.dataset && message.errorClientMsgId) errorLine.dataset.clientMsgId = message.errorClientMsgId;
+            if (isWriterFence) {
+              if (errorLine?.dataset) errorLine.dataset.writerFence = '1';
+              writerFenceErrorEl = errorLine || null;
+            }
             host.offerDoctor?.(errorLine);
           }
           state.isStreaming = false;
