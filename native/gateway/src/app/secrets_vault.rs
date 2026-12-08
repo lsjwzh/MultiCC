@@ -19,14 +19,10 @@ use multicc_core::{
     },
     vault_store::{AuditContext, FileVault, Upsert, VaultError},
 };
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::app::express::{self, RequestCtx};
 use crate::app::{App, Route};
-use crate::host_port;
-
-/// The host port the Node child serves (the vault shim).
-const HOST_PATH: &str = "/api/__host/secrets-vault";
 
 /// `NAME_RULE` in src/secrets-vault.js: the one 400 message a bad new name
 /// gets, on create and on rename.
@@ -156,16 +152,6 @@ fn value_error(ctx: &RequestCtx) -> Response<Body> {
     )
 }
 
-async fn host(host_port_num: u16, payload: Value) -> Option<Value> {
-    host_port::call(host_port_num, HOST_PATH, &payload)
-        .await
-        .ok()
-}
-
-fn host_ok(answer: &Value) -> bool {
-    answer.get("ok") == Some(&Value::Bool(true))
-}
-
 const HTTP_AUDIT: AuditContext<'static> = AuditContext {
     source: "http",
     session_id: None,
@@ -247,35 +233,14 @@ fn lookup_name(ctx: &RequestCtx) -> Option<String> {
     is_legacy_name(&name).then_some(name)
 }
 
-/// `GET|HEAD /api/secrets`: the metadata-only projection, already sorted by
-/// the store, re-emitted as received.
-pub async fn list(app: &App, ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
-    if !app.node_enabled {
-        return native(app, ctx, |vault| Ok((200, vault.list(HTTP_AUDIT)?))).await;
-    }
-    let _serialized = app.secrets_vault.lock().await;
-    let Some(answer) = host(host_port_num, json!({ "op": "list" })).await else {
-        return unavailable(ctx);
-    };
-    if !host_ok(&answer) {
-        return unavailable(ctx);
-    }
-    let entries = match answer.get("entries") {
-        Some(value @ Value::Array(_)) => value.clone(),
-        _ => Value::Array(Vec::new()),
-    };
-    express::json(ctx, 200, &entries, &[])
+/// `GET|HEAD /api/secrets`: the metadata-only projection, sorted by the store.
+pub async fn list(app: &App, ctx: &RequestCtx) -> Response<Body> {
+    native(app, ctx, |vault| Ok((200, vault.list(HTTP_AUDIT)?))).await
 }
 
 /// `POST /api/secrets`: 201 when the name is new, 200 when it updated an
-/// existing entry. Everything the retired handler validated is validated here
-/// before the host is called.
-pub async fn create(
-    app: &App,
-    ctx: &RequestCtx,
-    body: &Value,
-    host_port_num: u16,
-) -> Response<Body> {
+/// existing entry.
+pub async fn create(app: &App, ctx: &RequestCtx, body: &Value) -> Response<Body> {
     // `req.body || {}`: a JSON array or scalar body has no fields either.
     let object = body.as_object();
     let name = match object.and_then(|object| object.get("name")) {
@@ -297,71 +262,34 @@ pub async fn create(
         Some(Value::String(text)) if text == "agent" => "agent",
         _ => "user",
     };
-    if !app.node_enabled {
-        let value = JsString::from(value.as_str());
-        let description = body["description"].as_str().map(JsString::from);
-        let session = body.get("sessionId").filter(|id| js::serde::truthy(id));
-        let updated_by = session.map(|id| JsString::from(js::serde::js_string(id)));
-        let session_id = session.and_then(Value::as_str).map(str::to_owned);
-        return native(app, ctx, move |vault| {
-            let audit = AuditContext {
-                session_id: session_id.as_deref(),
-                ..HTTP_AUDIT
-            };
-            let (entry, created) = vault.upsert(
-                audit,
-                Upsert {
-                    name: &name,
-                    value: &value,
-                    description: description.as_ref(),
-                    source,
-                    updated_by: updated_by.as_ref(),
-                },
-            )?;
-            Ok((if created { 201 } else { 200 }, entry_answer(entry)))
-        })
-        .await;
-    }
-    let _serialized = app.secrets_vault.lock().await;
-    let mut payload = Map::new();
-    payload.insert("op".to_string(), Value::String("upsert".to_string()));
-    payload.insert("name".to_string(), Value::String(name));
-    payload.insert("value".to_string(), Value::String(value.clone()));
-    payload.insert("source".to_string(), Value::String(source.to_string()));
-    // Passed through only when the body field was a string / present; the host
-    // applies trim, the description cut, and keep-existing for a missing one.
-    if let Some(description) = object
-        .and_then(|object| object.get("description"))
-        .filter(|value| value.is_string())
-    {
-        payload.insert("description".to_string(), description.clone());
-    }
-    if let Some(session) = object.and_then(|object| object.get("sessionId")) {
-        payload.insert("sessionId".to_string(), session.clone());
-    }
-    let Some(answer) = host(host_port_num, Value::Object(payload)).await else {
-        return unavailable(ctx);
-    };
-    if !host_ok(&answer) {
-        return match answer.get("reason").and_then(Value::as_str) {
-            Some("full") => express::json(ctx, 409, &json!({ "error": "vault is full" }), &[]),
-            _ => unavailable(ctx),
+    let value = JsString::from(value.as_str());
+    let description = body["description"].as_str().map(JsString::from);
+    let session = body.get("sessionId").filter(|id| js::serde::truthy(id));
+    let updated_by = session.map(|id| JsString::from(js::serde::js_string(id)));
+    let session_id = session.and_then(Value::as_str).map(str::to_owned);
+    native(app, ctx, move |vault| {
+        let audit = AuditContext {
+            session_id: session_id.as_deref(),
+            ..HTTP_AUDIT
         };
-    }
-    let created = answer.get("created").and_then(Value::as_bool) == Some(true);
-    let entry = answer.get("entry").cloned().unwrap_or(Value::Null);
-    let status = if created { 201 } else { 200 };
-    express::json(ctx, status, &json!({ "ok": true, "entry": entry }), &[])
+        let (entry, created) = vault.upsert(
+            audit,
+            Upsert {
+                name: &name,
+                value: &value,
+                description: description.as_ref(),
+                source,
+                updated_by: updated_by.as_ref(),
+            },
+        )?;
+        Ok((if created { 201 } else { 200 }, entry_answer(entry)))
+    })
+    .await
 }
 
 /// `POST /api/secrets/:name/rename`: the old name only has to exist (legacy
 /// names included), the new one has to be a legal env var identifier.
-pub async fn rename(
-    app: &App,
-    ctx: &RequestCtx,
-    body: &Value,
-    host_port_num: u16,
-) -> Response<Body> {
+pub async fn rename(app: &App, ctx: &RequestCtx, body: &Value) -> Response<Body> {
     let Some(name) = lookup_name(ctx) else {
         return not_found(ctx);
     };
@@ -372,101 +300,43 @@ pub async fn rename(
     if !is_name(&to) {
         return express::json(ctx, 400, &json!({ "error": NAME_RULE }), &[]);
     }
-    if !app.node_enabled {
-        return native(app, ctx, move |vault| {
-            let entry = vault.rename(HTTP_AUDIT, &name, &to)?;
-            Ok((200, entry_answer(entry)))
-        })
-        .await;
-    }
-    let _serialized = app.secrets_vault.lock().await;
-    let Some(answer) = host(
-        host_port_num,
-        json!({ "op": "rename", "name": name, "to": to }),
-    )
+    native(app, ctx, move |vault| {
+        let entry = vault.rename(HTTP_AUDIT, &name, &to)?;
+        Ok((200, entry_answer(entry)))
+    })
     .await
-    else {
-        return unavailable(ctx);
-    };
-    if host_ok(&answer) {
-        let entry = answer.get("entry").cloned().unwrap_or(Value::Null);
-        return express::json(ctx, 200, &json!({ "ok": true, "entry": entry }), &[]);
-    }
-    match answer.get("reason").and_then(Value::as_str) {
-        Some("missing") => not_found(ctx),
-        Some("exists") => express::json(
-            ctx,
-            409,
-            &json!({ "error": "target name already exists" }),
-            &[],
-        ),
-        _ => unavailable(ctx),
-    }
 }
 
 /// `DELETE /api/secrets/:name`.
-pub async fn remove(app: &App, ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
+pub async fn remove(app: &App, ctx: &RequestCtx) -> Response<Body> {
     let Some(name) = lookup_name(ctx) else {
         return not_found(ctx);
     };
-    if !app.node_enabled {
-        return native(app, ctx, move |vault| {
-            vault.remove(HTTP_AUDIT, &name)?;
-            Ok((200, V::object(vec![("ok", V::Bool(true))])))
-        })
-        .await;
-    }
-    let _serialized = app.secrets_vault.lock().await;
-    let Some(answer) = host(host_port_num, json!({ "op": "remove", "name": name })).await else {
-        return unavailable(ctx);
-    };
-    if host_ok(&answer) {
-        return express::json(ctx, 200, &json!({ "ok": true }), &[]);
-    }
-    if answer.get("reason").and_then(Value::as_str) == Some("missing") {
-        return not_found(ctx);
-    }
-    unavailable(ctx)
+    native(app, ctx, move |vault| {
+        vault.remove(HTTP_AUDIT, &name)?;
+        Ok((200, V::object(vec![("ok", V::Bool(true))])))
+    })
+    .await
 }
 
 /// `GET|HEAD /api/secrets/:name/value`: the panel's reveal action. The value
-/// is re-emitted from the host answer and never logged or put in an error.
-pub async fn reveal(app: &App, ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
+/// is never logged or placed in an error.
+pub async fn reveal(app: &App, ctx: &RequestCtx) -> Response<Body> {
     let Some(name) = lookup_name(ctx) else {
         return not_found(ctx);
     };
-    if !app.node_enabled {
-        return native(app, ctx, move |vault| {
-            let value = vault.reveal(HTTP_AUDIT, &name)?;
-            Ok((
-                200,
-                V::object(vec![
-                    ("ok", V::Bool(true)),
-                    ("name", V::from(name)),
-                    ("value", V::String(value)),
-                ]),
-            ))
-        })
-        .await;
-    }
-    let _serialized = app.secrets_vault.lock().await;
-    let Some(answer) = host(host_port_num, json!({ "op": "reveal", "name": name })).await else {
-        return unavailable(ctx);
-    };
-    if !host_ok(&answer) {
-        if answer.get("reason").and_then(Value::as_str) == Some("missing") {
-            return not_found(ctx);
-        }
-        return unavailable(ctx);
-    }
-    let name = answer.get("name").cloned().unwrap_or(Value::Null);
-    let value = answer.get("value").cloned().unwrap_or(Value::Null);
-    express::json(
-        ctx,
-        200,
-        &json!({ "ok": true, "name": name, "value": value }),
-        &[],
-    )
+    native(app, ctx, move |vault| {
+        let value = vault.reveal(HTTP_AUDIT, &name)?;
+        Ok((
+            200,
+            V::object(vec![
+                ("ok", V::Bool(true)),
+                ("name", V::from(name)),
+                ("value", V::String(value)),
+            ]),
+        ))
+    })
+    .await
 }
 
 #[cfg(test)]

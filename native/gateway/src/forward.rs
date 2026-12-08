@@ -303,25 +303,17 @@ async fn dispatch(
         && is_websocket_upgrade(request.headers())
     {
         let (peer, _local) = upstream.addresses();
-        let host_port = upstream.state.port.load(Ordering::SeqCst);
-        if app.node_enabled && (upstream.node_absent() || host_port == 0) {
-            return forward(upstream, request, None).await;
-        }
         let router_mcp = crate::cli_relay_bridge::RouterMcpSpec::resolve(
             &app.package_root,
             app.node_bin.as_deref(),
         );
-        return crate::ws_agy_relay::handle_ws(&app, peer, host_port, router_mcp, request).await;
+        return crate::ws_agy_relay::handle_ws(&app, peer, router_mcp, request).await;
     }
     // Claude Code CLI 级借道 WebSocket 入口：`/claude-proxy/<providerId>/remote/cli-turn`。
     if crate::ws_claude_relay::claims_ws(request.uri().path())
         && is_websocket_upgrade(request.headers())
     {
         let (peer, local) = upstream.addresses();
-        let host_port = upstream.state.port.load(Ordering::SeqCst);
-        if app.node_enabled && (upstream.node_absent() || host_port == 0) {
-            return forward(upstream, request, None).await;
-        }
         let public_port = if local.port() != 0 {
             local.port()
         } else {
@@ -331,25 +323,14 @@ async fn dispatch(
             &app.package_root,
             app.node_bin.as_deref(),
         );
-        return crate::ws_claude_relay::handle_ws(
-            &app,
-            peer,
-            host_port,
-            public_port,
-            router_mcp,
-            request,
-        )
-        .await;
+        return crate::ws_claude_relay::handle_ws(&app, peer, public_port, router_mcp, request)
+            .await;
     }
     // Codex CLI 级借道 WebSocket 入口：`/codex-proxy/<providerId>/cli-turn`。
     if crate::ws_codex_relay::claims_ws(request.uri().path())
         && is_websocket_upgrade(request.headers())
     {
         let (peer, local) = upstream.addresses();
-        let host_port = upstream.state.port.load(Ordering::SeqCst);
-        if app.node_enabled && (upstream.node_absent() || host_port == 0) {
-            return forward(upstream, request, None).await;
-        }
         let public_port = if local.port() != 0 {
             local.port()
         } else {
@@ -359,15 +340,8 @@ async fn dispatch(
             &app.package_root,
             app.node_bin.as_deref(),
         );
-        return crate::ws_codex_relay::handle_ws(
-            &app,
-            peer,
-            host_port,
-            public_port,
-            router_mcp,
-            request,
-        )
-        .await;
+        return crate::ws_codex_relay::handle_ws(&app, peer, public_port, router_mcp, request)
+            .await;
     }
     // `/ws/remote-screen`: the exact path the retired `remote-screen-rust.js`
     // attached to. Like the machines bridge, only a real upgrade is claimed; a
@@ -530,7 +504,7 @@ async fn dispatch(
             .await;
         }
     }
-    if !app.node_enabled && crate::app::provider_relay::claims_inference(request.uri().path()) {
+    if crate::app::provider_relay::claims_inference(request.uri().path()) {
         let (peer, _) = upstream.addresses();
         return crate::app::provider_relay::handle_inference(app, request, peer).await;
     }

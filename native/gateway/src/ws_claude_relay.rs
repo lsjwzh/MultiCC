@@ -45,7 +45,6 @@ pub const CLAUDE_RELAY_BUILTIN_TOOLS: &str =
     "WebSearch,WebFetch,Agent,TodoWrite,TaskCreate,TaskUpdate,TaskList,TaskGet";
 use crate::app::express::{self, RequestCtx};
 use crate::app::{provider_relay, App};
-use crate::host_port;
 
 const CLAUDE_ALT_TRANSPORT_KEYS: &[&str] = &[
     "CLAUDE_CODE_USE_BEDROCK",
@@ -115,48 +114,16 @@ fn isolated_claude_config_dir(provider_id: &str) -> PathBuf {
         .join(hex)
 }
 
-async fn lookup_host_claude_provider(
-    host_port_num: u16,
-    provider_id: &str,
-) -> Result<Option<String>, String> {
-    let answer = host_port::call(
-        host_port_num,
-        "/api/__host/providers",
-        &json!({ "op": "relayShareFacts", "appType": "claude", "id": provider_id }),
-    )
-    .await
-    .map_err(|_| "Host provider 运行时不可用".to_string())?;
-    let Some(provider) = answer.get("provider").filter(|v| v.is_object()) else {
-        return Ok(None);
-    };
-    let name = provider
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(provider_id)
-        .to_string();
-    Ok(Some(name))
-}
-
 /// `GET /claude-proxy/<providerId>/remote/cli-ping`
-pub async fn handle_ping(
-    app: &Arc<App>,
-    ctx: &RequestCtx,
-    peer: &str,
-    host_port_num: u16,
-) -> Response<Body> {
+pub async fn handle_ping(app: &Arc<App>, ctx: &RequestCtx, peer: &str) -> Response<Body> {
     let Some(provider_id) = parse_cli_ping_provider_id(&ctx.path) else {
         return express::error(ctx, 404, "not found");
     };
-    let headers = match provider_relay::admission_for_app(app, ctx, peer, host_port_num).await {
+    let headers = match provider_relay::admission_for_app(app, ctx, peer).await {
         Ok(h) => h,
         Err(refusal) => return *refusal,
     };
-    let lookup = if app.node_enabled {
-        lookup_host_claude_provider(host_port_num, &provider_id).await
-    } else {
-        provider_relay::provider_name(app, "claude", &provider_id).await
-    };
+    let lookup = provider_relay::provider_name(app, "claude", &provider_id).await;
     let provider_name = match lookup {
         Ok(Some(name)) => name,
         Ok(None) => {
@@ -215,7 +182,6 @@ pub async fn handle_ping(
 pub async fn handle_ws(
     app: &Arc<App>,
     peer: SocketAddr,
-    host_port_num: u16,
     public_port: u16,
     router_mcp: Option<RouterMcpSpec>,
     request: Request<Body>,
@@ -230,18 +196,11 @@ pub async fn handle_ws(
 
     let (parts, body) = request.into_parts();
     let ctx = RequestCtx::new(&parts);
-    let headers =
-        match provider_relay::admission_for_app(app, &ctx, &peer.ip().to_string(), host_port_num)
-            .await
-        {
-            Ok(headers) => headers,
-            Err(refusal) => return *refusal,
-        };
-    let lookup = if app.node_enabled {
-        lookup_host_claude_provider(host_port_num, &provider_id).await
-    } else {
-        provider_relay::provider_name(app, "claude", &provider_id).await
+    let headers = match provider_relay::admission_for_app(app, &ctx, &peer.ip().to_string()).await {
+        Ok(headers) => headers,
+        Err(refusal) => return *refusal,
     };
+    let lookup = provider_relay::provider_name(app, "claude", &provider_id).await;
     match lookup {
         Ok(Some(_)) => {}
         Ok(None) => {

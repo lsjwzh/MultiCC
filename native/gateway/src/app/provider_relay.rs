@@ -15,9 +15,7 @@ use sha2::{Digest, Sha256};
 
 use super::App;
 use crate::app::express::{self, RequestCtx};
-use crate::host_port;
 
-const HOST_PATH: &str = "/api/__host/provider-relay";
 const NO_STORE: &[(&str, &str)] = &[("Cache-Control", "no-store")];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -163,11 +161,7 @@ pub(crate) async fn admission_for_app(
     app: &App,
     ctx: &RequestCtx,
     peer: &str,
-    host: u16,
 ) -> Result<Vec<(String, String)>, Box<Response<Body>>> {
-    if app.node_enabled {
-        return admission(ctx, peer, host).await;
-    }
     if !app.auth.has_local() {
         return Err(Box::new(super::auth_runtime_unavailable()));
     }
@@ -195,83 +189,6 @@ pub(crate) async fn provider_name(
     .map_err(|error| error.to_string())?
 }
 
-/// Invoke the existing Rust HTTP admission owner with the original peer and
-/// headers, never the loopback host-port identity. The bridge preserves relay
-/// revocation/accounting, machine/fleet grants, bootstrap cookies and metrics.
-/// Both model and quota relay routes must call this before their handlers.
-pub async fn admission(
-    ctx: &RequestCtx,
-    peer: &str,
-    host: u16,
-) -> Result<Vec<(String, String)>, Box<Response<Body>>> {
-    let headers: Map<String, Value> = ctx
-        .headers
-        .names()
-        .map(|name| {
-            (
-                name.to_string(),
-                Value::String(ctx.headers.get(name).unwrap_or_default().to_string()),
-            )
-        })
-        .collect();
-    let answer = host_port::call(
-        host,
-        HOST_PATH,
-        &json!({
-            "op": "admission",
-            "request": {
-                "method": ctx.method.as_str(), "path": ctx.path,
-                "originalUrl": ctx.original_url, "peer": peer,
-                "headers": headers, "id": ctx.ids.0, "correlationId": ctx.ids.1,
-            },
-        }),
-    )
-    .await
-    .map_err(|_| {
-        Box::new(express::error(
-            ctx,
-            503,
-            "authentication runtime unavailable",
-        ))
-    })?;
-    let headers: Vec<(String, String)> = answer
-        .get("headers")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_string())))
-        .collect();
-    if answer.get("allowed") == Some(&Value::Bool(true)) {
-        return Ok(headers);
-    }
-    let refs: Vec<(&str, &str)> = headers
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect();
-    if let Some(location) = answer.get("location").and_then(Value::as_str) {
-        let mut response = express::redirect(ctx, location);
-        append_headers(&mut response, &headers);
-        return Err(Box::new(response));
-    }
-    let Some(status) = answer
-        .get("status")
-        .and_then(Value::as_u64)
-        .filter(|status| (400..=599).contains(status))
-    else {
-        return Err(Box::new(express::error(
-            ctx,
-            503,
-            "authentication runtime unavailable",
-        )));
-    };
-    Err(Box::new(express::json(
-        ctx,
-        status as u16,
-        answer.get("body").unwrap_or(&Value::Null),
-        &refs,
-    )))
-}
-
 pub fn append_headers(response: &mut Response<Body>, headers: &[(String, String)]) {
     for (name, value) in headers {
         if let (Ok(name), Ok(value)) = (
@@ -294,35 +211,6 @@ fn should_refresh(app_type: &str, method: &Method, url: &str) -> bool {
     app_type == "codex"
         && *method == Method::GET
         && matches!(query_value(url, "refresh"), QueryValue::Text(value) if value == "1" || value.eq_ignore_ascii_case("true"))
-}
-
-pub async fn handle(route: Route, ctx: &RequestCtx, host: u16) -> Response<Body> {
-    if route == Route::Options {
-        return super::options(ctx, "GET,HEAD");
-    }
-    let Some((app_type, raw_id)) = path_parts(&ctx.path) else {
-        return express::error(ctx, 404, "not found");
-    };
-    let Some(id) = super::download::decode_uri_component(raw_id) else {
-        return express::error(ctx, 400, "Failed to decode param");
-    };
-    let refresh = should_refresh(app_type, &ctx.method, &ctx.original_url);
-    let answer = host_port::call(
-        host,
-        HOST_PATH,
-        &json!({ "op": "catalogFacts", "appType": app_type, "id": id, "refresh": refresh }),
-    )
-    .await;
-    let Ok(facts) = answer else {
-        return express::json(
-            ctx,
-            500,
-            &json!({"ok": false, "reason": "catalog_unavailable"}),
-            NO_STORE,
-        );
-    };
-    let (status, body) = source_catalog(&facts, app_type, &id, super::now_ms());
-    express::json(ctx, status, &body, NO_STORE)
 }
 
 pub async fn handle_native(
@@ -1093,7 +981,7 @@ pub async fn handle_inference(
     let peer_str = peer.ip().to_string();
     let uses_relay_admission = matches!(lane, InferenceLane::ClaudeRemote | InferenceLane::Codex);
     let extra_headers = if uses_relay_admission {
-        match admission_for_app(&app, &ctx, &peer_str, 0).await {
+        match admission_for_app(&app, &ctx, &peer_str).await {
             Ok(headers) => headers,
             Err(refusal) => return *refusal,
         }

@@ -133,16 +133,11 @@ pub fn claims_models(path: &str) -> bool {
 ///
 /// 强制通过 `provider_relay::admission` 校验 `mcr1.` 凭据、撤销状态与单账号作用域；
 /// 仅在 Host 本地按账号独立缓存并注入账号绑定的专用出口（fail-closed），绝不泄露凭据或原始会话信息。
-pub async fn handle_models(
-    app: &App,
-    ctx: &RequestCtx,
-    peer: &str,
-    host_port: u16,
-) -> Response<Body> {
+pub async fn handle_models(app: &App, ctx: &RequestCtx, peer: &str) -> Response<Body> {
     let Some(account_id) = parse_models_account_id(&ctx.path) else {
         return express::error(ctx, 404, "not found");
     };
-    let headers = match provider_relay::admission_for_app(app, ctx, peer, host_port).await {
+    let headers = match provider_relay::admission_for_app(app, ctx, peer).await {
         Ok(h) => h,
         Err(refusal) => return *refusal,
     };
@@ -226,16 +221,11 @@ pub async fn handle_models(
 ///
 /// 强制通过 `provider_relay::admission` 校验 `mcr1.` 凭据、撤销状态与单账号作用域；
 /// 仅在 Host 本地按账号独立缓存并注入账号绑定的专用出口（fail-closed），绝不泄露凭据或原始 CLI 输出。
-pub async fn handle_quota(
-    app: &App,
-    ctx: &RequestCtx,
-    peer: &str,
-    host_port: u16,
-) -> Response<Body> {
+pub async fn handle_quota(app: &App, ctx: &RequestCtx, peer: &str) -> Response<Body> {
     let Some(account_id) = parse_quota_account_id(&ctx.path) else {
         return express::error(ctx, 404, "not found");
     };
-    let headers = match provider_relay::admission_for_app(app, ctx, peer, host_port).await {
+    let headers = match provider_relay::admission_for_app(app, ctx, peer).await {
         Ok(h) => h,
         Err(refusal) => return *refusal,
     };
@@ -286,16 +276,11 @@ pub async fn handle_quota(
 }
 
 /// `GET /agy-proxy/<16hex>/ping`：供借用方点击「测试连通」时探测分享码有效性与 Host 账号状态。
-pub async fn handle_ping(
-    app: &App,
-    ctx: &RequestCtx,
-    peer: &str,
-    host_port: u16,
-) -> Response<Body> {
+pub async fn handle_ping(app: &App, ctx: &RequestCtx, peer: &str) -> Response<Body> {
     let Some(account_id) = parse_ping_account_id(&ctx.path) else {
         return express::error(ctx, 404, "not found");
     };
-    let headers = match provider_relay::admission_for_app(app, ctx, peer, host_port).await {
+    let headers = match provider_relay::admission_for_app(app, ctx, peer).await {
         Ok(h) => h,
         Err(refusal) => return *refusal,
     };
@@ -338,7 +323,6 @@ pub async fn handle_ping(
 pub async fn handle_ws(
     app: &App,
     peer: SocketAddr,
-    host_port: u16,
     router_mcp: Option<RouterMcpSpec>,
     request: Request<Body>,
 ) -> Response<Body> {
@@ -353,12 +337,10 @@ pub async fn handle_ws(
     // 先做认证与作用域校验（拒绝时直接返回 HTTP 401/403，不升级 101）。
     let (parts, body) = request.into_parts();
     let ctx = RequestCtx::new(&parts);
-    let headers =
-        match provider_relay::admission_for_app(app, &ctx, &peer.ip().to_string(), host_port).await
-        {
-            Ok(headers) => headers,
-            Err(refusal) => return *refusal,
-        };
+    let headers = match provider_relay::admission_for_app(app, &ctx, &peer.ip().to_string()).await {
+        Ok(headers) => headers,
+        Err(refusal) => return *refusal,
+    };
     let Some(home) = home_dir() else {
         return express::json(
             &ctx,
