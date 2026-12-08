@@ -1347,7 +1347,7 @@ button.admin-stat:hover { transform: translateY(-1px); }
 .air-provider-ref-group header small { color: #7c8d9f; font-size: 10px; }
 .air-provider-ref-group ul { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 5px; max-height: 180px; overflow: auto; }
 .air-provider-ref-group li { min-width: 0; display: flex; align-items: baseline; justify-content: space-between; gap: 10px; color: #48657f; font-size: 11px; }
-.air-provider-ref-group li span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.air-provider-ref-group li :is(span, a) { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .air-provider-ref-group li code { flex: 0 1 auto; min-width: 0; overflow: hidden; color: #8494a4; font-size: 9px; white-space: nowrap; text-overflow: ellipsis; }
 .air-provider-ref-warn { margin-top: 12px; color: #a6533c; font-size: 11px; }
 #air-provider-close { min-width: 38px; padding: 4px; color: #718398; border-color: transparent; background: transparent; font-size: 23px; }

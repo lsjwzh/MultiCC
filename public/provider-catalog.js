@@ -967,24 +967,27 @@
     return refs.slice(0, 100).map((ref) => {
       if (!ref || typeof ref !== 'object') return null;
       const kind = text(ref.kind, 30).toLowerCase();
-      // auto_candidate 以前被这里丢掉：弹窗说「3 处引用」却只列 2 条。session 是
-      // 强制删除没能解除的那一条（PROVIDER_DETACH_FAILED），带着服务端的原因。
-      if (kind === 'main' || kind === 'subagent' || kind === 'auto_candidate' || kind === 'session') {
+      const error = text(ref.error, 200);
+      const failure = error ? { error } : {};
+      if (['main', 'subagent', 'auto_candidate', 'session', 'cli_state'].includes(kind)) {
         const sessionId = text(ref.sessionId, 180);
-        const sessionName = text(ref.sessionName, 240);
-        const item = { kind, title: sessionName || sessionId || kind, detail: sessionId };
-        if (kind === 'session') item.error = text(ref.error, 200);
-        return item;
+        const title = text(ref.sessionName, 240) || sessionId || kind;
+        const cli = kind === 'cli_state' ? text(ref.cli, 30) : '';
+        return { kind, title: cli ? `${title} · ${cliDisplayName(cli)}` : title, detail: sessionId, sessionId, ...failure };
       }
-      if (kind === 'default') {
+      if (kind === 'default' || kind === 'subagent_default') {
         const cli = text(ref.cli, 30);
-        return { kind, title: cli || 'default', detail: '' };
+        return { kind, title: cli || kind, detail: '', ...failure };
       }
       if (kind === 'aux') {
         const protocol = text(ref.protocol, 40);
-        return { kind, title: protocol || 'aux', detail: '' };
+        return { kind, title: protocol || 'aux', detail: '', ...failure };
       }
-      return null;
+      if (kind === 'virtual_member') {
+        const detail = text(ref.providerId, 180);
+        return { kind, title: text(ref.providerName, 240) || detail || kind, detail, ...failure };
+      }
+      return kind ? { kind: 'other', title: kind, detail: '', ...failure } : null;
     }).filter(Boolean);
   }
 

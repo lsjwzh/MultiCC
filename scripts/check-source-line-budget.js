@@ -863,8 +863,9 @@ const REVIEWED_EXEMPTIONS = Object.freeze({
     // +1 双语键及本机设置指引，生成物实测 11332/738867。
     // +2 双语键用于电源卡本机地址提示，生成物实测 11336/739296。
     // +1 双语键（airErrMoveDirty）与跨目录迁移未提交改动提示文案，生成物实测 11336/739609。
-    maxLines: 11336,
-    maxBytes: 739609,
+    // Provider 删除弹窗补齐保存的 CLI、虚拟成员、默认子代理及手动解绑提示。
+    maxLines: 11352,
+    maxBytes: 741049,
     reason: 'generated bilingual dictionary (scripts/generate-i18n.js) — data, not hand-written source',
   }),
 });
