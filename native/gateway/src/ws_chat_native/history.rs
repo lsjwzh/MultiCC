@@ -394,7 +394,8 @@ impl Host {
                     ),
                     Change::Clear(keep) => {
                         let (rows, has_more) = if let Some(state) = loaded.get(&source.id) {
-                            let (page, more, _, _) = frames::history_page(state, false, None);
+                            let (page, more, _, _, _) =
+                                frames::history_page(&source.id, state, false, None);
                             (page, more)
                         } else {
                             let mut rows = source.visible().rev();
@@ -454,7 +455,7 @@ impl Host {
                 );
             } else if !changed {
                 if let Some(state) = loaded.get(id) {
-                    let (page, has_more, _, _) = frames::history_page(state, false, None);
+                    let (page, has_more, _, _, _) = frames::history_page(id, state, false, None);
                     self.send(connection, reset(page, has_more, keep, 0, total, None));
                 }
             }

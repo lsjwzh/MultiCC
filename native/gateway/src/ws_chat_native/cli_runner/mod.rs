@@ -64,24 +64,117 @@ fn resolve_agy_home(account: &PreparedAccount, launch_home: &Path) -> PathBuf {
     launch_home.to_path_buf()
 }
 
-/// Checks whether any AGY conversation/subagent under
-/// `<agy_home>/.gemini/antigravity-cli/brain/` updated its transcript log
-/// after `since`. While an AGY parent turn waits on parallel subagents, its
-/// own stdout is silent, so subagent transcript writes serve as liveness proof.
-fn agy_has_recent_brain_activity(agy_home: &Path, since: SystemTime) -> bool {
+const MAX_BRAIN_LINE_BYTES: u64 = 16 * 1024;
+const MAX_BRAIN_ANCESTOR_DEPTH: usize = 6;
+
+fn is_safe_brain_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains('\0')
+}
+
+fn brain_dir_modified_after(conv_dir: &Path, since: SystemTime) -> bool {
+    let logs = conv_dir.join(".system_generated/logs");
+    for name in ["transcript.jsonl", "transcript_full.jsonl"] {
+        let Ok(meta) = std::fs::metadata(logs.join(name)) else {
+            continue;
+        };
+        if meta.modified().is_ok_and(|mtime| mtime > since) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extracts the parent conversation id from a subagent brain directory's first
+/// transcript entry (`[Message] ... sender=<parent_conv_id> ...`).
+fn brain_parent_conversation_id(conv_dir: &Path) -> Option<String> {
+    use std::io::{BufRead, BufReader, Read};
+
+    let logs = conv_dir.join(".system_generated/logs");
+    let file = std::fs::File::open(logs.join("transcript.jsonl"))
+        .or_else(|_| std::fs::File::open(logs.join("transcript_full.jsonl")))
+        .ok()?;
+    let mut first_line = String::new();
+    let mut reader = BufReader::new(file.take(MAX_BRAIN_LINE_BYTES));
+    if reader.read_line(&mut first_line).ok()? == 0 {
+        return None;
+    }
+    let parsed: Option<Value> = serde_json::from_str(first_line.trim()).ok();
+    let haystack = parsed
+        .as_ref()
+        .and_then(|v| {
+            let kind = v["type"].as_str().unwrap_or("");
+            if kind == "SYSTEM_MESSAGE" || kind.is_empty() {
+                v["content"].as_str()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(first_line.as_str());
+    let rest = haystack.split_once("sender=")?.1;
+    let token: String = rest
+        .chars()
+        .take_while(|ch| {
+            !ch.is_whitespace() && !matches!(ch, '/' | '\\' | '"' | '\'' | '<' | '>' | ',' | ';')
+        })
+        .collect();
+    is_safe_brain_id(&token).then_some(token)
+}
+
+fn is_descendant_brain_conversation(brain_root: &Path, candidate: &str, root_id: &str) -> bool {
+    let mut current = candidate.to_owned();
+    let mut visited = std::collections::HashSet::new();
+    for _ in 0..MAX_BRAIN_ANCESTOR_DEPTH {
+        if !visited.insert(current.clone()) {
+            return false;
+        }
+        let Some(parent) = brain_parent_conversation_id(&brain_root.join(&current)) else {
+            return false;
+        };
+        if parent == root_id {
+            return true;
+        }
+        current = parent;
+    }
+    false
+}
+
+/// Checks whether the active AGY conversation (`conversation_id`) or any of its
+/// descendant subagents under `<agy_home>/.gemini/antigravity-cli/brain/`
+/// updated its transcript log after `since`. While an AGY parent turn waits on
+/// parallel subagents, its own stdout is silent, so scoped subagent transcript
+/// writes serve as liveness proof without letting unrelated AGY sessions extend
+/// a hung turn's deadline.
+fn agy_has_recent_brain_activity(
+    agy_home: &Path,
+    conversation_id: Option<&str>,
+    since: SystemTime,
+) -> bool {
+    let Some(conv_id) = conversation_id.map(str::trim).filter(|id| is_safe_brain_id(id)) else {
+        return false;
+    };
     let brain_root = agy_home.join(".gemini/antigravity-cli/brain");
+    if brain_dir_modified_after(&brain_root.join(conv_id), since) {
+        return true;
+    }
     let Ok(entries) = std::fs::read_dir(&brain_root) else {
         return false;
     };
     for entry in entries.flatten() {
-        let logs = entry.path().join(".system_generated/logs");
-        for name in ["transcript.jsonl", "transcript_full.jsonl"] {
-            let Ok(meta) = std::fs::metadata(logs.join(name)) else {
-                continue;
-            };
-            if meta.modified().is_ok_and(|mtime| mtime > since) {
-                return true;
-            }
+        let name = entry.file_name();
+        let Some(cand_id) = name.to_str().filter(|id| *id != conv_id && is_safe_brain_id(id))
+        else {
+            continue;
+        };
+        if !brain_dir_modified_after(&entry.path(), since) {
+            continue;
+        }
+        if is_descendant_brain_conversation(&brain_root, cand_id, conv_id) {
+            return true;
         }
     }
     false
@@ -699,8 +792,12 @@ where
                 {
                     if let Some(home) = agy_home.clone() {
                         let since = last_activity_wall;
+                        let conv_id = decoder
+                            .seen_session_id()
+                            .or(launch.native_id.as_deref())
+                            .map(ToOwned::to_owned);
                         let active = tokio::task::spawn_blocking(move || {
-                            agy_has_recent_brain_activity(&home, since)
+                            agy_has_recent_brain_activity(&home, conv_id.as_deref(), since)
                         })
                         .await
                         .unwrap_or(false);
@@ -1046,24 +1143,97 @@ mod tests {
 
         let nonce = multicc_core::random_id::random_uuid_v4().expect("nonce");
         let root = std::env::temp_dir().join(format!("multicc-agy-brain-{nonce}"));
-        std::fs::create_dir_all(&root).expect("create root");
+        let brain = root.join(".gemini/antigravity-cli/brain");
+        std::fs::create_dir_all(&brain).expect("create brain root");
         let since_before = SystemTime::now() - Duration::from_secs(60);
-        assert!(!agy_has_recent_brain_activity(&root, since_before));
+        let parent_id = "parent-conv-1";
 
-        let logs_dir =
-            root.join(".gemini/antigravity-cli/brain/subagent-conv-1/.system_generated/logs");
-        std::fs::create_dir_all(&logs_dir).expect("create logs dir");
-        let transcript = logs_dir.join("transcript.jsonl");
-        std::fs::write(&transcript, "{\"step\":1}\n").expect("write transcript");
+        assert!(!agy_has_recent_brain_activity(
+            &root,
+            Some(parent_id),
+            since_before
+        ));
+        assert!(!agy_has_recent_brain_activity(&root, None, since_before));
 
-        assert!(agy_has_recent_brain_activity(&root, since_before));
+        // An unrelated AGY conversation must NOT keep `parent_id` alive.
+        let unrelated_logs = brain.join("unrelated-conv-9/.system_generated/logs");
+        std::fs::create_dir_all(&unrelated_logs).expect("create unrelated logs");
+        std::fs::write(
+            unrelated_logs.join("transcript.jsonl"),
+            "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"hello\"}\n",
+        )
+        .expect("write unrelated transcript");
+        assert!(!agy_has_recent_brain_activity(
+            &root,
+            Some(parent_id),
+            since_before
+        ));
+        assert!(!agy_has_recent_brain_activity(&root, None, since_before));
+
+        // A subagent spawned by a different parent must NOT keep `parent_id` alive.
+        let other_sub_logs = brain.join("other-sub-1/.system_generated/logs");
+        std::fs::create_dir_all(&other_sub_logs).expect("create other sub logs");
+        std::fs::write(
+            other_sub_logs.join("transcript.jsonl"),
+            "{\"step_index\":0,\"type\":\"SYSTEM_MESSAGE\",\"content\":\"[Message] sender=other-parent-2 priority=HIGH\"}\n",
+        )
+        .expect("write other sub transcript");
+        assert!(!agy_has_recent_brain_activity(
+            &root,
+            Some(parent_id),
+            since_before
+        ));
+
+        // Direct subagent of `parent_id` MUST keep `parent_id` alive.
+        let sub_logs = brain.join("subagent-conv-1/.system_generated/logs");
+        std::fs::create_dir_all(&sub_logs).expect("create sub logs");
+        std::fs::write(
+            sub_logs.join("transcript.jsonl"),
+            format!(
+                "{{\"step_index\":0,\"type\":\"SYSTEM_MESSAGE\",\"content\":\"[Message] timestamp=2026-12-08T06:55:30Z sender={parent_id} priority=MESSAGE_PRIORITY_HIGH\"}}\n"
+            ),
+        )
+        .expect("write sub transcript");
+        assert!(agy_has_recent_brain_activity(
+            &root,
+            Some(parent_id),
+            since_before
+        ));
 
         let future = SystemTime::now() + Duration::from_secs(60);
-        assert!(!agy_has_recent_brain_activity(&root, future));
+        assert!(!agy_has_recent_brain_activity(
+            &root,
+            Some(parent_id),
+            future
+        ));
 
-        let full_transcript = logs_dir.join("transcript_full.jsonl");
-        std::fs::write(&full_transcript, "{\"step\":2}\n").expect("write full transcript");
-        assert!(agy_has_recent_brain_activity(&root, since_before));
+        // Nested subagent (`subagent-conv-2` -> `subagent-conv-1` -> `parent_id`) MUST also count.
+        let nested_logs = brain.join("subagent-conv-2/.system_generated/logs");
+        std::fs::create_dir_all(&nested_logs).expect("create nested logs");
+        std::fs::write(
+            nested_logs.join("transcript.jsonl"),
+            "{\"step_index\":0,\"type\":\"SYSTEM_MESSAGE\",\"content\":\"[Message] sender=subagent-conv-1 priority=HIGH\"}\n",
+        )
+        .expect("write nested transcript");
+        assert!(agy_has_recent_brain_activity(
+            &root,
+            Some(parent_id),
+            since_before
+        ));
+
+        // Activity directly in `parent_id`'s own `transcript_full.jsonl` MUST count.
+        let parent_logs = brain.join(format!("{parent_id}/.system_generated/logs"));
+        std::fs::create_dir_all(&parent_logs).expect("create parent logs");
+        std::fs::write(
+            parent_logs.join("transcript_full.jsonl"),
+            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\"}\n",
+        )
+        .expect("write parent full transcript");
+        assert!(agy_has_recent_brain_activity(
+            &root,
+            Some(parent_id),
+            since_before
+        ));
 
         let _ = std::fs::remove_dir_all(&root);
     }
