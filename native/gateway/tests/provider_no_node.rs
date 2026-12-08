@@ -120,6 +120,10 @@ impl Gateway {
     fn admin(&self, method: Method, path: &str) -> RequestBuilder {
         self.request(method, path).header("x-access-token", ACCESS)
     }
+
+    async fn admin_json(&self, method: Method, path: &str, status: u16) -> Value {
+        json_body(self.admin(method, path).send().await.unwrap(), status).await
+    }
 }
 
 impl Drop for Gateway {
@@ -229,6 +233,111 @@ async fn no_node_persists_provider_and_checks_scoped_relay_lifecycle() {
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::GONE);
+}
+
+#[tokio::test]
+async fn no_node_force_delete_detaches_active_and_saved_cli_routes() {
+    let gateway = Gateway::start(|root| {
+        fs::write(root.join("data/providers.json"), json!([
+            {"appType":"claude","id":"old","name":"Old route"},
+            {"appType":"claude","id":"saved-only","name":"Saved route"}
+        ]).to_string()).unwrap();
+        fs::write(root.join("data/sessions.json"), json!([
+            {"id":"main","kind":"chat","cli":"claude","provider":"old","model":"main-model"},
+            {"id":"switched","kind":"chat","cli":"codex","provider":"codex-official","model":"active-model",
+             "cliStates":{
+                 "claude":{"provider":"old","model":"old-model","cliSessionId":"saved-chat","effort":"high",
+                           "subagent":{"providerId":"saved-only","model":"sub-model"}},
+                 "opencode":{"provider":"saved-only","providerSelection":{"mode":"auto","candidates":[
+                     {"providerId":"saved-only"},{"providerId":"other","model":"kept-model"}]}}
+             }}
+        ]).to_string()).unwrap();
+    }).await;
+
+    for (provider, kinds) in [
+        ("old", vec!["main", "cli_state"]),
+        ("saved-only", vec!["cli_state", "cli_state"]),
+    ] {
+        let path = format!("/api/providers/claude/{provider}");
+        let conflict = gateway.admin_json(Method::DELETE, &path, 409).await;
+        assert_eq!(conflict["forceable"], true);
+        assert_eq!(
+            conflict["references"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["kind"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            kinds
+        );
+        let deleted = gateway
+            .admin_json(Method::DELETE, &format!("{path}?force=1"), 200)
+            .await;
+        assert_eq!(deleted["ok"], true);
+        assert_eq!(deleted["forced"], true);
+        assert_eq!(deleted["detached"].as_array().unwrap().len(), 2);
+    }
+    let main = gateway
+        .admin_json(Method::GET, "/api/sessions/main", 200)
+        .await;
+    assert_eq!(main["provider"], Value::Null);
+    // The session GET summarizes saved CLI profiles and omits resume IDs.
+    let stored: Value =
+        serde_json::from_slice(&fs::read(gateway.root.join("data/sessions.json")).unwrap())
+            .unwrap();
+    let rows = stored.get("data").unwrap_or(&stored).as_array().unwrap();
+    let switched = rows.iter().find(|r| r["id"] == "switched").unwrap();
+    assert_eq!(switched["cli"], "codex");
+    assert_eq!(switched["model"], "active-model");
+    assert_eq!(switched["provider"], "codex-official");
+    assert_eq!(
+        switched["cliStates"]["claude"],
+        json!({
+            "provider":null,"model":null,"subagent":null,"cliSessionId":"saved-chat","effort":"high"
+        })
+    );
+    assert_eq!(
+        switched["cliStates"]["opencode"],
+        json!({
+            "provider":"other","model":"kept-model","providerSelection":null
+        })
+    );
+}
+
+#[tokio::test]
+async fn no_node_force_delete_preserves_pending_and_virtual_references() {
+    let gateway = Gateway::start(|root| {
+        let routes = json!([
+            {"appType":"claude","id":"old","name":"In a pool"},
+            {"appType":"claude","id":"pool","name":"Pool","virtual":{"members":[{"id":"old"}]}},
+            {"appType":"claude","id":"pending","name":"Pending switch"}
+        ]);
+        fs::write(root.join("data/providers.json"), routes.to_string()).unwrap();
+        let rows = json!([{"id":"switched","kind":"chat","cli":"codex",
+            "pendingConfiguration":{"cli":"codex","profile":{"model":"next-model"}},
+            "cliStates":{"claude":{"provider":"pending","model":"saved-model"}}}]);
+        fs::write(root.join("data/sessions.json"), rows.to_string()).unwrap();
+    })
+    .await;
+    let blocked = gateway
+        .admin_json(Method::DELETE, "/api/providers/claude/old?force=1", 409)
+        .await;
+    assert_eq!(blocked["forceable"], false);
+    assert_eq!(blocked["references"][0]["kind"], "virtual_member");
+    let busy = gateway
+        .admin_json(Method::DELETE, "/api/providers/claude/pending?force=1", 409)
+        .await;
+    assert_eq!(busy["code"], "PROVIDER_DETACH_FAILED");
+    assert_eq!(busy["references"][0]["kind"], "cli_state");
+    assert_eq!(busy["references"][0]["cli"], "claude");
+    assert_eq!(
+        busy["references"][0]["error"],
+        "session configuration is active or pending"
+    );
+    let row = gateway
+        .admin_json(Method::GET, "/api/sessions/switched", 200)
+        .await;
+    assert_eq!(row["cliStates"]["claude"]["provider"], "pending");
 }
 
 #[tokio::test]

@@ -892,11 +892,9 @@
     renderCards();
   }
 
-  const refKinds = ['main', 'auto_candidate', 'subagent', 'default', 'aux', 'session'];
   const refKey = kind => kind.replace(/(^|_)([a-z])/g, (_, __, c) => c.toUpperCase());
 
-  // 409 PROVIDER_IN_USE / PROVIDER_DETACH_FAILED 的引用清单：按类型分组，每组写明
-  // 强制删除时会怎么解除（服务端 src/providers/force-detach.js 的口径）。
+  // Match the references returned by the target machine, including saved CLI profiles.
   function showReferences(provider, refs, failed) {
     const dialog = make('dialog', null, 'provider-dialog service-dialog air-provider-refs-dialog');
     const form = make('form'); form.method = 'dialog';
@@ -904,28 +902,37 @@
     const title = make('div');
     title.append(make('span', t('airAdminPanelProvider'), 'eyebrow'), make('h2', t('airProviderInUseTitle', { name: displayName(provider), count: refs.count })));
     head.append(title, button('×', () => dialog.close()));
-    form.append(head, make('p', failed ? t('airProviderInUseDetachFailed') : t('airProviderInUseBody')));
-    for (const kind of refKinds) {
+    const canForce = refs.forceable && !failed;
+    const bodyKey = failed ? 'airProviderInUseDetachFailed' : canForce ? 'airProviderInUseBody' : 'airProviderInUseManual';
+    form.append(head, make('p', t(bodyKey)));
+    for (const kind of refs.kinds) {
       const items = refs.items.filter(item => item.kind === kind);
-      if (!items.length) continue;
       const group = make('section', null, 'air-provider-ref-group');
       const groupHead = make('header');
       groupHead.append(make('strong', `${t(`airProviderRefKind${refKey(kind)}`)} · ${items.length}`));
-      if (!failed && kind !== 'session') groupHead.append(make('small', t(`airProviderRefEffect${refKey(kind)}`)));
+      if (!['session', 'other'].includes(kind)) {
+        groupHead.append(make('small', t(`airProviderRefEffect${refKey(kind)}`)));
+      }
       const list = make('ul');
       for (const item of items) {
         const row = make('li');
-        row.append(make('span', item.title));
+        const label = make(item.sessionId ? 'a' : 'span', item.title);
+        label.title = item.title;
+        if (item.sessionId) {
+          label.href = `/chat.html?session=${encodeURIComponent(item.sessionId)}`;
+          label.target = '_blank';
+          label.rel = 'noopener';
+        }
+        row.append(label);
         if (item.error || (item.detail && item.detail !== item.title)) row.append(make('code', item.error || item.detail));
         list.append(row);
       }
       group.append(groupHead, list); form.append(group);
     }
-    const sessionRefs = refs.items.some(item => item.detail);
-    if (!failed && refs.forceable && sessionRefs) form.append(make('p', t('airProviderInUseRunningWarn'), 'air-provider-ref-warn'));
+    if (canForce && refs.items.some(item => item.sessionId)) form.append(make('p', t('airProviderInUseRunningWarn'), 'air-provider-ref-warn'));
     const actions = make('div', null, 'schedule-form-actions');
     actions.append(button(t('airProviderInUseCancel'), () => dialog.close()));
-    if (!failed && refs.forceable) {
+    if (canForce) {
       actions.append(button(t('airProviderForceDelete'), async (event) => {
         event.currentTarget.disabled = true;
         dialog.close();

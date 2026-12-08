@@ -175,12 +175,13 @@ test('provider-in-use references become bounded display data', () => {
     },
   });
 
-  assert.equal(data.count, 4);
-  assert.deepEqual(data.kinds, ['main', 'subagent', 'default', 'aux']);
-  assert.deepEqual(data.items[0], { kind: 'main', title: 'Main chat', detail: 's1' });
-  assert.deepEqual(data.items[1], { kind: 'subagent', title: 's2', detail: 's2' });
+  assert.equal(data.count, 5);
+  assert.deepEqual(data.kinds, ['main', 'subagent', 'default', 'aux', 'other']);
+  assert.deepEqual(data.items[0], { kind: 'main', title: 'Main chat', detail: 's1', sessionId: 's1' });
+  assert.deepEqual(data.items[1], { kind: 'subagent', title: 's2', detail: 's2', sessionId: 's2' });
   assert.deepEqual(data.items[2], { kind: 'default', title: 'claude', detail: '' });
   assert.deepEqual(data.items[3], { kind: 'aux', title: 'openai', detail: '' });
+  assert.deepEqual(data.items[4], { kind: 'other', title: 'unknown', detail: '' });
   assert.equal(data.forceable, false);
 });
 
@@ -194,8 +195,23 @@ test('delete reference display keeps Auto candidates, detach failures and the fo
   });
   assert.equal(data.count, 2);
   assert.equal(data.forceable, true);
-  assert.deepEqual(data.items[0], { kind: 'auto_candidate', title: 'Auto chat', detail: 's3' });
-  assert.deepEqual(data.items[1], { kind: 'session', title: 'Busy', detail: 's4', error: 'invalid provider' });
+  assert.deepEqual(data.items[0], { kind: 'auto_candidate', title: 'Auto chat', detail: 's3', sessionId: 's3' });
+  assert.deepEqual(data.items[1], { kind: 'session', title: 'Busy', detail: 's4', sessionId: 's4', error: 'invalid provider' });
+});
+
+test('delete dialog retains saved CLI, virtual membership and subagent default references', () => {
+  const refs = catalog.deleteReferenceDisplayData({ details: { forceable: false, references: [
+    { kind: 'cli_state', sessionId: 's5', sessionName: 'Switched chat', cli: 'claude', error: 'busy' },
+    { kind: 'virtual_member', providerId: 'p2', providerName: 'Pool' },
+    { kind: 'subagent_default', cli: 'claude' },
+  ] } });
+  assert.equal(refs.count, 3);
+  assert.equal(refs.forceable, false);
+  assert.deepEqual(refs.items, [
+    { kind: 'cli_state', sessionId: 's5', detail: 's5', title: `Switched chat · ${catalog.cliDisplayName('claude')}`, error: 'busy' },
+    { kind: 'virtual_member', detail: 'p2', title: 'Pool' },
+    { kind: 'subagent_default', detail: '', title: 'claude' },
+  ]);
 });
 
 test('Air loads the classic auth/API/catalog scripts in order and provider calls use the shared client', () => {

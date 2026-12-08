@@ -2,6 +2,15 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.9 - Chat context, provider management, and gateway reliability (2026-12-08)
+
+- Reduce repeated prompt context for native Claude and Codex sessions, and rotate eligible idle threads with a checkpoint when the prompt cache is no longer warm.
+- Restore the live assistant bubble when streamed text arrives after a provider switch.
+- Show saved CLI references when deleting a provider route and clear those references when an eligible session is detached. Update the provider management experience in Web and Flutter.
+- Restore tokenless loopback access and return HTTP 404 for unmatched routes in the Rust gateway. Improve session history writes, orchestration recovery, readiness reporting, and Feishu rich-text posts.
+- Serve the Android APK as a single-stream download to prevent corrupt files from parallel range requests.
+- Upgrade Android and iOS to **2.50.17 (build 221)**.
+
 ## v2.27.8 - Chat provider failover and installer improvements (2026-12-07)
 
 - Recover from retryable provider failures, including CodeBuddy quota and connection errors, when the provider echoes an error before producing a reply or running a tool.

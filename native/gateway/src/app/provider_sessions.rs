@@ -243,6 +243,30 @@ async fn apply_detach(app: &App, row: &Value, id: &str) -> Result<Value, String>
     }
 }
 
+async fn detach_saved_cli(app: &App, reference: &Value, id: &str) -> Result<(), String> {
+    let cli = text(reference, "cli").to_owned();
+    let id = id.to_owned();
+    lifecycle::change_record(app, text(reference, "sessionId"), move |row, busy| {
+        if busy || !row["pendingConfiguration"].is_null() {
+            return Err("session configuration is active or pending".into());
+        }
+        if row["cli"].as_str().unwrap_or("claude") == cli
+            || matches!(row["type"].as_str(), Some("aux" | "gateway"))
+        {
+            return Err("session configuration changed".into());
+        }
+        if let Some(profile) = row["cliStates"].get_mut(&cli) {
+            let (patch, _) = detach_patch(profile, &id);
+            if let (Some(state), Value::Object(fields)) = (profile.as_object_mut(), patch) {
+                state.extend(fields);
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
 async fn clear_setting(app: &App, reference: &Value, kind: &str, id: &str) -> Result<bool, String> {
     let root = app.data_root.clone();
     let (kind, id, effect) = (
@@ -298,7 +322,7 @@ pub(super) async fn delete(
     let rows = sessions.as_array().ok_or("invalid session records")?;
     let found = references(app, rows, kind, id).await?;
     let forceable = !found.iter().any(|r| {
-        matches!(r["kind"].as_str(), Some("cli_state" | "virtual_member"))
+        r["kind"] == "virtual_member"
             || r["sessionId"].as_str().is_some_and(|id| {
                 rows.iter().any(|row| {
                     row["id"] == id
@@ -318,6 +342,17 @@ pub(super) async fn delete(
     let mut failed = Vec::new();
     let mut seen = HashSet::new();
     for reference in &found {
+        if reference["kind"] == "cli_state" {
+            match detach_saved_cli(app, reference, id).await {
+                Ok(()) => detached.push(reference.clone()),
+                Err(error) => {
+                    let mut effect = reference.clone();
+                    effect["error"] = json!(patch_error(&error));
+                    failed.push(effect);
+                }
+            }
+            continue;
+        }
         let Some(id_ref) = reference["sessionId"]
             .as_str()
             .filter(|id| seen.insert(*id))
