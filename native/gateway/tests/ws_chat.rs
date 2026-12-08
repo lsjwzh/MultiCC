@@ -5108,3 +5108,92 @@ async fn codebuddy_fixed_mode_429_echo_emits_none_replay_fence_without_persistin
         "chat history must not persist pure echoed error as partial assistant message:\n{history}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_result_only_reply_publishes_assistant_snapshot_before_chat_msg_meta() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut gateway = Gateway::start_native();
+    let fake_bin_dir = gateway.state.join("fake-codebuddy-result-only-bin");
+    std::fs::create_dir_all(&fake_bin_dir).unwrap();
+    let fake_codebuddy = fake_bin_dir.join("codebuddy");
+    std::fs::write(
+        &fake_codebuddy,
+        "#!/bin/sh\n\
+         printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"仅在 result 中返回的最终回复\",\"usage\":{\"input_tokens\":10,\"output_tokens\":20}}\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_codebuddy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin_dir.display());
+    let codebuddy_bin = fake_codebuddy.display().to_string();
+
+    gateway.stop_native();
+    mutate_native_records(&gateway, |rows| {
+        let bound = rows.iter_mut().find(|row| row["id"] == "bound").unwrap();
+        bound["cli"] = Value::from("codebuddy");
+        bound["cliSessionId"] = Value::Null;
+        bound["provider"] = Value::Null;
+        bound["model"] = Value::from("deepseek-v4.1-flash");
+        bound["providerSelection"] = Value::Null;
+    });
+    gateway.restart_native_with_env(&path_env, &[("CODEBUDDY_CMD", codebuddy_bin.as_str())]);
+
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    until(&mut socket, "session_queue").await;
+    send_text(
+        &mut socket,
+        r#"{"type":"user_message","taskShell":true,"clientMsgId":"cb-result-only-1","text":"请直接回答"}"#,
+    )
+    .await;
+
+    let mut events = Vec::new();
+    for _ in 0..60 {
+        let raw = match next(&mut socket).await {
+            Message::Text(text) => text,
+            _ => continue,
+        };
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        let kind = frame["type"].as_str().unwrap_or("").to_owned();
+        events.push(frame);
+        if kind == "stream_end" {
+            break;
+        }
+    }
+
+    let assistant_idx = events.iter().position(|f| {
+        f["type"] == "assistant"
+            && f["message"]["textSnapshot"] == Value::Bool(true)
+            && f["message"]["content"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|b| b["text"].as_str())
+                == Some("仅在 result 中返回的最终回复")
+    });
+    let meta_idx = events
+        .iter()
+        .position(|f| f["type"] == "chat_msg_meta" && f["role"] == "assistant");
+    let result_idx = events.iter().position(|f| f["type"] == "result");
+
+    assert!(
+        assistant_idx.is_some(),
+        "expected rescued assistant snapshot frame over ws; events={events:#?}"
+    );
+    assert!(
+        meta_idx.is_some() && result_idx.is_some(),
+        "expected assistant chat_msg_meta and result frames; events={events:#?}"
+    );
+    assert!(
+        assistant_idx.unwrap() < meta_idx.unwrap() && meta_idx.unwrap() < result_idx.unwrap(),
+        "expected assistant snapshot -> chat_msg_meta -> result order; assistant={assistant_idx:?}, meta={meta_idx:?}, result={result_idx:?}"
+    );
+
+    let history = fs::read_to_string(gateway.state.join("chat_history/bound.json")).unwrap();
+    assert!(
+        history.contains("仅在 result 中返回的最终回复"),
+        "expected rescued reply persisted to chat history:\n{history}"
+    );
+}

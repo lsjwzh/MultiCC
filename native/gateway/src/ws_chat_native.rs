@@ -3931,8 +3931,24 @@ async fn finish(
             if chat_turn_host::completed_result(&event) && turn.error.is_none() =>
         {
             state.native_started = true;
-            if content.is_empty() {
+            let rescued_result_text = if content.is_empty() {
                 append_text(&mut content, event["result"].as_str().unwrap_or(""));
+                !content.is_empty()
+            } else {
+                false
+            };
+            if rescued_result_text {
+                host.publish(
+                    id,
+                    turn.attempt_frame(value(json!({
+                        "type": "assistant",
+                        "message": {
+                            "content": [{"type": "text", "text": &content}],
+                            "textSnapshot": true
+                        }
+                    }))),
+                    false,
+                );
             }
             let cost = event
                 .get("total_cost_usd")

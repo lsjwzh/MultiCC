@@ -526,6 +526,9 @@
       if (message.is_error === true && message.replayFence === 'none') {
         discardAttemptBubble();
       }
+      if (!state.currentMsgEl && state.currentTextContent) {
+        state.currentMsgEl = createAssistantBubble();
+      }
       const resultBubble = state.currentMsgEl;
       // finishStreaming() clears the tool-card registry, so snapshot the
       // measured spans first — the trajectory strip is the turn's tool timing
@@ -1248,6 +1251,9 @@
           break;
         case 'content_block_delta':
           if (event.delta?.type === 'text_delta' && event.delta.text) {
+            if (!state.currentMsgEl) state.currentMsgEl = createAssistantBubble();
+            liveUi.hideThinking?.();
+            settleThinkingCards();
             state.currentTextContent += event.delta.text;
             host.renderCurrentText?.();
             host.maybeScrollToBottom?.();

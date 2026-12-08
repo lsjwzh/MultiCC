@@ -2775,3 +2775,98 @@ test('终局错误 result 带 replayFence=none 时丢弃未落盘错误回显气
   }, g2);
   assert.ok(f2.messages.children.includes(partialBubble), 'real partial output bubble must be kept on replayFence=visible_output');
 });
+
+test('纯文本流式回合（如 Antigravity 无工具无 thinking）首帧 content_block_delta 自动建气泡并完成落库与统计渲染', () => {
+  const rendered = [];
+  const contextUpdates = [];
+  const fixture = controllerFixture({
+    renderCurrentText(final = false) {
+      assert.ok(fixture.state.currentMsgEl, 'renderCurrentText must have a live assistant bubble');
+      rendered.push({ text: fixture.state.currentTextContent, final });
+    },
+    updateContextBar(usage) {
+      contextUpdates.push(usage);
+    },
+  });
+  const generation = fixture.controller.beginGeneration();
+
+  fixture.controller.handleEvent({
+    type: 'system',
+    subtype: 'init',
+    session_id: 's-agy',
+    cli: 'agy',
+    is_streaming: false,
+  }, generation);
+  fixture.controller.handleEvent({ type: 'stream_start', turnId: 'turn-agy-1' }, generation);
+  assert.equal(fixture.state.currentMsgEl, null);
+  assert.ok(fixture.messages.querySelector('.thinking-bubble'), 'stream_start shows thinking placeholder');
+
+  fixture.controller.handleEvent({
+    type: 'stream_event',
+    event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '第一段' } },
+  }, generation);
+  assert.equal(fixture.state.currentMsgEl, fixture.bubble, 'first text_delta must create live assistant bubble without message_start');
+  assert.equal(fixture.calls.filter(call => call === 'create-bubble').length, 1);
+  assert.equal(fixture.messages.querySelector('.thinking-bubble'), null, 'text_delta hides thinking placeholder');
+
+  fixture.controller.handleEvent({
+    type: 'stream_event',
+    event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '，第二段。' } },
+  }, generation);
+  assert.equal(fixture.calls.filter(call => call === 'create-bubble').length, 1, 'subsequent deltas reuse the same bubble');
+  assert.equal(fixture.state.currentTextContent, '第一段，第二段。');
+
+  fixture.controller.handleEvent({
+    type: 'chat_msg_meta',
+    id: 'm_agy_1',
+    role: 'assistant',
+    ts: 1796701741375,
+  }, generation);
+  assert.deepEqual(fixture.calls.find(call => Array.isArray(call) && call[0] === 'tag'), ['tag', 'assistant', 'm_agy_1']);
+
+  const usage = { input_tokens: 2552, output_tokens: 2940, cache_read_input_tokens: 134465, context_tokens: 137017 };
+  fixture.controller.handleEvent({
+    type: 'result',
+    usage,
+    durationMs: 44344,
+    modelAttribution: { cli: 'agy', providerId: 'agy-native:agy', providerName: 'Antigravity', model: null },
+  }, generation);
+  fixture.controller.handleEvent({ type: 'stream_end' }, generation);
+
+  assert.deepEqual(rendered.at(-1), { text: '第一段，第二段。', final: true });
+  assert.ok(fixture.bubble.querySelector('.msg-usage'), 'result attaches usage line to the created bubble');
+  assert.ok(fixture.bubble.querySelector('.msg-timing'), 'result attaches timing line to the created bubble');
+  assert.ok(fixture.bubble.querySelector('.msg-model-attribution'), 'result attaches model attribution to the created bubble');
+  assert.deepEqual(contextUpdates, [usage]);
+  assert.equal(fixture.state.isStreaming, false);
+});
+
+test('reasoning 思考卡后接 content_block_delta 文本复用同一气泡并收起思考卡', () => {
+  const rendered = [];
+  const fixture = controllerFixture({
+    renderCurrentText(final = false) {
+      rendered.push({ text: fixture.state.currentTextContent, final });
+    },
+  });
+  const generation = fixture.controller.beginGeneration();
+
+  fixture.controller.handleEvent({ type: 'stream_start', turnId: 'turn-agy-2' }, generation);
+  fixture.controller.handleEvent({
+    type: 'reasoning',
+    id: 'agy_think_1',
+    text: '正在分析缓存命中率',
+    snapshot: true,
+  }, generation);
+  const thinkingTool = fixture.state.currentToolCards.get('id:agy_think_1');
+  assert.ok(thinkingTool, 'reasoning creates a Thinking tool card');
+  assert.equal(thinkingTool.endedAt, undefined);
+
+  fixture.controller.handleEvent({
+    type: 'stream_event',
+    event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '不会伤害缓存。' } },
+  }, generation);
+
+  assert.equal(fixture.calls.filter(call => call === 'create-bubble').length, 1, 'reuses the bubble opened by reasoning');
+  assert.ok(Number.isFinite(thinkingTool.endedAt), 'text_delta settles open Thinking card');
+  assert.deepEqual(rendered, [{ text: '不会伤害缓存。', final: false }]);
+});
