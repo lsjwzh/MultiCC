@@ -373,7 +373,7 @@ mod tests {
         // Modified entry on disk -> new hash -> re-delivered!
         let m1_edited =
             "- (shared · MEMORY.md) Never restart multicc automatically (v2).".to_string();
-        let (block_edited, _) = filter_curated_memory_lines(eff, &[m1_edited.clone()]);
+        let (block_edited, _) = filter_curated_memory_lines(eff, std::slice::from_ref(&m1_edited));
         assert!(block_edited.unwrap().contains(&m1_edited));
 
         // After context rotation (new thread id) or CLI switch -> ledger invalid -> re-delivers all!
