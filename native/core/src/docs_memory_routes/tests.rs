@@ -502,7 +502,10 @@ fn worktree_path_helpers_and_service_warning_respect_boundaries() {
     );
     assert_eq!(worktree_session_id("/repo"), None);
     assert_eq!(worktree_session_id("/.multicc-worktrees/task-abc"), None);
-    assert_eq!(worktree_session_id("relative/.multicc-worktrees/task-abc"), None);
+    assert_eq!(
+        worktree_session_id("relative/.multicc-worktrees/task-abc"),
+        None
+    );
     assert_eq!(worktree_session_id("/repo/.multicc-worktrees/.."), None);
 
     assert!(is_worktree_path("/repo/.multicc-worktrees/task-abc"));
@@ -665,14 +668,8 @@ fn find_blocking_service_guards_active_and_routed_worktree_services() {
         "pid": 4242,
         "pidSource": "spawned"
     });
-    let pid_blocker = find_blocking_service(
-        wt,
-        &[pid_row],
-        &[],
-        identity,
-        |_| false,
-        |pid| pid == 4242,
-    )
-    .expect("alive spawned pid should block");
+    let pid_blocker =
+        find_blocking_service(wt, &[pid_row], &[], identity, |_| false, |pid| pid == 4242)
+            .expect("alive spawned pid should block");
     assert_eq!(pid_blocker.reason, "process_alive");
 }

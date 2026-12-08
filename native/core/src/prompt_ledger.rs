@@ -371,7 +371,8 @@ mod tests {
         assert_eq!(hashes3.len(), 1);
 
         // Modified entry on disk -> new hash -> re-delivered!
-        let m1_edited = "- (shared · MEMORY.md) Never restart multicc automatically (v2).".to_string();
+        let m1_edited =
+            "- (shared · MEMORY.md) Never restart multicc automatically (v2).".to_string();
         let (block_edited, _) = filter_curated_memory_lines(eff, &[m1_edited.clone()]);
         assert!(block_edited.unwrap().contains(&m1_edited));
 

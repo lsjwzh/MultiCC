@@ -355,7 +355,10 @@ fn worktree_service_warns_guards_hibernation_and_auto_thaws_on_start() {
         .json(200);
     assert_eq!(skipped_active["hibernated"], 0, "{skipped_active}");
     assert_eq!(skipped_active["skipped"], 1, "{skipped_active}");
-    assert!(wt.is_dir(), "worktree must remain intact while service is up");
+    assert!(
+        wt.is_dir(),
+        "worktree must remain intact while service is up"
+    );
 
     // 3. Stop the port listener and refresh status -> "down", then attach an enabled service route.
     drop(listener);
@@ -406,18 +409,29 @@ fn worktree_service_warns_guards_hibernation_and_auto_thaws_on_start() {
         )
         .json(200);
     assert_eq!(reclaimed["hibernated"], 1, "{reclaimed}");
-    assert!(!wt.exists(), "worktree should now be detached after hibernation");
+    assert!(
+        !wt.exists(),
+        "worktree should now be detached after hibernation"
+    );
 
     // 5. Starting the service auto-thaws its hibernated worktree and spawns cleanly.
     #[cfg(unix)]
     {
         let started = gateway
-            .request("POST", &format!("/api/docs-registry/{doc_id}/start"), Some(json!({})))
+            .request(
+                "POST",
+                &format!("/api/docs-registry/{doc_id}/start"),
+                Some(json!({})),
+            )
             .json(200);
         assert_eq!(started["status"], "starting", "{started}");
         assert!(wt.is_dir(), "worktree must be auto-thawed before start");
         gateway
-            .request("POST", &format!("/api/docs-registry/{doc_id}/stop"), Some(json!({})))
+            .request(
+                "POST",
+                &format!("/api/docs-registry/{doc_id}/stop"),
+                Some(json!({})),
+            )
             .json(200);
     }
 

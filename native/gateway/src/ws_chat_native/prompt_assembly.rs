@@ -248,9 +248,7 @@ pub(super) fn finalize_turn_ledger(
 ) -> (Option<ThreadPromptLedger>, bool) {
     let prev_usage = load_last_context_usage(prev_record);
     let compacted = match (prev_usage.as_ref(), new_usage) {
-        (Some(prev), Some(next))
-            if prev.cli == next.cli && prev.thread_id == next.thread_id =>
-        {
+        (Some(prev), Some(next)) if prev.cli == next.cli && prev.thread_id == next.thread_id => {
             prompt_ledger::should_reset_on_compaction(
                 prev.last_request.context_tokens,
                 next.last_request.context_tokens,
@@ -328,7 +326,8 @@ mod tests {
                 "{cli} missing EXECUTION_EFFICIENCY on Turn 1"
             );
             assert!(
-                t1.first_turn_prefix.contains("[Role prompt]\nCustom role\n[End of role prompt]"),
+                t1.first_turn_prefix
+                    .contains("[Role prompt]\nCustom role\n[End of role prompt]"),
                 "{cli} missing [Role prompt] on Turn 1"
             );
 
@@ -397,13 +396,8 @@ mod tests {
 
         // Turn 3: AutoCommit toggled OFF, m1 + new m2 -> full AUTO_OFF + ONLY m2!
         let mut seed3 = String::new();
-        let u3 = apply_turn_dedup_overlays(
-            &mut seed3,
-            eff2,
-            false,
-            false,
-            &[m1.clone(), m2.clone()],
-        );
+        let u3 =
+            apply_turn_dedup_overlays(&mut seed3, eff2, false, false, &[m1.clone(), m2.clone()]);
         assert!(seed3.contains(AUTO_OFF));
         assert!(!seed3.contains(&m1));
         assert!(seed3.contains(&m2));
@@ -418,7 +412,8 @@ mod tests {
         let stored4 = load_ledger(&record);
         let eff4 = prompt_ledger::effective_ledger(stored4.as_ref(), "claude", "u1", true);
         let mut seed4 = String::new();
-        let _ = apply_turn_dedup_overlays(&mut seed4, eff4, false, false, &[m1.clone(), m2.clone()]);
+        let _ =
+            apply_turn_dedup_overlays(&mut seed4, eff4, false, false, &[m1.clone(), m2.clone()]);
         assert_eq!(seed4, AUTO_OFF_COMPACT);
 
         // Native compaction on same thread (120K -> 40K) resets ledger!
@@ -510,7 +505,10 @@ mod tests {
         )
         .expect("claude metrics");
         assert_eq!(metrics.request_count, 2);
-        assert_eq!(metrics.first_request.as_ref().unwrap().context_tokens, 40_000);
+        assert_eq!(
+            metrics.first_request.as_ref().unwrap().context_tokens,
+            40_000
+        );
         assert_eq!(metrics.last_request.context_tokens, 75_000);
         assert_eq!(metrics.last_request.cache_read_tokens, 74_000);
         assert_eq!(metrics.model.as_deref(), Some("claude-sonnet-4-6"));

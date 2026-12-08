@@ -308,11 +308,8 @@ pub(in crate::ws_chat_native) async fn auto_rotate_idle_if_needed(
         let probe_cwd = state.stored.cwd.to_string_lossy().into_owned();
         let probe_home = app.home_dir.to_string_lossy().into_owned();
         shell::blocking(move || {
-            let file = transcript_prune::find_transcript_file(
-                &probe_cwd,
-                Some(&probe_id),
-                &probe_home,
-            );
+            let file =
+                transcript_prune::find_transcript_file(&probe_cwd, Some(&probe_id), &probe_home);
             let level = transcript_prune::measure_file(file.as_deref(), &Default::default());
             if !level.found {
                 return Ok(None);

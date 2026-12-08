@@ -354,10 +354,8 @@ mod tests {
 
     #[test]
     fn start_reports_clear_error_for_missing_worktree_and_regular_cwd() {
-        let root = std::env::temp_dir().join(format!(
-            "multicc-process-cwd-test-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("multicc-process-cwd-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -375,7 +373,8 @@ mod tests {
         assert_eq!(err.status, 409);
         assert!(err.message.contains("worktree"), "{}", err.message);
         assert!(
-            err.message.contains(&root.join("repo").to_string_lossy().to_string()),
+            err.message
+                .contains(&root.join("repo").to_string_lossy().to_string()),
             "{}",
             err.message
         );

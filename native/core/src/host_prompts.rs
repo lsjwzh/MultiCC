@@ -47,15 +47,16 @@ pub const EXECUTION_EFFICIENCY_MARKER: &str = "[Execution efficiency - batch cal
 /// Qoder/Codebuddy/Pi `--append-system-prompt`).
 ///
 /// System sessions (`aux`, `gateway`) pass `include_efficiency = false`.
-pub fn compose_system_prompt(role_prompt: Option<&str>, include_efficiency: bool) -> Option<String> {
+pub fn compose_system_prompt(
+    role_prompt: Option<&str>,
+    include_efficiency: bool,
+) -> Option<String> {
     let role = role_prompt.map(str::trim).filter(|s| !s.is_empty());
     let mut parts: Vec<&str> = Vec::with_capacity(2);
     if let Some(role) = role {
         parts.push(role);
     }
-    if include_efficiency
-        && !role.is_some_and(|text| text.contains(EXECUTION_EFFICIENCY_MARKER))
-    {
+    if include_efficiency && !role.is_some_and(|text| text.contains(EXECUTION_EFFICIENCY_MARKER)) {
         parts.push(EXECUTION_EFFICIENCY);
     }
     if parts.is_empty() {
@@ -74,9 +75,7 @@ pub fn compose_system_prompt(role_prompt: Option<&str>, include_efficiency: bool
 pub fn compose_first_turn_prefix(role_prompt: Option<&str>, include_efficiency: bool) -> String {
     let role = role_prompt.map(str::trim).filter(|s| !s.is_empty());
     let mut out = String::new();
-    if include_efficiency
-        && !role.is_some_and(|text| text.contains(EXECUTION_EFFICIENCY_MARKER))
-    {
+    if include_efficiency && !role.is_some_and(|text| text.contains(EXECUTION_EFFICIENCY_MARKER)) {
         out.push_str(EXECUTION_EFFICIENCY);
         out.push_str("\n\n");
     }

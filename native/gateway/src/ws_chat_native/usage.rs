@@ -397,9 +397,9 @@ impl ObservedRoles {
         let last_id = self.main_order.last()?;
         let (last_model, last_counts) = self.messages.get(&(false, last_id.clone()))?;
         let first_request = self.main_order.first().and_then(|first_id| {
-            self.messages.get(&(false, first_id.clone())).map(|(_, c)| {
-                RequestUsageSnapshot::from_counts(c.fresh, c.read, c.write, c.output)
-            })
+            self.messages
+                .get(&(false, first_id.clone()))
+                .map(|(_, c)| RequestUsageSnapshot::from_counts(c.fresh, c.read, c.write, c.output))
         });
         let last_request = RequestUsageSnapshot::from_counts(
             last_counts.fresh,
