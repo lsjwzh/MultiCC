@@ -1456,10 +1456,7 @@ pub async fn handle(
     // body, exactly like the retired `app.use('/api/sessions/:id')` layer that
     // sat in front of the global `express.json`.
     if let Route::CliSwitch(route) = route {
-        if !app.node_enabled {
-            return cli_switch::handle_native(&app, route, &ctx, body).await;
-        }
-        return cli_switch::handle(route, &ctx, body, host).await;
+        return cli_switch::handle_native(&app, route, &ctx, body).await;
     }
     if let Route::TurnExplain(route) = route {
         return turn_explain::handle(&app, route, &ctx, body).await;
@@ -1512,29 +1509,17 @@ pub async fn handle(
             return resident_channels::im::handle(&app, route, &ctx, &body).await;
         }
         Route::Plugins(route) => return plugins::handle(route, &ctx, &body, &peer, host).await,
-        Route::Employees(route) => return employees::handle(&app, route, &ctx, &body, host).await,
+        Route::Employees(route) => return employees::handle(&app, route, &ctx, &body).await,
         Route::AutoOptions => return auto_options(&app, &ctx, host).await,
         Route::ModelCatalogOptions(_)
         | Route::ProviderModelsOptions
         | Route::CodexModelsOptions => return options(&ctx, "GET,HEAD"),
         Route::CodexModelsSyncOptions => return options(&ctx, "POST"),
-        Route::ModelCatalogGet(catalog) => {
-            return model_catalogs::catalog(catalog, &ctx, host).await
-        }
-        Route::ProviderModelsGet => {
-            return if app.node_enabled {
-                model_catalogs::provider(&ctx, host).await
-            } else {
-                model_catalogs::provider_native(&app, &ctx).await
-            };
-        }
+        Route::ModelCatalogGet(catalog) => return model_catalogs::catalog(catalog, &ctx).await,
+        Route::ProviderModelsGet => return model_catalogs::provider_native(&app, &ctx).await,
         Route::CodexModelsGet | Route::CodexModelsSync => {
             let sync = matches!(route, Route::CodexModelsSync);
-            return if app.node_enabled {
-                model_catalogs::codex(&ctx, &body, host, sync).await
-            } else {
-                model_catalogs::codex_native(&app, &ctx, &body, sync).await
-            };
+            return model_catalogs::codex_native(&app, &ctx, &body, sync).await;
         }
         Route::AgentResourcesOptionsGet => return options(&ctx, "GET,HEAD"),
         Route::AgentResourcesOptionsDelete => return options(&ctx, "DELETE"),
@@ -1544,9 +1529,7 @@ pub async fn handle(
         | Route::AgentPreset
         | Route::AgentClaudeSessions
         | Route::AgentClaudeSessionDelete
-        | Route::AgentClaudeSessionsPurge)
-            if !app.node_enabled =>
-        {
+        | Route::AgentClaudeSessionsPurge) => {
             let records = app.session_records();
             return agent_resources::handle_local(&app, &ctx, route, move |operation| {
                 records?.read(|tables| {
@@ -1559,16 +1542,6 @@ pub async fn handle(
                 })?
             })
             .await;
-        }
-        Route::AgentResourcesSkills => return agent_resources::skills(&ctx, host).await,
-        Route::AgentPresets => return agent_resources::presets(&ctx, host).await,
-        Route::AgentPreset => return agent_resources::preset(&ctx, host).await,
-        Route::AgentClaudeSessions => return agent_resources::claude_sessions(&ctx, host).await,
-        Route::AgentClaudeSessionDelete => {
-            return agent_resources::delete_session(&ctx, host).await
-        }
-        Route::AgentClaudeSessionsPurge => {
-            return agent_resources::purge_sessions(&ctx, host).await
         }
         Route::SecretsOptionsCollection => return options(&ctx, "GET,HEAD,POST"),
         Route::SecretsOptionsRename => return options(&ctx, "POST"),
@@ -1590,19 +1563,14 @@ pub async fn handle(
         Route::PresetsMergeOptions | Route::DownloadTicketOptions => return options(&ctx, "POST"),
         Route::SubagentDefaultsOptions => return options(&ctx, "GET,HEAD"),
         Route::SubagentDefaultsSyncOptions => return options(&ctx, "POST"),
-        Route::ServerInfoGet if !app.node_enabled => {
+        Route::ServerInfoGet => {
             return system::local_server_info(&app, &ctx, !snapshot.secret.is_empty()).await;
         }
-        Route::ServerInfoGet => return system::server_info(&ctx, host).await,
-        Route::VersionCheckGet => return system::version_check(&app, &ctx, host).await,
-        Route::CodexProxyTraceGet if !app.node_enabled => {
+        Route::VersionCheckGet => return system::version_check(&app, &ctx).await,
+        Route::CodexProxyTraceGet => {
             return system::local_codex_proxy_trace(&ctx, &app.codex_proxy_trace);
         }
-        Route::CodexProxyTraceGet => return system::codex_proxy_trace(&ctx, host).await,
-        Route::ScanHistoryGet if !app.node_enabled => {
-            return scan::local_history(&ctx, &app.scan_history);
-        }
-        Route::ScanHistoryGet => return scan::history(&ctx, host).await,
+        Route::ScanHistoryGet => return scan::local_history(&ctx, &app.scan_history),
         Route::ScanStatusGet => return scan::local_status(&ctx, &app.scan_history),
         Route::ScanRunPost => return scan::local_run(&app, &ctx, &body).await,
         Route::ScanRunOptions => return options(&ctx, "POST"),
@@ -1658,52 +1626,47 @@ pub async fn handle(
                 Err(_) => express::error(&ctx, 500, "native route panicked"),
             };
         }
-        Route::TokenUsageByRoleGet if !app.node_enabled => {
+        Route::TokenUsageByRoleGet => {
             return token_usage_by_role::get_native(&app, &ctx).await;
         }
-        Route::TokenUsageByRoleGet => return token_usage_by_role::get(&ctx, host).await,
-        Route::HostReadGet(host_read::Route::AccessToken) if !app.node_enabled => {
+        Route::HostReadGet(host_read::Route::AccessToken) => {
             return host_read::access_token(&ctx, &snapshot.secret, &peer);
         }
-        Route::HostReadGet(host_read::Route::VapidKey) if !app.node_enabled => {
+        Route::HostReadGet(host_read::Route::VapidKey) => {
             return web_push::vapid(&ctx, &app.vapid_key).await;
         }
-        Route::HostReadGet(host_read::Route::PushHealth) if !app.node_enabled => {
+        Route::HostReadGet(host_read::Route::PushHealth) => {
             return web_push::health(&app, &ctx).await;
         }
-        Route::HostReadGet(host_read::Route::Notify) if !app.node_enabled => {
+        Route::HostReadGet(host_read::Route::Notify) => {
             return notification_reads::settings(&app, &ctx).await;
         }
         Route::HostReadGet(
             route @ (host_read::Route::Funnel
             | host_read::Route::Ipv6
             | host_read::Route::Sakurafrp),
-        ) if !app.node_enabled => {
+        ) => {
             return tunnel_settings::read_status(&app, &ctx, route).await;
         }
-        Route::HostReadGet(host_read::Route::Tunnel) if !app.node_enabled => {
+        Route::HostReadGet(host_read::Route::Tunnel) => {
             return tunnel_settings::settings(&app, &ctx).await;
         }
-        Route::HostReadGet(host_read::Route::Power) if !app.node_enabled => {
+        Route::HostReadGet(host_read::Route::Power) => {
             let local = http_gate::is_local_request(&peer, &ctx.headers);
             return match app.power.settings(local).await {
                 Ok(settings) => express::json(&ctx, 200, &settings, &[]),
                 Err(()) => express::error(&ctx, 500, "cannot read power settings"),
             };
         }
-        Route::HostReadGet(host_read::Route::Battery) if !app.node_enabled => {
+        Route::HostReadGet(host_read::Route::Battery) => {
             return express::json(&ctx, 200, &app.battery.read(&app.power).await, &[]);
         }
-        Route::HostReadGet(route) => return host_read::handle(&ctx, route, host, &peer).await,
-        Route::TurnLedger(turn_ledger::Route::Ledger) if !app.node_enabled => {
+        Route::TurnLedger(turn_ledger::Route::Ledger) => {
             return turn_ledger::native_ledger(&app, &ctx).await;
         }
-        Route::TurnLedger(turn_ledger::Route::TrustGet | turn_ledger::Route::TrustPost)
-            if !app.node_enabled =>
-        {
+        Route::TurnLedger(turn_ledger::Route::TrustGet | turn_ledger::Route::TrustPost) => {
             return turn_ledger::native_codex_trust_for_app(&app, &ctx).await;
         }
-        Route::TurnLedger(route) => return turn_ledger::handle(&ctx, route, host).await,
         Route::FilesGet => return file_transfer::files(&app, &ctx, host).await,
         Route::SubagentDefaultsGet => return subagent_defaults::get(&app, &ctx, host).await,
         Route::SubagentDefaultsSync => {
@@ -1752,7 +1715,7 @@ pub async fn handle(
             return provider_balance::handle(&app, route, &ctx, host).await
         }
         Route::AutoProviderRouting(route) => {
-            return auto_provider_routing::handle(&app, route, &ctx, &body, host).await
+            return auto_provider_routing::handle(&app, route, &ctx, &body).await
         }
         Route::VoiceGateway(route) => {
             return voice_gateway::handle(&app, route, &ctx, &body, host).await

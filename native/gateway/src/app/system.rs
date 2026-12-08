@@ -1,23 +1,15 @@
 //! `GET/HEAD /api/server-info`, `GET/HEAD /api/version-check` and
-//! `GET/HEAD /api/debug/codex-proxy-trace`, retired from `src/routes/system.js`.
+//! `GET/HEAD /api/debug/codex-proxy-trace`.
 //!
 //! The rules — LAN address ranking, semver comparison, remote tag selection,
 //! the DTO shapes and their key order — live in `multicc_core::system_info`.
-//! Node keeps only what a front-door process cannot know: its own network
-//! interfaces, port/bind, uptime, the cached install version, the Codex proxy
-//! trace ring, and `git ls-remote` (repo-actor owns the git environment: the
-//! runtime-patched PATH, the non-interactive env and the per-repo queue). All
-//! of that crosses the host port ([`crate::host_port`]); see
-//! `src/routes/host-read-host.js` for that side.
 //!
-//! The GitHub release fetch moved here and uses the front door's shared
-//! outbound client ([`crate::outbound`]), so it follows the same proxy policy
-//! as the Node runtime (loopback direct, `NO_PROXY` direct, HTTP(S) proxy
-//! otherwise); the certificate story is native roots plus
-//! `NODE_EXTRA_CA_CERTS`. Redirects stay unfolded, like the retired
-//! `https.get`. One test hook exists: `MULTICC_VERSION_CHECK_RELEASES_URL`
-//! retargets the fetch (and may be plain HTTP), which is how the integration
-//! tests and the differential harness script the upstream answer.
+//! The GitHub release fetch uses the gateway's shared outbound client
+//! ([`crate::outbound`]), following the system proxy policy (loopback direct,
+//! `NO_PROXY` direct, HTTP(S) proxy otherwise) with native roots plus
+//! `NODE_EXTRA_CA_CERTS`. One test hook exists:
+//! `MULTICC_VERSION_CHECK_RELEASES_URL` retargets the fetch (and may be plain
+//! HTTP).
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -32,31 +24,14 @@ use url::Url;
 
 use crate::app::express::{self, RequestCtx};
 use crate::app::App;
-use crate::host_port;
 use crate::outbound::{Outbound, Request};
-
-/// The host port the Node child serves (`src/routes/host-read-host.js`).
-const HOST_PATH: &str = "/api/__host/system";
 
 const RELEASES_URL: &str = "https://api.github.com/repos/lsjwzh/MultiCC/releases/latest";
 
-/// Node's `https.get(…, { timeout: 15000 })` is a socket-inactivity timeout;
-/// this is a whole-request deadline instead (documented in docs/gateway.md §9).
+/// Whole-request deadline for GitHub release and `git ls-remote` discovery.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn unavailable(ctx: &RequestCtx) -> Response<Body> {
-    express::json(
-        ctx,
-        503,
-        &json!({
-            "error": "主机信息接口尚未就绪，请更新原生模块",
-            "code": "rust_backend_unavailable",
-        }),
-        &[],
-    )
-}
-
-/// Read the public listener and process facts from their owner in standalone mode.
+/// Read the public listener and process facts from their owner.
 pub async fn local_server_info(
     app: &Arc<App>,
     ctx: &RequestCtx,
@@ -92,32 +67,6 @@ pub async fn local_server_info(
     match result {
         Ok(Ok(info)) => express::json(ctx, 200, &info, &[]),
         _ => express::error(ctx, 500, "cannot read network interfaces"),
-    }
-}
-
-/// `GET /api/server-info`: Node reports its own facts, Rust ranks and renders.
-pub async fn server_info(ctx: &RequestCtx, host: u16) -> Response<Body> {
-    let facts = match host_port::call(host, HOST_PATH, &json!({ "op": "server-info" })).await {
-        Ok(value) => value,
-        Err(_) => return unavailable(ctx),
-    };
-    express::json(ctx, 200, &system_info::server_info(&facts), &[])
-}
-
-/// `GET /api/debug/codex-proxy-trace`: the limit rule is Rust's
-/// (`Number(…)` + `Number.isInteger && > 0`, capped at 200); the ring is
-/// Node's, and the host applies the slice it was given.
-pub async fn codex_proxy_trace(ctx: &RequestCtx, host: u16) -> Response<Body> {
-    let limit = system_info::proxy_trace_limit(&query_value(&ctx.original_url, "limit"));
-    let answer = host_port::call(host, HOST_PATH, &json!({ "op": "trace", "limit": limit })).await;
-    match answer {
-        Ok(value) => match value.get("entries") {
-            Some(entries @ Value::Array(_)) => {
-                express::json(ctx, 200, &json!({ "entries": entries }), &[])
-            }
-            _ => unavailable(ctx),
-        },
-        Err(_) => unavailable(ctx),
     }
 }
 
@@ -274,10 +223,9 @@ pub(super) async fn fetch_latest_release(outbound: &Outbound) -> Result<Option<S
     })
 }
 
-/// `GET /api/version-check`. This route never 503s: the retired handler caught
-/// everything into the frozen default DTO, and a failed tag discovery (API
-/// error or git fallback miss) is data, not an outage.
-pub async fn version_check(app: &Arc<App>, ctx: &RequestCtx, host: u16) -> Response<Body> {
+/// `GET /api/version-check`. This route never 503s: a failed tag discovery
+/// (API error or git fallback miss) is data, not an outage.
+pub async fn version_check(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
     let install = {
         let app = Arc::clone(app);
         tokio::task::spawn_blocking(move || read_install_metadata(&app)).await
@@ -291,24 +239,10 @@ pub async fn version_check(app: &Arc<App>, ctx: &RequestCtx, host: u16) -> Respo
         Ok(tag) => latest = tag,
         Err(_) => api_error = true,
     }
-    if latest.is_none() {
-        latest = if app.node_enabled {
-            host_port::call(host, HOST_PATH, &json!({"op":"ls-remote"}))
-                .await
-                .ok()
-                .filter(|answer| answer["ok"] == true)
-                .and_then(|answer| {
-                    system_info::latest_tag_from_remote(
-                        answer["output"].as_str().unwrap_or_default(),
-                    )
-                })
-        } else if release_source_override().is_none() {
-            local_latest_tag(app).await
-        } else {
-            // A configured standalone source owns the result, including a
-            // missing tag. Keep fixture checks on their configured source.
-            None
-        };
+    if latest.is_none() && release_source_override().is_none() {
+        // Only fall back to git ls-remote when no test/override releases URL is
+        // configured; a configured source owns the result, including missing tags.
+        latest = local_latest_tag(app).await;
     }
     express::json(
         ctx,

@@ -29,10 +29,8 @@ use url::Url;
 
 use crate::app::express::{self, RequestCtx};
 use crate::app::App;
-use crate::host_port;
 use crate::outbound::{Outbound, Request};
 
-const VAULT_PATH: &str = "/api/__host/secrets-vault";
 const VAULT_SOURCE: &str = "routing_test";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -124,22 +122,6 @@ async fn fetch_jev(
     ))
 }
 
-async fn vault_key(host_port_num: u16, name: &str) -> Option<String> {
-    let answer = host_port::call(
-        host_port_num,
-        VAULT_PATH,
-        &json!({ "op": "reveal", "name": name, "source": VAULT_SOURCE }),
-    )
-    .await
-    .ok()?;
-    if answer.get("ok") != Some(&Value::Bool(true)) {
-        return None;
-    }
-    let value = answer.get("value")?.as_str()?;
-    let trimmed = value.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
 async fn classify(
     outbound: &Outbound,
     plan: &provider_misc::RoutingPlan,
@@ -191,13 +173,7 @@ pub(crate) async fn evaluate(
     smart_routing::jev_external_verdict(&verdict, Some(started.elapsed().as_secs_f64() * 1000.0))
 }
 
-pub async fn handle(
-    app: &App,
-    route: Route,
-    ctx: &RequestCtx,
-    body: &Value,
-    host_port_num: u16,
-) -> Response<Body> {
+pub async fn handle(app: &App, route: Route, ctx: &RequestCtx, body: &Value) -> Response<Body> {
     if route == Route::TestOptions {
         return super::options(ctx, "POST");
     }
@@ -206,11 +182,7 @@ pub async fn handle(
         Ok(plan) => plan,
         Err(dto) => return express::json(ctx, 400, &dto, &[]),
     };
-    let key = if !app.node_enabled {
-        super::secrets_vault::read_key(app, &plan.api_key_name, VAULT_SOURCE, None).await
-    } else {
-        vault_key(host_port_num, &plan.api_key_name).await
-    };
+    let key = super::secrets_vault::read_key(app, &plan.api_key_name, VAULT_SOURCE, None).await;
     let endpoint = std::env::var("MULTICC_ROUTING_TEST_URL")
         .ok()
         .filter(|value| !value.is_empty());

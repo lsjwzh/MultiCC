@@ -20,12 +20,10 @@
 use axum::body::Body;
 use axum::http::{Method, Response};
 use multicc_core::http_gate;
-use multicc_core::turn_ledger_contract::snapshot;
 use serde_json::{json, Value};
 
 use crate::app::express::{self, RequestCtx};
 use crate::app::App;
-use crate::host_port;
 use multicc_core::turn_hook::runtime;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -130,10 +128,7 @@ pub(crate) async fn native_codex_trust_for_app(app: &App, ctx: &RequestCtx) -> R
     native_codex_trust(app, ctx, approved).await
 }
 
-/// The host port the Node child serves (`src/routes/host-read-host.js`).
-const HOST_PATH: &str = "/api/__host/turn-ledger";
-
-/// The retired `launchFor` 409 body.
+/// The 409 body when a session is not a launched Codex terminal.
 const NOT_LAUNCHED: &str = "not a launched codex terminal";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -297,107 +292,10 @@ pub(crate) async fn native_codex_trust(
     }
 }
 
-async fn host(host_port_num: u16, payload: Value) -> Option<Value> {
-    host_port::call(host_port_num, HOST_PATH, &payload)
-        .await
-        .ok()
-}
-
-fn host_ok(answer: &Value) -> bool {
-    answer.get("ok") == Some(&Value::Bool(true))
-}
-
-/// `GET|HEAD /api/sessions/:id/turn-ledger`.
-async fn ledger(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
-    let Some(session_id) = session_id_from_path(&ctx.path) else {
-        return internal(ctx, "turn ledger: no session id");
-    };
-    let Some(answer) = host(
-        host_port_num,
-        json!({ "op": "ledger", "sessionId": session_id }),
-    )
-    .await
-    else {
-        return internal(ctx, "turn ledger: host port unavailable");
-    };
-    if !host_ok(&answer) {
-        return internal(ctx, "turn ledger: host port refused");
-    }
-    let body = json!({
-        "shadow": true,
-        "launch": answer.get("launch").cloned().unwrap_or(Value::Null),
-        "snapshot": snapshot(answer.get("record")),
-    });
-    express::json(ctx, 200, &body, &[])
-}
-
-/// `GET|HEAD|POST /api/sessions/:id/turn-hooks/codex-trust`.
-async fn trust(ctx: &RequestCtx, host_port_num: u16, write: bool) -> Response<Body> {
-    let Some(session_id) = session_id_from_path(&ctx.path) else {
-        return not_launched(ctx);
-    };
-    let launch = if is_session_id(&session_id) {
-        let Some(answer) = host(
-            host_port_num,
-            json!({ "op": "launch", "sessionId": session_id }),
-        )
-        .await
-        else {
-            return internal(ctx, "turn hooks: host port unavailable");
-        };
-        if !host_ok(&answer) {
-            return internal(ctx, "turn hooks: host port refused");
-        }
-        answer.get("launch").cloned().unwrap_or(Value::Null)
-    } else {
-        Value::Null
-    };
-    if launch.get("cli").and_then(Value::as_str) != Some("codex") {
-        return not_launched(ctx);
-    }
-    let answer = match host(
-        host_port_num,
-        json!({
-            "op": "trust",
-            "write": write,
-            "codexHome": launch.get("codexHome").cloned().unwrap_or(Value::Null),
-            "cwd": launch.get("cwd").cloned().unwrap_or(Value::Null),
-        }),
-    )
-    .await
-    {
-        Some(answer) => answer,
-        None => return internal(ctx, "turn hooks: host port unavailable"),
-    };
-    if host_ok(&answer) {
-        return express::json(
-            ctx,
-            200,
-            &answer.get("value").cloned().unwrap_or(Value::Null),
-            &[],
-        );
-    }
-    // The retired handler caught the installer's error and answered 502 with
-    // its message.
-    let message = answer
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or("codex app-server failed");
-    express::json(ctx, 502, &json!({ "error": message }), &[])
-}
-
-/// Answers one claimed turn-ledger route.
-pub async fn handle(ctx: &RequestCtx, route: Route, host_port_num: u16) -> Response<Body> {
-    match route {
-        Route::Ledger => ledger(ctx, host_port_num).await,
-        Route::TrustGet => trust(ctx, host_port_num, false).await,
-        Route::TrustPost => trust(ctx, host_port_num, true).await,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use multicc_core::turn_ledger_contract::snapshot;
 
     #[test]
     fn claims_follow_express_matching() {

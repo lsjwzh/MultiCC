@@ -26,6 +26,10 @@ struct Gateway {
 
 impl Gateway {
     async fn start(seed: impl FnOnce(&Path)) -> Self {
+        Self::start_with_env(seed, &[]).await
+    }
+
+    async fn start_with_env(seed: impl FnOnce(&Path), extra_env: &[(&str, String)]) -> Self {
         let root = std::env::temp_dir().join(format!(
             "multicc-provider-no-node-{}",
             multicc_core::random_id::random_uuid_v4().expect("test ID"),
@@ -63,6 +67,9 @@ impl Gateway {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(log));
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
         // Winsock cannot initialise without SystemRoot on Windows, and the
         // temp directories stay reachable for whatever the gateway spills.
         for key in ["SystemRoot", "SYSTEMROOT", "windir", "TEMP", "TMP"] {
@@ -826,4 +833,169 @@ async fn no_node_session_patch_reports_why_a_provider_selection_is_rejected() {
             .len(),
         2
     );
+}
+
+#[tokio::test]
+async fn no_node_auto_provider_routing_test_uses_local_vault() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let verdict = json!({
+        "answers": {
+            "tier": { "type": "choice", "choice": "t1", "probabilities": { "t1": 0.9, "t2": 0.1 } },
+            "complexity": { "type": "score", "score": 0, "probabilities": [0.9, 0.1] }
+        },
+        "providerMetadata": { "typesafe": { "confidence": { "tier": 0.9, "complexity": 0.9 } } }
+    })
+    .to_string();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jev_port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_bg = std::sync::Arc::clone(&seen);
+    let stub = tokio::spawn(async move {
+        let replies = vec![
+            (200u16, verdict),
+            (
+                401u16,
+                r#"{"error":{"message":"Invalid API key <script>"}}"#.to_string(),
+            ),
+        ];
+        for (status, body) in replies {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let split = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .unwrap_or(raw.len());
+            let head = String::from_utf8_lossy(&raw[..split]).to_string();
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            let mut req_body = raw.get(split + 4..).unwrap_or(&[]).to_vec();
+            while req_body.len() < length {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req_body.extend_from_slice(&buf[..n]);
+            }
+            seen_bg.lock().unwrap().push(format!(
+                "{head}\n---\n{}",
+                String::from_utf8_lossy(&req_body)
+            ));
+            let reason = if status == 200 { "OK" } else { "Unauthorized" };
+            let reply = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+
+    let gateway = Gateway::start_with_env(
+        |_| {},
+        &[(
+            "MULTICC_ROUTING_TEST_URL",
+            format!("http://127.0.0.1:{jev_port}/jev"),
+        )],
+    )
+    .await;
+
+    // 1) OPTIONS returns Allow: POST.
+    let opts = gateway
+        .admin(Method::OPTIONS, "/api/auto-provider/routing/test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(opts.status(), 200);
+    assert_eq!(
+        opts.headers().get("allow").and_then(|v| v.to_str().ok()),
+        Some("POST")
+    );
+
+    // 2) Invalid routing target is rejected with 400 before touching vault or Jev.
+    for bad in [
+        json!({ "apiKeyName": "../etc/passwd" }),
+        json!({ "gateway": "anthropic" }),
+        json!({ "gateway": "custom", "endpoint": "http://jev.example/v1" }),
+    ] {
+        let resp = gateway
+            .admin(Method::POST, "/api/auto-provider/routing/test")
+            .json(&bad)
+            .send()
+            .await
+            .unwrap();
+        let body = json_body(resp, 400).await;
+        assert_eq!(body["code"], "invalid_routing_target");
+        assert!(!body.to_string().contains("../etc/passwd"));
+    }
+
+    // 3) Missing secret returns jev_key_missing without hitting Jev.
+    let missing = gateway
+        .admin(Method::POST, "/api/auto-provider/routing/test")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    let missing_json = json_body(missing, 200).await;
+    assert_eq!(missing_json["ok"], false);
+    assert_eq!(missing_json["code"], "jev_key_missing");
+    assert!(seen.lock().unwrap().is_empty());
+
+    // 4) Seed VERCEL_API_KEY in the native local vault, then verify 200 tier + 401 rejection.
+    let create_secret = gateway
+        .admin(Method::POST, "/api/secrets")
+        .json(&json!({ "name": "VERCEL_API_KEY", "value": "vck_route_test" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        create_secret.status().is_success(),
+        "seed secret failed: {}",
+        create_secret.status()
+    );
+
+    let ok_resp = gateway
+        .admin(Method::POST, "/api/auto-provider/routing/test")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    let ok_json = json_body(ok_resp, 200).await;
+    assert_eq!(ok_json["ok"], true);
+    assert_eq!(ok_json["tier"], "t1");
+    assert!(ok_json["latencyMs"].is_number());
+
+    let reject_resp = gateway
+        .admin(Method::POST, "/api/auto-provider/routing/test")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    let reject_json = json_body(reject_resp, 200).await;
+    assert_eq!(reject_json["ok"], false);
+    assert_eq!(reject_json["code"], "jev_http_401");
+    assert_eq!(reject_json["status"], 401);
+    assert_eq!(reject_json["detail"], "Invalid API key <script>");
+
+    stub.await.unwrap();
+    let recorded = seen.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert!(recorded[0]
+        .to_ascii_lowercase()
+        .contains("authorization: bearer vck_route_test"));
 }

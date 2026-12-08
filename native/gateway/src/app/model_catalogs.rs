@@ -17,23 +17,15 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Method, Response};
 use multicc_core::http_gate::{query_value, QueryValue};
-use multicc_core::js::serde::{js_string, truthy, value_or_empty};
-use serde_json::{json, Map, Value};
+use multicc_core::js::serde::value_or_empty;
+use serde_json::{json, Value};
 
 use crate::app::express::{self, RequestCtx};
-use crate::host_port;
 
 #[path = "provider_cli_catalog.rs"]
 mod cli_catalog;
 #[path = "provider_model_runtime.rs"]
 pub(super) mod provider_runtime;
-
-/// The host port the Node child serves (`src/routes/model-catalogs-host.js`).
-use multicc_core::cli_catalog_host::HOST_PATH;
-
-/// The legacy Codex path (`GET /api/codex/models` without `providerId`/`poll`)
-/// waits for a full native refresh; Node had no timeout on it.
-const LEGACY_REFRESH_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Catalog {
@@ -187,33 +179,8 @@ fn query_absent(ctx: &RequestCtx, name: &str) -> bool {
     }
 }
 
-fn unavailable(ctx: &RequestCtx) -> Response<Body> {
-    express::json(
-        ctx,
-        503,
-        &json!({
-            "error": "模型目录接口尚未就绪，请更新原生模块",
-            "code": "rust_backend_unavailable",
-        }),
-        &[],
-    )
-}
-
-async fn host(host: u16, payload: Value) -> Option<Value> {
-    host_port::call(host, HOST_PATH, &payload).await.ok()
-}
-
-fn js_length_nonzero(value: Option<&Value>) -> bool {
-    match value {
-        Some(Value::Array(items)) => !items.is_empty(),
-        Some(Value::String(text)) => !text.is_empty(),
-        Some(Value::Object(_)) => false,
-        _ => false,
-    }
-}
-
-/// `GET|HEAD /api/{opencode,qoder,grok,commandcode,codebuddy}/models`.
-pub async fn catalog(catalog: Catalog, ctx: &RequestCtx, _host_port_num: u16) -> Response<Body> {
+/// `GET|HEAD /api/{opencode,qoder,grok,commandcode,codebuddy,agy}/models`.
+pub async fn catalog(catalog: Catalog, ctx: &RequestCtx) -> Response<Body> {
     if catalog == Catalog::Agy {
         let refresh = flag(&query_text(ctx, "refresh"));
         let raw_account = query_text(ctx, "accountId");
@@ -264,33 +231,6 @@ pub async fn catalog(catalog: Catalog, ctx: &RequestCtx, _host_port_num: u16) ->
     }
 }
 
-/// `GET|HEAD /api/providers/:id/models`.
-pub async fn provider(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
-    // The id was only used to claim the path; decode it from the raw path here.
-    let Some(id) = provider_id_from_path(&ctx.path) else {
-        return express::json(ctx, 404, &json!({ "error": "provider not found" }), &[]);
-    };
-    let id = id.as_str();
-    let refresh = flag(&query_text(ctx, "refresh"));
-    let Some(answer) = host(
-        host_port_num,
-        json!({ "op": "provider", "providerId": id, "refresh": refresh }),
-    )
-    .await
-    else {
-        return unavailable(ctx);
-    };
-    let status = answer
-        .get("status")
-        .and_then(Value::as_u64)
-        .and_then(|code| u16::try_from(code).ok())
-        .unwrap_or(500);
-    let body = answer.get("body").cloned().unwrap_or(Value::Null);
-    // The retired handler set this before its availability check, so 404s carry
-    // it too.
-    express::json(ctx, status, &body, &[("Cache-Control", "no-store")])
-}
-
 pub async fn provider_native(app: &std::sync::Arc<super::App>, ctx: &RequestCtx) -> Response<Body> {
     let Some(id) = provider_id_from_path(&ctx.path) else {
         return express::json(ctx, 404, &json!({"error":"provider not found"}), &[]);
@@ -324,178 +264,6 @@ pub async fn codex_native(
         .await
         .unwrap_or_else(|_| (500, json!({"error":"codex catalog refresh failed"})));
     express::json(ctx, status, &body, &[("Cache-Control", "no-store")])
-}
-
-/// `GET /api/codex/models` (`sync == false`) and `POST /api/codex/models/sync`.
-pub async fn codex(
-    ctx: &RequestCtx,
-    body: &Value,
-    host_port_num: u16,
-    sync: bool,
-) -> Response<Body> {
-    // `String(req.query?.providerId || req.body?.providerId || 'codex-official')`
-    let query_provider = query_text(ctx, "providerId");
-    let provider_id = if !query_provider.is_empty() {
-        query_provider
-    } else {
-        let from_body = body
-            .as_object()
-            .and_then(|object| object.get("providerId"))
-            .filter(|value| truthy(value))
-            .map(js_string)
-            .unwrap_or_default();
-        if from_body.is_empty() {
-            "codex-official".to_string()
-        } else {
-            from_body
-        }
-    };
-    let Some(state) = host(
-        host_port_num,
-        json!({ "op": "codex-state", "providerId": provider_id }),
-    )
-    .await
-    else {
-        return unavailable(ctx);
-    };
-    if state.get("error") == Some(&Value::Bool(true)) {
-        return express::error(ctx, 500, "codex provider lookup failed");
-    }
-    if state.get("found") != Some(&Value::Bool(true)) {
-        return express::json(ctx, 404, &json!({ "error": "账号线路不存在" }), &[]);
-    }
-    if state.get("appType").and_then(Value::as_str) != Some("codex") {
-        return express::json(
-            ctx,
-            400,
-            &json!({ "error": "该线路不是 Codex 官方账号" }),
-            &[],
-        );
-    }
-    if state.get("official") != Some(&Value::Bool(true)) {
-        // 借道（第三方中转）线路: the live catalog behind the same fetch as
-        // /api/providers/:id/models, reshaped for loadCodexModels().
-        let Some(result) = host(
-            host_port_num,
-            json!({
-                "op": "provider",
-                "providerId": value_or_empty(state.get("id")),
-                "refresh": flag(&query_text(ctx, "refresh")),
-            }),
-        )
-        .await
-        else {
-            return unavailable(ctx);
-        };
-        let rows = result
-            .get("body")
-            .and_then(|body| body.get("models"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let models: Vec<Value> = rows
-            .iter()
-            .map(|item| {
-                let model = item.get("model").cloned().unwrap_or(Value::Null);
-                let label = match item.get("label") {
-                    Some(value) if truthy(value) => value.clone(),
-                    _ => model.clone(),
-                };
-                json!({ "model": model, "label": label })
-            })
-            .collect();
-        let source = result
-            .get("body")
-            .and_then(|body| body.get("source"))
-            .filter(|value| truthy(value))
-            .cloned()
-            .unwrap_or_else(|| Value::String("fallback".to_string()));
-        let available = !models.is_empty();
-        return express::json(
-            ctx,
-            200,
-            &json!({
-                "models": models,
-                "source": source,
-                "cached": false,
-                "available": available,
-                "refreshing": false,
-                "fallback": "custom",
-                "diagnostic": {
-                    "code": if available { "ok" } else { "none" },
-                    "message": "",
-                },
-            }),
-            &[("Cache-Control", "no-store")],
-        );
-    }
-
-    // Official OAuth account. A request without `providerId` and `poll` is the
-    // old client: it waits for the global catalog. Everything else kicks one
-    // background refresh (never awaited) and answers from the current catalog,
-    // with `refreshing` telling the picker whether that kick is still running.
-    let refresh = flag(&query_text(ctx, "refresh"));
-    let mut poll_only = !sync && flag(&query_text(ctx, "poll")) && !refresh;
-    if !sync && query_absent(ctx, "providerId") && query_absent(ctx, "poll") {
-        let mut request =
-            json!({ "op": "codex-refresh", "providerId": "codex-official", "wait": true });
-        if refresh {
-            request["refresh"] = Value::Bool(true);
-        }
-        let Some(answer) =
-            host_port::call_with(host_port_num, HOST_PATH, &request, LEGACY_REFRESH_TIMEOUT)
-                .await
-                .ok()
-        else {
-            return unavailable(ctx);
-        };
-        if answer.get("error") == Some(&Value::Bool(true)) {
-            return express::error(ctx, 500, "codex catalog refresh failed");
-        }
-        poll_only = true;
-    }
-    if !poll_only {
-        let mut request = json!({
-            "op": "codex-refresh",
-            "providerId": value_or_empty(state.get("id")),
-            "wait": false,
-        });
-        if refresh {
-            request["refresh"] = Value::Bool(true);
-        }
-        let Some(answer) = host(host_port_num, request).await else {
-            return unavailable(ctx);
-        };
-        if answer.get("error") == Some(&Value::Bool(true)) {
-            return express::error(ctx, 500, "codex catalog refresh failed");
-        }
-    }
-    // Peek after the kick: `refreshing` must already see the pending refresh,
-    // exactly as the retired handler read it after `void refreshProvider(...)`.
-    let Some(state) = host(
-        host_port_num,
-        json!({ "op": "codex-state", "providerId": provider_id }),
-    )
-    .await
-    else {
-        return unavailable(ctx);
-    };
-    let mut result: Map<String, Value> = match state.get("peek") {
-        Some(Value::Object(object)) => object.clone(),
-        _ => Map::new(),
-    };
-    let available = js_length_nonzero(result.get("models"));
-    result.insert("available".to_string(), Value::Bool(available));
-    result.insert(
-        "refreshing".to_string(),
-        Value::Bool(state.get("refreshing") == Some(&Value::Bool(true))),
-    );
-    express::json(
-        ctx,
-        200,
-        &Value::Object(result),
-        &[("Cache-Control", "no-store")],
-    )
 }
 
 #[cfg(test)]

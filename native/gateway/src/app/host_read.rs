@@ -38,10 +38,6 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::app::express::{self, RequestCtx};
-use crate::host_port;
-
-/// The host port the Node child serves (`src/routes/host-read-host.js`).
-const HOST_PATH: &str = "/api/__host/host-read";
 
 const SAFE_PUSH_TYPES: [&str; 4] = ["succeeded", "completed", "waiting", "error"];
 
@@ -85,21 +81,6 @@ impl Route {
                 "GET,HEAD,POST"
             }
             _ => "GET,HEAD",
-        }
-    }
-
-    fn op(self) -> &'static str {
-        match self {
-            Route::VapidKey => "vapid-key",
-            Route::PushHealth => "push-health",
-            Route::Notify => "notify",
-            Route::Tunnel => "tunnel",
-            Route::Funnel => "funnel",
-            Route::Ipv6 => "ipv6",
-            Route::Sakurafrp => "sakurafrp",
-            Route::AccessToken => "access-token",
-            Route::Power => "power",
-            Route::Battery => "battery",
         }
     }
 }
@@ -385,42 +366,6 @@ fn echo_status_wrapper(ctx: &RequestCtx, payload: Option<&Value>) -> Response<Bo
     match payload {
         Some(value) => express::json(ctx, 200, &json!({ "status": value }), &[]),
         None => express::json(ctx, 200, &json!({}), &[]),
-    }
-}
-
-pub async fn handle(ctx: &RequestCtx, route: Route, host: u16, peer: &str) -> Response<Body> {
-    let mut payload = json!({ "op": route.op() });
-    if route == Route::Power {
-        // `deps.isLocalRequest(req)` in the retired handler. The Node child sees
-        // every host-port call as loopback, so the decision is made here on the
-        // real client address.
-        payload["canEdit"] = Value::Bool(http_gate::is_local_request(peer, &ctx.headers));
-    }
-    let answer = match host_port::call(host, HOST_PATH, &payload).await {
-        Ok(answer) => answer,
-        Err(_) => return internal(ctx, None, "host read host port unavailable"),
-    };
-    if answer.get("ok") != Some(&Value::Bool(true)) {
-        return internal_from_answer(ctx, &answer);
-    }
-    let payload = answer.get("payload");
-    match route {
-        Route::VapidKey => match payload {
-            // `{ publicKey: undefined }` serializes without the key.
-            None => express::json(ctx, 200, &json!({}), &[]),
-            Some(value) => express::json(ctx, 200, &json!({ "publicKey": value }), &[]),
-        },
-        Route::PushHealth => push_health(ctx, payload),
-        Route::Notify => notify(ctx, payload),
-        Route::Funnel => echo_status_wrapper(ctx, payload),
-        Route::AccessToken => {
-            let token =
-                multicc_core::js::serde::value_or_empty(payload.and_then(|p| p.get("token")));
-            access_token(ctx, &token, peer)
-        }
-        Route::Tunnel | Route::Ipv6 | Route::Sakurafrp | Route::Power | Route::Battery => {
-            echo_json(ctx, payload)
-        }
     }
 }
 

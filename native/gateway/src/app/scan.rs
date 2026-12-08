@@ -1,10 +1,9 @@
-//! `GET/HEAD /api/scan/history`, retired from `src/routes/scan.js`.
+//! `GET/HEAD /api/scan/history`, `GET/HEAD /api/scan/status`, and
+//! `POST /api/scan/run`.
 //!
 //! The query rule — `parseInt(req.query.limit, 10) || 20` — is
-//! `multicc_core::system_info::scan_history_limit`. The ring itself is Node's
-//! in-memory classify state, so the native host operation applies the `maxPasses` cap and
-//! calls the live array’s `slice(0, limit)` (including negative limits) and answers `{ seq, kept, passes }`; this side reassembles and
-//! validates that DTO. See `src/routes/host-read-host.js`.
+//! `multicc_core::system_info::scan_history_limit`. Scan passes and active job
+//! progress live in [`ScanHistory`].
 
 use axum::body::Body;
 use axum::http::Response;
@@ -13,55 +12,6 @@ use multicc_core::system_info;
 use serde_json::{json, Value};
 
 use crate::app::express::{self, RequestCtx};
-use crate::host_port;
-
-/// The host port the Node child serves (`src/routes/host-read-host.js`).
-const HOST_PATH: &str = "/api/__host/scan-history";
-
-fn unavailable(ctx: &RequestCtx) -> Response<Body> {
-    express::json(
-        ctx,
-        503,
-        &json!({
-            "error": "扫描历史接口尚未就绪，请更新原生模块",
-            "code": "rust_backend_unavailable",
-        }),
-        &[],
-    )
-}
-
-/// `GET /api/scan/history`.
-pub async fn history(ctx: &RequestCtx, host: u16) -> Response<Body> {
-    let limit = system_info::scan_history_limit(&query_value(&ctx.original_url, "limit"));
-    let answer = host_port::call(
-        host,
-        HOST_PATH,
-        &json!({ "op": "snapshot", "limit": limit }),
-    )
-    .await;
-    match answer {
-        // seq/kept are counts, passes the sliced ring; anything else is a
-        // stale Node and gets the standard unavailable shape.
-        Ok(value)
-            if value.get("seq").is_some_and(Value::is_number)
-                && value.get("kept").is_some_and(Value::is_number)
-                && value.get("passes").is_some_and(Value::is_array) =>
-        {
-            express::json(
-                ctx,
-                200,
-                &json!({
-                    "seq": value["seq"],
-                    "kept": value["kept"],
-                    "passes": value["passes"],
-                }),
-                &[],
-            )
-        }
-        Ok(_) => unavailable(ctx),
-        Err(_) => unavailable(ctx),
-    }
-}
 
 /// Bounded scan history. The classifier records finished passes in this store.
 #[derive(Default)]

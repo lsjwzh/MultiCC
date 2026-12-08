@@ -23,10 +23,6 @@ use serde_json::{json, Map, Value};
 
 use crate::app::express::{self, RequestCtx};
 use crate::app::{App, Route};
-use crate::host_port;
-
-/// The host port the Node child serves (`src/routes/host-read-host.js`).
-const HOST_PATH: &str = "/api/__host/agent-resources";
 
 /// `/api/agent-resources/skills`.
 const SKILLS: &str = "agent-resources/skills";
@@ -139,18 +135,6 @@ pub fn claim(method: &Method, path: &str) -> Option<Route> {
     None
 }
 
-fn unavailable(ctx: &RequestCtx) -> Response<Body> {
-    express::json(
-        ctx,
-        503,
-        &json!({
-            "error": "agent resources interface is not ready",
-            "code": "rust_backend_unavailable",
-        }),
-        &[],
-    )
-}
-
 fn presets_unavailable(ctx: &RequestCtx) -> Response<Body> {
     express::json(
         ctx,
@@ -164,25 +148,8 @@ fn not_found(ctx: &RequestCtx) -> Response<Body> {
     express::json(ctx, 404, &json!({ "error": "not found" }), &[])
 }
 
-async fn host(host_port_num: u16, payload: Value) -> Option<Value> {
-    host_port::call(host_port_num, HOST_PATH, &payload)
-        .await
-        .ok()
-}
-
 fn host_ok(answer: &Value) -> bool {
     answer.get("ok") == Some(&Value::Bool(true))
-}
-
-/// `GET|HEAD /api/agent-resources/skills`.
-pub async fn skills(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
-    let Some(answer) = host(host_port_num, json!({ "op": "skills" })).await else {
-        return unavailable(ctx);
-    };
-    if !host_ok(&answer) {
-        return unavailable(ctx);
-    }
-    skills_response(ctx, &answer)
 }
 
 fn skills_response(ctx: &RequestCtx, answer: &Value) -> Response<Body> {
@@ -213,17 +180,6 @@ fn skills_response(ctx: &RequestCtx, answer: &Value) -> Response<Body> {
     )
 }
 
-/// `GET|HEAD /api/agent-presets`.
-pub async fn presets(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
-    let Some(answer) = host(host_port_num, json!({ "op": "presets" })).await else {
-        return unavailable(ctx);
-    };
-    if !host_ok(&answer) {
-        return presets_unavailable(ctx);
-    }
-    presets_response(ctx, &answer)
-}
-
 fn presets_response(ctx: &RequestCtx, answer: &Value) -> Response<Body> {
     // `{ source, version, generatedAt, categories, featured, presets }` in
     // that order; `JSON.stringify` drops the keys the host left undefined.
@@ -251,35 +207,6 @@ fn presets_response(ctx: &RequestCtx, answer: &Value) -> Response<Body> {
     };
     body.insert("presets".to_string(), presets);
     express::json(ctx, 200, &Value::Object(body), &[])
-}
-
-/// `GET|HEAD /api/agent-presets/:id`.
-pub async fn preset(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
-    let Some(id) = preset_id_from_path(&ctx.path) else {
-        return not_found(ctx);
-    };
-    let Some(answer) = host(host_port_num, json!({ "op": "preset", "id": id })).await else {
-        return unavailable(ctx);
-    };
-    if !host_ok(&answer) {
-        return presets_unavailable(ctx);
-    }
-    if answer.get("found") != Some(&Value::Bool(true)) {
-        return not_found(ctx);
-    }
-    let preset = answer.get("preset").cloned().unwrap_or(Value::Null);
-    express::json(ctx, 200, &preset, &[])
-}
-
-/// `GET|HEAD /api/agent-resources/claude-sessions`.
-pub async fn claude_sessions(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
-    let Some(answer) = host(host_port_num, json!({ "op": "claude-sessions" })).await else {
-        return unavailable(ctx);
-    };
-    if !host_ok(&answer) {
-        return unavailable(ctx);
-    }
-    history_response(ctx, &answer)
 }
 
 fn history_response(ctx: &RequestCtx, answer: &Value) -> Response<Body> {
@@ -316,22 +243,6 @@ fn history_response(ctx: &RequestCtx, answer: &Value) -> Response<Body> {
     )
 }
 
-/// `DELETE /api/agent-resources/claude-sessions/:project/:id`.
-pub async fn delete_session(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
-    let Some((project, id)) = session_delete_params_from_path(&ctx.path) else {
-        return not_found(ctx);
-    };
-    let answer = host(
-        host_port_num,
-        json!({ "op": "claude-session-delete", "project": project, "id": id }),
-    )
-    .await;
-    let Some(answer) = answer else {
-        return unavailable(ctx);
-    };
-    remove_response(ctx, &answer)
-}
-
 fn remove_response(ctx: &RequestCtx, answer: &Value) -> Response<Body> {
     if host_ok(answer) {
         let mut body = Map::new();
@@ -354,71 +265,6 @@ fn remove_response(ctx: &RequestCtx, answer: &Value) -> Response<Body> {
         }
         _ => express::json(ctx, 500, &json!({ "error": "history delete failed" }), &[]),
     }
-}
-
-/// `DELETE /api/agent-resources/claude-sessions?olderThanDays=N`.
-pub async fn purge_sessions(ctx: &RequestCtx, host_port_num: u16) -> Response<Body> {
-    let Some(cutoff) = purge_cutoff(ctx) else {
-        return invalid_cutoff(ctx);
-    };
-
-    let Some(answer) = host(host_port_num, json!({ "op": "claude-sessions" })).await else {
-        return unavailable(ctx);
-    };
-    if !host_ok(&answer) {
-        return unavailable(ctx);
-    }
-    let sessions = match answer.get("sessions") {
-        Some(value @ Value::Array(_)) => value.clone(),
-        _ => Value::Array(Vec::new()),
-    };
-
-    let mut deleted = 0usize;
-    let mut freed = 0.0f64;
-    for session in sessions.as_array().map(Vec::as_slice).unwrap_or(&[]) {
-        if multicc_core::js::serde::truthy(session.get("linked").unwrap_or(&Value::Null)) {
-            continue;
-        }
-        let updated_ms = session
-            .get("updatedAt")
-            .and_then(Value::as_str)
-            .and_then(date_ms)
-            .unwrap_or(f64::NAN);
-        if !updated_ms.is_finite() || updated_ms >= cutoff {
-            continue;
-        }
-        // A non-string field is `undefined` on the retired handler's call; the
-        // host's remove then saw `undefined`. Keep the call, with an empty
-        // string, so the delete still happens exactly once.
-        let project = session.get("project").and_then(Value::as_str).unwrap_or("");
-        let id = session.get("id").and_then(Value::as_str).unwrap_or("");
-        let outcome = host(
-            host_port_num,
-            json!({ "op": "claude-session-delete", "project": project, "id": id }),
-        )
-        .await;
-        // A per-session failure (or an unreachable host mid-loop) is ignored,
-        // exactly like the retired `try { ... } catch (_) {}`.
-        if let Some(result) = outcome {
-            if host_ok(&result) {
-                deleted += 1;
-                freed += result
-                    .get("freed")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(f64::NAN);
-            }
-        }
-    }
-    express::json(
-        ctx,
-        200,
-        &json!({
-            "ok": true,
-            "deleted": deleted,
-            "freed": multicc_core::js::serde::number_value(freed),
-        }),
-        &[],
-    )
 }
 
 /// `new Date(text).getTime()` for the values `Date#toISOString` produces

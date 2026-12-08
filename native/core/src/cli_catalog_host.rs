@@ -13,7 +13,6 @@ use tokio::{
     process::Command,
 };
 
-pub const HOST_PATH: &str = "/api/__host/model-catalogs";
 pub const MAX_MODELS: usize = 1000;
 
 fn clean(s: &str) -> &str {

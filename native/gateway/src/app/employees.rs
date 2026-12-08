@@ -488,21 +488,6 @@ pub fn dispatch_sync(
     }
 }
 
-async fn legacy_redact(host_port_num: u16, content: String) -> Result<String, ()> {
-    let answer = crate::host_port::call_with(
-        host_port_num,
-        "/api/__host/secrets-vault",
-        &json!({"op":"redact-memory","text":content}),
-        std::time::Duration::from_secs(5),
-    )
-    .await
-    .map_err(|_| ())?;
-    if answer["ok"] != true {
-        return Err(());
-    }
-    answer["text"].as_str().map(str::to_owned).ok_or(())
-}
-
 async fn redact_memory_text<Fut>(
     redact: &impl Fn(String) -> Fut,
     content: String,
@@ -604,77 +589,36 @@ where
     Ok(payload)
 }
 
-#[cfg(test)]
-async fn prepare_memory_payload(
-    data_root: &Path,
-    route: Route,
-    request_path: &str,
-    body: &Value,
-    host_port_num: u16,
-) -> Result<Value, (u16, Value)> {
-    prepare_memory_payload_with(data_root, route, request_path, body, &|text| {
-        legacy_redact(host_port_num, text)
-    })
-    .await
-}
-
-async fn notify_employee_change(host_port_num: u16) {
-    if host_port_num != 0 {
-        // The read model also reconciles periodically if the host is unavailable.
-        let _ = crate::host_port::call_with(
-            host_port_num,
-            "/api/__host/air",
-            &json!({"op":"employees-changed"}),
-            std::time::Duration::from_secs(2),
-        )
-        .await;
-    }
-}
-
 pub async fn handle(
     app: &std::sync::Arc<App>,
     route: Route,
     ctx: &RequestCtx,
     body: &Value,
-    host_port_num: u16,
 ) -> Response<Body> {
-    if !app.node_enabled {
-        return handle_local(
-            app,
-            route,
-            ctx,
-            body,
-            |text| {
-                let vault = app.auth.local_vault();
-                async move {
-                    let vault = vault.ok_or(())?;
-                    tokio::task::spawn_blocking(move || {
-                        vault
-                            .redact_memory_text(multicc_core::js::JsString::from_rust_str(&text))
-                            .map(|redacted| redacted.to_string_lossy())
-                            .map_err(|_| ())
-                    })
-                    .await
-                    .map_err(|_| ())?
-                }
-            },
-            || async {
-                if let Err(error) = super::air_routes::native::refresh_after_write(app).await {
-                    eprintln!(
-                        "[multicc-gateway] could not refresh Air after employee write: {error}"
-                    );
-                }
-            },
-        )
-        .await;
-    }
     handle_local(
         app,
         route,
         ctx,
         body,
-        |text| legacy_redact(host_port_num, text),
-        || notify_employee_change(host_port_num),
+        |text| {
+            let vault = app.auth.local_vault();
+            async move {
+                let vault = vault.ok_or(())?;
+                tokio::task::spawn_blocking(move || {
+                    vault
+                        .redact_memory_text(multicc_core::js::JsString::from_rust_str(&text))
+                        .map(|redacted| redacted.to_string_lossy())
+                        .map_err(|_| ())
+                })
+                .await
+                .map_err(|_| ())?
+            }
+        },
+        || async {
+            if let Err(error) = super::air_routes::native::refresh_after_write(app).await {
+                eprintln!("[multicc-gateway] could not refresh Air after employee write: {error}");
+            }
+        },
     )
     .await
 }
@@ -744,76 +688,12 @@ where
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn employee_changes_notify_the_air_host_after_success() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let host = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            loop {
-                let mut chunk = [0; 2048];
-                let n = stream.read(&mut chunk).await.unwrap();
-                assert_ne!(n, 0);
-                request.extend_from_slice(&chunk[..n]);
-                if request
-                    .windows(b"employees-changed".len())
-                    .any(|w| w == b"employees-changed")
-                {
-                    break;
-                }
-            }
-            assert!(String::from_utf8_lossy(&request).contains("/api/__host/air"));
-            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}").await.unwrap();
-        });
-        notify_employee_change(port).await;
-        host.await.unwrap();
-        notify_employee_change(0).await;
+    async fn redact_ok(text: String) -> Result<String, ()> {
+        Ok(text.replace("test-private-secret", "[REDACTED]"))
     }
 
-    async fn redaction_host() -> u16 {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            loop {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut bytes = Vec::new();
-                let (offset, length) = loop {
-                    let mut chunk = [0; 4096];
-                    let n = stream.read(&mut chunk).await.unwrap();
-                    assert!(n > 0);
-                    bytes.extend_from_slice(&chunk[..n]);
-                    if let Some(pos) = bytes.windows(4).position(|v| v == b"\r\n\r\n") {
-                        let headers = String::from_utf8_lossy(&bytes[..pos]);
-                        let length = headers
-                            .lines()
-                            .find_map(|line| {
-                                let (key, value) = line.split_once(':')?;
-                                key.eq_ignore_ascii_case("content-length")
-                                    .then(|| value.trim().parse::<usize>().unwrap())
-                            })
-                            .unwrap();
-                        if bytes.len() >= pos + 4 + length {
-                            break (pos + 4, length);
-                        }
-                    }
-                };
-                let request: Value =
-                    serde_json::from_slice(&bytes[offset..offset + length]).unwrap();
-                assert_eq!(request["op"], "redact-memory");
-                let text = request["text"]
-                    .as_str()
-                    .unwrap()
-                    .replace("test-private-secret", "[REDACTED]");
-                let response = json!({"ok":true, "text":text}).to_string();
-                let header = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len());
-                stream.write_all(header.as_bytes()).await.unwrap();
-                stream.write_all(response.as_bytes()).await.unwrap();
-            }
-        });
-        port
+    async fn redact_unavailable(_text: String) -> Result<String, ()> {
+        Err(())
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -1140,17 +1020,23 @@ mod tests {
         let employee = created["employee"]["id"].as_str().unwrap();
         let memory_path = format!("/api/employees/{employee}/memory/action");
         let body = json!({"action":"add", "content":"交付前检查 test-private-secret 配置"});
-        let err = prepare_memory_payload(&root, Route::MemoryAction, &memory_path, &body, 0)
-            .await
-            .unwrap_err();
-        assert_eq!(err.0, 503);
-        assert!(!employee_memory_file(&root, employee).exists());
-        let payload = prepare_memory_payload(
+        let err = prepare_memory_payload_with(
             &root,
             Route::MemoryAction,
             &memory_path,
             &body,
-            redaction_host().await,
+            &redact_unavailable,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, 503);
+        assert!(!employee_memory_file(&root, employee).exists());
+        let payload = prepare_memory_payload_with(
+            &root,
+            Route::MemoryAction,
+            &memory_path,
+            &body,
+            &redact_ok,
         )
         .await
         .unwrap();
@@ -1172,12 +1058,12 @@ mod tests {
 
         let suggestions = format!("/api/employees/{employee}/suggestions");
         let body = json!({"taskId":"tsk_a", "segmentKey":"seg-a", "content":"检查 test-private-secret 配置再交付"});
-        let payload = prepare_memory_payload(
+        let payload = prepare_memory_payload_with(
             &root,
             Route::SuggestionsCreate,
             &suggestions,
             &body,
-            redaction_host().await,
+            &redact_ok,
         )
         .await
         .unwrap();
@@ -1195,12 +1081,12 @@ mod tests {
             let mut body =
                 json!({"taskId":"tsk_a", "segmentKey":"seg-a", "content":"检查配置再交付"});
             body[field] = "test-private-secret".into();
-            let err = prepare_memory_payload(
+            let err = prepare_memory_payload_with(
                 &root,
                 Route::SuggestionsCreate,
                 &suggestions,
                 &body,
-                redaction_host().await,
+                &redact_ok,
             )
             .await
             .unwrap_err();
@@ -1210,10 +1096,16 @@ mod tests {
         }
         let body = json!({"taskId":"tsk_a", "segmentKey":"seg-safe", "content":"检查配置再交付"});
         assert_eq!(
-            prepare_memory_payload(&root, Route::SuggestionsCreate, &suggestions, &body, 0)
-                .await
-                .unwrap_err()
-                .0,
+            prepare_memory_payload_with(
+                &root,
+                Route::SuggestionsCreate,
+                &suggestions,
+                &body,
+                &redact_unavailable,
+            )
+            .await
+            .unwrap_err()
+            .0,
             503
         );
         let (_, listed) = dispatch_sync(
@@ -1238,18 +1130,24 @@ mod tests {
         let id = legacy["suggestion"]["id"].as_str().unwrap();
         let accept = format!("{suggestions}/{id}/accept");
         assert_eq!(
-            prepare_memory_payload(&root, Route::SuggestionAccept, &accept, &json!({}), 0)
-                .await
-                .unwrap_err()
-                .0,
+            prepare_memory_payload_with(
+                &root,
+                Route::SuggestionAccept,
+                &accept,
+                &json!({}),
+                &redact_unavailable,
+            )
+            .await
+            .unwrap_err()
+            .0,
             503
         );
-        let payload = prepare_memory_payload(
+        let payload = prepare_memory_payload_with(
             &root,
             Route::SuggestionAccept,
             &accept,
             &json!({}),
-            redaction_host().await,
+            &redact_ok,
         )
         .await
         .unwrap();
