@@ -732,27 +732,41 @@ async fn no_node_session_patch_reports_why_a_provider_selection_is_rejected() {
     })
     .await;
 
-    // 33 条候选超出智能池上限（真实场景：官方「全局智能」预设把全部原始线路
-    // 收进池子）：400 必须带上具体原因，而不是一句光秃秃的
+    // 非智能池超 12 条上限：400 必须带上具体原因，而不是一句光秃秃的
     // "invalid provider selection"。
-    let oversized: Vec<Value> = (1..=33)
-        .map(|i| {
-            json!({"providerId":format!("line-{i}"),"cli":"claude","autoModel":true,"effort":"auto"})
-        })
+    let oversized: Vec<Value> = (1..=13)
+        .map(|i| json!({"providerId":format!("line-{i}"),"cli":"claude"}))
         .collect();
     let rejected = gateway
         .admin(Method::PATCH, "/api/sessions/s")
         .json(&json!({"providerSelection":{
-            "version":1,"mode":"auto","candidates":oversized,
-            "routing":{"version":1,"provider":"smart","tiering":"intelligence"}
+            "version":1,"mode":"auto","candidates":oversized
         }}))
         .send()
         .await
         .unwrap();
     assert_eq!(
         json_body(rejected, 400).await["error"],
-        "Auto Provider requires 2-32 candidates"
+        "Auto Provider requires 2-12 candidates"
     );
+
+    // 智能池不设上限（2026-12-08 起）：官方「全局智能」预设在装满线路的机器上
+    // 会收进 57 条候选，必须能正常落盘。
+    let wide: Vec<Value> = (1..=57)
+        .map(|i| {
+            json!({"providerId":format!("line-{i}"),"cli":"claude","autoModel":true,"effort":"auto"})
+        })
+        .collect();
+    let saved_wide = gateway
+        .admin(Method::PATCH, "/api/sessions/s")
+        .json(&json!({"providerSelection":{
+            "version":1,"mode":"auto","candidates":wide,
+            "routing":{"version":1,"provider":"smart","tiering":"intelligence"}
+        }}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved_wide.status(), reqwest::StatusCode::OK);
 
     // 合法的智能池正常落盘。
     let saved = gateway

@@ -273,17 +273,13 @@ test('buildAutoSelection：禁用的行不参与，空 providerId 也跳过', ()
   assert.deepEqual(result.value.candidates.map(c => c.providerId), ['codex-official', 'kimi-x']);
 });
 
-test('buildAutoSelection：池子超过服务端上限就在本地拦住', () => {
-  // 「全局智能」（排除模式的智能切换）在装满线路的机器上会把全部原始线路
-  // 收进池子；不拦的话服务端只回一句 invalid provider selection（400），
-  // 用户根本不知道是线路太多。
+test('buildAutoSelection：非智能池超上限本地拦住，智能池不设上限', () => {
+  // 非智能池服务端上限 12，超了只回 400，这里先拦住；「全局智能」（排除模式
+  // 的智能切换）会把全部原始线路收进池子，2026-12-08 起服务端不再设上限。
   const many = count => Array.from({ length: count }, (_, i) => ({ providerId: `line-${i + 1}`, cli: 'claude', enabled: true }));
-  const smartOver = run.buildAutoSelection({ pick: run.PICK_SMART, rows: many(run.MAX_SMART_POOL_CANDIDATES + 1) });
-  assert.equal(smartOver.ok, false);
-  assert.equal(smartOver.code, 'too_many_candidates');
-  assert.match(smartOver.error, /32/);
-  const smartAtCap = run.buildAutoSelection({ pick: run.PICK_SMART, rows: many(run.MAX_SMART_POOL_CANDIDATES) });
-  assert.equal(smartAtCap.ok, true);
+  const smartWide = run.buildAutoSelection({ pick: run.PICK_SMART, rows: many(57) });
+  assert.equal(smartWide.ok, true);
+  assert.equal(smartWide.value.candidates.length, 57);
   const orderOver = run.buildAutoSelection({ pick: run.PICK_ORDER, rows: many(run.MAX_POOL_CANDIDATES + 1) });
   assert.equal(orderOver.ok, false);
   assert.equal(orderOver.code, 'too_many_candidates');
