@@ -138,15 +138,79 @@
     return Object.freeze({ sync, open, close, isOpen: () => !!menu?.classList.contains('open') });
   }
 
-  function accumulateLiveUsage(usage, bucket) {
-    if (!usage) return bucket;
-    const next = bucket || { inputTokens: 0, outputTokens: 0, cacheWrite: 0, cacheRead: 0 };
-    if (typeof usage.input_tokens === 'number') next.inputTokens += usage.input_tokens;
-    if (typeof usage.output_tokens === 'number' && usage.output_tokens > next.outputTokens) {
-      next.outputTokens = usage.output_tokens;
+  function mergeRequestUsage(current, usage) {
+    const hasInput = typeof usage.input_tokens === 'number';
+    const hasWrite = typeof usage.cache_creation_input_tokens === 'number';
+    const hasRead = typeof usage.cache_read_input_tokens === 'number';
+    const hasOutput = typeof usage.output_tokens === 'number';
+    const rawFresh = hasInput ? usage.input_tokens : 0;
+    const rawWrite = hasWrite ? usage.cache_creation_input_tokens : 0;
+    const rawRead = hasRead ? usage.cache_read_input_tokens : 0;
+    const rawOutput = hasOutput ? usage.output_tokens : 0;
+    const prevCache = current.cacheWrite + current.cacheRead;
+    const newCache = rawWrite + rawRead;
+    const newPrompt = rawFresh + newCache;
+    if (newPrompt > 0 && newCache > prevCache) {
+      if (hasInput) current.inputTokens = rawFresh;
+      if (hasWrite) current.cacheWrite = rawWrite;
+      if (hasRead) current.cacheRead = rawRead;
+    } else {
+      if (hasInput && rawFresh > current.inputTokens && (prevCache === 0 || newCache === prevCache)) {
+        current.inputTokens = rawFresh;
+      }
+      if (hasWrite && rawWrite > current.cacheWrite) current.cacheWrite = rawWrite;
+      if (hasRead && rawRead > current.cacheRead) current.cacheRead = rawRead;
     }
-    if (typeof usage.cache_creation_input_tokens === 'number') next.cacheWrite += usage.cache_creation_input_tokens;
-    if (typeof usage.cache_read_input_tokens === 'number') next.cacheRead += usage.cache_read_input_tokens;
+    if (hasOutput && rawOutput > current.outputTokens) current.outputTokens = rawOutput;
+  }
+
+  function accumulateLiveUsage(usage, bucket, phase) {
+    if (!usage) return bucket;
+    const next = bucket || {
+      inputTokens: 0, outputTokens: 0, cacheWrite: 0, cacheRead: 0,
+      _committed: { inputTokens: 0, outputTokens: 0, cacheWrite: 0, cacheRead: 0 },
+      _current: null,
+    };
+    if (!next._committed) {
+      next._committed = {
+        inputTokens: next.inputTokens || 0,
+        outputTokens: next.outputTokens || 0,
+        cacheWrite: next.cacheWrite || 0,
+        cacheRead: next.cacheRead || 0,
+      };
+      next._current = null;
+    }
+    if (phase === 'start') {
+      if (next._current) {
+        next._committed.inputTokens += next._current.inputTokens;
+        next._committed.outputTokens += next._current.outputTokens;
+        next._committed.cacheWrite += next._current.cacheWrite;
+        next._committed.cacheRead += next._current.cacheRead;
+      }
+      next._current = {
+        inputTokens: typeof usage.input_tokens === 'number' ? usage.input_tokens : 0,
+        outputTokens: typeof usage.output_tokens === 'number' ? usage.output_tokens : 0,
+        cacheWrite: typeof usage.cache_creation_input_tokens === 'number' ? usage.cache_creation_input_tokens : 0,
+        cacheRead: typeof usage.cache_read_input_tokens === 'number' ? usage.cache_read_input_tokens : 0,
+      };
+    } else if (phase === 'delta') {
+      if (!next._current) {
+        next._current = { inputTokens: 0, outputTokens: 0, cacheWrite: 0, cacheRead: 0 };
+      }
+      mergeRequestUsage(next._current, usage);
+    } else {
+      if (typeof usage.input_tokens === 'number') next._committed.inputTokens += usage.input_tokens;
+      if (typeof usage.output_tokens === 'number' && usage.output_tokens > next._committed.outputTokens) {
+        next._committed.outputTokens = usage.output_tokens;
+      }
+      if (typeof usage.cache_creation_input_tokens === 'number') next._committed.cacheWrite += usage.cache_creation_input_tokens;
+      if (typeof usage.cache_read_input_tokens === 'number') next._committed.cacheRead += usage.cache_read_input_tokens;
+    }
+    const cur = next._current;
+    next.inputTokens = next._committed.inputTokens + (cur ? cur.inputTokens : 0);
+    next.outputTokens = next._committed.outputTokens + (cur ? cur.outputTokens : 0);
+    next.cacheWrite = next._committed.cacheWrite + (cur ? cur.cacheWrite : 0);
+    next.cacheRead = next._committed.cacheRead + (cur ? cur.cacheRead : 0);
     return next;
   }
 

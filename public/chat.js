@@ -811,7 +811,7 @@ function clearStrayBgStatus(target) {
   });
 }
 
-function accumulateLiveUsage(usage, bucket) { return chatLiveUi.accumulateLiveUsage(usage, bucket); }
+function accumulateLiveUsage(usage, bucket, phase) { return chatLiveUi.accumulateLiveUsage(usage, bucket, phase); }
 function buildUsageLine(usage, roleBreakdown) { return chatLiveUi.buildUsageLine(usage, roleBreakdown); }
 function fmtDuration(ms) { return chatLiveUi.fmtDuration(ms); }
 function buildTimingLine(message) { return chatLiveUi.buildTimingLine(message); }

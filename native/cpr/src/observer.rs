@@ -148,15 +148,40 @@ impl Observer {
                 .usage
                 .clone()
                 .unwrap_or(json!({"inputTokens":0,"outputTokens":0,"cacheWrite":0,"cacheRead":0}));
-            for (raw, normalized) in [
-                ("input_tokens", "inputTokens"),
-                ("cache_creation_input_tokens", "cacheWrite"),
-                ("cache_read_input_tokens", "cacheRead"),
-            ] {
-                if let Some(n) = u[raw].as_u64() {
-                    // Compatible upstreams repeat these cumulative totals in
-                    // message_delta after message_start. Count each snapshot once.
-                    current[normalized] = json!(n.max(current[normalized].as_u64().unwrap_or(0)));
+            let prev_fresh = current["inputTokens"].as_u64().unwrap_or(0);
+            let prev_write = current["cacheWrite"].as_u64().unwrap_or(0);
+            let prev_read = current["cacheRead"].as_u64().unwrap_or(0);
+            let prev_cache = prev_write.saturating_add(prev_read);
+            let new_fresh = u["input_tokens"].as_u64();
+            let new_write = u["cache_creation_input_tokens"].as_u64();
+            let new_read = u["cache_read_input_tokens"].as_u64();
+            let new_cache = new_write.unwrap_or(0).saturating_add(new_read.unwrap_or(0));
+            let new_prompt = new_fresh.unwrap_or(0).saturating_add(new_cache);
+            if new_prompt > 0 && new_cache > prev_cache {
+                // Upstreams like Kimi send unsplit prompt total in message_start
+                // and deliver the actual fresh/cache_read split in message_delta.
+                if let Some(n) = new_fresh {
+                    current["inputTokens"] = json!(n);
+                }
+                if let Some(n) = new_write {
+                    current["cacheWrite"] = json!(n);
+                }
+                if let Some(n) = new_read {
+                    current["cacheRead"] = json!(n);
+                }
+            } else {
+                // Compatible upstreams repeat these cumulative totals (or trailing
+                // placeholder zeros) in message_delta after message_start.
+                if let Some(n) = new_fresh {
+                    if n > prev_fresh && (prev_cache == 0 || new_cache == prev_cache) {
+                        current["inputTokens"] = json!(n);
+                    }
+                }
+                if let Some(n) = new_write {
+                    current["cacheWrite"] = json!(n.max(prev_write));
+                }
+                if let Some(n) = new_read {
+                    current["cacheRead"] = json!(n.max(prev_read));
                 }
             }
             if let Some(n) = u["output_tokens"].as_u64() {
