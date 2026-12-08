@@ -38,8 +38,9 @@
   const INTELLIGENCE_TIERING = 'intelligence';
   const MAX_ATTEMPTS = 4;
   const MIN_ATTEMPTS = 2;
-  // 与服务端 auto_provider_config.rs 的 MAX_CANDIDATES 一致；智能池服务端不设上限。
+  // 与服务端 auto_provider_config.rs 一致：非智能池 12；智能池不限，超 100 截断。
   const MAX_POOL_CANDIDATES = 12;
+  const MAX_SERVER_PRIORITY = 100;
   const NATIVE_PREFIX = 'opencode-native:';
   // 厂商原生线路：CLI 自己管账号和模型目录，MultiCC provider 表里没有条目。
   // OpenCode 会有多条（Zen / Go / auth login），Command Code 只有一条。
@@ -80,8 +81,8 @@
     return Object.freeze({ ok: false, value: null, error, code });
   }
 
-  function ok(value) {
-    return Object.freeze({ ok: true, value, error: null, code: null });
+  function ok(value, note = null) {
+    return Object.freeze({ ok: true, value, error: null, code: null, note });
   }
 
   function clean(value) {
@@ -457,10 +458,14 @@
       }
     }
     for (const candidate of candidates) delete candidate._tier;
-    // 非智能池上限与服务端归一化一致：超了服务端只回 400，这里先用大白话拦住。
-    // 智能池不设上限（2026-12-08 起）——「全局智能」会把全部原始线路收进来。
+    // 上限与服务端一致：非智能超 12 先拦住；智能超 100 按池内顺序截断并提示。
     if (!smart && candidates.length > MAX_POOL_CANDIDATES) {
       return fail(`自动挑选最多支持 ${MAX_POOL_CANDIDATES} 条线路（现在有 ${candidates.length} 条），请删掉几行再保存。`, 'too_many_candidates');
+    }
+    let note = null;
+    if (smart && candidates.length > MAX_SERVER_PRIORITY) {
+      candidates.length = MAX_SERVER_PRIORITY;
+      note = `线路超过 ${MAX_SERVER_PRIORITY} 条，已按当前排序保留前 ${MAX_SERVER_PRIORITY} 条，其余未纳入。`;
     }
     const providers = Array.isArray(draft.providers) ? draft.providers : [];
     const selection = {
@@ -520,7 +525,7 @@
         ...(manual ? { tiers } : { tiering: 'price' }),
       };
     }
-    return ok(selection);
+    return ok(selection, note);
   }
 
   // 固定一条：provider + model 两个字段（providerSelection 归 null）。
@@ -2247,7 +2252,7 @@
       presetName.value = '';
       showPresetForm(false);
       renderPresets();
-      presetStatus.textContent = tt('runConfigPresetSavedDraft', '已存为预设；当前会话还需点击底部“保存”才会生效。');
+      presetStatus.textContent = tt('runConfigPresetSavedDraft', '已存为预设；当前会话还需点击底部“保存”才会生效。') + (built.note ? ` ${built.note}` : '');
     }
 
     // ── 添加线路：按 CLI 分组 ────────────────────────────────────────────────
@@ -2608,6 +2613,7 @@
           model: primary.model || null, effort: null, ...preferences.fields(false), subagent,
           ...(subagentFollowsGlobal(subagent) ? { subagentInherited: true } : {}) });
         await finishSubagentSync();
+        if (built.note) presetStatus.textContent = built.note;
         return;
       }
       const base = `/api/sessions/${encodeURIComponent(entry.sessionId)}`;
@@ -2619,6 +2625,7 @@
         ...(subagentFollowsGlobal(subagent) ? { subagentInherited: true } : {}) }, 'PATCH');
       await onSaved();
       await finishSubagentSync();
+      if (built.note) presetStatus.textContent = built.note;
     }
 
     // ── 交互 ────────────────────────────────────────────────────────────────

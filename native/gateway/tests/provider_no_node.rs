@@ -768,6 +768,37 @@ async fn no_node_session_patch_reports_why_a_provider_selection_is_rejected() {
         .unwrap();
     assert_eq!(saved_wide.status(), reqwest::StatusCode::OK);
 
+    // 超过 priority 上限（100）也不拒：按池内顺序截断取前 100，调用方拿着
+    // 截断前条数填的 maxAttempts（120）一并容忍。
+    let over: Vec<Value> = (1..=120)
+        .map(|i| {
+            json!({"providerId":format!("line-{i}"),"cli":"claude","autoModel":true,"effort":"auto"})
+        })
+        .collect();
+    let truncated = gateway
+        .admin(Method::PATCH, "/api/sessions/s")
+        .json(&json!({"providerSelection":{
+            "version":1,"mode":"auto","candidates":over,"maxAttempts":120,
+            "routing":{"version":1,"provider":"smart","tiering":"intelligence"}
+        }}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(truncated.status(), reqwest::StatusCode::OK);
+    let stored: Value =
+        serde_json::from_str(&fs::read_to_string(gateway.root.join("data/sessions.json")).unwrap())
+            .unwrap();
+    let rows = stored.get("data").unwrap_or(&stored).as_array().unwrap();
+    let session = rows.iter().find(|r| r["id"] == "s").unwrap();
+    assert_eq!(
+        session["providerSelection"]["candidates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        100
+    );
+    assert_eq!(session["providerSelection"]["maxAttempts"], json!(100));
+
     // 合法的智能池正常落盘。
     let saved = gateway
         .admin(Method::PATCH, "/api/sessions/s")

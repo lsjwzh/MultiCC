@@ -280,6 +280,15 @@ test('buildAutoSelection：非智能池超上限本地拦住，智能池不设�
   const smartWide = run.buildAutoSelection({ pick: run.PICK_SMART, rows: many(57) });
   assert.equal(smartWide.ok, true);
   assert.equal(smartWide.value.candidates.length, 57);
+  // 超过 100 条（服务端 priority 上限）不拒绝：按池内顺序保留前 100 并给提示。
+  const smartOver = run.buildAutoSelection({ pick: run.PICK_SMART, rows: many(120) });
+  assert.equal(smartOver.ok, true);
+  assert.equal(smartOver.value.candidates.length, 100);
+  assert.equal(smartOver.value.candidates[0].providerId, 'line-1');
+  assert.equal(smartOver.value.candidates[99].providerId, 'line-100');
+  assert.equal(smartOver.value.maxAttempts, 100);
+  assert.match(smartOver.note, /100/);
+  assert.equal(smartWide.note, null);
   const orderOver = run.buildAutoSelection({ pick: run.PICK_ORDER, rows: many(run.MAX_POOL_CANDIDATES + 1) });
   assert.equal(orderOver.ok, false);
   assert.equal(orderOver.code, 'too_many_candidates');
