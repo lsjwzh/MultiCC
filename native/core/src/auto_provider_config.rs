@@ -2109,10 +2109,13 @@ pub fn validate_provider_selection(request: &str) -> Result<String, String> {
 
 // ── stored selection helpers ────────────────────────────────────────────────
 
-fn normalize_value(input: &Value, facts: Facts) -> Result<Option<Value>, Pending> {
-    let result = run_selection(
+fn normalize_result(request: &str) -> Result<Value, String> {
+    let value: Value = crate::json_lenient::from_str(request).map_err(|error| error.to_string())?;
+    let facts = require_facts(&value)?;
+    let input = value.get("input").cloned().unwrap_or(Value::Null);
+    run_selection(
         facts,
-        input.clone(),
+        input,
         None,
         Flags {
             usable: false,
@@ -2120,7 +2123,12 @@ fn normalize_value(input: &Value, facts: Facts) -> Result<Option<Value>, Pending
             has_model_valid_for_provider: false,
         },
         Vec::new(),
-    )?;
+    )
+    .map_err(|_| "unexpected callback probe".to_string())
+}
+
+fn normalize_request(request: &str) -> Result<Option<Value>, String> {
+    let result = normalize_result(request)?;
     if truthy_opt(get(&result, "ok")) {
         Ok(get(&result, "value").cloned())
     } else {
@@ -2128,18 +2136,36 @@ fn normalize_value(input: &Value, facts: Facts) -> Result<Option<Value>, Pending
     }
 }
 
-fn normalize_request(request: &str) -> Result<Option<Value>, String> {
-    let value: Value = crate::json_lenient::from_str(request).map_err(|error| error.to_string())?;
-    let facts = require_facts(&value)?;
-    let input = value.get("input").cloned().unwrap_or(Value::Null);
-    normalize_value(&input, facts).map_err(|_| "unexpected callback probe".to_string())
-}
-
 pub fn normalize_stored_provider_selection(request: &str) -> Result<String, String> {
     match normalize_request(request)? {
         Some(selection) => serde_json::to_string(&selection).map_err(|error| error.to_string()),
         None => Ok("null".to_string()),
     }
+}
+
+/// Like [`normalize_stored_provider_selection`], but keeps the rejection
+/// reason: `{"selection":…,"error":…,"code":…}`. A legitimately cleared input
+/// (null or `mode:"manual"`) reports `selection: null` with a null error; a
+/// rejected one carries the human-readable cause, so the gateway can answer
+/// 400 with e.g. "Auto Provider requires 2-32 candidates" instead of a bare
+/// "invalid provider selection".
+pub fn normalize_stored_provider_selection_detail(request: &str) -> Result<String, String> {
+    let result = normalize_result(request)?;
+    let (selection, error, code) = if truthy_opt(get(&result, "ok")) {
+        (
+            get(&result, "value").cloned().unwrap_or(Value::Null),
+            Value::Null,
+            Value::Null,
+        )
+    } else {
+        (
+            Value::Null,
+            get(&result, "error").cloned().unwrap_or(Value::Null),
+            get(&result, "code").cloned().unwrap_or(Value::Null),
+        )
+    };
+    serde_json::to_string(&json!({"selection": selection, "error": error, "code": code}))
+        .map_err(|error| error.to_string())
 }
 
 /// The same normalization, kept as a value for kernels that derive from it
@@ -2879,5 +2905,65 @@ mod tests {
         )
         .unwrap();
         assert!(order_out.is_null());
+    }
+
+    #[test]
+    fn normalize_detail_keeps_the_rejection_reason() {
+        let facts = sample_facts();
+        // 超出智能池上限（真实场景：官方「全局智能」预设在装满线路的机器上会
+        // 收集 50+ 条候选）——调用方要能看到具体原因，而不是一句光秃秃的
+        // "invalid provider selection"。
+        let oversized = json!({
+            "version": 1,
+            "mode": "auto",
+            "candidates": (1..=33).map(|i| json!({
+                "providerId": format!("line-{i}"), "cli": "claude",
+                "autoModel": true, "effort": "auto",
+            })).collect::<Vec<_>>(),
+            "routing": { "version": 1, "provider": "smart", "tiering": "intelligence" },
+        });
+        let req = json!({ "facts": facts.clone(), "input": oversized });
+        let detail: Value = serde_json::from_str(
+            &normalize_stored_provider_selection_detail(&req.to_string()).unwrap(),
+        )
+        .unwrap();
+        assert!(detail["selection"].is_null());
+        assert_eq!(
+            detail["error"],
+            json!(format!(
+                "Auto Provider requires 2-{MAX_SMART_CANDIDATES} candidates"
+            ))
+        );
+        assert_eq!(detail["code"], json!("invalid_provider_candidates"));
+
+        // 合法输入：selection 有值，error/code 为 null。
+        let valid = json!({
+            "version": 1,
+            "mode": "auto",
+            "protocol": "anthropic",
+            "candidates": [
+                { "providerId": "a", "cli": "claude", "autoModel": true, "effort": "auto" },
+                { "providerId": "b", "cli": "claude", "autoModel": true, "effort": "auto" },
+            ],
+            "routing": { "version": 1, "provider": "smart", "tiering": "intelligence" },
+        });
+        let req = json!({ "facts": facts, "input": valid });
+        let detail: Value = serde_json::from_str(
+            &normalize_stored_provider_selection_detail(&req.to_string()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            detail["selection"]["candidates"].as_array().unwrap().len(),
+            2
+        );
+        assert!(detail["error"].is_null() && detail["code"].is_null());
+
+        // null 输入 = 清除自动挑选：selection null 但不是错误。
+        let req = json!({ "facts": sample_facts(), "input": Value::Null });
+        let detail: Value = serde_json::from_str(
+            &normalize_stored_provider_selection_detail(&req.to_string()).unwrap(),
+        )
+        .unwrap();
+        assert!(detail["selection"].is_null() && detail["error"].is_null());
     }
 }

@@ -38,6 +38,9 @@
   const INTELLIGENCE_TIERING = 'intelligence';
   const MAX_ATTEMPTS = 4;
   const MIN_ATTEMPTS = 2;
+  // 与服务端 auto_provider_config.rs 的 MAX_CANDIDATES / MAX_SMART_CANDIDATES 一致。
+  const MAX_POOL_CANDIDATES = 12;
+  const MAX_SMART_POOL_CANDIDATES = 32;
   const NATIVE_PREFIX = 'opencode-native:';
   // 厂商原生线路：CLI 自己管账号和模型目录，MultiCC provider 表里没有条目。
   // OpenCode 会有多条（Zen / Go / auth login），Command Code 只有一条。
@@ -455,6 +458,13 @@
       }
     }
     for (const candidate of candidates) delete candidate._tier;
+    // 池子上限与服务端归一化一致：超了服务端只回 400，这里先用大白话拦住。
+    const poolCap = smart ? MAX_SMART_POOL_CANDIDATES : MAX_POOL_CANDIDATES;
+    if (candidates.length > poolCap) {
+      return fail(smart
+        ? `智能切换最多支持 ${poolCap} 条线路（现在有 ${candidates.length} 条），请先在「排除」里去掉一些再保存。`
+        : `自动挑选最多支持 ${poolCap} 条线路（现在有 ${candidates.length} 条），请删掉几行再保存。`, 'too_many_candidates');
+    }
     const providers = Array.isArray(draft.providers) ? draft.providers : [];
     const selection = {
       version: 1,
@@ -2934,6 +2944,8 @@
     DEFAULT_TIERING,
     INTELLIGENCE_TIERING,
     MAX_ATTEMPTS,
+    MAX_POOL_CANDIDATES,
+    MAX_SMART_POOL_CANDIDATES,
     MIN_ATTEMPTS,
     MODE_AUTO,
     MODE_FIXED,

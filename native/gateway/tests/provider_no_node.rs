@@ -719,3 +719,66 @@ async fn no_node_multi_account_clis_codebuddy_key_accounts_vendor_byok_and_gemin
         .unwrap();
     assert_eq!(gemini_create.status(), reqwest::StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn no_node_session_patch_reports_why_a_provider_selection_is_rejected() {
+    let gateway = Gateway::start(|root| {
+        fs::write(
+            root.join("data/sessions.json"),
+            json!([{"id":"s","kind":"chat","cli":"claude","provider":"claude-official"}])
+                .to_string(),
+        )
+        .unwrap();
+    })
+    .await;
+
+    // 33 条候选超出智能池上限（真实场景：官方「全局智能」预设把全部原始线路
+    // 收进池子）：400 必须带上具体原因，而不是一句光秃秃的
+    // "invalid provider selection"。
+    let oversized: Vec<Value> = (1..=33)
+        .map(|i| {
+            json!({"providerId":format!("line-{i}"),"cli":"claude","autoModel":true,"effort":"auto"})
+        })
+        .collect();
+    let rejected = gateway
+        .admin(Method::PATCH, "/api/sessions/s")
+        .json(&json!({"providerSelection":{
+            "version":1,"mode":"auto","candidates":oversized,
+            "routing":{"version":1,"provider":"smart","tiering":"intelligence"}
+        }}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        json_body(rejected, 400).await["error"],
+        "Auto Provider requires 2-32 candidates"
+    );
+
+    // 合法的智能池正常落盘。
+    let saved = gateway
+        .admin(Method::PATCH, "/api/sessions/s")
+        .json(&json!({"providerSelection":{
+            "version":1,"mode":"auto",
+            "candidates":[
+                {"providerId":"line-1","cli":"claude","autoModel":true,"effort":"auto"},
+                {"providerId":"line-2","cli":"claude","autoModel":true,"effort":"auto"}
+            ],
+            "routing":{"version":1,"provider":"smart","tiering":"intelligence"}
+        }}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), reqwest::StatusCode::OK);
+    let stored: Value =
+        serde_json::from_str(&fs::read_to_string(gateway.root.join("data/sessions.json")).unwrap())
+            .unwrap();
+    let rows = stored.get("data").unwrap_or(&stored).as_array().unwrap();
+    let session = rows.iter().find(|r| r["id"] == "s").unwrap();
+    assert_eq!(
+        session["providerSelection"]["candidates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}

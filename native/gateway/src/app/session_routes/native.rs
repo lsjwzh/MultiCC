@@ -316,13 +316,22 @@ fn apply_profile(root: &Path, home: &Path, record: &mut Value, body: &Value) -> 
         }
     }
     if let Some(value) = body.get("providerSelection") {
-        let next = multicc_core::auto_provider_config::normalize_stored_provider_selection(
-            &json!({"input":value,"facts":multicc_core::provider_misc::routing_facts()})
-                .to_string(),
-        )
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string()))?;
+        let detail =
+            multicc_core::auto_provider_config::normalize_stored_provider_selection_detail(
+                &json!({"input":value,"facts":multicc_core::provider_misc::routing_facts()})
+                    .to_string(),
+            )
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string()))?;
+        let next = detail.get("selection").cloned().unwrap_or(Value::Null);
         if next.is_null() && !value.is_null() {
-            return Err(fail(400, "invalid provider selection"));
+            // 归一化拒绝时带上具体原因（如候选超上限），别让客户端只收到一句
+            // 摸不着头脑的 "invalid provider selection"。
+            let reason = detail
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .unwrap_or("invalid provider selection");
+            return Err(fail(400, reason));
         }
         if record["providerSelection"] != next {
             record
