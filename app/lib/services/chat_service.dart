@@ -350,17 +350,102 @@ class ChatService {
     });
   }
 
+  Map<String, dynamic> _remapRecordClientId(Map<String, dynamic> record) {
+    final id = record['clientMsgId']?.toString();
+    if (id != null && _shellClientIds.containsKey(id)) {
+      return {...record, 'clientMsgId': _shellClientIds[id]};
+    }
+    return record;
+  }
+
+  Map<String, dynamic> _remapShellEvent(Map<String, dynamic> msg) {
+    var mapped = _remapRecordClientId(msg);
+    final type = mapped['type'] as String? ?? '';
+    if (type == 'chat_msg_meta' && mapped['message'] is Map) {
+      mapped = {
+        ...mapped,
+        'message': _remapRecordClientId(
+          Map<String, dynamic>.from(mapped['message'] as Map),
+        ),
+      };
+    } else if (type == 'chat_history' && mapped['messages'] is List) {
+      mapped = {
+        ...mapped,
+        'messages': [
+          for (final item in mapped['messages'] as List)
+            if (item is Map)
+              _remapRecordClientId(Map<String, dynamic>.from(item))
+            else
+              item,
+        ],
+      };
+    } else if (type == 'session_queue') {
+      final next = Map<String, dynamic>.from(mapped);
+      if (next['items'] is List) {
+        next['items'] = [
+          for (final item in next['items'] as List)
+            if (item is Map)
+              _remapRecordClientId(Map<String, dynamic>.from(item))
+            else
+              item,
+        ];
+      }
+      if (next['active'] is Map) {
+        next['active'] = _remapRecordClientId(
+          Map<String, dynamic>.from(next['active'] as Map),
+        );
+      }
+      mapped = next;
+    }
+    return mapped;
+  }
+
+  bool _shouldBufferUnmappedShellReceipt(Map<String, dynamic> msg) {
+    final pending = _pendingShellInput;
+    if (pending == null || pending['type'] != 'user_message') return false;
+    final type = msg['type'] as String? ?? '';
+    if (type == 'chat_history') return false;
+    final receipt = msg['clientMsgId']?.toString();
+    if (receipt == null ||
+        !receipt.startsWith('sr_') ||
+        _shellClientIds.containsKey(receipt)) {
+      return false;
+    }
+    final pendingText = pending['text']?.toString();
+    final msgText = (msg['message'] is Map
+            ? (msg['message'] as Map)['content']
+            : msg['message'])
+        ?.toString();
+    if (pendingText != null &&
+        msgText != null &&
+        msgText.isNotEmpty &&
+        msgText != pendingText) {
+      return false;
+    }
+    return true;
+  }
+
   void _handleMessage(Map<String, dynamic> msg) {
     final type = msg['type'] as String? ?? '';
     if (msg['turnId'] is String) _controlTurnId = msg['turnId'] as String;
-    final receipt = msg['clientMsgId']?.toString();
-    if (receipt != null && _shellClientIds.containsKey(receipt)) {
-      msg = {...msg, 'clientMsgId': _shellClientIds[receipt]};
-    } else if (_pendingShellInput != null &&
-        receipt != null &&
-        receipt.startsWith('sr_')) {
+    if (_shouldBufferUnmappedShellReceipt(msg)) {
       _shellAdmissionEvents.add(msg);
       return;
+    }
+    msg = _remapShellEvent(msg);
+    if (type == 'error' && _pendingShellInput != null) {
+      final errClientId = msg['clientMsgId']?.toString();
+      final pendingClientId = _pendingShellInput?['clientMsgId']?.toString();
+      if (errClientId != null &&
+          errClientId.isNotEmpty &&
+          errClientId == pendingClientId) {
+        _setPendingShellInput(null);
+        final buffered = List<Map<String, dynamic>>.from(_shellAdmissionEvents);
+        _shellAdmissionEvents.clear();
+        for (final event in buffered) {
+          _handleMessage(event);
+        }
+      }
     }
     switch (type) {
       case 'task_shell_routed':

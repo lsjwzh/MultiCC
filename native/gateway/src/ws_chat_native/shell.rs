@@ -477,16 +477,23 @@ pub(super) async fn submit(
     message: &V,
     control_task: Option<&str>,
 ) -> (V, Option<V>) {
+    let client_id = message.get("clientMsgId").cloned().unwrap_or(V::Undefined);
     let intent = chat::intent(message);
     if intent != Intent::Cancel {
         if let Err(error) = super::air_workspace::restore(app, id).await {
-            return (error_frame("session_workspace_unavailable", &error), None);
+            return (
+                submit_error("session_workspace_unavailable", &error, &client_id),
+                None,
+            );
         }
     }
     let _lifecycle = app.native_chat.lock_lifecycle(id).await;
     let mut state = session.lock().await;
     if let Err(error) = lifecycle::refresh_chat(app, id, &mut state).await {
-        return (error_frame("session_state_unavailable", &error), None);
+        return (
+            submit_error("session_state_unavailable", &error, &client_id),
+            None,
+        );
     }
     if state
         .active
@@ -499,7 +506,12 @@ pub(super) async fn submit(
     }
     let owner = match app.session_records() {
         Ok(owner) => owner,
-        Err(error) => return (error_frame("session_state_unavailable", &error), None),
+        Err(error) => {
+            return (
+                submit_error("session_state_unavailable", &error, &client_id),
+                None,
+            )
+        }
     };
     if !supported(&state) {
         let cli = store::cli(&state.stored.record);
@@ -508,7 +520,10 @@ pub(super) async fn submit(
         } else {
             "Task shell delivery is unavailable".into()
         };
-        return (error_frame("chat_route_unavailable", &detail), None);
+        return (
+            submit_error("chat_route_unavailable", &detail, &client_id),
+            None,
+        );
     }
     let id = id.to_owned();
     let shell = route.id.map(ToOwned::to_owned);
@@ -520,14 +535,16 @@ pub(super) async fn submit(
     let root = app.data_root.clone();
     if matches!(intent, Intent::Work | Intent::Answer) {
         if let Err(error) = Provider::load(app, &state.stored.record, None).await {
-            return (error_frame("chat_provider_unavailable", &error), None);
+            return (
+                submit_error("chat_provider_unavailable", &error, &client_id),
+                None,
+            );
         }
     }
     let submit_root = root.clone();
     let scheduler = app.orchestration.clone();
     let cwd = state.stored.cwd.clone();
     let record = state.stored.record.clone();
-    let client_id = message.get("clientMsgId").cloned().unwrap_or(V::Undefined);
     let message = message.clone();
     let execution = id.clone();
     let result = blocking(move || {
@@ -562,6 +579,7 @@ pub(super) async fn submit(
     })
     .await;
     let mut queue_frame = None;
+    let err_client_id = client_id.clone();
     let result = match result {
         Ok((receipt, admitted)) => {
             if !admitted.notification.is_null() {
@@ -598,8 +616,23 @@ pub(super) async fn submit(
     };
     match result {
         Ok(frame) => (frame, queue_frame),
-        Err(error) => (delivery_error(&error), None),
+        Err(error) => (
+            attach_submit_client(delivery_error(&error), &err_client_id),
+            None,
+        ),
     }
+}
+
+fn attach_submit_client(mut frame: V, client_id: &V) -> V {
+    quota_guard::set(&mut frame, "notDelivered", V::Bool(true));
+    if matches!(client_id, V::String(text) if !text.is_empty()) {
+        quota_guard::set(&mut frame, "clientMsgId", client_id.clone());
+    }
+    frame
+}
+
+fn submit_error(code: &str, detail: &str, client_id: &V) -> V {
+    attach_submit_client(error_frame(code, detail), client_id)
 }
 
 pub(super) fn delivery_error(error: &str) -> V {
@@ -869,6 +902,9 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
                 }
                 continue;
             }
+            if delivery.was_queued {
+                publish_claimed_queue_event(&app, &id, &delivery).await;
+            }
             if state
                 .resident_claude
                 .as_ref()
@@ -1066,8 +1102,13 @@ async fn claim(
         let dispatch = payload["type"] == "dispatch.request";
         let shell_receipt = options["taskShellReceiptId"].as_str()
             .or_else(|| payload["taskShellReceiptId"].as_str()).map(ToOwned::to_owned);
-        let client = payload["clientMsgId"].as_str().map(ToOwned::to_owned)
-            .or_else(|| shell_receipt.clone()).unwrap_or_else(|| entry.clone());
+        let client = payload["clientMsgId"].as_str()
+            .or_else(|| options["clientMsgId"].as_str())
+            .filter(|text| !text.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| shell_receipt.clone())
+            .unwrap_or_else(|| entry.clone());
+        let was_queued = payload.get("activeEntryId").is_some_and(Value::is_string);
         let prompt = if dispatch || payload["type"] == "session.work" {
             required(&payload, "message")?
         } else {
@@ -1084,6 +1125,7 @@ async fn claim(
             attempt: picked["attempt"].clone(),
             receipt: client,
             shell_receipt,
+            was_queued,
             origin_dispatch,
             answer: options["userInputRequestId"].is_string(),
             task_start: if dispatch { payload["taskStart"] == true } else { !options["userInputRequestId"].is_string() },
@@ -1108,12 +1150,13 @@ pub(super) struct Delivery {
     pub entry: String,
     token: String,
     attempt: Value,
-    receipt: String,
+    pub receipt: String,
     shell_receipt: Option<String>,
+    pub was_queued: bool,
     pub(super) origin_dispatch: Option<String>,
     pub(super) task_start: bool,
     pub(super) source: String,
-    prompt: String,
+    pub prompt: String,
     pub answer: bool,
     pub role_prompt: Option<String>,
 }
@@ -1226,12 +1269,42 @@ impl Delivery {
         self.scheduler.request(op, input).await
     }
 
-    pub async fn handoff(&self) -> Result<(), String> {
+    pub async fn handoff(&self) -> Result<Value, String> {
         let result = response(self.change("scheduleHandoff", json!({})).await?)?;
         if result["acknowledged"]["ok"] != true {
             return Err(required(&result["acknowledged"], "code")?.into());
         }
-        Ok(())
+        Ok(result["started"].clone())
+    }
+
+    /// Builds an authoritative `session_queue` transition frame from the
+    /// scheduler's `public_schedule` snapshot (`scheduleHandoff` / `claimed`).
+    /// Carries `entryId`, `clientMsgId`, and `message` uniformly across every
+    /// CLI so Web and Flutter clients can commit the user bubble and update
+    /// the FIFO dock without relying on CLI-specific hacks.
+    pub(super) fn queue_event_frame(
+        &self,
+        event: &str,
+        schedule: &Value,
+        queued: Option<bool>,
+    ) -> V {
+        let items = schedule.get("queued").cloned().unwrap_or_else(|| json!([]));
+        let mut payload = json!({
+            "type": "session_queue",
+            "event": event,
+            "state": schedule.get("state").cloned().unwrap_or_else(|| json!("running")),
+            "freezeReason": schedule.get("freezeReason").cloned().unwrap_or(Value::Null),
+            "active": schedule.get("active").cloned().unwrap_or(Value::Null),
+            "items": items,
+            "entryId": self.entry,
+            "taskId": self.task,
+            "clientMsgId": self.receipt,
+            "message": self.prompt,
+        });
+        if let Some(flag) = queued {
+            payload["queued"] = json!(flag);
+        }
+        super::value(payload)
     }
 
     async fn release(&self, reason: &str, defer: bool) -> Result<(), String> {
@@ -1502,6 +1575,27 @@ pub(super) async fn publish_queue_snapshot(app: &App, id: &str) {
     })
     .await
     {
+        app.native_chat.publish(id, queue, false);
+    }
+}
+
+async fn publish_claimed_queue_event(app: &App, id: &str, delivery: &Delivery) {
+    let root = app.data_root.clone();
+    let execution = id.to_owned();
+    if let Ok(mut queue) = blocking(move || {
+        orchestration_store::chat_queue_snapshot(&root.join("orchestration.sqlite"), &execution)
+    })
+    .await
+    {
+        quota_guard::set(&mut queue, "event", V::from("claimed"));
+        quota_guard::set(&mut queue, "entryId", V::from(delivery.entry.as_str()));
+        quota_guard::set(&mut queue, "taskId", V::from(delivery.task.as_str()));
+        quota_guard::set(
+            &mut queue,
+            "clientMsgId",
+            V::from(delivery.receipt.as_str()),
+        );
+        quota_guard::set(&mut queue, "message", V::from(delivery.prompt.as_str()));
         app.native_chat.publish(id, queue, false);
     }
 }

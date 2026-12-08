@@ -5322,3 +5322,101 @@ async fn scoped_shell_reconnect_preserves_full_inflight_stream_past_replay_capac
     .await;
     until(&mut primary, "stream_end").await;
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fifo_continuation_broadcasts_claimed_started_and_user_meta_before_stream_start() {
+    let gateway = Gateway::start_native();
+    let path = "/ws/chat?session=bound&shell=shell-bound";
+    let mut socket = gateway.connect_with(path, &[]).await;
+    until(&mut socket, "session_queue").await;
+
+    // 1) Start Turn 1 (`hold` stays running until cancelled).
+    send_text(
+        &mut socket,
+        r#"{"type":"user_message","taskShell":true,"clientMsgId":"fifo-turn-1","text":"hold"}"#,
+    )
+    .await;
+    let routed1 = until(&mut socket, "task_shell_routed").await;
+    assert_eq!(routed1["decision"], "continue");
+    let turn1 = until(&mut socket, "stream_start").await["turnId"].clone();
+    until(&mut socket, "stream_event").await;
+
+    // 2) Queue Turn 2 into FIFO while Turn 1 is active (on Claude!).
+    send_text(
+        &mut socket,
+        r#"{"type":"user_message","taskShell":true,"clientMsgId":"fifo-turn-2","text":"second"}"#,
+    )
+    .await;
+    let routed2 = until(&mut socket, "task_shell_routed").await;
+    assert_eq!(routed2["decision"], "queued");
+    let receipt2 = routed2["receiptId"].as_str().unwrap().to_owned();
+    let queued_evt = until(&mut socket, "session_queue").await;
+    assert_eq!(queued_evt["event"], "queued");
+    assert_eq!(queued_evt["queued"], Value::Bool(true));
+    let entry2 = queued_evt["entryId"].as_str().unwrap().to_owned();
+
+    // 3) Cancel Turn 1 so the scheduler auto-drains Turn 2 from FIFO.
+    let cancel = serde_json::json!({
+        "type": "cancel",
+        "taskShell": true,
+        "clientMsgId": "fifo-cancel-1",
+        "turnId": turn1,
+    })
+    .to_string();
+    send_text(&mut socket, &cancel).await;
+    assert_eq!(
+        until(&mut socket, "task_shell_routed").await["decision"],
+        "cancel"
+    );
+
+    // Collect every frame until Turn 2's `stream_start` and verify the full
+    // authoritative FIFO continuation sequence (`claimed` -> `started` -> `chat_msg_meta`).
+    let mut saw_claimed = false;
+    let mut saw_started = false;
+    let mut saw_user_meta = false;
+    for _ in 0..80 {
+        let Message::Text(raw) = next_data(&mut socket).await else {
+            continue;
+        };
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        match frame["type"].as_str().unwrap_or("") {
+            "session_queue" if frame["event"] == "claimed" => {
+                assert_eq!(frame["entryId"], entry2);
+                assert_eq!(frame["clientMsgId"], receipt2);
+                assert_eq!(frame["message"], "second");
+                saw_claimed = true;
+            }
+            "session_queue" if frame["event"] == "started" => {
+                assert_eq!(frame["entryId"], entry2);
+                assert_eq!(frame["clientMsgId"], receipt2);
+                assert_eq!(frame["message"], "second");
+                assert_eq!(frame["items"].as_array().unwrap().len(), 0);
+                saw_started = true;
+            }
+            "chat_msg_meta" if frame["role"] == "user" && frame["clientMsgId"] == receipt2 => {
+                assert_eq!(frame["message"]["content"], "second");
+                assert_eq!(frame["message"]["clientMsgId"], receipt2);
+                saw_user_meta = true;
+            }
+            "stream_start" if frame["turnId"] != turn1 => {
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_claimed,
+        "expected session_queue event=claimed for FIFO continuation"
+    );
+    assert!(
+        saw_started,
+        "expected session_queue event=started for FIFO continuation"
+    );
+    assert!(
+        saw_user_meta,
+        "expected user chat_msg_meta for FIFO continuation"
+    );
+
+    until(&mut socket, "stream_end").await;
+}

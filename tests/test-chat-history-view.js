@@ -1503,3 +1503,29 @@ test('步骤进度卡片兼容 Claude TaskCreate/TaskUpdate、Codex update_plan 
   assert.equal(rows[0].textContent, '检查环境');
   assert.equal(rows[1].textContent, '正在执行修改');
 });
+
+test('pendingAnswerAnchor ignores stale unkeyed assistant bubbles above committed history', () => {
+  const { view, messagesEl } = fixture();
+  // An older unkeyed assistant bubble left behind above later committed turns.
+  const staleAssistant = view.createAssistantBubble(false);
+  staleAssistant.querySelector('.msg-content').textContent = '旧轮残留无 id 气泡';
+  view.commitMessage({ id: 'm-user-1', role: 'user', content: '第一轮问题' });
+  view.commitMessage({ id: 'm-asst-1', role: 'assistant', content: '第一轮完整回答' });
+
+  // No active streaming bubble at the tail -> anchor must be null so a new FIFO
+  // user message appends at the bottom instead of teleporting above m-user-1.
+  assert.equal(view.pendingAnswerAnchor({}), null);
+
+  // Committing the FIFO user message lands at the bottom after m-asst-1.
+  const committed = view.commitMessage({
+    id: 'm-user-2',
+    role: 'user',
+    content: 'FIFO 自动接续的问题',
+    clientMsgId: 'sr_fifo_2',
+  });
+  assert.equal(messagesEl.children[messagesEl.children.length - 1], committed.node);
+
+  // When a real live streaming bubble sits at the tail AFTER m-user-2, anchor returns it.
+  const liveTail = view.createAssistantBubble(true);
+  assert.equal(view.pendingAnswerAnchor({ currentElement: liveTail }), liveTail);
+});

@@ -133,17 +133,24 @@ StagedVerdict resolveStagedQueueEvent(
   switch (event) {
     case 'queued':
       // 重放幂等：这个 entryId 已绑过一条暂存（同一事件重复到达 / WS 重放），
-      // 不再绑到下一条未绑定的暂存上，避免串条。
-      if (entryId != null && byEntryId(entryId) != null) {
+      // 仅对 queued:true 保持幂等；若同一 entryId 随后收到 queued:false（例如
+      // 队列解冻后立即执行），必须放行 commit。
+      if (payload['queued'] != false &&
+          entryId != null &&
+          byEntryId(entryId) != null) {
         return StagedVerdict.keep;
       }
       // New servers carry clientMsgId, which remains exact even when an earlier
       // pre-FIFO progress event already committed another bubble. Legacy frames
       // retain the original serial-admission fallback.
-      final target = clientMsgId == null
-          ? firstUnbound()
-          : byClientMsgId(clientMsgId);
-      if (target?.entryId != null && target?.entryId != entryId) {
+      final target = entryId != null && byEntryId(entryId) != null
+          ? byEntryId(entryId)
+          : (clientMsgId == null
+                ? firstUnbound()
+                : byClientMsgId(clientMsgId));
+      if (target?.entryId != null &&
+          entryId != null &&
+          target?.entryId != entryId) {
         return StagedVerdict.keep;
       }
       // queued:false = 立即执行 → 显示气泡；queued:true = 进队列 → 暂存等 started。
@@ -153,8 +160,9 @@ StagedVerdict resolveStagedQueueEvent(
       return StagedVerdict(target, resolution, bindEntryId: entryId);
     case 'started':
     case 'claimed':
-      // 这条队列消息开始执行：回填它的用户气泡。
-      final target = entryId == null ? null : byEntryId(entryId);
+      // 这条队列消息开始执行：优先按 entryId 命中，兼容缺 entryId 时回退 clientMsgId。
+      final target = (entryId == null ? null : byEntryId(entryId)) ??
+          (clientMsgId == null ? null : byClientMsgId(clientMsgId));
       return StagedVerdict(
         target,
         target == null ? StagedResolution.keep : StagedResolution.commit,
@@ -1458,7 +1466,14 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
           final role = p['role']?.toString();
           if (id != null && id.isNotEmpty && role != null) {
             final wantUser = role == 'user';
-            final clientMsgId = p['clientMsgId']?.toString();
+            final committedMsg = p['message'] is Map
+                ? Map<String, dynamic>.from(p['message'] as Map)
+                : null;
+            final clientMsgId =
+                (p['clientMsgId'] ?? committedMsg?['clientMsgId'])?.toString();
+            if (_messages.any((m) => m.id == id)) {
+              break;
+            }
             if (clientMsgId != null && clientMsgId.isNotEmpty) {
               ChatMessage? exact;
               for (final message in _messages) {
@@ -1471,6 +1486,41 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
               }
               if (exact != null) {
                 exact.id = id;
+                notifyListeners();
+                break;
+              }
+              // Staged FIFO send may still be pending in `_stagedTracker` if the
+              // `started` frame was missed; commit it now and stamp the durable id.
+              if (wantUser && _stagedTracker.commitByClientMsgId(clientMsgId)) {
+                for (final message in _messages.reversed) {
+                  if (message.clientMsgId == clientMsgId &&
+                      message.role == MessageRole.user) {
+                    message.id = id;
+                    break;
+                  }
+                }
+                notifyListeners();
+                break;
+              }
+            }
+            // Authoritative committed user message from another tab/device or
+            // queued before a reconnect: insert the bubble instead of silently
+            // dropping it until the user refreshes.
+            if (wantUser && committedMsg != null) {
+              final content = (committedMsg['content'] ?? '').toString();
+              if (content.isNotEmpty) {
+                _messages.insert(
+                  userBubbleInsertIndex(_messages, _folder.currentMsg),
+                  ChatMessage(
+                    id: id,
+                    role: MessageRole.user,
+                    content: content,
+                    clientMsgId:
+                        (clientMsgId != null && clientMsgId.isNotEmpty)
+                        ? clientMsgId
+                        : null,
+                  ),
+                );
                 notifyListeners();
                 break;
               }
@@ -1668,6 +1718,30 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
                     role: MessageRole.user,
                     content: activeText,
                     clientMsgId: activeClientMsgId,
+                  ),
+                );
+              }
+            }
+          }
+          // FIFO 队首接续（claimed / started）或立即执行（queued:false）若带原文但
+          // 本地没有暂存（如跨端/重连后），同样补画用户气泡，与 Web 保持一致。
+          final promotedQueueEvent =
+              event == 'started' ||
+              event == 'claimed' ||
+              (event == 'queued' && p['queued'] == false);
+          if (promotedQueueEvent) {
+            final promotedClientId = (p['clientMsgId'] ?? '').toString().trim();
+            final promotedText = (p['message'] ?? '').toString();
+            if (promotedClientId.isNotEmpty &&
+                promotedText.isNotEmpty &&
+                !_messages.any((m) => m.clientMsgId == promotedClientId)) {
+              if (!_stagedTracker.commitByClientMsgId(promotedClientId)) {
+                _messages.insert(
+                  userBubbleInsertIndex(_messages, _folder.currentMsg),
+                  ChatMessage(
+                    role: MessageRole.user,
+                    content: promotedText,
+                    clientMsgId: promotedClientId,
                   ),
                 );
               }

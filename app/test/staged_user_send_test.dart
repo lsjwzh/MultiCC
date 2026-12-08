@@ -241,6 +241,40 @@ void main() {
       },
     );
 
+    test(
+      'queued:true → started commits by clientMsgId fallback & queued:false after queued:true commits',
+      () {
+        fakeAsync((async) {
+          final committed = <String>[];
+          final t = _tracker(committed);
+          t.stage('app-1', 'queued msg');
+          t.reconcile('queued', {
+            'queued': true,
+            'entryId': 'entry-a',
+            'clientMsgId': 'app-1',
+          });
+          async.elapse(const Duration(seconds: 10));
+          expect(committed, isEmpty);
+          // Fallback by clientMsgId when entryId is omitted.
+          t.reconcile('started', {'clientMsgId': 'app-1'});
+          expect(committed, ['app-1']);
+
+          t.stage('app-2', 'frozen then immediate');
+          t.reconcile('queued', {
+            'queued': true,
+            'entryId': 'entry-b',
+            'clientMsgId': 'app-2',
+          });
+          t.reconcile('queued', {
+            'queued': false,
+            'entryId': 'entry-b',
+            'clientMsgId': 'app-2',
+          });
+          expect(committed, ['app-1', 'app-2']);
+        });
+      },
+    );
+
     test('queued:true → queued_cancelled never enters the transcript', () {
       fakeAsync((async) {
         final committed = <String>[];

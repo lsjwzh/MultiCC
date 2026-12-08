@@ -1208,12 +1208,33 @@
     // append 到它后面，问题被画到自己那条回答的下面。取两者中靠后的那个：
     // 真气泡出现后占位会被摘掉，但重连/回填的时序不保证谁先谁后。
     function pendingAnswerAnchor(hostState = {}) {
+      const children = Array.from(messagesEl.children);
+      let lastCommittedIndex = -1;
+      for (let i = children.length - 1; i >= 0; i -= 1) {
+        if (children[i]?.dataset?.msgId) {
+          lastCommittedIndex = i;
+          break;
+        }
+      }
+      const isLiveTailNode = node => {
+        if (!node) return false;
+        const index = children.indexOf(node);
+        if (index < 0) return false;
+        if (index > lastCommittedIndex) return true;
+        // A promoted on-disk interim streaming tail carries a durable msgId,
+        // so it can sit at `lastCommittedIndex` while still actively streaming.
+        return node === hostState.currentElement
+          && index === lastCommittedIndex
+          && !!node.querySelector?.('.streaming-dot');
+      };
       const current = hostState.currentElement?.classList?.contains?.('assistant')
+        && isLiveTailNode(hostState.currentElement)
         ? hostState.currentElement
         : null;
-      const live = Array.from(messagesEl.querySelectorAll('.msg.assistant:not([data-msg-id])')).pop() || null;
-      const thinking = messagesEl.querySelector('.thinking-bubble');
-      const children = Array.from(messagesEl.children);
+      const liveCandidate = Array.from(messagesEl.querySelectorAll('.msg.assistant:not([data-msg-id])')).pop() || null;
+      const live = isLiveTailNode(liveCandidate) ? liveCandidate : null;
+      const thinkingCandidate = messagesEl.querySelector('.thinking-bubble');
+      const thinking = isLiveTailNode(thinkingCandidate) ? thinkingCandidate : null;
       let anchor = null;
       for (const node of [current, live, thinking]) {
         const index = node ? children.indexOf(node) : -1;

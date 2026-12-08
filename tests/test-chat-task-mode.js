@@ -229,3 +229,47 @@ test('user-facing chat entry never navigates to the manual task shell', () => {
   assert.doesNotMatch(entry, /task-shell\.html/);
   assert.doesNotMatch(boot, /task-shell\.html/);
 });
+
+test('pending cancel or unrelated user send never traps an auto-continuing FIFO user message', () => {
+  const adapter = createTransportAdapter({ send: () => true });
+  adapter.ingest({ type: 'system', subtype: 'init', is_streaming: true, taskShell: true, turnId: 'turn-1' });
+  adapter.send({ type: 'cancel', clientMsgId: 'cancel-1' });
+
+  const started = adapter.ingest({
+    type: 'session_queue',
+    event: 'started',
+    entryId: 'entry-fifo-1',
+    clientMsgId: 'sr_fifo_prev_tab',
+    message: '先前排队的 FIFO 消息',
+    items: [],
+  });
+  assert.equal(started.events.length, 1, 'pending cancel must not trap FIFO started event');
+  assert.equal(started.events[0].event, 'started');
+
+  const meta = adapter.ingest({
+    type: 'chat_msg_meta',
+    id: 'm_fifo_1',
+    role: 'user',
+    clientMsgId: 'sr_fifo_prev_tab',
+    message: { id: 'm_fifo_1', role: 'user', content: '先前排队的 FIFO 消息', clientMsgId: 'sr_fifo_prev_tab' },
+  });
+  assert.equal(meta.events.length, 1, 'pending cancel must not trap FIFO chat_msg_meta');
+
+  // Even while a new user_message is awaiting task_shell_routed, an already-queued
+  // FIFO continuation with different text must pass through immediately.
+  adapter.send({ type: 'user_message', text: '新发的消息', clientMsgId: 'client-new' });
+  const unrelatedFifo = adapter.ingest({
+    type: 'chat_msg_meta',
+    id: 'm_fifo_2',
+    role: 'user',
+    clientMsgId: 'sr_fifo_other',
+    message: { id: 'm_fifo_2', role: 'user', content: '更早排队的另一条消息', clientMsgId: 'sr_fifo_other' },
+  });
+  assert.equal(unrelatedFifo.events.length, 1, 'unrelated FIFO chat_msg_meta must not be trapped by awaiting');
+  assert.equal(unrelatedFifo.events[0].message.content, '更早排队的另一条消息');
+
+  // An error matching awaiting clientMsgId clears awaiting even without notDelivered: true.
+  const err = adapter.ingest({ type: 'error', clientMsgId: 'client-new', error: 'provider failed' });
+  assert.equal(err.events.at(-1).type, 'error');
+  assert.equal(adapter.state().pending?.clientMsgId, 'cancel-1');
+});
