@@ -224,13 +224,6 @@ pub(crate) fn unavailable(ctx: &RequestCtx) -> Response<Body> {
 struct Backend<'a> {
     app: &'a App,
     arc: Option<&'a Arc<App>>,
-    port: u16,
-}
-
-impl Backend<'_> {
-    fn native(self) -> bool {
-        !self.app.node_enabled
-    }
 }
 
 async fn call(
@@ -238,23 +231,19 @@ async fn call(
     host: Backend<'_>,
     payload: Value,
 ) -> Result<Value, Response<Body>> {
-    if host.native() {
-        if let Some(result) = native_call(host.app, host.arc, &payload).await {
-            return result.map_err(|error| {
-                if error == "session is still active" {
-                    return error_json(ctx, 409, &error);
-                }
-                eprintln!(
-                    "[multicc-gateway] session admin {} failed: {error}",
-                    payload["op"]
-                );
-                error_json(ctx, 500, "session state operation failed")
-            });
+    let Some(result) = native_call(host.app, host.arc, &payload).await else {
+        return Err(unavailable(ctx));
+    };
+    result.map_err(|error| {
+        if error == "session is still active" {
+            return error_json(ctx, 409, &error);
         }
-    }
-    host_port::call(host.port, HOST_PATH, &payload)
-        .await
-        .map_err(|_| unavailable(ctx))
+        eprintln!(
+            "[multicc-gateway] session admin {} failed: {error}",
+            payload["op"]
+        );
+        error_json(ctx, 500, "session state operation failed")
+    })
 }
 
 async fn native_call(
@@ -455,17 +444,22 @@ pub(crate) struct Guarded {
 }
 
 /// `publicSessionAccessGuard` before any business logic — and before OPTIONS,
-/// exactly like the `app.use` mount it replaces. The host logs the denial.
+/// exactly like the `app.use` mount it replaces.
 async fn guard(ctx: &RequestCtx, host: Backend<'_>, id: &str) -> Result<Guarded, Response<Body>> {
-    guard_for_app(host.app, host.port, id, ctx.method.as_str())
+    guard_native(host.app, id)
         .await
-        .map_err(|_| {
-            if host.native() {
-                error_json(ctx, 500, "session records unavailable")
-            } else {
-                unavailable(ctx)
-            }
-        })
+        .map_err(|_| error_json(ctx, 500, "session records unavailable"))
+}
+
+pub(crate) async fn guard_native(app: &App, id: &str) -> Result<Guarded, ()> {
+    let record = crate::ws_chat_native::lifecycle::read_record(app, id)
+        .await
+        .map_err(|_| ())?;
+    Ok(Guarded {
+        internal: record.get("taskExecutionSlot") == Some(&Value::Bool(true)),
+        task_state_writable: true,
+        record,
+    })
 }
 
 pub(crate) async fn guard_for_app(
@@ -477,14 +471,24 @@ pub(crate) async fn guard_for_app(
     if app.node_enabled {
         return guard_facts(host, id, method).await;
     }
-    let record = crate::ws_chat_native::lifecycle::read_record(app, id)
+    guard_native(app, id).await
+}
+
+/// Check a public session path natively before running the route or returning its Allow header.
+pub(crate) async fn guard_public_path_native(
+    app: &App,
+    ctx: &RequestCtx,
+    raw_id: &str,
+    v1: bool,
+) -> Result<String, Response<Body>> {
+    let id = decoded(ctx, raw_id)?;
+    let found = guard_native(app, &id)
         .await
-        .map_err(|_| ())?;
-    Ok(Guarded {
-        internal: record.get("taskExecutionSlot") == Some(&Value::Bool(true)),
-        task_state_writable: true,
-        record,
-    })
+        .map_err(|_| error_json(ctx, 500, "session records unavailable"))?;
+    if found.internal {
+        return Err(guarded_404(ctx, v1));
+    }
+    Ok(id)
 }
 
 /// Check a public session path before running the route or returning its Allow header.
@@ -496,16 +500,15 @@ pub(crate) async fn guard_public_path(
     v1: bool,
 ) -> Result<String, Response<Body>> {
     let id = decoded(ctx, raw_id)?;
-    let found = guard(
-        ctx,
-        Backend {
-            app,
-            arc: None,
-            port: host,
-        },
-        &id,
-    )
-    .await?;
+    let found = guard_for_app(app, host, &id, ctx.method.as_str())
+        .await
+        .map_err(|_| {
+            if !app.node_enabled {
+                error_json(ctx, 500, "session records unavailable")
+            } else {
+                unavailable(ctx)
+            }
+        })?;
     if found.internal {
         return Err(guarded_404(ctx, v1));
     }
@@ -567,9 +570,8 @@ pub async fn handle(
     route: Route,
     ctx: &RequestCtx,
     body: &Value,
-    host: u16,
 ) -> Response<Body> {
-    if matches!(route, Route::SessionsGet) && !app.node_enabled {
+    if matches!(route, Route::SessionsGet) {
         return match crate::ws_chat_native::session_list::list(app).await {
             Ok(rows) => ok(ctx, rows),
             Err(_) => express::error(ctx, 500, "session list unavailable"),
@@ -588,7 +590,6 @@ pub async fn handle(
         Backend {
             app,
             arc: Some(app),
-            port: host,
         },
     )
     .await
@@ -604,7 +605,7 @@ async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: Backend<'_>)
             if let Some(index) = guard_segment {
                 let v1 = parts.first().is_some_and(|head| lit(head, "v1"));
                 if let Err(response) =
-                    guard_public_path(host.app, ctx, host.port, part(&parts, index), v1).await
+                    guard_public_path_native(host.app, ctx, part(&parts, index), v1).await
                 {
                     return response;
                 }

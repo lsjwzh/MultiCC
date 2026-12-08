@@ -17,9 +17,7 @@
 // `native/cdpd` rather than boxing every refusal at every call site.
 #![allow(clippy::result_large_err)]
 
-use std::io;
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Method, Response};
@@ -31,7 +29,6 @@ use serde_json::{json, Map, Value};
 
 use crate::app::express::{self, RequestCtx};
 use crate::app::App;
-use crate::host_port;
 
 pub(crate) mod auto_commit;
 mod native;
@@ -39,11 +36,7 @@ mod native;
 #[derive(Clone, Copy)]
 struct GitBackend<'a> {
     app: &'a Arc<App>,
-    port: u16,
 }
-
-/// The host port the Node child serves (`src/routes/session-git-host.js`).
-const HOST_PATH: &str = "/api/__host/session-git";
 
 const DIFF_MAX_BUFFER: usize = MAX_DIFF_BYTES + 16 * 1024;
 const PATCH_MAX_BUFFER: usize = 512 * 1024 + 16 * 1024;
@@ -211,7 +204,6 @@ fn bad_param(ctx: &RequestCtx) -> Response<Body> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum HostError {
     Unavailable,
-    TimedOut,
 }
 
 fn unavailable(ctx: &RequestCtx) -> Response<Body> {
@@ -226,32 +218,10 @@ fn unavailable(ctx: &RequestCtx) -> Response<Body> {
     )
 }
 
-fn timed_out(ctx: &RequestCtx) -> Response<Body> {
-    express::json(
-        ctx,
-        504,
-        &json!({
-            "error": "会话 Git 操作超时，后台可能已完成或仍在处理，请刷新状态后确认",
-            "code": "session_git_timeout",
-        }),
-        &[],
-    )
-}
-
 fn host_failure(ctx: &RequestCtx, error: HostError) -> Response<Body> {
     match error {
         HostError::Unavailable => unavailable(ctx),
-        HostError::TimedOut => timed_out(ctx),
     }
-}
-
-fn host_timeout() -> Duration {
-    std::env::var("MULTICC_SESSION_GIT_HOST_TIMEOUT_MS")
-        .ok()
-        .and_then(|raw| raw.parse::<u64>().ok())
-        .filter(|ms| *ms >= 50)
-        .map(Duration::from_millis)
-        .unwrap_or(host_port::TIMEOUT)
 }
 
 fn error_json(ctx: &RequestCtx, status: u16, message: &str) -> Response<Body> {
@@ -259,20 +229,9 @@ fn error_json(ctx: &RequestCtx, status: u16, message: &str) -> Response<Body> {
 }
 
 async fn host(backend: GitBackend<'_>, payload: Value) -> Result<Value, HostError> {
-    if !backend.app.node_enabled {
-        return native::call(backend.app, payload)
-            .await
-            .ok_or(HostError::Unavailable);
-    }
-    host_port::call_with(backend.port, HOST_PATH, &payload, host_timeout())
+    native::call(backend.app, payload)
         .await
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::TimedOut {
-                HostError::TimedOut
-            } else {
-                HostError::Unavailable
-            }
-        })
+        .ok_or(HostError::Unavailable)
 }
 
 /// `req.query[name]` as a string only when it is exactly one plain pair.
@@ -1907,12 +1866,8 @@ pub async fn handle(
     route: Route,
     ctx: &RequestCtx,
     body: &Value,
-    host_port_num: u16,
 ) -> Response<Body> {
-    let backend = GitBackend {
-        app,
-        port: host_port_num,
-    };
+    let backend = GitBackend { app };
     match route {
         Route::MergeStatusOptions
         | Route::DiffOptions

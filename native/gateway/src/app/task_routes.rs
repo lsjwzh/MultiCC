@@ -25,16 +25,14 @@ use multicc_core::http_gate::{query_string, query_value, QueryValue};
 use multicc_core::js::string::js_trim;
 use multicc_core::task_routes::{
     attribution_body, clamp_limit, csv, empty_message_search, empty_search, filter_too_long,
-    filter_too_long_body, invalid_status, mark_achieved_ok, mark_achieved_refusal,
-    message_search_ok, min_score, planning_ok, planning_status, query_too_long,
-    query_too_long_body, retention_delete, retention_preview, search_ok, status_allowed,
-    task_graph_body, task_id_required, task_state_unavailable, MarkFacts,
+    filter_too_long_body, invalid_status, message_search_ok, min_score, planning_ok,
+    planning_status, query_too_long, query_too_long_body, search_ok, status_allowed,
+    task_graph_body, task_id_required,
 };
 use serde_json::{json, Map, Value};
 
 use crate::app::express::{self, RequestCtx};
 use crate::app::App;
-use crate::host_port;
 
 pub(crate) mod native;
 
@@ -101,9 +99,6 @@ pub(crate) fn task_worktree_paths(
         .map_err(|error| error.to_string())?
     })
 }
-
-/// The host port the Node child serves (`native/addon/src/task_routes_host.rs`).
-const HOST_PATH: &str = "/api/__host/task-routes";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Route {
@@ -321,33 +316,6 @@ fn decoded(ctx: &RequestCtx, raw: &str) -> Result<String, Response<Body>> {
         .ok_or_else(|| express::error(ctx, 400, "Failed to decode param"))
 }
 
-fn unavailable(ctx: &RequestCtx) -> Response<Body> {
-    express::json(
-        ctx,
-        503,
-        &json!({
-            "error": "任务接口尚未就绪，请更新原生模块",
-            "code": "rust_backend_unavailable",
-        }),
-        &[],
-    )
-}
-
-/// One host round trip. Business refusals travel inside `reply`; anything that
-/// makes the round trip itself fail is the documented 503.
-async fn call(
-    ctx: &RequestCtx,
-    host_port_num: u16,
-    payload: Value,
-) -> Result<Value, Response<Body>> {
-    match host_port::call(host_port_num, HOST_PATH, &payload).await {
-        Ok(answer) if answer.get("ok") == Some(&Value::Bool(true)) => {
-            Ok(answer.get("value").cloned().unwrap_or(Value::Null))
-        }
-        _ => Err(unavailable(ctx)),
-    }
-}
-
 /// The retired handler already rendered `{ status, body }`; send it verbatim.
 fn reply(ctx: &RequestCtx, value: &Value) -> Option<Response<Body>> {
     let reply = value.get("reply")?;
@@ -364,18 +332,9 @@ fn reply(ctx: &RequestCtx, value: &Value) -> Option<Response<Body>> {
     ))
 }
 
-/// The four transaction-backed handlers render their own `{status, body}`;
-/// a plain value (no `reply`) is sent as a 200 JSON body.
-fn answered(ctx: &RequestCtx, result: Result<Value, Response<Body>>) -> Response<Body> {
-    match result {
-        Ok(value) => reply(ctx, &value).unwrap_or_else(|| express::json(ctx, 200, &value, &[])),
-        Err(response) => response,
-    }
-}
-
 fn native_reply(ctx: &RequestCtx, result: Result<Value, String>) -> Response<Body> {
     match result {
-        Ok(value) => answered(ctx, Ok(value)),
+        Ok(value) => reply(ctx, &value).unwrap_or_else(|| express::json(ctx, 200, &value, &[])),
         Err(error) => {
             eprintln!("[multicc/task-routes] {error}");
             express::json(ctx, 500, &json!({"error":"internal_error"}), &[])
@@ -422,7 +381,6 @@ pub async fn handle(
     route: Route,
     ctx: &RequestCtx,
     body: &Value,
-    host_port_num: u16,
 ) -> Response<Body> {
     let write = ctx.method == Method::POST || ctx.method == Method::DELETE;
     let serialized = if write {
@@ -430,9 +388,9 @@ pub async fn handle(
     } else {
         None
     };
-    let response = answer(app, ctx, route, body, host_port_num).await;
+    let response = answer(app, ctx, route, body).await;
     drop(serialized);
-    if !app.node_enabled && write && response.status().is_success() {
+    if write && response.status().is_success() {
         if let Err(error) = super::air_routes::native::refresh_after_write(app).await {
             eprintln!("[multicc/task-board] Air refresh after write: {error}");
         }
@@ -443,7 +401,6 @@ pub async fn handle(
 async fn planning(
     app: &Arc<App>,
     ctx: &RequestCtx,
-    host: u16,
     op: &str,
     task_id: Option<String>,
     body: &Value,
@@ -453,49 +410,39 @@ async fn planning(
         fields.push(("taskId", json!(task_id)));
     }
     let request = payload(op, fields);
-    let result = if app.node_enabled {
-        call(ctx, host, request).await
-    } else {
-        let app = app.clone();
-        let outcome = async {
-            let live = if matches!(op, "planning-update" | "planning-move")
-                && body["workflowStage"] == "done"
-            {
-                native::busy_sessions(&app).await?
-            } else {
-                Default::default()
-            };
-            let resident = app.clone();
-            tokio::task::spawn_blocking(move || {
-                native::planning_request(&resident, &request, &live)
-            })
+    let app = app.clone();
+    let outcome = async {
+        let live = if matches!(op, "planning-update" | "planning-move")
+            && body["workflowStage"] == "done"
+        {
+            native::busy_sessions(&app).await?
+        } else {
+            Default::default()
+        };
+        let resident = app.clone();
+        tokio::task::spawn_blocking(move || native::planning_request(&resident, &request, &live))
             .await
             .map_err(|err| err.to_string())?
-        }
-        .await;
-        match outcome {
-            Ok(value) => {
-                if let Some(task) = value.get("renamed").filter(|task| task.is_object()) {
-                    if let Err(reason) = native::sync_title(&app, task).await {
-                        eprintln!("[multicc/task-planning] title sync failed: {reason}");
-                    }
+    }
+    .await;
+    let value = match outcome {
+        Ok(value) => {
+            if let Some(task) = value.get("renamed").filter(|task| task.is_object()) {
+                if let Err(reason) = native::sync_title(&app, task).await {
+                    eprintln!("[multicc/task-planning] title sync failed: {reason}");
                 }
-                Ok(value)
             }
-            Err(error) => {
-                eprintln!("[multicc/task-planning] {error}");
-                Err(express::json(
-                    ctx,
-                    500,
-                    &json!({"ok":false,"error":"persistence_failed"}),
-                    &[],
-                ))
-            }
+            value
         }
-    };
-    let value = match result {
-        Ok(value) => value,
-        Err(response) => return response,
+        Err(error) => {
+            eprintln!("[multicc/task-planning] {error}");
+            return express::json(
+                ctx,
+                500,
+                &json!({"ok":false,"error":"persistence_failed"}),
+                &[],
+            );
+        }
     };
     if let Some(response) = reply(ctx, &value) {
         return response;
@@ -515,13 +462,7 @@ async fn planning(
     )
 }
 
-async fn answer(
-    app: &Arc<App>,
-    ctx: &RequestCtx,
-    route: Route,
-    body: &Value,
-    host: u16,
-) -> Response<Body> {
+async fn answer(app: &Arc<App>, ctx: &RequestCtx, route: Route, body: &Value) -> Response<Body> {
     let parts = segments(&ctx.path).unwrap_or_default();
     match route {
         Route::Options => {
@@ -534,17 +475,17 @@ async fn answer(
                 &[("Allow", allow.as_str())],
             )
         }
-        Route::PlanningCreatePost => planning(app, ctx, host, "planning-create", None, body).await,
+        Route::PlanningCreatePost => planning(app, ctx, "planning-create", None, body).await,
         Route::PlanningUpdatePost => match decoded(ctx, part(&parts, 2)) {
-            Ok(id) => planning(app, ctx, host, "planning-update", Some(id), body).await,
+            Ok(id) => planning(app, ctx, "planning-update", Some(id), body).await,
             Err(response) => response,
         },
         Route::PlanningRenamePost => match decoded(ctx, part(&parts, 2)) {
-            Ok(id) => planning(app, ctx, host, "planning-rename", Some(id), body).await,
+            Ok(id) => planning(app, ctx, "planning-rename", Some(id), body).await,
             Err(response) => response,
         },
         Route::PlanningMovePost => match decoded(ctx, part(&parts, 2)) {
-            Ok(id) => planning(app, ctx, host, "planning-move", Some(id), body).await,
+            Ok(id) => planning(app, ctx, "planning-move", Some(id), body).await,
             Err(response) => response,
         },
         Route::RetentionGet => {
@@ -552,35 +493,7 @@ async fn answer(
                 Ok(value) => value,
                 Err(response) => return response,
             };
-            if !app.node_enabled {
-                return native_reply(ctx, native::deletion::retention(app, dir_id, None).await);
-            }
-            let value = match call(
-                ctx,
-                host,
-                payload("retention-preview", vec![("dirId", json!(dir_id))]),
-            )
-            .await
-            {
-                Ok(value) => value,
-                Err(response) => return response,
-            };
-            if let Some(response) = reply(ctx, &value) {
-                return response;
-            }
-            let mut entries = value
-                .get("entries")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let body = retention_preview(
-                &mut entries,
-                value.get("idOrder").unwrap_or(&Value::Null),
-                value.get("limit").unwrap_or(&Value::Null),
-                value.get("count").unwrap_or(&Value::Null),
-                value.get("maxBatch").unwrap_or(&Value::Null),
-            );
-            express::json(ctx, 200, &body, &[])
+            native_reply(ctx, native::deletion::retention(app, dir_id, None).await)
         }
         Route::RetentionPost => {
             let dir_id = match decoded(ctx, part(&parts, 2)) {
@@ -588,38 +501,12 @@ async fn answer(
                 Err(response) => return response,
             };
             let task_ids = body.get("taskIds").cloned().unwrap_or(Value::Null);
-            if !app.node_enabled {
-                return native_reply(
-                    ctx,
-                    native::deletion::retention(app, dir_id, Some(task_ids)).await,
-                );
-            }
-            let value = match call(
+            native_reply(
                 ctx,
-                host,
-                payload(
-                    "retention-delete",
-                    vec![("dirId", json!(dir_id)), ("taskIds", task_ids)],
-                ),
+                native::deletion::retention(app, dir_id, Some(task_ids)).await,
             )
-            .await
-            {
-                Ok(value) => value,
-                Err(response) => return response,
-            };
-            if let Some(response) = reply(ctx, &value) {
-                return response;
-            }
-            let body = retention_delete(
-                value.get("deleted").unwrap_or(&Value::Null),
-                value.get("skipped").unwrap_or(&Value::Null),
-                value.get("count").unwrap_or(&Value::Null),
-                value.get("limit").unwrap_or(&Value::Null),
-            );
-            express::json(ctx, 200, &body, &[])
         }
         Route::StatusPost => {
-            // The first gate in the retired handler, before any store is read.
             if !status_allowed(body) {
                 return express::json(ctx, 400, &invalid_status(), &[]);
             }
@@ -627,56 +514,28 @@ async fn answer(
                 Ok(value) => value,
                 Err(response) => return response,
             };
-            if !app.node_enabled {
-                let app = app.clone();
-                let request = payload(
-                    "task-status",
-                    vec![("taskId", json!(id)), ("body", body.clone())],
-                );
-                let result = async {
-                    let live = native::busy_sessions(&app).await?;
-                    tokio::task::spawn_blocking(move || native::status(&app, &request, &live))
-                        .await
-                        .map_err(|err| err.to_string())?
-                }
-                .await;
-                return native_reply(ctx, result);
+            let app = app.clone();
+            let request = payload(
+                "task-status",
+                vec![("taskId", json!(id)), ("body", body.clone())],
+            );
+            let result = async {
+                let live = native::busy_sessions(&app).await?;
+                tokio::task::spawn_blocking(move || native::status(&app, &request, &live))
+                    .await
+                    .map_err(|err| err.to_string())?
             }
-            answered(
-                ctx,
-                call(
-                    ctx,
-                    host,
-                    payload(
-                        "task-status",
-                        vec![("taskId", json!(id)), ("body", body.clone())],
-                    ),
-                )
-                .await,
-            )
+            .await;
+            native_reply(ctx, result)
         }
         Route::DeleteTask => {
             let id = match decoded(ctx, part(&parts, 2)) {
                 Ok(value) => value,
                 Err(response) => return response,
             };
-            if !app.node_enabled {
-                return native_reply(
-                    ctx,
-                    native::deletion::delete(app, json!({"taskId":id,"body":body})).await,
-                );
-            }
-            answered(
+            native_reply(
                 ctx,
-                call(
-                    ctx,
-                    host,
-                    payload(
-                        "task-delete",
-                        vec![("taskId", json!(id)), ("body", body.clone())],
-                    ),
-                )
-                .await,
+                native::deletion::delete(app, json!({"taskId":id,"body":body})).await,
             )
         }
         Route::RelocatePost => {
@@ -684,67 +543,38 @@ async fn answer(
                 Ok(value) => value,
                 Err(response) => return response,
             };
-            if !app.node_enabled {
-                let owner = app.clone();
-                let request = json!({"taskId":id,"body":body});
-                let input = request.clone();
-                let result = async {
-                    let live = native::busy_sessions(&owner).await?;
-                    tokio::task::spawn_blocking(move || {
-                        native::relocate_board(&owner, &input, &live)
-                    })
+            let owner = app.clone();
+            let request = json!({"taskId":id,"body":body});
+            let input = request.clone();
+            let result = async {
+                let live = native::busy_sessions(&owner).await?;
+                tokio::task::spawn_blocking(move || native::relocate_board(&owner, &input, &live))
                     .await
                     .map_err(|err| err.to_string())?
-                }
-                .await;
-                match result {
-                    Ok(Some(value)) => return native_reply(ctx, Ok(value)),
-                    Err(error) => return native_reply(ctx, Err(error)),
-                    Ok(None) => {
-                        return native_reply(
-                            ctx,
-                            super::air_routes::native::relocate_task(app, request).await,
-                        )
-                    }
-                }
             }
-            answered(
-                ctx,
-                call(
+            .await;
+            match result {
+                Ok(Some(value)) => native_reply(ctx, Ok(value)),
+                Err(error) => native_reply(ctx, Err(error)),
+                Ok(None) => native_reply(
                     ctx,
-                    host,
-                    payload(
-                        "task-relocate",
-                        vec![("taskId", json!(id)), ("body", body.clone())],
-                    ),
-                )
-                .await,
-            )
+                    super::air_routes::native::relocate_task(app, request).await,
+                ),
+            }
         }
         Route::ChatSessionPost => {
             let id = match decoded(ctx, part(&parts, 2)) {
                 Ok(value) => value,
                 Err(response) => return response,
             };
-            if !app.node_enabled {
-                let app = app.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    super::air_routes::native::chat_session(&app, &id)
-                })
-                .await
-                .map_err(|err| err.to_string())
-                .and_then(|result| result);
-                return native_reply(ctx, result);
-            }
-            answered(
-                ctx,
-                call(
-                    ctx,
-                    host,
-                    payload("task-chat-session", vec![("taskId", json!(id))]),
-                )
-                .await,
-            )
+            let app = app.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                super::air_routes::native::chat_session(&app, &id)
+            })
+            .await
+            .map_err(|err| err.to_string())
+            .and_then(|result| result);
+            native_reply(ctx, result)
         }
         Route::BoardSearchGet => {
             let query = trimmed(&query_first(ctx, "q", "query"));
@@ -771,57 +601,34 @@ async fn answer(
                 "minScore",
                 serde_json::Number::from_f64(min_score(&query_text(ctx, "minScore")))
                     .map(Value::Number)
-                    // `JSON.stringify(Infinity)` is `null`, and so is ours.
                     .unwrap_or(Value::Null),
             ));
             let request = payload("search-board", fields);
-            if !app.node_enabled {
-                let file = app.data_root.join("task_board.json");
-                let found = tokio::task::spawn_blocking(move || {
-                    let board = multicc_core::task_domain::repository::read_board_snapshot(&file)
-                        .map_err(|_| "task_board_unavailable")?;
-                    multicc_core::search::search_board(&board, &request)
-                })
-                .await;
-                return match found {
-                    Ok(Ok(results)) => express::json(ctx, 200, &search_ok(&query, &results), &[]),
-                    failure => express::json(
-                        ctx,
-                        503,
-                        &json!({"error":failure.ok().and_then(Result::err).unwrap_or("task_search_unavailable")}),
-                        &[],
-                    ),
-                };
+            let file = app.data_root.join("task_board.json");
+            let found = tokio::task::spawn_blocking(move || {
+                let board = multicc_core::task_domain::repository::read_board_snapshot(&file)
+                    .map_err(|_| "task_board_unavailable")?;
+                multicc_core::search::search_board(&board, &request)
+            })
+            .await;
+            match found {
+                Ok(Ok(results)) => express::json(ctx, 200, &search_ok(&query, &results), &[]),
+                failure => express::json(
+                    ctx,
+                    503,
+                    &json!({"error":failure.ok().and_then(Result::err).unwrap_or("task_search_unavailable")}),
+                    &[],
+                ),
             }
-            let value = match call(ctx, host, request).await {
-                Ok(value) => value,
-                Err(response) => return response,
-            };
-            if let Some(response) = reply(ctx, &value) {
-                return response;
-            }
-            let results = value.get("results").cloned().unwrap_or(Value::Null);
-            express::json(ctx, 200, &search_ok(&query, &results), &[])
         }
         Route::MessageSearchGet => {
-            // The retired handler resolves the index runtime before it validates
-            // anything, so the round trip comes first: a host that cannot open
-            // its index answers 503 exactly like an unwired one.
-            let scope = if app.node_enabled {
-                match call(ctx, host, payload("search-messages-scope", vec![])).await {
-                    Ok(value) => value,
-                    Err(response) => return response,
-                }
-            } else {
-                let root = app.data_root.clone();
-                let warming = super::message_search_worker::is_warming(&root);
-                let opened = tokio::task::spawn_blocking(move || {
-                    multicc_core::task_domain::message_search::open(&root).map(drop)
-                })
-                .await;
-                json!({"unavailable":!matches!(opened, Ok(Ok(()))),"warming":warming})
-            };
-            if scope.get("unavailable") == Some(&Value::Bool(true)) {
+            let root = app.data_root.clone();
+            let warming = super::message_search_worker::is_warming(&root);
+            let opened = tokio::task::spawn_blocking(move || {
+                multicc_core::task_domain::message_search::open(&root).map(drop)
+            })
+            .await;
+            if !matches!(opened, Ok(Ok(()))) {
                 return express::json(
                     ctx,
                     503,
@@ -829,7 +636,6 @@ async fn answer(
                     &[],
                 );
             }
-            let warming = scope.get("warming") == Some(&Value::Bool(true));
             let query = trimmed(&query_first(ctx, "q", "query"));
             if query.is_empty() {
                 return express::json(ctx, 200, &empty_message_search(warming), &[]);
@@ -863,48 +669,37 @@ async fn answer(
                 fields.push(("taskId", json!(task_id)));
             }
             let request = payload("search-messages", fields);
-            let value = if app.node_enabled {
-                match call(ctx, host, request).await {
-                    Ok(value) => value,
-                    Err(response) => return response,
-                }
-            } else {
-                let app = app.clone();
-                let skip_refresh = super::message_search_worker::is_warmed(&app.data_root);
-                match tokio::task::spawn_blocking(move || {
-                    let root = &app.data_root;
-                    let board = native::read_board(root).unwrap_or(Value::Null);
-                    let records = if skip_refresh {
-                        Vec::new()
-                    } else {
-                        native::records(&app)?.0
-                    };
-                    multicc_core::task_domain::message_search::search_with_options(
-                        root,
-                        &board,
-                        &records,
-                        &request,
-                        skip_refresh,
-                    )
-                })
-                .await
-                {
-                    Ok(Ok(results)) => json!({"results":results}),
-                    failure => {
-                        eprintln!("[multicc/task-search] {failure:?}");
-                        return express::json(
-                            ctx,
-                            503,
-                            &json!({"error":"message_search_unavailable"}),
-                            &[],
-                        );
-                    }
+            let app = app.clone();
+            let skip_refresh = super::message_search_worker::is_warmed(&app.data_root);
+            let results = match tokio::task::spawn_blocking(move || {
+                let root = &app.data_root;
+                let board = native::read_board(root).unwrap_or(Value::Null);
+                let records = if skip_refresh {
+                    Vec::new()
+                } else {
+                    native::records(&app)?.0
+                };
+                multicc_core::task_domain::message_search::search_with_options(
+                    root,
+                    &board,
+                    &records,
+                    &request,
+                    skip_refresh,
+                )
+            })
+            .await
+            {
+                Ok(Ok(results)) => results,
+                failure => {
+                    eprintln!("[multicc/task-search] {failure:?}");
+                    return express::json(
+                        ctx,
+                        503,
+                        &json!({"error":"message_search_unavailable"}),
+                        &[],
+                    );
                 }
             };
-            if let Some(response) = reply(ctx, &value) {
-                return response;
-            }
-            let results = value.get("results").cloned().unwrap_or(Value::Null);
             express::json(ctx, 200, &message_search_ok(&query, warming, &results), &[])
         }
         Route::MarkAchievedPost => {
@@ -912,49 +707,7 @@ async fn answer(
             if task_id.is_empty() {
                 return express::json(ctx, 400, &task_id_required(), &[]);
             }
-            if !app.node_enabled {
-                return native_reply(ctx, native::mark_achieved(app, &task_id).await);
-            }
-            let facts_value = match call(
-                ctx,
-                host,
-                payload("mark-achieved-facts", vec![("taskId", json!(task_id))]),
-            )
-            .await
-            {
-                Ok(value) => value,
-                Err(response) => return response,
-            };
-            if let Some(response) = reply(ctx, &facts_value) {
-                return response;
-            }
-            if facts_value.get("unavailable") == Some(&Value::Bool(true)) {
-                return express::json(ctx, 501, &task_state_unavailable(), &[]);
-            }
-            let facts = MarkFacts::from_value(&facts_value);
-            if let Some((status, refusal)) = mark_achieved_refusal(&facts) {
-                return express::json(ctx, status, &refusal, &[]);
-            }
-            let written = match call(
-                ctx,
-                host,
-                payload(
-                    "mark-achieved-write",
-                    vec![
-                        ("taskId", json!(task_id)),
-                        ("sessionId", json!(facts.session_id)),
-                    ],
-                ),
-            )
-            .await
-            {
-                Ok(value) => value,
-                Err(response) => return response,
-            };
-            if let Some(response) = reply(ctx, &written) {
-                return response;
-            }
-            express::json(ctx, 200, &mark_achieved_ok(&task_id), &[])
+            native_reply(ctx, native::mark_achieved(app, &task_id).await)
         }
         Route::TaskGraphGet => {
             let started = Instant::now();
@@ -962,51 +715,22 @@ async fn answer(
                 QueryValue::Missing => "all".to_string(),
                 other => non_empty(query_string(&other)).unwrap_or_else(|| "all".to_string()),
             };
-            if !app.node_enabled {
-                let app = app.clone();
-                let graph = tokio::task::spawn_blocking(move || native::graph(&app, &dir_id))
-                    .await
-                    .map_err(|err| err.to_string())
-                    .and_then(|result| result);
-                return native_reply(
-                    ctx,
-                    graph.map(|graph| task_graph_body(graph, started.elapsed().as_millis() as i64)),
-                );
-            }
-            let value = match call(
+            let app = app.clone();
+            let graph = tokio::task::spawn_blocking(move || native::graph(&app, &dir_id))
+                .await
+                .map_err(|err| err.to_string())
+                .and_then(|result| result);
+            native_reply(
                 ctx,
-                host,
-                payload("task-graph", vec![("dirId", json!(dir_id))]),
+                graph.map(|graph| task_graph_body(graph, started.elapsed().as_millis() as i64)),
             )
-            .await
-            {
-                Ok(value) => value,
-                Err(response) => return response,
-            };
-            if let Some(response) = reply(ctx, &value) {
-                return response;
-            }
-            let graph = value.get("graph").cloned().unwrap_or(Value::Null);
-            let duration = started.elapsed().as_millis() as i64;
-            express::json(ctx, 200, &task_graph_body(graph, duration), &[])
         }
         Route::AttributionGet => {
-            if !app.node_enabled {
-                let root = app.data_root.clone();
-                let mode = tokio::task::spawn_blocking(move || read_attribution_mode(&root))
-                    .await
-                    .unwrap_or(multicc_core::task_routing::DEFAULT_MODE);
-                return express::json(ctx, 200, &attribution_body(&json!(mode)), &[]);
-            }
-            let value = match call(ctx, host, payload("attribution-mode", vec![])).await {
-                Ok(value) => value,
-                Err(response) => return response,
-            };
-            if let Some(response) = reply(ctx, &value) {
-                return response;
-            }
-            let mode = value.get("mode").cloned().unwrap_or(Value::Null);
-            express::json(ctx, 200, &attribution_body(&mode), &[])
+            let root = app.data_root.clone();
+            let mode = tokio::task::spawn_blocking(move || read_attribution_mode(&root))
+                .await
+                .unwrap_or(multicc_core::task_routing::DEFAULT_MODE);
+            express::json(ctx, 200, &attribution_body(&json!(mode)), &[])
         }
     }
 }

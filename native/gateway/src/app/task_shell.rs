@@ -40,15 +40,11 @@ use multicc_core::task_shell::{
 use serde_json::{json, Map, Value};
 
 use crate::app::express::{self, RequestCtx};
-use crate::app::session_admin::guard_public_path;
+use crate::app::session_admin::guard_public_path_native;
 use crate::app::App;
-use crate::host_port;
 
 #[path = "task_shell_advanced.rs"]
 mod advanced;
-
-/// The compatibility port mounted by `native/addon/src/task_shell_owner.rs`.
-const HOST_PATH: &str = "/api/__host/task-shell";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Route {
@@ -502,93 +498,77 @@ pub(crate) fn task_rule(code: &str, status: u16, message: &str, detail: Option<V
 #[derive(Clone, Copy)]
 struct Backend<'a> {
     app: &'a Arc<App>,
-    port: u16,
 }
 
-/// One host round trip. `Ok` is the runtime value; `Err` is the refusal the
-/// front door must send (a rendered error envelope, or the 503 when the child
-/// is gone).
+/// Dispatch one task-shell operation natively. `Ok` is the runtime value;
+/// `Err` is the rendered HTTP error envelope.
 async fn call(
     ctx: &RequestCtx,
     backend: Backend<'_>,
     payload: Value,
 ) -> Result<Value, Response<Body>> {
-    if !backend.app.node_enabled {
-        let result = match payload["op"].as_str() {
-            Some("shell-message" | "receipt-retry" | "task-message") => {
-                Some(crate::ws_chat_native::shell_delivery(backend.app, payload.clone()).await)
-            }
-            Some(
-                "open" | "view" | "context" | "select-target" | "links" | "tasks-resolve"
-                | "remove-shell" | "fork",
-            ) => Some(crate::ws_chat_native::shell_registry(backend.app, payload.clone()).await),
-            Some(
-                "chat"
-                | "detail"
-                | "shell-history"
-                | "shell-artifacts-scope"
-                | "task-entry"
-                | "task-index"
-                | "artifacts"
-                | "relations-list"
-                | "relations-create"
-                | "relations-remove",
-            ) => Some(
-                crate::ws_chat_native::lifecycle::shell_read(backend.app, payload.clone()).await,
-            ),
-            Some(
-                "separation-latest"
-                | "separation-decide"
-                | "attribution-list"
-                | "attribution-accept"
-                | "attribution-dismiss"
-                | "attribution-defer"
-                | "attribution-undo"
-                | "task-operations-list"
-                | "task-operations-preview"
-                | "task-operations-apply"
-                | "task-operations-get"
-                | "task-operations-cancel"
-                | "task-operations-undo"
-                | "independent-request"
-                | "independent-list"
-                | "independent-get"
-                | "independent-apply"
-                | "independent-cancel"
-                | "independent-retry",
-            ) => Some(advanced::handle(backend.app, payload.clone()).await),
-            _ => None,
-        };
-        if let Some(result) = result {
-            return result.map_err(|error| {
-                let answer = error
-                    .strip_prefix("TASK_RULE:")
-                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                    .unwrap_or_else(|| match error.as_str() {
-                        "shell_not_found" | "task_not_found" => {
-                            json!({"code":error,"message":error,"status":404})
-                        }
-                        "Execution is outside this shell" => {
-                            json!({"code":"task_not_linked","message":error,"status":403})
-                        }
-                        _ => json!({"code":"task_shell_failed","message":error,"status":500}),
-                    });
-                let (status, body) = error_body(&error_facts(&json!({"error":answer})));
-                express::json(ctx, status, &body, &[])
+    let result = match payload["op"].as_str() {
+        Some("shell-message" | "receipt-retry" | "task-message") => {
+            Some(crate::ws_chat_native::shell_delivery(backend.app, payload.clone()).await)
+        }
+        Some(
+            "open" | "view" | "context" | "select-target" | "links" | "tasks-resolve"
+            | "remove-shell" | "fork",
+        ) => Some(crate::ws_chat_native::shell_registry(backend.app, payload.clone()).await),
+        Some(
+            "chat"
+            | "detail"
+            | "shell-history"
+            | "shell-artifacts-scope"
+            | "task-entry"
+            | "task-index"
+            | "artifacts"
+            | "relations-list"
+            | "relations-create"
+            | "relations-remove",
+        ) => Some(crate::ws_chat_native::lifecycle::shell_read(backend.app, payload.clone()).await),
+        Some(
+            "separation-latest"
+            | "separation-decide"
+            | "attribution-list"
+            | "attribution-accept"
+            | "attribution-dismiss"
+            | "attribution-defer"
+            | "attribution-undo"
+            | "task-operations-list"
+            | "task-operations-preview"
+            | "task-operations-apply"
+            | "task-operations-get"
+            | "task-operations-cancel"
+            | "task-operations-undo"
+            | "independent-request"
+            | "independent-list"
+            | "independent-get"
+            | "independent-apply"
+            | "independent-cancel"
+            | "independent-retry",
+        ) => Some(advanced::handle(backend.app, payload.clone()).await),
+        _ => None,
+    };
+    let Some(result) = result else {
+        return Err(unavailable(ctx));
+    };
+    result.map_err(|error| {
+        let answer = error
+            .strip_prefix("TASK_RULE:")
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .unwrap_or_else(|| match error.as_str() {
+                "shell_not_found" | "task_not_found" => {
+                    json!({"code":error,"message":error,"status":404})
+                }
+                "Execution is outside this shell" => {
+                    json!({"code":"task_not_linked","message":error,"status":403})
+                }
+                _ => json!({"code":"task_shell_failed","message":error,"status":500}),
             });
-        }
-    }
-    match host_port::call(backend.port, HOST_PATH, &payload).await {
-        Ok(answer) => {
-            if answer.get("ok") == Some(&Value::Bool(true)) {
-                Ok(answer.get("value").cloned().unwrap_or(Value::Null))
-            } else {
-                let (status, body) = error_body(&error_facts(&answer));
-                Err(express::json(ctx, status, &body, &[]))
-            }
-        }
-        Err(_) => Err(unavailable(ctx)),
-    }
+        let (status, body) = error_body(&error_facts(&json!({"error":answer})));
+        express::json(ctx, status, &body, &[])
+    })
 }
 
 fn finish(ctx: &RequestCtx, result: Result<Value, Response<Body>>) -> Response<Body> {
@@ -658,7 +638,6 @@ pub async fn handle(
     route: Route,
     ctx: &RequestCtx,
     body: &Value,
-    host_port_num: u16,
 ) -> Response<Body> {
     let write = matches!(ctx.method.as_str(), "POST" | "DELETE" | "PUT" | "PATCH");
     let _serialized = if write {
@@ -666,16 +645,7 @@ pub async fn handle(
     } else {
         None
     };
-    answer(
-        ctx,
-        route,
-        body,
-        Backend {
-            app,
-            port: host_port_num,
-        },
-    )
-    .await
+    answer(ctx, route, body, Backend { app }).await
 }
 
 async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: Backend<'_>) -> Response<Body> {
@@ -684,7 +654,7 @@ async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: Backend<'_>)
         Route::Options => {
             if parts.len() >= 2 && part(&parts, 0).eq_ignore_ascii_case("sessions") {
                 if let Err(response) =
-                    guard_public_path(host.app, ctx, host.port, part(&parts, 1), false).await
+                    guard_public_path_native(host.app, ctx, part(&parts, 1), false).await
                 {
                     return response;
                 }
@@ -815,7 +785,7 @@ async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: Backend<'_>)
         }
         Route::ContextGet => {
             let session_id =
-                match guard_public_path(host.app, ctx, host.port, part(&parts, 1), false).await {
+                match guard_public_path_native(host.app, ctx, part(&parts, 1), false).await {
                     Ok(value) => value,
                     Err(response) => return response,
                 };
@@ -831,7 +801,7 @@ async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: Backend<'_>)
         }
         Route::SeparationGet => {
             let session_id =
-                match guard_public_path(host.app, ctx, host.port, part(&parts, 1), false).await {
+                match guard_public_path_native(host.app, ctx, part(&parts, 1), false).await {
                     Ok(value) => value,
                     Err(response) => return response,
                 };
@@ -845,7 +815,7 @@ async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: Backend<'_>)
         }
         Route::SeparationDecidePost => {
             let session_id =
-                match guard_public_path(host.app, ctx, host.port, part(&parts, 1), false).await {
+                match guard_public_path_native(host.app, ctx, part(&parts, 1), false).await {
                     Ok(value) => value,
                     Err(response) => return response,
                 };

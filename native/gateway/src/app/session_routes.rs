@@ -56,31 +56,24 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Method, Response};
-use multicc_core::http_gate::{error_dto, query_param, QueryParam};
+use multicc_core::http_gate::{query_param, QueryParam};
 use multicc_core::session_routes;
 pub use multicc_core::session_routes::Route;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 use crate::app::express::{self, RequestCtx};
-use crate::app::session_admin::guard_public_path;
+use crate::app::session_admin::guard_public_path_native;
 use crate::cli_bin::{self, TerminalCommand, TerminalOptions};
 
 mod native;
 mod zip_bundle;
 use crate::app::App;
-use crate::host_port;
 pub(crate) use native::{
     check_directory_removal, destroy_for_directory, destroy_task_session, retry_directory_cleanup,
 };
 pub use zip_bundle::{
     claim_standalone, handle_standalone, handle_standalone_request, StandaloneRoute,
 };
-
-/// The host port the Node child serves (`src/routes/session-routes-host.js`).
-/// `super::` so the agy account cluster can reuse the same executor port for
-/// its login terminal: that op also creates a session record and needs the
-/// PTY-only dependencies Node holds.
-pub(super) const HOST_PATH: &str = "/api/__host/session-routes";
 
 /// The query keys any route in the cluster reads. Express parses the whole
 /// query string; sending only the keys the retired handlers touched keeps the
@@ -354,27 +347,6 @@ fn decoded(ctx: &RequestCtx, raw: &str) -> Result<String, Response<Body>> {
         .ok_or_else(|| express::error(ctx, 400, "Failed to decode param"))
 }
 
-fn unavailable(ctx: &RequestCtx) -> Response<Body> {
-    express::json(
-        ctx,
-        503,
-        &json!({
-            "error": "会话管理接口尚未就绪，请更新原生模块",
-            "code": "rust_backend_unavailable",
-        }),
-        &[],
-    )
-}
-
-/// `req.body || {}`: Express leaves the parsed body as `{}` when a JSON body is
-/// absent; only a missing or JSON-null value falls back here.
-fn request_value(body: &Value) -> Value {
-    match body {
-        Value::Object(_) | Value::Array(_) => body.clone(),
-        _ => Value::Object(Map::new()),
-    }
-}
-
 /// `req.query` for the scalar keys this cluster reads. A repeated or nested key
 /// (`QueryParam::Other`) is only ever compared against a string in the retired
 /// handlers, for which `undefined` and an array/object are indistinguishable on
@@ -399,104 +371,37 @@ fn guard_index(parts: &[&str]) -> Option<usize> {
     }
 }
 
-/// The host answered a non-200: the operation ran and threw, which the retired
-/// `safeErrorHandler` rendered as a 500. Anything else (connect refusal, reset,
-/// timeout, truncated reply) means we never got a complete answer: the 503.
-fn answered_but_failed(error: &std::io::Error) -> bool {
-    if error.kind() != std::io::ErrorKind::InvalidData {
-        return false;
-    }
-    let text = error.to_string();
-    text.starts_with("host port: status ") || text == "host port: chunked reply"
-}
-
-fn host_failed(ctx: &RequestCtx) -> Response<Body> {
-    express::error(ctx, 500, "session route failed")
-}
-
-/// One host round trip carrying the op, the decoded parameters, the parsed
-/// query and body. The host answers `{ ok: true, value }`; `value` is the
-/// `{ status, body }` (or `{ threw, … }`) the retired handler produced.
-pub(super) async fn call(
-    ctx: &RequestCtx,
-    host: u16,
-    payload: Value,
-) -> Result<Value, Response<Body>> {
-    match host_port::call(host, HOST_PATH, &payload).await {
-        Ok(answer) if answer.get("ok") == Some(&Value::Bool(true)) => {
-            Ok(answer.get("value").cloned().unwrap_or(Value::Null))
-        }
-        Ok(_) => Err(host_failed(ctx)),
-        Err(error) => {
-            if answered_but_failed(&error) {
-                Err(host_failed(ctx))
-            } else {
-                Err(unavailable(ctx))
-            }
-        }
-    }
-}
-
-/// Relay the `{ status, body }` the retired handler produced. A handler that
-/// threw (the old `safeErrorHandler` path) carries `threw:true` plus the DTO
-/// fields; the front door builds the same envelope with its own request ids.
-pub(super) fn relay(ctx: &RequestCtx, answer: Value) -> Response<Body> {
-    if answer.get("threw") == Some(&Value::Bool(true)) {
-        let status = answer.get("status").and_then(Value::as_u64).unwrap_or(500) as u16;
-        let code = answer
-            .get("code")
-            .and_then(Value::as_str)
-            .unwrap_or("internal_error");
-        let message = answer
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("internal_error");
-        return express::json(ctx, status, &error_dto(code, message, &[], &ctx.ids), &[]);
-    }
-    let status = answer.get("status").and_then(Value::as_u64).unwrap_or(500) as u16;
-    let body = answer.get("body").cloned().unwrap_or(Value::Null);
-    express::json(ctx, status, &body, &[])
-}
-
 pub async fn handle(
     app: &Arc<App>,
     route: Route,
     ctx: &RequestCtx,
     body: &Value,
-    host: u16,
 ) -> Response<Body> {
     // Directory cascade already holds directory_write when it enters the
     // session writer. Take the locks in that order for standalone mutations.
-    let _directory = if !app.node_enabled
-        && matches!(
-            route,
-            Route::DirectorySessionCreatePost
-                | Route::ImportPost
-                | Route::VendorLoginPost
-                | Route::ForkPost
-                | Route::RelocatePost
-                | Route::SessionDelete
-        ) {
+    let _directory = if matches!(
+        route,
+        Route::DirectorySessionCreatePost
+            | Route::ImportPost
+            | Route::VendorLoginPost
+            | Route::ForkPost
+            | Route::RelocatePost
+            | Route::SessionDelete
+    ) {
         Some(app.directory_write.lock().await)
     } else {
         None
     };
     // The native terminal replacement keeps both locks in its own task.
-    let _serialized = if route.is_write() && (app.node_enabled || route != Route::RestartPost) {
+    let _serialized = if route.is_write() && route != Route::RestartPost {
         Some(app.session_routes_write.lock().await)
     } else {
         None
     };
-    answer(app, ctx, route, body, host).await
+    answer(app, ctx, route, body).await
 }
 
-async fn answer(
-    app: &Arc<App>,
-    ctx: &RequestCtx,
-    route: Route,
-    body: &Value,
-    host: u16,
-) -> Response<Body> {
+async fn answer(app: &Arc<App>, ctx: &RequestCtx, route: Route, body: &Value) -> Response<Body> {
     let parts = segments(&ctx.path).unwrap_or_default();
 
     if let Route::Options {
@@ -506,7 +411,7 @@ async fn answer(
     {
         if let Some(index) = guard_segment {
             if let Err(response) =
-                guard_public_path(app, ctx, host, part(&parts, index), false).await
+                guard_public_path_native(app, ctx, part(&parts, index), false).await
             {
                 return response;
             }
@@ -515,7 +420,7 @@ async fn answer(
     }
 
     let id = if let Some(index) = guard_index(&parts) {
-        match guard_public_path(app, ctx, host, part(&parts, index), false).await {
+        match guard_public_path_native(app, ctx, part(&parts, index), false).await {
             Ok(id) => Some(id),
             Err(response) => return response,
         }
@@ -527,45 +432,16 @@ async fn answer(
     } else {
         None
     };
-    let preset_id = if matches!(route, Route::RoleWorkersPut) {
-        match decoded(ctx, part(&parts, 3)) {
-            Ok(value) => Some(value),
-            Err(response) => return response,
-        }
-    } else {
-        None
-    };
-
-    let query = query_json(ctx);
-    if !app.node_enabled {
-        if let Some(response) =
-            native::handle(app, route, ctx, id.as_deref().unwrap_or(""), body, &query).await
-        {
+    if matches!(route, Route::RoleWorkersPut) {
+        if let Err(response) = decoded(ctx, part(&parts, 3)) {
             return response;
         }
     }
 
-    let Some(op) = route.op() else {
-        return express::error(ctx, 500, "native route has no host op");
-    };
-    let mut payload = Map::new();
-    payload.insert("op".into(), Value::String(op.to_string()));
-    payload.insert(
-        "method".into(),
-        Value::String(ctx.method.as_str().to_string()),
-    );
-    if let Some(id) = id {
-        payload.insert("id".into(), Value::String(id));
-    }
-    if let Some(preset_id) = preset_id {
-        payload.insert("presetId".into(), Value::String(preset_id));
-    }
-    payload.insert("query".into(), query);
-    payload.insert("body".into(), request_value(body));
-
-    match call(ctx, host, Value::Object(payload)).await {
-        Ok(answer) => relay(ctx, answer),
-        Err(response) => response,
+    let query = query_json(ctx);
+    match native::handle(app, route, ctx, id.as_deref().unwrap_or(""), body, &query).await {
+        Some(response) => response,
+        None => express::error(ctx, 500, "session route has no native handler"),
     }
 }
 

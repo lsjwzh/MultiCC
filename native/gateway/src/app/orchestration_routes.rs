@@ -13,7 +13,6 @@ pub(crate) use native::dispatch;
 pub(crate) use scheduler::{initialize, start, Scheduler};
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{uri::Authority, Method, Response, Uri};
@@ -29,18 +28,8 @@ use multicc_core::orchestration_routes::{
 use serde_json::{json, Map, Value};
 
 use crate::app::express::{self, RequestCtx};
-use crate::app::session_admin::{guard_facts, guarded_404};
+use crate::app::session_admin::guarded_404;
 use crate::app::App;
-use crate::host_port;
-
-/// The host port the Node child serves (`native/addon/src/orchestration_host.rs`).
-const HOST_PATH: &str = "/api/__host/orchestration";
-
-/// How long an Aux model call may hold a request. The retired handlers waited
-/// on the Aux queue without a bound of their own (the goal precheck answers
-/// `AUX_TIMEOUT` itself after its configured wait), so the front door only
-/// needs a budget longer than any of them.
-const LONG_POLL: Duration = Duration::from_secs(30 * 60);
 
 /// Lowercase names of the request headers forwarded to the host.
 ///
@@ -204,35 +193,6 @@ fn rewrite_wait_callback(answer: &mut Value, origin: &str) {
     }
 }
 
-/// One host round trip carrying the op, the decoded parameters and the facts
-/// the retired handler read. The host answers `{ ok: true, value }`; `value` is
-/// the `{ status, body, headers }` (or `{ threw, … }`) the retired handler
-/// produced.
-async fn call(
-    ctx: &RequestCtx,
-    host: u16,
-    payload: Value,
-    timeout: Option<Duration>,
-) -> Result<Value, Response<Body>> {
-    let outcome = match timeout {
-        Some(budget) => host_port::call_with(host, HOST_PATH, &payload, budget).await,
-        None => host_port::call(host, HOST_PATH, &payload).await,
-    };
-    match outcome {
-        Ok(answer) if answer.get("ok") == Some(&Value::Bool(true)) => {
-            Ok(answer.get("value").cloned().unwrap_or(Value::Null))
-        }
-        Ok(_) => Err(host_failed(ctx)),
-        Err(error) => {
-            if answered_but_failed(&error) {
-                Err(host_failed(ctx))
-            } else {
-                Err(unavailable(ctx))
-            }
-        }
-    }
-}
-
 /// The response headers the retired handler set through `res.set`.
 pub(super) fn relay_headers(answer: &Value) -> Vec<(&str, &str)> {
     answer
@@ -250,10 +210,7 @@ pub(super) fn relay_headers(answer: &Value) -> Vec<(&str, &str)> {
         .unwrap_or_default()
 }
 
-/// Relay the answer the retired handler produced. A handler that threw out of
-/// its own `try` (the old `safeErrorHandler` path) carries `threw:true` plus the
-/// DTO fields; the front door builds the same envelope with its own request ids,
-/// never leaking the thrown message.
+/// Relay the answer the native orchestration handler produced.
 fn relay(ctx: &RequestCtx, answer: Value) -> Response<Body> {
     if answer.get("threw") == Some(&Value::Bool(true)) {
         let status = answer.get("status").and_then(Value::as_u64).unwrap_or(500) as u16;
@@ -273,27 +230,6 @@ fn relay(ctx: &RequestCtx, answer: Value) -> Response<Body> {
     express::json(ctx, status, &body, &headers)
 }
 
-/// `publicSessionAccessGuard`'s internal execution-slot refusal, before the
-/// handler and before `OPTIONS`, exactly like the `app.use` mounts it replaces.
-/// The `:id` is decoded first: Express decoded the layer's param before running
-/// the guard, and a malformed escape is its 400.
-async fn guarded(
-    ctx: &RequestCtx,
-    index: usize,
-    parts: &[&str],
-    host: u16,
-) -> Result<String, Response<Body>> {
-    let id = decoded(ctx, parts.get(index).copied().unwrap_or(""))?;
-    let found = match guard_facts(host, &id, ctx.method.as_str()).await {
-        Ok(found) => found,
-        Err(_) => return Err(unavailable(ctx)),
-    };
-    if found.internal {
-        return Err(guarded_404(ctx, is_v1(parts)));
-    }
-    Ok(id)
-}
-
 pub async fn handle(
     app: &Arc<App>,
     route: Route,
@@ -301,7 +237,6 @@ pub async fn handle(
     body: Body,
     peer: &str,
     snapshot: &Snapshot,
-    host: u16,
 ) -> Response<Body> {
     // Node's `gate('peer')` runs for every path, public ones included.
     if app.lan_only && !is_private_network_address(peer) {
@@ -321,7 +256,7 @@ pub async fn handle(
     }
 
     let parts = segments(&ctx.path).unwrap_or_default();
-    if !app.node_enabled && claim(&Method::POST, &ctx.path) == Some(Route::UserInputDismiss) {
+    if claim(&Method::POST, &ctx.path) == Some(Route::UserInputDismiss) {
         let id = match decoded(ctx, parts.get(1).copied().unwrap_or("")) {
             Ok(id) => id,
             Err(response) => return response,
@@ -365,8 +300,6 @@ pub async fn handle(
     };
     let mut callback_origin = None;
     let parse_body = if route == Route::SessionWaitPost {
-        // Reject invalid origins before even the session guard calls the host.
-        // Defer JSON parser errors until after the guard, as on other routes.
         let parsed = parse_body.await;
         if let Ok(body) = &parsed {
             callback_origin = match wait_callback_origin(ctx, body) {
@@ -391,24 +324,17 @@ pub async fn handle(
     };
     let mut session_id = None;
     if let Some(index) = guard_segment {
-        if !app.node_enabled {
-            let id = match decoded(ctx, parts.get(index).copied().unwrap_or("")) {
-                Ok(id) => id,
-                Err(response) => return response,
-            };
-            match crate::ws_chat_native::question_access(app, &id).await {
-                Ok(Some(true)) => return guarded_404(ctx, is_v1(&parts)),
-                Ok(None) if native::owns(route) || background_delivery::owns(route) => {
-                    return express::json(ctx, 404, &json!({"error":"session_not_found"}), &[])
-                }
-                Ok(_) => session_id = Some(id),
-                Err(_) => return host_failed(ctx),
+        let id = match decoded(ctx, parts.get(index).copied().unwrap_or("")) {
+            Ok(id) => id,
+            Err(response) => return response,
+        };
+        match crate::ws_chat_native::question_access(app, &id).await {
+            Ok(Some(true)) => return guarded_404(ctx, is_v1(&parts)),
+            Ok(None) if native::owns(route) || background_delivery::owns(route) => {
+                return express::json(ctx, 404, &json!({"error":"session_not_found"}), &[])
             }
-        } else {
-            match guarded(ctx, index, &parts, host).await {
-                Ok(id) => session_id = Some(id),
-                Err(refusal) => return refusal,
-            }
+            Ok(_) => session_id = Some(id),
+            Err(_) => return host_failed(ctx),
         }
     }
 
@@ -416,7 +342,7 @@ pub async fn handle(
         return super::options(ctx, allow);
     }
 
-    let _serialized = if route.serializes() || (!app.node_enabled && route == Route::AuxConfigGet) {
+    let _serialized = if route.serializes() || route == Route::AuxConfigGet {
         Some(app.orchestration_write.lock().await)
     } else {
         None
@@ -428,51 +354,49 @@ pub async fn handle(
         Err(error) => return express::error(ctx, error.status, error.reason),
     };
 
-    if !app.node_enabled && route == Route::AuxConfigGet {
+    if route == Route::AuxConfigGet {
         return super::standalone_catalog::handle(app, ctx, None).await;
     }
-    if !app.node_enabled {
-        match route {
-            Route::UnattendedGet
-            | Route::UnattendedPost
-            | Route::SessionAuxRuns
-            | Route::SessionAuxRun => {
-                let Ok(records) = app.session_records() else {
-                    return unavailable(ctx);
-                };
-                let Some(id) = session_id.as_deref() else {
-                    return express::error(ctx, 400, "Missing session id");
-                };
-                if matches!(route, Route::UnattendedGet | Route::UnattendedPost) {
-                    return super::unattended_runtime::handle(
-                        app,
-                        &records,
-                        ctx,
-                        route,
-                        id,
-                        &request_body,
-                    )
-                    .await;
-                }
-                let run_id = if route == Route::SessionAuxRun {
-                    match decoded(ctx, parts.get(3).copied().unwrap_or("")) {
-                        Ok(id) => Some(id),
-                        Err(response) => return response,
-                    }
-                } else {
-                    None
-                };
-                return super::aux_runtime::session_runs(app, &records, ctx, id, run_id.as_deref())
-                    .await;
+    match route {
+        Route::UnattendedGet
+        | Route::UnattendedPost
+        | Route::SessionAuxRuns
+        | Route::SessionAuxRun => {
+            let Ok(records) = app.session_records() else {
+                return unavailable(ctx);
+            };
+            let Some(id) = session_id.as_deref() else {
+                return express::error(ctx, 400, "Missing session id");
+            };
+            if matches!(route, Route::UnattendedGet | Route::UnattendedPost) {
+                return super::unattended_runtime::handle(
+                    app,
+                    &records,
+                    ctx,
+                    route,
+                    id,
+                    &request_body,
+                )
+                .await;
             }
-            _ => {}
+            let run_id = if route == Route::SessionAuxRun {
+                match decoded(ctx, parts.get(3).copied().unwrap_or("")) {
+                    Ok(id) => Some(id),
+                    Err(response) => return response,
+                }
+            } else {
+                None
+            };
+            return super::aux_runtime::session_runs(app, &records, ctx, id, run_id.as_deref())
+                .await;
         }
-        if let Some(answer) = super::aux_runtime::handle(app, ctx, route, &request_body).await {
-            return answer;
-        }
+        _ => {}
+    }
+    if let Some(answer) = super::aux_runtime::handle(app, ctx, route, &request_body).await {
+        return answer;
     }
     let Some(op) = route.op() else {
-        return express::error(ctx, 500, "native route has no host op");
+        return express::error(ctx, 500, "native route has no op");
     };
     let mut payload = Map::new();
     payload.insert("op".into(), Value::String(op.to_string()));
@@ -505,7 +429,7 @@ pub async fn handle(
     payload.insert("requestId".into(), Value::String(ctx.ids.0.clone()));
     payload.insert("correlationId".into(), Value::String(ctx.ids.1.clone()));
 
-    if !app.node_enabled && (native::owns(route) || background_delivery::owns(route)) {
+    if native::owns(route) || background_delivery::owns(route) {
         let payload = Value::Object(payload);
         let answered = if background_delivery::owns(route) {
             background_delivery::http(app, route, &payload).await
@@ -525,16 +449,7 @@ pub async fn handle(
             }
         };
     }
-    let budget = route.long_poll().then_some(LONG_POLL);
-    match call(ctx, host, Value::Object(payload), budget).await {
-        Ok(mut answer) => {
-            if let Some(origin) = callback_origin {
-                rewrite_wait_callback(&mut answer, &origin);
-            }
-            relay(ctx, answer)
-        }
-        Err(response) => response,
-    }
+    unavailable(ctx)
 }
 
 #[cfg(test)]
