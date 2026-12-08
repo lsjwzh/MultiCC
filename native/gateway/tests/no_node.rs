@@ -361,6 +361,7 @@ fn the_machines_ws_bridge_fails_closed_without_an_authentication_owner() {
     )
     .unwrap();
     let gateway = Gateway::spawn_in(dir, false);
+    assert_eq!(gateway.get("/healthz").status, 200);
     let started = Instant::now();
     let upgrade = gateway.request(
         "GET /ws/machines/m1?ticket=nope HTTP/1.1\r\nHost: test\r\nConnection: Upgrade\r\n\
@@ -406,6 +407,7 @@ fn tokenless_standalone_allows_loopback_and_rejects_non_local_requests() {
     )
     .unwrap();
     let broken = Gateway::spawn_in(dir, false);
+    assert_eq!(broken.get("/healthz").status, 200);
     let started = Instant::now();
     let response = broken.get("/api/claude/models");
     let elapsed = started.elapsed();
@@ -428,30 +430,6 @@ fn tokenless_standalone_allows_loopback_and_rejects_non_local_requests() {
     assert!(
         elapsed < refusal_limit(),
         "the auth-runtime refusal took {elapsed:?}; it must not wait for the 3s control-stream timeout"
-    );
-}
-
-#[test]
-#[cfg_attr(
-    windows,
-    ignore = "known Windows defect: a dead host-port call answers in ~3s on Windows (2.96s measured); tracked for a gateway fix, not a test tolerance"
-)]
-fn a_host_port_route_fails_at_once_instead_of_waiting_for_the_budget() {
-    let gateway = Gateway::start("host-port");
-    let started = Instant::now();
-    let response = gateway.get("/__gateway_test/host-port");
-    let elapsed = started.elapsed();
-    assert_eq!(response.status, 503, "{}", response.text());
-    assert!(
-        response
-            .text()
-            .contains("\"code\":\"rust_backend_unavailable\""),
-        "host-port routes keep their existing shape: {}",
-        response.text()
-    );
-    assert!(
-        elapsed < refusal_limit(),
-        "host-port call took {elapsed:?}; it must not wait for the 60s budget"
     );
 }
 
@@ -520,10 +498,10 @@ fn the_compatibility_runtime_must_be_explicit() {
     assert!(stderr.contains("takes no script or arguments"), "{stderr}");
 
     let (status, stderr) = run_gateway(&["serve", "--no-node", "--node", "node"], &dir);
-    assert_eq!(status.code(), Some(2), "both modes: {stderr}");
+    assert_eq!(status.code(), Some(2), "retired --node: {stderr}");
     assert!(
-        stderr.contains("not both"),
-        "both modes must name the conflict: {stderr}"
+        stderr.contains("--node mode has been retired"),
+        "retired --node must be explicitly rejected: {stderr}"
     );
 
     let (status, stderr) = run_gateway(&["serve", "--no-node", "server.js"], &dir);

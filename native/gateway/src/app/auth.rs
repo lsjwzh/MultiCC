@@ -139,8 +139,7 @@ pub async fn handle(
         .headers
         .get("x-multicc-machine-grant")
         .filter(|v| !v.is_empty());
-    let machine_ticket =
-        !app.node_enabled && matches!(route, Route::Ticket) && machine_credential.is_some();
+    let machine_ticket = matches!(route, Route::Ticket) && machine_credential.is_some();
     let standalone_grant_id = if machine_ticket {
         match machine_ticket_grant(app, ctx, machine_credential.unwrap_or_default()).await {
             Some(id) => Some(id),

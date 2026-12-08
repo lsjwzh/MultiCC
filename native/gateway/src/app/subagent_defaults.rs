@@ -1,17 +1,10 @@
 //! `GET/HEAD /api/subagent-defaults` and `POST /api/subagent-defaults/sync`,
 //! retired from `src/routes/subagent-defaults.js`.
 //!
-//! Routing, request parsing, validation, planning, response assembly and error
-//! mapping are all here; `multicc_core::subagent_defaults` owns the rules. The
-//! only Node side left is the host port ([`crate::host_port`]): the in-process
-//! session table projection, provider-store facts, the atomic write of
-//! `provider-defaults.json` (plus the live object Node keeps), and per-session
-//! `applySessionPatch` / `previewSessionPatch`. See
-//! `src/routes/subagent-defaults-host.js` for that side.
-//!
-//! Node used to answer each request to completion on one thread; the handler
-//! body had no await, so two concurrent syncs never interleaved. The process
-//! mutex keeps that property across the host round trips.
+//! Routing, request parsing, validation, planning, response assembly, native
+//! session/provider reads, atomic `provider-defaults.json` persistence, and
+//! error mapping are all owned here; `multicc_core::subagent_defaults` owns the
+//! rules. The process mutex serializes concurrent sync writes.
 
 use std::path::Path;
 use std::sync::Arc;

@@ -38,10 +38,7 @@ enum Action {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Route(Platform, Action);
 
-pub(crate) fn claim(standalone: bool, method: &Method, path: &str) -> Option<Route> {
-    if !standalone {
-        return None;
-    }
+pub(crate) fn claim(method: &Method, path: &str) -> Option<Route> {
     let path = path.strip_suffix('/').unwrap_or(path).to_ascii_lowercase();
     let (platform, path) = path.strip_prefix("/api/")?.split_once('/')?;
     let platform = match platform {

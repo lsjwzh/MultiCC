@@ -89,13 +89,11 @@ pub enum Read {
     Modify,
 }
 
-pub(crate) fn claim(standalone: bool, method: &Method, path: &str) -> Option<Route> {
-    if !standalone
-        || !matches!(
-            method.as_str(),
-            "GET" | "HEAD" | "OPTIONS" | "POST" | "DELETE" | "PATCH"
-        )
-    {
+pub(crate) fn claim(method: &Method, path: &str) -> Option<Route> {
+    if !matches!(
+        method.as_str(),
+        "GET" | "HEAD" | "OPTIONS" | "POST" | "DELETE" | "PATCH"
+    ) {
         return None;
     }
     let path = path.strip_prefix("/api/")?;

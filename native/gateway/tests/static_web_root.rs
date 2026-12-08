@@ -24,10 +24,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
-
 const GATEWAY_BIN: &str = env!("CARGO_BIN_EXE_multicc-gateway");
-const FIXTURE_JS: &str = include_str!("fixtures/upstream.js");
 const TOKEN: &str = "secret-token-1";
 
 fn unique(tag: &str) -> PathBuf {
@@ -64,7 +61,6 @@ impl Response {
 
 struct Gateway {
     dir: PathBuf,
-    state: PathBuf,
     port: u16,
     child: Child,
 }
@@ -91,13 +87,9 @@ impl Gateway {
         let dir = unique(tag);
         let data = dir.join("data");
         let home = dir.join("home");
-        let state = dir.join("state");
-        for path in [&dir, &data, &home, &state] {
+        for path in [&dir, &data, &home] {
             fs::create_dir_all(path).unwrap();
         }
-        let script_path = dir.join("host-script.json");
-        fs::write(&script_path, json!({}).to_string()).unwrap();
-        fs::write(dir.join("server.js"), FIXTURE_JS).unwrap();
         seed_public(&dir.join("public"));
         let port = free_port();
         let log = fs::File::create(dir.join("gateway.log")).unwrap();
@@ -106,23 +98,19 @@ impl Gateway {
             .arg("serve")
             .arg("--cwd")
             .arg(&dir)
-            .arg("--node")
-            .arg(std::env::var("MULTICC_TEST_NODE").unwrap_or_else(|_| "node".to_string()))
-            .arg("server.js")
+            .arg("--no-node")
             .env_clear()
             .env(
                 "PATH",
                 std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
             )
+            .env("HOST", "127.0.0.1")
             .env("PORT", port.to_string())
             .env("ACCESS_TOKEN", TOKEN)
             .env("HOME", &home)
             .env("MULTICC_DATA_DIR", &data)
-            .env("MULTICC_GATEWAY_UPSTREAM_WAIT_MS", "3000")
-            .env("MULTICC_GATEWAY_BACKOFF_SCALE", "0.01")
-            .env("FIXTURE_MODE", "echo")
-            .env("FIXTURE_STATE_DIR", &state)
-            .env("FIXTURE_HOST_SCRIPT", &script_path)
+            .env("MULTICC_LAN_DISCOVERY", "0")
+            .env("MULTICC_HIBERNATION_DISABLED", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(log));
@@ -140,44 +128,34 @@ impl Gateway {
         }
         common::configure_gateway_command(&mut command);
         let child = command.spawn().expect("spawn multicc-gateway");
-        let mut gateway = Self {
-            dir,
-            state,
-            port,
-            child,
-        };
+        let mut gateway = Self { dir, port, child };
         let deadline = Instant::now() + Duration::from_secs(15);
-        while !gateway.state.join("ready").exists() {
+        while Instant::now() < deadline {
             if let Ok(Some(status)) = gateway.child.try_wait() {
                 return Err(format!("{}\nchild exited: {status}", gateway.log()));
             }
-            if Instant::now() >= deadline {
-                return Err(gateway.log());
+            if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                if stream
+                    .write_all(
+                        b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    )
+                    .is_ok()
+                {
+                    let mut reply = Vec::new();
+                    let _ = stream.read_to_end(&mut reply);
+                    if reply.starts_with(b"HTTP/1.1 200") {
+                        return Ok(gateway);
+                    }
+                }
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        Ok(gateway)
+        Err(gateway.log())
     }
 
     fn log(&self) -> String {
         fs::read_to_string(self.dir.join("gateway.log")).unwrap_or_default()
-    }
-
-    fn fixture_requests(&self) -> Vec<Value> {
-        fs::read_to_string(self.state.join("requests.log"))
-            .unwrap_or_default()
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
-    }
-
-    /// Whether the protocol fixture (standing in for the whole Node server)
-    /// saw this request — i.e. the front door did not claim it.
-    fn forwarded(&self, method: &str, url: &str) -> bool {
-        self.fixture_requests().iter().any(|entry| {
-            entry["method"].as_str() == Some(method) && entry["url"].as_str() == Some(url)
-        })
     }
 
     fn exchange(&self, method: &str, url: &str, extra: &[(&str, &str)]) -> Response {
@@ -342,7 +320,6 @@ fn a_plain_file_carries_sends_headers_and_the_stat_etag() {
         Some(file_etag(&gateway.dir.join("public/plain.txt")).as_str())
     );
     assert!(response.header("last-modified").is_some());
-    assert!(!gateway.forwarded("GET", "/plain.txt"));
 }
 
 #[test]
@@ -492,7 +469,7 @@ fn an_unsatisfiable_range_is_the_416_envelope_with_the_content_range() {
     let response = gateway.exchange("GET", "/plain.txt", &[("Range", "bytes=99-")]);
     assert_eq!(response.status, 416, "{}", gateway.log());
     assert_eq!(response.header("content-range"), Some("bytes */6"));
-    let body: Value = serde_json::from_str(&response.body).unwrap();
+    let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
     assert_eq!(body["ok"], false);
     assert_eq!(body["error"], "request_error");
     assert_eq!(body["code"], "request_error");
@@ -520,7 +497,7 @@ fn conditional_requests_answer_304_and_412() {
 
     let failed = gateway.exchange("GET", "/plain.txt", &[("If-Match", "\"nope\"")]);
     assert_eq!(failed.status, 412);
-    let body: Value = serde_json::from_str(&failed.body).unwrap();
+    let body: serde_json::Value = serde_json::from_str(&failed.body).unwrap();
     assert_eq!(body["error"], "request_error");
     assert_eq!(body["code"], "request_error");
 
@@ -574,11 +551,9 @@ fn a_directory_with_a_slash_serves_its_index_or_falls_through() {
         Some("text/html; charset=UTF-8")
     );
 
-    // No index entry: `sendIndex` exhausts its list and `fallthrough` passes
-    // the request to Node.
+    // No index entry: falls through to 404.
     let missing = gateway.get("/empty/");
-    assert_eq!(missing.status, 200, "{}", gateway.log());
-    assert!(gateway.forwarded("GET", "/empty/"));
+    assert_eq!(missing.status, 404, "{}", gateway.log());
 }
 
 #[test]
@@ -594,16 +569,15 @@ fn an_extension_less_path_retries_the_html_candidate() {
     );
     assert_eq!(response.header("cache-control"), Some("public, max-age=0"));
     assert_eq!(response.header("content-length"), Some("12"));
-    assert!(!gateway.forwarded("HEAD", "/docs/guide"));
 }
 
-// ── fallthrough: every <500 error is a plain next() ────────────────────────
+// ── fallthrough: every <500 error answers 404 ──────────────────────────────
 
 #[test]
-fn the_fallthrough_errors_reach_node_untouched() {
+fn the_fallthrough_errors_answer_not_found() {
     let gateway = Gateway::start("fallthrough");
     // 404 (dotfile in the last segment), 400 (bad escape, null byte) and 403
-    // (an escaping `..`) were all a plain `next()`.
+    // (an escaping `..`) are not claimed and fall through to 404.
     for url in [
         "/.env",
         "/%",
@@ -613,8 +587,7 @@ fn the_fallthrough_errors_reach_node_untouched() {
         "/nope.txt",
     ] {
         let response = gateway.get(url);
-        assert_eq!(response.status, 200, "{url}: {}", gateway.log());
-        assert!(gateway.forwarded("GET", url), "{url} should reach Node");
+        assert_eq!(response.status, 404, "{url}: {}", gateway.log());
     }
     // An intermediate dot segment is served, unlike a trailing one.
     let intermediate = gateway.get("/.hidden/bar.txt");
@@ -627,11 +600,8 @@ fn other_methods_and_upgrades_are_never_claimed() {
     let gateway = Gateway::start("methods");
     for method in ["POST", "PUT", "DELETE", "PATCH"] {
         let response = gateway.exchange(method, "/plain.txt", &[]);
-        assert_eq!(response.status, 200, "{method}: {}", gateway.log());
-        assert!(gateway.forwarded(method, "/plain.txt"), "{method}");
+        assert_eq!(response.status, 404, "{method}: {}", gateway.log());
     }
-    // Node's HTTP server routes an upgrade to the `upgrade` listener, so the
-    // retired Express chain never saw one.
     let upgrade = gateway.exchange(
         "GET",
         "/plain.txt",
@@ -639,11 +609,8 @@ fn other_methods_and_upgrades_are_never_claimed() {
     );
     assert_ne!(upgrade.body, "hello!", "{}", gateway.log());
 
-    // OPTIONS keeps reaching Node: the retired mount registered no route, so
-    // Express had no Allow to synthesise.
     let options = gateway.options("/plain.txt");
-    assert_eq!(options.status, 200);
-    assert!(gateway.forwarded("OPTIONS", "/plain.txt"));
+    assert_eq!(options.status, 404);
 }
 
 // ── The versioned-HTML middleware ──────────────────────────────────────────
@@ -760,7 +727,7 @@ fn an_unreadable_document_is_an_empty_500() {
         assert_eq!(direct.header("accept-ranges"), Some("bytes"));
         assert_eq!(direct.header("cache-control"), Some("public, max-age=0"));
         assert_eq!(direct.header("etag"), Some(file_etag(&asset).as_str()));
-        let body: Value = serde_json::from_str(&direct.body).unwrap();
+        let body: serde_json::Value = serde_json::from_str(&direct.body).unwrap();
         assert_eq!(body["error"], "internal_error");
         assert_eq!(body["code"], "EACCES");
         fs::set_permissions(&asset, fs::Permissions::from_mode(0o644)).unwrap();

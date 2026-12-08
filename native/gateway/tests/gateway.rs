@@ -1,7 +1,4 @@
-//! End-to-end tests for the Rust front door. Each test runs the real
-//! `multicc-gateway` binary against a Node fixture that parses the PROXY line
-//! itself and then speaks ordinary HTTP; nothing here depends on
-//! src/gateway-child.js.
+//! End-to-end tests for the pure-Rust `multicc-gateway` front door.
 
 mod common;
 
@@ -15,11 +12,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 const GATEWAY_BIN: &str = env!("CARGO_BIN_EXE_multicc-gateway");
-const FIXTURE: &str = include_str!("fixtures/upstream.js");
-
-fn node_binary() -> String {
-    std::env::var("MULTICC_TEST_NODE").unwrap_or_else(|_| "node".to_string())
-}
 
 fn unique(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -39,37 +31,31 @@ fn free_port() -> u16 {
 
 struct Gateway {
     dir: PathBuf,
-    state: PathBuf,
     port: u16,
     child: Child,
 }
 
 impl Gateway {
-    fn start(tag: &str, mode: &str, extra: &[(&str, String)]) -> Self {
-        // free_port() releases its probe, and tests run in parallel: another
-        // front door may take that number as its internal port first. That is
-        // a harness race (production keeps the public port bound), so retry
-        // on a fresh port instead of failing the test.
-        Self::start_with(tag, mode, extra, false)
+    fn start(tag: &str, extra: &[(&str, String)]) -> Self {
+        Self::start_with(tag, extra, false)
     }
 
     /// Like `start`, but our parent holds the gateway's stdin
     /// (`--stdin-lifeline`); drop `child.stdin` to ask it to stop.
-    fn start_with(tag: &str, mode: &str, extra: &[(&str, String)], lifeline: bool) -> Self {
-        Self::start_files(tag, mode, extra, &[], lifeline)
+    fn start_with(tag: &str, extra: &[(&str, String)], lifeline: bool) -> Self {
+        Self::start_files(tag, extra, &[], lifeline)
     }
 
     /// Like `start_with`, with `files` written into the package directory
-    /// (the gateway's cwd, next to the fixture's server.js) first.
+    /// (the gateway's cwd) first.
     fn start_files(
         tag: &str,
-        mode: &str,
         extra: &[(&str, String)],
         files: &[(&str, String)],
         lifeline: bool,
     ) -> Self {
         for _ in 0..5 {
-            let mut gateway = Self::spawn(tag, mode, extra, files, None, lifeline);
+            let mut gateway = Self::spawn(tag, extra, files, None, lifeline);
             if gateway.wait_ready_unless_port_taken() {
                 return gateway;
             }
@@ -79,37 +65,59 @@ impl Gateway {
 
     fn wait_ready_unless_port_taken(&mut self) -> bool {
         let deadline = Instant::now() + Duration::from_secs(15);
-        while !self.state.join("ready").exists() {
-            if self.child.try_wait().unwrap().is_some() && self.log().contains("cannot bind") {
-                return false;
+        loop {
+            if self.child.try_wait().unwrap().is_some() {
+                let log = self.log();
+                if log.contains("cannot bind") || log.contains("EADDRINUSE") {
+                    return false;
+                }
+                panic!("gateway exited before becoming ready\n--- gateway log ---\n{log}");
+            }
+            if self.probe_readyz() {
+                return true;
             }
             if Instant::now() >= deadline {
                 panic!(
-                    "gateway/fixture never became ready\n--- gateway log ---\n{}",
+                    "gateway never became ready\n--- gateway log ---\n{}",
                     self.log()
                 );
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        true
+    }
+
+    fn probe_readyz(&self) -> bool {
+        let Ok(mut stream) = TcpStream::connect(("127.0.0.1", self.port)) else {
+            return false;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        if stream
+            .write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .is_err()
+        {
+            return false;
+        }
+        let mut buf = [0_u8; 64];
+        match stream.read(&mut buf) {
+            Ok(n) if n > 0 => String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"),
+            _ => false,
+        }
     }
 
     fn start_on(tag: &str, port: u16) -> Self {
-        Self::spawn(tag, "echo", &[], &[], Some(port), false)
+        Self::spawn(tag, &[], &[], Some(port), false)
     }
 
     fn spawn(
         tag: &str,
-        mode: &str,
         extra: &[(&str, String)],
         files: &[(&str, String)],
         port: Option<u16>,
         lifeline: bool,
     ) -> Self {
         let dir = unique(tag);
-        let state = dir.join("state");
-        fs::create_dir_all(&state).unwrap();
-        fs::write(dir.join("server.js"), FIXTURE).unwrap();
+        fs::create_dir_all(&dir).unwrap();
         for (name, content) in files {
             fs::write(dir.join(name), content).unwrap();
         }
@@ -120,20 +128,14 @@ impl Gateway {
             .arg("serve")
             .arg("--cwd")
             .arg(&dir)
-            .arg("--node")
-            .arg(node_binary())
+            .arg("--no-node")
             .args(lifeline.then_some("--stdin-lifeline"))
-            .arg("server.js")
             .env_clear()
             .env(
                 "PATH",
                 std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
             )
             .env("PORT", port.to_string())
-            .env("MULTICC_GATEWAY_UPSTREAM_WAIT_MS", "3000")
-            .env("MULTICC_GATEWAY_BACKOFF_SCALE", "0.01")
-            .env("FIXTURE_MODE", mode)
-            .env("FIXTURE_STATE_DIR", &state)
             .stdin(if lifeline {
                 Stdio::piped()
             } else {
@@ -167,12 +169,7 @@ impl Gateway {
         }
         common::configure_gateway_command(&mut command);
         let child = command.spawn().expect("spawn multicc-gateway");
-        Gateway {
-            dir,
-            state,
-            port,
-            child,
-        }
+        Gateway { dir, port, child }
     }
 
     fn log(&self) -> String {
@@ -212,54 +209,6 @@ impl Gateway {
             }
         }
     }
-
-    fn json_lines(&self, name: &str) -> Vec<Value> {
-        fs::read_to_string(self.state.join(name))
-            .unwrap_or_default()
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| serde_json::from_str(line).expect("JSON state line"))
-            .collect()
-    }
-
-    fn connections(&self) -> Vec<Value> {
-        self.json_lines("connections.log")
-    }
-
-    fn requests(&self) -> Vec<Value> {
-        self.json_lines("requests.log")
-    }
-
-    fn closed_ids(&self) -> Vec<u64> {
-        fs::read_to_string(self.state.join("closed.log"))
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|line| line.trim().parse().ok())
-            .collect()
-    }
-
-    fn ports(&self) -> Vec<u16> {
-        fs::read_to_string(self.state.join("ports.log"))
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|line| line.trim().parse().ok())
-            .collect()
-    }
-
-    /// Polls state until `predicate` holds (state files are appended by the
-    /// fixture in another process, so a just-sent request may not be visible
-    /// yet).
-    fn wait_for_state(&self, what: &str, predicate: impl Fn(&Gateway) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !predicate(self) {
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for {what}\n{}",
-                self.log()
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
 }
 
 impl Drop for Gateway {
@@ -273,8 +222,6 @@ impl Drop for Gateway {
 
 struct HttpResponse {
     status: u16,
-    /// The header block exactly as it arrived (case included).
-    header_text: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
@@ -341,7 +288,6 @@ fn read_response_head(stream: &mut TcpStream) -> HttpResponse {
     }
     HttpResponse {
         status,
-        header_text: text,
         headers,
         body: Vec::new(),
     }
@@ -407,7 +353,7 @@ fn read_response(stream: &mut TcpStream) -> HttpResponse {
 }
 
 fn get(path: &str) -> Vec<u8> {
-    format!("GET {path} HTTP/1.1\r\nHost: test\r\n\r\n").into_bytes()
+    format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").into_bytes()
 }
 
 fn request(stream: &mut TcpStream, raw: &[u8]) -> HttpResponse {
@@ -415,221 +361,12 @@ fn request(stream: &mut TcpStream, raw: &[u8]) -> HttpResponse {
     read_response(stream)
 }
 
-fn payload(size: usize) -> Vec<u8> {
-    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
-    (0..size)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state >> 24) as u8
-        })
-        .collect()
-}
-
-/// The fixture's deterministic download pattern (period 256 bytes).
-fn download_pattern(size: usize) -> Vec<u8> {
-    (0..size)
-        .map(|index| (index.wrapping_mul(31) + 7) as u8)
-        .collect()
-}
-
-fn sha256(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
-}
-
-fn expected_proxy(client_port: u16, gateway_port: u16) -> String {
-    format!("PROXY TCP4 127.0.0.1 127.0.0.1 {client_port} {gateway_port}")
-}
-
-// ── forwarding ──────────────────────────────────────────────────────────────
-
-#[test]
-fn upstream_receives_the_front_doors_own_proxy_header() {
-    let gateway = Gateway::start("header", "echo", &[]);
-    let mut client = gateway.connect();
-    let client_port = client.local_addr().unwrap().port();
-    let response = request(&mut client, &get("/proxy"));
-    assert_eq!(response.status, 200, "{}", gateway.log());
-    let body = response.json();
-    assert_eq!(
-        body["line"].as_str(),
-        Some(expected_proxy(client_port, gateway.port).as_str()),
-        "{}",
-        gateway.log()
-    );
-}
-
-#[test]
-fn two_requests_on_one_client_connection_share_one_upstream_connection() {
-    let gateway = Gateway::start("keepalive", "echo", &[]);
-    let mut client = gateway.connect();
-    let first = request(&mut client, &get("/one"));
-    assert_eq!(first.text(), "one", "{}", gateway.log());
-    let second = request(&mut client, &get("/two"));
-    assert_eq!(second.text(), "two", "{}", gateway.log());
-    gateway.wait_for_state("both requests", |gateway| gateway.requests().len() == 2);
-    let connections = gateway.connections();
-    assert_eq!(
-        connections.len(),
-        1,
-        "one client connection must own exactly one upstream connection: {connections:?}\n{}",
-        gateway.log()
-    );
-    let requests = gateway.requests();
-    assert_eq!(requests[0]["id"], requests[1]["id"]);
-}
-
-#[test]
-fn two_client_connections_get_two_upstream_connections() {
-    let gateway = Gateway::start("two-clients", "echo", &[]);
-    let mut first = gateway.connect();
-    assert_eq!(request(&mut first, &get("/one")).text(), "one");
-    let mut second = gateway.connect();
-    assert_eq!(request(&mut second, &get("/one")).text(), "one");
-    gateway.wait_for_state("two connections", |gateway| {
-        gateway.connections().len() == 2
-    });
-    let connections = gateway.connections();
-    assert_ne!(connections[0]["id"], connections[1]["id"]);
-}
-
-#[test]
-fn a_node_closed_keep_alive_connection_is_replaced_on_the_next_request() {
-    let gateway = Gateway::start("reconnect", "echo", &[]);
-    let mut client = gateway.connect();
-    // /hangup answers normally, then Node closes the internal connection while
-    // the client's keep-alive connection stays open (what a keep-alive timeout
-    // looks like from here).
-    let first = request(&mut client, &get("/hangup"));
-    assert_eq!(first.text(), "ok", "{}", gateway.log());
-    let first_id = first_id(&gateway);
-    gateway.wait_for_state("node to close the upstream connection", |gateway| {
-        gateway.closed_ids().contains(&first_id)
-    });
-    let second = request(&mut client, &get("/two"));
-    assert_eq!(second.text(), "two", "{}", gateway.log());
-    gateway.wait_for_state("a replacement connection", |gateway| {
-        gateway.connections().len() == 2
-    });
-    let connections = gateway.connections();
-    assert_ne!(
-        connections[0]["id"], connections[1]["id"],
-        "the replacement upstream must be a new connection with a new PROXY line"
-    );
-}
-
-fn first_id(gateway: &Gateway) -> u64 {
-    gateway.wait_for_state("a recorded connection", |gateway| {
-        !gateway.connections().is_empty()
-    });
-    gateway.connections()[0]["id"].as_u64().unwrap()
-}
-
-#[test]
-fn eight_megabyte_request_body_round_trips_byte_for_byte() {
-    let gateway = Gateway::start("upload", "echo", &[]);
-    let mut client = gateway.connect();
-    let body = payload(8 * 1024 * 1024);
-    let mut head = format!(
-        "POST /echo HTTP/1.1\r\nHost: test\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
-        body.len()
-    )
-    .into_bytes();
-    head.extend_from_slice(&body);
-    client.write_all(&head).unwrap();
-    let response = read_response(&mut client);
-    assert_eq!(response.status, 200, "{}", gateway.log());
-    assert_eq!(response.body.len(), body.len(), "{}", gateway.log());
-    assert_eq!(sha256(&response.body), sha256(&body));
-}
-
-#[test]
-fn eight_megabyte_response_body_round_trips_byte_for_byte() {
-    let gateway = Gateway::start("download", "echo", &[]);
-    let mut client = gateway.connect();
-    let response = request(&mut client, &get("/bulk-down"));
-    assert_eq!(response.status, 200, "{}", gateway.log());
-    let expected = download_pattern(8 * 1024 * 1024);
-    assert_eq!(response.body.len(), expected.len(), "{}", gateway.log());
-    assert_eq!(sha256(&response.body), sha256(&expected));
-}
-
-#[test]
-fn a_streamed_response_reaches_the_client_before_it_ends() {
-    let gateway = Gateway::start("sse", "echo", &[]);
-    let mut client = gateway.connect();
-    // The fixture sends the first chunk immediately and the second 1.5s later.
-    // A buffering front door would deliver nothing for over a second.
-    client
-        .set_read_timeout(Some(Duration::from_secs(1)))
-        .unwrap();
-    client.write_all(&get("/sse")).unwrap();
-    let head = read_response_head(&mut client);
-    assert_eq!(head.status, 200, "{}", gateway.log());
-    assert_eq!(head.header("transfer-encoding"), Some("chunked"));
-    let first = read_chunk(&mut client).expect("first chunk");
-    assert_eq!(first, b"data: first\n\n", "{}", gateway.log());
-    // The response is still open; let the rest through at normal timeouts.
-    client
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .unwrap();
-    let second = read_chunk(&mut client).expect("second chunk");
-    assert_eq!(second, b"data: second\n\n");
-    assert!(read_chunk(&mut client).is_none(), "chunked body must end");
-}
-
-#[test]
-fn a_custom_request_and_response_header_keeps_its_case() {
-    let gateway = Gateway::start("header-case", "echo", &[]);
-    let mut client = gateway.connect();
-    let raw = b"GET /headers HTTP/1.1\r\nHost: test\r\nX-Custom-Case: Value123\r\n\r\n";
-    let response = request(&mut client, raw);
-    assert_eq!(response.status, 200, "{}", gateway.log());
-    let body = response.json();
-    let raw_headers: Vec<String> = body["rawHeaders"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|value| value.as_str().unwrap().to_string())
-        .collect();
-    let pair = raw_headers
-        .windows(2)
-        .find(|pair| pair[0] == "X-Custom-Case")
-        .expect("the request header must reach node with its original case");
-    assert_eq!(pair[1], "Value123");
-    assert!(
-        response.header_text.contains("X-Response-Case: kept"),
-        "response header case changed: {}",
-        response.header_text
-    );
-}
-
-#[test]
-fn an_upgrade_response_is_spliced_with_raw_bytes_both_ways() {
-    let gateway = Gateway::start("upgrade", "echo", &[]);
-    let mut client = gateway.connect();
-    client
-        .write_all(
-            b"GET /upgrade HTTP/1.1\r\nHost: test\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n",
-        )
-        .unwrap();
-    let head = read_response_head(&mut client);
-    assert_eq!(head.status, 101, "{}", gateway.log());
-    client.write_all(b"raw upgrade bytes").unwrap();
-    let mut echo = vec![0_u8; b"raw upgrade bytes".len()];
-    client.read_exact(&mut echo).unwrap();
-    assert_eq!(echo, b"raw upgrade bytes");
-}
+// ── lifecycle & transport ───────────────────────────────────────────────────
 
 #[test]
 fn the_env_gated_native_route_is_answered_without_node() {
     let gateway = Gateway::start(
         "native",
-        "echo",
         &[("MULTICC_GATEWAY_TEST_ROUTES", "1".to_string())],
     );
     let mut client = gateway.connect();
@@ -639,112 +376,20 @@ fn the_env_gated_native_route_is_answered_without_node() {
         response.text(),
         "multicc-gateway: answered by the rust front door\n"
     );
-    // Give a forwarded request every chance to have reached Node.
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(
-        gateway.connections().is_empty(),
-        "a native route must not touch node: {:?}",
-        gateway.connections()
-    );
-}
-
-// ── supervision ─────────────────────────────────────────────────────────────
-
-#[test]
-fn a_crashed_node_is_relaunched_and_the_next_request_succeeds() {
-    // The fixture exits 1 on its first run and serves on the second; the fast
-    // BACKOFF_SCALE makes the relaunch immediate.
-    let gateway = Gateway::start("crash-restart", "exit-1-once", &[]);
-    let mut client = gateway.connect();
-    // The front door retries the upstream while the fixture is relaunched.
-    let response = request(&mut client, &get("/one"));
-    assert_eq!(response.text(), "one", "{}", gateway.log());
-    assert!(
-        gateway.ports().len() >= 2,
-        "the fixture should have run twice: {:?}",
-        gateway.ports()
-    );
-}
-
-#[test]
-fn exit_75_relaunches_quickly_on_a_different_internal_port() {
-    let gateway = Gateway::start("port-75", "exit-75-once", &[]);
-    let mut client = gateway.connect();
-    let response = request(&mut client, &get("/one"));
-    assert_eq!(response.text(), "one", "{}", gateway.log());
-    let ports = gateway.ports();
-    assert_eq!(ports.len(), 2, "{ports:?}\n{}", gateway.log());
-    assert_ne!(
-        ports[0], ports[1],
-        "exit 75 must move to a new internal port"
-    );
 }
 
 #[cfg(unix)]
 #[test]
-fn node_exits_on_its_own_when_the_front_door_is_killed() {
-    let mut gateway = Gateway::start("lifeline", "echo", &[]);
-    let pid: libc::pid_t = fs::read_to_string(gateway.state.join("pids.log"))
-        .unwrap()
-        .lines()
-        .next()
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    // SIGKILL: the front door gets no chance to forward anything.
-    gateway.child.kill().unwrap();
-    gateway.child.wait().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    // SAFETY: signal 0 only probes whether the pid still exists.
-    while unsafe { libc::kill(pid, 0) } == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "node outlived a SIGKILLed front door (orphan pid {pid})"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn sigint_is_forwarded_and_the_front_door_exits_with_the_child() {
-    let marker = unique("signal-marker");
-    let gateway = Gateway::start(
-        "sigint",
-        "echo",
-        &[("FIXTURE_SIGNAL_MARKER", marker.display().to_string())],
-    );
+fn sigint_stops_the_front_door_cleanly() {
+    let mut gateway = Gateway::start("sigint", &[]);
     // SAFETY: signalling the gateway process we just spawned.
     unsafe {
         libc::kill(gateway.child.id() as libc::pid_t, libc::SIGINT);
     }
-    let mut gateway = gateway;
     let status = gateway
         .wait_exit(Duration::from_secs(10))
         .expect("the front door did not exit after SIGINT");
     assert_eq!(status.code(), Some(0), "{}", gateway.log());
-    assert_eq!(fs::read_to_string(&marker).unwrap_or_default(), "SIGINT");
-    assert_eq!(
-        gateway.ports().len(),
-        1,
-        "a stopping front door must not relaunch node"
-    );
-    let _ = fs::remove_file(marker);
-}
-
-#[test]
-fn an_unreachable_upstream_gets_a_503_after_the_wait() {
-    let gateway = Gateway::start(
-        "unreachable",
-        "no-listen",
-        &[("MULTICC_GATEWAY_UPSTREAM_WAIT_MS", "300".to_string())],
-    );
-    let mut client = gateway.connect();
-    let response = request(&mut client, &get("/one"));
-    assert_eq!(response.status, 503, "{}", gateway.log());
-    assert_eq!(response.header("retry-after"), Some("2"));
-    assert_eq!(response.header("connection"), Some("close"));
 }
 
 #[test]
@@ -762,14 +407,8 @@ fn an_occupied_public_port_makes_the_front_door_exit_nonzero() {
 }
 
 #[test]
-fn closing_its_stdin_stops_node_and_then_the_front_door() {
-    let marker = unique("lifeline-marker");
-    let mut gateway = Gateway::start_with(
-        "stdin-lifeline",
-        "echo",
-        &[("FIXTURE_SIGNAL_MARKER", marker.display().to_string())],
-        true,
-    );
+fn closing_its_stdin_stops_the_front_door() {
+    let mut gateway = Gateway::start_with("stdin-lifeline", &[], true);
     drop(gateway.child.stdin.take());
     let status = gateway
         .wait_exit(Duration::from_secs(10))
@@ -780,56 +419,25 @@ fn closing_its_stdin_stops_node_and_then_the_front_door() {
         "{}",
         gateway.log()
     );
-    // Unix forwards SIGINT; Windows closes Node's own lifeline instead.
-    #[cfg(unix)]
-    assert_eq!(fs::read_to_string(&marker).unwrap_or_default(), "SIGINT");
-    assert_eq!(
-        gateway.ports().len(),
-        1,
-        "a stopping front door must not relaunch node"
-    );
-    let _ = fs::remove_file(marker);
 }
 
 #[test]
 fn without_the_flag_a_closed_stdin_changes_nothing() {
     // `nohup` and launchd hand us an stdin that reads EOF at once.
-    let gateway = Gateway::start("no-lifeline", "echo", &[]);
-    let mut gateway = gateway;
+    let mut gateway = Gateway::start("no-lifeline", &[]);
     assert!(
         gateway.wait_exit(Duration::from_millis(600)).is_none(),
         "{}",
         gateway.log()
     );
     let mut client = gateway.connect();
-    assert_eq!(request(&mut client, &get("/one")).text(), "one");
+    let response = request(&mut client, &get("/readyz"));
+    assert_eq!(response.status, 200, "{}", gateway.log());
 }
 
 #[test]
-fn node_exiting_zero_on_its_own_stops_the_front_door() {
-    let mut gateway = Gateway::start("exit-zero", "exit-0-on-connect", &[]);
-    let mut client = gateway.connect();
-    // The upstream connection is lazy: a request is what makes it happen.
-    let _ = client.write_all(&get("/one"));
-    let status = gateway
-        .wait_exit(Duration::from_secs(10))
-        .expect("a clean exit from node must end the front door");
-    assert_eq!(status.code(), Some(0), "{}", gateway.log());
-    assert!(
-        gateway.log().contains("on its own; stopping"),
-        "{}",
-        gateway.log()
-    );
-    assert_eq!(
-        gateway.ports().len(),
-        1,
-        "a clean exit is not a crash: no relaunch"
-    );
-}
-
-#[test]
-fn a_forged_client_proxy_line_never_reaches_node() {
-    let gateway = Gateway::start("forged", "echo", &[]);
+fn a_forged_client_proxy_line_is_rejected_by_the_http_parser() {
+    let gateway = Gateway::start("forged", &[]);
     let mut client = gateway.connect();
     let forged = b"PROXY TCP4 9.9.9.9 8.8.8.8 1111 2222\r\nGET / HTTP/1.1\r\nHost: test\r\n\r\n";
     client.write_all(forged).unwrap();
@@ -849,12 +457,6 @@ fn a_forged_client_proxy_line_never_reaches_node() {
         }
         Err(_) => {}
     }
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(
-        gateway.connections().is_empty(),
-        "a forged PROXY line must never reach node: {:?}",
-        gateway.connections()
-    );
 }
 
 #[test]
@@ -906,18 +508,9 @@ fn preset_ids(response: &HttpResponse) -> Vec<String> {
         .collect()
 }
 
-fn assert_no_node_connection(gateway: &Gateway) {
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(
-        gateway.connections().is_empty(),
-        "a native route must not touch node: {:?}",
-        gateway.connections()
-    );
-}
-
 #[test]
 fn run_config_presets_are_answered_by_the_front_door_alone() {
-    let gateway = Gateway::start("presets", "echo", &[]);
+    let gateway = Gateway::start("presets", &[]);
     let mut client = gateway.connect();
     let empty = request(
         &mut client,
@@ -994,12 +587,11 @@ fn run_config_presets_are_answered_by_the_front_door_alone() {
     assert_eq!(options.status, 200);
     assert_eq!(options.header("allow"), Some("GET,HEAD,PUT"));
     assert_eq!(options.text(), "GET,HEAD,PUT");
-    assert_no_node_connection(&gateway);
 }
 
 #[test]
 fn run_config_presets_refuse_bad_bodies_like_express_did() {
-    let gateway = Gateway::start("presets-bad", "echo", &[]);
+    let gateway = Gateway::start("presets-bad", &[]);
     let mut client = gateway.connect();
     let not_json = request(
         &mut client,
@@ -1050,14 +642,12 @@ fn run_config_presets_refuse_bad_bodies_like_express_did() {
         );
     }
     assert!(!gateway.dir.join("run-config-presets.json").exists());
-    assert_no_node_connection(&gateway);
 }
 
 #[test]
 fn the_native_auth_gate_refuses_like_the_node_one() {
     let gateway = Gateway::start(
         "presets-auth",
-        "echo",
         &[("ACCESS_TOKEN", "secret-token-1".to_string())],
     );
     let mut client = gateway.connect();
@@ -1099,7 +689,7 @@ fn the_native_auth_gate_refuses_like_the_node_one() {
         ),
     );
     assert_eq!(token.status, 200, "{}", token.text());
-    // A loopback peer with a local Host needs no credential, as in Node.
+    // A loopback peer with a local Host needs no credential.
     let local = request(
         &mut client,
         &api("GET", "/api/run-config/presets", &[LOCAL], ""),
@@ -1116,19 +706,14 @@ fn the_native_auth_gate_refuses_like_the_node_one() {
         ),
     );
     assert_eq!(forwarded.status, 403);
-    assert_no_node_connection(&gateway);
 }
 
 #[test]
-fn live_token_rotation_applies_without_env_file_guessing_or_inheritance() {
+fn live_token_rotation_applies_via_settings_endpoint_not_env_file_guessing() {
     let gateway = Gateway::start_files(
         "presets-token",
-        "echo",
         &[],
-        &[(
-            ".env",
-            "ACCESS_TOKEN=old-token-1\nFIXTURE_DOTENV_ONLY=1\n".to_string(),
-        )],
+        &[(".env", "ACCESS_TOKEN=old-token-1\n".to_string())],
         false,
     );
     let mut client = gateway.connect();
@@ -1141,37 +726,33 @@ fn live_token_rotation_applies_without_env_file_guessing_or_inheritance() {
         )
     };
     assert_eq!(request(&mut client, &remote("old-token-1")).status, 200);
-    // What POST /api/settings/access-token does: rewrite .env, swap memory.
-    fs::write(
-        gateway.dir.join(".env"),
-        "ACCESS_TOKEN=new-token-2\nFIXTURE_DOTENV_ONLY=1\n",
-    )
-    .unwrap();
-    // A persisted write alone is not a successful live state transition.
+    // Writing `.env` on disk alone does not mutate live auth state.
+    fs::write(gateway.dir.join(".env"), "ACCESS_TOKEN=new-token-2\n").unwrap();
     assert_eq!(request(&mut client, &remote("old-token-1")).status, 200);
+    // Rotating via the native settings endpoint updates live auth immediately.
+    let rotated = request(
+        &mut client,
+        &api(
+            "POST",
+            "/api/settings/access-token",
+            &[LOCAL, JSON_TYPE],
+            r#"{"token":"new-token-2"}"#,
+        ),
+    );
     assert_eq!(
-        request(
-            &mut client,
-            &api("POST", "/fixture/rotate", &[LOCAL], "new-token-2")
-        )
-        .status,
-        200
+        rotated.status,
+        200,
+        "body {:?}\n{}",
+        rotated.text(),
+        gateway.log()
     );
     assert_eq!(request(&mut client, &remote("old-token-1")).status, 403);
     assert_eq!(request(&mut client, &remote("new-token-2")).status, 200);
-
-    // Node reads .env itself; inheriting the front door's copy would make a
-    // relaunched Node keep the old token.
-    let env = request(&mut client, &get("/env"));
-    assert_eq!(env.status, 200, "{}", gateway.log());
-    let env = env.json();
-    assert_eq!(env["FIXTURE_DOTENV_ONLY"], Value::Null);
-    assert_eq!(env["PORT"], gateway.port.to_string());
 }
 
 #[test]
 fn a_large_preset_list_is_gzipped_for_clients_that_accept_it() {
-    let gateway = Gateway::start("presets-gzip", "echo", &[]);
+    let gateway = Gateway::start("presets-gzip", &[]);
     let mut client = gateway.connect();
     let ids: Vec<(String, i64)> = (0..20)
         .map(|i| (format!("preset-{i:02}"), 100 + i))
@@ -1207,16 +788,15 @@ fn a_large_preset_list_is_gzipped_for_clients_that_accept_it() {
 }
 
 #[test]
-fn other_methods_on_a_native_path_still_reach_node() {
-    let gateway = Gateway::start("presets-other", "echo", &[]);
+fn other_methods_on_a_native_path_answer_404() {
+    let gateway = Gateway::start("presets-other", &[]);
     let mut client = gateway.connect();
     let response = request(
         &mut client,
         &api("POST", "/api/run-config/presets", &[LOCAL], ""),
     );
-    assert_eq!(response.status, 200, "{}", gateway.log());
-    assert_eq!(response.text(), "ok");
-    gateway.wait_for_state("the forwarded request", |g| !g.connections().is_empty());
+    assert_eq!(response.status, 404, "{}", gateway.log());
+    assert_eq!(response.json()["code"], "not_found");
 }
 
 // ── the download link (§9) ──────────────────────────────────────────────────
@@ -1241,11 +821,10 @@ fn get_path(client: &mut TcpStream, path: &str, extra: &[(&str, &str)]) -> HttpR
     request(client, &api("GET", &url, &headers, ""))
 }
 
-// Ported from the Node route tests (tests/test-file-transfer-routes.js) plus
-// the Express sendFile/download behavior they relied on.
+// Ported from the Express sendFile/download contract tests.
 #[test]
 fn downloads_are_answered_by_the_front_door_like_express() {
-    let gateway = Gateway::start("download", "echo", &[]);
+    let gateway = Gateway::start("download", &[]);
     let home = gateway.dir.join("home");
     fs::create_dir_all(&home).unwrap();
     let file = home.join("file.txt");
@@ -1353,12 +932,11 @@ fn downloads_are_answered_by_the_front_door_like_express() {
         r.header("content-disposition"),
         Some("attachment; filename=\"?? ?.png\"; filename*=UTF-8''%E4%B8%AD%E6%96%87%20%E5%90%8D.png")
     );
-    assert_no_node_connection(&gateway);
 }
 
 #[test]
 fn percent_encoded_download_paths_are_retried_once_decoded() {
-    let gateway = Gateway::start("download-decode", "echo", &[]);
+    let gateway = Gateway::start("download-decode", &[]);
     let home = gateway.dir.join("home");
     fs::create_dir_all(&home).unwrap();
     let name = "社媒触达 照片墙.png";
@@ -1391,7 +969,7 @@ fn percent_encoded_download_paths_are_retried_once_decoded() {
 
 #[test]
 fn download_chat_source_references_open_the_referenced_file() {
-    let gateway = Gateway::start("download-source", "echo", &[]);
+    let gateway = Gateway::start("download-source", &[]);
     let mut client = gateway.connect();
     let file = gateway.dir.join("host_prompts.rs");
     fs::write(&file, "source").unwrap();
@@ -1425,7 +1003,7 @@ fn download_chat_source_references_open_the_referenced_file() {
 #[test]
 fn a_download_ticket_opens_one_file_for_a_remote_client() {
     let token = "secret-token-1";
-    let gateway = Gateway::start("ticket", "echo", &[("ACCESS_TOKEN", token.to_string())]);
+    let gateway = Gateway::start("ticket", &[("ACCESS_TOKEN", token.to_string())]);
     let home = gateway.dir.join("home");
     fs::create_dir_all(&home).unwrap();
     let file = home.join("a b.txt");
@@ -1544,7 +1122,6 @@ fn a_download_ticket_opens_one_file_for_a_remote_client() {
         &api("POST", "/api/auth/download-ticket", &authed, &big),
     );
     assert_eq!(r.status, 413, "the route's own 4kb parser");
-    assert_no_node_connection(&gateway);
 }
 
 #[test]
@@ -1559,7 +1136,6 @@ fn upload_temp_files_are_counted_and_cleaned_by_the_front_door() {
     let with_separator = format!("{}{}", tmp.display(), std::path::MAIN_SEPARATOR);
     let gateway = Gateway::start(
         "uploads",
-        "echo",
         &[
             ("TMPDIR", with_separator.clone()),
             ("TEMP", with_separator.clone()),
@@ -1600,17 +1176,12 @@ fn upload_temp_files_are_counted_and_cleaned_by_the_front_door() {
         (r.header("allow"), r.text().as_str()),
         (Some("DELETE"), "DELETE")
     );
-    assert_no_node_connection(&gateway);
     let _ = fs::remove_dir_all(tmp);
 }
 
 #[test]
 fn quota_guard_settings_keep_auth_http_and_matching_contracts() {
-    let gateway = Gateway::start(
-        "quota-http",
-        "echo",
-        &[("ACCESS_TOKEN", "quota-token".into())],
-    );
+    let gateway = Gateway::start("quota-http", &[("ACCESS_TOKEN", "quota-token".into())]);
     let route = "/api/settings/quota-guard";
     let mut client = gateway.connect();
     let refused = request(
@@ -1645,9 +1216,8 @@ fn quota_guard_settings_keep_auth_http_and_matching_contracts() {
     let invalid = request(&mut client, &api("PUT", route, &[LOCAL, JSON_TYPE], "{bad"));
     assert_eq!(invalid.status, 400);
     assert!(!gateway.dir.join("quota-guard.json").exists());
-    assert_no_node_connection(&gateway);
-    // Unsupported methods retain the same fallback behavior as other groups.
-    let forwarded = request(&mut client, &api("POST", route, &[LOCAL], ""));
-    assert_eq!(forwarded.status, 200);
-    assert_eq!(gateway.requests().len(), 1);
+    // Unsupported methods answer JSON 404 in pure-Rust mode.
+    let unsupported = request(&mut client, &api("POST", route, &[LOCAL], ""));
+    assert_eq!(unsupported.status, 404);
+    assert_eq!(unsupported.json()["code"], "not_found");
 }

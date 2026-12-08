@@ -206,9 +206,6 @@ pub(super) async fn handle(
 }
 
 pub(super) async fn ensure_on_start(app: &App) -> Value {
-    if app.node_enabled {
-        return json!({"ok":true,"action":"skip","reason":"compatibility-host"});
-    }
     if !cfg!(target_os = "macos") {
         return json!({"ok":true,"action":"skip","reason":"not-macos"});
     }

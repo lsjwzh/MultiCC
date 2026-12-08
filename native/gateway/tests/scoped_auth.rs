@@ -2,18 +2,12 @@
 //! (`native/gateway/src/app/scoped_auth.rs`, `multicc_core::http_gate`,
 //! `multicc_core::workspace_sharing`).
 //!
-//! Node's gate calls `authorizeScopedRequest` for every claimed, non-public,
-//! non-relay request: `machines.authorize(req) || fleetSharingRuntime?
-//! .authorizeRequest({ token, grant, method, pathname }) === true`
-//! (`server.js`, `native/addon/src/http_entry.rs`). The front door must keep
-//! both halves working on the routes it answers itself, in that order, and must
-//! never widen them: a share grant opens exactly the plan the store records for
-//! that token, no other workspace and no other route.
-//!
-//! The Node child here is only the protocol fixture. It answers the share
-//! store question (`Authorize`) from `FIXTURE_HOST_SCRIPT.fleet`, appends every
-//! scope request to `source-authorize.jsonl`, and answers the routes' own host
-//! ports from their existing script sections.
+//! Every claimed, non-public, non-relay request evaluates
+//! `machines.authorize(req) || fleetSharingRuntime.authorizeRequest({ token,
+//! grant, method, pathname }) === true`. The front door keeps both halves
+//! working in that order and never widens them: a share grant opens exactly the
+//! plan the native source-workspace store records for that token, no other
+//! workspace and no other route.
 
 mod common;
 
@@ -24,10 +18,9 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 const GATEWAY_BIN: &str = env!("CARGO_BIN_EXE_multicc-gateway");
-const FIXTURE_JS: &str = include_str!("fixtures/upstream.js");
 const TOKEN: &str = "secret-token-1";
 /// The peer every share-scoped request in these tests claims to come from. The
 /// decision must not depend on it beyond the existing lan-only allowlist.
@@ -63,6 +56,7 @@ impl Response {
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
     }
+
     fn json(&self) -> Value {
         serde_json::from_str(&self.body).unwrap_or_else(|error| {
             panic!(
@@ -71,6 +65,7 @@ impl Response {
             )
         })
     }
+
     fn assert_auth_required(&self, what: &str) {
         assert_eq!(self.status, 403, "{what}: body {:?}", self.body);
         assert_eq!(self.json()["code"], json!("AUTH_REQUIRED"), "{what}");
@@ -79,29 +74,23 @@ impl Response {
 
 struct Gateway {
     dir: PathBuf,
-    state: PathBuf,
-    script: PathBuf,
     port: u16,
     child: Child,
 }
 
 impl Gateway {
-    fn start(tag: &str, script: Value) -> Self {
-        Self::start_with(tag, script, None)
+    fn start(tag: &str) -> Self {
+        Self::start_with(tag, None)
     }
 
     /// `machines`: an optional `machines.json` registry written into the data
     /// root before the gateway starts, which is how a machine grant is
     /// provisioned in production (`multicc_core::machines::store`).
-    fn start_with(tag: &str, script: Value, machines: Option<Value>) -> Self {
+    fn start_with(tag: &str, machines: Option<Value>) -> Self {
         let mut last_log = String::new();
         for attempt in 0..6 {
-            match Self::start_once(&format!("{tag}-{attempt}"), &script, machines.as_ref()) {
-                Ok(gateway) => {
-                    gateway.wait_for_source();
-                    fs::write(gateway.state.join("start-count"), attempt.to_string()).unwrap();
-                    return gateway;
-                }
+            match Self::start_once(&format!("{tag}-{attempt}"), machines.as_ref()) {
+                Ok(gateway) => return gateway,
                 Err((log, retryable)) => {
                     last_log = log;
                     if !retryable {
@@ -114,24 +103,21 @@ impl Gateway {
         panic!("gateway never became ready\n{last_log}");
     }
 
-    fn start_once(
-        tag: &str,
-        script: &Value,
-        machines: Option<&Value>,
-    ) -> Result<Self, (String, bool)> {
+    fn start_once(tag: &str, machines: Option<&Value>) -> Result<Self, (String, bool)> {
         let dir = unique(tag);
         let data = dir.join("data");
         let home = dir.join("home");
-        let state = dir.join("state");
-        for path in [&dir, &data, &home, &state] {
+        for path in [&dir, &data, &home, &dir.join("public")] {
             fs::create_dir_all(path).unwrap();
         }
+        fs::write(
+            dir.join("public").join("agent-presets.json"),
+            r#"{"presets":[]}"#,
+        )
+        .unwrap();
         if let Some(registry) = machines {
             fs::write(data.join("machines.json"), registry.to_string()).unwrap();
         }
-        let script_path = dir.join("host-script.json");
-        fs::write(&script_path, script.to_string()).unwrap();
-        fs::write(dir.join("server.js"), FIXTURE_JS).unwrap();
         let port = free_port();
         let log = fs::File::create(dir.join("gateway.log")).unwrap();
         let mut command = Command::new(GATEWAY_BIN);
@@ -139,9 +125,7 @@ impl Gateway {
             .arg("serve")
             .arg("--cwd")
             .arg(&dir)
-            .arg("--node")
-            .arg(std::env::var("MULTICC_TEST_NODE").unwrap_or_else(|_| "node".to_string()))
-            .arg("server.js")
+            .arg("--no-node")
             .env_clear()
             .env(
                 "PATH",
@@ -151,11 +135,6 @@ impl Gateway {
             .env("ACCESS_TOKEN", TOKEN)
             .env("HOME", &home)
             .env("MULTICC_DATA_DIR", &data)
-            .env("MULTICC_GATEWAY_UPSTREAM_WAIT_MS", "3000")
-            .env("MULTICC_GATEWAY_BACKOFF_SCALE", "0.01")
-            .env("FIXTURE_MODE", "echo")
-            .env("FIXTURE_STATE_DIR", &state)
-            .env("FIXTURE_HOST_SCRIPT", &script_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(log));
@@ -173,40 +152,40 @@ impl Gateway {
         }
         common::configure_gateway_command(&mut command);
         let child = command.spawn().expect("spawn multicc-gateway");
-        let mut gateway = Self {
-            dir,
-            state,
-            script: script_path,
-            port,
-            child,
-        };
+        let mut gateway = Self { dir, port, child };
         let deadline = Instant::now() + Duration::from_secs(15);
-        while !gateway.state.join("ready").exists() {
+        loop {
             if let Ok(Some(status)) = gateway.child.try_wait() {
                 let log = gateway.log();
                 let retryable = log.contains("EADDRINUSE") || log.contains("cannot bind");
                 return Err((format!("{log}\nchild exited: {status}"), retryable));
+            }
+            if gateway.readyz() {
+                return Ok(gateway);
             }
             if Instant::now() >= deadline {
                 return Err((gateway.log(), false));
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        Ok(gateway)
     }
 
-    /// The share store is only reachable once the fixture has finished the
-    /// capability handshake on the source control channel. Waiting here keeps
-    /// the assertions about "no round trip" honest.
-    fn wait_for_source(&self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !self.state.join("source-ready").exists() {
-            assert!(
-                Instant::now() < deadline,
-                "share store never registered\n{}",
-                self.log()
-            );
-            std::thread::sleep(Duration::from_millis(10));
+    fn readyz(&self) -> bool {
+        let Ok(mut stream) = TcpStream::connect(("127.0.0.1", self.port)) else {
+            return false;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        if stream
+            .write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .is_err()
+        {
+            return false;
+        }
+        let mut buf = [0_u8; 64];
+        match stream.read(&mut buf) {
+            Ok(n) if n > 0 => String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"),
+            _ => false,
         }
     }
 
@@ -214,39 +193,86 @@ impl Gateway {
         fs::read_to_string(self.dir.join("gateway.log")).unwrap_or_default()
     }
 
-    /// Rewrite the fixture's script in place. The fixture re-reads it per
-    /// request, so a single gateway can walk through several store states;
-    /// rename keeps a request from observing a half-written file.
-    fn write_script(&self, script: &Value) {
-        let temporary = self.script.with_extension("json.tmp");
-        fs::write(&temporary, script.to_string()).unwrap();
-        fs::rename(&temporary, &self.script).unwrap();
-    }
-
-    fn lines(&self, name: &str) -> Vec<Value> {
-        fs::read_to_string(self.state.join(name))
-            .unwrap_or_default()
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
-    }
-
-    /// Every scope question the front door asked the share store, in order.
-    fn authorizations(&self) -> Vec<Value> {
-        self.lines("source-authorize.jsonl")
-    }
-
-    fn agent_calls(&self) -> Vec<Value> {
-        self.lines("agent-calls.jsonl")
-    }
-
-    fn session_admin_calls(&self) -> Vec<Value> {
-        self.lines("session-admin-calls.jsonl")
-    }
-
     fn get_with(&self, url: &str, extra: &[(&str, &str)]) -> Response {
         self.exchange("GET", url, None, extra)
+    }
+
+    fn post_json(&self, url: &str, body: Value, extra: &[(&str, &str)]) -> Response {
+        let encoded = body.to_string();
+        self.exchange("POST", url, Some(&encoded), extra)
+    }
+
+    fn delete_with(&self, url: &str, extra: &[(&str, &str)]) -> Response {
+        self.exchange("DELETE", url, None, extra)
+    }
+
+    /// Creates a real workspace directory on disk and registers it via the
+    /// native `POST /api/directories` endpoint, returning its directory id.
+    fn create_directory(&self, name: &str) -> String {
+        let workspace = self.dir.join("workspaces").join(name);
+        fs::create_dir_all(&workspace).unwrap();
+        let response = self.post_json(
+            "/api/directories",
+            json!({
+                "path": workspace.to_string_lossy(),
+                "name": name,
+            }),
+            &[],
+        );
+        assert_eq!(
+            response.status,
+            200,
+            "create directory {name}: body {:?}\n{}",
+            response.body,
+            self.log()
+        );
+        let body = response.json();
+        body["directory"]["id"]
+            .as_str()
+            .or_else(|| body["id"].as_str())
+            .unwrap_or_else(|| panic!("directory id missing in {body}"))
+            .to_string()
+    }
+
+    /// Publishes a native workspace share on `directory_id` and imports it to
+    /// obtain the `(token, grant)` pair.
+    fn create_and_import_share(&self, directory_id: &str) -> (String, String) {
+        const SHARE_PASSWORD: &str = "share-pass-123";
+        let created = self.post_json(
+            &format!("/api/fleets/{directory_id}/share"),
+            json!({ "password": SHARE_PASSWORD }),
+            &[],
+        );
+        assert_eq!(
+            created.status,
+            200,
+            "create share: body {:?}\n{}",
+            created.body,
+            self.log()
+        );
+        let token = created.json()["token"]
+            .as_str()
+            .unwrap_or_else(|| panic!("share token missing in {}", created.body))
+            .to_string();
+        let imported = self.post_json(
+            &format!("/api/fleet-shares/{token}/import"),
+            json!({ "password": SHARE_PASSWORD }),
+            &[("Host", "dashboard.example.test")],
+        );
+        assert_eq!(
+            imported.status,
+            200,
+            "import share: body {:?}\n{}",
+            imported.body,
+            self.log()
+        );
+        let body = imported.json();
+        let grant = body["capability"]["grant"]
+            .as_str()
+            .or_else(|| body["grant"].as_str())
+            .unwrap_or_else(|| panic!("share grant missing in {body}"))
+            .to_string();
+        (token, grant)
     }
 
     fn exchange(
@@ -336,8 +362,8 @@ impl Drop for Gateway {
     }
 }
 
-/// The headers `tests/test-auth-locality-isolated.js` sends: an external peer
-/// on the wire, a dashboard host, and the share pair.
+/// The headers a remote fleet client sends: an external peer on the wire, a
+/// dashboard host, and the share pair.
 fn fleet_headers<'a>(token: &'a str, grant: &'a str) -> Vec<(&'static str, &'a str)> {
     vec![
         ("Host", "dashboard.example.test"),
@@ -347,25 +373,13 @@ fn fleet_headers<'a>(token: &'a str, grant: &'a str) -> Vec<(&'static str, &'a s
     ]
 }
 
-/// A script whose share store answers exactly the listed path decisions and
-/// refuses everything else, like the migrated `authority::plan` does for a
-/// real share.
-fn share_script(paths: &[(&str, bool)]) -> Value {
-    let mut answers = Map::new();
-    for (path, allow) in paths {
-        answers.insert((*path).to_string(), Value::Bool(*allow));
-    }
-    json!({
-        "agent": { "data": { "ok": true, "presets": [] } },
-        "fleet": { "authorize": Value::Object(answers) },
-    })
-}
-
 #[test]
-#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
-fn a_fleet_scope_opens_a_claimed_route_and_records_the_request() {
-    let gateway = Gateway::start("fleet-allow", share_script(&[(PRESETS, true)]));
-    let response = gateway.get_with(PRESETS, &fleet_headers("fleet_share_token", "grant"));
+fn a_fleet_scope_opens_a_claimed_route_without_minting_a_session() {
+    let gateway = Gateway::start("fleet-allow");
+    let shared_id = gateway.create_directory("shared-workspace");
+    let (token, grant) = gateway.create_and_import_share(&shared_id);
+
+    let response = gateway.get_with(PRESETS, &fleet_headers(&token, &grant));
     assert_eq!(
         response.status,
         200,
@@ -373,21 +387,10 @@ fn a_fleet_scope_opens_a_claimed_route_and_records_the_request() {
         response.body,
         gateway.log()
     );
-    assert_eq!(response.json()["presets"], json!([]));
-    // The route ran to completion, not just past the gate.
-    assert_eq!(gateway.agent_calls()[0]["op"], json!("presets"));
-    // The decision was asked of the share store with the original request
-    // line — the exact input Node's `authorizeRequest` receives.
-    assert_eq!(
-        gateway.authorizations(),
-        vec![json!({
-            "token": "fleet_share_token",
-            "grant": "grant",
-            "method": "GET",
-            "pathname": PRESETS,
-        })],
-        "{}",
-        gateway.log()
+    assert!(
+        response.json()["presets"].is_array(),
+        "expected presets array: {}",
+        response.body
     );
     // A share grants access, never an identity: the response is a plain 200
     // without a login redirect or a session cookie.
@@ -395,72 +398,60 @@ fn a_fleet_scope_opens_a_claimed_route_and_records_the_request() {
 }
 
 #[test]
-#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn a_share_scope_never_widens_the_routes_the_store_allows() {
-    // The store allows the presets read; a different claimed route on the very
-    // same credentials must still be refused by the ordinary gate.
-    let gateway = Gateway::start("fleet-narrow", share_script(&[(PRESETS, true)]));
-    let refusal = gateway.get_with(
-        "/api/server-info",
-        &fleet_headers("fleet_share_token", "grant"),
-    );
+    let gateway = Gateway::start("fleet-narrow");
+    let shared_id = gateway.create_directory("shared-workspace");
+    let (token, grant) = gateway.create_and_import_share(&shared_id);
+
+    // `/api/server-info` is outside the share plan; the same credentials must
+    // be refused by the ordinary gate.
+    let refusal = gateway.get_with("/api/server-info", &fleet_headers(&token, &grant));
     refusal.assert_auth_required("unshared route");
-    // The scope is per request, not per connection: the allowed one still works.
+
+    // The scope is per request: the allowed read route still works.
     assert_eq!(
         gateway
-            .get_with(PRESETS, &fleet_headers("fleet_share_token", "grant"))
+            .get_with(PRESETS, &fleet_headers(&token, &grant))
             .status,
         200
     );
-    // Both requests were judged by the store; only the plan decided.
-    let asked: Vec<Value> = gateway
-        .authorizations()
-        .into_iter()
-        .map(|input| input["pathname"].clone())
-        .collect();
-    assert_eq!(asked, vec![json!("/api/server-info"), json!(PRESETS)]);
 }
 
 #[test]
-#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
-fn an_incomplete_scope_credential_never_reaches_the_share_store() {
-    let gateway = Gateway::start("fleet-partial", share_script(&[(PRESETS, true)]));
-    let incomplete = [
-        vec![("X-Multicc-Fleet-Token", "fleet_share_token")],
-        vec![("X-Multicc-Fleet-Grant", "grant")],
+fn an_incomplete_or_wrong_scope_credential_falls_back_to_ordinary_auth() {
+    let gateway = Gateway::start("fleet-partial");
+    let shared_id = gateway.create_directory("shared-workspace");
+    let (token, grant) = gateway.create_and_import_share(&shared_id);
+
+    let incomplete: Vec<Vec<(&str, &str)>> = vec![
+        vec![("X-Multicc-Fleet-Token", token.as_str())],
+        vec![("X-Multicc-Fleet-Grant", grant.as_str())],
         vec![
             ("X-Multicc-Fleet-Token", ""),
-            ("X-Multicc-Fleet-Grant", "grant"),
+            ("X-Multicc-Fleet-Grant", grant.as_str()),
         ],
         vec![
-            ("X-Multicc-Fleet-Token", "fleet_share_token"),
+            ("X-Multicc-Fleet-Token", token.as_str()),
             ("X-Multicc-Fleet-Grant", ""),
+        ],
+        vec![
+            ("X-Multicc-Fleet-Token", token.as_str()),
+            ("X-Multicc-Fleet-Grant", "wrong-grant"),
         ],
     ];
     for extra in incomplete {
-        let mut headers = vec![("Host", "dashboard.example.test")];
+        let mut headers = vec![
+            ("Host", "dashboard.example.test"),
+            ("X-Forwarded-For", EXTERNAL_IP),
+        ];
         headers.extend(extra.iter().copied());
         let response = gateway.get_with(PRESETS, &headers);
         response.assert_auth_required(&format!("{extra:?}"));
     }
-    // Node passes `undefined` into `authorizeRequest` here, which fails on the
-    // missing half before any policy runs; there is nothing to ask the store.
-    assert!(gateway.authorizations().is_empty());
-}
 
-#[test]
-#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
-fn a_share_store_failure_leaves_only_the_ordinary_credential() {
-    let mut script = share_script(&[(PRESETS, true)]);
-    script["fleet"]["mode"] = json!("error");
-    let gateway = Gateway::start("fleet-error", script);
-    // No grant, no 500 and no crash: the ordinary refusal.
-    gateway
-        .get_with(PRESETS, &fleet_headers("fleet_share_token", "grant"))
-        .assert_auth_required("store error");
-    // `||` semantics: a failed scope is not an assertion. The access token
-    // still admits the same request, exactly as in the Node gate.
-    let mut headers = fleet_headers("fleet_share_token", "grant");
+    // `||` semantics: a failed fleet scope does not block a valid ordinary
+    // access token on the same request.
+    let mut headers = fleet_headers(&token, "wrong-grant");
     headers.push(("X-Access-Token", TOKEN));
     assert_eq!(
         gateway.get_with(PRESETS, &headers).status,
@@ -468,48 +459,19 @@ fn a_share_store_failure_leaves_only_the_ordinary_credential() {
         "{}",
         gateway.log()
     );
-
-    // A destroyed control stream is the same answer, and the next request
-    // recovers on the reconnect.
-    let mut destroyed = share_script(&[(PRESETS, true)]);
-    destroyed["fleet"]["mode"] = json!("destroy");
-    gateway.write_script(&destroyed);
-    gateway
-        .get_with(PRESETS, &fleet_headers("fleet_share_token", "grant"))
-        .assert_auth_required("store destroyed");
-    let mut restored = share_script(&[(PRESETS, true)]);
-    restored["fleet"]["mode"] = json!("none");
-    gateway.write_script(&restored);
-    assert_eq!(
-        gateway
-            .get_with(PRESETS, &fleet_headers("fleet_share_token", "grant"))
-            .status,
-        200,
-        "{}",
-        gateway.log()
-    );
 }
 
 #[test]
-#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
 fn only_the_shared_directory_is_open_to_a_share_grant() {
-    // The acceptance case from `tests/test-auth-locality-isolated.js`: the
-    // session-admin cluster answers `/api/directories/:id/sessions` itself, and
-    // the share grant must carry the same workspace fence the Node gate had.
-    let script = json!({
-        "sessionAdmin": { "ops": {
-            "directory:shared-workspace": { "id": "shared-workspace", "name": "shared" },
-        }},
-        "fleet": { "authorize": {
-            "/api/directories/shared-workspace/sessions": true,
-            "/api/directories/other-workspace/sessions": false,
-        }},
-    });
-    let gateway = Gateway::start("fleet-directory", script);
-    let allowed = gateway.get_with(
-        "/api/directories/shared-workspace/sessions",
-        &fleet_headers("fleet_share_token", "grant"),
-    );
+    let gateway = Gateway::start("fleet-directory");
+    let shared_id = gateway.create_directory("shared-workspace");
+    let other_id = gateway.create_directory("other-workspace");
+    let (token, grant) = gateway.create_and_import_share(&shared_id);
+
+    let shared_url = format!("/api/directories/{shared_id}/sessions");
+    let other_url = format!("/api/directories/{other_id}/sessions");
+
+    let allowed = gateway.get_with(&shared_url, &fleet_headers(&token, &grant));
     assert_eq!(
         allowed.status,
         200,
@@ -517,33 +479,23 @@ fn only_the_shared_directory_is_open_to_a_share_grant() {
         allowed.body,
         gateway.log()
     );
-    assert_eq!(allowed.json()["directory"]["id"], json!("shared-workspace"));
+    assert_eq!(allowed.json()["directory"]["id"], json!(shared_id));
 
-    let denied = gateway.get_with(
-        "/api/directories/other-workspace/sessions",
-        &fleet_headers("fleet_share_token", "grant"),
-    );
+    let denied = gateway.get_with(&other_url, &fleet_headers(&token, &grant));
     denied.assert_auth_required("other workspace");
 
-    // The route only ran for the workspace the token was published for.
-    let directory_reads = gateway
-        .session_admin_calls()
-        .into_iter()
-        .filter(|call| call["op"] == json!("directory"))
-        .count();
-    assert_eq!(directory_reads, 1, "{:?}", gateway.session_admin_calls());
-    let asked: Vec<Value> = gateway
-        .authorizations()
-        .into_iter()
-        .map(|input| input["pathname"].clone())
-        .collect();
+    // Revoking the share closes the previously shared directory immediately.
+    let revoked = gateway.delete_with(&format!("/api/fleets/{shared_id}/share/{token}"), &[]);
     assert_eq!(
-        asked,
-        vec![
-            json!("/api/directories/shared-workspace/sessions"),
-            json!("/api/directories/other-workspace/sessions"),
-        ]
+        revoked.status,
+        200,
+        "revoke share: {:?}\n{}",
+        revoked.body,
+        gateway.log()
     );
+    gateway
+        .get_with(&shared_url, &fleet_headers(&token, &grant))
+        .assert_auth_required("revoked share");
 }
 
 /// `machines.json` written by a pairing (`multicc_core::machines::store`). The
@@ -569,13 +521,8 @@ fn machines_registry() -> Value {
 }
 
 #[test]
-#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
-fn a_machine_grant_opens_claimed_routes_without_the_share_store() {
-    let gateway = Gateway::start_with(
-        "machine-grant",
-        share_script(&[]),
-        Some(machines_registry()),
-    );
+fn a_machine_grant_opens_claimed_routes_and_rejects_unknown_grants() {
+    let gateway = Gateway::start_with("machine-grant", Some(machines_registry()));
     let response = gateway.get_with(
         PRESETS,
         &[
@@ -590,10 +537,7 @@ fn a_machine_grant_opens_claimed_routes_without_the_share_store() {
         response.body,
         gateway.log()
     );
-    assert_eq!(response.json()["presets"], json!([]));
-    // `machines.authorize(req)` short-circuits the `||`; the fleet store is
-    // never asked for a machine-scoped request.
-    assert!(gateway.authorizations().is_empty());
+    assert!(response.json()["presets"].is_array());
 
     // A credential the registry does not know is no grant, and a machine header
     // suppresses the cookie/token fallback (`!machineHeader`) — so this is a
@@ -612,29 +556,18 @@ fn a_machine_grant_opens_claimed_routes_without_the_share_store() {
 }
 
 #[test]
-#[ignore = "retired with the Node runtime: this case pinned the --node host contract, which no longer exists; it needs a native-mode rewrite"]
-fn the_share_pair_is_only_the_second_half_of_the_scope_decision() {
-    // Both credentials on one request: the machine grant is valid, so Node's
-    // `||` never consults the share store. The front door keeps that order, so
-    // a machine-scoped request cannot be delayed by a slow share store.
-    let gateway = Gateway::start_with(
-        "machine-then-fleet",
-        share_script(&[(PRESETS, true)]),
-        Some(machines_registry()),
-    );
+fn a_machine_grant_precedes_the_share_pair_in_scope_evaluation() {
+    let gateway = Gateway::start_with("machine-then-fleet", Some(machines_registry()));
+    // Valid machine grant alongside bogus fleet headers still succeeds because
+    // `machines.authorize` precedes and short-circuits the fleet share check.
     let response = gateway.get_with(
         PRESETS,
         &[
             ("Host", "dashboard.example.test"),
             ("X-Multicc-Machine-Grant", MACHINE_CREDENTIAL),
-            ("X-Multicc-Fleet-Token", "fleet_share_token"),
-            ("X-Multicc-Fleet-Grant", "grant"),
+            ("X-Multicc-Fleet-Token", "nonexistent-token"),
+            ("X-Multicc-Fleet-Grant", "nonexistent-grant"),
         ],
     );
     assert_eq!(response.status, 200, "{}", gateway.log());
-    assert!(
-        gateway.authorizations().is_empty(),
-        "{:?}",
-        gateway.authorizations()
-    );
 }

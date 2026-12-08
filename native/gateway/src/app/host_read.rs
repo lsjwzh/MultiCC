@@ -18,10 +18,7 @@
 //! masking, and the `canEdit` locality decision (the same
 //! `http_gate::is_local_request` the auth gate uses).
 //!
-//! The host port ([`crate::host_port`], served by
-//! `src/routes/host-read-host.js`) carries only what Rust cannot see: the push
-//! runtime Maps and configured URLs, the tunnel clients (they shell out or
-//! probe the network), the macOS power services and the battery probe cache.
+//! All state is read natively from the gateway's local stores and probes.
 #![allow(clippy::items_after_test_module)] // historical layout: wiring tables follow the test module
 
 use std::sync::OnceLock;

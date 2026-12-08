@@ -36,7 +36,6 @@ use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::{json, Value};
 
 const GATEWAY_BIN: &str = env!("CARGO_BIN_EXE_multicc-gateway");
-const FIXTURE_JS: &str = include_str!("fixtures/upstream.js");
 const GOLDEN: &str = include_str!("fixtures/account-subscription.json");
 const TOKEN: &str = "secret-token-1";
 
@@ -291,8 +290,7 @@ impl Gateway {
         let dir = unique("replay");
         let data = dir.join("data");
         let home = dir.join("home");
-        let state = dir.join("state");
-        for path in [&dir, &data, &home, &state] {
+        for path in [&dir, &data, &home] {
             fs::create_dir_all(path).unwrap();
         }
         for file in golden["home"]["files"].as_array().unwrap() {
@@ -302,14 +300,7 @@ impl Gateway {
         }
         let ca = dir.join("ca.pem");
         fs::write(&ca, golden["tls"]["caPem"].as_str().unwrap()).unwrap();
-        fs::write(dir.join("server.js"), FIXTURE_JS).unwrap();
 
-        // `free_port` only finds a port that is free right now: the gateway
-        // then binds 0.0.0.0 on it and the kernel may have handed the same
-        // ephemeral port to some other connection in between (a full
-        // `cargo test --workspace` starts many servers at once). A taken port
-        // is an immediate child exit, so retry with a fresh one instead of
-        // turning a race into a red build.
         let mut last = String::new();
         for attempt in 0..6 {
             let port = free_port();
@@ -320,25 +311,22 @@ impl Gateway {
                     .arg("serve")
                     .arg("--cwd")
                     .arg(&dir)
-                    .arg("--node")
-                    .arg(std::env::var("MULTICC_TEST_NODE").unwrap_or_else(|_| "node".to_string()))
-                    .arg("server.js")
+                    .arg("--no-node")
                     .env_clear()
                     .env(
                         "PATH",
                         std::env::var_os("PATH")
                             .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
                     )
+                    .env("HOST", "127.0.0.1")
                     .env("PORT", port.to_string())
                     .env("ACCESS_TOKEN", TOKEN)
                     .env("HOME", &home)
                     .env("MULTICC_DATA_DIR", &data)
                     .env("HTTPS_PROXY", format!("http://127.0.0.1:{proxy_port}"))
                     .env("SSL_CERT_FILE", &ca)
-                    .env("MULTICC_GATEWAY_UPSTREAM_WAIT_MS", "3000")
-                    .env("MULTICC_GATEWAY_BACKOFF_SCALE", "0.01")
-                    .env("FIXTURE_MODE", "echo")
-                    .env("FIXTURE_STATE_DIR", &state)
+                    .env("MULTICC_LAN_DISCOVERY", "0")
+                    .env("MULTICC_HIBERNATION_DISABLED", "1")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::from(log));
@@ -357,13 +345,24 @@ impl Gateway {
                 common::configure_gateway_command(&mut command);
                 common::ChildGuard::new(command.spawn().expect("spawn multicc-gateway"))
             };
-            // A full workspace run can starve the child's first second.
             let deadline = Instant::now() + Duration::from_secs(60);
             let mut ready = false;
             while Instant::now() < deadline {
-                if state.join("ready").exists() {
-                    ready = true;
-                    break;
+                if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    if stream
+                        .write_all(
+                            b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                        )
+                        .is_ok()
+                    {
+                        let mut reply = Vec::new();
+                        let _ = stream.read_to_end(&mut reply);
+                        if reply.starts_with(b"HTTP/1.1 200") {
+                            ready = true;
+                            break;
+                        }
+                    }
                 }
                 if child
                     .child_mut()

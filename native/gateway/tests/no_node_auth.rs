@@ -452,19 +452,10 @@ fn a_local_access_token_answers_the_same_auth_shapes_as_node() {
     ));
     assert_auth_required(&denied_ticket, "ws-ticket without credential");
 
-    // (e) Unmatched paths return 404 Not Found; dead host-port probe still fails fast.
+    // (e) Unmatched paths return 404 Not Found.
     assert_not_found(
         &gateway.get("/api/not-owned-by-rust", &[]),
         "unmatched route",
-    );
-    let host_port = gateway.get("/__gateway_test/host-port", &[]);
-    assert_eq!(host_port.status, 503, "{}", host_port.text());
-    assert!(
-        host_port
-            .text()
-            .contains("\"code\":\"rust_backend_unavailable\""),
-        "host-port shape changed: {}",
-        host_port.text()
     );
 }
 

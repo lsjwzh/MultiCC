@@ -252,10 +252,7 @@ pub async fn handle_for_peer(
     peer: std::net::IpAddr,
     request: Request<Body>,
 ) -> Response<Body> {
-    if !app.node_enabled
-        && app.lan_only
-        && !multicc_core::http_gate::is_private_network_address(&peer.to_string())
-    {
+    if app.lan_only && !multicc_core::http_gate::is_private_network_address(&peer.to_string()) {
         let (parts, _) = request.into_parts();
         let ctx = crate::app::express::RequestCtx::new(&parts);
         return crate::app::express::json(
@@ -326,9 +323,6 @@ pub async fn handle(app: Arc<App>, mut request: Request<Body>) -> Response<Body>
 }
 
 async fn connection_active(app: &App, admission: &Admission) -> bool {
-    if app.node_enabled {
-        return true;
-    }
     let (root, id, grant_id) = (
         app.data_root.clone(),
         admission.machine_id.clone(),
@@ -476,7 +470,7 @@ where
             return;
         }
         tokio::select! {
-            _ = grant_check.tick(), if !app.node_enabled => {
+            _ = grant_check.tick() => {
                 if !connection_active(&app, &admission).await {
                     closing = Some((4003, "电脑授权已撤销"));
                 }
