@@ -7,7 +7,9 @@ All notable changes to MultiCC are documented in this file.
 - Reduce repeated prompt context for native Claude and Codex sessions, and rotate eligible idle threads with a checkpoint when the prompt cache is no longer warm.
 - Restore the live assistant bubble when streamed text arrives after a provider switch.
 - Preserve in-progress chat text when reconnecting to a task, and keep AGY turns active while their own subagents are still writing.
+- Render images and file attachments inside user messages on Web and Air with inline previews and a click-to-preview overlay, matching the Flutter app.
 - Show saved CLI references when deleting a provider route and clear those references when an eligible session is detached. Update the provider management experience in Web and Flutter.
+- Report the specific reason an Auto Provider selection was rejected when saving a provider route, instead of a generic invalid-selection error.
 - Show scheduled tasks and their paused state in Air on Web and Flutter, including tasks linked to existing schedules.
 - Prevent false file-deletion triggers when a directory scan is truncated, and improve cron handling for schedules near minute boundaries.
 - Restore tokenless loopback access and return HTTP 404 for unmatched routes in the Rust gateway. Improve session history writes, orchestration recovery, readiness reporting, and Feishu rich-text posts.
