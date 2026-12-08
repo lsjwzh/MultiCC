@@ -1,0 +1,470 @@
+/* ── User message media bubbles (chat.html & air-detail-messages) ─────────── */
+.msg.user.has-media {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.user-msg-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.user-msg-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.user-msg-image-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.12);
+  overflow: hidden;
+  cursor: zoom-in;
+  transition: transform .12s ease, border-color .15s ease, box-shadow .15s ease;
+}
+.user-msg-image-btn:hover {
+  border-color: rgba(88, 166, 255, 0.65);
+  box-shadow: 0 4px 14px rgba(15, 34, 58, 0.18);
+}
+.user-msg-images.is-single .user-msg-image-btn {
+  max-width: min(260px, 100%);
+  max-height: 240px;
+}
+.user-msg-images.is-single .user-msg-image-btn img {
+  display: block;
+  max-width: min(260px, 100%);
+  max-height: 240px;
+  width: auto;
+  height: auto;
+  object-fit: cover;
+}
+.user-msg-images.is-multi .user-msg-image-btn {
+  width: 104px;
+  height: 104px;
+  border-radius: 8px;
+}
+.user-msg-images.is-multi .user-msg-image-btn img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.user-msg-image-zoom {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(15, 23, 36, 0.62);
+  color: #fff;
+  font-size: 11px;
+  line-height: 1.2;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .15s ease;
+}
+.user-msg-image-btn:hover .user-msg-image-zoom,
+.user-msg-image-btn:focus-visible .user-msg-image-zoom {
+  opacity: 1;
+}
+.user-msg-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.user-msg-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 5px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.12);
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: background .15s ease, border-color .15s ease;
+}
+.user-msg-file-chip:hover {
+  background: rgba(255, 255, 255, 0.22);
+  border-color: rgba(255, 255, 255, 0.42);
+}
+.user-msg-file-icon {
+  flex: 0 0 auto;
+  font-size: 14px;
+  line-height: 1;
+}
+.user-msg-file-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.air-chat .user-msg-image-btn {
+  border-color: #c8dced;
+  background: #e4effa;
+}
+.air-chat .user-msg-file-chip {
+  border-color: #c5dcf0;
+  background: #fff;
+  color: #2c4a66;
+}
+.air-chat .user-msg-file-chip:hover {
+  border-color: #8ab7e2;
+  background: #f5faff;
+}
+.detail-message-list .user-msg-images {
+  margin-top: 6px;
+}
+.detail-message-list .user-msg-image-btn {
+  border-color: #d3e1ee;
+  background: #edf4fb;
+}
+.detail-message-list .user-msg-files {
+  margin-top: 6px;
+}
+.detail-message-list .user-msg-file-chip {
+  border-color: #cfe0ef;
+  background: #f4f9fe;
+  color: #2e4b66;
+  font-size: 11px;
+  padding: 3px 8px;
+}
+
+/* ── Pre-send attachment chips (Air quick-task & Chat composer) ────────────── */
+.quick-task-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 220px;
+  padding: 3px 4px 3px 6px;
+  color: #365777;
+  border: 1px solid #d5e5f4;
+  border-radius: 10px;
+  background: #edf5fc;
+  font-size: 11px;
+  line-height: 1.2;
+  transition: border-color .15s ease, background .15s ease;
+}
+.quick-task-file.is-previewable {
+  cursor: pointer;
+}
+.quick-task-file.is-previewable:hover {
+  border-color: #8bb8e4;
+  background: #e3f0fb;
+}
+.quick-task-file.is-uploading {
+  opacity: .72;
+}
+.quick-task-file.error {
+  color: #a6533c;
+  border-color: #efc8be;
+  background: #fff1ec;
+}
+.quick-task-file-thumb {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  object-fit: cover;
+  flex: 0 0 auto;
+  background: #dbe9f6;
+}
+.quick-task-file-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  font-size: 13px;
+  line-height: 1;
+  flex: 0 0 auto;
+}
+.quick-task-file-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.quick-task-file .quick-task-file-remove {
+  min-width: 20px;
+  min-height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: #6b849c;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+.quick-task-file .quick-task-file-remove:hover {
+  color: #c24234;
+  background: rgba(194, 66, 52, 0.1);
+}
+.attach-chip.is-previewable {
+  cursor: pointer;
+}
+.attach-chip.is-previewable:hover {
+  border-color: var(--chat-blue, #58a6ff);
+}
+.attach-chip .chip-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  font-size: 14px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+#input-bar.is-dropping {
+  border-color: #8fbde8 !important;
+  box-shadow: 0 10px 30px #3155761f, 0 0 0 3px #dcecfb !important;
+}
+
+/* ── Unified attachment preview dialog (top-layer <dialog>) ────────────────── */
+dialog.mc-attach-preview-dialog {
+  width: min(860px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 28px);
+  margin: auto;
+  padding: 0;
+  border: 1px solid #d5e2ee;
+  border-radius: 16px;
+  background: #fbfdff;
+  color: #24384c;
+  box-shadow: 0 24px 64px rgba(17, 33, 54, 0.28);
+  overflow: hidden;
+}
+dialog.mc-attach-preview-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+dialog.mc-attach-preview-dialog::backdrop {
+  background: rgba(15, 27, 43, 0.56);
+}
+.mc-ap-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid #e4edf5;
+  background: #f5f9fd;
+}
+.mc-ap-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.mc-ap-icon {
+  font-size: 16px;
+  flex: 0 0 auto;
+}
+.mc-ap-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #1f3448;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mc-ap-meta {
+  font-size: 11.5px;
+  color: #6a7f95;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+.mc-ap-close {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid #d6e3ef;
+  border-radius: 8px;
+  background: #fff;
+  color: #49637d;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+.mc-ap-close:hover {
+  background: #edf5fc;
+  color: #1f3448;
+}
+.mc-ap-body {
+  flex: 1 1 auto;
+  min-height: 140px;
+  max-height: calc(100vh - 150px);
+  overflow: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: #f2f6fa;
+}
+.mc-ap-body.is-text {
+  align-items: stretch;
+  justify-content: flex-start;
+  background: #fff;
+}
+.mc-ap-body.is-pdf {
+  padding: 0;
+}
+.mc-ap-img {
+  display: block;
+  max-width: 100%;
+  max-height: calc(100vh - 190px);
+  border-radius: 8px;
+  box-shadow: 0 6px 24px rgba(17, 33, 54, 0.14);
+  background: repeating-conic-gradient(#e9eff5 0% 25%, #fff 0% 50%) 50% / 16px 16px;
+}
+.mc-ap-video {
+  max-width: 100%;
+  max-height: calc(100vh - 190px);
+  border-radius: 8px;
+  background: #000;
+}
+.mc-ap-audio-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  width: min(460px, 100%);
+  padding: 24px 16px;
+}
+.mc-ap-audio {
+  width: 100%;
+}
+.mc-ap-pdf {
+  width: 100%;
+  height: min(72vh, 640px);
+  border: 0;
+  background: #fff;
+}
+.mc-ap-text-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+.mc-ap-text {
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid #e2ebf4;
+  border-radius: 10px;
+  background: #f8fbfe;
+  color: #24384c;
+  font: 12.5px/1.55 'Cascadia Code', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-x: auto;
+}
+.mc-ap-note {
+  font-size: 12px;
+  color: #6b7f94;
+}
+.mc-ap-file-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  max-width: 520px;
+  width: 100%;
+  padding: 24px 20px;
+  border: 1px solid #dce6f0;
+  border-radius: 12px;
+  background: #fff;
+  text-align: center;
+}
+.mc-ap-file-card-icon {
+  font-size: 36px;
+  line-height: 1;
+}
+.mc-ap-file-card-name {
+  font-size: 14px;
+  font-weight: 600;
+  word-break: break-all;
+}
+.mc-ap-file-card-path {
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: #f3f7fb;
+  color: #4f667d;
+  font: 11.5px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+  word-break: break-all;
+  user-select: all;
+}
+.mc-ap-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid #e4edf5;
+  background: #fbfdff;
+  flex-wrap: wrap;
+}
+.mc-ap-foot-path {
+  flex: 1 1 200px;
+  min-width: 0;
+  font: 11px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #6b7f94;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mc-ap-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.mc-ap-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 30px;
+  padding: 4px 12px;
+  border: 1px solid #d0dfed;
+  border-radius: 8px;
+  background: #fff;
+  color: #2f4b67;
+  font: inherit;
+  font-size: 12px;
+  text-decoration: none;
+  cursor: pointer;
+}
+.mc-ap-btn:hover {
+  background: #eef6fd;
+  border-color: #9dc2e6;
+}
+.mc-ap-btn.is-primary {
+  background: #1474d4;
+  border-color: #1474d4;
+  color: #fff;
+}
+.mc-ap-btn.is-primary:hover {
+  background: #0f62b6;
+}
+.mc-ap-btn.is-danger {
+  color: #b43e32;
+  border-color: #ecc9c4;
+  background: #fff6f5;
+}
+.mc-ap-btn.is-danger:hover {
+  background: #fdeae7;
+  border-color: #e2a49b;
+}

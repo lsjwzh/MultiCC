@@ -210,6 +210,9 @@
       if (attachArea) {
         attachArea.querySelectorAll('.attach-chip[data-path]').forEach(chip => {
           if (chip.dataset.path) paths.push(chip.dataset.path);
+          if (chip.dataset.previewUrl && win.URL && typeof win.URL.revokeObjectURL === 'function') {
+            try { win.URL.revokeObjectURL(chip.dataset.previewUrl); } catch (_) {}
+          }
           chip.remove();
         });
       }
@@ -329,38 +332,87 @@
     async function uploadFile(file) {
       if (!file || !attachArea || !fetchFn) return false;
       const fileName = file.name || pastedFileName(file);
-      const isImage = (file.type || '').startsWith('image/');
+      const mediaApi = win.MultiCCUserMessageMedia || null;
+      const isImage = mediaApi && typeof mediaApi.isImageAttachmentPath === 'function'
+        ? mediaApi.isImageAttachmentPath(fileName, file.type)
+        : (file.type || '').startsWith('image/');
       const chip = doc.createElement('div');
-      chip.className = 'attach-chip' + (isImage ? ' is-image' : '');
+      chip.className = 'attach-chip is-previewable' + (isImage ? ' is-image' : '');
       chip.style.opacity = '0.5';
       let thumbUrl = null;
       if (isImage) {
-        thumbUrl = win.URL.createObjectURL(file);
+        if (win.URL && typeof win.URL.createObjectURL === 'function') {
+          thumbUrl = win.URL.createObjectURL(file);
+          if (chip.dataset) chip.dataset.previewUrl = thumbUrl;
+        }
         const img = doc.createElement('img');
         img.className = 'chip-thumb';
-        img.src = thumbUrl;
+        if (thumbUrl) img.src = thumbUrl;
         chip.appendChild(img);
+      } else {
+        const icon = doc.createElement('span');
+        icon.className = 'chip-icon';
+        icon.textContent = mediaApi && typeof mediaApi.fileIconFor === 'function'
+          ? mediaApi.fileIconFor(fileName, file.type)
+          : '📎';
+        chip.appendChild(icon);
       }
       const nameSpan = doc.createElement('span');
       nameSpan.className = 'chip-name';
       nameSpan.textContent = fileName;
       chip.appendChild(nameSpan);
+      const removeChip = () => {
+        chip.remove();
+        updateAttachArea();
+        if (thumbUrl && win.URL && typeof win.URL.revokeObjectURL === 'function') {
+          try { win.URL.revokeObjectURL(thumbUrl); } catch (_) {}
+          thumbUrl = null;
+        }
+      };
       const remove = doc.createElement('span');
       remove.className = 'chip-remove';
       remove.innerHTML = '&times;';
       remove.onclick = event => {
         event.stopPropagation();
-        chip.remove();
-        updateAttachArea();
-        if (thumbUrl) win.URL.revokeObjectURL(thumbUrl);
+        removeChip();
       };
       chip.appendChild(remove);
-      if (isImage) {
-        chip.onclick = event => {
-          if (event.target !== remove) openLightbox(thumbUrl || chip.querySelector('.chip-thumb')?.src, fileName);
-        };
-        chip.title = 'Click to preview';
-      }
+      chip.onclick = event => {
+        if (event && event.target === remove) return;
+        const previewApi = win.MultiCCAttachmentPreview;
+        if (isImage) {
+          const src = thumbUrl || chip.querySelector?.('.chip-thumb')?.src || '';
+          if (lightbox && src) {
+            openLightbox(src, fileName);
+            return;
+          }
+          if (previewApi && typeof previewApi.open === 'function') {
+            previewApi.open({
+              file,
+              name: fileName,
+              mime: file.type || '',
+              size: file.size,
+              path: chip.dataset?.path || '',
+              url: src,
+              onRemove: removeChip,
+            }, { document: doc, fetch: fetchFn, withToken });
+          }
+          return;
+        }
+        if (previewApi && typeof previewApi.open === 'function') {
+          previewApi.open({
+            file,
+            name: fileName,
+            mime: file.type || '',
+            size: file.size,
+            path: chip.dataset?.path || '',
+            onRemove: removeChip,
+          }, { document: doc, fetch: fetchFn, withToken });
+        }
+      };
+      chip.title = (typeof win.t === 'function' && win.t('attachClickToPreview') !== 'attachClickToPreview')
+        ? win.t('attachClickToPreview')
+        : '点击预览';
       attachArea.appendChild(chip);
       updateAttachArea();
       try {
@@ -376,7 +428,7 @@
         nameSpan.textContent = `Failed: ${fileName}`;
         chip.style.borderColor = '#f85149';
         chip.style.opacity = '1';
-        win.setTimeout(() => { chip.remove(); updateAttachArea(); }, 3000);
+        win.setTimeout(() => { removeChip(); }, 3000);
         return false;
       }
     }
@@ -392,10 +444,30 @@
       inputEl?.addEventListener('paste', event => {
         for (const file of Array.from(event.clipboardData?.files || [])) uploadFile(file);
       });
+      if (inputBar && typeof inputBar.addEventListener === 'function') {
+        inputBar.addEventListener('dragover', event => {
+          if (!event.dataTransfer?.types?.includes?.('Files')) return;
+          event.preventDefault();
+          inputBar.classList?.add('is-dropping');
+        });
+        inputBar.addEventListener('dragleave', event => {
+          if (!inputBar.contains?.(event.relatedTarget)) inputBar.classList?.remove('is-dropping');
+        });
+        inputBar.addEventListener('drop', event => {
+          const files = event.dataTransfer?.files;
+          if (!files?.length) return;
+          event.preventDefault();
+          inputBar.classList?.remove('is-dropping');
+          for (const file of Array.from(files)) uploadFile(file);
+        });
+      }
       if (lightbox) {
         const close = lightbox.querySelector('.lb-close');
         if (close) close.onclick = closeLightbox;
         lightbox.onclick = event => { if (event.target === lightbox) closeLightbox(); };
+        doc?.addEventListener?.('keydown', event => {
+          if (event.key === 'Escape' && lightbox.classList?.contains('show')) closeLightbox();
+        });
       }
     }
 

@@ -528,6 +528,10 @@ const chatHistoryView = window.MultiCCChatHistoryView.createHistoryView({
   // archive view too, where a message may be the only copy left.
   attachQuoteButton,
   attachEmployeeMemory: node => window.MultiCCChatEmployeeMemory?.attach(node),
+  withToken,
+  openLightbox: (src, name) => openLightbox(src, name),
+  openAttachmentPreview: item => window.MultiCCAttachmentPreview?.open?.(item, { document, withToken }),
+  onMediaLayoutChange: () => chatScrollController?.handleLayoutChange(),
   warn: (...args) => console.warn(...args), translate: tt,
 });
 const detachIndexedTask = window.MultiCCTaskIndex?.createDetachAction({
