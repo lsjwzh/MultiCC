@@ -752,4 +752,199 @@ void main() {
       expect(uri.queryParameters['ticket'], 'tk');
     });
   });
+
+  group('VoiceDictationService autoRefine', () {
+    test('defaults to autoRefine=true, refines on final debounce, and commits refined text', () async {
+      final settings = await _setupSettings();
+      final mic = _FakeMicHarness();
+      final channels = <_FakeChannel>[];
+      final refineBodies = <Map<String, dynamic>>[];
+
+      final service = VoiceDictationService(
+        settings: settings,
+        refineDebounce: const Duration(milliseconds: 20),
+        finalGrace: const Duration(milliseconds: 200),
+        pollInterval: const Duration(milliseconds: 10),
+        httpClient: MockClient((req) async {
+          if (req.url.path == '/api/auth/ws-ticket') {
+            return http.Response('{"ticket":"t1","path":"/ws/voice"}', 200);
+          }
+          if (req.url.path == '/api/voice/refine') {
+            refineBodies.add(
+              Map<String, dynamic>.from(jsonDecode(req.body) as Map),
+            );
+            return http.Response(
+              jsonEncode({'ok': true, 'text': '帮我看下这个接口。', 'ms': 120}),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response('{}', 200);
+        }),
+        channelFactory: (_) {
+          late final _FakeChannel ch;
+          ch = _FakeChannel(
+            onClientSend: (data) {
+              if (data is! String) return;
+              final msg = jsonDecode(data) as Map;
+              if (msg['type'] == 'start') {
+                Future<void>.microtask(
+                  () => ch.sendJson({'type': 'ready', 'sampleRate': 16000}),
+                );
+              } else if (msg['type'] == 'stop') {
+                Future<void>.microtask(
+                  () => ch.sendJson({'type': 'done', 'text': '帮我看下这个接口'}),
+                );
+              }
+            },
+          );
+          channels.add(ch);
+          return ch;
+        },
+        micOpener: mic.open,
+      );
+      addTearDown(service.dispose);
+
+      expect(service.autoRefine, isTrue);
+      expect(await service.start(), isTrue);
+      await Future<void>.delayed(Duration.zero);
+
+      channels.first.sendJson({'type': 'final', 'text': '帮我看下这个接口'});
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      expect(refineBodies, hasLength(1));
+      expect(refineBodies.first['raw'], '帮我看下这个接口');
+      expect(service.refined, '帮我看下这个接口。');
+
+      final result = await service.commit();
+      expect(result.raw, '帮我看下这个接口');
+      expect(result.refined, '帮我看下这个接口。');
+      expect(result.text, '帮我看下这个接口。');
+    });
+
+    test('flushes pending debounce refine on commit and respects refineGrace timeout', () async {
+      final settings = await _setupSettings();
+      final mic = _FakeMicHarness();
+      final channels = <_FakeChannel>[];
+      var refineCalls = 0;
+
+      final service = VoiceDictationService(
+        settings: settings,
+        refineDebounce: const Duration(seconds: 5),
+        refineGrace: const Duration(milliseconds: 40),
+        finalGrace: const Duration(milliseconds: 200),
+        pollInterval: const Duration(milliseconds: 10),
+        httpClient: MockClient((req) async {
+          if (req.url.path == '/api/auth/ws-ticket') {
+            return http.Response('{"ticket":"t1","path":"/ws/voice"}', 200);
+          }
+          if (req.url.path == '/api/voice/refine') {
+            refineCalls++;
+            // Simulate slow refine exceeding refineGrace.
+            await Future<void>.delayed(const Duration(milliseconds: 200));
+            return http.Response(
+              jsonEncode({'ok': true, 'text': '迟到的润色'}),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response('{}', 200);
+        }),
+        channelFactory: (_) {
+          late final _FakeChannel ch;
+          ch = _FakeChannel(
+            onClientSend: (data) {
+              if (data is! String) return;
+              final msg = jsonDecode(data) as Map;
+              if (msg['type'] == 'start') {
+                Future<void>.microtask(
+                  () => ch.sendJson({'type': 'ready', 'sampleRate': 16000}),
+                );
+              } else if (msg['type'] == 'stop') {
+                Future<void>.microtask(
+                  () => ch.sendJson({'type': 'done', 'text': '原始句子'}),
+                );
+              }
+            },
+          );
+          channels.add(ch);
+          return ch;
+        },
+        micOpener: mic.open,
+      );
+      addTearDown(service.dispose);
+
+      expect(await service.start(), isTrue);
+      await Future<void>.delayed(Duration.zero);
+
+      channels.first.sendJson({'type': 'final', 'text': '原始句子'});
+      await Future<void>.delayed(Duration.zero);
+      expect(refineCalls, 0);
+
+      // Commit immediately before debounce expires -> fires refine immediately,
+      // times out after refineGrace, and falls back to raw transcript.
+      final result = await service.commit();
+      expect(refineCalls, 1);
+      expect(result.raw, '原始句子');
+      expect(result.text, '原始句子');
+    });
+
+    test('skips /api/voice/refine when autoRefine is explicitly false', () async {
+      final settings = await _setupSettings();
+      final mic = _FakeMicHarness();
+      final channels = <_FakeChannel>[];
+      var refineCalls = 0;
+
+      final service = VoiceDictationService(
+        settings: settings,
+        autoRefine: false,
+        refineDebounce: const Duration(milliseconds: 10),
+        finalGrace: const Duration(milliseconds: 200),
+        pollInterval: const Duration(milliseconds: 10),
+        httpClient: MockClient((req) async {
+          if (req.url.path == '/api/auth/ws-ticket') {
+            return http.Response('{"ticket":"t1","path":"/ws/voice"}', 200);
+          }
+          if (req.url.path == '/api/voice/refine') {
+            refineCalls++;
+            return http.Response('{"ok":true,"text":"不应调用"}', 200);
+          }
+          return http.Response('{}', 200);
+        }),
+        channelFactory: (_) {
+          late final _FakeChannel ch;
+          ch = _FakeChannel(
+            onClientSend: (data) {
+              if (data is! String) return;
+              final msg = jsonDecode(data) as Map;
+              if (msg['type'] == 'start') {
+                Future<void>.microtask(
+                  () => ch.sendJson({'type': 'ready', 'sampleRate': 16000}),
+                );
+              } else if (msg['type'] == 'stop') {
+                Future<void>.microtask(
+                  () => ch.sendJson({'type': 'done', 'text': '原话直出'}),
+                );
+              }
+            },
+          );
+          channels.add(ch);
+          return ch;
+        },
+        micOpener: mic.open,
+      );
+      addTearDown(service.dispose);
+
+      expect(await service.start(), isTrue);
+      await Future<void>.delayed(Duration.zero);
+
+      channels.first.sendJson({'type': 'final', 'text': '原话直出'});
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+
+      final result = await service.commit();
+      expect(refineCalls, 0);
+      expect(result.refined, isEmpty);
+      expect(result.text, '原话直出');
+    });
+  });
 }
