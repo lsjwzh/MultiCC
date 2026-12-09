@@ -2,6 +2,12 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.10 - Rust gateway completes Node-host fallback removal (2026-12-08)
+
+- Remove the dead Node-host forwarding branches from the remaining Rust gateway routes — voice, accounts, quotas, provider relay, secrets, subagent defaults, Air, orchestration, sessions, tasks, task shell, push, docs/memory, events, cross-machine dispatch, host ops, plugins, release history, and TUI mirror — and from the AGY and Claude CLI WebSocket relays, so every gateway request is served natively in Rust without the legacy fallback.
+- Run the gateway test suites without a Node host (`--no-node`), aligning tests with the Rust-only request path and cutting roughly 43k lines of legacy branches and fixtures.
+- Mobile apps are unchanged in this release and remain at **2.50.17 (build 221)**.
+
 ## v2.27.9 - Chat context, provider management, and gateway reliability (2026-12-08)
 
 - Reduce repeated prompt context for native Claude and Codex sessions, and rotate eligible idle threads with a checkpoint when the prompt cache is no longer warm.
