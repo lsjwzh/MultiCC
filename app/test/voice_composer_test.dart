@@ -226,6 +226,7 @@ void main() {
     VoiceComposerController.debugClipBuilder = null;
     VoiceComposerController.debugReadinessProbe = null;
     VoiceComposerController.resetReadinessCache();
+    VoiceDictationService.resetSharedResources();
   });
 
   testWidgets('会话页输入条：点麦克风 → 实时浮层 → 提交，文本按换行接进草稿', (
@@ -440,5 +441,86 @@ void main() {
     await tester.tap(find.text('b'));
     await _drain(tester);
     expect(probes, 2);
+  });
+
+  testWidgets('VoiceComposerController 懒初始化整段录音器：构造与正常听写不建 _clip，仅回退时才建', (
+    tester,
+  ) async {
+    final settings = await _settings();
+    var clipBuilds = 0;
+    final clip = _FakeClip()..sttText = '回退转写';
+    VoiceComposerController.debugClipBuilder = () {
+      clipBuilds++;
+      return clip;
+    };
+
+    // 1) 正常流式听写路径：构造 → 开始听写 → 提交，全程不触发 _clip 构造。
+    final okFake = _FakeDictation(settings: settings);
+    final target1 = TextEditingController();
+    final ctrl1 = VoiceComposerController(
+      settings: settings,
+      target: target1,
+      buildDictation: (_) => okFake,
+    );
+    addTearDown(() {
+      ctrl1.dispose();
+      target1.dispose();
+    });
+    expect(clipBuilds, 0);
+    expect(ctrl1.hasInitializedClip, isFalse);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (ctx) => TextButton(
+              onPressed: () => ctrl1.toggleMic(ctx),
+              child: const Text('ok-mic'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('ok-mic'));
+    await _drain(tester);
+    okFake.finalText = '流式成功';
+    await tester.tap(find.text('ok-mic'));
+    await _drain(tester);
+    expect(target1.text, '流式成功');
+    expect(clipBuilds, 0);
+    expect(ctrl1.hasInitializedClip, isFalse);
+
+    // 2) 回退路径：流式听写 start() 返回 false 时才懒建 _clip 并开始录音。
+    final failFake = _FakeDictation(settings: settings)..startResult = false;
+    final target2 = TextEditingController();
+    final ctrl2 = VoiceComposerController(
+      settings: settings,
+      target: target2,
+      buildDictation: (_) => failFake,
+    );
+    addTearDown(() {
+      ctrl2.dispose();
+      target2.dispose();
+    });
+    expect(clipBuilds, 0);
+    expect(ctrl2.hasInitializedClip, isFalse);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (ctx) => TextButton(
+              onPressed: () => ctrl2.toggleMic(ctx),
+              child: const Text('fallback-mic'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('fallback-mic'));
+    await _drain(tester);
+    expect(clipBuilds, 1);
+    expect(ctrl2.hasInitializedClip, isTrue);
+    expect(ctrl2.isRecording, isTrue);
   });
 }

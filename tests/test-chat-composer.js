@@ -87,11 +87,31 @@ function voiceFixture(ticketPromises) {
       this.options = options;
       this.startCount = 0;
       this.closeCount = 0;
+      this.resolvedUrl = null;
+      this._abortResolve = null;
       created.push(this);
     }
-    start() { this.startCount++; return Promise.resolve(); }
-    abort() { this.closeCount++; }
-    stop() { this.closeCount++; }
+    async start() {
+      this.startCount++;
+      if (typeof this.options.wsUrlFactory === 'function') {
+        const url = await new Promise((resolve, reject) => {
+          this._abortResolve = () => resolve(null);
+          Promise.resolve(this.options.wsUrlFactory()).then(resolve, reject);
+        });
+        this.resolvedUrl = url;
+      } else {
+        this.resolvedUrl = this.options.wsUrl;
+      }
+    }
+    abort() {
+      this.closeCount++;
+      if (this._abortResolve) {
+        const fn = this._abortResolve;
+        this._abortResolve = null;
+        fn();
+      }
+    }
+    stop() { this.abort(); }
   }
   let ticketCalls = 0;
   const { api, window } = loadModule({
@@ -376,11 +396,14 @@ test('double streaming-voice start shares one pending ticket and one microphone'
   const second = fixture.composer.startStreamingVoice();
   assert.strictEqual(second, first);
   assert.equal(fixture.ticketCalls(), 1);
-  assert.equal(fixture.created.length, 0);
+  assert.equal(fixture.created.length, 1);
+  assert.equal(fixture.created[0].options.poolKey, 'ws://localhost:3000/ws/voice');
+  assert.equal(fixture.ids.get('voice-hud').classList.contains('open'), true, 'HUD opens immediately without waiting for ticket');
   ticket.resolve('ws://localhost:3000/ws/voice?ticket=once');
   assert.equal(await first, true);
   assert.equal(fixture.created.length, 1);
   assert.equal(fixture.created[0].startCount, 1);
+  assert.match(fixture.created[0].resolvedUrl, /ticket=once/);
 });
 
 test('cancel invalidates a streaming-voice start while its ticket is pending', async () => {
@@ -390,7 +413,8 @@ test('cancel invalidates a streaming-voice start while its ticket is pending', a
   fixture.composer.cancelStreamingVoice();
   ticket.resolve('ws://localhost:3000/ws/voice?ticket=stale');
   assert.equal(await pending, false);
-  assert.equal(fixture.created.length, 0);
+  assert.equal(fixture.created.length, 1);
+  assert.ok(fixture.created[0].closeCount >= 1);
   assert.equal(fixture.ids.get('voice-hud').classList.contains('open'), false);
   assert.equal(fixture.micButton.classList.contains('recording'), false);
 });
@@ -405,13 +429,14 @@ test('an old late ticket cannot replace the newer streaming-voice generation', a
 
   newTicket.resolve('ws://localhost:3000/ws/voice?ticket=new');
   assert.equal(await newStart, true);
-  assert.equal(fixture.created.length, 1);
-  assert.match(fixture.created[0].options.wsUrl, /ticket=new/);
+  assert.equal(fixture.created.length, 2);
+  assert.ok(fixture.created[0].closeCount >= 1);
+  assert.match(fixture.created[1].resolvedUrl, /ticket=new/);
 
   oldTicket.resolve('ws://localhost:3000/ws/voice?ticket=old');
   assert.equal(await oldStart, false);
-  assert.equal(fixture.created.length, 1);
-  assert.equal(fixture.created[0].closeCount, 0);
+  assert.equal(fixture.created.length, 2);
+  assert.equal(fixture.created[1].closeCount, 0);
   assert.equal(fixture.micButton.classList.contains('recording'), true);
 });
 

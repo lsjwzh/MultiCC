@@ -102,6 +102,14 @@ impl AsrInstaller {
     }
 
     pub fn start_download(&self, client: reqwest::Client) -> Value {
+        self.start_download_with_callback(client, None)
+    }
+
+    pub fn start_download_with_callback(
+        &self,
+        client: reqwest::Client,
+        on_done: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Value {
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.active || self.models_present() {
@@ -116,7 +124,7 @@ impl AsrInstaller {
             let root = self.root.clone();
             let state = Arc::clone(&self.state);
             tokio::spawn(async move {
-                run_download(root, state, notify, client).await;
+                run_download(root, state, notify, client, on_done).await;
             });
         }
         self.status()
@@ -144,6 +152,7 @@ async fn run_download(
     state: Arc<Mutex<State>>,
     cancel: Arc<Notify>,
     client: reqwest::Client,
+    on_done: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
     let lock = match DownloadLock::acquire(&root, crate::app::now_ms() as f64) {
         Ok(Some(lock)) => lock,
@@ -232,6 +241,10 @@ async fn run_download(
                 guard.progress.fail(err);
             }
         }
+    }
+    drop(guard);
+    if let Some(cb) = on_done {
+        cb();
     }
 }
 

@@ -27,7 +27,7 @@ pub fn frame(
     let mut gz = GzBuilder::new()
         .mtime(0)
         .operating_system(3)
-        .write(Vec::new(), Compression::default());
+        .write(Vec::new(), Compression::fast());
     gz.write_all(bytes)?;
     let payload = gz.finish()?;
     let mut out = vec![
@@ -70,5 +70,14 @@ mod tests {
             assert!(response(&b[..i]).is_none());
         }
         assert_eq!(base64(&[0, 1, 2, 255]), "AAEC/w==");
+    }
+
+    #[test]
+    fn fast_gzip_audio_frame_roundtrips_pcm_chunk() {
+        let pcm: Vec<u8> = (0..6400usize).map(|i| ((i * 31) & 0xff) as u8).collect();
+        let encoded = frame(0x2, 0x1, false, Some(2), &pcm).unwrap();
+        let (kind, seq, decoded) = response(&encoded).unwrap();
+        assert_eq!((kind, seq), (0x2, 2));
+        assert_eq!(decoded, pcm);
     }
 }

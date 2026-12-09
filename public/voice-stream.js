@@ -4,7 +4,8 @@
  *
  * Usage:
  *   const vs = new VoiceStream({
- *     wsUrl, provider, lang,
+ *     wsUrl, // or { wsUrlFactory: () => multiccWsUrl(base), poolKey: base }
+ *     provider, lang,
  *     onReady, onText(fullText, isFinal), onDone(finalText), onError(msg)
  *   });
  *   await vs.start();   // opens mic + ws, begins streaming
@@ -18,6 +19,7 @@
   const MAX_PREBUFFER_SECONDS = 5;
   const MAX_PREBUFFER_BYTES = DEFAULT_SAMPLE_RATE * 2 * MAX_PREBUFFER_SECONDS;
   const FLUSH_CHUNK_BYTES = 6400; // 200ms at 16kHz PCM16 (always even)
+  const WORKLET_FLUSH_TIMEOUT_MS = 50;
   const WS_IDLE_TTL_MS = 90000;
   const AC_IDLE_SUSPEND_MS = 90000;
 
@@ -142,6 +144,7 @@
   }
 
   function takeIdleWs(key) {
+    if (!key) return null;
     const entry = _wsPool.get(key);
     if (!entry) return null;
     _wsPool.delete(key);
@@ -248,15 +251,21 @@
       this._audioStopped = false;
       this._audioRefHeld = false;
       this._stopPending = false;
+      this._stopRequested = false;
+      this._flushingStop = false;
+      this._flushTimer = null;
       this._abortResolve = null;
     }
 
     async start() {
       if (this.closed) return;
-      const { wsUrl, provider = 'auto', lang = 'zh' } = this.opts;
-      this._poolKey = wsPoolKey(wsUrl);
+      const { wsUrl, wsUrlFactory, poolKey, provider = 'auto', lang = 'zh' } = this.opts;
+      this._poolKey = poolKey
+        ? wsPoolKey(poolKey)
+        : (wsUrl ? wsPoolKey(wsUrl) : null);
 
-      // Start mic + cached AudioWorklet capture immediately in parallel with WS handshake.
+      // Start mic + cached AudioWorklet capture immediately in parallel with
+      // warm socket reuse or lazy ticket fetch + WS handshake.
       const captureP = this._startCaptureEarly();
 
       await new Promise((resolve, reject) => {
@@ -287,16 +296,52 @@
         });
 
         const openFresh = () => {
-          let freshWs;
-          try {
-            freshWs = new WebSocket(wsUrl);
-          } catch (e) {
-            if (this.opts.onError) this.opts.onError(voiceTr('voiceConnectFailed', '语音连接失败'));
-            finishReject(e);
-            this._teardown(false);
-            return;
+          const connectWithUrl = (resolvedUrl) => {
+            if (this.closed) return;
+            if (!resolvedUrl) {
+              const msg = voiceTr('voiceConnectFailed', '语音连接失败');
+              if (this.opts.onError) this.opts.onError(msg);
+              finishReject(new Error(msg));
+              this._teardown(false);
+              return;
+            }
+            if (!this._poolKey) {
+              this._poolKey = wsPoolKey(resolvedUrl);
+            }
+            let freshWs;
+            try {
+              freshWs = new WebSocket(resolvedUrl);
+            } catch (e) {
+              if (this.opts.onError) this.opts.onError(voiceTr('voiceConnectFailed', '语音连接失败'));
+              finishReject(e);
+              this._teardown(false);
+              return;
+            }
+            attachSocket(freshWs, false);
+          };
+
+          if (typeof wsUrlFactory === 'function') {
+            let urlPromise;
+            try {
+              urlPromise = Promise.resolve(wsUrlFactory());
+            } catch (err) {
+              if (this.closed) return;
+              const msg = voiceTr('voiceConnectFailed', '语音连接失败');
+              if (this.opts.onError) this.opts.onError(msg);
+              finishReject(err instanceof Error ? err : new Error(msg));
+              this._teardown(false);
+              return;
+            }
+            urlPromise.then(connectWithUrl, (err) => {
+              if (this.closed) return;
+              const msg = voiceTr('voiceConnectFailed', '语音连接失败');
+              if (this.opts.onError) this.opts.onError(msg);
+              finishReject(err instanceof Error ? err : new Error(msg));
+              this._teardown(false);
+            });
+          } else {
+            connectWithUrl(wsUrl);
           }
-          attachSocket(freshWs, false);
         };
 
         const attachSocket = (ws, isReused) => {
@@ -431,7 +476,7 @@
         throw err;
       }
 
-      if (this.closed || this._audioStopped) {
+      if (this.closed || this._audioStopped || this._stopRequested) {
         try { stream.getTracks().forEach(t => t.stop()); } catch (_) {}
         return;
       }
@@ -462,7 +507,14 @@
       const node = new AudioWorkletNode(this.ac, 'pcm16-downsampler', {
         processorOptions: { targetRate: rate },
       });
-      node.port.onmessage = (e) => this._onPcmChunk(e.data);
+      node.port.onmessage = (e) => {
+        const data = e && e.data;
+        if (data && typeof data === 'object' && data.type === 'flushed') {
+          this._onWorkletFlushed(node);
+          return;
+        }
+        this._onPcmChunk(data);
+      };
       this.source.connect(node);
       node.connect(this.sink);
       this.node = node;
@@ -483,11 +535,10 @@
       if (pcm.length === 0) return;
 
       if (this._streaming) {
-        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-          this.ws.send(pcm.buffer.byteLength === pcm.byteLength
-            ? pcm.buffer
-            : pcm.buffer.slice(pcm.byteOffset, pcm.byteOffset + pcm.byteLength));
+        if (this._targetRate && this._captureRate !== this._targetRate) {
+          pcm = resamplePcm16(pcm, this._captureRate, this._targetRate);
         }
+        sendPcm16Chunks(this.ws, pcm);
         return;
       }
 
@@ -507,7 +558,7 @@
       this._preBufferBytes = 0;
 
       // Switch live worklet node if server requires a non-16kHz rate (e.g. OpenAI 24kHz).
-      if (!this._audioStopped && fromRate !== serverRate) {
+      if (!this._audioStopped && !this._stopRequested && fromRate !== serverRate) {
         this._attachWorkletNode(serverRate);
       }
 
@@ -531,9 +582,36 @@
     }
 
     stop() {
-      if (this.closed) return;
-      // Stop the mic immediately; tell the server to flush + finalize.
+      if (this.closed || this._stopRequested) return;
+      this._stopRequested = true;
+      // Stop the mic immediately so no further audio enters the worklet.
+      this._stopMicInput();
+      // Flush any buffered (<80ms) tail samples from the worklet before sending
+      // { type: 'stop' } to the server.
+      const node = this.node;
+      if (node && node.port && typeof node.port.postMessage === 'function') {
+        this._flushingStop = true;
+        this._flushTimer = setTimeout(() => this._completeStopAfterFlush(), WORKLET_FLUSH_TIMEOUT_MS);
+        try {
+          node.port.postMessage({ type: 'flush' });
+          return;
+        } catch (_) {
+          // Fall through to immediate completion if port messaging fails.
+        }
+      }
+      this._completeStopAfterFlush();
+    }
+
+    _onWorkletFlushed(node) {
+      if (this._flushingStop && node === this.node) {
+        this._completeStopAfterFlush();
+      }
+    }
+
+    _completeStopAfterFlush() {
+      this._clearFlushTimer();
       this._stopAudio();
+      if (this.closed) return;
       if (this._streaming) {
         this._streaming = false;
         if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -564,14 +642,29 @@
       }
     }
 
+    _stopMicInput() {
+      try { if (this.source) this.source.disconnect(); } catch (_) {}
+      try { if (this.stream) this.stream.getTracks().forEach(t => t.stop()); } catch (_) {}
+      this.source = null;
+      this.stream = null;
+    }
+
+    _clearFlushTimer() {
+      if (this._flushTimer) {
+        clearTimeout(this._flushTimer);
+        this._flushTimer = null;
+      }
+      this._flushingStop = false;
+    }
+
     _stopAudio() {
       this._audioStopped = true;
+      this._clearFlushTimer();
       try { if (this.node && this.node.port) this.node.port.onmessage = null; } catch (_) {}
-      try { if (this.source) this.source.disconnect(); } catch (_) {}
+      this._stopMicInput();
       try { if (this.node) this.node.disconnect(); } catch (_) {}
       try { if (this.sink) this.sink.disconnect(); } catch (_) {}
-      try { if (this.stream) this.stream.getTracks().forEach(t => t.stop()); } catch (_) {}
-      this.source = this.node = this.sink = this.stream = this.ac = null;
+      this.node = this.sink = this.ac = null;
       this._releaseAudioRef();
     }
 
