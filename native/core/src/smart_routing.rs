@@ -442,7 +442,7 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
 
     let mut system_prompt = String::from(
         "你是 MultiCC 的智能切换路由决策器。请根据用户消息的真实语义、技术深度、策略偏好、以及可用线路的模型智能表、推理强度（effort）表和当前额度，\
-        直接评估任务难度并决定最合适的线路、模型与推理强度，严格只返回一个单行 JSON 对象（不要输出 Markdown 代码块或任何解释）。\n\
+        直接评估任务难度并决定最合适的线路、模型与推理强度。不要展开长篇思考或逐条复述分析过程，直接快速得出结论并严格只返回一个单行 JSON 对象（不要输出 Markdown 代码块或任何解释）。\n\
         JSON 字段定义：\n\
         - tier: 必选，取值 simple | standard | complex | frontier\n\
           * simple (0-39): 简短问答、翻译润色、概念解释、简单命令或轻度文本处理\n\

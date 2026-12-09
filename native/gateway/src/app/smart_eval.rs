@@ -129,7 +129,7 @@ pub async fn evaluate_for_smart(
         system_prompt,
         user_prompt,
         timeout_ms,
-        384,
+        2048,
     )
     .await;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;

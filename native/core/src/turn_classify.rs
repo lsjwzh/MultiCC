@@ -98,7 +98,7 @@ pub fn build_system_prompt(prior_goal: Option<&str>) -> String {
         {STATE_RULE}\n\n\
         {NAME_RULE}\n\n\
         {GOAL_STATE_RULE}\n\n\
-        只输出一个 JSON 对象，不要输出状态字母、解释或 Markdown 代码块：\n\
+        不要展开长篇思考或逐条复述分析过程，快速在内部核对后直接输出一个单行 JSON 对象（不要输出状态字母、解释或 Markdown 代码块）：\n\
         {{\"goal\":\"简短可验证任务目标，无明确目标填空串\",\"phase\":\"planning|implementing|verifying|wrapping|done\",\"goalState\":\"achieved|interact|null\"}}"
     )
 }
@@ -498,5 +498,13 @@ mod tests {
         assert!(!prompt.contains("routing note"));
         assert!(prompt.contains("用户：请帮我排查为什么没有需要交互状态"));
         assert!(prompt.contains("助手：已查明根因，需要我直接修复吗？"));
+    }
+
+    #[test]
+    fn system_prompt_instructs_direct_json_output_without_long_thinking() {
+        let prompt = build_system_prompt(Some("修复语音润色"));
+        assert!(prompt.contains("当前已有任务目标：修复语音润色"));
+        assert!(prompt.contains("不要展开长篇思考"));
+        assert!(prompt.contains("直接输出一个单行 JSON 对象"));
     }
 }
