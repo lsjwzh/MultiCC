@@ -302,11 +302,10 @@ class VoiceComposerController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// 提交听写结果：把原始转写填进输入框（保留可编辑，误触代价大，不直接发送）。
+  /// 提交听写结果：把润色稿（或回退原文）填进输入框（保留可编辑，误触代价大，不直接发送）。
   ///
-  /// 不再等服务端润色（那条要 2–13s 还会改写用户原话），原文直接进框；发送时
-  /// 再带上 voice 标记让主模型结合上下文纠错。反馈也挪到发送时用「用户最后真正
-  /// 发出的文本」回传（见 [reportVoiceFeedback]）。
+  /// 发送时仍附带原始转写 voiceRaw 供主模型参考，并在发送时用「用户最后真正发出的文本」
+  /// 回传反馈（见 [reportVoiceFeedback]）。
   Future<void> commit(BuildContext context) async {
     _host = context;
     final d = _dictation;
