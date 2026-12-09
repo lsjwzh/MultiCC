@@ -790,6 +790,11 @@ fn main() {
         // 正常情况下不会走到输出；走到输出即启动失败。
         "relay" => {
             let id = get_str(&input, "id");
+            let preferred_port = input
+                .get("port")
+                .and_then(|v| v.as_u64())
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0);
             input
                 .get("hop")
                 .filter(|value| !value.is_null())
@@ -797,7 +802,7 @@ fn main() {
                 .transpose()
                 .and_then(|hop| {
                     parse_proxy_input(&input).and_then(|upstream| {
-                        relay::run(&id, &relay::Route { upstream, hop })
+                        relay::run(&id, &relay::Route { upstream, hop }, preferred_port)
                             .map(|_| json!({ "started": true }))
                     })
                 })

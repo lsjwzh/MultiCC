@@ -128,6 +128,26 @@ fn free_port() -> Result<u16, String> {
     Ok(port)
 }
 
+fn recorded_port(id: &str) -> Option<u16> {
+    let text = std::fs::read_to_string(store::core_info_file(id)).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    value
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|&port| port > 0)
+}
+
+fn select_port(preferred: Option<u16>) -> Result<u16, String> {
+    if let Some(port) = preferred.filter(|&p| p > 0) {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+            drop(listener);
+            return Ok(port);
+        }
+    }
+    free_port()
+}
+
 fn yaml_to_json(value: serde_yaml::Value) -> Result<Value, String> {
     serde_json::to_value(value).map_err(|err| format!("订阅配置无法转换：{err}"))
 }
@@ -285,9 +305,16 @@ fn write_core_info(id: &str, pid: i32, port: u16) -> Result<(), String> {
 
 /// 起一个身份专属内核，等 mixed-port 可连后返回。
 pub fn start(profile_id: &str, raw: &str, node: &str) -> Result<CoreRun, String> {
+    // 若对应浏览器仍在运行而内核意外退出，优先复用原记录端口，让已启动的
+    // Chrome 无需重开即可恢复出口。
+    let preferred_port = if store::read_pid(profile_id).is_some_and(crate::chrome::pid_alive) {
+        recorded_port(profile_id)
+    } else {
+        None
+    };
     stop_if_any(profile_id);
     let core_path = find_core()?;
-    let mixed_port = free_port()?;
+    let mixed_port = select_port(preferred_port)?;
     let config = build_config(raw, node, mixed_port)?;
     let text = serde_yaml::to_string(&config).map_err(|err| format!("生成内核配置失败：{err}"))?;
 
@@ -300,14 +327,17 @@ pub fn start(profile_id: &str, raw: &str, node: &str) -> Result<CoreRun, String>
     let log = File::create(&log_path).map_err(|err| format!("创建内核日志失败：{err}"))?;
     let log_err = log.try_clone().map_err(|err| format!("复制内核日志句柄失败：{err}"))?;
 
-    let mut child = Command::new(&core_path)
+    let mut command = Command::new(&core_path);
+    command
         .arg("-d")
         .arg(&dir)
         .arg("-f")
         .arg(&config_path)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log_err))
+        .stderr(Stdio::from(log_err));
+    crate::chrome::detach_session(&mut command);
+    let mut child = command
         .spawn()
         .map_err(|err| format!("启动内核 {} 失败：{err}", core_path.display()))?;
     let pid = child.id() as i32;
@@ -444,5 +474,17 @@ rules:
     fn subscription_without_static_nodes_is_rejected() {
         let err = build_config("proxies: []\n", "", 41004).unwrap_err();
         assert!(err.contains("没有静态节点"));
+    }
+
+    #[test]
+    fn select_port_reuses_free_preferred_port_and_falls_back_when_busy() {
+        let reserved = free_port().unwrap();
+        assert_eq!(select_port(Some(reserved)).unwrap(), reserved);
+
+        let occupied = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let busy_port = occupied.local_addr().unwrap().port();
+        let fallback = select_port(Some(busy_port)).unwrap();
+        assert_ne!(fallback, busy_port);
+        assert!(fallback > 0);
     }
 }

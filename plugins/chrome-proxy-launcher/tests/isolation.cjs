@@ -50,6 +50,34 @@ test('引用运行中浏览器的订阅刷新在联网和清理出口前被拒�
   assert.equal(response.ok, false);
   assert.match(response.error, /仍在运行/);
 });
+test('中继进程脱离调用方进程组，并在浏览器仍存活时复用原端口恢复', { skip: process.platform === 'win32' }, t => {
+  const f = fixture(t);
+  f.profile.proxy = { scheme: 'http', host: '127.0.0.1', port: 1, username: 'u', password: 'p' };
+  fs.writeFileSync(f.profilesFile, JSON.stringify([f.profile]));
+  t.after(() => f.run('egress-stop', { id: 'fixture' }));
+  const first = f.run('egress', { id: 'fixture' });
+  assert.equal(first.ok, true, JSON.stringify(first));
+  const relayFile = path.join(f.root, 'run/fixture.relay.json');
+  const firstRelay = JSON.parse(fs.readFileSync(relayFile, 'utf8'));
+  const pgid = Number(spawnSync('ps', ['-o', 'pgid=', '-p', String(firstRelay.pid)], { encoding: 'utf8' }).stdout.trim());
+  const selfPgid = Number(spawnSync('ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8' }).stdout.trim());
+  assert.equal(pgid, firstRelay.pid, 'relay 应成为独立进程组组长');
+  assert.notEqual(pgid, selfPgid, 'relay 不应继承调用方进程组');
+
+  // 模拟浏览器仍存活但中继意外退出：再次 egress 应复用原端口恢复。
+  fs.writeFileSync(path.join(f.root, 'run/fixture.pid'), String(process.pid));
+  process.kill(firstRelay.pid, 'SIGTERM');
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    try { process.kill(firstRelay.pid, 0); } catch { break; }
+  }
+  const recovered = f.run('egress', { id: 'fixture' });
+  assert.equal(recovered.ok, true, JSON.stringify(recovered));
+  assert.equal(recovered.data.relayPort, firstRelay.port);
+  const secondRelay = JSON.parse(fs.readFileSync(relayFile, 'utf8'));
+  assert.notEqual(secondRelay.pid, firstRelay.pid);
+  assert.equal(secondRelay.port, firstRelay.port);
+});
 const listen = server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const close = server => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); });
 test('真实 Chrome：固定代理可用时访问成功，断代理后目标直连数为零', { skip: !process.env.CHROME_TEST_BIN, timeout: 40000 }, async t => {
