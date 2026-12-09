@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 use super::{now_ms, task_board_classify, task_routes::native as task_native, App};
 use crate::ws_chat_native::{frames, lifecycle};
 
-const CLASSIFY_MAX_TOKENS: u64 = 512;
+const CLASSIFY_MAX_TOKENS: u64 = 4096;
 const SCAN_BOOT_DELAY_SECS: u64 = 6;
 const SCAN_INTERVAL_SECS: u64 = 60;
 const SCAN_MAX_QUEUE: u64 = 20;
@@ -649,6 +649,9 @@ pub(crate) async fn run_turn_classify(app: Arc<App>, trigger: TurnClassifyTrigge
                 entry.failures = entry.failures.saturating_add(1);
             }
         }
+    } else if let Ok(mut guard) = app.scan_classify_cooldown.lock() {
+        // Fresh turn-end or manual classify supersedes prior scan failure backoff.
+        guard.remove(&session_id);
     }
 
     if let Some(committed) = outcome {

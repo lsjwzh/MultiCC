@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use super::{now_ms, task_routes::native as task_native, App};
 use crate::ws_chat_native::lifecycle;
 
-const BOARD_CLASSIFY_MAX_TOKENS: u64 = 512;
+const BOARD_CLASSIFY_MAX_TOKENS: u64 = 4096;
 const BOARD_CLASSIFY_MAX_ATTEMPTS: f64 = 2.0;
 const BOARD_CLASSIFY_RECENT_TASKS: usize = 30;
 const NO_REPLY_PLACEHOLDER: &str = "（尚无助手回复，仅根据用户提交的任务信息归类）";

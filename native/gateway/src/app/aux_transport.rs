@@ -238,33 +238,56 @@ fn parse(wire: &str, sse: bool, data: &str) -> Result<String, String> {
         return Err(format!("Aux response {}", text(&v["status"])));
     }
     let blocks = |v: &Value| v.as_array().cloned().unwrap_or_default();
-    Ok(match wire {
-        "messages" => blocks(&v["content"])
-            .iter()
-            .filter(|b| b["type"] == "text")
-            .map(|b| text(&b["text"]))
-            .collect::<Vec<_>>()
-            .join(" "),
-        "responses" => v["output_text"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                blocks(&v["output"])
-                    .iter()
-                    .flat_map(|i| blocks(&i["content"]))
-                    .filter(|b| matches!(b["type"].as_str(), Some("text" | "output_text")))
-                    .map(|b| text(&b["text"]).to_owned())
-                    .collect()
-            }),
+    let out = match wire {
+        "messages" => {
+            let text_out = blocks(&v["content"])
+                .iter()
+                .filter(|b| b["type"] == "text")
+                .map(|b| text(&b["text"]))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if text_out.trim().is_empty() {
+                if v["stop_reason"].as_str() == Some("max_tokens") {
+                    return Err("Aux response truncated at max_tokens before emitting text".into());
+                }
+                return Err("Aux response contained no text output".into());
+            }
+            text_out
+        }
+        "responses" => {
+            let text_out = v["output_text"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    blocks(&v["output"])
+                        .iter()
+                        .flat_map(|i| blocks(&i["content"]))
+                        .filter(|b| matches!(b["type"].as_str(), Some("text" | "output_text")))
+                        .map(|b| text(&b["text"]).to_owned())
+                        .collect()
+                });
+            if text_out.trim().is_empty() {
+                return Err("Aux response contained no text output".into());
+            }
+            text_out
+        }
         _ => {
             let content = &v["choices"][0]["message"]["content"];
-            content
+            let text_out = content
                 .as_str()
                 .map(str::to_owned)
-                .unwrap_or_else(|| blocks(content).iter().map(|b| text(&b["text"])).collect())
+                .unwrap_or_else(|| blocks(content).iter().map(|b| text(&b["text"])).collect());
+            if text_out.trim().is_empty() {
+                if v["choices"][0]["finish_reason"].as_str() == Some("length") {
+                    return Err("Aux response truncated at max_tokens before emitting text".into());
+                }
+                return Err("Aux response contained no text output".into());
+            }
+            text_out
         }
-    })
+    };
+    Ok(out)
 }
 async fn observed_ip(client: &reqwest::Client, url: &str) -> Option<String> {
     let mut response = client
@@ -456,7 +479,7 @@ pub async fn execute_quick_with_meta(
         "systemPrompt": system_prompt,
         "meta": {
             "timeout": clamped_timeout,
-            "maxTokens": max_tokens.clamp(64, 1024),
+            "maxTokens": max_tokens.clamp(64, 4096),
         }
     });
     let prepared = tokio::task::spawn_blocking(move || {
@@ -513,8 +536,29 @@ pub(crate) async fn execute_quick(
 
 #[cfg(test)]
 mod tests {
-    use super::verify_exit;
+    use super::{parse, verify_exit};
     use axum::{http::HeaderMap, routing::get, Router};
+
+    #[test]
+    fn parse_rejects_empty_text_from_thinking_truncation() {
+        let truncated = r#"{"content":[{"type":"thinking","thinking":"long reasoning..."}],"stop_reason":"max_tokens"}"#;
+        let err = parse("messages", false, truncated).unwrap_err();
+        assert!(err.contains("max_tokens"), "unexpected error: {err}");
+
+        let empty_content = r#"{"content":[],"stop_reason":"end_turn"}"#;
+        let err2 = parse("messages", false, empty_content).unwrap_err();
+        assert!(err2.contains("no text"), "unexpected error: {err2}");
+
+        let with_text = r#"{"content":[{"type":"thinking","thinking":"ok"},{"type":"text","text":"{\"goal\":\"x\"}"}],"stop_reason":"end_turn"}"#;
+        assert_eq!(
+            parse("messages", false, with_text).unwrap(),
+            r#"{"goal":"x"}"#
+        );
+
+        let openai_trunc = r#"{"choices":[{"message":{"content":""},"finish_reason":"length"}]}"#;
+        let err3 = parse("chat_completions", false, openai_trunc).unwrap_err();
+        assert!(err3.contains("max_tokens"), "unexpected error: {err3}");
+    }
 
     #[tokio::test]
     async fn restricted_provider_checks_observed_ip_before_use() {

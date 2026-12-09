@@ -3,7 +3,7 @@ use crate::js::JsString;
 
 const TAG_SYSTEM: &str = r#"你是 multicc 的任务归档器。multicc 同时运行多个 AI 会话，你负责把每轮对话归档到「模块-任务」两级任务板上。
 输入包含：现有模块与任务清单、本轮对话（用户消息+助手回复）。
-输出严格 JSON（不要 markdown 围栏、不要任何解释文字）：
+输出严格 JSON（不要展开长篇思考过程，不要 markdown 围栏、不要任何解释文字，直接输出结果）：
 {"tasks":[{"id":"现有任务id或new","title":"任务标题","module":"模块名","areas":["代码路径或功能区域"]}]}
 
 规则：
@@ -15,7 +15,7 @@ const TAG_SYSTEM: &str = r#"你是 multicc 的任务归档器。multicc 同时�
 
 const BACKFILL_SYSTEM: &str = r#"你是 multicc 的任务归档器。multicc 同时运行多个 AI 会话，现在要把一个会话的历史对话批量归档到「模块-任务」两级任务板上。
 输入包含：现有模块与任务清单、该会话的编号轮次列表（每轮=用户消息+助手回复摘要）。
-输出严格 JSON（不要 markdown 围栏、不要任何解释文字）：
+输出严格 JSON（不要展开长篇思考过程，不要 markdown 围栏、不要任何解释文字，直接输出结果）：
 {"tasks":[{"id":"现有任务id或new","title":"任务标题","module":"模块名","areas":["代码路径或功能区域"],"turns":[轮次编号]}]}
 
 规则：
