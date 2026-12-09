@@ -14,8 +14,7 @@
 mod common;
 
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -298,6 +297,8 @@ async fn session_git_options_and_head() {
 mod standalone_auto_commit {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use tokio_tungstenite::{
