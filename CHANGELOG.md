@@ -2,6 +2,18 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.11 - Voice dictation pooling, classification hardening, and gateway turn refactor (2026-12-09)
+
+- Reuse warm voice-dictation WebSocket connections across recordings on Web and Flutter with a prewarmed hot pool and lazy ticket fetch, and flush the audio worklet within 50 ms on stop so the last words are not lost.
+- Auto-refine finished dictation transcripts in the Flutter composer with a debounced call, submitting the refined text and falling back to the raw transcript.
+- Compress dictation audio frames with fast gzip to cut upstream bandwidth.
+- Detach the chrome-proxy-launcher relay and kernel subprocesses from the MultiCC process group on Unix (`setsid`) so service restarts no longer kill the egress of already-launched browsers; re-triggering `egress`/`probe` rebuilds the exit on the original port.
+- Speed up Aux classification (smart routing, turn classify, task board) with tightened single-line-JSON prompts, and treat a `max_tokens` truncation that emits no text as an error instead of an empty result.
+- Preserve the idle state of cancelled scheduled tasks during task-state reconciliation instead of overwriting it from a newer classify letter.
+- Warm the shared TLS root store in the background so the first outbound `wss://` dial does not pay a cold keychain lookup; cache voice-settings dotenv reads by file stamp.
+- Split native chat turn handling into explicit prepare/execute/finalization modules for auditable end-of-turn settlement.
+- Upgrade Android and iOS to **2.50.18 (build 222)**.
+
 ## v2.27.10 - Rust gateway completes Node-host fallback removal (2026-12-08)
 
 - Remove the dead Node-host forwarding branches from the remaining Rust gateway routes — voice, accounts, quotas, provider relay, secrets, subagent defaults, Air, orchestration, sessions, tasks, task shell, push, docs/memory, events, cross-machine dispatch, host ops, plugins, release history, and TUI mirror — and from the AGY and Claude CLI WebSocket relays, so every gateway request is served natively in Rust without the legacy fallback.
