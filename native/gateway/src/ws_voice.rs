@@ -916,7 +916,7 @@ impl EarlyAudioBuffer {
 
 enum EarlyDialOutcome {
     Ready {
-        upstream_ws: WebSocketStream<Box<dyn Io>>,
+        upstream_ws: Box<WebSocketStream<Box<dyn Io>>>,
         early_pcm: Vec<u8>,
         pending_byte: Option<u8>,
         early_stop: bool,
@@ -945,7 +945,7 @@ where
                     Ok(upstream_ws) => {
                         let (early_pcm, pending_byte) = buffer.into_parts();
                         return EarlyDialOutcome::Ready {
-                            upstream_ws,
+                            upstream_ws: Box::new(upstream_ws),
                             early_pcm,
                             pending_byte: if early_stop { None } else { pending_byte },
                             early_stop,
@@ -989,16 +989,15 @@ where
                                         EarlyDialOutcome::ClientClosed
                                     };
                                 }
-                                Some("ping") => {
+                                Some("ping")
                                     if client_ws
                                         .send(Message::Text(
                                             json!({"type": "pong"}).to_string().into(),
                                         ))
                                         .await
-                                        .is_err()
-                                    {
-                                        return EarlyDialOutcome::ClientClosed;
-                                    }
+                                        .is_err() =>
+                                {
+                                    return EarlyDialOutcome::ClientClosed;
                                 }
                                 _ => {}
                             }
@@ -1248,7 +1247,7 @@ where
                 early_pcm,
                 pending_byte,
                 early_stop,
-            } => (upstream_ws, early_pcm, pending_byte, early_stop),
+            } => (*upstream_ws, early_pcm, pending_byte, early_stop),
             EarlyDialOutcome::TurnEndedKeepAlive => return true,
             EarlyDialOutcome::ClientClosed => return false,
         };
@@ -1599,7 +1598,7 @@ where
                 early_pcm,
                 pending_byte,
                 early_stop,
-            } => (upstream_ws, early_pcm, pending_byte, early_stop),
+            } => (*upstream_ws, early_pcm, pending_byte, early_stop),
             EarlyDialOutcome::TurnEndedKeepAlive => return true,
             EarlyDialOutcome::ClientClosed => return false,
         };
@@ -1900,7 +1899,7 @@ where
                 early_pcm,
                 pending_byte,
                 early_stop,
-            } => (upstream_ws, early_pcm, pending_byte, early_stop),
+            } => (*upstream_ws, early_pcm, pending_byte, early_stop),
             EarlyDialOutcome::TurnEndedKeepAlive => return true,
             EarlyDialOutcome::ClientClosed => return false,
         };
