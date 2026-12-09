@@ -103,7 +103,7 @@ pub(super) fn classify_replay_fence(has_tools: bool, has_content: bool) -> &'sta
 /// Maps the settled `(phase, has_open_question)` pair to `(classifyState, runState)`
 /// written into `taskState` and synced to `task_board`.
 pub(super) fn classify_and_run_state(
-    phase: &'static str,
+    phase: &str,
     has_open_question: bool,
 ) -> (&'static str, &'static str) {
     let classify_state = if has_open_question || phase == "waiting" {
@@ -876,6 +876,10 @@ async fn persist_task_state_and_board(
     let session_id = id.to_owned();
     let turn_id_owned = turn_id.to_owned();
     let task_opt = turn.task.clone();
+    let cancel_reason = match turn.cancel_source {
+        Some("shutdown") => "server_restart",
+        _ => "user_cancelled",
+    };
     let persisted_error = api_error.clone();
     let auto_route = (phase == "succeeded")
         .then(|| provider::remembered_route(&state.stored.record, &turn.route))
@@ -919,7 +923,7 @@ async fn persist_task_state_and_board(
                 quota_guard::set(&mut state, "lastTurnEndedAt", V::Number(now_end));
                 if phase == "released" {
                     quota_guard::set(&mut state, "cancelledAt", V::Number(now_end));
-                    quota_guard::set(&mut state, "cancelReason", V::from("user_cancelled"));
+                    quota_guard::set(&mut state, "cancelReason", V::from(cancel_reason));
                 } else {
                     quota_guard::set(&mut state, "cancelledAt", V::Null);
                     quota_guard::set(&mut state, "cancelReason", V::Null);

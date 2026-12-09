@@ -1353,12 +1353,14 @@ impl Delivery {
         awaiting: Option<&str>,
         outcome: Value,
     ) -> Result<(), String> {
+        let classify_state =
+            super::turn_finalization::classify_and_run_state(phase, awaiting.is_some()).0;
         let result = response(self.change("scheduleCompleteAtomicExperimental", json!({
             "expectedTaskIdJson":json!(self.task).to_string(),
             "expectedDeliveryId":self.entry,"expectedAttempt":self.attempt,
             "dispatchOutcome":outcome,
             "reasonJson":json!(phase).to_string(),"awaitingRequestIdJson":json!(awaiting).to_string(),
-            "classifyStateJson":json!(if awaiting.is_some() { "W" } else if phase == "failed" { "E" } else { "D" }).to_string()
+            "classifyStateJson":json!(classify_state).to_string()
         })).await?)?;
         if result["ok"] != true {
             return Err(required(&result, "code")?.into());

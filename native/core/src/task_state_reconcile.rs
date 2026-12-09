@@ -97,10 +97,17 @@ fn apply_classify_override(state: &mut Map<String, Value>, letter: &'static str,
     if at > 0.0 {
         state.insert("classifyUpdatedAt".into(), json!(at));
     }
-    state.insert(
-        "runState".into(),
-        Value::String(letter_to_run_state(letter).into()),
-    );
+    let cancelled_e = letter == "E"
+        && state
+            .get("cancelledAt")
+            .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
+        && state.get("apiError").is_none_or(Value::is_null);
+    let next_run_state = if cancelled_e {
+        "idle"
+    } else {
+        letter_to_run_state(letter)
+    };
+    state.insert("runState".into(), Value::String(next_run_state.into()));
     if letter != "E" {
         state.insert("apiError".into(), Value::Null);
         state.insert("cancelledAt".into(), Value::Null);
@@ -731,5 +738,36 @@ mod tests {
         assert_eq!(from_wc["classifyState"], "W");
         assert_eq!(from_wc["runState"], "waiting");
         assert_eq!(from_wc["goalState"], "interact");
+    }
+
+    #[test]
+    fn newer_schedule_classify_e_preserves_cancelled_idle_state() {
+        let persisted = json!({
+            "goal": "对比阿里云与腾讯云ECS/EIP方案并选定购买方案",
+            "classifyState": "E",
+            "runState": "idle",
+            "classifyUpdatedAt": 1000,
+            "endedAt": 1000,
+            "cancelledAt": 1000,
+            "cancelReason": "server_restart",
+            "apiError": null,
+        });
+        let sched = schedule(
+            Some("idle"),
+            Some("E"),
+            Some(1500.0),
+            None,
+            Some(1500.0),
+            false,
+        );
+        let out = reconcile_task_state(Some(&persisted), Some(&sched), None, false, None);
+        assert_eq!(out["classifyState"], "E");
+        assert_eq!(out["runState"], "idle");
+        assert_eq!(out["cancelledAt"], 1000);
+        assert_eq!(out["cancelReason"], "server_restart");
+        assert_eq!(
+            reconciled_run_state_fact(&out, Some("idle")),
+            (Some("idle".into()), Some(1500.0))
+        );
     }
 }
