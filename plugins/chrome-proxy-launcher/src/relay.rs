@@ -6,10 +6,11 @@
 //! 去连真正的上游 —— http 上游附 Proxy-Authorization: Basic，socks5 上游做
 //! RFC 1929 用户名密码认证 —— 凭据永远不经过 Chrome，出口仍然强制。
 //!
-//! 生命周期：launch 用 `chrome-proxy-launcher relay` 拉起本进程后父进程随即
-//! 退出，中继可独立存活，但不是系统托管服务；就绪后把 {pid, port} 写进
-//! run/<id>.relay.json 供 launch 对账、stop 收割。兜底：连续 30 分钟没有
-//! 任何流量且对应浏览器不在运行才退出，避免浏览器空闲后失去出口。
+//! 生命周期：launch 用 `chrome-proxy-launcher relay` 拉起本进程（Unix 下经
+//! setsid 脱离调用方进程组），父进程随即退出，宿主（MultiCC / launchd）重启
+//! 不会误杀中继；就绪后把 {pid, port} 写进 run/<id>.relay.json 供 launch
+//! 对账、stop 收割。兜底：连续 30 分钟没有任何流量且对应浏览器不在运行才退出，
+//! 避免浏览器空闲后失去出口。
 
 use crate::proxy::{basic_authorization, connect_tcp};
 use crate::store::{self, ProxyConfig};
@@ -294,11 +295,15 @@ fn should_exit_idle(now: u64, last_active: u64, browser_alive: bool) -> bool {
 }
 
 /// relay 子命令入口：常驻直到空闲自杀，正常情况下不会返回。
-pub fn run(id: &str, route: &Route) -> Result<(), String> {
+pub fn run(id: &str, route: &Route, preferred_port: Option<u16>) -> Result<(), String> {
     if route.upstream.scheme == "https" {
         return Err("https 上游暂不支持账密中继（请用 http 或 socks5 代理）".into());
     }
-    let listener = TcpListener::bind(("127.0.0.1", 0))
+    let listener = preferred_port
+        .filter(|&p| p > 0)
+        .and_then(|port| TcpListener::bind(("127.0.0.1", port)).ok())
+        .map(Ok)
+        .unwrap_or_else(|| TcpListener::bind(("127.0.0.1", 0)))
         .map_err(|err| format!("中继监听失败：{err}"))?;
     let port = listener
         .local_addr()

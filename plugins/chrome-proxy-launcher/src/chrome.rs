@@ -309,13 +309,40 @@ fn seed_language_prefs(data_dir: &std::path::Path, accept: &str) {
     let _ = std::fs::write(&prefs, seeded.to_string());
 }
 
+/// 让独立存活的辅助进程（本地中继 / meow 内核）进入新会话与独立进程组，
+/// 避免 MultiCC 重启（例如 macOS launchd 清理旧作业进程组）时误杀正在为已启动
+/// 浏览器服务的出口进程。
+pub fn detach_session(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = command;
+    }
+}
+
 /// 拉起带凭据代理的本地中继并等它就绪，返回本地端口。
-/// 中继使用独立子进程；不是系统托管服务，进程组或服务整体停止仍可能终止它。
+/// Unix 下通过 setsid 脱离调用方进程组，避免宿主重启时误杀在用的浏览器出口。
 pub fn spawn_relay(
     id: &str,
     upstream: &crate::store::ProxyConfig,
     hop: Option<crate::store::ProxyConfig>,
 ) -> Result<u16, String> {
+    let preferred_port = if store::read_pid(id).is_some_and(pid_alive) {
+        store::read_relay(id).map(|(_, port)| port)
+    } else {
+        None
+    };
     // 上次 launch 残留的中继先收掉，避免旧凭据/旧端口混进本次会话。
     if let Some((pid, _)) = store::read_relay(id) {
         if pid_alive(pid) {
@@ -324,14 +351,20 @@ pub fn spawn_relay(
         store::clear_relay(id);
     }
     let exe = std::env::current_exe().map_err(|err| format!("定位插件二进制失败：{err}"))?;
-    let mut child = Command::new(&exe)
+    let mut command = Command::new(&exe);
+    command
         .arg("relay")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    detach_session(&mut command);
+    let mut child = command
         .spawn()
         .map_err(|err| format!("启动本地中继失败：{err}"))?;
-    let input = serde_json::json!({ "id": id, "proxy": upstream, "hop": hop });
+    let mut input = serde_json::json!({ "id": id, "proxy": upstream, "hop": hop });
+    if let Some(port) = preferred_port {
+        input["port"] = serde_json::json!(port);
+    }
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input.to_string().as_bytes());
     } // stdin 随 drop 关闭，中继读完后进入服务循环
@@ -711,5 +744,24 @@ mod tests {
         assert!(args.iter().any(|a| a == "--proxy-server=http://127.0.0.1:41000"));
         // 目标 DNS 交给中继/上游，Chrome 本地只允许解析代理地址。
         assert!(args.iter().any(|a| a == "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detach_session_moves_child_into_its_own_process_group() {
+        let parent_pgid = unsafe { libc::getpgrp() };
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        detach_session(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let child_pgid = unsafe { libc::getpgid(pid) };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(child_pgid, pid);
+        assert_ne!(child_pgid, parent_pgid);
     }
 }
