@@ -323,6 +323,7 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         None
     };
     if !options.ephemeral_loopback {
+        crate::ws_tls::warmup();
         crate::app::cli_tools_native::start_update_watch(Arc::clone(&app), app.cli_tools.clone());
         let app_agent = Arc::clone(&app);
         tokio::spawn(async move {

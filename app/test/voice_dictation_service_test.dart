@@ -49,9 +49,13 @@ class _FakeSink implements WebSocketSink {
 
 class _FakeChannel extends StreamChannelMixin<dynamic>
     implements WebSocketChannel {
-  _FakeChannel({void Function(dynamic data)? onClientSend})
-    : incoming = StreamController<dynamic>.broadcast(),
-      sent = <dynamic>[] {
+  _FakeChannel({
+    void Function(dynamic data)? onClientSend,
+    bool singleSubscription = false,
+  }) : incoming = singleSubscription
+           ? StreamController<dynamic>()
+           : StreamController<dynamic>.broadcast(),
+       sent = <dynamic>[] {
     fakeSink = _FakeSink(
       sent,
       onAdd: onClientSend,
@@ -255,16 +259,17 @@ void main() {
         // Still waiting for ready -> audio still buffered, not yet sent.
         expect(channels.first.sentAudioChunks, isEmpty);
 
-        // Server sends ready -> pre-buffered chunks flush in order.
+        // Server sends ready -> pre-buffered chunks coalesce into 1 frame (<= 6400B).
         channels.first.sendJson({'type': 'ready', 'sampleRate': 16000});
         await Future<void>.delayed(Duration.zero);
-        expect(channels.first.sentAudioChunks, [c1, c2]);
+        final expectedMerged = _pcmFromSamples([10, 20, 30, 40, 50, 60, 70, 80]);
+        expect(channels.first.sentAudioChunks, [expectedMerged]);
 
         // Live chunks go straight through.
         final c3 = _pcmFromSamples([90, 100]);
         mic.emitPcm(c3);
         await Future<void>.delayed(Duration.zero);
-        expect(channels.first.sentAudioChunks, [c1, c2, c3]);
+        expect(channels.first.sentAudioChunks, [expectedMerged, c3]);
       },
     );
 
@@ -499,6 +504,7 @@ void main() {
         final service = VoiceDictationService(
           settings: settings,
           idleKeepAlive: const Duration(milliseconds: 80),
+          cancelDrainTimeout: const Duration(milliseconds: 50),
           finalGrace: const Duration(milliseconds: 500),
           pollInterval: const Duration(milliseconds: 10),
           httpClient: MockClient((req) async {
@@ -579,9 +585,16 @@ void main() {
         expect(channels.length, 3);
         expect(channels[1].fakeSink.closed, isTrue);
 
-        // cancel() closes WS #3 immediately.
+        // cancel() sends {"type":"cancel"} and drains; without server done it closes after cancelDrainTimeout.
         service.cancel();
         expect(service.hasWarmChannel, isFalse);
+        expect(service.hasDrainingChannel, isTrue);
+        expect(
+          channels[2].sentControlMessages.last['type'],
+          'cancel',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+        expect(service.hasDrainingChannel, isFalse);
         expect(channels[2].fakeSink.closed, isTrue);
       },
     );
@@ -946,5 +959,488 @@ void main() {
       expect(result.refined, isEmpty);
       expect(result.text, '原话直出');
     });
+  });
+
+  group('VoiceDictationService shared pool, prewarm, cancel/commit draining & chunking', () {
+    tearDown(VoiceDictationService.resetSharedResources);
+
+    test(
+      'reuses process-level warm WS across service instances (session switch) on single-subscription stream',
+      () async {
+        final settings = await _setupSettings();
+        var ticketCalls = 0;
+        final channels = <_FakeChannel>[];
+
+        http.Client buildHttp() => MockClient((req) async {
+          if (req.url.path == '/api/auth/ws-ticket') {
+            ticketCalls++;
+            return http.Response(
+              '{"ticket":"t$ticketCalls","path":"/ws/voice"}',
+              200,
+            );
+          }
+          return http.Response('{}', 200);
+        });
+
+        WebSocketChannel buildChannel(Uri _) {
+          late final _FakeChannel ch;
+          ch = _FakeChannel(
+            singleSubscription: true,
+            onClientSend: (data) {
+              if (data is! String) return;
+              final msg = jsonDecode(data) as Map;
+              if (msg['type'] == 'start') {
+                Future<void>.microtask(
+                  () => ch.sendJson({'type': 'ready', 'sampleRate': 16000}),
+                );
+              } else if (msg['type'] == 'stop') {
+                Future<void>.microtask(
+                  () => ch.sendJson({'type': 'done', 'text': '跨实例复用'}),
+                );
+              }
+            },
+          );
+          channels.add(ch);
+          return ch;
+        }
+
+        final mic1 = _FakeMicHarness();
+        final svc1 = VoiceDictationService(
+          settings: settings,
+          httpClient: buildHttp(),
+          channelFactory: buildChannel,
+          micOpener: mic1.open,
+          finalGrace: const Duration(milliseconds: 300),
+          pollInterval: const Duration(milliseconds: 10),
+          useSharedPool: true,
+        );
+
+        expect(await svc1.start(), isTrue);
+        await Future<void>.delayed(Duration.zero);
+        final r1 = await svc1.commit();
+        expect(r1.text, '跨实例复用');
+        expect(ticketCalls, 1);
+        expect(channels, hasLength(1));
+        expect(VoiceDictationService.hasSharedWarmChannel(settings), isTrue);
+
+        // Simulate switching chat session: svc1 is disposed, shared pool keeps WS alive!
+        svc1.dispose();
+        expect(channels.first.fakeSink.closed, isFalse);
+        expect(VoiceDictationService.hasSharedWarmChannel(settings), isTrue);
+
+        final mic2 = _FakeMicHarness();
+        final svc2 = VoiceDictationService(
+          settings: settings,
+          httpClient: buildHttp(),
+          channelFactory: buildChannel,
+          micOpener: mic2.open,
+          finalGrace: const Duration(milliseconds: 300),
+          pollInterval: const Duration(milliseconds: 10),
+          useSharedPool: true,
+        );
+        addTearDown(svc2.dispose);
+
+        expect(await svc2.start(), isTrue);
+        await Future<void>.delayed(Duration.zero);
+        final r2 = await svc2.commit();
+        expect(r2.text, '跨实例复用');
+        expect(ticketCalls, 1);
+        expect(channels, hasLength(1));
+        expect(
+          channels.first.sentControlMessages
+              .where((m) => m['type'] == 'start')
+              .length,
+          2,
+        );
+      },
+    );
+
+    test(
+      'prewarm() opens one idle WS in background (deduped) and first start() reuses it with 0 extra tickets',
+      () async {
+        final settings = await _setupSettings();
+        var ticketCalls = 0;
+        final channels = <_FakeChannel>[];
+
+        final ticketClient = WsTicketClient(
+          httpClient: MockClient((req) async {
+            ticketCalls++;
+            await Future<void>.delayed(const Duration(milliseconds: 15));
+            return http.Response(
+              '{"ticket":"pw$ticketCalls","path":"/ws/voice"}',
+              200,
+            );
+          }),
+        );
+
+        WebSocketChannel buildChannel(Uri _) {
+          late final _FakeChannel ch;
+          ch = _FakeChannel(
+            singleSubscription: true,
+            onClientSend: (data) {
+              if (data is! String) return;
+              final msg = jsonDecode(data) as Map;
+              if (msg['type'] == 'start') {
+                Future<void>.microtask(
+                  () => ch.sendJson({'type': 'ready', 'sampleRate': 16000}),
+                );
+              } else if (msg['type'] == 'stop') {
+                Future<void>.microtask(
+                  () => ch.sendJson({'type': 'done', 'text': '秒开听写'}),
+                );
+              }
+            },
+          );
+          channels.add(ch);
+          return ch;
+        }
+
+        // Concurrent prewarm calls deduplicate to a single ticket + single WS.
+        await Future.wait([
+          VoiceDictationService.prewarm(
+            settings,
+            wsTicketClient: ticketClient,
+            channelFactory: buildChannel,
+          ),
+          VoiceDictationService.prewarm(
+            settings,
+            wsTicketClient: ticketClient,
+            channelFactory: buildChannel,
+          ),
+        ]);
+        expect(ticketCalls, 1);
+        expect(channels, hasLength(1));
+        expect(VoiceDictationService.hasSharedWarmChannel(settings), isTrue);
+
+        // First dictation turn directly reuses the prewarmed WS!
+        final mic = _FakeMicHarness();
+        final service = VoiceDictationService(
+          settings: settings,
+          wsTicketClient: ticketClient,
+          channelFactory: buildChannel,
+          micOpener: mic.open,
+          finalGrace: const Duration(milliseconds: 300),
+          pollInterval: const Duration(milliseconds: 10),
+          useSharedPool: true,
+        );
+        addTearDown(service.dispose);
+
+        expect(await service.start(), isTrue);
+        await Future<void>.delayed(Duration.zero);
+        final res = await service.commit();
+        expect(res.text, '秒开听写');
+        expect(ticketCalls, 1);
+        expect(channels, hasLength(1));
+      },
+    );
+
+    test(
+      'cancel() sends cancel, keeps socket out of warm pool while draining, and returns to pool after done',
+      () async {
+        final settings = await _setupSettings();
+        var ticketCalls = 0;
+        final mic = _FakeMicHarness();
+        final channels = <_FakeChannel>[];
+
+        final service = VoiceDictationService(
+          settings: settings,
+          cancelDrainTimeout: const Duration(milliseconds: 200),
+          finalGrace: const Duration(milliseconds: 300),
+          pollInterval: const Duration(milliseconds: 10),
+          httpClient: MockClient((req) async {
+            ticketCalls++;
+            return http.Response(
+              '{"ticket":"t$ticketCalls","path":"/ws/voice"}',
+              200,
+            );
+          }),
+          channelFactory: (_) {
+            late final _FakeChannel ch;
+            ch = _FakeChannel(
+              singleSubscription: true,
+              onClientSend: (data) {
+                if (data is! String) return;
+                final msg = jsonDecode(data) as Map;
+                if (msg['type'] == 'start') {
+                  Future<void>.microtask(
+                    () => ch.sendJson({'type': 'ready', 'sampleRate': 16000}),
+                  );
+                } else if (msg['type'] == 'stop') {
+                  Future<void>.microtask(
+                    () => ch.sendJson({'type': 'done', 'text': '取消后再说'}),
+                  );
+                }
+              },
+            );
+            channels.add(ch);
+            return ch;
+          },
+          micOpener: mic.open,
+        );
+        addTearDown(service.dispose);
+
+        expect(await service.start(), isTrue);
+        await Future<void>.delayed(Duration.zero);
+        expect(ticketCalls, 1);
+        expect(channels, hasLength(1));
+
+        // Cancel sends {"type":"cancel"} and enters draining (NOT yet reusable).
+        service.cancel();
+        expect(service.state, VoiceDictationState.idle);
+        expect(service.hasWarmChannel, isFalse);
+        expect(service.hasDrainingChannel, isTrue);
+        expect(channels.first.fakeSink.closed, isFalse);
+        expect(channels.first.sentControlMessages.last['type'], 'cancel');
+
+        // Server replies done -> socket cleanly returns to warm pool!
+        channels.first.sendJson({
+          'type': 'done',
+          'text': '',
+          'cancelled': true,
+        });
+        await Future<void>.delayed(Duration.zero);
+        expect(service.hasDrainingChannel, isFalse);
+        expect(service.hasWarmChannel, isTrue);
+        expect(channels.first.fakeSink.closed, isFalse);
+
+        // Next turn reuses the cancelled socket with 0 extra tickets!
+        expect(await service.start(), isTrue);
+        await Future<void>.delayed(Duration.zero);
+        final result = await service.commit();
+        expect(result.text, '取消后再说');
+        expect(ticketCalls, 1);
+        expect(channels, hasLength(1));
+      },
+    );
+
+    test(
+      'commit() does not return socket to warm pool before server done (prevents start/done race)',
+      () async {
+        final settings = await _setupSettings();
+        var ticketCalls = 0;
+        final mic = _FakeMicHarness();
+        final channels = <_FakeChannel>[];
+
+        final service = VoiceDictationService(
+          settings: settings,
+          autoRefine: false,
+          cancelDrainTimeout: const Duration(milliseconds: 200),
+          finalGrace: const Duration(milliseconds: 300),
+          pollInterval: const Duration(milliseconds: 10),
+          httpClient: MockClient((req) async {
+            ticketCalls++;
+            return http.Response(
+              '{"ticket":"t$ticketCalls","path":"/ws/voice"}',
+              200,
+            );
+          }),
+          channelFactory: (_) {
+            final idx = channels.length;
+            late final _FakeChannel ch;
+            ch = _FakeChannel(
+              singleSubscription: true,
+              onClientSend: (data) {
+                if (data is! String) return;
+                final msg = jsonDecode(data) as Map;
+                if (msg['type'] == 'start') {
+                  Future<void>.microtask(
+                    () => ch.sendJson({'type': 'ready', 'sampleRate': 16000}),
+                  );
+                } else if (msg['type'] == 'stop') {
+                  if (idx == 0) {
+                    // Turn 1 sends final ONLY (no done yet!) -> triggers early exit.
+                    Future<void>.microtask(
+                      () => ch.sendJson({'type': 'final', 'text': '第一句'}),
+                    );
+                  } else {
+                    Future<void>.microtask(
+                      () => ch.sendJson({'type': 'done', 'text': '第二句'}),
+                    );
+                  }
+                }
+              },
+            );
+            channels.add(ch);
+            return ch;
+          },
+          micOpener: mic.open,
+        );
+        addTearDown(service.dispose);
+
+        expect(await service.start(), isTrue);
+        await Future<void>.delayed(Duration.zero);
+        final r1 = await service.commit();
+        expect(r1.text, '第一句');
+        // Dirty socket (still awaiting done) must be draining, NOT in warm pool!
+        expect(service.hasWarmChannel, isFalse);
+        expect(service.hasDrainingChannel, isTrue);
+
+        // Starting Turn 2 immediately MUST open a fresh WS instead of grabbing dirty WS #1.
+        expect(await service.start(), isTrue);
+        await Future<void>.delayed(Duration.zero);
+        expect(ticketCalls, 2);
+        expect(channels, hasLength(2));
+
+        // Delayed done arrives on WS #1 -> finishes draining into idle pool without disturbing Turn 2.
+        channels[0].sendJson({'type': 'done', 'text': '第一句'});
+        await Future<void>.delayed(Duration.zero);
+        expect(service.hasDrainingChannel, isFalse);
+
+        final r2 = await service.commit();
+        expect(r2.text, '第二句');
+        expect(service.hasWarmChannel, isTrue);
+      },
+    );
+
+    test(
+      'coalesces fragmented pre-buffer and flushes in 200ms chunks (6400B @ 16kHz, 9600B @ 24kHz)',
+      () async {
+        final settings = await _setupSettings();
+
+        // Case 1: 16kHz -> 20 x 1000B fragments = 20,000B -> [6400, 6400, 6400, 800].
+        final mic16 = _FakeMicHarness();
+        final channels16 = <_FakeChannel>[];
+        final svc16 = VoiceDictationService(
+          settings: settings,
+          httpClient: MockClient(
+            (_) async =>
+                http.Response('{"ticket":"t1","path":"/ws/voice"}', 200),
+          ),
+          channelFactory: (_) {
+            final ch = _FakeChannel();
+            channels16.add(ch);
+            return ch;
+          },
+          micOpener: mic16.open,
+        );
+        addTearDown(svc16.dispose);
+
+        expect(await svc16.start(), isTrue);
+        for (var i = 0; i < 20; i++) {
+          mic16.emitPcm(Uint8List(1000)..fillRange(0, 1000, i + 1));
+        }
+        await Future<void>.delayed(Duration.zero);
+        expect(channels16.first.sentAudioChunks, isEmpty);
+
+        channels16.first.sendJson({'type': 'ready', 'sampleRate': 16000});
+        await Future<void>.delayed(Duration.zero);
+
+        final sent16 = channels16.first.sentAudioChunks;
+        expect(sent16.map((c) => c.length).toList(), [6400, 6400, 6400, 800]);
+        // Verify exact byte-for-byte continuity across coalesced boundaries.
+        final reassembled = <int>[for (final c in sent16) ...c];
+        expect(reassembled.length, 20000);
+        for (var i = 0; i < 20; i++) {
+          expect(reassembled[i * 1000], i + 1);
+          expect(reassembled[i * 1000 + 999], i + 1);
+        }
+
+        // Case 2: 24kHz -> 16,000B @ 16kHz resampled to 24,000B @ 24kHz -> [9600, 9600, 4800].
+        final mic24 = _FakeMicHarness();
+        final channels24 = <_FakeChannel>[];
+        final svc24 = VoiceDictationService(
+          settings: settings,
+          httpClient: MockClient(
+            (_) async =>
+                http.Response('{"ticket":"t2","path":"/ws/voice"}', 200),
+          ),
+          channelFactory: (_) {
+            final ch = _FakeChannel();
+            channels24.add(ch);
+            return ch;
+          },
+          micOpener: mic24.open,
+        );
+        addTearDown(svc24.dispose);
+
+        expect(await svc24.start(), isTrue);
+        for (var i = 0; i < 16; i++) {
+          mic24.emitPcm(_pcmFromSamples(List<int>.filled(500, 777)));
+        }
+        await Future<void>.delayed(Duration.zero);
+        channels24.first.sendJson({'type': 'ready', 'sampleRate': 24000});
+        await Future<void>.delayed(Duration.zero);
+
+        final sent24 = channels24.first.sentAudioChunks;
+        expect(sent24.map((c) => c.length).toList(), [9600, 9600, 4800]);
+      },
+    );
+
+    test(
+      'live coalescing merges tiny live chunks and flushes tail before stop on commit()',
+      () async {
+        final settings = await _setupSettings();
+        final mic = _FakeMicHarness();
+        final channels = <_FakeChannel>[];
+
+        final service = VoiceDictationService(
+          settings: settings,
+          autoRefine: false,
+          minLiveChunkBytes: 16,
+          liveFlushInterval: const Duration(milliseconds: 40),
+          finalGrace: const Duration(milliseconds: 300),
+          pollInterval: const Duration(milliseconds: 10),
+          httpClient: MockClient(
+            (_) async =>
+                http.Response('{"ticket":"t1","path":"/ws/voice"}', 200),
+          ),
+          channelFactory: (_) {
+            late final _FakeChannel ch;
+            ch = _FakeChannel(
+              onClientSend: (data) {
+                if (data is! String) return;
+                final msg = jsonDecode(data) as Map;
+                if (msg['type'] == 'start') {
+                  Future<void>.microtask(
+                    () => ch.sendJson({'type': 'ready', 'sampleRate': 16000}),
+                  );
+                } else if (msg['type'] == 'stop') {
+                  Future<void>.microtask(
+                    () => ch.sendJson({'type': 'done', 'text': '尾音完整'}),
+                  );
+                }
+              },
+            );
+            channels.add(ch);
+            return ch;
+          },
+          micOpener: mic.open,
+        );
+        addTearDown(service.dispose);
+
+        expect(await service.start(), isTrue);
+        await Future<void>.delayed(Duration.zero);
+
+        // Two 8B chunks hit the 16B threshold and coalesce into 1 frame.
+        mic.emitPcm(_pcmFromSamples([1, 2, 3, 4]));
+        await Future<void>.delayed(Duration.zero);
+        expect(channels.first.sentAudioChunks, isEmpty);
+
+        mic.emitPcm(_pcmFromSamples([5, 6, 7, 8]));
+        await Future<void>.delayed(Duration.zero);
+        expect(channels.first.sentAudioChunks, [
+          _pcmFromSamples([1, 2, 3, 4, 5, 6, 7, 8]),
+        ]);
+
+        // A small 6B tail chunk must be flushed by commit() BEFORE {"type":"stop"}.
+        final tail = _pcmFromSamples([9, 10, 11]);
+        mic.emitPcm(tail);
+        await Future<void>.delayed(Duration.zero);
+        expect(channels.first.sentAudioChunks, hasLength(1));
+
+        final res = await service.commit();
+        expect(res.text, '尾音完整');
+        expect(channels.first.sentAudioChunks, hasLength(2));
+        expect(channels.first.sentAudioChunks.last, tail);
+
+        // Strict wire ordering: tail audio frame precedes stop control frame.
+        final sent = channels.first.sent;
+        final lastAudioIdx = sent.lastIndexWhere((e) => e is Uint8List);
+        final stopIdx = sent.indexWhere(
+          (e) => e is String && jsonDecode(e)['type'] == 'stop',
+        );
+        expect(stopIdx, greaterThan(lastAudioIdx));
+      },
+    );
   });
 }

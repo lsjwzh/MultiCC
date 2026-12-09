@@ -15,7 +15,7 @@ use std::io::Write;
 use std::os::raw::{c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use serde_json::{json, Value};
@@ -330,6 +330,9 @@ pub struct LocalAsrEngine {
     api: OnceLock<Result<SherpaApi, String>>,
     recognizer: Mutex<Option<LoadedRecognizer>>,
     last_error: Mutex<Option<String>>,
+    /// Cached `find_library_path()` lookup result to avoid walking candidate
+    /// directories and running `fs::canonicalize` on every voice turn `start`.
+    lib_path_cache: RwLock<Option<Option<PathBuf>>>,
 }
 
 impl LocalAsrEngine {
@@ -340,6 +343,15 @@ impl LocalAsrEngine {
             api: OnceLock::new(),
             recognizer: Mutex::new(None),
             last_error: Mutex::new(None),
+            lib_path_cache: RwLock::new(None),
+        }
+    }
+
+    /// Clear cached native library path discovery (called after model/runtime
+    /// install or settings changes so newly installed libraries are picked up).
+    pub fn invalidate_library_cache(&self) {
+        if let Ok(mut guard) = self.lib_path_cache.write() {
+            *guard = None;
         }
     }
 
@@ -381,6 +393,19 @@ impl LocalAsrEngine {
     }
 
     pub fn find_library_path(&self) -> Option<PathBuf> {
+        if let Ok(guard) = self.lib_path_cache.read() {
+            if let Some(cached) = guard.as_ref() {
+                return cached.clone();
+            }
+        }
+        let found = self.scan_library_path();
+        if let Ok(mut guard) = self.lib_path_cache.write() {
+            *guard = Some(found.clone());
+        }
+        found
+    }
+
+    fn scan_library_path(&self) -> Option<PathBuf> {
         let lib_name = sherpa_lib_filename()?;
         for dir in self.candidate_lib_dirs() {
             let candidate = dir.join(lib_name);
@@ -666,6 +691,29 @@ impl LocalAsrEngine {
         settings: &VoiceSettingsStore,
         asr_installer: &AsrInstaller,
     ) -> Result<LocalTranscribeResult, String> {
+        self.transcribe_pcm16_blocking_inner(pcm16, sample_rate, settings, asr_installer, false)
+    }
+
+    /// Transcribe PCM16 audio that has already passed `trim_pcm16_silence_with_stats`,
+    /// avoiding a redundant second energy scan on the hot WebSocket partial path.
+    pub fn transcribe_pcm16_trimmed_blocking(
+        &self,
+        pcm16: &[u8],
+        sample_rate: u32,
+        settings: &VoiceSettingsStore,
+        asr_installer: &AsrInstaller,
+    ) -> Result<LocalTranscribeResult, String> {
+        self.transcribe_pcm16_blocking_inner(pcm16, sample_rate, settings, asr_installer, true)
+    }
+
+    fn transcribe_pcm16_blocking_inner(
+        &self,
+        pcm16: &[u8],
+        sample_rate: u32,
+        settings: &VoiceSettingsStore,
+        asr_installer: &AsrInstaller,
+        skip_trim: bool,
+    ) -> Result<LocalTranscribeResult, String> {
         let t0 = Instant::now();
         if self.is_disabled(settings) {
             return Err("本地离线 ASR 已禁用（ASR_LOCAL=off）".to_string());
@@ -682,7 +730,7 @@ impl LocalAsrEngine {
         let language = self.effective_language(settings);
         let num_threads = self.effective_num_threads(settings);
 
-        self.transcribe_pcm16_with_paths(
+        self.transcribe_pcm16_with_paths_inner(
             pcm16,
             sample_rate,
             &model_path,
@@ -690,6 +738,7 @@ impl LocalAsrEngine {
             &language,
             num_threads,
             t0,
+            skip_trim,
         )
     }
 
@@ -704,12 +753,40 @@ impl LocalAsrEngine {
         num_threads: i32,
         t0: Instant,
     ) -> Result<LocalTranscribeResult, String> {
+        self.transcribe_pcm16_with_paths_inner(
+            pcm16,
+            sample_rate,
+            model_path,
+            tokens_path,
+            language,
+            num_threads,
+            t0,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transcribe_pcm16_with_paths_inner(
+        &self,
+        pcm16: &[u8],
+        sample_rate: u32,
+        model_path: &Path,
+        tokens_path: &Path,
+        language: &str,
+        num_threads: i32,
+        t0: Instant,
+        skip_trim: bool,
+    ) -> Result<LocalTranscribeResult, String> {
         let rate = if sample_rate == 0 {
             LOCAL_ASR_SAMPLE_RATE
         } else {
             sample_rate
         };
-        let trimmed = trim_pcm16_silence(pcm16, rate);
+        let trimmed = if skip_trim {
+            pcm16
+        } else {
+            trim_pcm16_silence(pcm16, rate)
+        };
         let samples = pcm16_le_to_f32(trimmed);
         let audio_sec = samples.len() as f64 / rate as f64;
         if samples.is_empty() {
@@ -1473,5 +1550,78 @@ mod tests {
             )
             .expect("SenseVoice decodes voiced audio cleanly");
         assert!(res.audio_sec > 0.49 && res.audio_sec < 0.51);
+    }
+
+    #[test]
+    fn find_library_path_caches_and_invalidates_after_install() {
+        let Some(lib_name) = sherpa_lib_filename() else {
+            return;
+        };
+        let tmp = std::env::temp_dir().join(format!(
+            "multicc-local-asr-libcache-test-{}-{}",
+            std::process::id(),
+            crate::app::now_ms()
+        ));
+        let lib_dir = tmp.join(".multicc").join("asr-models").join("lib");
+        let _ = std::fs::create_dir_all(&lib_dir);
+
+        let engine = LocalAsrEngine::new(&tmp, &tmp);
+        // Prime cache (may be None or a system path if installed on the host).
+        let first = engine.find_library_path();
+        assert_eq!(engine.find_library_path(), first);
+
+        // Place a dummy library in the highest-priority home candidate only if
+        // `first` was None (otherwise verify cache returns cached value until invalidated).
+        let candidate = lib_dir.join(lib_name);
+        if first.is_none() {
+            std::fs::write(&candidate, b"dummy").unwrap();
+            // Cached None is still returned before invalidation.
+            assert_eq!(engine.find_library_path(), None);
+            // After invalidation, the newly placed library is discovered and cached.
+            engine.invalidate_library_cache();
+            assert_eq!(engine.find_library_path(), Some(candidate.clone()));
+            std::fs::remove_file(&candidate).unwrap();
+            assert_eq!(engine.find_library_path(), Some(candidate));
+            engine.invalidate_library_cache();
+            assert_eq!(engine.find_library_path(), None);
+        } else {
+            // Even when a host library exists, invalidation re-populates cleanly.
+            engine.invalidate_library_cache();
+            assert_eq!(engine.find_library_path(), first);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn transcribe_pcm16_trimmed_short_circuits_empty_input() {
+        let tmp = std::env::temp_dir().join(format!(
+            "multicc-local-asr-trimmed-test-{}-{}",
+            std::process::id(),
+            crate::app::now_ms()
+        ));
+        let model_dir = tmp.join(".multicc").join("asr-models");
+        let sv_dir = model_dir.join(SENSE_VOICE_DIR_NAME);
+        std::fs::create_dir_all(&sv_dir).unwrap();
+        std::fs::write(sv_dir.join(SENSE_VOICE_MODEL_FILE), b"dummy").unwrap();
+        std::fs::write(sv_dir.join(SENSE_VOICE_TOKENS_FILE), b"dummy").unwrap();
+
+        let engine = LocalAsrEngine::new(&tmp, &tmp);
+        let settings = VoiceSettingsStore::new(&tmp, &tmp);
+        let installer = AsrInstaller::new(&tmp);
+        // Empty and 1-byte (sub-sample) inputs short-circuit before dlopen.
+        let res = engine
+            .transcribe_pcm16_trimmed_blocking(&[], 16_000, &settings, &installer)
+            .expect("empty trimmed slice succeeds");
+        assert!(res.text.is_empty());
+        assert_eq!(res.audio_sec, 0.0);
+
+        let res_odd = engine
+            .transcribe_pcm16_trimmed_blocking(&[0x42], 16_000, &settings, &installer)
+            .expect("single-byte trimmed slice succeeds");
+        assert!(res_odd.text.is_empty());
+        assert_eq!(res_odd.audio_sec, 0.0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

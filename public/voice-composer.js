@@ -309,18 +309,8 @@
       const generation = ++voiceStartGeneration;
       voiceStartPhase = 'starting';
       const protocol = loc.protocol === 'https:' ? 'wss:' : 'ws:';
+      const baseWsUrl = `${protocol}//${loc.host}/ws/voice`;
       const pending = (async () => {
-        let wsUrl;
-        try { wsUrl = await win.multiccWsUrl(`${protocol}//${loc.host}/ws/voice`); }
-        catch (_) {
-          if (ownsVoiceStart(generation)) {
-            voiceStartPhase = 'idle';
-            setHudStatus('语音连接失败');
-          }
-          return false;
-        }
-        if (!ownsVoiceStart(generation)) return false;
-
         resetHud();
         hud.classList.add('open');
         setHudStatus('聆听中');
@@ -329,7 +319,14 @@
         if (!ownsVoiceStart(generation)) return false;
         try {
           candidate = new win.VoiceStream({
-            wsUrl, provider: 'auto', lang: 'zh',
+            poolKey: baseWsUrl,
+            wsUrlFactory: () => {
+              if (!ownsVoiceStart(generation, candidate)) {
+                return Promise.reject(new Error('voice start cancelled'));
+              }
+              return win.multiccWsUrl(baseWsUrl);
+            },
+            provider: 'auto', lang: 'zh',
             onText(full, isFinal) {
               if (!ownsVoiceStart(generation, candidate)) return;
               if (isFinal) { hudRawFinal = full; hudRawPartial = ''; renderHudRaw(); scheduleHudRefine(); }

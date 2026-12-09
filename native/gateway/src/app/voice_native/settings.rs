@@ -5,7 +5,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
+use std::time::SystemTime;
 
 use multicc_core::dotenv;
 use multicc_core::js::serde::js_string;
@@ -29,12 +30,40 @@ pub struct QwenAudioConfig {
     pub base_url: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DotenvStamp {
+    Missing,
+    Present {
+        modified: Option<SystemTime>,
+        len: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct DotenvCache {
+    stamp: DotenvStamp,
+    map: Arc<BTreeMap<String, String>>,
+}
+
+fn dotenv_stamp(path: &Path) -> DotenvStamp {
+    match std::fs::metadata(path) {
+        Ok(meta) => DotenvStamp::Present {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        },
+        Err(_) => DotenvStamp::Missing,
+    }
+}
+
 pub struct VoiceSettingsStore {
     env_file: PathBuf,
     data_root: PathBuf,
     /// Process-local runtime overrides applied by `POST /api/settings/voice`.
     /// `Some(v)` overrides with value `v`; `None` means explicitly cleared.
     overlay: RwLock<BTreeMap<String, Option<String>>>,
+    /// Cached parsed `.env` keyed by `(modified, len)` / missing status to
+    /// avoid repeated synchronous disk reads on every voice turn `start`.
+    dotenv_cache: RwLock<Option<DotenvCache>>,
 }
 
 impl VoiceSettingsStore {
@@ -43,20 +72,52 @@ impl VoiceSettingsStore {
             env_file: dotenv::config_path(package_root),
             data_root: data_root.to_path_buf(),
             overlay: RwLock::new(BTreeMap::new()),
+            dotenv_cache: RwLock::new(None),
         }
     }
 
-    pub fn read_dotenv_map(&self) -> BTreeMap<String, String> {
-        let mut out = BTreeMap::new();
-        let Ok(text) = std::fs::read_to_string(&self.env_file) else {
-            return out;
-        };
-        for line in text.lines() {
-            if let Some((key, value)) = dotenv::parse_line(line) {
-                out.insert(key.to_string(), value.to_string());
+    pub fn invalidate_dotenv_cache(&self) {
+        if let Ok(mut guard) = self.dotenv_cache.write() {
+            *guard = None;
+        }
+    }
+
+    fn read_dotenv_arc(&self) -> Arc<BTreeMap<String, String>> {
+        let current_stamp = dotenv_stamp(&self.env_file);
+        if let Ok(guard) = self.dotenv_cache.read() {
+            if let Some(cached) = guard.as_ref() {
+                if cached.stamp == current_stamp {
+                    return Arc::clone(&cached.map);
+                }
             }
         }
-        out
+        let (stamp, map) = match current_stamp {
+            DotenvStamp::Missing => (DotenvStamp::Missing, BTreeMap::new()),
+            DotenvStamp::Present { .. } => match std::fs::read_to_string(&self.env_file) {
+                Ok(text) => {
+                    let mut out = BTreeMap::new();
+                    for line in text.lines() {
+                        if let Some((key, value)) = dotenv::parse_line(line) {
+                            out.insert(key.to_string(), value.to_string());
+                        }
+                    }
+                    (dotenv_stamp(&self.env_file), out)
+                }
+                Err(_) => (DotenvStamp::Missing, BTreeMap::new()),
+            },
+        };
+        let arc = Arc::new(map);
+        if let Ok(mut guard) = self.dotenv_cache.write() {
+            *guard = Some(DotenvCache {
+                stamp,
+                map: Arc::clone(&arc),
+            });
+        }
+        arc
+    }
+
+    pub fn read_dotenv_map(&self) -> BTreeMap<String, String> {
+        (*self.read_dotenv_arc()).clone()
     }
 
     pub fn effective_env(&self, key: &str) -> Option<String> {
@@ -68,7 +129,7 @@ impl VoiceSettingsStore {
                     .filter(|v| !v.is_empty());
             }
         }
-        let file_map = self.read_dotenv_map();
+        let file_map = self.read_dotenv_arc();
         if let Some(value) = file_map.get(key) {
             let trimmed = value.trim();
             if !trimmed.is_empty() {
@@ -198,7 +259,7 @@ impl VoiceSettingsStore {
         local_asr: &LocalAsrEngine,
         qwen_runtime: Value,
     ) -> Value {
-        let file_map = self.read_dotenv_map();
+        let file_map = self.read_dotenv_arc();
         let overlay = self
             .overlay
             .read()
@@ -270,6 +331,7 @@ impl VoiceSettingsStore {
         }
 
         persist_env_optional(&self.env_file, &entries)?;
+        self.invalidate_dotenv_cache();
 
         if let Ok(mut overlay) = self.overlay.write() {
             for (key, value) in entries {
@@ -530,4 +592,87 @@ fn detect_edge_tts_command(cmd_override: Option<&str>) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-voice-settings-{label}-{}-{}",
+            std::process::id(),
+            crate::app::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn dotenv_cache_hits_on_unchanged_missing_and_present_and_refreshes_on_change() {
+        let dir = unique_temp_dir("cache");
+        let store = VoiceSettingsStore::new(&dir, &dir);
+
+        // Missing file is cached as empty map and reuses the same Arc.
+        let m1 = store.read_dotenv_arc();
+        let m2 = store.read_dotenv_arc();
+        assert!(m1.is_empty());
+        assert!(Arc::ptr_eq(&m1, &m2));
+
+        // Creating .env refreshes the cache.
+        std::fs::write(&store.env_file, "VOLC_ASR_APP_ID=app1\n").unwrap();
+        let p1 = store.read_dotenv_arc();
+        assert_eq!(p1.get("VOLC_ASR_APP_ID").map(String::as_str), Some("app1"));
+        assert!(!Arc::ptr_eq(&m1, &p1));
+
+        // Repeated reads reuse cached Arc without re-reading disk.
+        let p2 = store.read_dotenv_arc();
+        assert!(Arc::ptr_eq(&p1, &p2));
+        assert_eq!(
+            store.effective_env("VOLC_ASR_APP_ID").as_deref(),
+            Some("app1")
+        );
+
+        // External modification changing file size refreshes cache.
+        std::fs::write(
+            &store.env_file,
+            "VOLC_ASR_APP_ID=app2_longer\nVOLC_ASR_ACCESS_TOKEN=tok2\n",
+        )
+        .unwrap();
+        let p3 = store.read_dotenv_arc();
+        assert!(!Arc::ptr_eq(&p1, &p3));
+        assert_eq!(
+            p3.get("VOLC_ASR_APP_ID").map(String::as_str),
+            Some("app2_longer")
+        );
+        assert_eq!(
+            p3.get("VOLC_ASR_ACCESS_TOKEN").map(String::as_str),
+            Some("tok2")
+        );
+
+        // apply_settings invalidates the cache immediately.
+        let mut updates = Map::new();
+        updates.insert(
+            "VOLC_ASR_APP_ID".to_string(),
+            Value::String("app3".to_string()),
+        );
+        store.apply_settings(&updates).unwrap();
+        let p4 = store.read_dotenv_arc();
+        assert!(!Arc::ptr_eq(&p3, &p4));
+        assert_eq!(p4.get("VOLC_ASR_APP_ID").map(String::as_str), Some("app3"));
+        assert_eq!(
+            store
+                .read_dotenv_map()
+                .get("VOLC_ASR_APP_ID")
+                .map(String::as_str),
+            Some("app3")
+        );
+
+        // Removing .env falls back to Missing cleanly.
+        std::fs::remove_file(&store.env_file).unwrap();
+        let m3 = store.read_dotenv_arc();
+        assert!(m3.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

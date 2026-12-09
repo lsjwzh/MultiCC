@@ -83,6 +83,19 @@ async fn config() -> Result<Arc<ClientConfig>, &'static str> {
         .map(Arc::clone)
 }
 
+/// Kick off background initialization of the shared TLS root store so the
+/// first outbound `wss://` dial does not pay the cold OS keychain lookup.
+pub fn warmup() {
+    if CONFIG.initialized() {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async {
+            let _ = config().await;
+        });
+    }
+}
+
 /// Completes the TLS handshake on an already connected, ticket-pinned socket.
 /// The name checked is the URL's host, never the pinned address.
 pub async fn connect(stream: TcpStream, host: &str) -> Result<TlsStream<TcpStream>, &'static str> {
@@ -92,4 +105,19 @@ pub async fn connect(stream: TcpStream, host: &str) -> Result<TlsStream<TcpStrea
         .connect(name, stream)
         .await
         .map_err(|_| "upstream tls handshake")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn warmup_populates_shared_tls_config() {
+        warmup();
+        let first = config().await.expect("tls roots load");
+        assert!(CONFIG.initialized());
+        warmup();
+        let second = config().await.expect("cached tls roots");
+        assert!(Arc::ptr_eq(&first, &second));
+    }
 }

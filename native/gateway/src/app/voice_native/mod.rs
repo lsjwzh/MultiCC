@@ -99,6 +99,7 @@ impl VoiceNativeRuntime {
             .settings
             .apply_settings(updates)
             .map_err(|e| format!("保存语音配置失败: {e}"))?;
+        self.local_asr.invalidate_library_cache();
         if qwen_changed {
             if let Some(records) = records {
                 if gateway_service::is_global_gateway_enabled(records) {
@@ -112,7 +113,14 @@ impl VoiceNativeRuntime {
     }
 
     pub fn start_asr_download(&self, client: reqwest::Client) -> Value {
-        let status = self.asr_installer.start_download(client);
+        self.local_asr.invalidate_library_cache();
+        let local_asr = Arc::clone(&self.local_asr);
+        let on_done: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            local_asr.invalidate_library_cache();
+        });
+        let status = self
+            .asr_installer
+            .start_download_with_callback(client, Some(on_done));
         json!({ "status": status })
     }
 
@@ -257,6 +265,7 @@ impl VoiceNativeRuntime {
     }
 
     pub async fn reconcile_on_boot(&self, records: &SessionRecords) {
+        crate::ws_tls::warmup();
         let local_asr = Arc::clone(&self.local_asr);
         let settings = Arc::clone(&self.settings);
         let asr_installer = Arc::clone(&self.asr_installer);

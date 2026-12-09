@@ -38,6 +38,9 @@ const DEFAULT_OPENAI_REALTIME_MODEL: &str = "gpt-4o-transcribe";
 const DEFAULT_OPENAI_SAMPLE_RATE: u32 = 24000;
 const DEFAULT_VOLC_ASR_URL: &str = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel";
 const DEFAULT_VOLC_RESOURCE_ID: &str = "volc.bigasr.sauc.duration";
+const EARLY_PCM_MAX_SECONDS: usize = 5;
+const EARLY_PCM_MIN_LIMIT_BYTES: usize = 160_000; // 5s @ 16kHz 16-bit mono
+const EARLY_PCM_CHUNK_MS: usize = 200; // 6400B @ 16kHz, 9600B @ 24kHz
 
 pub fn claims_stt(method: &Method, path: &str) -> bool {
     if method != Method::POST {
@@ -832,6 +835,190 @@ async fn dial_upstream_ws(
     Ok(ws)
 }
 
+fn validate_ws_url(url_str: &str) -> Result<(), (&'static str, String)> {
+    let parsed = url::Url::parse(url_str).map_err(|e| {
+        (
+            "asr_invalid_url",
+            format!("语音上游地址无效 ({url_str}): {e}"),
+        )
+    })?;
+    match parsed.scheme() {
+        "wss" | "ws" => {}
+        other => {
+            return Err(("asr_invalid_url", format!("不支持的语音上游协议: {other}")));
+        }
+    }
+    if parsed.host_str().is_none() {
+        return Err((
+            "asr_invalid_url",
+            format!("语音上游地址缺少主机名 ({url_str})"),
+        ));
+    }
+    Ok(())
+}
+
+fn early_pcm_limit_bytes(sample_rate: u32) -> usize {
+    let rate = if sample_rate == 0 {
+        16_000
+    } else {
+        sample_rate as usize
+    };
+    let by_rate = rate.saturating_mul(2).saturating_mul(EARLY_PCM_MAX_SECONDS);
+    by_rate.max(EARLY_PCM_MIN_LIMIT_BYTES) & !1
+}
+
+fn early_pcm_chunk_bytes(sample_rate: u32) -> usize {
+    let rate = if sample_rate == 0 {
+        16_000
+    } else {
+        sample_rate as usize
+    };
+    let chunk = rate.saturating_mul(2).saturating_mul(EARLY_PCM_CHUNK_MS) / 1000;
+    (chunk & !1).max(2)
+}
+
+struct EarlyAudioBuffer {
+    buf: Vec<u8>,
+    pending_byte: Option<u8>,
+    max_bytes: usize,
+}
+
+impl EarlyAudioBuffer {
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            buf: Vec::new(),
+            pending_byte: None,
+            max_bytes: early_pcm_limit_bytes(sample_rate),
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        let aligned = align_pcm16(&mut self.pending_byte, chunk);
+        if aligned.is_empty() {
+            return;
+        }
+        self.buf.extend_from_slice(&aligned);
+        if self.buf.len() > self.max_bytes {
+            let excess = (self.buf.len() - self.max_bytes + 1) & !1;
+            let drain = excess.min(self.buf.len());
+            self.buf.drain(..drain);
+        }
+    }
+
+    fn clear_pending_byte(&mut self) {
+        self.pending_byte = None;
+    }
+
+    fn into_parts(self) -> (Vec<u8>, Option<u8>) {
+        (self.buf, self.pending_byte)
+    }
+}
+
+enum EarlyDialOutcome {
+    Ready {
+        upstream_ws: WebSocketStream<Box<dyn Io>>,
+        early_pcm: Vec<u8>,
+        pending_byte: Option<u8>,
+        early_stop: bool,
+    },
+    TurnEndedKeepAlive,
+    ClientClosed,
+}
+
+async fn dial_and_init_while_buffering<S, F>(
+    client_ws: &mut WebSocketStream<S>,
+    sample_rate: u32,
+    dial_and_init: F,
+) -> EarlyDialOutcome
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: std::future::Future<Output = Result<WebSocketStream<Box<dyn Io>>, (&'static str, String)>>,
+{
+    let mut buffer = EarlyAudioBuffer::new(sample_rate);
+    let mut early_stop = false;
+    let mut dial_fut = std::pin::pin!(dial_and_init);
+
+    loop {
+        tokio::select! {
+            res = &mut dial_fut => {
+                match res {
+                    Ok(upstream_ws) => {
+                        let (early_pcm, pending_byte) = buffer.into_parts();
+                        return EarlyDialOutcome::Ready {
+                            upstream_ws,
+                            early_pcm,
+                            pending_byte: if early_stop { None } else { pending_byte },
+                            early_stop,
+                        };
+                    }
+                    Err((code, msg)) => {
+                        return if send_ws_error(client_ws, code, &msg).await {
+                            EarlyDialOutcome::TurnEndedKeepAlive
+                        } else {
+                            EarlyDialOutcome::ClientClosed
+                        };
+                    }
+                }
+            }
+            client_frame = client_ws.next() => {
+                match client_frame {
+                    Some(Ok(Message::Binary(pcm))) => {
+                        if !early_stop {
+                            buffer.push(&pcm);
+                        }
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+                            match parsed.get("type").and_then(Value::as_str) {
+                                Some("stop") => {
+                                    early_stop = true;
+                                    buffer.clear_pending_byte();
+                                }
+                                Some("cancel") => {
+                                    let ok = client_ws
+                                        .send(Message::Text(
+                                            json!({"type": "done", "text": "", "cancelled": true})
+                                                .to_string()
+                                                .into(),
+                                        ))
+                                        .await
+                                        .is_ok();
+                                    return if ok {
+                                        EarlyDialOutcome::TurnEndedKeepAlive
+                                    } else {
+                                        EarlyDialOutcome::ClientClosed
+                                    };
+                                }
+                                Some("ping") => {
+                                    if client_ws
+                                        .send(Message::Text(
+                                            json!({"type": "pong"}).to_string().into(),
+                                        ))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return EarlyDialOutcome::ClientClosed;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if client_ws.send(Message::Pong(payload)).await.is_err() {
+                            return EarlyDialOutcome::ClientClosed;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                        return EarlyDialOutcome::ClientClosed;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 async fn send_ws_error<S>(client_ws: &mut WebSocketStream<S>, code: &str, msg: &str) -> bool
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -872,6 +1059,7 @@ where
                         }
                     }
                     Some("warmup") => {
+                        crate::ws_tls::warmup();
                         let available = app.voice_native.local_asr.is_available(
                             &app.voice_native.settings,
                             &app.voice_native.asr_installer,
@@ -979,19 +1167,23 @@ where
         .filter(|r| *r >= 8000 && *r <= 48000)
         .unwrap_or(DEFAULT_OPENAI_SAMPLE_RATE);
 
-    let auth_header = format!("Bearer {api_key}");
-    let mut upstream_ws = match dial_upstream_ws(
-        &ws_url,
-        &[
-            ("Authorization", auth_header.as_str()),
-            ("OpenAI-Beta", "realtime=v1"),
-        ],
-    )
-    .await
-    {
-        Ok(ws) => ws,
-        Err((code, msg)) => return send_ws_error(client_ws, code, &msg).await,
-    };
+    run_openai_turn_with_config(client_ws, &ws_url, &api_key, &model, sample_rate, lang).await
+}
+
+async fn run_openai_turn_with_config<S>(
+    client_ws: &mut WebSocketStream<S>,
+    ws_url: &str,
+    api_key: &str,
+    model: &str,
+    sample_rate: u32,
+    lang: &str,
+) -> bool
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    if let Err((code, msg)) = validate_ws_url(ws_url) {
+        return send_ws_error(client_ws, code, &msg).await;
+    }
 
     let mut transcription = json!({ "model": model });
     let lang_trimmed = lang.trim();
@@ -1003,26 +1195,15 @@ where
     } else {
         "session.update"
     };
-    let session_update = json!({
+    let session_update_text = json!({
         "type": update_type,
         "session": {
             "input_audio_format": "pcm16",
             "input_audio_transcription": transcription,
             "turn_detection": { "type": "server_vad", "silence_duration_ms": 500 },
         },
-    });
-    if upstream_ws
-        .send(Message::Text(session_update.to_string().into()))
-        .await
-        .is_err()
-    {
-        return send_ws_error(
-            client_ws,
-            "asr_init_failed",
-            "OpenAI Realtime 会话初始化失败",
-        )
-        .await;
-    }
+    })
+    .to_string();
 
     if client_ws
         .send(Message::Text(
@@ -1033,15 +1214,79 @@ where
         .await
         .is_err()
     {
-        let _ = upstream_ws.close(None).await;
         return false;
+    }
+
+    let auth_header = format!("Bearer {api_key}");
+    let (mut upstream_ws, early_pcm, mut pending_byte, early_stop) =
+        match dial_and_init_while_buffering(client_ws, sample_rate, async {
+            let mut ws = dial_upstream_ws(
+                ws_url,
+                &[
+                    ("Authorization", auth_header.as_str()),
+                    ("OpenAI-Beta", "realtime=v1"),
+                ],
+            )
+            .await?;
+            if ws
+                .send(Message::Text(session_update_text.into()))
+                .await
+                .is_err()
+            {
+                let _ = ws.close(None).await;
+                return Err((
+                    "asr_init_failed",
+                    "OpenAI Realtime 会话初始化失败".to_owned(),
+                ));
+            }
+            Ok(ws)
+        })
+        .await
+        {
+            EarlyDialOutcome::Ready {
+                upstream_ws,
+                early_pcm,
+                pending_byte,
+                early_stop,
+            } => (upstream_ws, early_pcm, pending_byte, early_stop),
+            EarlyDialOutcome::TurnEndedKeepAlive => return true,
+            EarlyDialOutcome::ClientClosed => return false,
+        };
+
+    let chunk_size = early_pcm_chunk_bytes(sample_rate);
+    for chunk in early_pcm.chunks(chunk_size) {
+        let b64 = multicc_core::voice_asr::base64(chunk);
+        let append = json!({
+            "type": "input_audio_buffer.append",
+            "audio": b64,
+        });
+        if upstream_ws
+            .send(Message::Text(append.to_string().into()))
+            .await
+            .is_err()
+        {
+            let _ = upstream_ws.close(None).await;
+            return send_ws_error(client_ws, "asr_write_failed", "语音上游写入失败").await;
+        }
     }
 
     let mut stopping = false;
     let mut stop_deadline: Option<tokio::time::Instant> = None;
     let mut aggregate = String::new();
     let mut partial = String::new();
-    let mut pending_byte: Option<u8> = None;
+
+    if early_stop {
+        stopping = true;
+        pending_byte = None;
+        stop_deadline = Some(tokio::time::Instant::now() + CLOUD_STOP_FINAL_TIMEOUT);
+        let _ = upstream_ws
+            .send(Message::Text(
+                json!({"type": "input_audio_buffer.commit"})
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+    }
 
     loop {
         let timeout_fut = async {
@@ -1258,20 +1503,33 @@ where
         .unwrap_or_else(|| DEFAULT_VOLC_RESOURCE_ID.to_owned());
     let connect_id = format!("mc_{}", crate::app::now_ms());
 
-    let mut upstream_ws = match dial_upstream_ws(
+    run_volcano_turn_with_config(
+        client_ws,
         &ws_url,
-        &[
-            ("X-Api-App-Key", app_id.as_str()),
-            ("X-Api-Access-Key", access_token.as_str()),
-            ("X-Api-Resource-Id", resource_id.as_str()),
-            ("X-Api-Connect-Id", connect_id.as_str()),
-        ],
+        &app_id,
+        &access_token,
+        &resource_id,
+        &connect_id,
+        lang,
     )
     .await
-    {
-        Ok(ws) => ws,
-        Err((code, msg)) => return send_ws_error(client_ws, code, &msg).await,
-    };
+}
+
+async fn run_volcano_turn_with_config<S>(
+    client_ws: &mut WebSocketStream<S>,
+    ws_url: &str,
+    app_id: &str,
+    access_token: &str,
+    resource_id: &str,
+    connect_id: &str,
+    lang: &str,
+) -> bool
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    if let Err((code, msg)) = validate_ws_url(ws_url) {
+        return send_ws_error(client_ws, code, &msg).await;
+    }
 
     let mut req_obj = json!({
         "model_name": "bigmodel",
@@ -1304,14 +1562,6 @@ where
     };
     seq += 1;
 
-    if upstream_ws
-        .send(Message::Binary(init_frame.into()))
-        .await
-        .is_err()
-    {
-        return send_ws_error(client_ws, "asr_init_failed", "火山引擎语音上游初始化失败").await;
-    }
-
     if client_ws
         .send(Message::Text(
             json!({"type": "ready", "provider": "volcano", "sampleRate": 16000})
@@ -1321,15 +1571,68 @@ where
         .await
         .is_err()
     {
-        let _ = upstream_ws.close(None).await;
         return false;
+    }
+
+    let (mut upstream_ws, early_pcm, mut pending_byte, early_stop) =
+        match dial_and_init_while_buffering(client_ws, 16_000, async {
+            let mut ws = dial_upstream_ws(
+                ws_url,
+                &[
+                    ("X-Api-App-Key", app_id),
+                    ("X-Api-Access-Key", access_token),
+                    ("X-Api-Resource-Id", resource_id),
+                    ("X-Api-Connect-Id", connect_id),
+                ],
+            )
+            .await?;
+            if ws.send(Message::Binary(init_frame.into())).await.is_err() {
+                let _ = ws.close(None).await;
+                return Err(("asr_init_failed", "火山引擎语音上游初始化失败".to_owned()));
+            }
+            Ok(ws)
+        })
+        .await
+        {
+            EarlyDialOutcome::Ready {
+                upstream_ws,
+                early_pcm,
+                pending_byte,
+                early_stop,
+            } => (upstream_ws, early_pcm, pending_byte, early_stop),
+            EarlyDialOutcome::TurnEndedKeepAlive => return true,
+            EarlyDialOutcome::ClientClosed => return false,
+        };
+
+    let chunk_size = early_pcm_chunk_bytes(16_000);
+    for chunk in early_pcm.chunks(chunk_size) {
+        if let Ok(encoded) = multicc_core::voice_asr::frame(0x2, 0x1, false, Some(seq), chunk) {
+            seq += 1;
+            if upstream_ws
+                .send(Message::Binary(encoded.into()))
+                .await
+                .is_err()
+            {
+                let _ = upstream_ws.close(None).await;
+                return send_ws_error(client_ws, "asr_write_failed", "语音上游写入失败").await;
+            }
+        }
     }
 
     let mut stopping = false;
     let mut stop_deadline: Option<tokio::time::Instant> = None;
     let mut aggregate = String::new();
     let mut partial = String::new();
-    let mut pending_byte: Option<u8> = None;
+
+    if early_stop {
+        stopping = true;
+        pending_byte = None;
+        stop_deadline = Some(tokio::time::Instant::now() + CLOUD_STOP_FINAL_TIMEOUT);
+        if let Ok(last_frame) = multicc_core::voice_asr::frame(0x2, 0x3, false, Some(-seq), &[]) {
+            seq += 1;
+            let _ = upstream_ws.send(Message::Binary(last_frame.into())).await;
+        }
+    }
 
     loop {
         let timeout_fut = async {
@@ -1541,13 +1844,24 @@ where
         .unwrap_or_else(|| "ws://127.0.0.1:10095".to_owned());
     let mode = config_non_empty(app, &["FUNASR_MODE"]).unwrap_or_else(|| "2pass".to_owned());
 
-    let mut upstream_ws = match dial_upstream_ws(&ws_url, &[]).await {
-        Ok(ws) => ws,
-        Err((code, msg)) => return send_ws_error(client_ws, code, &msg).await,
-    };
+    run_funasr_turn_with_config(client_ws, &ws_url, &mode, lang).await
+}
 
-    // 发送标准 FunASR 启动控制帧
-    let start_cfg = json!({
+async fn run_funasr_turn_with_config<S>(
+    client_ws: &mut WebSocketStream<S>,
+    ws_url: &str,
+    mode: &str,
+    lang: &str,
+) -> bool
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    if let Err((code, msg)) = validate_ws_url(ws_url) {
+        return send_ws_error(client_ws, code, &msg).await;
+    }
+
+    // 预构造标准 FunASR 启动控制帧
+    let start_cfg_text = json!({
         "mode": mode,
         "chunk_size": [5, 10, 5],
         "wav_name": "multicc-voice",
@@ -1555,14 +1869,8 @@ where
         "wav_format": "pcm",
         "audio_fs": 16000,
         "lang": lang,
-    });
-    if upstream_ws
-        .send(Message::Text(start_cfg.to_string().into()))
-        .await
-        .is_err()
-    {
-        return send_ws_error(client_ws, "asr_init_failed", "语音上游初始化失败").await;
-    }
+    })
+    .to_string();
 
     if client_ws
         .send(Message::Text(
@@ -1573,14 +1881,56 @@ where
         .await
         .is_err()
     {
-        let _ = upstream_ws.close(None).await;
         return false;
+    }
+
+    let (mut upstream_ws, early_pcm, mut pending_byte, early_stop) =
+        match dial_and_init_while_buffering(client_ws, 16_000, async {
+            let mut ws = dial_upstream_ws(ws_url, &[]).await?;
+            if ws.send(Message::Text(start_cfg_text.into())).await.is_err() {
+                let _ = ws.close(None).await;
+                return Err(("asr_init_failed", "语音上游初始化失败".to_owned()));
+            }
+            Ok(ws)
+        })
+        .await
+        {
+            EarlyDialOutcome::Ready {
+                upstream_ws,
+                early_pcm,
+                pending_byte,
+                early_stop,
+            } => (upstream_ws, early_pcm, pending_byte, early_stop),
+            EarlyDialOutcome::TurnEndedKeepAlive => return true,
+            EarlyDialOutcome::ClientClosed => return false,
+        };
+
+    let chunk_size = early_pcm_chunk_bytes(16_000);
+    for chunk in early_pcm.chunks(chunk_size) {
+        if upstream_ws
+            .send(Message::Binary(chunk.to_vec().into()))
+            .await
+            .is_err()
+        {
+            let _ = upstream_ws.close(None).await;
+            return send_ws_error(client_ws, "asr_write_failed", "语音上游写入失败").await;
+        }
     }
 
     let mut stopping = false;
     let mut stop_deadline: Option<tokio::time::Instant> = None;
     let mut accumulated = String::new();
-    let mut pending_byte: Option<u8> = None;
+
+    if early_stop {
+        stopping = true;
+        pending_byte = None;
+        stop_deadline = Some(tokio::time::Instant::now() + STOP_FINAL_TIMEOUT);
+        let _ = upstream_ws
+            .send(Message::Text(
+                json!({"is_speaking": false}).to_string().into(),
+            ))
+            .await;
+    }
 
     loop {
         let timeout_fut = async {
@@ -1945,30 +2295,28 @@ where
 
     loop {
         tokio::select! {
-            _ = tick.tick() => {
-                // Poll completed background transcription task if any.
-                if let Some((snap_len, is_pause_final, ref handle)) = inflight {
-                    if handle.is_finished() {
-                        let (_, _, handle) = inflight.take().unwrap();
-                        if let Ok(Ok(text)) = handle.await {
-                            last_transcribed_len = snap_len;
-                            if !text.is_empty() {
-                                last_text = text.clone();
-                                let kind = if is_pause_final { "final" } else { "partial" };
-                                if client_ws
-                                    .send(Message::Text(
-                                        json!({"type": kind, "text": text}).to_string().into(),
-                                    ))
-                                    .await
-                                    .is_err()
-                                {
-                                    return false;
-                                }
-                            }
+            result = async {
+                (&mut inflight.as_mut().expect("guarded by if").2).await
+            }, if inflight.is_some() => {
+                let (snap_len, is_pause_final, _) = inflight.take().expect("guarded by if");
+                if let Ok(Ok(text)) = result {
+                    last_transcribed_len = snap_len;
+                    if !text.is_empty() {
+                        last_text = text.clone();
+                        let kind = if is_pause_final { "final" } else { "partial" };
+                        if client_ws
+                            .send(Message::Text(
+                                json!({"type": kind, "text": text}).to_string().into(),
+                            ))
+                            .await
+                            .is_err()
+                        {
+                            return false;
                         }
                     }
                 }
-
+            }
+            _ = tick.tick() => {
                 // Launch periodic partial or silence-pause final transcription.
                 if inflight.is_none() && has_speech && pcm_buf.len() > last_transcribed_len {
                     let new_bytes = pcm_buf.len() - last_transcribed_len;
@@ -2120,12 +2468,34 @@ where
 }
 
 const LOCAL_WS_SAMPLE_RATE: u32 = 16_000;
+const LOCAL_WS_TICK_MS: u64 = 80;
 const LOCAL_WS_PARTIAL_INTERVAL_MS: u64 = 700;
 const LOCAL_WS_MIN_NEW_BYTES: usize = 9_600; // 0.3s @ 16kHz 16-bit mono
 const LOCAL_WS_PAUSE_MS: u64 = 450;
 const LOCAL_WS_PREROLL_BYTES: usize = 3_200; // 100ms @ 16kHz 16-bit mono
 const LOCAL_WS_MAX_SEGMENT_BYTES: usize = 28 * 32_000; // 28s safety cap (< SenseVoice 30s window)
 const SHORT_FOREIGN_HALLUCINATION_MAX_VOICED_MS: u64 = 350;
+
+type LocalTask = (usize, bool, tokio::task::JoinHandle<Result<String, String>>);
+
+fn should_dispatch_local_partial(
+    segment_len: usize,
+    last_partial_len: usize,
+    segment_emitted_partial: bool,
+    elapsed_since_dispatch: Duration,
+) -> bool {
+    if segment_len < LOCAL_WS_MIN_NEW_BYTES {
+        return false;
+    }
+    let new_bytes = segment_len.saturating_sub(last_partial_len);
+    if new_bytes < LOCAL_WS_MIN_NEW_BYTES {
+        return false;
+    }
+    if !segment_emitted_partial {
+        return true;
+    }
+    elapsed_since_dispatch >= Duration::from_millis(LOCAL_WS_PARTIAL_INTERVAL_MS)
+}
 
 fn is_kana_or_hangul(c: char) -> bool {
     matches!(
@@ -2231,7 +2601,7 @@ fn spawn_local_transcribe_task(
     let installer = Arc::clone(&app.voice_native.asr_installer);
     Some(tokio::task::spawn_blocking(move || {
         local_asr
-            .transcribe_pcm16_blocking(&owned, LOCAL_WS_SAMPLE_RATE, &settings, &installer)
+            .transcribe_pcm16_trimmed_blocking(&owned, LOCAL_WS_SAMPLE_RATE, &settings, &installer)
             .map(|r| filter_short_foreign_hallucination(&r.text, voiced_ms, &lang))
     }))
 }
@@ -2247,10 +2617,62 @@ async fn transcribe_pcm_local(
     task.await.map_err(|e| format!("本地 ASR 线程异常: {e}"))?
 }
 
+#[allow(clippy::too_many_arguments)]
+fn try_dispatch_local_task(
+    app: &App,
+    lang: &str,
+    inflight: &mut Option<LocalTask>,
+    segment_has_speech: &mut bool,
+    segment_buf: &mut Vec<u8>,
+    preroll_buf: &mut Vec<u8>,
+    speech_since_pause: &mut bool,
+    silent_ms: &mut u64,
+    last_partial_len: &mut usize,
+    segment_emitted_partial: &mut bool,
+    current_partial: &mut String,
+    last_dispatch_at: &mut tokio::time::Instant,
+) {
+    if inflight.is_some() || !*segment_has_speech || segment_buf.is_empty() {
+        return;
+    }
+    let force_commit = segment_buf.len() >= LOCAL_WS_MAX_SEGMENT_BYTES;
+    let pause_commit = *speech_since_pause && *silent_ms >= LOCAL_WS_PAUSE_MS;
+
+    if pause_commit || force_commit {
+        let snap = std::mem::take(segment_buf);
+        let snap_len = snap.len();
+        preroll_buf.clear();
+        *segment_has_speech = false;
+        *speech_since_pause = false;
+        *silent_ms = 0;
+        *last_partial_len = 0;
+        *segment_emitted_partial = false;
+        *last_dispatch_at = tokio::time::Instant::now();
+        if let Some(task) = spawn_local_transcribe_task(app, &snap, lang) {
+            *inflight = Some((snap_len, true, task));
+        } else {
+            current_partial.clear();
+        }
+    } else if should_dispatch_local_partial(
+        segment_buf.len(),
+        *last_partial_len,
+        *segment_emitted_partial,
+        last_dispatch_at.elapsed(),
+    ) {
+        let snap_len = segment_buf.len();
+        *last_dispatch_at = tokio::time::Instant::now();
+        if let Some(task) = spawn_local_transcribe_task(app, segment_buf, lang) {
+            *inflight = Some((snap_len, false, task));
+        } else {
+            *last_partial_len = snap_len;
+        }
+    }
+}
+
 /// In-process local offline SenseVoice ASR over WebSocket:
-/// streams 16kHz PCM16, emits ~700ms live `partial` updates while speaking,
-/// commits segments on 450ms silence pauses (`final`), and flushes immediately
-/// on `stop` (~50-100ms latency, zero network hop).
+/// streams 16kHz PCM16, emits immediate first partial + ~700ms live `partial`
+/// updates while speaking, commits segments on 450ms silence pauses (`final`),
+/// and flushes immediately on `stop` (~50-100ms latency, zero network hop).
 async fn run_local_turn<S>(app: &App, client_ws: &mut WebSocketStream<S>, lang: &str) -> bool
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -2284,105 +2706,101 @@ where
     let mut preroll_buf: Vec<u8> = Vec::new();
     let mut segment_buf: Vec<u8> = Vec::new();
     let mut segment_has_speech = false;
+    let mut segment_emitted_partial = false;
     let mut last_partial_len: usize = 0;
     let mut committed_text = String::new();
     let mut current_partial = String::new();
     let mut silent_ms: u64 = 0;
     let mut speech_since_pause = false;
 
-    type LocalTask = (usize, bool, tokio::task::JoinHandle<Result<String, String>>);
     let mut inflight: Option<LocalTask> = None;
-    let mut tick = tokio::time::interval(Duration::from_millis(150));
+    let mut tick = tokio::time::interval(Duration::from_millis(LOCAL_WS_TICK_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_dispatch_at = tokio::time::Instant::now();
 
     loop {
         tokio::select! {
-            _ = tick.tick() => {
-                if let Some((snap_len, is_commit, ref handle)) = inflight {
-                    if handle.is_finished() {
-                        let (_, _, handle) = inflight.take().unwrap();
-                        match handle.await {
-                            Ok(Ok(text)) => {
-                                if is_commit {
-                                    current_partial.clear();
-                                    if !text.is_empty() {
-                                        committed_text = join_transcript_segments(&committed_text, &text);
-                                        if client_ws
-                                            .send(Message::Text(
-                                                json!({"type": "final", "text": committed_text})
-                                                    .to_string()
-                                                    .into(),
-                                            ))
-                                            .await
-                                            .is_err()
-                                        {
-                                            return false;
-                                        }
-                                    }
-                                } else {
-                                    last_partial_len = snap_len;
-                                    if !text.is_empty() {
-                                        current_partial = text;
-                                        let combined =
-                                            join_transcript_segments(&committed_text, &current_partial);
-                                        if client_ws
-                                            .send(Message::Text(
-                                                json!({"type": "partial", "text": combined})
-                                                    .to_string()
-                                                    .into(),
-                                            ))
-                                            .await
-                                            .is_err()
-                                        {
-                                            return false;
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(Err(err)) => {
-                                eprintln!("[multicc/ws-voice] Local ASR error: {err}");
-                                if committed_text.is_empty() && current_partial.is_empty() {
-                                    return send_ws_error(client_ws, "local_asr_error", &err).await;
-                                }
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                }
-
-                if inflight.is_none() && segment_has_speech && !segment_buf.is_empty() {
-                    let force_commit = segment_buf.len() >= LOCAL_WS_MAX_SEGMENT_BYTES;
-                    let pause_commit = speech_since_pause && silent_ms >= LOCAL_WS_PAUSE_MS;
-                    let new_bytes = segment_buf.len().saturating_sub(last_partial_len);
-                    let periodic_partial = new_bytes >= LOCAL_WS_MIN_NEW_BYTES
-                        && last_dispatch_at.elapsed()
-                            >= Duration::from_millis(LOCAL_WS_PARTIAL_INTERVAL_MS);
-
-                    if pause_commit || force_commit {
-                        let snap = std::mem::take(&mut segment_buf);
-                        let snap_len = snap.len();
-                        preroll_buf.clear();
-                        segment_has_speech = false;
-                        speech_since_pause = false;
-                        silent_ms = 0;
-                        last_partial_len = 0;
-                        last_dispatch_at = tokio::time::Instant::now();
-                        if let Some(task) = spawn_local_transcribe_task(app, &snap, lang) {
-                            inflight = Some((snap_len, true, task));
-                        } else {
+            result = async {
+                (&mut inflight.as_mut().expect("guarded by if").2).await
+            }, if inflight.is_some() => {
+                let (snap_len, is_commit, _) = inflight.take().expect("guarded by if");
+                match result {
+                    Ok(Ok(text)) => {
+                        if is_commit {
                             current_partial.clear();
-                        }
-                    } else if periodic_partial {
-                        let snap_len = segment_buf.len();
-                        last_dispatch_at = tokio::time::Instant::now();
-                        if let Some(task) = spawn_local_transcribe_task(app, &segment_buf, lang) {
-                            inflight = Some((snap_len, false, task));
+                            if !text.is_empty() {
+                                committed_text = join_transcript_segments(&committed_text, &text);
+                                if client_ws
+                                    .send(Message::Text(
+                                        json!({"type": "final", "text": committed_text})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    return false;
+                                }
+                            }
                         } else {
                             last_partial_len = snap_len;
+                            if !text.is_empty() {
+                                segment_emitted_partial = true;
+                                current_partial = text;
+                                let combined =
+                                    join_transcript_segments(&committed_text, &current_partial);
+                                if client_ws
+                                    .send(Message::Text(
+                                        json!({"type": "partial", "text": combined})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    return false;
+                                }
+                            }
                         }
                     }
+                    Ok(Err(err)) => {
+                        eprintln!("[multicc/ws-voice] Local ASR error: {err}");
+                        if committed_text.is_empty() && current_partial.is_empty() {
+                            return send_ws_error(client_ws, "local_asr_error", &err).await;
+                        }
+                    }
+                    Err(_) => {}
                 }
+                try_dispatch_local_task(
+                    app,
+                    lang,
+                    &mut inflight,
+                    &mut segment_has_speech,
+                    &mut segment_buf,
+                    &mut preroll_buf,
+                    &mut speech_since_pause,
+                    &mut silent_ms,
+                    &mut last_partial_len,
+                    &mut segment_emitted_partial,
+                    &mut current_partial,
+                    &mut last_dispatch_at,
+                );
+            }
+            _ = tick.tick() => {
+                try_dispatch_local_task(
+                    app,
+                    lang,
+                    &mut inflight,
+                    &mut segment_has_speech,
+                    &mut segment_buf,
+                    &mut preroll_buf,
+                    &mut speech_since_pause,
+                    &mut silent_ms,
+                    &mut last_partial_len,
+                    &mut segment_emitted_partial,
+                    &mut current_partial,
+                    &mut last_dispatch_at,
+                );
             }
             frame = client_ws.next() => {
                 match frame {
@@ -2414,6 +2832,20 @@ where
                             {
                                 segment_buf.extend_from_slice(&aligned);
                             }
+                            try_dispatch_local_task(
+                                app,
+                                lang,
+                                &mut inflight,
+                                &mut segment_has_speech,
+                                &mut segment_buf,
+                                &mut preroll_buf,
+                                &mut speech_since_pause,
+                                &mut silent_ms,
+                                &mut last_partial_len,
+                                &mut segment_emitted_partial,
+                                &mut current_partial,
+                                &mut last_dispatch_at,
+                            );
                         }
                     }
                     Some(Ok(Message::Text(text))) => {
@@ -2701,5 +3133,429 @@ mod tests {
             filter_short_foreign_hallucination("こんにちは", 250, "zh"),
             "こんにちは"
         );
+    }
+
+    #[test]
+    fn should_dispatch_local_partial_fast_first_then_throttled() {
+        // Below minimum audio threshold -> never dispatches.
+        assert!(!should_dispatch_local_partial(
+            LOCAL_WS_MIN_NEW_BYTES - 2,
+            0,
+            false,
+            Duration::from_secs(5),
+        ));
+
+        // First partial in a segment bypasses the 700ms interval throttle.
+        assert!(should_dispatch_local_partial(
+            LOCAL_WS_MIN_NEW_BYTES,
+            0,
+            false,
+            Duration::from_millis(0),
+        ));
+
+        // Subsequent partials require both new bytes AND >= 700ms elapsed.
+        assert!(!should_dispatch_local_partial(
+            LOCAL_WS_MIN_NEW_BYTES * 2,
+            LOCAL_WS_MIN_NEW_BYTES,
+            true,
+            Duration::from_millis(200),
+        ));
+        assert!(should_dispatch_local_partial(
+            LOCAL_WS_MIN_NEW_BYTES * 2,
+            LOCAL_WS_MIN_NEW_BYTES,
+            true,
+            Duration::from_millis(LOCAL_WS_PARTIAL_INTERVAL_MS),
+        ));
+
+        // Insufficient new bytes since last partial -> skipped even after 700ms.
+        assert!(!should_dispatch_local_partial(
+            LOCAL_WS_MIN_NEW_BYTES + 3200,
+            LOCAL_WS_MIN_NEW_BYTES,
+            true,
+            Duration::from_secs(2),
+        ));
+
+        // After commit resets segment_emitted_partial=false and last_partial_len=0,
+        // the next segment triggers its first partial immediately again.
+        assert!(should_dispatch_local_partial(
+            LOCAL_WS_MIN_NEW_BYTES,
+            0,
+            false,
+            Duration::from_millis(10),
+        ));
+    }
+
+    #[test]
+    fn early_audio_buffer_aligns_and_caps_retaining_latest_bytes() {
+        assert_eq!(early_pcm_limit_bytes(16_000), 160_000);
+        assert_eq!(early_pcm_limit_bytes(24_000), 240_000);
+        assert_eq!(early_pcm_chunk_bytes(16_000), 6_400);
+        assert_eq!(early_pcm_chunk_bytes(24_000), 9_600);
+
+        let mut buf = EarlyAudioBuffer {
+            buf: Vec::new(),
+            pending_byte: None,
+            max_bytes: 10,
+        };
+        buf.push(&[1, 2, 3]);
+        assert_eq!(buf.buf, vec![1, 2]);
+        assert_eq!(buf.pending_byte, Some(3));
+
+        buf.push(&[4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(buf.buf.len(), 10);
+        assert_eq!(buf.buf.len() & 1, 0);
+        assert_eq!(buf.buf, vec![3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(buf.pending_byte, None);
+
+        // Overflowing again keeps the latest 10 bytes on an even boundary.
+        buf.push(&[13, 14, 15, 16, 17]);
+        assert_eq!(buf.buf, vec![7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        assert_eq!(buf.pending_byte, Some(17));
+    }
+
+    async fn make_duplex_ws_pair() -> (
+        WebSocketStream<tokio::io::DuplexStream>,
+        WebSocketStream<tokio::io::DuplexStream>,
+    ) {
+        let (a, b) = tokio::io::duplex(256 * 1024);
+        let server_ws = WebSocketStream::from_raw_socket(a, Role::Server, None).await;
+        let client_ws = WebSocketStream::from_raw_socket(b, Role::Client, None).await;
+        (server_ws, client_ws)
+    }
+
+    async fn recv_json<S>(ws: &mut WebSocketStream<S>) -> Value
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let msg = tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .expect("ws recv timeout")
+            .expect("ws stream open")
+            .expect("ws frame ok");
+        match msg {
+            Message::Text(text) => serde_json::from_str(&text).expect("valid json"),
+            other => panic!("expected text json frame, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn volcano_parallel_dial_sends_ready_immediately_and_flushes_early_pcm_and_stop() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/sauc");
+
+        let upstream_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            // Simulate slow cloud TLS/WS handshake (120ms).
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+
+            let mut received_frames: Vec<(u8, i32, Vec<u8>)> = Vec::new();
+            while let Some(Ok(Message::Binary(raw))) = ws.next().await {
+                let (kind, seq, payload) =
+                    multicc_core::voice_asr::response(&raw).expect("valid volcano frame");
+                received_frames.push((kind, seq, payload));
+                if seq < 0 {
+                    let resp = multicc_core::voice_asr::frame(
+                        0x9,
+                        0x3,
+                        true,
+                        Some(seq),
+                        r#"{"result":{"text":"你好火山","definite":true}}"#.as_bytes(),
+                    )
+                    .unwrap();
+                    ws.send(Message::Binary(resp.into())).await.unwrap();
+                    break;
+                }
+            }
+            received_frames
+        });
+
+        let (mut server_ws, mut client_ws) = make_duplex_ws_pair().await;
+        let turn_task = tokio::spawn(async move {
+            run_volcano_turn_with_config(
+                &mut server_ws,
+                &ws_url,
+                "test-app",
+                "test-token",
+                DEFAULT_VOLC_RESOURCE_ID,
+                "mc_test",
+                "zh",
+            )
+            .await
+        });
+
+        let t0 = tokio::time::Instant::now();
+        let ready = recv_json(&mut client_ws).await;
+        assert_eq!(ready["type"], "ready");
+        assert_eq!(ready["provider"], "volcano");
+        assert_eq!(ready["sampleRate"], 16000);
+        // `ready` must arrive immediately, well before the 120ms upstream delay.
+        assert!(t0.elapsed() < Duration::from_millis(90));
+
+        // Stream 10,000 bytes (odd split) + stop while upstream is still handshaking.
+        let pcm: Vec<u8> = (0..10_000usize).map(|i| (i & 0xff) as u8).collect();
+        client_ws
+            .send(Message::Binary(pcm[..3333].to_vec().into()))
+            .await
+            .unwrap();
+        client_ws
+            .send(Message::Binary(pcm[3333..].to_vec().into()))
+            .await
+            .unwrap();
+        client_ws
+            .send(Message::Text(json!({"type": "stop"}).to_string().into()))
+            .await
+            .unwrap();
+
+        let final_msg = recv_json(&mut client_ws).await;
+        assert_eq!(final_msg["type"], "final");
+        assert_eq!(final_msg["text"], "你好火山");
+        let done_msg = recv_json(&mut client_ws).await;
+        assert_eq!(done_msg["type"], "done");
+        assert_eq!(done_msg["text"], "你好火山");
+
+        assert!(turn_task.await.unwrap());
+        let frames = upstream_task.await.unwrap();
+        assert_eq!(frames.len(), 4);
+        assert_eq!((frames[0].0, frames[0].1), (0x1, 1));
+        assert_eq!(
+            (frames[1].0, frames[1].1, frames[1].2.len()),
+            (0x2, 2, 6400)
+        );
+        assert_eq!(
+            (frames[2].0, frames[2].1, frames[2].2.len()),
+            (0x2, 3, 3600)
+        );
+        assert_eq!((frames[3].0, frames[3].1, frames[3].2.len()), (0x2, -4, 0));
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&frames[1].2);
+        combined.extend_from_slice(&frames[2].2);
+        assert_eq!(combined, pcm);
+    }
+
+    #[tokio::test]
+    async fn openai_parallel_dial_flushes_9600b_chunks_and_commit_on_early_stop() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/v1/realtime?intent=transcription");
+
+        let upstream_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut events: Vec<Value> = Vec::new();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                let is_commit =
+                    v.get("type").and_then(Value::as_str) == Some("input_audio_buffer.commit");
+                events.push(v);
+                if is_commit {
+                    ws.send(Message::Text(
+                        json!({
+                            "type": "conversation.item.input_audio_transcription.completed",
+                            "transcript": "hello openai"
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                    break;
+                }
+            }
+            events
+        });
+
+        let (mut server_ws, mut client_ws) = make_duplex_ws_pair().await;
+        let turn_task = tokio::spawn(async move {
+            run_openai_turn_with_config(
+                &mut server_ws,
+                &ws_url,
+                "sk-test",
+                DEFAULT_OPENAI_REALTIME_MODEL,
+                24_000,
+                "en",
+            )
+            .await
+        });
+
+        let ready = recv_json(&mut client_ws).await;
+        assert_eq!(ready["type"], "ready");
+        assert_eq!(ready["provider"], "openai");
+        assert_eq!(ready["sampleRate"], 24000);
+
+        let pcm: Vec<u8> = (0..12_000usize).map(|i| ((i * 7) & 0xff) as u8).collect();
+        client_ws
+            .send(Message::Binary(pcm.clone().into()))
+            .await
+            .unwrap();
+        client_ws
+            .send(Message::Text(json!({"type": "stop"}).to_string().into()))
+            .await
+            .unwrap();
+
+        let final_msg = recv_json(&mut client_ws).await;
+        assert_eq!(final_msg["type"], "final");
+        assert_eq!(final_msg["text"], "hello openai");
+        let done_msg = recv_json(&mut client_ws).await;
+        assert_eq!(done_msg["type"], "done");
+        assert_eq!(done_msg["text"], "hello openai");
+
+        assert!(turn_task.await.unwrap());
+        let events = upstream_task.await.unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0]["type"], "transcription_session.update");
+        assert_eq!(events[1]["type"], "input_audio_buffer.append");
+        assert_eq!(events[2]["type"], "input_audio_buffer.append");
+        assert_eq!(events[3]["type"], "input_audio_buffer.commit");
+        let c1 = STANDARD
+            .decode(events[1]["audio"].as_str().unwrap())
+            .unwrap();
+        let c2 = STANDARD
+            .decode(events[2]["audio"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(c1.len(), 9600);
+        assert_eq!(c2.len(), 2400);
+        let mut combined = c1;
+        combined.extend_from_slice(&c2);
+        assert_eq!(combined, pcm);
+    }
+
+    #[tokio::test]
+    async fn funasr_parallel_dial_flushes_6400b_chunks_and_finish_on_early_stop() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/funasr");
+
+        let upstream_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut init_seen = false;
+            let mut chunks: Vec<Vec<u8>> = Vec::new();
+            let mut finish_seen = false;
+            while let Some(Ok(msg)) = ws.next().await {
+                match msg {
+                    Message::Text(text) => {
+                        let v: Value = serde_json::from_str(&text).unwrap();
+                        if v.get("is_speaking").and_then(Value::as_bool) == Some(true) {
+                            init_seen = true;
+                        } else if v.get("is_speaking").and_then(Value::as_bool) == Some(false) {
+                            finish_seen = true;
+                            ws.send(Message::Text(
+                                json!({"text": "你好FunASR", "is_final": true})
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            break;
+                        }
+                    }
+                    Message::Binary(b) => chunks.push(b.to_vec()),
+                    _ => {}
+                }
+            }
+            (init_seen, chunks, finish_seen)
+        });
+
+        let (mut server_ws, mut client_ws) = make_duplex_ws_pair().await;
+        let turn_task = tokio::spawn(async move {
+            run_funasr_turn_with_config(&mut server_ws, &ws_url, "2pass", "zh").await
+        });
+
+        let ready = recv_json(&mut client_ws).await;
+        assert_eq!(ready["type"], "ready");
+        assert_eq!(ready["provider"], "funasr");
+        assert_eq!(ready["sampleRate"], 16000);
+
+        let pcm: Vec<u8> = (0..8_000usize).map(|i| ((i * 13) & 0xff) as u8).collect();
+        client_ws
+            .send(Message::Binary(pcm.clone().into()))
+            .await
+            .unwrap();
+        client_ws
+            .send(Message::Text(json!({"type": "stop"}).to_string().into()))
+            .await
+            .unwrap();
+
+        let done_msg = recv_json(&mut client_ws).await;
+        assert_eq!(done_msg["type"], "done");
+        assert_eq!(done_msg["text"], "你好FunASR");
+
+        assert!(turn_task.await.unwrap());
+        let (init_seen, chunks, finish_seen) = upstream_task.await.unwrap();
+        assert!(init_seen);
+        assert!(finish_seen);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 6400);
+        assert_eq!(chunks[1].len(), 1600);
+        let mut combined = chunks[0].clone();
+        combined.extend_from_slice(&chunks[1]);
+        assert_eq!(combined, pcm);
+    }
+
+    #[tokio::test]
+    async fn parallel_dial_cancel_aborts_immediately_and_keeps_client_alive() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/hang");
+
+        // Accept TCP but never complete WebSocket upgrade.
+        let _hang_server = tokio::spawn(async move {
+            if let Ok((_tcp, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+
+        let (mut server_ws, mut client_ws) = make_duplex_ws_pair().await;
+        let turn_task = tokio::spawn(async move {
+            run_funasr_turn_with_config(&mut server_ws, &ws_url, "2pass", "zh").await
+        });
+
+        let ready = recv_json(&mut client_ws).await;
+        assert_eq!(ready["type"], "ready");
+
+        client_ws
+            .send(Message::Text(json!({"type": "cancel"}).to_string().into()))
+            .await
+            .unwrap();
+
+        let done = recv_json(&mut client_ws).await;
+        assert_eq!(done["type"], "done");
+        assert_eq!(done["cancelled"], true);
+        assert!(turn_task.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn parallel_dial_invalid_url_fails_before_ready_and_unreachable_sends_error() {
+        // 1. Invalid scheme fails local validation before `ready`.
+        let (mut server_ws, mut client_ws) = make_duplex_ws_pair().await;
+        let t1 = tokio::spawn(async move {
+            run_funasr_turn_with_config(&mut server_ws, "http://127.0.0.1:10095", "2pass", "zh")
+                .await
+        });
+        let err1 = recv_json(&mut client_ws).await;
+        assert_eq!(err1["type"], "error");
+        assert_eq!(err1["code"], "asr_invalid_url");
+        assert!(t1.await.unwrap());
+
+        // 2. Valid URL to a closed port sends `ready` first, then upstream error.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+        let closed_url = format!("ws://{closed_addr}/closed");
+
+        let (mut server_ws2, mut client_ws2) = make_duplex_ws_pair().await;
+        let t2 = tokio::spawn(async move {
+            run_funasr_turn_with_config(&mut server_ws2, &closed_url, "2pass", "zh").await
+        });
+        let ready = recv_json(&mut client_ws2).await;
+        assert_eq!(ready["type"], "ready");
+        let err2 = recv_json(&mut client_ws2).await;
+        assert_eq!(err2["type"], "error");
+        assert_eq!(err2["code"], "asr_upstream_unreachable");
+        assert!(t2.await.unwrap());
     }
 }

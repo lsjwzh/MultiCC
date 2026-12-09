@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
 
 import '../i18n.dart';
 import '../services/settings_service.dart';
@@ -32,9 +31,11 @@ class VoiceComposerController extends ChangeNotifier {
     VoiceClipBuilder? buildClip,
   }) : _settings = settings,
        _target = target,
+       _hasCustomDictationBuilder =
+           buildDictation != null || debugDictationBuilder != null,
        _buildDictation =
            buildDictation ?? debugDictationBuilder ?? _defaultDictation,
-       _clip = (buildClip ?? debugClipBuilder ?? _defaultClip)() {
+       _buildClip = buildClip ?? debugClipBuilder ?? _defaultClip {
     // 输入框被清空（用户全删）就不再算作听写来源。
     _target.addListener(_onTargetChanged);
     _warmReadiness();
@@ -55,8 +56,15 @@ class VoiceComposerController extends ChangeNotifier {
 
   SettingsService _settings;
   final TextEditingController _target;
+  final bool _hasCustomDictationBuilder;
   final VoiceDictationBuilder _buildDictation;
-  final VoiceClipRecording _clip;
+  final VoiceClipBuilder _buildClip;
+  VoiceClipRecording? _clip;
+
+  VoiceClipRecording _ensureClip() => _clip ??= _buildClip();
+
+  @visibleForTesting
+  bool get hasInitializedClip => _clip != null;
 
   // 流式听写（/ws/voice）：边说边出字 + 实时润色，对齐 web 的语音 HUD。服务端
   // ASR 或麦克风不可用时回退到下面的 m4a → /api/voice/stt 整段上传。
@@ -93,8 +101,8 @@ class VoiceComposerController extends ChangeNotifier {
     _warmReadiness();
   }
 
-  bool get isRecording => _clip.isRecording;
-  bool get isTranscribing => _clip.isTranscribing;
+  bool get isRecording => _clip?.isRecording ?? false;
+  bool get isTranscribing => _clip?.isTranscribing ?? false;
 
   VoiceDictationService? get dictation => _dictation;
   bool get dictationBusy => _dictation?.isBusy ?? false;
@@ -114,7 +122,7 @@ class VoiceComposerController extends ChangeNotifier {
     _target.removeListener(_onTargetChanged);
     _dictation?.removeListener(_onDictationChanged);
     _dictation?.dispose();
-    _clip.dispose();
+    _clip?.dispose();
     super.dispose();
   }
 
@@ -127,7 +135,7 @@ class VoiceComposerController extends ChangeNotifier {
       await commit(context);
       return;
     }
-    if (_clip.isRecording) {
+    if (_clip?.isRecording ?? false) {
       await _toggleRecording(context);
       return;
     }
@@ -159,17 +167,33 @@ class VoiceComposerController extends ChangeNotifier {
   /// 记录当前控制器已经做过后台预热的 `${host}|${token}`，避免每次 build 重复发请求。
   String? _warmAttemptedKey;
 
+  bool get _shouldPrewarmWs =>
+      !_hasCustomDictationBuilder && debugDictationBuilder == null;
+
   void _warmReadiness() {
     if (debugReadinessProbe != null) return;
     if (_settings.host.trim().isEmpty) return;
     final key = _readinessKey(_settings);
     if (_warmAttemptedKey == key) return;
     _warmAttemptedKey = key;
-    if (_globalConfirmedReady[key] == true ||
-        _inFlightReadiness.containsKey(key)) {
+    if (_globalConfirmedReady[key] == true) {
+      if (_shouldPrewarmWs) {
+        unawaited(VoiceDictationService.prewarm(_settings));
+      }
       return;
     }
-    unawaited(_startCachedProbe(_settings, key));
+    final settings = _settings;
+    final probeFuture =
+        _inFlightReadiness[key] ?? _startCachedProbe(settings, key);
+    if (_shouldPrewarmWs) {
+      unawaited(
+        probeFuture.then((r) {
+          if (r != null && r['ready'] == true) {
+            unawaited(VoiceDictationService.prewarm(settings));
+          }
+        }),
+      );
+    }
   }
 
   static Future<Map<String, dynamic>?> _startCachedProbe(
@@ -244,7 +268,10 @@ class VoiceComposerController extends ChangeNotifier {
       debugReadinessProbe;
 
   static Future<Map<String, dynamic>> _defaultProbe(SettingsService s) =>
-      ManageService(settings: s).fetchVoiceReadiness();
+      ManageService(
+        settings: s,
+        httpClient: VoiceDictationService.sharedHttpClient,
+      ).fetchVoiceReadiness();
 
   void _offerSetup(BuildContext context, [Map<String, dynamic>? readiness]) {
     _confirmedReady = false;
@@ -376,7 +403,8 @@ class VoiceComposerController extends ChangeNotifier {
   }
 
   Future<void> _toggleRecording(BuildContext context) async {
-    if (_clip.isRecording) {
+    final clip = _ensureClip();
+    if (clip.isRecording) {
       await _stopAndTranscribe(context);
     } else {
       await _startRecording();
@@ -384,14 +412,16 @@ class VoiceComposerController extends ChangeNotifier {
   }
 
   Future<void> _startRecording() async {
-    if (!await _clip.start()) return;
+    if (!await _ensureClip().start()) return;
     if (_live) notifyListeners();
   }
 
   Future<void> _stopAndTranscribe(BuildContext context) async {
+    final clip = _clip;
+    if (clip == null) return;
     notifyListeners();
     try {
-      final text = await _clip.stopAndTranscribe(_settings);
+      final text = await clip.stopAndTranscribe(_settings);
       if (text.isNotEmpty && context.mounted) {
         _showVoicePanel(context, text);
       }
@@ -609,7 +639,7 @@ class VoiceComposerController extends ChangeNotifier {
       if (_settings.token.isNotEmpty) {
         headers['X-Access-Token'] = _settings.token;
       }
-      final res = await http
+      final res = await VoiceDictationService.sharedHttpClient
           .post(uri, headers: headers, body: jsonEncode({'raw': raw}))
           .timeout(const Duration(seconds: 30));
       if (res.statusCode != 200) return null;
