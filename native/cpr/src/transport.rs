@@ -185,6 +185,102 @@ fn client_for_proxy_timeout(
     Ok(client)
 }
 
+/// Structured transport probe: one JSON line on stdout (the same file the
+/// gateway's `createLogger` writes). Never includes request headers or the
+/// prompt body, only sizes, timings and the upstream host.
+fn probe_log(event: &str, fields: Value) {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as f64)
+        .unwrap_or(0.0);
+    let mut record = serde_json::Map::new();
+    record.insert(
+        "ts".into(),
+        Value::String(multicc_core::js::date_to_iso_string(millis).unwrap_or_default()),
+    );
+    record.insert("level".into(), Value::String("info".into()));
+    record.insert("service".into(), Value::String("multicc".into()));
+    record.insert("event".into(), Value::String(event.into()));
+    if let Value::Object(fields) = fields {
+        for (key, value) in fields {
+            record.insert(key, value);
+        }
+    }
+    println!("{}", Value::Object(record));
+}
+
+fn url_host(url: &str) -> &str {
+    url.split_once("://")
+        .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
+        .unwrap_or(url)
+}
+
+#[derive(Clone)]
+struct ProbeContext {
+    session: String,
+    provider_id: String,
+    model: String,
+    protocol: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    client: Client,
+    connect_timeout_ms: Option<u64>,
+    headers_timeout_ms: u64,
+}
+
+/// Fire a tiny request at the exact same endpoint: once through the pooled
+/// client (same keep-alive/TLS connection) and once through a fresh client.
+/// If only the pooled probe hangs, the existing connection is dead; if both
+/// hang, the whole process→upstream path is stalled; if both pass while the
+/// real request is silent, the payload itself is being parked upstream.
+async fn probe_request(context: &ProbeContext, pooled: bool) -> Value {
+    let started = Instant::now();
+    let mode = if pooled { "pooled" } else { "fresh" };
+    let client = if pooled {
+        context.client.clone()
+    } else {
+        let timeout_ms = context
+            .connect_timeout_ms
+            .filter(|value| *value > 0)
+            .unwrap_or(30_000);
+        match Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_millis(timeout_ms))
+            .build()
+        {
+            Ok(client) => client,
+            Err(error) => {
+                return json!({"mode": mode, "ok": false, "elapsedMs": 0u64,
+                    "error": format!("client build failed: {error}")})
+            }
+        }
+    };
+    let body = if context.protocol == "claude" {
+        json!({"model": &context.model, "max_tokens": 1,
+            "messages": [{"role": "user", "content": "ping"}]})
+    } else {
+        json!({"model": &context.model, "input": "ping", "max_output_tokens": 1})
+    };
+    let mut request = client
+        .post(&context.url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body.to_string());
+    for (name, value) in &context.headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    match tokio::time::timeout(Duration::from_secs(15), request.send()).await {
+        Ok(Ok(response)) => json!({"mode": mode, "ok": true,
+            "status": response.status().as_u16(),
+            "elapsedMs": started.elapsed().as_millis().min(u64::MAX as u128) as u64}),
+        Ok(Err(error)) => json!({"mode": mode, "ok": false,
+            "elapsedMs": started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            "error": format!("{}", error.without_url())}),
+        Err(_) => json!({"mode": mode, "ok": false, "elapsedMs": 15_000u64,
+            "error": "probe timeout"}),
+    }
+}
+
 pub struct Exchange {
     cancel: CancellationToken,
     stream_watch: Arc<StreamWatch>,
@@ -498,6 +594,81 @@ impl Exchange {
         state.headers_ms = 0;
         state.received_bytes = 0;
         state.metrics_at = None;
+        let started = Instant::now();
+        probe_log(
+            "native_transport_request",
+            json!({
+                "session": &state.plan.route.session_id,
+                "providerId": &state.plan.route.provider_id,
+                "providerName": &state.plan.provider_name,
+                "model": &state.plan.route.model,
+                "apiPath": &state.plan.route.api_path,
+                "stream": state.plan.route.is_stream,
+                "host": url_host(&state.plan.url),
+                "bodyBytes": state.plan.body.len(),
+                "attempt": state.attempt,
+                "connectTimeoutMs": state.plan.connect_timeout_ms,
+                "headersTimeoutMs": state.plan.headers_timeout_ms,
+            }),
+        );
+        let probe_context = ProbeContext {
+            session: state.plan.route.session_id.clone(),
+            provider_id: state.plan.route.provider_id.clone(),
+            model: state.plan.route.model.clone(),
+            protocol: state.plan.route.protocol.clone(),
+            url: state.plan.url.clone(),
+            headers: state
+                .plan
+                .headers
+                .iter()
+                .filter(|(name, _)| {
+                    !["content-length", "host", "connection", "transfer-encoding"]
+                        .contains(&name.to_ascii_lowercase().as_str())
+                })
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
+            client: state.client.clone(),
+            connect_timeout_ms: state.plan.connect_timeout_ms,
+            headers_timeout_ms: state.plan.headers_timeout_ms,
+        };
+        let stop_watch = CancellationToken::new();
+        let watch_stop = stop_watch.clone();
+        let probe_task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(15));
+            tick.tick().await;
+            let mut probed = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = watch_stop.cancelled() => break,
+                    _ = tick.tick() => {}
+                }
+                let elapsed = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                probe_log(
+                    "native_transport_headers_wait",
+                    json!({
+                        "session": &probe_context.session,
+                        "providerId": &probe_context.provider_id,
+                        "model": &probe_context.model,
+                        "elapsedMs": elapsed,
+                        "headersTimeoutMs": probe_context.headers_timeout_ms,
+                    }),
+                );
+                if !probed && elapsed >= 20_000 {
+                    probed = true;
+                    let pooled = probe_request(&probe_context, true).await;
+                    probe_log(
+                        "native_transport_probe",
+                        json!({"session": &probe_context.session, "result": pooled}),
+                    );
+                    let fresh = probe_request(&probe_context, false).await;
+                    probe_log(
+                        "native_transport_probe",
+                        json!({"session": &probe_context.session, "result": fresh}),
+                    );
+                }
+            }
+        });
         let mut headers = HeaderMap::new();
         for (name, value) in &state.plan.headers {
             headers.insert(
@@ -513,18 +684,74 @@ impl Exchange {
             .headers(headers)
             .body(state.plan.body.clone())
             .send();
-        let response = tokio::select! {
+        let result = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err("CLIENT_DISCONNECTED".into()),
-            result = tokio::time::timeout(Duration::from_millis(state.plan.headers_timeout_ms), request) => result.map_err(|_| format!("UPSTREAM_HEADERS_TIMEOUT: 等待上游响应头超过 {} 毫秒", state.plan.headers_timeout_ms))?.map_err(|error| {
-                let code = if state.plan.connect_timeout_ms.is_some() && error.is_connect() && error.is_timeout() {
+            _ = cancel.cancelled() => {
+                stop_watch.cancel();
+                probe_task.abort();
+                return Err("CLIENT_DISCONNECTED".into());
+            }
+            result = tokio::time::timeout(Duration::from_millis(state.plan.headers_timeout_ms), request) => result,
+        };
+        stop_watch.cancel();
+        probe_task.abort();
+        let response = match result {
+            Err(_) => {
+                probe_log(
+                    "native_transport_headers_failed",
+                    json!({
+                        "session": &state.plan.route.session_id,
+                        "providerId": &state.plan.route.provider_id,
+                        "model": &state.plan.route.model,
+                        "elapsedMs": started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                        "code": "UPSTREAM_HEADERS_TIMEOUT",
+                        "headersTimeoutMs": state.plan.headers_timeout_ms,
+                    }),
+                );
+                return Err(format!(
+                    "UPSTREAM_HEADERS_TIMEOUT: 等待上游响应头超过 {} 毫秒",
+                    state.plan.headers_timeout_ms
+                ));
+            }
+            Ok(Err(error)) => {
+                let code = if state.plan.connect_timeout_ms.is_some()
+                    && error.is_connect()
+                    && error.is_timeout()
+                {
                     "MODEL_CONNECT_TIMEOUT"
                 } else {
                     "UPSTREAM_CONNECT_FAILED"
                 };
-                transport_error(code, error, &state.plan)
-            })?,
+                let message = transport_error(code, error, &state.plan);
+                probe_log(
+                    "native_transport_headers_failed",
+                    json!({
+                        "session": &state.plan.route.session_id,
+                        "providerId": &state.plan.route.provider_id,
+                        "model": &state.plan.route.model,
+                        "elapsedMs": started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                        "code": code,
+                        "detail": message.chars().take(300).collect::<String>(),
+                    }),
+                );
+                return Err(message);
+            }
+            Ok(Ok(response)) => response,
         };
+        probe_log(
+            "native_transport_headers",
+            json!({
+                "session": &state.plan.route.session_id,
+                "providerId": &state.plan.route.provider_id,
+                "model": &state.plan.route.model,
+                "status": response.status().as_u16(),
+                "elapsedMs": started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                "httpVersion": format!("{:?}", response.version()),
+                "server": response.headers().get("server").and_then(|value| value.to_str().ok()).unwrap_or(""),
+                "cfRay": response.headers().get("cf-ray").and_then(|value| value.to_str().ok()).unwrap_or(""),
+                "contentType": response.headers().get("content-type").and_then(|value| value.to_str().ok()).unwrap_or(""),
+            }),
+        );
         state.status = response.status().as_u16();
         state.headers_ms = state
             .dial_at
@@ -685,16 +912,39 @@ impl Exchange {
             let next = match next {
                 Ok(v) => v,
                 Err(error) => {
+                    let message = transport_error("UPSTREAM_STREAM_FAILED", error, &state.plan);
+                    probe_log(
+                        "native_transport_stream_failed",
+                        json!({
+                            "session": &state.plan.route.session_id,
+                            "providerId": &state.plan.route.provider_id,
+                            "model": &state.plan.route.model,
+                            "status": state.status,
+                            "elapsedMs": state.dial_at.map(|t| t.elapsed().as_millis().min(u64::MAX as u128) as u64).unwrap_or(0),
+                            "receivedBytes": state.received_bytes,
+                            "detail": message.chars().take(300).collect::<String>(),
+                        }),
+                    );
                     state.response = None;
                     state.done = true;
-                    return Err(transport_error(
-                        "UPSTREAM_STREAM_FAILED",
-                        error,
-                        &state.plan,
-                    ));
+                    return Err(message);
                 }
             };
             if let Some(bytes) = &next {
+                if state.received_bytes == 0 && !bytes.is_empty() {
+                    probe_log(
+                        "native_transport_first_byte",
+                        json!({
+                            "session": &state.plan.route.session_id,
+                            "providerId": &state.plan.route.provider_id,
+                            "model": &state.plan.route.model,
+                            "status": state.status,
+                            "elapsedMs": state.dial_at.map(|t| t.elapsed().as_millis().min(u64::MAX as u128) as u64).unwrap_or(0),
+                            "headersMs": state.headers_ms,
+                            "bytes": bytes.len(),
+                        }),
+                    );
+                }
                 state.received_bytes = state.received_bytes.saturating_add(bytes.len() as u64);
                 state.observer.feed(bytes);
             } else {
@@ -741,6 +991,17 @@ impl Exchange {
                 }
                 state.response = None;
                 state.done = true;
+                probe_log(
+                    "native_transport_stream_end",
+                    json!({
+                        "session": &state.plan.route.session_id,
+                        "providerId": &state.plan.route.provider_id,
+                        "model": &state.plan.route.model,
+                        "status": state.status,
+                        "elapsedMs": state.dial_at.map(|t| t.elapsed().as_millis().min(u64::MAX as u128) as u64).unwrap_or(0),
+                        "receivedBytes": state.received_bytes,
+                    }),
+                );
             }
             if !data.is_empty() || done {
                 return Ok(state.chunk(data, done));
