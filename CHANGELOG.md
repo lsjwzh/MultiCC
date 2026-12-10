@@ -2,6 +2,10 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.12 - Web chat header cleanup (2026-12-10)
+
+- Remove the language toggle button from the Web chat header.
+
 ## v2.27.11 - Voice dictation pooling, classification hardening, and gateway turn refactor (2026-12-09)
 
 - Reuse warm voice-dictation WebSocket connections across recordings on Web and Flutter with a prewarmed hot pool and lazy ticket fetch, and flush the audio worklet within 50 ms on stop so the last words are not lost.
