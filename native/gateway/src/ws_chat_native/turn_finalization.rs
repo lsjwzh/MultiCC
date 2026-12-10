@@ -100,11 +100,31 @@ pub(super) fn classify_replay_fence(has_tools: bool, has_content: bool) -> &'sta
     }
 }
 
-/// Maps the settled `(phase, has_open_question)` pair to `(classifyState, runState)`
-/// written into `taskState` and synced to `task_board`.
+/// Returns true only when cancellation was explicitly triggered by a user/control-plane
+/// cancel request (`manual_cancel`), as opposed to server shutdown (`shutdown`) or an
+/// unexpected upstream/CLI interruption (`None`).
+pub(super) fn is_user_manual_cancel(cancel_source: Option<&str>) -> bool {
+    cancel_source == Some("manual_cancel")
+}
+
+/// Maps `turn.cancel_source` to the persisted `taskState.cancelReason`.
+pub(super) fn cancel_reason_for_source(cancel_source: Option<&str>) -> &'static str {
+    match cancel_source {
+        Some("manual_cancel") => "user_cancelled",
+        Some("shutdown") => "server_restart",
+        Some(other) if !other.trim().is_empty() => "interrupted",
+        _ => "provider_cancelled",
+    }
+}
+
+/// Maps the settled `(phase, has_open_question, cancel_source)` tuple to
+/// `(classifyState, runState)` written into `taskState` and synced to `task_board`.
+/// Only explicit manual cancellations settle to `runState = "idle"`; non-user
+/// interruptions (server restart, upstream/CLI cancel) settle to `"error"`.
 pub(super) fn classify_and_run_state(
     phase: &str,
     has_open_question: bool,
+    cancel_source: Option<&str>,
 ) -> (&'static str, &'static str) {
     let classify_state = if has_open_question || phase == "waiting" {
         "W"
@@ -118,7 +138,11 @@ pub(super) fn classify_and_run_state(
     } else if phase == "failed" {
         "error"
     } else if phase == "released" {
-        "idle"
+        if is_user_manual_cancel(cancel_source) {
+            "idle"
+        } else {
+            "error"
+        }
     } else {
         "succeeded"
     };
@@ -876,16 +900,14 @@ async fn persist_task_state_and_board(
     let session_id = id.to_owned();
     let turn_id_owned = turn_id.to_owned();
     let task_opt = turn.task.clone();
-    let cancel_reason = match turn.cancel_source {
-        Some("shutdown") => "server_restart",
-        _ => "user_cancelled",
-    };
+    let cancel_reason = cancel_reason_for_source(turn.cancel_source);
     let persisted_error = api_error.clone();
     let auto_route = (phase == "succeeded")
         .then(|| provider::remembered_route(&state.stored.record, &turn.route))
         .flatten();
     let now_end = auth_runtime::now_ms();
-    let (classify_state, run_state) = classify_and_run_state(phase, awaiting.is_some());
+    let (classify_state, run_state) =
+        classify_and_run_state(phase, awaiting.is_some(), turn.cancel_source);
     let prev_task_state = state
         .stored
         .record
@@ -1081,17 +1103,33 @@ async fn emit_route_and_notify(
             .unwrap_or_default();
         }
     }
-    let error_notice = (effective_phase == "failed").then(|| {
-        optional_text(api_error, "userAction")
-            .or_else(|| optional_text(api_error, "rootCause"))
-            .or_else(|| optional_text(api_error, "reason"))
-            .unwrap_or_else(|| "API 异常，未自动重试".to_owned())
-    });
+    let unexpected_cancel =
+        effective_phase == "released" && !is_user_manual_cancel(turn.cancel_source);
+    let notify_phase = if unexpected_cancel {
+        "failed"
+    } else {
+        effective_phase
+    };
+    let error_notice = if effective_phase == "failed" {
+        Some(
+            optional_text(api_error, "userAction")
+                .or_else(|| optional_text(api_error, "rootCause"))
+                .or_else(|| optional_text(api_error, "reason"))
+                .unwrap_or_else(|| "API 异常，未自动重试".to_owned()),
+        )
+    } else if unexpected_cancel {
+        Some(match turn.cancel_source {
+            Some("shutdown") => "服务重启导致中断".to_owned(),
+            _ => "执行被异常中断".to_owned(),
+        })
+    } else {
+        None
+    };
     let should_emit_notify =
         (!is_system_session || turn.task.is_some()) || (codex && phase != "failed");
     if should_emit_notify {
         let (notify_js, notify_json) = frames::notify_frame(
-            effective_phase,
+            notify_phase,
             &goal,
             Some(effective_classify),
             None,
@@ -1483,14 +1521,49 @@ mod tests {
     #[test]
     fn classify_and_run_state_maps_all_phases_and_open_question_override() {
         assert_eq!(
-            classify_and_run_state("succeeded", false),
+            classify_and_run_state("succeeded", false, None),
             ("D", "succeeded")
         );
-        assert_eq!(classify_and_run_state("succeeded", true), ("W", "waiting"));
-        assert_eq!(classify_and_run_state("waiting", false), ("W", "waiting"));
-        assert_eq!(classify_and_run_state("failed", false), ("E", "error"));
-        assert_eq!(classify_and_run_state("failed", true), ("W", "waiting"));
-        assert_eq!(classify_and_run_state("released", false), ("E", "idle"));
+        assert_eq!(
+            classify_and_run_state("succeeded", true, None),
+            ("W", "waiting")
+        );
+        assert_eq!(
+            classify_and_run_state("waiting", false, None),
+            ("W", "waiting")
+        );
+        assert_eq!(
+            classify_and_run_state("failed", false, None),
+            ("E", "error")
+        );
+        assert_eq!(
+            classify_and_run_state("failed", true, None),
+            ("W", "waiting")
+        );
+        // Only explicit manual cancellation settles to idle; shutdown / upstream cancel are errors.
+        assert_eq!(
+            classify_and_run_state("released", false, Some("manual_cancel")),
+            ("E", "idle")
+        );
+        assert_eq!(
+            classify_and_run_state("released", false, Some("shutdown")),
+            ("E", "error")
+        );
+        assert_eq!(
+            classify_and_run_state("released", false, None),
+            ("E", "error")
+        );
+    }
+
+    #[test]
+    fn cancel_reason_distinguishes_manual_shutdown_and_provider_cancel() {
+        assert_eq!(
+            cancel_reason_for_source(Some("manual_cancel")),
+            "user_cancelled"
+        );
+        assert_eq!(cancel_reason_for_source(Some("shutdown")), "server_restart");
+        assert_eq!(cancel_reason_for_source(None), "provider_cancelled");
+        assert_eq!(cancel_reason_for_source(Some("watchdog")), "interrupted");
     }
 
     #[test]

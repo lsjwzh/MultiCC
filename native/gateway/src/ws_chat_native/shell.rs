@@ -1354,7 +1354,7 @@ impl Delivery {
         outcome: Value,
     ) -> Result<(), String> {
         let classify_state =
-            super::turn_finalization::classify_and_run_state(phase, awaiting.is_some()).0;
+            super::turn_finalization::classify_and_run_state(phase, awaiting.is_some(), None).0;
         let result = response(self.change("scheduleCompleteAtomicExperimental", json!({
             "expectedTaskIdJson":json!(self.task).to_string(),
             "expectedDeliveryId":self.entry,"expectedAttempt":self.attempt,

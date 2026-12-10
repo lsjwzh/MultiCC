@@ -78,7 +78,7 @@ test('read-only task boot hydrates the original chat renderers without opening a
   assert.deepEqual(rendered.identity, ['Archived task', 'task-old']);
   assert.equal(rendered.plan.value.messages[0].tools[0].name, 'Read');
   assert.equal(rendered.queue[0][0].entryId, 'q1');
-  assert.deepEqual(JSON.parse(JSON.stringify(rendered.classify)), ['ship', 'done', 'D', '', { goalState: null, cancelledAt: null }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(rendered.classify)), ['ship', 'done', 'D', '', { goalState: null, cancelledAt: null, cancelReason: null }]);
   assert.equal(rendered.artifacts.taskId, 'task-old');
   assert.equal(context.statusEl.textContent, '只读历史');
   // The persisted apiError envelope rides the same snapshot, so the read-only
@@ -106,7 +106,16 @@ test('read-only task boot hydrates the original chat renderers without opening a
       MultiCCChatSessionQueue: { render: () => {} }, MultiCCTaskArtifacts: { setScope: () => {} } },
     renderApiError: envelope => { rendered3.apiError = envelope; } };
   await vm.runInNewContext(boot + '\nbootChatEntry();', context3);
-  assert.equal(rendered3.apiError, undefined, 'a cancelled turn is not an upstream failure');
+  assert.equal(rendered3.apiError, undefined, 'a user-cancelled turn is not an upstream failure');
+  const rendered4 = {};
+  const context4 = { ...context2, _taskId: 'task-restart',
+    _params: new URLSearchParams({ task: 'task-restart', readOnly: '1' }),
+    window: { fetch: async () => response({ task: { title: 't' }, messages: [], execution: { queue: {}, classify: {
+      state: 'E', goal: 'g', phase: 'done', apiError: { provider: 'claude' }, cancelledAt: 1, cancelReason: 'server_restart' } } }),
+      MultiCCChatSessionQueue: { render: () => {} }, MultiCCTaskArtifacts: { setScope: () => {} } },
+    renderApiError: envelope => { rendered4.apiError = envelope; } };
+  await vm.runInNewContext(boot + '\nbootChatEntry();', context4);
+  assert.deepEqual(rendered4.apiError, { provider: 'claude' }, 'server_restart interruption keeps the error banner');
 });
 
 test('task-link HTTP failures do not enter a second UI', async () => {

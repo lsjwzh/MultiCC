@@ -719,6 +719,12 @@
       };
     }
 
+    function isUserManualCancel(source) {
+      if (!source?.cancelledAt) return false;
+      const reason = String(source.cancelReason || '').trim();
+      return !reason || reason === 'user_cancelled';
+    }
+
     // Repaint in place when only the freshness changed: the goal/phase/state the
     // bar was last given are still the ones to show.
     function applyAuxVerdictStaleness(source) {
@@ -727,6 +733,7 @@
       renderAuxClassify(lastVerdict.goal, lastVerdict.phase, lastVerdict.classifyState, lastVerdict.code, {
         goalState: lastVerdict.goalState,
         cancelledAt: lastVerdict.cancelledAt,
+        cancelReason: lastVerdict.cancelReason,
         // The repaint freshness must restate the staleness just applied —
         // renderAuxClassify re-reads freshness wholesale, so omitting it here
         // would immediately wipe the marker this event exists to paint.
@@ -736,7 +743,8 @@
 
     function renderAuxClassify(goal, phase, classifyState, code, freshness) {
       lastVerdict = { goal, phase, classifyState, code, goalState: freshness?.goalState || null,
-        cancelledAt: freshness?.cancelledAt || null };
+        cancelledAt: freshness?.cancelledAt || null,
+        cancelReason: freshness?.cancelReason || null };
       if (freshness && typeof freshness === 'object') verdictStaleness = readStaleness(freshness);
       const bar = doc.getElementById('aux-classify-bar');
       if (!bar) return;
@@ -760,9 +768,9 @@
       const phaseLabel = phaseLabels[String(phase || '').toLowerCase()] || '';
       if (phaseEl) { phaseEl.textContent = phaseLabel; phaseEl.style.display = phaseLabel ? '' : 'none'; }
       const display = classifyDisplay(classifyState || 'P');
-      // 用户主动停止的轮次判定仍是 E，但徽标该说「已取消」而不是「API 异常」——
-      // cancelled 是 session 域的正式状态（status-presentation.js），与任务卡同源。
-      if (String(classifyState || '') === 'E' && freshness?.cancelledAt) {
+      // 仅用户主动停止的轮次把 E 徽标改成「已取消」；服务重启/上游异常中断
+      // （cancelReason 为 server_restart / provider_cancelled 等）保持 error。
+      if (String(classifyState || '') === 'E' && isUserManualCancel(freshness)) {
         display.status = 'cancelled';
         display.barTint = 'cancelled';
         display.label = translate('statusCancelled');
