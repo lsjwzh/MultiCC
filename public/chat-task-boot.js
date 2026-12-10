@@ -140,11 +140,16 @@ async function bootChatEntry() {
       window.MultiCCChatSessionQueue?.render(queue.queued || [], queue, document);
       const classify = snapshot.execution?.classify;
       if (classify?.state) renderAuxClassify(classify.goal, classify.phase, classify.state, '', {
-        goalState: classify.goalState || null, cancelledAt: classify.cancelledAt || null,
+        goalState: classify.goalState || null,
+        cancelledAt: classify.cancelledAt || null,
+        cancelReason: classify.cancelReason || null,
       });
       // 与 WS task_state 同一份落盘信封：只读页重开同样重画上次的 API 异常
-      // 横幅；用户主动停止（cancelledAt）的轮次不算上游故障，不画。
-      if (classify?.apiError && !classify?.cancelledAt && typeof renderApiError === 'function') {
+      // 横幅；仅用户主动停止的轮次不算故障，不画。
+      const cancelReason = String(classify?.cancelReason || '').trim();
+      const isUserCancelled = Boolean(classify?.cancelledAt)
+        && (!cancelReason || cancelReason === 'user_cancelled');
+      if (classify?.apiError && !isUserCancelled && typeof renderApiError === 'function') {
         renderApiError(classify.apiError);
       }
       window.MultiCCTaskArtifacts?.setScope({ taskId: _taskId });

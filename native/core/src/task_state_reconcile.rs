@@ -92,16 +92,38 @@ fn is_meaningful_work_category_field(key: &str, value: &Value) -> bool {
     true
 }
 
+/// Returns true only when `taskState` represents an explicit user-initiated
+/// cancellation (`cancelledAt` set, no `apiError`, and `cancelReason` is either
+/// `"user_cancelled"` or absent for legacy manual-cancel records).
+/// Non-user interruptions (such as `"server_restart"` or `"provider_cancelled"`)
+/// are faults and must resolve to `runState = "error"`, not `"idle"`.
+fn is_user_cancelled_task_state(state: &Map<String, Value>) -> bool {
+    let has_cancelled_at = state
+        .get("cancelledAt")
+        .is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
+    if !has_cancelled_at {
+        return false;
+    }
+    if state.get("apiError").is_some_and(|v| !v.is_null()) {
+        return false;
+    }
+    match state
+        .get("cancelReason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None | Some("user_cancelled") => true,
+        Some(_) => false,
+    }
+}
+
 fn apply_classify_override(state: &mut Map<String, Value>, letter: &'static str, at: f64) {
     state.insert("classifyState".into(), Value::String(letter.into()));
     if at > 0.0 {
         state.insert("classifyUpdatedAt".into(), json!(at));
     }
-    let cancelled_e = letter == "E"
-        && state
-            .get("cancelledAt")
-            .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
-        && state.get("apiError").is_none_or(Value::is_null);
+    let cancelled_e = letter == "E" && is_user_cancelled_task_state(state);
     let next_run_state = if cancelled_e {
         "idle"
     } else {
@@ -277,6 +299,20 @@ pub fn reconcile_task_state(
         }
     }
 
+    // 6. Normalize non-user-cancelled E states that were historically persisted
+    //    with `runState: "idle"` (e.g. `server_restart` / `provider_cancelled`)
+    //    so task cards and read models surface them as `"error"`.
+    if state.get("classifyState").and_then(Value::as_str) == Some("E")
+        && state
+            .get("runState")
+            .and_then(Value::as_str)
+            .and_then(normalize_run_state_str)
+            == Some("idle")
+        && !is_user_cancelled_task_state(&state)
+    {
+        state.insert("runState".into(), Value::String("error".into()));
+    }
+
     Value::Object(state)
 }
 
@@ -285,16 +321,17 @@ pub fn reconciled_run_state_fact(
     record_run_state: Option<&str>,
 ) -> (Option<String>, Option<f64>) {
     let classify_letter = valid_classify_letter(task_state.get("classifyState"));
-    let cancelled = task_state
-        .get("cancelledAt")
-        .is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
+    let user_cancelled = task_state
+        .as_object()
+        .is_some_and(is_user_cancelled_task_state);
     let explicit_run_state = task_state
         .get("runState")
         .and_then(Value::as_str)
         .and_then(normalize_run_state_str);
     let run_state = match (explicit_run_state, classify_letter) {
-        (Some("idle"), Some("E")) if !cancelled => Some("error"),
+        (Some("idle"), Some("E")) if !user_cancelled => Some("error"),
         (Some(state), _) => Some(state),
+        (None, Some("E")) if user_cancelled => Some("idle"),
         (None, Some(letter)) => Some(letter_to_run_state(letter)),
         (None, None) => record_run_state.and_then(normalize_run_state_str),
     }
@@ -741,7 +778,7 @@ mod tests {
     }
 
     #[test]
-    fn newer_schedule_classify_e_preserves_cancelled_idle_state() {
+    fn newer_schedule_classify_e_preserves_user_cancelled_idle_state() {
         let persisted = json!({
             "goal": "对比阿里云与腾讯云ECS/EIP方案并选定购买方案",
             "classifyState": "E",
@@ -749,7 +786,7 @@ mod tests {
             "classifyUpdatedAt": 1000,
             "endedAt": 1000,
             "cancelledAt": 1000,
-            "cancelReason": "server_restart",
+            "cancelReason": "user_cancelled",
             "apiError": null,
         });
         let sched = schedule(
@@ -764,10 +801,55 @@ mod tests {
         assert_eq!(out["classifyState"], "E");
         assert_eq!(out["runState"], "idle");
         assert_eq!(out["cancelledAt"], 1000);
-        assert_eq!(out["cancelReason"], "server_restart");
+        assert_eq!(out["cancelReason"], "user_cancelled");
         assert_eq!(
             reconciled_run_state_fact(&out, Some("idle")),
             (Some("idle".into()), Some(1500.0))
         );
+    }
+
+    #[test]
+    fn non_user_cancelled_e_resolves_to_error_not_idle() {
+        for reason in ["server_restart", "provider_cancelled", "interrupted"] {
+            let persisted = json!({
+                "goal": "修复 limitbar 首开消失问题",
+                "classifyState": "E",
+                "runState": "idle",
+                "classifyUpdatedAt": 1000,
+                "endedAt": 1000,
+                "cancelledAt": 1000,
+                "cancelReason": reason,
+                "apiError": null,
+            });
+            // Without schedule override (historical persisted idle record) -> self-heals to error.
+            let direct = reconcile_task_state(Some(&persisted), None, None, false, None);
+            assert_eq!(direct["classifyState"], "E", "reason={reason}");
+            assert_eq!(direct["runState"], "error", "reason={reason}");
+            assert_eq!(
+                reconciled_run_state_fact(&persisted, Some("idle")),
+                (Some("error".into()), Some(1000.0)),
+                "reason={reason}"
+            );
+
+            // With newer schedule E -> stays error (never folded back to idle).
+            let sched = schedule(
+                Some("idle"),
+                Some("E"),
+                Some(1500.0),
+                None,
+                Some(1500.0),
+                false,
+            );
+            let with_sched =
+                reconcile_task_state(Some(&persisted), Some(&sched), None, false, None);
+            assert_eq!(with_sched["classifyState"], "E", "reason={reason}");
+            assert_eq!(with_sched["runState"], "error", "reason={reason}");
+            assert_eq!(with_sched["cancelReason"], reason);
+            assert_eq!(
+                reconciled_run_state_fact(&with_sched, Some("idle")),
+                (Some("error".into()), Some(1500.0)),
+                "reason={reason}"
+            );
+        }
     }
 }

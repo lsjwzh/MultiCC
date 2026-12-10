@@ -1609,6 +1609,15 @@ test('a cancelled E verdict presents 已取消 on the classify bar instead of AP
   assert.equal(stateEl.dataset.status, 'cancelled');
   assert.equal(bar.classList.contains('aux-stale'), true,
     'the staleness event must survive the repaint it triggers');
+  // Explicit user_cancelled also renders cancelled, while server_restart / provider_cancelled stay error.
+  liveUi.renderAuxClassify('实现登录', 'implementing', 'E', '', { cancelledAt: 123, cancelReason: 'user_cancelled' });
+  assert.equal(stateEl.dataset.status, 'cancelled');
+  liveUi.renderAuxClassify('实现登录', 'implementing', 'E', '', { cancelledAt: 123, cancelReason: 'server_restart' });
+  assert.equal(stateEl.dataset.status, 'error');
+  liveUi.applyAuxVerdictStaleness({ auxUnhealthy: true, auxUnhealthySince: 2 });
+  assert.equal(stateEl.dataset.status, 'error');
+  liveUi.renderAuxClassify('实现登录', 'implementing', 'E', '', { cancelledAt: 123, cancelReason: 'provider_cancelled' });
+  assert.equal(stateEl.dataset.status, 'error');
   liveUi.renderAuxClassify('实现登录', 'implementing', 'E', '', { cancelledAt: null });
   assert.equal(stateEl.dataset.status, 'error');
 });

@@ -893,16 +893,20 @@
             auxUnhealthy: message.auxUnhealthy, auxUnhealthySince: message.auxUnhealthySince,
             goalState: message.goalState || null,
             cancelledAt: message.cancelledAt || null,
+            cancelReason: message.cancelReason || null,
           });
           // The frame carries the persisted upstream-error envelope on the same
           // contract as api_error_policy (multicc_core::chat_task_state_frame). That
           // live event is never replayed, so this field is the only way a
-          // reopened page can re-render the bar. A user-stopped turn
-          // (cancelledAt) is not an upstream failure — the badge says 已取消
-          // and the bar stays hidden.
+          // reopened page can re-render the bar. Only a user-stopped turn
+          // (user_cancelled / legacy no-reason cancelledAt) suppresses it;
+          // server_restart / provider_cancelled interruptions remain faults.
           if (Object.prototype.hasOwnProperty.call(message, 'apiError')) {
             const apiError = message.apiError;
-            if (apiError && !message.cancelledAt) {
+            const cancelReason = String(message.cancelReason || '').trim();
+            const isUserCancelled = Boolean(message.cancelledAt)
+              && (!cancelReason || cancelReason === 'user_cancelled');
+            if (apiError && !isUserCancelled) {
               liveUi.renderApiError?.(apiError);
               // offer() is idempotent (chat-doctor.js), so every broadcast may
               // re-ask; only terminal failures get the doctor, as on the live
