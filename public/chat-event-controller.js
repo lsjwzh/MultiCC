@@ -467,6 +467,15 @@
         if (autoMode) state.activeProviderName = displayProviderName(message.providerRoute ? message.providerName : message.autoProvider?.providerName || '');
         else state.sessionProviderDisplayName = displayProviderName(message.providerName);
       }
+      if (message.providerBaseUrl !== undefined) {
+        if (autoMode) {
+          state.activeProviderBaseUrl = (message.providerRoute || message.autoProvider?.providerId)
+            ? (message.providerBaseUrl || '')
+            : '';
+        } else {
+          state.sessionProviderBaseUrl = message.providerBaseUrl || '';
+        }
+      }
       if (autoMode) state.activeProviderModel = visibleProviderModel(message.providerRoute?.model || message.autoProvider?.model);
       if (message.cliStates) state.sessionCliStates = message.cliStates;
       if (message.cliAvailability) state.cliAvailability = message.cliAvailability;
@@ -477,7 +486,8 @@
         if (message.model !== undefined) state.sessionModel = message.model || '';
       }
       if (message.effort !== undefined || message.providerName || message.effectiveModel !== undefined
-          || message.providerId !== undefined || message.providerSelection !== undefined
+          || message.providerId !== undefined || message.providerBaseUrl !== undefined
+          || message.providerSelection !== undefined
           || message.autoProvider || message.agent !== undefined) {
         host.updateEffortBtn?.();
         host.updateProviderBtn?.();
@@ -697,6 +707,11 @@
           if (message.routePhase === 'switched'
               || (message.routePhase === 'failed' && message.replayFence === 'none')) {
             discardAttemptBubble();
+          }
+          if (message.providerId && message.providerId !== state.activeProviderId) {
+            state.activeProviderBaseUrl = message.providerBaseUrl || '';
+          } else if (message.providerBaseUrl !== undefined) {
+            state.activeProviderBaseUrl = message.providerBaseUrl || '';
           }
           if (message.providerId) state.activeProviderId = message.providerId;
           if (message.providerName) state.activeProviderName = displayProviderName(message.providerName);

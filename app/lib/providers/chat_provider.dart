@@ -838,10 +838,21 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
         }
         refreshOpenCodeQuota();
         refreshCodexQuota();
+        final initBaseUrl = msg['providerBaseUrl']?.toString().trim();
         if (_providerSelection == null) {
-          _loadProviderBaseUrl();
+          if (initBaseUrl != null && initBaseUrl.isNotEmpty) {
+            _setProviderBaseUrl(initBaseUrl);
+          } else {
+            _loadProviderBaseUrl();
+          }
         } else {
-          _syncActualProviderBaseUrl();
+          if (_activeProviderId != null &&
+              initBaseUrl != null &&
+              initBaseUrl.isNotEmpty) {
+            _setProviderBaseUrl(initBaseUrl);
+          } else {
+            _syncActualProviderBaseUrl();
+          }
           refreshVendorQuotas();
         }
         _loadIdleBars();
@@ -1661,8 +1672,17 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
     final nextAppType = nextProviderId.isEmpty
         ? ''
         : (_providerCatalogAppTypes[nextProviderId] ?? _cli.appType);
+    final sameConcreteProvider =
+        _providerIdentityKnown &&
+        nextProviderId.isNotEmpty &&
+        nextProviderId == _providerLimitId &&
+        nextAppType.isNotEmpty &&
+        nextAppType == _providerLimitAppType;
+    final baseUrlHydrated =
+        sameConcreteProvider && _providerBaseUrl.isEmpty && next.isNotEmpty;
     final changed =
         _providerIdentityKnown &&
+        !baseUrlHydrated &&
         (next != _providerBaseUrl ||
             nextProviderId != _providerLimitId ||
             nextAppType != _providerLimitAppType);
@@ -1671,6 +1691,7 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
     _providerLimitAppType = nextAppType;
     if (changed) {
       _providerLimitRevision += 1;
+      _providerLimitInFlightKey = null;
       _providerLimitSnapshot = null;
       _activeProviderLimit = null;
       // The passive window bar belongs to whichever provider produced it. On a
@@ -1696,8 +1717,12 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
       // landed (or forever, if that fetch failed).
       _arkQuota = null;
       _kimiQuota = null;
+    } else if (baseUrlHydrated && _providerLimitSnapshot != null) {
+      applyProviderLimitSnapshot(_providerLimitSnapshot!);
     }
-    if (!_providerIdentityKnown || changed) refreshVendorQuotas();
+    if (!_providerIdentityKnown || changed || baseUrlHydrated) {
+      refreshVendorQuotas();
+    }
     _providerIdentityKnown = true;
   }
 

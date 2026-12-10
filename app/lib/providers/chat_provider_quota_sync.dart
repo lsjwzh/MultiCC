@@ -23,6 +23,9 @@ extension ProviderQuotaSync on ChatProvider {
       _claudeUsage = response;
       _activeProviderLimit = null;
     } else {
+      if (_claudeUsage != null && identical(_claudeUsage!['bar'], data['bar'])) {
+        _claudeUsage = null;
+      }
       _activeProviderLimit = data;
     }
     _notifyQuotaChanged();
@@ -34,7 +37,7 @@ extension ProviderQuotaSync on ChatProvider {
     String appType,
     String providerId,
   ) async {
-    final inFlightKey = '$appType:$providerId';
+    final inFlightKey = '$revision:$appType:$providerId';
     if (_providerLimitInFlightKey == inFlightKey) return;
     _providerLimitInFlightKey = inFlightKey;
     try {

@@ -57,6 +57,60 @@ fn official_models(home: &Path, account: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// Extracts the provider's configured upstream base URL using the same rules
+/// as catalog projection (Claude `ANTHROPIC_BASE_URL`, Codex `originalBaseUrl`
+/// or `base_url`; virtual providers have no concrete base URL).
+pub fn provider_base_url(record: &Value) -> String {
+    if truthy(&record["virtual"]) {
+        return String::new();
+    }
+    let Ok(cfg) = provider_catalog::config_of(record) else {
+        return String::new();
+    };
+    if string(&record["appType"]) == "claude" {
+        string(&cfg["env"]["ANTHROPIC_BASE_URL"]).to_owned()
+    } else {
+        let raw_base = provider_writes::toml_value(cfg.get("config"), "base_url");
+        cfg["proxyTarget"]["originalBaseUrl"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or(raw_base)
+    }
+}
+
+/// Resolves a concrete provider's base URL by `(app_type, id)`, falling back
+/// to an unscoped lookup when `app_type` does not match (for example cross-CLI
+/// Auto routes).
+pub fn resolve_provider_base_url(
+    data_root: &Path,
+    home: &Path,
+    app_type: &str,
+    id: &str,
+) -> Option<String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed == "_default_" {
+        return None;
+    }
+    if provider_registry::NativeProviderLine::parse(trimmed).is_some() {
+        return None;
+    }
+    let row = provider_catalog::lookup(data_root, home, app_type, trimmed)
+        .ok()
+        .flatten()
+        .or_else(|| {
+            (!app_type.is_empty())
+                .then(|| {
+                    provider_catalog::lookup(data_root, home, "", trimmed)
+                        .ok()
+                        .flatten()
+                })
+                .flatten()
+        })?;
+    let base = provider_base_url(&row);
+    (!base.is_empty()).then_some(base)
+}
+
 fn project(
     p: &Value,
     catalog_models: impl FnOnce(Option<&str>, bool) -> Vec<Value>,
@@ -324,4 +378,125 @@ pub fn aux_provider(
         base,
         official: summary["isOfficial"] == true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_base_url_extracts_claude_codex_and_virtual_shapes() {
+        let claude = json!({
+            "appType": "claude",
+            "settingsConfig": {
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://relay.example.com/claude-proxy/abc/remote"
+                }
+            }
+        });
+        assert_eq!(
+            provider_base_url(&claude),
+            "https://relay.example.com/claude-proxy/abc/remote"
+        );
+
+        let codex = json!({
+            "appType": "codex",
+            "settingsConfig": {
+                "config": "base_url = \"https://api.example.com/v1\"\nmodel = \"gpt-5\"\n"
+            }
+        });
+        assert_eq!(provider_base_url(&codex), "https://api.example.com/v1");
+
+        let codex_proxy = json!({
+            "appType": "codex",
+            "settingsConfig": {
+                "config": "base_url = \"http://127.0.0.1:8080/v1\"\n",
+                "proxyTarget": { "originalBaseUrl": "https://upstream.example.com/v1" }
+            }
+        });
+        assert_eq!(
+            provider_base_url(&codex_proxy),
+            "https://upstream.example.com/v1"
+        );
+
+        let virtual_provider = json!({
+            "appType": "claude",
+            "virtual": { "strategy": "priority" },
+            "settingsConfig": {
+                "env": { "ANTHROPIC_BASE_URL": "https://ignored.example.com" }
+            }
+        });
+        assert_eq!(provider_base_url(&virtual_provider), "");
+    }
+
+    #[test]
+    fn resolve_provider_base_url_handles_lookup_fallback_and_sentinels() {
+        let dir =
+            std::env::temp_dir().join(format!("multicc-provider-base-url-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            dir.join("providers.json"),
+            json!([
+                {
+                    "id": "relay-claude",
+                    "appType": "claude",
+                    "settingsConfig": {
+                        "env": { "ANTHROPIC_BASE_URL": "https://relay.example.com/claude-proxy/abc/remote" }
+                    }
+                },
+                {
+                    "id": "panel-codex",
+                    "appType": "codex",
+                    "settingsConfig": {
+                        "config": "base_url = \"https://panel.example.com/v1\"\n"
+                    }
+                },
+                {
+                    "id": "virt-1",
+                    "appType": "claude",
+                    "virtual": { "strategy": "priority" },
+                    "settingsConfig": {
+                        "env": { "ANTHROPIC_BASE_URL": "https://ignored.example.com" }
+                    }
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_provider_base_url(&dir, &home, "claude", "relay-claude").as_deref(),
+            Some("https://relay.example.com/claude-proxy/abc/remote")
+        );
+        // Cross-CLI Auto route fallback: querying with "codex" still finds a claude provider by id.
+        assert_eq!(
+            resolve_provider_base_url(&dir, &home, "codex", "relay-claude").as_deref(),
+            Some("https://relay.example.com/claude-proxy/abc/remote")
+        );
+        assert_eq!(
+            resolve_provider_base_url(&dir, &home, "codex", "panel-codex").as_deref(),
+            Some("https://panel.example.com/v1")
+        );
+        assert_eq!(
+            resolve_provider_base_url(&dir, &home, "claude", "virt-1"),
+            None
+        );
+        assert_eq!(resolve_provider_base_url(&dir, &home, "claude", ""), None);
+        assert_eq!(
+            resolve_provider_base_url(&dir, &home, "claude", "_default_"),
+            None
+        );
+        assert_eq!(
+            resolve_provider_base_url(&dir, &home, "claude", "claude-official"),
+            None
+        );
+        assert_eq!(
+            resolve_provider_base_url(&dir, &home, "claude", "missing"),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

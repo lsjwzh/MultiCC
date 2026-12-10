@@ -1278,12 +1278,8 @@ mod tests {
             assert!(settings.contains(&format!("model_providers.{id}.wire_api=\"responses\"")));
             // Codex must surface capacity stalls to the turn instead of
             // sleeping through its default five-minute stream backoff.
-            assert!(settings.contains(&format!(
-                "model_providers.{id}.request_max_retries=1"
-            )));
-            assert!(settings.contains(&format!(
-                "model_providers.{id}.stream_max_retries=1"
-            )));
+            assert!(settings.contains(&format!("model_providers.{id}.request_max_retries=1")));
+            assert!(settings.contains(&format!("model_providers.{id}.stream_max_retries=1")));
             assert!(settings.contains(&format!(
                 "model_providers.{id}.stream_idle_timeout_ms=90000"
             )));
@@ -1296,8 +1292,9 @@ mod tests {
         assert!(sub_settings.contains(
             &"model_providers.cpr_subagent.base_url=\"http://127.0.0.1:43210/sub\"".to_owned()
         ));
-        assert!(sub_settings
-            .contains(&"model_providers.cpr_subagent.stream_max_retries=1".to_owned()));
+        assert!(
+            sub_settings.contains(&"model_providers.cpr_subagent.stream_max_retries=1".to_owned())
+        );
         assert!(sub_settings
             .contains(&"model_providers.cpr_subagent.stream_idle_timeout_ms=90000".to_owned()));
 
