@@ -201,6 +201,34 @@ pub(super) async fn initial_frames(
             (codex && provider_id.as_deref() == Some(super::codex::DEFAULT_PROVIDER_ID))
                 .then(|| json!(super::codex::DEFAULT_PROVIDER_NAME))
         });
+    let base_url_provider_id = if provider_selection.is_some() {
+        active_route
+            .and_then(|route| optional_text(&route.scope, "providerId"))
+            .or_else(|| {
+                last_route
+                    .as_ref()
+                    .and_then(|route| route["providerId"].as_str().map(ToOwned::to_owned))
+            })
+    } else {
+        provider_id.clone()
+    };
+    let provider_base_url = match base_url_provider_id {
+        Some(pid) => {
+            let (root, home) = (app.data_root.clone(), app.home_dir.clone());
+            let preferred = if codex { "codex" } else { "claude" };
+            super::shell::blocking(move || {
+                Ok(
+                    multicc_core::provider_catalog_snapshot::resolve_provider_base_url(
+                        &root, &home, preferred, &pid,
+                    ),
+                )
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+        None => None,
+    };
     let effective_model = active_route
         .and_then(|route| match &route.model {
             V::String(model) => Some(model.to_string_lossy()),
@@ -250,6 +278,7 @@ pub(super) async fn initial_frames(
         "effort":optional_text(&record,"effort"), "effectiveEffort":effective_effort,
         "agent":optional_text(&record,"agent"), "providerRouteProtocolVersion":1,
         "providerRoute":route, "providerId":provider_id, "providerName":provider_name,
+        "providerBaseUrl":provider_base_url,
         "providerSelection":provider_selection, "autoProvider":last_route,
         "providerTokenWindows":windows, "cliAccounts":raw["cliAccounts"],
         "cliStates":cli_states, "cliAvailability":cli_availability, "pendingCliHandoff":null,

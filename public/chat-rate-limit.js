@@ -468,6 +468,7 @@
   let currentLimitBar = null;    // server-rendered bar from the rate_limit_event
   let currentClaudeUsage = null; // scrape response (its .bar is the full Claude bar)
   let currentProviderWindowBar = null;
+  let currentProviderBalanceBar = null;
   let currentProviderSnapshot = null;
   let claudeUsageFetchInFlight = false;
   let claudeLoginPending = false;
@@ -527,7 +528,7 @@
       // The click below starts a balance query that takes seconds; without a
       // 'loading' repaint the tap looked exactly as dead as the vendor slots'
       // did (the bar carries states.loading since the renderer learned it).
-      state = providerLimitInFlightKey ? 'loading' : undefined;
+      state = isProviderLimitInFlight() ? 'loading' : undefined;
       // The render's trailing '⟳' segment promises a refresh; wire it to the
       // same query that produced the bar.
       onBarClick = () => refreshProviderLimit();
@@ -597,37 +598,52 @@
   }
 
   let providerLimitInFlightKey = null;
+  function isProviderLimitInFlight() {
+    return !!providerLimitInFlightKey
+      && providerLimitInFlightKey === `${providerRevision}:${currentProviderAppType}:${currentProviderId}`;
+  }
+  function applyProviderSnapshotToSlots(data) {
+    if (!data || !data.bar) return;
+    const response = { status: 'ok', fetchedAt: data.fetchedAt, bar: data.bar };
+    if (data.kind === 'ark') {
+      arkSlot.setCurrent(response);
+      currentProviderWindowBar = null;
+      currentProviderBalanceBar = null;
+    } else if (data.kind === 'kimi') {
+      kimiSlot.setCurrent(response);
+      currentProviderWindowBar = null;
+      currentProviderBalanceBar = null;
+    } else if (isClaudeCli(currentCli) && isClaudeProvider(currentProviderBaseUrl) && data.dto?.kind === 'window') {
+      currentClaudeUsage = response;
+      currentProviderWindowBar = null;
+      currentProviderBalanceBar = null;
+    } else {
+      if (currentClaudeUsage && currentClaudeUsage.bar === data.bar) currentClaudeUsage = null;
+      currentProviderWindowBar = data.dto?.kind === 'window' ? data.bar : null;
+      currentProviderBalanceBar = data.dto?.kind === 'balance' ? data.bar : null;
+    }
+  }
   function consumeProviderLimitSnapshot(data) {
     if (!data || !data.bar || data.providerId !== currentProviderId || data.appType !== currentProviderAppType) return false;
     if (currentProviderSnapshot && Number(data.updatedAt) < Number(currentProviderSnapshot.updatedAt)) return false;
     currentProviderSnapshot = data;
-    const response = { status: 'ok', fetchedAt: data.fetchedAt, bar: data.bar };
-    if (data.kind === 'ark') arkSlot.setCurrent(response);
-    else if (data.kind === 'kimi') kimiSlot.setCurrent(response);
-    else if (isClaudeCli(currentCli) && isClaudeProvider(currentProviderBaseUrl) && data.dto?.kind === 'window') {
-      currentClaudeUsage = response;
-      currentProviderWindowBar = null;
-    } else {
-      currentProviderWindowBar = data.dto?.kind === 'window' ? data.bar : null;
-      currentBalanceBar = data.dto?.kind === 'balance' ? data.bar : null;
-    }
+    applyProviderSnapshotToSlots(data);
     renderAll();
     return true;
   }
   async function refreshProviderLimit(preferCache = false) {
     if (!currentProviderAppType || !currentProviderId) return null;
-    // Click-reachable (the provider window bar's ⟳): one query at a time for a
-    // given provider. Keyed on the identity, not a bare flag: a provider switch
-    // landing while the previous provider's query is still open must not be
-    // suppressed by it — that response belongs to the OLD provider and is
-    // dropped by the revision check below, so suppressing the new query left the
-    // bar blank (and, since the switch had just wiped the bars, showing nothing)
-    // until some unrelated event happened to fetch again.
-    const inFlightKey = `${currentProviderAppType}:${currentProviderId}`;
-    if (providerLimitInFlightKey === inFlightKey) return null;
+    // Click-reachable (the provider window/balance bar's ⟳): one query at a
+    // time per (revision, appType, providerId). Keying by revision as well as
+    // provider identity prevents a superseded in-flight fetch (whose response
+    // will be dropped by `revision !== providerRevision`) from blocking the
+    // replacement fetch for the same provider after a URL/routing update.
     const revision = providerRevision;
+    const inFlightKey = `${revision}:${currentProviderAppType}:${currentProviderId}`;
+    if (providerLimitInFlightKey === inFlightKey) return null;
     providerLimitInFlightKey = inFlightKey;
     renderCurrent();
+    renderBalance();
     try {
       const url = `/api/providers/${encodeURIComponent(currentProviderAppType)}/${encodeURIComponent(currentProviderId)}/balance`;
       if (preferCache) {
@@ -642,15 +658,16 @@
       if (currentProviderSnapshot) return currentProviderSnapshot.bar;
       const kind = data.dto?.kind;
       currentProviderWindowBar = kind === 'window' ? (data.bar || null) : null;
-      currentBalanceBar = kind === 'balance' ? (data.bar || null) : null;
+      currentProviderBalanceBar = kind === 'balance' ? (data.bar || null) : null;
       renderAll();
-      return kind === 'balance' ? currentBalanceBar : currentProviderWindowBar;
+      return kind === 'balance' ? currentProviderBalanceBar : currentProviderWindowBar;
     } catch (_) { return null; }
     finally {
       if (providerLimitInFlightKey === inFlightKey) providerLimitInFlightKey = null;
       // A failed query lands here without touching the bars; the repaint still
       // has to happen so the 'loading' state painted above is lifted.
       renderCurrent();
+      renderBalance();
     }
   }
   function restoreFiveHourRateLimit(sessionName) {
@@ -695,8 +712,23 @@
   function renderBalance() {
     const element = global.document?.getElementById?.('usage-balance-bar');
     if (!element) return;
-    if (!(currentBalanceBar && balanceMatchesCli(currentCli))) { hideBar(element); return; }
-    paintBar(element, currentBalanceBar);
+    let bar = null, state, onBarClick = null;
+    if (currentProviderBalanceBar && activeProviderMatchesCli()) {
+      // Exact Provider balance snapshot wins over URL heuristics (mirrors
+      // currentProviderWindowBar in renderCurrent and balanceView on Flutter):
+      // relay / panel-auto / custom balance providers show immediately without
+      // waiting for baseUrl classification, and tapping refreshes them.
+      bar = currentProviderBalanceBar;
+      state = isProviderLimitInFlight() ? 'loading' : undefined;
+      onBarClick = () => refreshProviderLimit();
+    } else if (currentBalanceBar && balanceMatchesCli(currentCli)) {
+      bar = currentBalanceBar;
+    }
+    const view = paintBar(element, bar, state);
+    if (view) {
+      element.style.cursor = onBarClick ? 'pointer' : '';
+      element.onclick = onBarClick ? () => onBarClick(view) : null;
+    }
   }
   function consumeBalanceEvent(info, sessionName, bar) {
     if (currentProviderSnapshot) return currentBalanceBar;
@@ -801,13 +833,18 @@
     // other source before the first turn). A real switch still wipes.
     const firstReport = !providerIdentityKnown;
     providerIdentityKnown = true;
-    // The identity is (baseUrl, providerId, appType) — and nothing else.
-    // `pending` is ROUTING state: it only says auto-selection has not picked a
-    // route yet. Folding it into the identity made a pending flip wipe the bars
-    // of the identity still on screen and delete their persisted copies, i.e.
-    // the same "the bar vanished" failure this file has been fixed for twice
-    // already (a borrowed provider has no other source until a turn runs).
-    const changed = !firstReport && (next !== currentProviderBaseUrl || nextId !== currentProviderId
+    // The identity is (baseUrl, providerId, appType) — with one load-time
+    // hydration exception: WS system/init can report a concrete (providerId,
+    // appType) before the provider catalog supplies its baseUrl. When that
+    // same concrete provider later fills in baseUrl from '' to a real URL,
+    // it is hydration of the SAME provider, not a switch — wiping bars and
+    // bumping revision here discarded the live/cached snapshot and raced the
+    // in-flight balance fetch.
+    const sameConcreteProvider = !firstReport
+      && !!nextId && nextId === currentProviderId
+      && !!nextAppType && nextAppType === currentProviderAppType;
+    const baseUrlHydrated = sameConcreteProvider && !currentProviderBaseUrl && !!next;
+    const changed = !firstReport && !baseUrlHydrated && (next !== currentProviderBaseUrl || nextId !== currentProviderId
       || nextAppType !== currentProviderAppType);
     const pendingFlipped = !firstReport && nextPending !== currentProviderPending;
     currentProviderBaseUrl = next;
@@ -824,8 +861,9 @@
     if (changed) {
       // Different accounts can share a baseUrl. Drop every provider-owned
       // display before fetching the new selection.
-      currentLimitInfo = null; currentLimitBar = null; currentProviderWindowBar = null; currentBalanceBar = null;
-      currentProviderSnapshot = null;
+      currentLimitInfo = null; currentLimitBar = null; currentProviderWindowBar = null;
+      currentProviderBalanceBar = null; currentBalanceBar = null;
+      currentProviderSnapshot = null; providerLimitInFlightKey = null;
       currentClaudeUsage = null; claudeUsageFetchInFlight = false;
       claudeLoginPending = false; claudeLastErrorAt = 0;
       arkSlot.reset(); kimiSlot.reset();
@@ -838,6 +876,11 @@
         }
       }
       scheduleExpiry();
+    } else if (baseUrlHydrated && currentProviderSnapshot) {
+      // Re-route an already-landed snapshot now that the real baseUrl is known
+      // (e.g. a window snapshot for a non-Claude URL previously landed while
+      // baseUrl was '' and was placed in currentClaudeUsage).
+      applyProviderSnapshotToSlots(currentProviderSnapshot);
     }
     renderAll();
     // A provider switch must immediately reflect the new provider's quota: pull
@@ -850,6 +893,11 @@
       arkSlot.clearBackoff(); kimiSlot.clearBackoff();
       restoreServerQuotaBars();
       refreshProviderLimit(true);
+      arkSlot.refresh(); kimiSlot.refresh();
+    } else if (baseUrlHydrated) {
+      arkSlot.clearBackoff(); kimiSlot.clearBackoff();
+      restoreServerQuotaBars();
+      if (!currentProviderSnapshot) refreshProviderLimit(true);
       arkSlot.refresh(); kimiSlot.refresh();
     }
   }

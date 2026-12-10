@@ -1723,11 +1723,11 @@ async function loadSessionModel() {
   _sessionCliStates = info.cliStates || {}; _cliAvailability = info.cliAvailability || _cliAvailability;
   _pendingCliHandoff = info.pendingCliHandoff || null;
   _sessionProvider = info.provider || '';
-  _sessionProviderBaseUrl = info.providerBaseUrl || '';
+  if (info.providerBaseUrl !== undefined) _sessionProviderBaseUrl = info.providerBaseUrl || '';
   _sessionProviderSelection = info.providerSelection || null;
   _sessionProviderDisplayName = '';
   _sessionAgent = info.agent || '';
-  await safe('provider-list', async () => { if (_sessionProvider && !PROVIDERLESS_CLIS.has(_sessionCli)) await ensureProviderList(_sessionCli); });
+  await safe('provider-list', async () => { if (!PROVIDERLESS_CLIS.has(_sessionCli)) await ensureProviderList(_sessionCli); });
   safe('provider-quota', updateProviderBtn);
   _sessionModel = info.model || ''; _sessionEffectiveModel = info.effectiveModel || info.model || '';
   _sessionEffort = info.effort || ''; _sessionEffectiveEffort = info.effectiveEffort || _sessionEffort || defaultEffortForCurrentCli();
@@ -1751,6 +1751,7 @@ let _sessionProviderSelection = null; // additive Auto pool; provider remains th
 let _activeProviderId = '';
 let _activeProviderName = '';
 let _activeProviderModel = '';
+let _activeProviderBaseUrl = '';
 let _sessionAgent = '';          // Claude/OpenCode native --agent name; blank = CLI default agent
 let _sessionProviderDisplayName = '';  // 实际生效 provider 的显示名（init 兜底；_sessionProvider 为空或 _providerList 未加载时用）
 let _sessionCli = 'claude';
@@ -1772,8 +1773,10 @@ function applyCliSwitchState(info) {
   if (info.cli) applyCliUi(info.cli);
   _providerList = [];
   _sessionProviderDisplayName = '';
-  _activeProviderId = ''; _activeProviderName = ''; _activeProviderModel = '';
+  _sessionProviderBaseUrl = '';
+  _activeProviderId = ''; _activeProviderName = ''; _activeProviderModel = ''; _activeProviderBaseUrl = '';
   if (info.provider !== undefined) _sessionProvider = info.provider || '';
+  if (info.providerBaseUrl !== undefined) _sessionProviderBaseUrl = info.providerBaseUrl || '';
   if (info.providerSelection !== undefined) _sessionProviderSelection = info.providerSelection || null;
   if (info.providerName !== undefined) _sessionProviderDisplayName = _providerCatalog.providerDisplayName(info.providerName || '');
   if (info.model !== undefined) _sessionModel = info.model || '';
@@ -1794,14 +1797,15 @@ function providerShortName(id) {
 }
 
 function updateProviderBtn() {
-  const quotaProviderId = _sessionProviderSelection?.mode === 'auto'
+  const autoMode = _sessionProviderSelection?.mode === 'auto';
+  const quotaProviderId = autoMode
     ? _activeProviderId : effectiveProviderIdForChoices(_sessionProvider);
   const quotaProvider = _providerList.find((x) => x && x.id === quotaProviderId) || null;
   const catalogUrl = quotaProvider?.baseUrl || '';
-  const baseUrl = catalogUrl || (!(_sessionProviderSelection?.mode === 'auto') ? _sessionProviderBaseUrl : '');
+  const baseUrl = catalogUrl || (autoMode ? _activeProviderBaseUrl : _sessionProviderBaseUrl);
   window.MultiCCChatRateLimit?.setProviderBaseUrl?.(baseUrl, quotaProviderId, {
     appType: quotaProvider?.appType || ((_sessionCli === 'codex' || _sessionCli === 'codex-exp') ? 'codex' : 'claude'),
-    pending: _sessionProviderSelection?.mode === 'auto' && !quotaProviderId,
+    pending: autoMode && !quotaProviderId,
   });
 }
 
@@ -2392,11 +2396,13 @@ const eventStateBindings = {
   sessionEffort: [() => _sessionEffort, value => { _sessionEffort = value; }],
   sessionEffectiveEffort: [() => _sessionEffectiveEffort, value => { _sessionEffectiveEffort = value; }],
   sessionProvider: [() => _sessionProvider, value => { _sessionProvider = value; }],
+  sessionProviderBaseUrl: [() => _sessionProviderBaseUrl, value => { _sessionProviderBaseUrl = value; }],
   sessionProviderDisplayName: [() => _sessionProviderDisplayName, value => { _sessionProviderDisplayName = value; }],
   sessionProviderSelection: [() => _sessionProviderSelection, value => { _sessionProviderSelection = value; }],
   activeProviderId: [() => _activeProviderId, value => { _activeProviderId = value; }],
   activeProviderName: [() => _activeProviderName, value => { _activeProviderName = value; }],
   activeProviderModel: [() => _activeProviderModel, value => { _activeProviderModel = value; }],
+  activeProviderBaseUrl: [() => _activeProviderBaseUrl, value => { _activeProviderBaseUrl = value; }],
   sessionCliStates: [() => _sessionCliStates, value => { _sessionCliStates = value; }],
   cliAvailability: [() => _cliAvailability, value => { _cliAvailability = value; }],
   sessionAgent: [() => _sessionAgent, value => { _sessionAgent = value; }],

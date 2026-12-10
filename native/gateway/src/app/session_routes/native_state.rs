@@ -1293,6 +1293,36 @@ pub(crate) async fn runtime_facts(app: &App, record: &Value) -> Result<Value, St
     let selection = multicc_core::auto_provider_config::provider_selection_dto(
         &json!({"input":record["providerSelection"],"facts":multicc_core::provider_misc::routing_facts()}).to_string(),
     ).and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string()))?;
+    let provider_base_url = if selection["mode"] == "auto" {
+        None
+    } else {
+        let preferred = if cli == "codex" || cli == "codex-exp" {
+            "codex"
+        } else {
+            "claude"
+        };
+        let provider_id = record["provider"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && *id != "_default_")
+            .map(ToOwned::to_owned);
+        match provider_id {
+            Some(pid) => {
+                let (root, home) = (app.data_root.clone(), app.home_dir.clone());
+                shell::blocking(move || {
+                    Ok(
+                        multicc_core::provider_catalog_snapshot::resolve_provider_base_url(
+                            &root, &home, preferred, &pid,
+                        ),
+                    )
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+            None => None,
+        }
+    };
     let active = live["exists"].clone();
     let clients = live["clients"].clone();
     Ok(json!({
@@ -1302,6 +1332,7 @@ pub(crate) async fn runtime_facts(app: &App, record: &Value) -> Result<Value, St
             "active":active,"clients":clients,"lastActivity":last,"mergeState":merge,
             "subagent":multicc_core::session_admin::subagent_dto(record.get("subagent")),
         },
+        "providerBaseUrl":provider_base_url,
         "providerSelection":selection,"cliStates":cli_states,"cliAvailability":availability,
         "pendingCliHandoff":multicc_core::cli_switch_runtime::plan("handoffSummary",&json!({"handoff":record["pendingCliHandoff"]}))?,
     }))

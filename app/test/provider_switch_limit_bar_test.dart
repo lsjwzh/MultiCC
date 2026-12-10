@@ -18,6 +18,9 @@ class _StubQuotaService extends QuotaService {
 
   final arkBaseUrls = <String?>[];
   final providerBalanceCalls = <String>[];
+  final snapshotCalls = <String>[];
+  final snapshotResponses = <String, Map<String, dynamic>>{};
+  final snapshotGateQueues = <String, List<Completer<Map<String, dynamic>?>>>{};
 
   /// ark baseUrl -> response; an unmapped url answers null (an unreachable
   /// host), which is what the existing tests rely on.
@@ -32,7 +35,15 @@ class _StubQuotaService extends QuotaService {
   Future<Map<String, dynamic>?> fetchProviderLimitSnapshot(
     String appType,
     String providerId,
-  ) async => null;
+  ) {
+    final key = '$appType:$providerId';
+    snapshotCalls.add(key);
+    final queue = snapshotGateQueues[key];
+    if (queue != null && queue.isNotEmpty) {
+      return queue.removeAt(0).future;
+    }
+    return Future.value(snapshotResponses[key]);
+  }
 
   @override
   Future<Map<String, dynamic>?> fetchArkQuota(String? baseUrl) {
@@ -486,6 +497,195 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       // The Zhipu account's windows arrive via the Provider balance query now.
       expect(provider.limitView?.text, 'Borrowed · 1wk 65%');
+    },
+  );
+
+  test(
+    'load-time baseUrl hydration keeps in-flight relay balance snapshot intact',
+    () async {
+      final s = await settings();
+      final quota = _StubQuotaService(s);
+      final gate = Completer<Map<String, dynamic>?>();
+      quota.snapshotGateQueues['claude:prov-relay'] = [gate];
+      final provider = ChatProvider(
+        settings: s,
+        sessionName: 'test-session',
+        sessionCwd: '/tmp/x',
+        quotaService: quota,
+      );
+      addTearDown(provider.dispose);
+
+      // T1: concrete provider arrives before baseUrl is hydrated.
+      provider.applyCliConfig(
+        const SessionCliConfig(
+          cli: SessionCli.claude,
+          provider: 'prov-relay',
+          providerBaseUrl: '',
+          model: 'm',
+        ),
+      );
+      expect(quota.snapshotCalls, ['claude:prov-relay']);
+
+      // T2: baseUrl hydrates for the same concrete provider while T1 is in flight.
+      provider.applyCliConfig(
+        const SessionCliConfig(
+          cli: SessionCli.claude,
+          provider: 'prov-relay',
+          providerBaseUrl: 'https://multicc.example.com/claude-proxy/abc/remote',
+          model: 'm',
+        ),
+      );
+
+      // T3: T1 snapshot lands and must NOT be discarded by a spurious revision bump.
+      gate.complete({
+        'type': 'provider_limit_updated',
+        'ok': true,
+        'appType': 'claude',
+        'providerId': 'prov-relay',
+        'kind': 'balance',
+        'fetchedAt': 1000,
+        'updatedAt': 1000,
+        'stale': false,
+        'bar': {'text': '\$37.00', 'color': '#58a6ff', 'title': '共享令牌余额'},
+        'dto': {'kind': 'balance'},
+      });
+      for (var i = 0; i < 3; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(provider.balanceView?.text, '\$37.00');
+    },
+  );
+
+  test(
+    'window snapshot arriving before baseUrl hydration re-routes once relay URL arrives',
+    () async {
+      final s = await settings();
+      final quota = _StubQuotaService(s);
+      quota.snapshotResponses['claude:prov-relay-win'] = {
+        'type': 'provider_limit_updated',
+        'ok': true,
+        'appType': 'claude',
+        'providerId': 'prov-relay-win',
+        'kind': 'window',
+        'fetchedAt': 2000,
+        'updatedAt': 2000,
+        'stale': false,
+        'bar': {
+          'text': '5h 22% · 1wk-ALL 41%',
+          'color': '#3fb950',
+          'title': '窗口余量',
+        },
+        'dto': {'kind': 'window'},
+      };
+      final provider = ChatProvider(
+        settings: s,
+        sessionName: 'test-session',
+        sessionCwd: '/tmp/x',
+        quotaService: quota,
+      );
+      addTearDown(provider.dispose);
+
+      // T1: baseUrl is '' -> window snapshot lands under Claude slot first.
+      provider.applyCliConfig(
+        const SessionCliConfig(
+          cli: SessionCli.claude,
+          provider: 'prov-relay-win',
+          providerBaseUrl: '',
+          model: 'm',
+        ),
+      );
+      for (var i = 0; i < 3; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(provider.claudeLimitView?.text, '5h 22% · 1wk-ALL 41%');
+
+      // T2: relay baseUrl hydrates -> snapshot cleanly moves to activeProviderLimit.
+      provider.applyCliConfig(
+        const SessionCliConfig(
+          cli: SessionCli.claude,
+          provider: 'prov-relay-win',
+          providerBaseUrl: 'https://multicc.example.com/claude-proxy/win/remote',
+          model: 'm',
+        ),
+      );
+      for (var i = 0; i < 3; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(provider.claudeLimitView, isNull);
+      expect(provider.limitView?.text, '5h 22% · 1wk-ALL 41%');
+    },
+  );
+
+  test(
+    'stale in-flight fetch from earlier revision never blocks new revision fetch for same provider',
+    () async {
+      final s = await settings();
+      final quota = _StubQuotaService(s);
+      final gate1 = Completer<Map<String, dynamic>?>();
+      final gate2 = Completer<Map<String, dynamic>?>();
+      quota.snapshotGateQueues['claude:prov-a'] = [gate1, gate2];
+      final provider = ChatProvider(
+        settings: s,
+        sessionName: 'test-session',
+        sessionCwd: '/tmp/x',
+        quotaService: quota,
+      );
+      addTearDown(provider.dispose);
+
+      provider.applyCliConfig(
+        const SessionCliConfig(
+          cli: SessionCli.claude,
+          provider: 'prov-a',
+          providerBaseUrl: 'https://host-1.example.com',
+          model: 'm',
+        ),
+      );
+      expect(quota.snapshotCalls, ['claude:prov-a']);
+
+      // Real URL change on same providerId bumps revision and must issue fetch #2.
+      provider.applyProviderSwitch(
+        const SessionCliConfig(
+          cli: SessionCli.claude,
+          provider: 'prov-a',
+          providerBaseUrl: 'https://host-2.example.com',
+          model: 'm',
+        ),
+      );
+      expect(quota.snapshotCalls, ['claude:prov-a', 'claude:prov-a']);
+
+      // Stale fetch #1 resolves first -> ignored.
+      gate1.complete({
+        'type': 'provider_limit_updated',
+        'ok': true,
+        'appType': 'claude',
+        'providerId': 'prov-a',
+        'kind': 'balance',
+        'fetchedAt': 3000,
+        'updatedAt': 3000,
+        'stale': false,
+        'bar': {'text': '\$1.00', 'color': '#d29922', 'title': 'old'},
+        'dto': {'kind': 'balance'},
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(provider.balanceView, isNull);
+
+      // Fresh fetch #2 resolves -> painted.
+      gate2.complete({
+        'type': 'provider_limit_updated',
+        'ok': true,
+        'appType': 'claude',
+        'providerId': 'prov-a',
+        'kind': 'balance',
+        'fetchedAt': 3001,
+        'updatedAt': 3001,
+        'stale': false,
+        'bar': {'text': '\$19.50', 'color': '#d29922', 'title': 'new'},
+        'dto': {'kind': 'balance'},
+      });
+      for (var i = 0; i < 3; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(provider.balanceView?.text, '\$19.50');
     },
   );
 }
