@@ -1731,6 +1731,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "multicc-cli-bridges"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "futures-util",
+ "getrandom 0.3.4",
+ "libc",
+ "multicc-core",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "url",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "multicc-core"
 version = "0.1.0"
 dependencies = [
@@ -1813,6 +1832,7 @@ dependencies = [
  "hyper-util",
  "if-addrs",
  "libc",
+ "multicc-cli-bridges",
  "multicc-core",
  "multicc-cpr",
  "multicc-mbrowser",

@@ -27,7 +27,7 @@ fn vendor_config_path() -> PathBuf {
 
 /// The installed ZCode JavaScript engine is a vendor executable. Native
 /// installations can provide a directly executable engine with the same CLI.
-pub(crate) fn engine_command(engine: &str) -> (OsString, Vec<OsString>) {
+pub fn engine_command(engine: &str) -> (OsString, Vec<OsString>) {
     if is_zcode_script_path(engine) {
         let runtime = std::env::var_os("MULTICC_NODE_BIN")
             .filter(|value| !value.to_string_lossy().trim().is_empty())

@@ -1,22 +1,20 @@
 //! `multicc-gateway` — the pure-Rust MultiCC HTTP/WebSocket server.
 
-pub mod acp_bridge;
+pub use multicc_cli_bridges::{
+    acp_bridge, agy_resident, cli_bin, cli_relay_attachments, cli_relay_mcp_tunnel,
+    cli_relay_skills, codex_bridge, router_mcp, voice_acp_agent, zcode_bridge, zcode_terminal,
+};
+
 pub mod agy_relay_client;
 pub mod agy_remote_bridge;
 pub mod agy_remote_login;
-pub mod agy_resident;
 pub mod app;
 pub mod args;
 pub mod auth_control;
 pub mod claude_relay_client;
 pub mod claude_sdk_bridge;
-pub mod cli_bin;
-pub mod cli_relay_attachments;
 pub mod cli_relay_bridge;
 pub mod cli_relay_client;
-pub mod cli_relay_mcp_tunnel;
-pub mod cli_relay_skills;
-pub mod codex_bridge;
 pub mod codex_relay_client;
 pub mod daemon;
 pub mod effort_catalog_update;
@@ -27,13 +25,11 @@ pub mod intelligence_catalog_update;
 pub mod lan_discovery;
 pub mod outbound;
 pub mod remote_child;
-pub mod router_mcp;
 pub mod router_tools;
 #[doc(hidden)]
 pub mod standalone_update;
 pub mod task_eval_rules_update;
 pub mod terminal;
-pub mod voice_acp_agent;
 pub mod ws_agy_relay;
 pub mod ws_chat;
 pub mod ws_chat_hub;
@@ -49,8 +45,6 @@ pub mod ws_terminal;
 pub mod ws_tls;
 pub mod ws_tts;
 pub mod ws_voice;
-pub mod zcode_bridge;
-pub mod zcode_terminal;
 
 static RESTART_GENERATION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 

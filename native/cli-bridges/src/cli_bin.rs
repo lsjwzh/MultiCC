@@ -359,7 +359,7 @@ pub fn resolve_codex_bin_string() -> String {
     resolve_codex_bin().to_string_lossy().into_owned()
 }
 
-pub(crate) fn launch_env_args(key: &str) -> Vec<String> {
+pub fn launch_env_args(key: &str) -> Vec<String> {
     std::env::var(key)
         .ok()
         .filter(|value| !value.is_empty())

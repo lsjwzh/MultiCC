@@ -36,7 +36,7 @@ struct Bridge {
 
 // The launcher supplies the address and capability together. Do not resolve any
 // names through DNS or permit URL components that can alter the HTTP target.
-pub(crate) fn loopback_endpoint(origin: &str) -> Option<SocketAddr> {
+pub fn loopback_endpoint(origin: &str) -> Option<SocketAddr> {
     let authority = origin.strip_prefix("http://")?.trim_end_matches('/');
     let endpoint = if let Some(port) = authority.strip_prefix("localhost:") {
         SocketAddr::from(([127, 0, 0, 1], port.parse().ok()?))
