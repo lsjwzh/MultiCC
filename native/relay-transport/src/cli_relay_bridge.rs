@@ -320,7 +320,18 @@ pub fn upgrade_ws(
     Ok((response, upgrade))
 }
 
-pub(crate) fn serve_admitted_ws<F, Fut>(
+fn append_response_headers(response: &mut Response<Body>, headers: &[(String, String)]) {
+    for (name, value) in headers {
+        if let (Ok(name), Ok(value)) = (
+            axum::http::HeaderName::try_from(name.as_str()),
+            HeaderValue::try_from(value.as_str()),
+        ) {
+            response.headers_mut().append(name, value);
+        }
+    }
+}
+
+pub fn serve_admitted_ws<F, Fut>(
     mut request: Request<Body>,
     response_headers: &[(String, String)],
     serve: F,
@@ -333,7 +344,7 @@ where
         Ok(pair) => pair,
         Err(rejected) => return rejected,
     };
-    crate::app::provider_relay::append_headers(&mut response, response_headers);
+    append_response_headers(&mut response, response_headers);
     tokio::spawn(async move {
         if let Ok(upgraded) = upgrade.await {
             let socket = WebSocketStream::from_raw_socket(

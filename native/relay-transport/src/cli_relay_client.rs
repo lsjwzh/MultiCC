@@ -35,12 +35,12 @@ use crate::cli_relay_bridge::{is_valid_router_tool_name, MAX_WS_PAYLOAD};
 use crate::cli_relay_mcp_tunnel::ClientMcpManager;
 use crate::host_exec::{generate_token, start_host_exec_server, HostExecServerConfig};
 use crate::router_mcp::{loopback_endpoint, CAPABILITY_HEADER, TOOL_PATH};
-use crate::ws_machines::Io;
+use crate::ws_tls::Io;
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy)]
-pub(crate) enum RelayCli {
+pub enum RelayCli {
     Agy,
     Claude,
     Codex,
@@ -71,7 +71,7 @@ impl RelayCli {
     }
 }
 
-pub(crate) struct RelayTurn<'a> {
+pub struct RelayTurn<'a> {
     pub cli: RelayCli,
     pub base_url: &'a str,
     pub token: &'a str,
@@ -82,20 +82,20 @@ pub(crate) struct RelayTurn<'a> {
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct RelayWriterTurn {
+pub struct RelayWriterTurn {
     turn_id: String,
     route_attempt_id: String,
 }
 
 impl RelayWriterTurn {
-    pub(crate) fn new(turn_id: &str, route_attempt_id: &str) -> Self {
+    pub fn new(turn_id: &str, route_attempt_id: &str) -> Self {
         Self {
             turn_id: turn_id.to_owned(),
             route_attempt_id: route_attempt_id.to_owned(),
         }
     }
 
-    pub(crate) fn read(frame: &Value) -> Option<Self> {
+    pub fn read(frame: &Value) -> Option<Self> {
         let value: Self = serde_json::from_value(frame.get("writerTurn")?.clone()).ok()?;
         let valid_id = multicc_core::turn_ledger_contract::valid_id;
         (value.turn_id.starts_with("turn_")
@@ -105,7 +105,7 @@ impl RelayWriterTurn {
         .then_some(value)
     }
 
-    pub(crate) fn matches_frame(&self, frame: &Value) -> bool {
+    pub fn matches_frame(&self, frame: &Value) -> bool {
         Self::read(frame).as_ref() == Some(self)
     }
 }
@@ -117,7 +117,7 @@ pub enum RelayTurnError {
     DisconnectedAfterResult,
 }
 
-pub(crate) enum RelayCompletion {
+pub enum RelayCompletion {
     Exited(i32),
     WaitingForUser,
 }
@@ -125,7 +125,7 @@ pub(crate) enum RelayCompletion {
 /// Run the same relay stream for the gateway and the standalone CLI wrappers.
 /// The caller supplies the capability bound to this turn. Only its metadata
 /// is serialized in the WebSocket start frame.
-pub(crate) async fn run_relay_turn<F, Fut>(
+pub async fn run_relay_turn<F, Fut>(
     turn: RelayTurn<'_>,
     router: Option<LocalRouterConfig>,
     cancel: impl Future<Output = ()>,
@@ -157,7 +157,7 @@ where
     })
 }
 
-pub(crate) async fn run_bound_relay_turn<F, Fut>(
+pub async fn run_bound_relay_turn<F, Fut>(
     turn: RelayTurn<'_>,
     router: Option<LocalRouterConfig>,
     writer_turn: &RelayWriterTurn,

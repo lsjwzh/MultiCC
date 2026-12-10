@@ -18,6 +18,12 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::{client::TlsStream, TlsConnector};
 
+/// The upstream socket is either plain TCP or TLS, so the handshake runs over
+/// a boxed stream instead of `MaybeTlsStream` (whose TLS variant exists only
+/// behind a `tokio-tungstenite` TLS feature this build does not enable).
+pub trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Io for T {}
+
 static CONFIG: tokio::sync::OnceCell<Arc<ClientConfig>> = tokio::sync::OnceCell::const_new();
 
 /// `NODE_EXTRA_CA_CERTS` is a PEM bundle. Only the certificate blocks are

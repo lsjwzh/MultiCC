@@ -1836,6 +1836,7 @@ dependencies = [
  "multicc-core",
  "multicc-cpr",
  "multicc-mbrowser",
+ "multicc-relay-transport",
  "p256",
  "portable-pty",
  "rand_core 0.6.4",
@@ -1874,6 +1875,32 @@ dependencies = [
  "serde_json",
  "sha1",
  "tokio",
+ "tokio-tungstenite",
+ "url",
+]
+
+[[package]]
+name = "multicc-relay-transport"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "futures-util",
+ "getrandom 0.3.4",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "multicc-cli-bridges",
+ "multicc-core",
+ "reqwest",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "url",
 ]

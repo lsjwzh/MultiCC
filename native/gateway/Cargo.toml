@@ -34,6 +34,7 @@ multicc-cli-bridges = { path = "../cli-bridges" }
 multicc-core = { path = "../core" }
 multicc-cpr = { path = "../cpr" }
 multicc-mbrowser = { path = "../mbrowser" }
+multicc-relay-transport = { path = "../relay-transport" }
 chrono = "0.4"
 chrono-tz = "0.10"
 serde_json = { version = "1", features = ["preserve_order"] }

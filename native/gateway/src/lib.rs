@@ -4,6 +4,10 @@ pub use multicc_cli_bridges::{
     acp_bridge, agy_resident, cli_bin, cli_relay_attachments, cli_relay_mcp_tunnel,
     cli_relay_skills, codex_bridge, router_mcp, voice_acp_agent, zcode_bridge, zcode_terminal,
 };
+pub use multicc_relay_transport::{
+    claude_sdk_bridge, cli_relay_bridge, cli_relay_client, egress_runtime, host_exec, outbound,
+    ws_chat_hub, ws_handshake, ws_registry, ws_tls,
+};
 
 pub mod agy_relay_client;
 pub mod agy_remote_bridge;
@@ -12,18 +16,12 @@ pub mod app;
 pub mod args;
 pub mod auth_control;
 pub mod claude_relay_client;
-pub mod claude_sdk_bridge;
-pub mod cli_relay_bridge;
-pub mod cli_relay_client;
 pub mod codex_relay_client;
 pub mod daemon;
 pub mod effort_catalog_update;
-pub mod egress_runtime;
 pub mod forward;
-pub mod host_exec;
 pub mod intelligence_catalog_update;
 pub mod lan_discovery;
-pub mod outbound;
 pub mod remote_child;
 pub mod router_tools;
 #[doc(hidden)]
@@ -32,17 +30,13 @@ pub mod task_eval_rules_update;
 pub mod terminal;
 pub mod ws_agy_relay;
 pub mod ws_chat;
-pub mod ws_chat_hub;
 mod ws_chat_native;
 pub mod ws_claude_relay;
 pub mod ws_codex_relay;
-pub mod ws_handshake;
 pub mod ws_machines;
 pub mod ws_probe;
-pub mod ws_registry;
 pub mod ws_remote_screen;
 pub mod ws_terminal;
-pub mod ws_tls;
 pub mod ws_tts;
 pub mod ws_voice;
 

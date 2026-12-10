@@ -82,11 +82,8 @@ const TICKET_INVALID: (u16, &str) = (4003, "电脑连接票据无效");
 const BRIDGE_BROKEN: (u16, &str) = (1011, "电脑实时连接中断");
 const UPSTREAM_CLOSED: (u16, &str) = (1012, "电脑连接已关闭");
 
-/// The upstream socket is either plain TCP or TLS, so the handshake runs over
-/// a boxed stream instead of `MaybeTlsStream` (whose TLS variant exists only
-/// behind a `tokio-tungstenite` TLS feature this build does not enable).
-pub trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
-impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Io for T {}
+/// Re-exported from `multicc_relay_transport::ws_tls::Io`.
+pub use crate::ws_tls::Io;
 
 pub fn claims(path: &str) -> bool {
     path.starts_with(PREFIX)

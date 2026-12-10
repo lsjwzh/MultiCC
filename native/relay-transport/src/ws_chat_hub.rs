@@ -21,10 +21,10 @@ pub struct ChatHub {
 }
 
 #[derive(Clone)]
-pub(crate) struct HistoryWatch {
-    pub(crate) connection: u64,
-    pub(crate) execution: String,
-    pub(crate) shell: String,
+pub struct HistoryWatch {
+    pub connection: u64,
+    pub execution: String,
+    pub shell: String,
 }
 
 /// A connection's replay snapshot is taken at the same ordering boundary as
@@ -58,7 +58,7 @@ impl Drop for Attached {
 }
 
 impl ChatHub {
-    pub(crate) fn watch_shell_history(&self, attached: &Attached, shell: &str) {
+    pub fn watch_shell_history(&self, attached: &Attached, shell: &str) {
         let id = attached.connection.id;
         self.history_watches
             .lock()
@@ -73,7 +73,7 @@ impl ChatHub {
             );
     }
 
-    pub(crate) fn history_watchers(&self) -> Vec<HistoryWatch> {
+    pub fn history_watchers(&self) -> Vec<HistoryWatch> {
         self.history_watches
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -82,7 +82,7 @@ impl ChatHub {
             .collect()
     }
 
-    pub(crate) fn refresh_history_watch(&self, watch: &HistoryWatch, event: Bytes) {
+    pub fn refresh_history_watch(&self, watch: &HistoryWatch, event: Bytes) {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if sessions
             .get(&watch.execution)
@@ -148,7 +148,7 @@ impl ChatHub {
             .map_or(0, |s| s.clients().len())
     }
 
-    pub(crate) fn publish_except(&self, session: &str, event: Bytes, except: Option<u64>) {
+    pub fn publish_except(&self, session: &str, event: Bytes, except: Option<u64>) {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = sessions.get(session) {
             for &id in state.clients() {
@@ -171,7 +171,7 @@ impl ChatHub {
 
     /// Retire the old membership together with its replay. A new session can
     /// reuse the id without sending any of its events to the old connections.
-    pub(crate) fn disconnect(&self, session: &str, code: u16, reason: &str) {
+    pub fn disconnect(&self, session: &str, code: u16, reason: &str) {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = sessions.remove(session) {
             for id in state.clients() {
