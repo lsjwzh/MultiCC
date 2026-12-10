@@ -23,6 +23,7 @@ use tokio::{
 
 const START_TIMEOUT: Duration = Duration::from_secs(70);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+const PROGRESS_NOTICE: Duration = Duration::from_secs(90);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_FRAME: u64 = 4 * 1024 * 1024;
 const TAIL_BYTES: usize = 8192;
@@ -318,7 +319,7 @@ fn proxy_config_settings(
     with_subagent: bool,
     active_provider: &str,
 ) -> Vec<String> {
-    let mut settings = Vec::with_capacity(8 + PROXY_PROVIDERS.len() * 5);
+    let mut settings = Vec::with_capacity(8 + PROXY_PROVIDERS.len() * 8);
     settings.push(format!("model_provider={}", json!(active_provider)));
     let base_url = json!(endpoint);
     for id in PROXY_PROVIDERS {
@@ -329,6 +330,9 @@ fn proxy_config_settings(
             "model_providers.{id}.env_key=\"MULTICC_CODEX_ROUTE_KEY\""
         ));
         settings.push(format!("model_providers.{id}.requires_openai_auth=false"));
+        settings.push(format!("model_providers.{id}.request_max_retries=1"));
+        settings.push(format!("model_providers.{id}.stream_max_retries=1"));
+        settings.push(format!("model_providers.{id}.stream_idle_timeout_ms=90000"));
     }
     if with_subagent {
         let sub_url = json!(format!("{}/sub", endpoint.trim_end_matches('/')));
@@ -339,9 +343,23 @@ fn proxy_config_settings(
         settings
             .push("model_providers.cpr_subagent.env_key=\"MULTICC_CODEX_ROUTE_KEY\"".to_owned());
         settings.push("model_providers.cpr_subagent.requires_openai_auth=false".to_owned());
+        settings.push("model_providers.cpr_subagent.request_max_retries=1".to_owned());
+        settings.push("model_providers.cpr_subagent.stream_max_retries=1".to_owned());
+        settings.push("model_providers.cpr_subagent.stream_idle_timeout_ms=90000".to_owned());
     }
     settings.push("cli_auth_credentials_store=\"file\"".to_owned());
     settings
+}
+
+/// Codex retries `at capacity` sampling errors internally without emitting a
+/// single protocol event, so a stalled turn is indistinguishable from a busy
+/// one in the UI. Surface the wait instead of staying silent.
+fn stalled_notice() -> Value {
+    json!({
+        "type": "system",
+        "subtype": "warning",
+        "message": "Codex 线路已 90 秒没有新的输出，可能正在上游排队或等待容量（at capacity）。如长时间无响应，可切换到其他线路。",
+    })
 }
 
 fn materialize_subagent_agents(home: &Path, subagent_model: Option<&str>) -> io::Result<()> {
@@ -516,12 +534,23 @@ where
         let mut sent = false;
         let startup = tokio::time::sleep(START_TIMEOUT);
         tokio::pin!(startup);
+        let notice = tokio::time::sleep(PROGRESS_NOTICE);
+        tokio::pin!(notice);
+        let mut noticed = false;
         loop {
             let mut frame = (&mut output).take(MAX_FRAME + 1);
             let next = tokio::select! {
                 biased;
                 _ = &mut cancel => break Outcome::Cancelled,
                 _ = &mut startup, if !sent => break Outcome::Failed("Codex app-server startup timed out".into()),
+                _ = &mut notice, if !noticed => {
+                    noticed = true;
+                    match emit(Event::Frame(stalled_notice())).await {
+                        Ok(ControlFlow::Continue(())) => continue,
+                        Ok(ControlFlow::Break(())) => break Outcome::WaitingForUser,
+                        Err(error) => break Outcome::Failed(error),
+                    }
+                }
                 result = &mut write, if decoder.ready && !sent => {
                     match result {
                         Ok(input) => { resident_input = input; sent = true; continue; }
@@ -553,6 +582,11 @@ where
             }
             let frame = multicc_core::json_lenient::from_slice::<Value>(&line);
             line.clear();
+            if !noticed {
+                notice
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + PROGRESS_NOTICE);
+            }
             let Ok(frame) = frame else {
                 break Outcome::Failed("Codex bridge returned an invalid event".into());
             };
@@ -1242,6 +1276,17 @@ mod tests {
                 "model_providers.{id}.base_url=\"http://127.0.0.1:43210\""
             )));
             assert!(settings.contains(&format!("model_providers.{id}.wire_api=\"responses\"")));
+            // Codex must surface capacity stalls to the turn instead of
+            // sleeping through its default five-minute stream backoff.
+            assert!(settings.contains(&format!(
+                "model_providers.{id}.request_max_retries=1"
+            )));
+            assert!(settings.contains(&format!(
+                "model_providers.{id}.stream_max_retries=1"
+            )));
+            assert!(settings.contains(&format!(
+                "model_providers.{id}.stream_idle_timeout_ms=90000"
+            )));
         }
         assert!(!settings.iter().any(|s| s.contains("cpr_subagent")));
 
@@ -1251,6 +1296,10 @@ mod tests {
         assert!(sub_settings.contains(
             &"model_providers.cpr_subagent.base_url=\"http://127.0.0.1:43210/sub\"".to_owned()
         ));
+        assert!(sub_settings
+            .contains(&"model_providers.cpr_subagent.stream_max_retries=1".to_owned()));
+        assert!(sub_settings
+            .contains(&"model_providers.cpr_subagent.stream_idle_timeout_ms=90000".to_owned()));
 
         let tmp = std::env::temp_dir().join(format!(
             "multicc-codex-subagent-test-{}",
@@ -1285,6 +1334,16 @@ mod tests {
         );
         assert_eq!(resolve_proxy_model_provider(&tmp, None), "multicc_native");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stalled_codex_turn_surfaces_waiting_state() {
+        let frame = stalled_notice();
+        assert_eq!(frame["type"], "system");
+        assert_eq!(frame["subtype"], "warning");
+        let message = frame["message"].as_str().expect("warning message");
+        assert!(message.contains("90 秒"));
+        assert!(message.contains("at capacity"));
     }
 
     #[test]
