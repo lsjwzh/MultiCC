@@ -2,9 +2,14 @@
 
 All notable changes to MultiCC are documented in this file.
 
-## v2.27.12 - Web chat header cleanup (2026-12-10)
+## v2.27.12 - Codex capacity notices, cancellation semantics, and provider quota bars (2026-12-10)
 
+- Surface a stalled Codex turn: after 90 seconds without a new protocol event, emit a warning that the line may be queued or waiting on upstream capacity (`at capacity`) and suggest switching lines, since Codex retries those sampling errors internally without any visible event. Pin per-provider `request_max_retries`/`stream_max_retries`/`stream_idle_timeout_ms` so a stuck stream cannot hang forever.
+- Distinguish cancellation sources when settling a turn: only an explicit user/control-plane cancel resolves to `idle`, while a server restart, an upstream/CLI interruption, or a provider cancel is treated as a fault and resolves to `error`. Persist a precise `cancelReason` (`user_cancelled`/`server_restart`/`interrupted`/`provider_cancelled`) and apply the same rule in task-state reconciliation so a non-user interruption is no longer misread as a clean idle.
+- Hydrate the active provider's upstream base URL directly from the init/switch payload (`providerBaseUrl`) on Web and Flutter, and add `resolve_provider_base_url` in native core so the gateway can look up a concrete provider's configured base URL by `(app_type, id)`. Avoid a spurious provider-limit revision bump when only the base URL fills in, scope the in-flight quota key by revision, and drop a stale cached bar that no longer matches the incoming limit.
+- Split client-side quota/limit bar handling into `public/chat-rate-limit.js`: bars are rendered once on the server and arrive as a `bar` field, while the client only caches, fetches, paints, and expands the two time-relative tokens (`{cd:...}` deadline and `{ago:...}` timestamp), rolling a passed deadline forward to its window's next reset so a long-cached bar never prints a stale percentage.
 - Remove the language toggle button from the Web chat header.
+- Upgrade Android and iOS to **2.50.19 (build 223)**.
 
 ## v2.27.11 - Voice dictation pooling, classification hardening, and gateway turn refactor (2026-12-09)
 
