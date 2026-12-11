@@ -985,6 +985,133 @@ exec /usr/bin/plutil "$@"
   assert.equal(fs.existsSync(f.loaded), false);
 });
 
+// Simulates real macOS 11+ launchctl where `launchctl list -x <label>` fails
+// with `Could not find service "-x" in domain for port` (exit 113).
+function installModernLaunchctlStub(f, { listOutput, printOutput, failList = false } = {}) {
+  const listFile = path.join(f.home, 'launchctl-list.out');
+  const printFile = path.join(f.home, 'launchctl-print.out');
+  if (listOutput !== undefined) write(listFile, listOutput);
+  if (printOutput !== undefined) write(printFile, printOutput);
+  write(path.join(f.bin, 'launchctl'), `#!/bin/sh
+case "$1" in
+  list)
+    if [ "$2" = "-x" ]; then
+      echo 'Could not find service "-x" in domain for port' >&2
+      exit 113
+    fi
+    [ -f "$TEST_LOADED" ] || exit 113
+    if [ "${failList ? '1' : '0'}" = "1" ] || [ ! -f "${listFile}" ]; then
+      exit 113
+    fi
+    cat "${listFile}" ;;
+  print)
+    [ -f "$TEST_LOADED" ] || exit 113
+    [ -f "${printFile}" ] || exit 113
+    cat "${printFile}" ;;
+  unload)
+    echo unload >> "$TEST_EVENTS"
+    [ "$TEST_FAIL_UNLOAD" != 1 ] || exit 1
+    rm -f "$TEST_LOADED" ;;
+  load)
+    echo load >> "$TEST_EVENTS"
+    touch "$TEST_LOADED"
+    MULTICC_SERVICE=1 "$TEST_TARGET/multicc" start --no-open > /dev/null 2>&1 ;;
+  *) exit 1 ;;
+esac
+`, 0o755);
+}
+
+test('macOS 11+ launchctl list -x 不支持时，通过 launchctl list 校验并暂停/恢复匹配服务', { skip: PLATFORM !== 'darwin' }, t => {
+  const f = serviceFixture({ bootable: true });
+  t.after(() => spawnSync(path.join(f.target, 'multicc'), ['stop'], { env: { ...process.env, ...f.env } }));
+  const configuredProgram = `${f.target}/${resourcesRel()}/runtime/bin/node`;
+  installModernLaunchctlStub(f, {
+    listOutput: `{
+\t"StandardOutPath" = "${f.home}/Library/Application Support/MultiCCPortable/logs/service.log";
+\t"LimitLoadToSessionType" = "Aqua";
+\t"Label" = "com.multicc.server";
+\t"OnDemand" = false;
+\t"LastExitStatus" = 0;
+\t"PID" = 91671;
+\t"Program" = "${configuredProgram}";
+\t"ProgramArguments" = (
+\t\t"${configuredProgram}";
+\t\t"start";
+\t\t"-f";
+\t\t"--no-open";
+\t);
+};
+`,
+  });
+  const res = runInstaller(['--from', f.archive, '--dir', f.target, '--no-service', '--no-open'], { env: f.env });
+  assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`);
+  const events = fs.readFileSync(f.events, 'utf8').trim().split('\n');
+  assert.ok(events.indexOf('unload') >= 0, events.join('\n'));
+  assert.ok(events.indexOf('unload') < events.indexOf('old:stop'), events.join('\n'));
+  assert.ok(events.indexOf('old:stop') < events.indexOf('load'), events.join('\n'));
+  assert.equal(fs.existsSync(path.join(f.target, 'old-marker')), false);
+  assert.equal(fs.existsSync(f.loaded), true);
+});
+
+test('macOS 11+ launchctl list -x 不支持且已加载服务不匹配时，拒绝升级且不卸载', { skip: PLATFORM !== 'darwin' }, () => {
+  const f = serviceFixture();
+  const otherProgram = `${path.join(f.home, 'other')}/${resourcesRel()}/runtime/bin/node`;
+  installModernLaunchctlStub(f, {
+    listOutput: `{
+\t"Label" = "com.multicc.server";
+\t"Program" = "${otherProgram}";
+\t"ProgramArguments" = (
+\t\t"${otherProgram}";
+\t\t"start";
+\t);
+};
+`,
+  });
+  const res = runInstaller(['--from', f.archive, '--dir', f.target, '--no-start'], { env: f.env });
+  assert.notEqual(res.status, 0);
+  assert.match(res.stdout, /已加载的开机服务与目标安装不一致/);
+  assert.equal(fs.readFileSync(path.join(f.target, 'old-marker'), 'utf8'), 'previous version');
+  assert.equal(fs.existsSync(f.events), false);
+  assert.equal(fs.existsSync(f.loaded), true);
+});
+
+test('macOS 11+ launchctl list 无结果时，回退 launchctl print 校验并保持 fail-closed', { skip: PLATFORM !== 'darwin' }, () => {
+  const fMatch = serviceFixture();
+  const configuredProgram = `${fMatch.target}/${resourcesRel()}/runtime/bin/node`;
+  installModernLaunchctlStub(fMatch, {
+    failList: true,
+    printOutput: `com.multicc.server = {
+\tactive count = 1
+\tpath = ${fMatch.plist}
+\tstate = running
+
+\tprogram = ${configuredProgram}
+\targuments = {
+\t\t${configuredProgram}
+\t\tstart
+\t\t-f
+\t}
+}
+`,
+  });
+  const okRes = runInstaller(['--from', fMatch.archive, '--dir', fMatch.target, '--no-start'], { env: fMatch.env });
+  assert.equal(okRes.status, 0, `${okRes.stdout}\n${okRes.stderr}`);
+  assert.match(fs.readFileSync(fMatch.events, 'utf8'), /unload[\s\S]*old:stop/);
+  assert.equal(fs.existsSync(fMatch.loaded), false);
+
+  const fUnknown = serviceFixture();
+  installModernLaunchctlStub(fUnknown, {
+    listOutput: `{\n\t"Label" = "com.multicc.server";\n};\n`,
+    printOutput: `com.multicc.server = {\n\tactive count = 1\n\tstate = running\n}\n`,
+  });
+  const failRes = runInstaller(['--from', fUnknown.archive, '--dir', fUnknown.target, '--no-start'], { env: fUnknown.env });
+  assert.notEqual(failRes.status, 0);
+  assert.match(failRes.stdout, /已加载的开机服务与目标安装不一致/);
+  assert.equal(fs.readFileSync(path.join(fUnknown.target, 'old-marker'), 'utf8'), 'previous version');
+  assert.equal(fs.existsSync(fUnknown.events), false);
+  assert.equal(fs.existsSync(fUnknown.loaded), true);
+});
+
 test('a service that cannot be paused blocks the swap', { skip: PLATFORM !== 'darwin' }, () => {
   const f = serviceFixture();
   const res = runInstaller(['--from', f.archive, '--dir', f.target, '--no-start'], { env: { ...f.env, TEST_FAIL_UNLOAD: '1' } });

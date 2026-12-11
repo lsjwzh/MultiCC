@@ -627,6 +627,120 @@ INSTALL_LOCK_DIR="$installation_lock"
 # ── Selected instance's service handoff ───────────────────────────────────
 # Never unload the shared label just because it exists: it may belong to a
 # different standalone installation. Check the plist AND the loaded job.
+parse_launchctl_list_program() {
+  awk '
+    function unquote(s,    out, i, c) {
+      if (s !~ /^[[:space:]]*".*";[[:space:]]*$/) return ""
+      sub(/^[[:space:]]*"/, "", s)
+      sub(/";[[:space:]]*$/, "", s)
+      out = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == "\\" && i < length(s)) {
+          i++
+          out = out substr(s, i, 1)
+        } else {
+          out = out c
+        }
+      }
+      return out
+    }
+    in_args {
+      if ($0 ~ /^[[:space:]]*\);[[:space:]]*$/) { in_args = 0; next }
+      if (arg0 == "") arg0 = unquote($0)
+      in_args = 0
+      next
+    }
+    depth == 1 && /^[[:space:]]*"ProgramArguments"[[:space:]]*=[[:space:]]*\([[:space:]]*$/ { in_args = 1; next }
+    depth == 1 && /^[[:space:]]*"Program"[[:space:]]*=[[:space:]]*".*";[[:space:]]*$/ && prog == "" {
+      val = $0
+      sub(/^[[:space:]]*"Program"[[:space:]]*=[[:space:]]*/, "", val)
+      prog = unquote(val)
+      next
+    }
+    /\{[[:space:]]*$/ { depth++; next }
+    /^[[:space:]]*\};?[[:space:]]*$/ { if (depth > 0) depth--; next }
+    END {
+      if (arg0 != "") print arg0
+      else if (prog != "") print prog
+    }
+  ' "$1" 2>/dev/null || true
+}
+
+parse_launchctl_print_program() {
+  awk '
+    in_args {
+      if ($0 ~ /^[[:space:]]*\}[[:space:]]*$/) {
+        in_args = 0
+        if (depth > 0) depth--
+        next
+      }
+      val = $0
+      sub(/^[[:space:]]+/, "", val)
+      sub(/\r$/, "", val)
+      if (val != "" && arg0 == "") arg0 = val
+      in_args = 0
+      next
+    }
+    depth == 1 && /^[[:space:]]+arguments = \{[[:space:]]*$/ { in_args = 1; depth++; next }
+    depth == 1 && /^[[:space:]]+program = / && prog == "" {
+      val = $0
+      sub(/^[[:space:]]+program = /, "", val)
+      sub(/\r$/, "", val)
+      prog = val
+      next
+    }
+    /\{[[:space:]]*$/ { depth++; next }
+    /^[[:space:]]*\}[[:space:]]*$/ { if (depth > 0) depth--; next }
+    END {
+      if (arg0 != "") print arg0
+      else if (prog != "") print prog
+    }
+  ' "$1" 2>/dev/null || true
+}
+
+# Inspect the loaded launchd job rather than trusting the plist file alone,
+# which may have been edited after loading. Returns 0 when the job is loaded
+# (printing its executable path, or empty if unidentifiable so callers fail
+# closed), and returns 1 only when the job is not loaded.
+read_loaded_launch_agent_program() {
+  local label="$1" loaded="" uid=""
+  # Keep `list -x` first for legacy macOS and existing test stubs that return
+  # an XML plist directly.
+  if launchctl list -x "$label" > "$STAGE_DIR/loaded-service.plist" 2>/dev/null; then
+    loaded="$(plist_value "$STAGE_DIR/loaded-service.plist" ProgramArguments:0)"
+    if [ -z "$loaded" ]; then
+      loaded="$(plist_value "$STAGE_DIR/loaded-service.plist" Program)"
+    fi
+    printf '%s\n' "$loaded"
+    return 0
+  fi
+  # Modern macOS (including macOS 11 Big Sur through macOS 15+) does not
+  # accept `-x` on `launchctl list` (`Could not find service "-x"`). Query
+  # `launchctl list <label>` and fall back to `launchctl print gui/<uid>/<label>`.
+  if launchctl list "$label" > "$STAGE_DIR/loaded-service.list" 2>/dev/null; then
+    loaded="$(plist_value "$STAGE_DIR/loaded-service.list" ProgramArguments:0)"
+    if [ -z "$loaded" ]; then
+      loaded="$(parse_launchctl_list_program "$STAGE_DIR/loaded-service.list")"
+    fi
+    if [ -z "$loaded" ]; then
+      uid="$(id -u 2>/dev/null || true)"
+      if [ -n "$uid" ] && launchctl print "gui/${uid}/${label}" > "$STAGE_DIR/loaded-service.print" 2>/dev/null; then
+        loaded="$(parse_launchctl_print_program "$STAGE_DIR/loaded-service.print")"
+      fi
+    fi
+    printf '%s\n' "$loaded"
+    return 0
+  fi
+  uid="$(id -u 2>/dev/null || true)"
+  if [ -n "$uid" ] && launchctl print "gui/${uid}/${label}" > "$STAGE_DIR/loaded-service.print" 2>/dev/null; then
+    loaded="$(parse_launchctl_print_program "$STAGE_DIR/loaded-service.print")"
+    printf '%s\n' "$loaded"
+    return 0
+  fi
+  return 1
+}
+
 pause_selected_service() {
   if [ "$PLATFORM" = linux ] && [ -f "$UPGRADE_SERVICE_FILE" ]; then
     local exec_start quoted_native
@@ -656,10 +770,9 @@ pause_selected_service() {
   if [ "$configured" = "$INSTALL_DIR/$LEGACY_RUNTIME_REL" ]; then
     UPGRADE_MIGRATE_SERVICE=true
   fi
-  # list -x gives the actual registered arguments, not merely the plist a user
-  # may have edited after loading it. A loaded but unidentifiable job is unsafe.
-  if launchctl list -x com.multicc.server > "$STAGE_DIR/loaded-service.plist" 2>/dev/null; then
-    loaded="$(plist_value "$STAGE_DIR/loaded-service.plist" ProgramArguments:0)"
+  # Check the actual registered arguments, not merely the plist a user may have
+  # edited after loading it. A loaded but unidentifiable job is unsafe.
+  if loaded="$(read_loaded_launch_agent_program com.multicc.server)"; then
     if [ "$loaded" != "$configured" ]; then
       err "已加载的开机服务与目标安装不一致，已停止升级，未替换文件。"
       exit 1
