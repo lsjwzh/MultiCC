@@ -1286,6 +1286,15 @@
       "lane": "deterministic"
     },
     {
+      "path": "tests/test-chat-rate-limit-load.js",
+      "tier": "other",
+      "lane": "deterministic",
+      "owner": "npm:test:security",
+      "entrypoints": [
+        "npm:test:security"
+      ]
+    },
+    {
       "path": "tests/test-chat-recovery-service.js",
       "tier": "flow",
       "lane": "deterministic",
