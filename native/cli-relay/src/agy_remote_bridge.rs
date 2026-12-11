@@ -43,7 +43,7 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-pub(crate) fn ssh_bin() -> String {
+pub fn ssh_bin() -> String {
     std::env::var("MULTICC_SSH_BIN")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -59,7 +59,7 @@ fn mutagen_install_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-pub(crate) fn build_ssh_base_args(target: &RemoteAgyTarget) -> Vec<String> {
+pub fn build_ssh_base_args(target: &RemoteAgyTarget) -> Vec<String> {
     let mut args = vec![
         "-T".to_string(),
         "-o".to_string(),
@@ -167,7 +167,7 @@ fn split_agy_args_and_prompt(raw: &[String]) -> (Vec<String>, String) {
     (Vec::new(), String::new())
 }
 
-pub(crate) async fn run_ssh_script(
+pub async fn run_ssh_script(
     target: &RemoteAgyTarget,
     script: &str,
     timeout: Duration,

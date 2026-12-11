@@ -44,13 +44,13 @@ static CACHE: OnceLock<Mutex<CacheMap>> = OnceLock::new();
 /// CLI would run right now when nothing is pinned. `current` is display-only —
 /// sending it back as a model id is not the contract (it carries a tier suffix).
 #[derive(Clone)]
-pub(crate) struct AgyCatalog {
+pub struct AgyCatalog {
     pub models: Vec<Value>,
     pub current: Option<Value>,
     pub concrete: Option<Models>,
 }
 
-pub(super) struct AgyCatalogResult {
+pub struct AgyCatalogResult {
     pub models: Vec<Value>,
     pub current: Option<Value>,
     pub concrete: Option<Models>,
@@ -58,21 +58,20 @@ pub(super) struct AgyCatalogResult {
     pub cached: bool,
 }
 
-pub(crate) const AGY_INSTALL_COMMAND: &str =
-    "curl -fsSL https://antigravity.google/cli/install.sh | bash";
+pub const AGY_INSTALL_COMMAND: &str = "curl -fsSL https://antigravity.google/cli/install.sh | bash";
 
-pub(crate) fn install_command() -> &'static str {
+pub fn install_command() -> &'static str {
     AGY_INSTALL_COMMAND
 }
 
 /// Live detection of the local `agy` binary — never cached across requests so
 /// installing `agy` via `/api/cli/agy/install` (or manually) takes effect
 /// immediately without restarting MultiCC.
-pub(crate) fn detect_local_agy() -> Option<PathBuf> {
+pub fn detect_local_agy() -> Option<PathBuf> {
     crate::cli_bin::detect_local_agy()
 }
 
-pub(crate) fn local_cli_status() -> Value {
+pub fn local_cli_status() -> Value {
     let detected = detect_local_agy();
     json!({
         "installed": detected.is_some(),
@@ -81,7 +80,7 @@ pub(crate) fn local_cli_status() -> Value {
     })
 }
 
-pub(crate) fn executable() -> OsString {
+pub fn executable() -> OsString {
     crate::cli_bin::resolve_agy_bin()
 }
 
@@ -348,7 +347,7 @@ where
 ///
 /// 绑定了 `chrome-proxy-launcher` 专用出口时采用 fail-closed：实时解析出口并注入代理环境，
 /// 出口不可用时直接报错，绝不静默走 Host 默认出口 IP。
-pub(crate) async fn query_local_account(
+pub async fn query_local_account(
     account_id: &str,
     account_home: &Path,
     egress_binding: Option<&EgressBinding>,
@@ -371,7 +370,7 @@ pub(crate) async fn query_local_account(
 
 /// The cached catalog describes the previous account, so an account switch
 /// must drop it instead of waiting out the ten-minute TTL.
-pub(super) async fn invalidate() {
+pub async fn invalidate() {
     if let Some(cache) = CACHE.get() {
         let mut cache = cache.lock().await;
         if let Some(home) = agy_models::accounts_home() {
@@ -389,7 +388,7 @@ pub(super) async fn invalidate() {
 }
 
 /// 解析目标反重力账号的模型目录（本机隔离账号、本机默认 `$HOME` 或借道透传至出借方 Host）。
-pub(super) async fn resolve_models(
+pub async fn resolve_models(
     explicit_account_id: Option<&str>,
     refresh: bool,
 ) -> Result<AgyCatalogResult, String> {
@@ -478,7 +477,7 @@ pub(super) async fn resolve_models(
 
 /// A lane-specific picker can discover a cold catalog. General provider polls
 /// only peek, so an agy login or network outage never stalls another lane.
-pub(super) async fn project_efforts(catalog: &mut Value, cli: &str, pin: Option<&str>) {
+pub async fn project_efforts(catalog: &mut Value, cli: &str, pin: Option<&str>) {
     let concrete = if cli == "agy" {
         tokio::time::timeout(Duration::from_secs(25), resolve_models(pin, false))
             .await

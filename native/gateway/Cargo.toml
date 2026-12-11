@@ -31,6 +31,7 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["http1"
 hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "client-legacy"] }
 multicc-cli-bridges = { path = "../cli-bridges" }
+multicc-cli-relay = { path = "../cli-relay" }
 multicc-core = { path = "../core" }
 multicc-cpr = { path = "../cpr" }
 multicc-mbrowser = { path = "../mbrowser" }
