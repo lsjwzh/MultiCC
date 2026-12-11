@@ -1,0 +1,24 @@
+[package]
+name = "multicc-cli-runner"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "multicc_cli_runner"
+path = "src/lib.rs"
+
+[dependencies]
+chrono = "0.4"
+multicc-cli-bridges = { path = "../cli-bridges" }
+multicc-cli-relay = { path = "../cli-relay" }
+multicc-core = { path = "../core" }
+multicc-relay-transport = { path = "../relay-transport" }
+regex = "1.13.1"
+serde = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "io-std", "signal", "fs", "process"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

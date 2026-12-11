@@ -13,6 +13,8 @@ mixin RunConfigAutoSection on RunConfigSheetBase {
       Text(
         _order == RunPickOrder.order
             ? '依次尝试线路，不可用时自动换下一条。'
+            : _order == RunPickOrder.smart
+            ? t('runConfigPickSmartDetail')
             : 'Jev 判断每条消息的难度，再选择合适的线路。',
         style: const TextStyle(
           color: AppColors.muted,
@@ -21,6 +23,7 @@ mixin RunConfigAutoSection on RunConfigSheetBase {
         ),
       ),
       if (_order == RunPickOrder.difficulty) ..._autoDifficultyExtras(),
+      if (_order == RunPickOrder.smart) ..._autoSmartExtras(),
       const SizedBox(height: 14),
       const Text(
         '线路池',
@@ -32,7 +35,7 @@ mixin RunConfigAutoSection on RunConfigSheetBase {
       ),
       const SizedBox(height: 6),
       ..._autoRows(),
-      _autoAddLine(),
+      if (_order != RunPickOrder.smart) _autoAddLine(),
       _autoMoreToggle(),
       _subtaskPreference(),
       if (_autoMore) ..._autoMoreSection(),
@@ -44,6 +47,87 @@ mixin RunConfigAutoSection on RunConfigSheetBase {
       ],
       const SizedBox(height: 6),
     ];
+  }
+
+  @override
+  AutoWireResult _autoSelectionResult() {
+    // 「我自己标」：没点过档位的行按模型名先猜一次（flash/mini 这类归简单），
+    // 和 web 的 syncRungs 同一条规则 —— 不然刚切过来的池子会因为「只有一档」
+    // 存不出去。猜不出来的（名字分不出高下）按顺序第一条接简单任务。
+    if (_order == RunPickOrder.difficulty && _tiering == RunTiering.manual) {
+      final plan = resolveAutoRungs(
+        rowTexts: [
+          for (final row in _rows)
+            '${runLineName(row.providerId, _poolFor(row.lane))}（${row.model}）',
+        ],
+        chosenRungs: [for (final row in _rows) row.markedTier],
+      );
+      for (var i = 0; i < _rows.length; i += 1) {
+        _rows[i].markedTier ??= plan.rungs[i];
+      }
+    }
+    for (final row in _rows) {
+      if (!_supportsWorkflow(tryParseCli(row.lane), row.providerId, row.model)) {
+        row.claudeWorkflow = false;
+      }
+    }
+    // 智能切换的排除模式要带上目录里的全部原始线路，不只是面板里 seed 出来的
+    // 那几条 —— 否则「排除模式 = 全部原始线路 − 已排除」会越存越窄。
+    final rows = _order == RunPickOrder.smart ? _autoSmartRows() : _rows;
+    return buildAutoSelection(
+      AutoWireInput(
+        sessionLane: widget.cli.name,
+        rows: rows,
+        pickOrder: _order,
+        tiering: _tiering,
+        maxAttempts: _maxAttempts,
+        sticky: _sticky,
+        allowCrossTrust: _poolCrossesTrust(),
+        previousRouting: _seededRouting,
+        preferMaxQuota: _preferQuota,
+        smartPreference: _smartPreference,
+        evaluator: _smartEvaluator,
+        allowAutoEffort: _allowAutoEffort,
+        reevalIntervalMs: _reevalIntervalMs,
+        customRules: _smartRulesCtrl.text,
+        poolMode: _smartPoolMode,
+        excludedProviders: _smartExcluded.toList(growable: false),
+      ),
+    );
+  }
+
+  /// 官方「全局智能」的机器级覆盖层：只写「与默认不同」的字段，全部默认时
+  /// 只剩 `savedAt`（服务端据此清空覆盖层）。UI 其余形态（名字、pick、poolMode、
+  /// candidates…）由服务端以内置基准为准，这里不带。
+  @override
+  Map<String, dynamic>? _officialSmartOverrideEntry() {
+    if (_order != RunPickOrder.smart) return null;
+    if (_activePresetId != officialGlobalSmartPresetId) return null;
+    final entry = <String, dynamic>{
+      'savedAt': DateTime.now().millisecondsSinceEpoch,
+    };
+    final rules = _smartRulesCtrl.text.trim();
+    if (_smartEvaluator != 'local' && rules.isNotEmpty) {
+      entry['customRules'] = rules.length > 1000
+          ? rules.substring(0, 1000)
+          : rules;
+    }
+    if (_smartPoolMode == 'exclude' && _smartExcluded.isNotEmpty) {
+      entry['excludedProviders'] = _smartExcluded.toList(growable: false);
+    }
+    if (_smartPreference != kSmartDefaultPreference) {
+      entry['smartPreference'] = _smartPreference;
+    }
+    if (_smartEvaluator != kSmartDefaultEvaluator) {
+      entry['evaluator'] = _smartEvaluator;
+    }
+    if (!_allowAutoEffort) entry['allowAutoEffort'] = false;
+    if (!_preferQuota) entry['preferMaxQuota'] = false;
+    if (_reevalIntervalMs != kSmartDefaultReevalIntervalMs) {
+      entry['reevalIntervalMs'] = _reevalIntervalMs;
+    }
+    if (!_sticky) entry['sticky'] = false;
+    return entry;
   }
 
   /// 自动挑选的「子 agent」卡片：线路候选从主线路那条车道的池子里取，模型候选
@@ -112,7 +196,8 @@ mixin RunConfigAutoSection on RunConfigSheetBase {
             icon: const Icon(Icons.add_rounded, size: 16),
             label: const Text('存为预设'),
           ),
-          if (_activePresetId.isNotEmpty)
+          if (_activePresetId.isNotEmpty &&
+              _activePresetId != officialGlobalSmartPresetId)
             TextButton.icon(
               key: const ValueKey('run-preset-update'),
               onPressed: _presetBusy ? null : _updatePreset,
@@ -175,6 +260,17 @@ mixin RunConfigAutoSection on RunConfigSheetBase {
   Future<void> _warmPresetPools(Iterable<String> lanes) async {
     for (final lane in lanes) {
       if (lane.trim().isEmpty || _pool.cached(lane) != null) continue;
+      await _pool.forCli(lane);
+    }
+  }
+
+  /// 智能切换 · 排除模式的「全部原始线路」来自所有可用车道，不只当前会话那条。
+  Future<void> _warmSmartPools() async {
+    for (final lane in kAutoLanes) {
+      final cli = tryParseCli(lane);
+      if (cli == null || !_available(cli)) continue;
+      if (!(cli.supportsProvider || vendorOnlyClis.contains(lane))) continue;
+      if (_pool.cached(lane) != null) continue;
       await _pool.forCli(lane);
     }
   }
@@ -335,7 +431,10 @@ mixin RunConfigAutoSection on RunConfigSheetBase {
         name: name,
         protocol: result.protocol,
         rows: [
-          for (final row in _rows.where((row) => row.sendable))
+          for (final row in (_order == RunPickOrder.smart
+                  ? _autoSmartRows()
+                  : _rows)
+              .where((row) => row.sendable))
             RunPoolRow(
               agyAccountId: widget.agyAccountId,
               lane: row.lane,
@@ -352,6 +451,16 @@ mixin RunConfigAutoSection on RunConfigSheetBase {
         maxAttempts: result.selection!.maxAttempts,
         sticky: _sticky,
         preferMaxQuota: _preferQuota,
+        smartPreference: _smartPreference,
+        evaluator: _smartEvaluator,
+        allowAutoEffort: _allowAutoEffort,
+        reevalIntervalMs: _reevalIntervalMs,
+        customRules: _order == RunPickOrder.smart ? _smartRulesCtrl.text : '',
+        poolMode: _order == RunPickOrder.smart ? _smartPoolMode : '',
+        excludedProviders: _order == RunPickOrder.smart &&
+                _smartPoolMode == 'exclude'
+            ? _smartExcluded.toList(growable: false)
+            : const [],
         savedAt: DateTime.now().millisecondsSinceEpoch,
         // 子任务线路 id + 模型跟池子一起存（不含任何密钥）；留空 = 跟随主线路。
         subagentProviderId: subagent?.providerId ?? '',
@@ -405,20 +514,23 @@ mixin RunConfigAutoSection on RunConfigSheetBase {
                   key: Key('run-preset-${preset.id}'),
                   title: Text(preset.name),
                   subtitle: Text(
-                    '${preset.rows.length} 条线路 · ${preset.pickOrder == RunPickOrder.difficulty ? '按难度' : '按顺序'}'
+                    '${preset.isSmart && preset.rows.isEmpty ? t('runConfigSmartPoolAll') : '${preset.rows.length} 条线路'} · '
+                    '${preset.pickOrder == RunPickOrder.difficulty ? '按难度' : preset.pickOrder == RunPickOrder.smart ? t('runConfigPickSmart') : '按顺序'}'
                     '${(missingByPreset[preset.id] ?? 0) > 0 ? ' · ${missingByPreset[preset.id]} 条线路已删除' : ''}',
                     style: (missingByPreset[preset.id] ?? 0) > 0
                         ? const TextStyle(color: AppColors.warning)
                         : null,
                   ),
                   onTap: () => Navigator.pop(sheetContext, preset.id),
-                  trailing: IconButton(
-                    key: Key('run-preset-delete-${preset.id}'),
-                    tooltip: '删除预设',
-                    onPressed: () =>
-                        Navigator.pop(sheetContext, 'delete:${preset.id}'),
-                    icon: const Icon(Icons.delete_outline_rounded),
-                  ),
+                  trailing: preset.id == officialGlobalSmartPresetId
+                      ? null
+                      : IconButton(
+                          key: Key('run-preset-delete-${preset.id}'),
+                          tooltip: '删除预设',
+                          onPressed: () =>
+                              Navigator.pop(sheetContext, 'delete:${preset.id}'),
+                          icon: const Icon(Icons.delete_outline_rounded),
+                        ),
                 ),
             ],
           ),
@@ -516,11 +628,35 @@ mixin RunConfigAutoSection on RunConfigSheetBase {
         );
         return;
       }
+      // 官方「全局智能」的空候选要展开成「除排除外的全部原始线路」：先把各
+      // 可用车道的目录取回来，否则只会发出当前车道那几条。
+      if (preset.isSmart && preset.rows.isEmpty) {
+        await _warmSmartPools();
+        if (!mounted) return;
+      }
       if (!mounted) return;
       setState(() {
+        // 先把目录里的原始线路展开成池子，再按预设的排除清单过滤。
+        _smartPoolMode = preset.isSmart
+            ? (preset.poolMode == 'include' ? 'include' : 'exclude')
+            : _smartPoolMode;
+        _smartExcluded
+          ..clear()
+          ..addAll(preset.isSmart ? preset.excludedProviders : const []);
         _rows
           ..clear()
-          ..addAll(preset.copyRows(agyAccountId: widget.agyAccountId));
+          ..addAll(
+            preset.isSmart && preset.rows.isEmpty
+                ? _autoSmartAvailableRows()
+                : preset.copyRows(agyAccountId: widget.agyAccountId),
+          );
+        if (preset.isSmart) {
+          _smartPreference = preset.smartPreference;
+          _smartEvaluator = preset.evaluator;
+          _allowAutoEffort = preset.allowAutoEffort;
+          _reevalIntervalMs = preset.reevalIntervalMs;
+          _smartRulesCtrl.text = preset.customRules;
+        }
         // 之后改池子再点「更新预设」写回的就是这一条。
         _activePresetId = preset.id;
         _activePresetName = preset.name;
@@ -587,6 +723,19 @@ mixin RunConfigAutoSection on RunConfigSheetBase {
                 selected: _order == RunPickOrder.difficulty,
                 onTap: () => setState(() {
                   _order = RunPickOrder.difficulty;
+                  _autoError = '';
+                }),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: _autoRadio(
+                key: const ValueKey('run-order-smart'),
+                label: t('runConfigPickSmart'),
+                detail: t('runConfigPickSmartDetail'),
+                selected: _order == RunPickOrder.smart,
+                onTap: () => setState(() {
+                  _order = RunPickOrder.smart;
                   _autoError = '';
                 }),
               ),
@@ -690,9 +839,369 @@ mixin RunConfigAutoSection on RunConfigSheetBase {
   /// Jev 的就绪状态：池子里原本带着 routing 块（说明配过网关）就算就绪。
   bool get _rowPoolsReady => _seededRouting != null;
 
+  // ── 智能切换 ──────────────────────────────────────────────────────────
+
+  static const List<(int, String)> _smartReevalChoices = [
+    (0, 'runConfigSmartReevalEveryTurn'),
+    (3600000, 'runConfigSmartReevalEveryHour'),
+    (86400000, 'runConfigSmartReevalEveryDay'),
+    (604800000, 'runConfigSmartReevalEveryWeek'),
+  ];
+
+  List<Widget> _autoSmartExtras() {
+    return [
+      const SizedBox(height: 12),
+      Text(
+        t('runConfigSmartPrefLabel'),
+        style: const TextStyle(color: AppColors.faint, fontSize: 12),
+      ),
+      const SizedBox(height: 5),
+      Row(
+        children: [
+          for (final (value, key) in const [
+            ('quality', 'runConfigSmartPrefQuality'),
+            ('balanced', 'runConfigSmartPrefBalanced'),
+            ('quota_saver', 'runConfigSmartPrefSaver'),
+          ]) ...[
+            if (value != 'quality') const SizedBox(width: 8),
+            Expanded(
+              child: _autoRadio(
+                key: ValueKey('run-smart-pref-$value'),
+                label: t(key),
+                detail: t('${key}Hint'),
+                selected: _smartPreference == value,
+                onTap: () => setState(() {
+                  _smartPreference = value;
+                  _autoError = '';
+                }),
+              ),
+            ),
+          ],
+        ],
+      ),
+      const SizedBox(height: 12),
+      Text(
+        t('runConfigSmartEvalLabel'),
+        style: const TextStyle(color: AppColors.faint, fontSize: 12),
+      ),
+      const SizedBox(height: 5),
+      Row(
+        children: [
+          for (final (value, key) in const [
+            ('aux', 'runConfigSmartEvalAssistant'),
+            ('jev', 'runConfigSmartEvalJev'),
+            ('local', 'runConfigSmartEvalLocal'),
+          ]) ...[
+            if (value != 'aux') const SizedBox(width: 8),
+            Expanded(
+              child: _autoRadio(
+                key: ValueKey('run-smart-eval-$value'),
+                label: t(key),
+                detail: t('${key}Hint'),
+                selected: _smartEvaluator == value,
+                onTap: () => setState(() {
+                  _smartEvaluator = value;
+                  _autoError = '';
+                }),
+              ),
+            ),
+          ],
+        ],
+      ),
+      const SizedBox(height: 8),
+      Text(
+        t('${_smartEvalLabelKey(_smartEvaluator)}Hint'),
+        style: const TextStyle(
+          color: AppColors.muted,
+          fontSize: 12,
+          height: 1.5,
+        ),
+      ),
+      if (_smartEvaluator != 'local') ...[
+        const SizedBox(height: 12),
+        Text(
+          t('runConfigSmartRulesLabel'),
+          style: const TextStyle(color: AppColors.faint, fontSize: 12),
+        ),
+        const SizedBox(height: 5),
+        TextField(
+          key: const ValueKey('run-smart-rules'),
+          controller: _smartRulesCtrl,
+          maxLength: 1000,
+          maxLines: 3,
+          minLines: 2,
+          style: const TextStyle(color: AppColors.text, fontSize: 12.5),
+          decoration: runConfigInputDecoration(
+            hint: t('runConfigSmartRulesPlaceholder'),
+          ),
+        ),
+        Text(
+          t('runConfigSmartRulesHint'),
+          style: const TextStyle(
+            color: AppColors.faint,
+            fontSize: 11,
+            height: 1.35,
+          ),
+        ),
+      ],
+      const SizedBox(height: 12),
+      Text(
+        t('runConfigSmartReevalLabel'),
+        style: const TextStyle(color: AppColors.faint, fontSize: 12),
+      ),
+      const SizedBox(height: 5),
+      DropdownButtonFormField<int>(
+        key: const ValueKey('run-smart-reeval'),
+        value: _smartReevalChoices.any(
+          (choice) => choice.$1 == _reevalIntervalMs,
+        )
+            ? _reevalIntervalMs
+            : 86400000,
+        isExpanded: true,
+        dropdownColor: AppColors.panel,
+        decoration: runConfigInputDecoration(),
+        items: [
+          for (final (ms, key) in _smartReevalChoices)
+            DropdownMenuItem(value: ms, child: Text(t(key))),
+        ],
+        onChanged: (value) => setState(() {
+          _reevalIntervalMs = value ?? kSmartDefaultReevalIntervalMs;
+        }),
+      ),
+      const SizedBox(height: 12),
+      Text(
+        t('runConfigSmartPoolModeLabel'),
+        style: const TextStyle(color: AppColors.faint, fontSize: 12),
+      ),
+      const SizedBox(height: 5),
+      Row(
+        children: [
+          Expanded(
+            child: _autoRadio(
+              key: const ValueKey('run-smart-poolmode-exclude'),
+              label: t('runConfigPoolModeExclude'),
+              detail: t('runConfigPoolModeExcludeHint'),
+              selected: _smartPoolMode == 'exclude',
+              onTap: () => setState(() {
+                _smartPoolMode = 'exclude';
+                _autoError = '';
+              }),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: _autoRadio(
+              key: const ValueKey('run-smart-poolmode-include'),
+              label: t('runConfigPoolModeInclude'),
+              detail: t('runConfigPoolModeIncludeHint'),
+              selected: _smartPoolMode == 'include',
+              onTap: () => setState(() {
+                _smartPoolMode = 'include';
+                _autoError = '';
+              }),
+            ),
+          ),
+        ],
+      ),
+      const SizedBox(height: 10),
+      Text(
+        t('runConfigSmartAiFullNote'),
+        style: const TextStyle(
+          color: AppColors.muted,
+          fontSize: 12,
+          height: 1.5,
+        ),
+      ),
+      if (_smartPoolMode == 'exclude') ...[
+        const SizedBox(height: 12),
+        Text(
+          t('runConfigSmartExcludeLabel'),
+          style: const TextStyle(color: AppColors.faint, fontSize: 12),
+        ),
+        const SizedBox(height: 4),
+        ..._autoSmartExcludeRows(),
+      ],
+    ];
+  }
+
+  String _smartEvalLabelKey(String evaluator) => switch (evaluator) {
+    'jev' => 'runConfigSmartEvalJev',
+    'local' => 'runConfigSmartEvalLocal',
+    _ => 'runConfigSmartEvalAssistant',
+  };
+
+  /// 「排除线路」的候选：面板里当前可用的全部原始线路（已在目录里的）。
+  /// 同一条线路按 `车道:线路` 去重，行本身与其它线路池一样只有 id/车道。
+  List<RunPoolRow> _autoSmartAvailableRows() {
+    final out = <RunPoolRow>[];
+    final seen = <String>{};
+    for (final lane in kAutoLanes) {
+      final cli = tryParseCli(lane);
+      if (cli == null || !_available(cli)) continue;
+      if (!(cli.supportsProvider || vendorOnlyClis.contains(lane))) continue;
+      final cached = _pool.cached(lane);
+      final pool = cached ??
+          (cliFamilyOf(lane) == cliFamilyOf(widget.cli.name)
+              ? widget.providers
+              : const <Map<String, dynamic>>[]);
+      for (final provider in pool) {
+        final id = (provider['id'] ?? '').toString().trim();
+        if (id.isEmpty) continue;
+        final openCodeNative = isOpenCodeNativeProvider(id);
+        final vendorNative = isVendorNativeProvider(id);
+        // OpenCode 车道只列它自己的原生线路；自持目录车道只列厂商原生线路；
+        // 其余车道只列托管线路 —— 和 Web collectPrimarySmartLines 一致。
+        if (lane == 'opencode') {
+          if (!openCodeNative) continue;
+        } else if (vendorOnlyClis.contains(lane)) {
+          if (!vendorNative) continue;
+        } else if (openCodeNative || vendorNative) {
+          continue;
+        }
+        if (!seen.add('$lane:$id')) continue;
+        out.add(
+          RunPoolRow(
+            lane: lane,
+            providerId: id,
+            agyAccountId: widget.agyAccountId,
+            autoModel: true,
+          ),
+        );
+      }
+    }
+    return out;
+  }
+
+  /// 当前线路池：排除模式 = 已 seed 的池子并入目录里的全部原始线路（官方预设
+  /// 的空候选靠它展开）；手动指定 = 只用池子里现有的行。
+  List<RunPoolRow> _autoSmartRows() {
+    if (_smartPoolMode == 'include') return List<RunPoolRow>.from(_rows);
+    final out = <RunPoolRow>[];
+    final seen = <String>{};
+    void add(RunPoolRow row) {
+      if (seen.add('${row.lane}:${row.providerId}')) out.add(row);
+    }
+
+    for (final row in _rows) {
+      add(row);
+    }
+    for (final row in _autoSmartAvailableRows()) {
+      add(row);
+    }
+    return out;
+  }
+
+  bool _autoSmartExcluded(RunPoolRow row) =>
+      _smartExcluded.contains(row.providerId) ||
+      _smartExcluded.contains('${row.lane}:${row.providerId}');
+
+  List<Widget> _autoSmartExcludeRows() {
+    final available = _autoSmartRows();
+    if (available.isEmpty) {
+      return [
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: Text(
+            t('runConfigExcludeEmpty'),
+            style: const TextStyle(color: AppColors.muted, fontSize: 12),
+          ),
+        ),
+      ];
+    }
+    return [
+      for (final row in available)
+        CheckboxListTile(
+          key: Key('run-smart-exclude-${row.id}'),
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          controlAffinity: ListTileControlAffinity.leading,
+          value: !_autoSmartExcluded(row),
+          title: Text(
+            '${_autoRowName(row)} · ${cliChoiceLabel(row.lane)}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(color: AppColors.text, fontSize: 12.5),
+          ),
+          subtitle: Text(
+            _autoSmartExcluded(row)
+                ? t('runConfigExcludeStateOff')
+                : t('runConfigExcludeStateOn'),
+            style: const TextStyle(color: AppColors.faint, fontSize: 10.5),
+          ),
+          onChanged: (on) => setState(() {
+            final key = '${row.lane}:${row.providerId}';
+            if (on == true) {
+              _smartExcluded.removeWhere(
+                (item) => item == key || item == row.providerId,
+              );
+            } else {
+              _smartExcluded.add(key);
+            }
+            _autoError = '';
+          }),
+        ),
+    ];
+  }
+
+  /// 智能切换下的只读线路池：全部原始线路 − 已排除。
+  List<Widget> _autoSmartReadonlyRows() {
+    final active = _order == RunPickOrder.smart && _smartPoolMode == 'exclude'
+        ? _autoSmartRows().where((row) => !_autoSmartExcluded(row)).toList()
+        : _autoSmartRows();
+    if (active.isEmpty) {
+      return [
+        const Padding(
+          padding: EdgeInsets.symmetric(vertical: 10),
+          child: Text(
+            '没有可用的线路',
+            style: TextStyle(color: AppColors.muted, fontSize: 12),
+          ),
+        ),
+      ];
+    }
+    return [
+      for (final row in active)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 6),
+          child: Container(
+            key: Key('run-smart-pool-row-${row.id}'),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            decoration: BoxDecoration(
+              color: const Color(0xFFf4f8fd),
+              border: Border.all(color: const Color(0xFFdce6f1)),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    _autoRowName(row),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: AppColors.text,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  cliChoiceLabel(row.lane),
+                  style: const TextStyle(color: AppColors.faint, fontSize: 10.5),
+                ),
+              ],
+            ),
+          ),
+        ),
+    ];
+  }
+
   // ── 线路池 ────────────────────────────────────────────────────────────
 
   List<Widget> _autoRows() {
+    // 智能切换：线路与模型都由 AI 决定，池子只是一份只读清单。
+    if (_order == RunPickOrder.smart) return _autoSmartReadonlyRows();
     if (_rows.isEmpty) {
       return [
         const Padding(

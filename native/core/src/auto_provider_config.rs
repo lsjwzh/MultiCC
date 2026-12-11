@@ -1082,6 +1082,33 @@ fn validate_routing(facts: &Facts, input: Option<&Value>, candidates: &[Value]) 
                 ));
             }
         }
+        let custom_rules = match get(input, "customRules") {
+            None => None,
+            Some(value) if value.is_null() => None,
+            Some(Value::String(text)) => {
+                let text = js_trim(text);
+                if text.chars().count() > crate::smart_routing::MAX_CUSTOM_RULES_CHARS {
+                    return RoutingOutcome::Failed(fail_with_code(
+                        format!(
+                            "routing.customRules must be at most {} characters",
+                            crate::smart_routing::MAX_CUSTOM_RULES_CHARS
+                        ),
+                        "invalid_provider_routing",
+                    ));
+                }
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(text.to_string())
+                }
+            }
+            Some(_) => {
+                return RoutingOutcome::Failed(fail_with_code(
+                    "routing.customRules must be a string".to_string(),
+                    "invalid_provider_routing",
+                ));
+            }
+        };
         let mut excluded_providers: Vec<String> = Vec::new();
         if let Some(raw_excluded) = get(input, "excludedProviders") {
             if !raw_excluded.is_null() {
@@ -1127,6 +1154,9 @@ fn validate_routing(facts: &Facts, input: Option<&Value>, candidates: &[Value]) 
             json!(reeval_interval_ms as i64),
         );
         value.insert("onUnknown".to_string(), Value::String(on_unknown));
+        if let Some(rules) = custom_rules {
+            value.insert("customRules".to_string(), Value::String(rules));
+        }
         if let Some(pm) = pool_mode {
             value.insert("poolMode".to_string(), Value::String(pm));
         }

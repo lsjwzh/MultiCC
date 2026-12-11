@@ -301,6 +301,13 @@ class RunConfigPreset {
     this.preferMaxQuota = true,
     this.subagentProviderId = '',
     this.subagentModel = '',
+    this.smartPreference = 'balanced',
+    this.evaluator = 'aux',
+    this.customRules = '',
+    this.poolMode = '',
+    this.excludedProviders = const [],
+    this.allowAutoEffort = true,
+    this.reevalIntervalMs = 86400000,
   });
 
   final String id;
@@ -322,6 +329,19 @@ class RunConfigPreset {
   final String subagentProviderId;
   final String subagentModel;
 
+  // ── 智能切换（pickOrder == smart）随预设保存的旋钮 ─────────────────────
+  final String smartPreference;
+  final String evaluator;
+  final String customRules;
+
+  /// `'exclude'` / `'include'`；老预设为空（不是智能切换）。
+  final String poolMode;
+  final List<String> excludedProviders;
+  final bool allowAutoEffort;
+  final int reevalIntervalMs;
+
+  bool get isSmart => pickOrder == RunPickOrder.smart;
+
   List<RunPoolRow> copyRows({String? agyAccountId}) => [
     for (final row in rows)
       RunPoolRow(
@@ -341,14 +361,32 @@ class RunConfigPreset {
     'name': name,
     'protocol': protocol,
     'savedAt': savedAt,
-    'pick': pickOrder == RunPickOrder.difficulty ? 'difficulty' : 'order',
-    'tiering': tiering == RunTiering.jev ? 'price' : 'manual',
+    'pick': isSmart
+        ? 'smart'
+        : (pickOrder == RunPickOrder.difficulty ? 'difficulty' : 'order'),
+    // 智能切换的 tiering 固定是 intelligence（服务端 smart 契约）；其余维持
+    // 原来的 price / manual 映射。
+    'tiering': isSmart
+        ? 'intelligence'
+        : (tiering == RunTiering.jev ? 'price' : 'manual'),
     'maxAttempts': maxAttempts,
     'sticky': sticky,
     'preferMaxQuota': preferMaxQuota,
     // 和 web 一样只在真有子任务时写这一段；只写线路 id + 模型。
     if (subagentModel.isNotEmpty)
       'subagent': {'providerId': subagentProviderId, 'model': subagentModel},
+    // 智能切换的旋钮；与 buildAutoSelection 的 wire 规则保持一致。
+    if (isSmart) ...{
+      'smartPreference': smartPreference,
+      'evaluator': evaluator,
+      'allowAutoEffort': allowAutoEffort,
+      'reevalIntervalMs': reevalIntervalMs,
+      if (evaluator != 'local' && customRules.trim().isNotEmpty)
+        'customRules': customRules.trim(),
+      if (poolMode.isNotEmpty) 'poolMode': poolMode,
+      if (poolMode == 'exclude' && excludedProviders.isNotEmpty)
+        'excludedProviders': excludedProviders,
+    },
     'candidates': [
       for (var index = 0; index < rows.length; index++)
         {
@@ -374,13 +412,19 @@ class RunConfigPreset {
     final id = (raw['id'] ?? '').toString().trim();
     final protocol = (raw['protocol'] ?? '').toString();
     final candidates = raw['candidates'];
+    // 官方「全局智能」/排除模式预设可以没有候选（空 = 除排除外的全部原始线路），
+    // 与 Web readPresetStore 的判据一致：有两条以上候选，或 poolMode == exclude。
+    final excludeMode = raw['poolMode'] == 'exclude';
+    final official = isOfficialRunConfigPreset(raw);
     if (name.isEmpty ||
         name.length > 60 ||
         id.isEmpty ||
         !const {'anthropic', 'openai_responses'}.contains(protocol) ||
         candidates is! List ||
-        candidates.length < 2 ||
-        candidates.length > 32) {
+        candidates.length > 32 ||
+        !(candidates.length >= 2 ||
+            excludeMode ||
+            (official && candidates.isEmpty))) {
       return null;
     }
     final sorted = candidates.whereType<Map>().toList()
@@ -413,11 +457,19 @@ class RunConfigPreset {
         ),
       );
     }
-    final pick =
-        raw['pick'] == 'difficulty' ||
-            (raw['pick'] == null && rows.any((row) => row.markedTier != null))
-        ? RunPickOrder.difficulty
-        : RunPickOrder.order;
+    final rawPick = raw['pick'];
+    final rawTiering = raw['tiering'];
+    final smart =
+        rawPick == 'smart' ||
+        (rawPick == 'difficulty' && rawTiering == 'intelligence') ||
+        excludeMode;
+    final pick = smart
+        ? RunPickOrder.smart
+        : (rawPick == 'difficulty' ||
+                  (rawPick == null &&
+                      rows.any((row) => row.markedTier != null)))
+              ? RunPickOrder.difficulty
+              : RunPickOrder.order;
     // 老预设（web 与本 App 早先写的）没有 subagent 这一段：读不到就是「跟随
     // 主线路」，不补默认值也不算损坏。
     final subagent = raw['subagent'];
@@ -427,19 +479,50 @@ class RunConfigPreset {
     final subagentProviderId = subagentModel.isEmpty
         ? ''
         : (subagent is Map ? (subagent['providerId'] ?? '').toString().trim() : '');
+    final rawPreference = (raw['smartPreference'] ?? '').toString().trim();
+    final rawEvaluator = (raw['evaluator'] ?? '').toString().trim();
+    final rawRuleList = raw['excludedProviders'];
+    final excludedProviders = rawRuleList is List
+        ? [
+            for (final item in rawRuleList)
+              if (item?.toString().trim().isNotEmpty ?? false)
+                item.toString().trim(),
+          ]
+        : const <String>[];
+    final rawPoolMode = (raw['poolMode'] ?? '').toString().trim();
     return RunConfigPreset(
       id: id,
       name: name,
       protocol: protocol,
       rows: rows,
       pickOrder: pick,
-      tiering: raw['tiering'] == 'manual' ? RunTiering.manual : RunTiering.jev,
+      tiering: rawTiering == 'manual' ? RunTiering.manual : RunTiering.jev,
       maxAttempts: _int(raw['maxAttempts'], 2).clamp(2, 4),
       sticky: raw['sticky'] != false,
-    preferMaxQuota: raw['preferMaxQuota'] != false,
+      preferMaxQuota: raw['preferMaxQuota'] != false,
       savedAt: _int(raw['savedAt'], 0),
       subagentProviderId: subagentProviderId,
       subagentModel: subagentModel,
+      smartPreference: const {
+        'quality',
+        'balanced',
+        'quota_saver',
+      }.contains(rawPreference)
+          ? rawPreference
+          : 'balanced',
+      evaluator: const {'aux', 'jev', 'local'}.contains(rawEvaluator)
+          ? rawEvaluator
+          : 'aux',
+      customRules: (raw['customRules'] ?? '').toString(),
+      poolMode: rawPoolMode == 'exclude' || rawPoolMode == 'include'
+          ? rawPoolMode
+          : (excludeMode ? 'exclude' : ''),
+      excludedProviders: excludeMode ? excludedProviders : const [],
+      allowAutoEffort: raw['allowAutoEffort'] != false,
+      reevalIntervalMs: _int(raw['reevalIntervalMs'], 86400000).clamp(
+        0,
+        2592000000,
+      ),
     );
   }
 
@@ -635,13 +718,82 @@ class RunConfigPresetStore {
 
   Future<List<RunConfigPreset>> load() async => _parse(await _loadRaw());
 
+  /// 把官方「全局智能」的覆盖层推到服务端（机器级设置，之后每次套用都带着）。
+  ///
+  /// 服务端只认 `savedAt` / `customRules` / `excludedProviders` /
+  /// `smartPreference` / `evaluator` / `allowAutoEffort` / `preferMaxQuota` /
+  /// `reevalIntervalMs` / `sticky`；其余形态以内置基准为准。因此 [entry] 只需
+  /// 带上「与默认不同」的字段和 `savedAt`；全部默认时就是一条只含 `savedAt`
+  /// 的条目（表示清空覆盖层）。
+  ///
+  /// 推送成功后官方条目**不留在本机用户表**：本机只写回用户自己的预设，内存
+  /// 目录里那条官方预设用服务端返回的版本刷新。任何失败都静默。
+  Future<void> pushOfficialOverride(Map<String, dynamic> entry) async {
+    final official = <String, dynamic>{
+      'id': officialGlobalSmartPresetId,
+      'name': officialGlobalSmartPresetName,
+      'official': true,
+      'savedAt':
+          (entry['savedAt'] as num?)?.toInt() ??
+          DateTime.now().millisecondsSinceEpoch,
+      for (final key in const [
+        'customRules',
+        'excludedProviders',
+        'smartPreference',
+        'evaluator',
+        'allowAutoEffort',
+        'preferMaxQuota',
+        'reevalIntervalMs',
+        'sticky',
+      ])
+        if (entry.containsKey(key)) key: entry[key],
+    };
+    final local = await _readRaw();
+    final users = [
+      for (final item in local)
+        if (!isOfficialRunConfigPreset(item)) item,
+    ];
+    // 本机用户表永远不含官方条目（哪怕推送失败、离线）。
+    await _writeRaw(users);
+    Map<String, dynamic>? serverOfficial;
+    if (settings != null) {
+      try {
+        final res = await _send(
+          'PUT',
+          '/api/run-config/presets',
+          {
+            'presets': [official, ...users],
+          },
+        ).timeout(_timeout);
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          final decoded = jsonDecode(res.body);
+          final presets = decoded is Map ? decoded['presets'] : null;
+          if (presets is List) {
+            for (final item in presets) {
+              if (item is Map &&
+                  (item['id'] ?? '').toString() ==
+                      officialGlobalSmartPresetId) {
+                serverOfficial = Map<String, dynamic>.from(item);
+                break;
+              }
+            }
+          }
+        }
+      } catch (_) {}
+    }
+    _rememberPresets(users);
+    _rememberPresets([serverOfficial ?? official], replace: false);
+  }
+
   Future<List<RunConfigPreset>> save(RunConfigPreset preset) async {
     // 用原始数组做增删：保留下来的条目原样回到盘上（recent / 未知字段不丢），
     // 并过滤服务端带回来的只读官方预设，避免挤占用户 20 条上限。
     final previous = await _loadRaw();
     final name = preset.name.toLowerCase();
+    final entry = preset.toJson();
     final nextRaw = [
-      preset.toJson(),
+      // 官方预设在服务端有独立的覆盖层：它永远不写进本机用户表。
+      if (!isOfficialRunConfigPreset(entry)) entry,
       for (final item in previous)
         if (!isOfficialRunConfigPreset(item) &&
             (item['id'] ?? '').toString() != preset.id &&

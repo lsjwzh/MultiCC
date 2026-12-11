@@ -48,6 +48,11 @@ pub(super) struct TurnEnd {
     pub(super) parked: bool,
     pub(super) usage_durable: bool,
     pub(super) unattended: Option<Value>,
+    /// Structured failure facts of a failed turn: `{message, apiError}`. A
+    /// dispatched turn carries these into its receipt so the Master sees the
+    /// real upstream cause (429, overloaded, model not found) instead of a
+    /// generic "no receipt" placeholder.
+    pub(super) failure: Option<Value>,
 }
 
 impl TurnEnd {
@@ -415,6 +420,8 @@ pub(super) async fn observe(
 struct OutcomeSettlement {
     phase: &'static str,
     api_error: V,
+    /// `{message, apiError}` for a failed turn; `None` otherwise.
+    failure: Option<Value>,
     durable: bool,
     completed_context_usage: Option<multicc_core::auto_context_rollover::LastContextUsage>,
     completed_ledger_update: Option<(
@@ -433,19 +440,26 @@ struct NotifySummary {
 /// Settles the active turn on `session`: persists assistant output, updates
 /// orchestration/question/task state, emits route & notification frames, runs
 /// post-turn side effects (classification, memory, search, Web Push), and
-/// returns `(phase, awaiting_request_id, assistant_content, unattended_facts)`.
+/// returns `(phase, awaiting_request_id, assistant_content, unattended_facts,
+/// failure_facts)`.
 pub(super) async fn finish(
     app: &Arc<App>,
     id: &str,
     session: &Mutex<Session>,
     turn_id: &str,
     outcome: chat_turn_host::Outcome,
-) -> (&'static str, Option<String>, String, Option<Value>) {
+) -> (
+    &'static str,
+    Option<String>,
+    String,
+    Option<Value>,
+    Option<Value>,
+) {
     use chat_turn_host::Outcome;
     let host = &app.native_chat;
     let mut state = session.lock().await;
     if !state.active.as_ref().is_some_and(|turn| turn.id == turn_id) {
-        return ("failed", None, String::new(), None);
+        return ("failed", None, String::new(), None, None);
     }
     state.last_activity = Some(auth_runtime::now_ms() as u64);
     let mut turn = state.active.take().expect("owned turn");
@@ -506,7 +520,7 @@ pub(super) async fn finish(
                 false,
             );
             state.active = Some(turn);
-            return ("failed", None, content, None);
+            return ("failed", None, content, None, None);
         }
     };
 
@@ -587,7 +601,13 @@ pub(super) async fn finish(
     )
     .await;
 
-    (phase, awaiting, content, unattended)
+    (
+        phase,
+        awaiting,
+        content,
+        unattended,
+        settled.failure.clone(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -604,6 +624,7 @@ async fn settle_outcome(
 ) -> OutcomeSettlement {
     use chat_turn_host::Outcome;
     let mut api_error = V::Null;
+    let mut failure_detail: Option<String> = None;
     let mut durable = true;
     let mut completed_context_usage = None;
     let mut completed_ledger_update = None;
@@ -720,6 +741,7 @@ async fn settle_outcome(
                 }
                 Err(error) => {
                     durable = false;
+                    failure_detail = Some(format!("result not durable: {error}"));
                     host.publish(id, error_frame("chat_result_not_durable", &error), false);
                     "failed"
                 }
@@ -784,6 +806,7 @@ async fn settle_outcome(
                     false,
                 );
             }
+            failure_detail = Some(detail.clone());
             api_error =
                 frames::provider_failure(host, id, turn, &detail, event["subtype"].as_str(), fence);
             "failed"
@@ -807,6 +830,7 @@ async fn settle_outcome(
                     false,
                 );
             }
+            failure_detail = Some(error.clone());
             api_error = frames::provider_failure(host, id, turn, &error, None, fence);
             "failed"
         }
@@ -839,9 +863,16 @@ async fn settle_outcome(
         }
     };
 
+    let failure = (phase == "failed").then(|| {
+        json!({
+            "message": failure_detail,
+            "apiError": js::to_serde(&api_error),
+        })
+    });
     OutcomeSettlement {
         phase,
         api_error,
+        failure,
         durable,
         completed_context_usage,
         completed_ledger_update,

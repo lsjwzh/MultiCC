@@ -4,19 +4,18 @@ pub use multicc_cli_bridges::{
     acp_bridge, agy_resident, cli_bin, cli_relay_attachments, cli_relay_mcp_tunnel,
     cli_relay_skills, codex_bridge, router_mcp, voice_acp_agent, zcode_bridge, zcode_terminal,
 };
+pub use multicc_cli_relay::{
+    agy_relay_client, agy_remote_bridge, claude_relay_client, codex_relay_client,
+};
 pub use multicc_relay_transport::{
     claude_sdk_bridge, cli_relay_bridge, cli_relay_client, egress_runtime, host_exec, outbound,
     ws_chat_hub, ws_handshake, ws_registry, ws_tls,
 };
 
-pub mod agy_relay_client;
-pub mod agy_remote_bridge;
 pub mod agy_remote_login;
 pub mod app;
 pub mod args;
 pub mod auth_control;
-pub mod claude_relay_client;
-pub mod codex_relay_client;
 pub mod daemon;
 pub mod effort_catalog_update;
 pub mod forward;

@@ -227,26 +227,14 @@
     ? require('./run-config-controls') : scope().MultiCCRunConfigControls);
   const {
     BORROWED_ONLY_CLIS, OFFICIAL_GLOBAL_SMART_PRESET_ID, isOfficialPreset,
-    isOriginalProviderForCli, mergeWithOfficialPresets, officialPresets, samePool, poolIsSubset,
+    isOriginalProviderForCli, mergeWithOfficialPresets, officialOverrideOf, officialPresets, samePool, poolIsSubset,
   } = controlApi;
+  const guideFlags = controlApi.createGuideFlags(SUBAGENT_GUIDE_KEY);
+  const guideSeen = storage => guideFlags.seen(storage);
+  const markGuideSeen = storage => guideFlags.mark(storage);
+  const { matchPreset, presetProvenance } = controlApi.createPresetMatcher({ clean });
+  const pillText = model => controlApi.pillText(model);
   const { syncSummary, clearSummary } = controlApi.createSubagentSummaries({ tt, clean, subagentFamilyLabel });
-
-  // 首次引导只记「看过了」这一个事实；存储被禁（Safari 私密窗口等）时读不到
-  // 就当作没看过，写失败也不抛 —— 引导只是提示，不能拦住对话框。
-  function guideSeen(storage) {
-    try {
-      if (!storage || typeof storage.getItem !== 'function') return false;
-      return !!storage.getItem(SUBAGENT_GUIDE_KEY);
-    } catch (_) { return false; }
-  }
-
-  function markGuideSeen(storage) {
-    try {
-      if (!storage || typeof storage.setItem !== 'function') return false;
-      storage.setItem(SUBAGENT_GUIDE_KEY, '1');
-      return true;
-    } catch (_) { return false; }
-  }
 
   // ── 兼容矩阵（纯）────────────────────────────────────────────────────────
   // 返回值永远是 { ok } 或 { ok:false, code, reason, short }。reason 是可以直接
@@ -487,6 +475,7 @@
       const reevalMs = Number.isFinite(Number(draft.reevalIntervalMs)) && Number(draft.reevalIntervalMs) >= 0
         ? Math.trunc(Number(draft.reevalIntervalMs))
         : DEFAULT_REEVAL_INTERVAL_MS;
+      const customRules = typeof draft.customRules === 'string' ? draft.customRules.trim().slice(0, 1000) : '';
       const target = evaluator === 'jev' ? routingOf(draft) : null;
       if (target?.gateway === 'custom') {
         const error = (scope()?.MultiCCAutoProviderEditor
@@ -505,6 +494,7 @@
         preference: pref,
         allowAutoEffort: true,
         reevalIntervalMs: reevalMs,
+        ...(customRules && evaluator !== 'local' ? { customRules } : {}),
         ...(poolMode ? { poolMode } : {}),
         ...(excludedProviders.length ? { excludedProviders } : {}),
         ...(target ? {
@@ -585,7 +575,7 @@
         tone: 'auto',
         pending,
         mark: '⚡',
-        text: [currentRouteLabel(pickLabel, count, matchPresetName(selection)), pending ? pendingLabel : ''].filter(Boolean).join(' · '),
+        text: [controlApi.routeLabel(({ [PICK_SMART]: '智能切换', [PICK_DIFFICULTY]: '按难度' })[pickLabel] || '按顺序', count, matchPresetName(selection)), pending ? pendingLabel : ''].filter(Boolean).join(' · '),
         turn: route || model ? [route || (catalog && catalog.nativeRouteLabel ? catalog.nativeRouteLabel(current.cli) : ''), model].filter(Boolean).join(' · ') : '',
       };
     }
@@ -601,12 +591,14 @@
     };
   }
 
-  function currentRouteLabel(pick, count, presetName) {
-    const pickLabel = pick === PICK_SMART ? '智能切换' : (pick === PICK_DIFFICULTY ? '按难度' : '按顺序');
-    return `⚡ 自动 · ${presetName ? `${presetName} · ` : ''}${pickLabel} · ${count} 条`;
-  }
-
   const poolRows = list => controlApi.poolRows(list, clean);
+
+  function matchPresetName(selection) {
+    try {
+      const hit = matchPreset(selection, pillPresets());
+      return hit ? clean(hit.name) : '';
+    } catch (_) { return ''; }
+  }
 
   function readPresetStore() {
     try {
@@ -618,6 +610,11 @@
           && (item.candidates.length >= 2 || item.poolMode === POOL_MODE_EXCLUDE));
     } catch (_) { return []; }
   }
+
+  const officialOverride = controlApi.createOfficialOverrideStore({
+    storage: () => scope() && scope().localStorage, tt,
+  });
+  const presetsPayload = () => officialOverride.payload(readPresetStore());
 
   // The pill must also work before the configuration dialog has ever opened on
   // this browser. Keep the shared catalog in memory; do not replace the local
@@ -644,62 +641,19 @@
 
   function pillPresets() {
     const local = readPresetStore();
-    if (!sharedPresets) return mergeWithOfficialPresets(local, tt);
+    // 服务端那份官方条目（已折入覆盖层）优先；没取到就用本机缓存的覆盖层。
+    const remoteOfficial = (sharedPresets || []).find(item => item && isOfficialPreset(item));
+    const override = (remoteOfficial && officialOverrideOf(remoteOfficial, tt)) || officialOverride.read();
+    if (!sharedPresets) return mergeWithOfficialPresets(local, tt, override);
     const remote = sharedPresets.filter(item => item && !isOfficialPreset(item));
     const ids = new Set(remote.map(item => clean(item && item.id)).filter(Boolean));
-    return mergeWithOfficialPresets([...remote, ...local.filter(item => !ids.has(clean(item.id)))], tt);
-  }
-
-  // 认出一份预设：presetId 最可靠（预设后来改名或加减线路也还指着它）；老记录
-  // 退回池子指纹；再退一步，池子是某份预设删过线路后的样子 —— 只有唯一命中才算，
-  // 两份预设都包含它就宁可不说名字。
-  function matchPreset(selection, presets) {
-    const named = (Array.isArray(presets) ? presets : [])
-      .filter(item => item && !item.recent && clean(item.name) && Array.isArray(item.candidates));
-    if (!named.length) return null;
-    const presetId = clean(selection && selection.presetId);
-    if (presetId) {
-      const byId = named.find(item => clean(item.id) === presetId);
-      if (byId) return byId;
-    }
-    const pool = poolRows(selection && selection.candidates);
-    if (!pool.length) return null;
-    const exact = named.find(item => samePool(poolRows(item.candidates), pool));
-    if (exact) return exact;
-    const contains = named.filter(item => poolIsSubset(pool, poolRows(item.candidates)));
-    return contains.length === 1 ? contains[0] : null;
-  }
-
-  function matchPresetName(selection) {
-    try {
-      const hit = matchPreset(selection, pillPresets());
-      return hit ? clean(hit.name) : '';
-    } catch (_) { return ''; }
-  }
-
-  // 保存时把出处写进 providerSelection：用户明确套用过的优先，否则由 matchPreset
-  // 按池子认；都不中就不写，免得给手搭的池子凭空安一个名字。
-  function presetProvenance(selection, presets, activeId) {
-    const list = Array.isArray(presets) ? presets : [];
-    const applied = list.find(item => item && !item.recent && clean(item.name) && clean(item.id) === clean(activeId));
-    if (applied) return clean(applied.id);
-    const hit = matchPreset(selection, list);
-    return hit ? clean(hit.id) : '';
+    return mergeWithOfficialPresets([...remote, ...local.filter(item => !ids.has(clean(item.id)))], tt, override);
   }
 
   // 单行文案里的「车道 + 线路」两段：自持账号的车道路由名就是它的产品名，只说一遍。
   function laneRoute(cliLabel, cli, route) {
     const name = cliLabel(cli);
     return route && route !== name ? `${name} · ${route}` : name;
-  }
-
-  // 把 pillModel 的结果拼成一行文字（含「本轮 …」那段）。测试与旧调用点都用它。
-  function pillText(model) {
-    if (!model) return '';
-    const head = model.tone === 'auto'
-      ? [model.text, model.turn ? `本轮 ${model.turn}` : ''].filter(Boolean).join(' ｜')
-      : model.text;
-    return head;
   }
 
   // ── DOM 小工具 ───────────────────────────────────────────────────────────
@@ -808,6 +762,7 @@
     let allowAutoEffort = true;
     let preferMaxQuota = true;
     let reevalIntervalMs = DEFAULT_REEVAL_INTERVAL_MS;
+    let customRules = '';
     let smartPoolMode = POOL_MODE_EXCLUDE;
     let smartExcluded = new Set();
     let warmingOtherClis = false;
@@ -1255,6 +1210,7 @@
       onPreference: value => { smartPreference = value; renderAuto(); renderFooter(); },
       onEvaluator: value => { evaluator = value; renderAuto(); renderFooter(); },
       onReeval: value => { reevalIntervalMs = value; renderFooter(); },
+      onCustomRules: value => { customRules = value; renderFooter(); },
       onPoolMode: value => {
         if (smartPoolMode === value) return;
         smartPoolMode = value;
@@ -1942,7 +1898,7 @@
       difficultyRow.set(isSmart || isLegacyManual);
       orderRow.node.setAttribute('aria-checked', String(pick === PICK_ORDER));
       difficultyRow.node.setAttribute('aria-checked', String(isSmart || isLegacyManual));
-      smartSection.sync({ visible: isSmart, preference: smartPreference, evaluator, reevalIntervalMs, poolMode: smartPoolMode });
+      smartSection.sync({ visible: isSmart, preference: smartPreference, evaluator, reevalIntervalMs, poolMode: smartPoolMode, customRules });
       const useJev = isLegacyManual || (isSmart && evaluator === 'jev');
       const jevContainer = isSmart ? smartSection.smartBox : autoSection;
       if (jevHost.parentNode !== jevContainer) jevContainer.insertBefore(jevHost, isSmart ? smartSection.reevalRow : tierRow);
@@ -2115,7 +2071,7 @@
     }
 
     function readPresets() {
-      return mergeWithOfficialPresets(readPresetStore(), tt);
+      return mergeWithOfficialPresets(readPresetStore(), tt, officialOverride.read());
     }
 
     // 保存时把「这套池子来自哪份预设」写进 providerSelection.presetId：之后预设
@@ -2130,6 +2086,13 @@
         if (!storage) return false;
         const userOnly = (Array.isArray(list) ? list : []).filter(item => item && !isOfficialPreset(item));
         storage.setItem(PRESET_KEY, JSON.stringify(userOnly));
+        // 服务端带回的官方条目已折入覆盖层：缓存下来，药丸和下次开面板直接可读。
+        // 但旧服务端不认这个键，会把官方条目重建成内置模板；新服务端收到我们带上
+        // 的覆盖层一定原样回显，所以「发了却没回」只能是旧服务端 —— 这时保住本机
+        // 刚保存的规则。代价是别的设备上的「清空」传不过来（宁可多留不可丢）。
+        const official = (Array.isArray(list) ? list : []).find(item => item && isOfficialPreset(item));
+        const fromServer = official ? officialOverrideOf(official, tt) : null;
+        if (official && (fromServer || !officialOverride.read())) officialOverride.write(fromServer);
         // An in-flight read must not restore an older name after an edit.
         presetCatalogVersion++;
         sharedPresets = null;
@@ -2144,7 +2107,7 @@
     let presetSyncSeq = 0;
     function syncPresets() {
       const seq = ++presetSyncSeq;
-      request('/api/run-config/presets/merge', { presets: readPresetStore() }).then((result) => {
+      request('/api/run-config/presets/merge', { presets: presetsPayload() }).then((result) => {
         if (closed || seq !== presetSyncSeq) return;
         const remote = Array.isArray(result && result.presets) ? result.presets : null;
         if (!remote || !writePresets(remote)) return;
@@ -2156,7 +2119,7 @@
 
     function pushPresets() {
       ++presetSyncSeq;
-      request('/api/run-config/presets', { presets: readPresetStore() }, 'PUT').then(
+      request('/api/run-config/presets', { presets: presetsPayload() }, 'PUT').then(
         () => { /* 服务端已归一化；本地缓存保持原样 */ },
         () => { /* 同步失败只是这台设备暂时不同步，不打断保存 */ },
       );
@@ -2186,12 +2149,27 @@
       return list.map(item => item.label).join('、');
     }
 
+    // 「全局智能」是官方预设，按定义就是机器级的：把草稿里属于它的那几项折成
+    // 覆盖层存下来并推给服务端，之后每次套用它都带着这些设置，而不是又回到内置
+    // 模板。全部回到内置默认时写一条只有 savedAt 的条目 —— 服务端据此清空覆盖层
+    // （「body 里没有官方条目」另有含义：别动已存的）。
+    function persistOfficialOverride() {
+      officialOverride.write(officialOverride.draftOverride({
+        smartPreference, evaluator, allowAutoEffort, preferMaxQuota, reevalIntervalMs,
+        sticky: sticky !== false,
+        customRules: evaluator !== 'local' ? customRules.trim() : '',
+        excludedProviders: smartPoolMode === POOL_MODE_EXCLUDE ? [...smartExcluded] : [],
+      }));
+      renderPresets();
+      pushPresets();
+    }
+
     let savingPreset = false;
     async function savePreset() {
       if (savingPreset) return;
       const draftRows = effectiveAutoRows();
       const built = buildAutoSelection({
-        rows: draftRows, pick, tiering, smartPreference, evaluator, allowAutoEffort, preferMaxQuota, reevalIntervalMs,
+        rows: draftRows, pick, tiering, smartPreference, evaluator, allowAutoEffort, preferMaxQuota, reevalIntervalMs, customRules,
         poolMode: isSmartMode() ? smartPoolMode : undefined,
         excludedProviders: isSmartMode() && smartPoolMode === POOL_MODE_EXCLUDE ? [...smartExcluded] : undefined,
         routing: jev ? jev.read() : null,
@@ -2228,6 +2206,7 @@
       const entry = {
         id: existing?.id || `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
         name, protocol, pick, tiering, smartPreference, evaluator, allowAutoEffort, preferMaxQuota, reevalIntervalMs,
+        ...(isSmartMode() && evaluator !== 'local' && customRules.trim() ? { customRules: customRules.trim() } : {}),
         ...(isSmartMode() ? { poolMode: smartPoolMode } : {}),
         ...(isSmartMode() && smartPoolMode === POOL_MODE_EXCLUDE && smartExcluded.size ? { excludedProviders: [...smartExcluded] } : {}),
         maxAttempts: built.value.maxAttempts,
@@ -2484,6 +2463,7 @@
       }
       if (SMART_PREFERENCES.includes(preset.smartPreference)) smartPreference = preset.smartPreference;
       evaluator = SMART_EVALUATORS.includes(preset.evaluator) ? preset.evaluator : DEFAULT_EVALUATOR;
+      customRules = typeof preset.customRules === 'string' ? preset.customRules : '';
       if (preset.allowAutoEffort != null) allowAutoEffort = preset.allowAutoEffort !== false;
       if (preset.preferMaxQuota != null) preferMaxQuota = preset.preferMaxQuota !== false;
       if (preset.reevalIntervalMs != null && Number.isFinite(Number(preset.reevalIntervalMs))) {
@@ -2506,8 +2486,13 @@
       renderAuto();
       renderSub(true);
       renderFooter();
+      // 官方预设带着本机保存过的设置时，「默认全部原始线路参与」就不准了。
+      const officialSaved = official && !!(customRules.trim() || smartExcluded.size);
       presetStatus.textContent = official
-        ? tt('runConfigPresetOfficialApplied', '已套用官方预设「全局智能」；默认全部原始线路参与，可按需排除后点击底部“保存”。')
+        ? (officialSaved
+          ? tt('runConfigPresetOfficialAppliedSaved',
+            '已套用官方预设「全局智能」，含你保存过的自定义规则/排除线路。改完点底部“保存”会更新它，之后每次套用都带着。')
+          : tt('runConfigPresetOfficialApplied', '已套用官方预设「全局智能」；默认全部原始线路参与，可按需排除后点击底部“保存”。'))
         : gone.length
           ? tt('runConfigPresetAppliedSkipped', '已套用 {count} 条有效线路，跳过已失效的：{lines}。检查后点击底部“保存”。',
             { count: kept.length, lines: missingLinesText(gone) })
@@ -2594,7 +2579,7 @@
       }
       const draftRows = effectiveAutoRows();
       const built = buildAutoSelection({
-        rows: draftRows, pick, tiering, smartPreference, evaluator, allowAutoEffort, preferMaxQuota, reevalIntervalMs,
+        rows: draftRows, pick, tiering, smartPreference, evaluator, allowAutoEffort, preferMaxQuota, reevalIntervalMs, customRules,
         poolMode: isSmartMode() ? smartPoolMode : undefined,
         excludedProviders: isSmartMode() && smartPoolMode === POOL_MODE_EXCLUDE ? [...smartExcluded] : undefined,
         routing: jev ? jev.read() : null,
@@ -2605,6 +2590,9 @@
       // 出处只影响胶囊文案；它进 providerSelection 之前先由服务端归一化保留。
       const presetId = provenanceFor(selection);
       if (presetId) selection.presetId = presetId;
+      if (activePresetId === OFFICIAL_GLOBAL_SMART_PRESET_ID && isSmartMode()) {
+        persistOfficialOverride();
+      }
       const primary = selection.candidates[0];
       // 子任务的高级设置和固定一条共用：留空 = 跟随主线路（resolveSubagent 会给 null）。
       const subagent = collectSubagent();
@@ -2916,6 +2904,7 @@
       tiering = initialTiering();
       const rt = configuredRouting;
       if (rt && SMART_PREFERENCES.includes(rt.preference)) smartPreference = rt.preference;
+      if (rt && typeof rt.customRules === 'string') customRules = rt.customRules;
       if (rt && SMART_EVALUATORS.includes(rt.evaluator)) evaluator = rt.evaluator;
       else if (rt?.gateway || rt?.endpoint || rt?.provider === 'jev') evaluator = 'jev';
       if (rt && rt.allowAutoEffort != null) allowAutoEffort = rt.allowAutoEffort !== false;
@@ -2980,6 +2969,7 @@
     nativeLineId,
     nativeLineValue,
     normalizeSubagentRoute,
+    officialOverrideOf,
     officialPresets,
     openCodeRouteName,
     open,

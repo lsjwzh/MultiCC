@@ -1,9 +1,11 @@
-//! End-to-end `--no-node` integration tests for worktree service protection:
+//! End-to-end `--no-node` integration tests for worktree hibernation protection:
 //! 1. `POST`/`PATCH /api/docs-registry` warns when a `service` uses a worktree `cwd`.
 //! 2. Worktree hibernation (`POST /api/air/worktrees/reclaim`) skips worktrees
 //!    occupied by an active or service-routed registered service.
 //! 3. `POST /api/docs-registry/:id/start` auto-thaws a hibernated worktree `cwd`,
 //!    and returns a clear 409 error when a missing worktree cannot be thawed.
+//! 4. Forced reclaim preserves Mutagen-linked worktrees and skips reclaim if
+//!    the sync session list is unavailable or sync initialization holds the lock.
 
 mod common;
 
@@ -178,7 +180,7 @@ impl Gateway {
         path
     }
 
-    fn launch(&mut self) {
+    fn launch(&mut self, mutagen_bin: Option<&Path>) {
         assert!(self.child.is_none());
         let log = fs::File::create(self.root.join("gateway.log")).unwrap();
         let mut command = self.command(GATEWAY_BIN);
@@ -194,6 +196,9 @@ impl Gateway {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log));
+        if let Some(bin) = mutagen_bin {
+            command.env("MULTICC_MUTAGEN_BIN", bin);
+        }
         common::configure_gateway_command(&mut command);
         self.child = Some(command.spawn().expect("start standalone Rust gateway"));
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -307,7 +312,7 @@ fn worktree_service_warns_guards_hibernation_and_auto_thaws_on_start() {
             "lastWorkAt": "2025-01-01T00:00:00.000Z"
         }]),
     );
-    gateway.launch();
+    gateway.launch(None);
 
     // Bind a real loopback listener to represent a live service on a worktree cwd.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -477,4 +482,103 @@ fn worktree_service_warns_guards_hibernation_and_auto_thaws_on_start() {
         assert!(msg.contains("worktree"), "{msg}");
         assert!(msg.contains(path_text(&repo)), "{msg}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn forced_reclaim_preserves_worktrees_linked_to_mutagen() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut gateway = Gateway::new("mutagen");
+    let repo = gateway.repo("proj");
+    let synced = gateway.checkout(&repo, "task-mutagen");
+    let unlinked = gateway.checkout(&repo, "task-unlinked");
+    gateway.seed(
+        "directories",
+        &json!([{"id":"dir_proj", "path":path_text(&repo), "baseBranch":"main"}]),
+    );
+    let sessions: Vec<Value> = [("task-mutagen", &synced), ("task-unlinked", &unlinked)]
+        .into_iter()
+        .map(|(id, path)| {
+            json!({
+                "id":id,
+                "kind":"chat",
+                "dirId":"dir_proj",
+                "taskBoundTaskId":format!("tsk_{id}"),
+                "worktreePath":path_text(path),
+                "branch":format!("multicc/{id}"),
+                "workspaceState":"awake",
+                "createdAt":"2025-01-01T00:00:00.000Z",
+                "lastWorkAt":"2025-01-01T00:00:00.000Z"
+            })
+        })
+        .collect();
+    gateway.seed("sessions", &json!(sessions));
+
+    let data = gateway.home.join(".multicc/mutagen-data");
+    fs::create_dir_all(data.join("sessions")).unwrap();
+    fs::write(data.join("sessions/sync_fixture"), b"").unwrap();
+    let list = data.join("session-list.json");
+    let mutagen_bin = gateway.root.join("mutagen");
+    fs::write(
+        &mutagen_bin,
+        "#!/bin/sh\n[ \"$1 $2\" = 'sync list' ] || exit 1\n\
+         [ -n \"$MUTAGEN_DISABLE_AUTOSTART\" ] || exit 1\n\
+         cat \"$MUTAGEN_DATA_DIRECTORY/session-list.json\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&mutagen_bin, fs::Permissions::from_mode(0o700)).unwrap();
+    // Start with an unusable reply, then provide a state for just one worktree.
+    fs::write(&list, b"invalid JSON").unwrap();
+    gateway.launch(Some(&mutagen_bin));
+    let reclaim = || {
+        gateway
+            .request(
+                "POST",
+                "/api/air/worktrees/reclaim",
+                Some(json!({"dirId":"dir_proj", "force":true})),
+            )
+            .json(200)
+    };
+    let unknown = reclaim();
+    assert_eq!(unknown["skipped"], 2, "{unknown}");
+    assert_eq!(unknown["hibernated"], 0, "{unknown}");
+    assert!(synced.is_dir() && unlinked.is_dir());
+
+    fs::write(
+        &list,
+        json!([{
+            "identifier":"sync_fixture",
+            "name":"multicc-fixture",
+            "status":"halted-on-root-deletion",
+            "paused":false,
+            "alpha":{"protocol":"local", "path":path_text(&synced)},
+            "beta":{"protocol":"ssh", "path":"/remote/project"}
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let lock = runtime
+        .block_on(multicc_core::mutagen_runtime::lock_sync_worktree(
+            Some(&gateway.home),
+            &unlinked,
+            Duration::from_secs(1),
+        ))
+        .unwrap();
+    let locked = reclaim();
+    assert_eq!(locked["skipped"], 2, "{locked}");
+    assert_eq!(locked["hibernated"], 0, "{locked}");
+    assert!(gateway.log().contains("无法获取工作区的 Mutagen 同步锁"));
+    assert!(unlinked.is_dir());
+    drop(lock);
+
+    let reclaimed = reclaim();
+    assert_eq!(reclaimed["skipped"], 1, "{reclaimed}");
+    assert_eq!(reclaimed["hibernated"], 1, "{reclaimed}");
+    assert!(synced.is_dir());
+    assert!(!unlinked.exists());
 }

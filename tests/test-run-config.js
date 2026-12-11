@@ -814,6 +814,19 @@ test('胶囊在未打开配置面板时读取共享预设，并保留本机离�
   } finally { delete global.window; }
 });
 
+test('buildAutoSelection：智能切换带上去空白的自定义选线规则，空串与本地评估不写入', () => {
+  const rows = [
+    { providerId: 'a', cli: 'claude', autoModel: true, effort: 'auto' },
+    { providerId: 'b', cli: 'codex', model: 'gpt-5.4', effort: 'auto' },
+  ];
+  const base = { pick: run.PICK_SMART, tiering: run.INTELLIGENCE_TIERING, rows };
+  const withRules = run.buildAutoSelection({ ...base, customRules: '  优先用完中转站额度  ' });
+  assert.equal(withRules.value.routing.customRules, '优先用完中转站额度');
+  assert.equal('customRules' in run.buildAutoSelection({ ...base, customRules: '   ' }).value.routing, false);
+  assert.equal('customRules' in run.buildAutoSelection({ ...base, customRules: 'x', evaluator: 'local' }).value.routing, false);
+  assert.equal(run.buildAutoSelection({ ...base, customRules: 'a'.repeat(1500) }).value.routing.customRules.length, 1000);
+});
+
 test('buildAutoSelection：智能切换走 intelligence 智能水平表，无需 Jev Key 且支持自动强度', () => {
   const result = run.buildAutoSelection({
     pick: run.PICK_SMART,
@@ -993,6 +1006,43 @@ test('官方预设「全局智能」预置智能切换与排除模式，胶囊�
     next: { providerSelection: { ...built.value, presetId: official.id } },
   });
   assert.equal(officialPill.text, '⚡ 自动 · 全局智能 · 智能切换 · 2 条');
+});
+
+test('官方预设「全局智能」可承载机器级覆盖层：自定义规则与排除线路跟着它走', () => {
+  // 覆盖层折进来后，套用它拿到的就是用户存过的设置，而不是内置模板。
+  const override = {
+    customRules: '优先用完中转站额度',
+    excludedProviders: ['claude:relay-1'],
+    smartPreference: 'quota_saver',
+    savedAt: 7,
+  };
+  const [merged] = run.officialPresets(undefined, override);
+  assert.equal(merged.customRules, '优先用完中转站额度');
+  assert.deepEqual([...merged.excludedProviders], ['claude:relay-1']);
+  assert.equal(merged.smartPreference, 'quota_saver');
+  // 身份与形态始终来自内置基准，覆盖层改不动。
+  assert.equal(merged.id, run.OFFICIAL_GLOBAL_SMART_PRESET_ID);
+  assert.equal(merged.pick, run.PICK_SMART);
+  assert.equal(merged.poolMode, run.POOL_MODE_EXCLUDE);
+
+  // 反向：从条目里只摘出用户改过的那半边。
+  assert.deepEqual(run.officialOverrideOf(merged), override);
+  const [pristine] = run.officialPresets();
+  assert.equal(run.officialOverrideOf(pristine), null);
+  // 「没设过」和「设成空」等价：清空规则不留下等于默认值的覆盖层。
+  assert.equal(run.officialOverrideOf({ ...pristine, customRules: '   ', excludedProviders: [], savedAt: 9 }), null);
+  // 想改身份的条目摘不出任何东西。
+  assert.equal(run.officialOverrideOf({ ...pristine, name: '冒名', pick: run.PICK_ORDER }), null);
+
+  // 合并进表时官方条目仍排第一，且带着覆盖层。
+  const listed = run.mergeWithOfficialPresets
+    ? run.mergeWithOfficialPresets([{ id: 'u1', name: 'U1', candidates: [] }], undefined, override)
+    : null;
+  if (listed) {
+    assert.equal(listed[0].id, run.OFFICIAL_GLOBAL_SMART_PRESET_ID);
+    assert.equal(listed[0].customRules, '优先用完中转站额度');
+    assert.equal(listed[1].id, 'u1');
+  }
 });
 
 test('设置页（air-provider.js）不再包含独立的全局自动 Provider 设置卡片', () => {

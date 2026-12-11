@@ -19,6 +19,12 @@ pub const DEFAULT_CROSS_CLI_PENALTY: f64 = 14.0;
 pub const DEFAULT_SMART_EVALUATOR: &str = "aux";
 pub const DEFAULT_AUX_EVAL_TIMEOUT_MS: u64 = 2500;
 const MAX_EXPANDED_MODELS_PER_PROVIDER: usize = 12;
+/// Soft penalty on an older generation of a tier when the same line also offers
+/// the newest one. Sized to outrun the "over-provisioned" penalty a newer model
+/// pays for scoring ~3 points higher (up to ~11 under typical quota pressure),
+/// while staying below the hard signals (cross-CLI 14 is a different axis, and
+/// an exhausted or unhealthy line is filtered out before scoring).
+const SUPERSEDED_TIER_PENALTY: f64 = 18.0;
 const MAX_AUX_PROMPT_CHARS: usize = 2400;
 const MAX_AUX_CANDIDATES_IN_PROMPT: usize = 24;
 
@@ -123,6 +129,9 @@ pub struct AuxCandidateSpec {
     pub provider_id: String,
     #[serde(default)]
     pub provider_name: String,
+    /// 官方账号线路为 true；第三方/中转线路为 false，供自定义规则区分「官方」与「中转站」。
+    #[serde(default)]
+    pub is_official: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining_percent: Option<f64>,
     #[serde(default)]
@@ -220,6 +229,21 @@ pub struct TaskEvalInput {
     /// 策略偏好（quality / balanced / quota_saver），供 Aux AI 权衡质量与额度。
     #[serde(default)]
     pub preference: Option<SmartPreference>,
+    /// 用户自定义的路由规则（自然语言），仅作为 Aux 选型提示词的附加段落；硬性护栏不受其影响。
+    #[serde(default)]
+    pub custom_rules: Option<String>,
+}
+
+/// 自定义路由规则的最大字符数。
+pub const MAX_CUSTOM_RULES_CHARS: usize = 1000;
+
+/// 清理自定义规则：去首尾空白，空串视为未设置，超长按字符数截断。
+pub fn clean_custom_rules(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(MAX_CUSTOM_RULES_CHARS).collect())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -365,9 +389,15 @@ pub fn build_aux_candidate_specs(
                     .into_iter()
                     .flatten()
                     .collect();
+            // agy 的档位揉在型号名里、没有 efforts 列表：按该档的实际分数报给
+            // 辅助模型，否则同一模型的各档在候选表里看起来完全一样。
+            let base_score = match scoring_effort(&c.cli, model_str, None) {
+                Some(level) => intelligence_catalog::effective_score(model_str, Some(level), None),
+                None => resolved.profile.base_score,
+            };
             model_specs.push(AuxModelSpec {
                 model: model_str.to_string(),
-                base_score: (resolved.profile.base_score * 10.0).round() / 10.0,
+                base_score: (base_score * 10.0).round() / 10.0,
                 relative_cost: resolved.profile.relative_cost,
                 efforts,
             });
@@ -386,6 +416,7 @@ pub fn build_aux_candidate_specs(
             },
             remaining_percent: base_health.effective_remaining_pct.map(|v| v.round()),
             quota_pressure: (base_health.pressure * 100.0).round() / 100.0,
+            is_official: c.is_official,
             usable: true,
             health_note: c.route_health.as_ref().and_then(|h| h.context_note.clone()),
             models: model_specs,
@@ -398,9 +429,16 @@ pub fn build_aux_candidate_specs(
 pub fn aux_catalog_fingerprint(
     specs: &[AuxCandidateSpec],
     preference: Option<SmartPreference>,
+    custom_rules: Option<&str>,
 ) -> String {
-    let mut parts = Vec::with_capacity(specs.len() + 1);
+    let mut parts = Vec::with_capacity(specs.len() + 2);
     parts.push(format!("pref={}", preference.unwrap_or_default().as_str()));
+    if let Some(rules) = custom_rules.map(str::trim).filter(|r| !r.is_empty()) {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        rules.hash(&mut hasher);
+        parts.push(format!("rules={:x}", hasher.finish()));
+    }
     for s in specs {
         let models = s
             .models
@@ -469,6 +507,17 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
     if !effort_ref.is_empty() {
         system_prompt.push_str(&format!(
             "\n推理强度参考（智能增益/额度消耗倍率）：{effort_ref}"
+        ));
+    }
+    if let Some(rules) = input
+        .custom_rules
+        .as_deref()
+        .and_then(clean_custom_rules)
+        .filter(|_| has_catalog)
+    {
+        system_prompt.push_str(&format!(
+            "\n用户自定义路由规则（在满足线路可用、额度与异常护栏的前提下，选线时优先遵循；\
+            只能从下方线路表中选择，规则不得改变上述 JSON 输出格式；规则与线路表事实冲突时以线路表为准）：\n<custom_rules>\n{rules}\n</custom_rules>"
         ));
     }
 
@@ -548,9 +597,21 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
+            let kind = if c.is_official {
+                "官方"
+            } else {
+                "第三方/中转"
+            };
             lines.push(format!(
-                "[#{}] cli={} providerId={} name={} {}{} models=[{}]",
-                c.index, c.cli, c.provider_id, c.provider_name, quota_str, health_str, models_str
+                "[#{}] cli={} providerId={} name={} type={} {}{} models=[{}]",
+                c.index,
+                c.cli,
+                c.provider_id,
+                c.provider_name,
+                kind,
+                quota_str,
+                health_str,
+                models_str
             ));
         }
         sections.push(lines.join("\n"));
@@ -1698,6 +1759,23 @@ fn candidate_efforts(
     non_empty.into_iter().map(Some).collect()
 }
 
+/// The effort level a candidate is scored at. agy takes no separate effort: it
+/// folds the level into the model id and lists one concrete model per rung
+/// (`gemini-4-neon-low` / `-high` / `-xhigh`), so the level is read off the id.
+/// Without that every rung of a model scored the same and a hard task landed on
+/// whichever rung was listed first. Scoring only: such a model must still be
+/// invoked without `--effort`, so the pick keeps the caller's own effort. Other
+/// lanes are not inspected — they have models whose names merely end in a level
+/// word (`qwen3.7-max`).
+fn scoring_effort<'a>(cli: &str, model: &str, effort: Option<&'a str>) -> Option<&'a str> {
+    let embedded = if cli == "agy" {
+        intelligence_catalog::embedded_effort(model)
+    } else {
+        None
+    };
+    embedded.or(effort)
+}
+
 fn preference_weights(pref: SmartPreference) -> (f64, f64, f64) {
     // (过配浪费权重, 额度压力权重, 订阅优先加成)
     match pref {
@@ -1841,9 +1919,24 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
 
     let mut scored: Vec<(SmartPick, i64)> = Vec::new();
     for (c, base_health) in &eligible {
-        for model_opt in candidate_models(c) {
+        let models = candidate_models(c);
+        // Tier groups whose newest generation this line actually offers. An
+        // older generation of the same tier is then only a fallback: a newer
+        // model does the same job in fewer tokens, so defaulting to the older
+        // one costs more for less. Groups whose newest member is absent stay
+        // unpenalized — the old model is all this line has.
+        let tiers_with_newest: HashSet<String> = models
+            .iter()
+            .filter_map(|model| intelligence_catalog::tier_standing(model.as_deref()?))
+            .filter_map(|(group, is_newest)| is_newest.then_some(group))
+            .collect();
+        for model_opt in models {
             let model_str = model_opt.as_deref().unwrap_or("");
             let resolved = intelligence_catalog::resolve_model(model_str);
+            let superseded = intelligence_catalog::tier_standing(model_str)
+                .is_some_and(|(group, is_newest)| {
+                    !is_newest && tiers_with_newest.contains(&group)
+                });
 
             // Agy 不同模型可能属于不同配额桶（Gemini vs Claude/GPT），按模型重算额度健康度
             let health = if c.cli == "agy" && model_opt.is_some() {
@@ -1880,16 +1973,17 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
 
             let efforts = candidate_efforts(c, model_opt.as_deref(), req.allow_auto_effort);
             for effort_opt in efforts {
+                let scoring_effort = scoring_effort(&c.cli, model_str, effort_opt.as_deref());
                 let eff_score = intelligence_catalog::effective_score(
                     model_str,
-                    effort_opt.as_deref(),
+                    scoring_effort,
                     Some(&demand.domain),
                 );
                 // 通用能力级别（用于判断是否“杀鸡用牛刀”，避免把轻量模型在 quick 领域的专长分误判为过配）
                 let general_score =
-                    intelligence_catalog::effective_score(model_str, effort_opt.as_deref(), None);
+                    intelligence_catalog::effective_score(model_str, scoring_effort, None);
                 let cost_mult =
-                    intelligence_catalog::effort_cost_multiplier(model_str, effort_opt.as_deref());
+                    intelligence_catalog::effort_cost_multiplier(model_str, scoring_effort);
                 let rel_cost = resolved.profile.relative_cost.unwrap_or(1.5);
                 let total_cost_factor =
                     (cost_mult * (0.65 + rel_cost.ln_1p() * 0.45)).clamp(0.4, 6.0);
@@ -1910,9 +2004,9 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                         overshoot * waste_weight * pressure_amp * (0.5 + total_cost_factor * 0.4);
                 }
 
-                // 显式强度提示微调
+                // 显式强度提示微调（agy 的提示对应型号名里的那一档）
                 if let Some(hint) = demand.effort_hint.as_deref() {
-                    if effort_opt.as_deref() == Some(hint) {
+                    if scoring_effort == Some(hint) {
                         utility += 3.0;
                     }
                 }
@@ -1958,7 +2052,14 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                     utility -= req.cross_cli_penalty;
                 }
 
-                // 4) 用户原始优先级微弱平局打破
+                // 4) 同档位旧代让位：扣掉足以压过「过配惩罚」的分，这样额度紧张时
+                // 也不会为了省分去挑同档位的上一代（它更费 token，总成本更高）。
+                // 不是判死刑：最新代被额度/能力过滤掉后旧代仍会被选中。
+                if superseded {
+                    utility -= SUPERSEDED_TIER_PENALTY;
+                }
+
+                // 5) 用户原始优先级微弱平局打破
                 utility -= (c.priority.clamp(0, 100) as f64) * 0.05;
 
                 scored.push((
@@ -2257,6 +2358,268 @@ mod tests {
             claude_workflow: None,
             route_health: None,
         }
+    }
+
+    /// A line offering several generations of one tier defaults to the newest;
+    /// the older one is only a fallback when the line does not have the new one.
+    #[test]
+    fn newest_generation_of_a_tier_wins_when_the_line_offers_it() {
+        let mut both = mk_candidate(0, "claude", "p-both", "claude-opus-4-6", Some(10.0), None);
+        both.auto_model = true;
+        both.model = None;
+        both.model_options = vec![
+            "claude-opus-4-6".to_string(),
+            "claude-opus-5-5".to_string(),
+            "claude-sonnet-4-6".to_string(),
+            "claude-sonnet-5-5".to_string(),
+        ];
+        let hard = "重构这个支付模块的架构：拆分幂等、对账与退款三条链路，排查偶发的双扣 bug 并给出迁移方案";
+        // Easy tasks land on the mid tier, hard ones on the top tier — both
+        // times on the newest generation of that tier.
+        for (text, expected) in [
+            ("帮我翻译一下 Hello World", "claude-sonnet-5-5"),
+            (hard, "claude-opus-5-5"),
+        ] {
+            let out = select_best(&base_req(text, vec![both.clone()])).chosen.expect("a pick");
+            assert_eq!(out.model.as_deref(), Some(expected), "{text}");
+        }
+        // Mid-tier demand lands on the newest sonnet, not on the previous one.
+        let out = select_best(&base_req("给这个函数补三处单元测试并修一个类型报错", vec![both.clone()])).chosen.expect("a pick");
+        assert_eq!(out.model.as_deref(), Some("claude-sonnet-5-5"));
+
+        // Control: a line that only has the previous generation is picked as before.
+        let old_only = mk_candidate(0, "claude", "p-old", "claude-opus-4-6", Some(10.0), None);
+        let out = select_best(&base_req(hard, vec![old_only])).chosen.expect("a pick");
+        assert_eq!(out.model.as_deref(), Some("claude-opus-4-6"));
+
+        // Same for codex: the previous codex generation yields to the newest.
+        let mut codex = mk_candidate(0, "codex", "p-codex", "gpt-5.2-codex", Some(10.0), None);
+        codex.auto_model = true;
+        codex.model = None;
+        codex.model_options = vec!["gpt-5.2-codex".to_string(), "gpt-5.3-codex".to_string()];
+        let out = select_best(&base_req(hard, vec![codex])).chosen.expect("a pick");
+        assert_eq!(out.model.as_deref(), Some("gpt-5.3-codex"));
+    }
+
+    /// The official Codex catalog, as listed on a real account: every tier must
+    /// resolve to its newest generation, whatever the task.
+    #[test]
+    fn official_codex_catalog_always_resolves_to_the_newest_generation() {
+        const LISTED: [&str; 11] = [
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-terra",
+            "gpt-6.1-sol",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-5.6-luna",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+        ];
+        let mut line = mk_candidate(0, "codex", "codex-official", "gpt-6.3-astra", Some(10.0), None);
+        line.auto_model = true;
+        line.model = None;
+        line.model_options = LISTED.iter().map(|s| s.to_string()).collect();
+        let superseded = [
+            "gpt-6.2-astra",
+            "gpt-6-astra",
+            "gpt-6.1-sol",
+            "gpt-6-sol",
+            "gpt-5.6-luna",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+        ];
+        for text in [
+            "重构这个支付模块的架构：拆分幂等、对账与退款三条链路，排查偶发的双扣 bug 并给出迁移方案",
+            "给这个函数补三处单元测试并修一个类型报错",
+            "帮我翻译一下 Hello World",
+            "把这个 CSV 的第二列改成日期格式",
+        ] {
+            let out = select_best(&base_req(text, vec![line.clone()]))
+                .chosen
+                .expect("a pick");
+            let model = out.model.as_deref().expect("a model");
+            assert!(!superseded.contains(&model), "{text} -> {model}");
+        }
+        // Hard work goes to the newest of the top tier.
+        let out = select_best(&base_req(
+            "重构这个支付模块的架构：拆分幂等、对账与退款三条链路，排查偶发的双扣 bug 并给出迁移方案",
+            vec![line.clone()],
+        ))
+        .chosen
+        .expect("a pick");
+        assert_eq!(out.model.as_deref(), Some("gpt-6.3-astra"));
+
+        // Same for Claude: the 4.7 / 4.8 / 5 releases sit between two table entries.
+        let mut claude = mk_candidate(0, "claude", "claude-official", "claude-opus-5-5", Some(10.0), None);
+        claude.auto_model = true;
+        claude.model = None;
+        claude.model_options = [
+            "claude-opus-4-6",
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "claude-opus-5",
+            "claude-opus-5-5",
+            "claude-sonnet-4-6",
+            "claude-sonnet-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        for text in [
+            "重构这个支付模块的架构：拆分幂等、对账与退款三条链路，排查偶发的双扣 bug 并给出迁移方案",
+            "给这个函数补三处单元测试并修一个类型报错",
+            "帮我翻译一下 Hello World",
+        ] {
+            let out = select_best(&base_req(text, vec![claude.clone()]))
+                .chosen
+                .expect("a pick");
+            let model = out.model.as_deref().expect("a model");
+            assert!(
+                ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"].contains(&model),
+                "{text} -> {model}"
+            );
+        }
+    }
+
+    fn agy_line() -> SmartCandidateInput {
+        let mut agy = mk_candidate(0, "agy", "agy-native:agy", "gemini-4-neon-high", Some(10.0), None);
+        agy.auto_model = true;
+        agy.model = None;
+        // What the agy catalog lists: one concrete model per rung.
+        agy.model_options = [
+            "gemini-4-neon-low",
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon-max",
+            "gemini-4-argon-low",
+            "gemini-4-argon-high",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        agy
+    }
+
+    /// agy folds the reasoning level into the model id, so the level has to be
+    /// read off the id when scoring. Without that every rung of a model scored
+    /// the same and a hard task landed on whichever one was listed first.
+    #[test]
+    fn agy_rungs_in_the_model_id_are_scored_as_effort_levels() {
+        const HARD: &str = "重构这个支付模块的架构：拆分幂等、对账与退款三条链路，排查偶发的双扣 bug 并给出迁移方案";
+        let mut req = base_req(HARD, vec![agy_line()]);
+        req.home_cli = "agy".to_string();
+        let out = select_best(&req);
+        let by_model = |model: &str| {
+            out.alternatives
+                .iter()
+                .chain(out.chosen.iter())
+                .find(|pick| pick.model.as_deref() == Some(model))
+                .map(|pick| pick.effective_intelligence)
+        };
+        // Rungs of one model now score differently, in rung order.
+        let low = by_model("gemini-4-neon-low").expect("scored");
+        let high = by_model("gemini-4-neon-high").expect("scored");
+        let max = by_model("gemini-4-neon-max").expect("scored");
+        assert!(low < high && high < max, "{low} {high} {max}");
+        // Hard work no longer lands on the lowest rung.
+        let chosen = out.chosen.expect("a pick");
+        assert_ne!(chosen.model.as_deref(), Some("gemini-4-neon-low"));
+        assert!(["gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-neon-max"]
+            .contains(&chosen.model.as_deref().unwrap()));
+        // The pick still carries no separate effort: these models must be
+        // invoked without `--effort`.
+        assert_eq!(chosen.effort, None);
+
+        // Easy work stays on the cheap end instead of paying for the top rung.
+        let mut req = base_req("帮我翻译一下 Hello World", vec![agy_line()]);
+        req.home_cli = "agy".to_string();
+        let chosen = select_best(&req).chosen.expect("a pick");
+        assert_eq!(chosen.model.as_deref(), Some("gemini-4-argon-low"));
+    }
+
+    /// The Aux evaluator leads the decision when it is configured, so its
+    /// candidate table has to tell agy's rungs apart too.
+    #[test]
+    fn aux_candidate_table_scores_agy_rungs_apart() {
+        let specs = build_aux_candidate_specs(&[agy_line()], 1_700_000_000_000.0, 300_000.0, true);
+        let models = &specs[0].models;
+        let score = |model: &str| {
+            models
+                .iter()
+                .find(|spec| spec.model == model)
+                .map(|spec| spec.base_score)
+                .expect("listed")
+        };
+        let (low, high, max) = (
+            score("gemini-4-neon-low"),
+            score("gemini-4-neon-high"),
+            score("gemini-4-neon-max"),
+        );
+        assert!(low < high && high < max, "{low} {high} {max}");
+        // No separate effort to choose from for these models.
+        assert!(models.iter().all(|spec| spec.efforts.is_empty()));
+    }
+
+    /// Only agy encodes the rung in the id. Elsewhere a name that merely ends in
+    /// a level word is a model of its own and must keep its plain score.
+    #[test]
+    fn a_level_word_in_a_model_name_is_not_an_effort_outside_agy() {
+        assert_eq!(
+            intelligence_catalog::embedded_effort("qwen3.7-max"),
+            Some("max"),
+            "the helper itself is vendor-agnostic; callers gate it to agy"
+        );
+        let line = mk_candidate(0, "codex", "relay-qwen", "qwen3.7-max", Some(10.0), None);
+        // No separate effort either, so the only thing that could move the score
+        // is the "max" in the name.
+        let mut req = base_req("帮我翻译一下 Hello World", vec![line]);
+        req.allow_auto_effort = false;
+        let out = select_best(&req);
+        let chosen = out.chosen.expect("a pick");
+        // The pick's score is the task-domain score; compare like with like.
+        let domain = out.demand.domain.clone();
+        let plain = intelligence_catalog::effective_score("qwen3.7-max", None, Some(&domain));
+        let as_max =
+            intelligence_catalog::effective_score("qwen3.7-max", Some("max"), Some(&domain));
+        assert!(
+            plain != as_max,
+            "the two readings must differ for this check to mean anything"
+        );
+        assert_eq!(
+            chosen.effective_intelligence,
+            (plain * 10.0).round() / 10.0,
+            "must be the model's own score, with no effort delta applied"
+        );
+    }
+
+    /// Different tiers are never folded into one group: the pro model keeps
+    /// winning hard tasks even though the standard model scores close to it.
+    #[test]
+    fn different_tiers_are_not_treated_as_generations() {
+        // The pro model belongs to the top tier (astra), the standard one to sol.
+        assert_eq!(
+            intelligence_catalog::tier_standing("gpt-5.4-pro").map(|(group, _)| group),
+            Some("gpt-astra".to_string())
+        );
+        assert_eq!(
+            intelligence_catalog::tier_standing("gpt-5.4").map(|(group, _)| group),
+            Some("gpt-sol".to_string())
+        );
+        let mut line = mk_candidate(0, "codex", "p-gpt", "gpt-5.4", Some(10.0), None);
+        line.auto_model = true;
+        line.model = None;
+        line.model_options = vec!["gpt-5.4".to_string(), "gpt-5.4-pro".to_string()];
+        let out = select_best(&base_req(
+            "重构这个支付模块的架构：拆分幂等、对账与退款三条链路，排查偶发的双扣 bug 并给出迁移方案",
+            vec![line],
+        ))
+        .chosen.expect("a pick");
+        assert_eq!(out.model.as_deref(), Some("gpt-5.4-pro"));
     }
 
     #[test]
@@ -2620,6 +2983,55 @@ mod tests {
         ));
         let recovered = select_best(&base_req("帮我写一个工具函数", vec![c_zhipu, c_backup]));
         assert_eq!(recovered.chosen.as_ref().unwrap().provider_id, "zhipu");
+    }
+
+    #[test]
+    fn aux_prompt_embeds_custom_rules_and_marks_relay_lines() {
+        let mut relay = mk_candidate(
+            0,
+            "claude",
+            "relay-1",
+            "claude-sonnet-4-6",
+            Some(60.0),
+            None,
+        );
+        relay.is_official = false;
+        let mut official =
+            mk_candidate(1, "claude", "off-1", "claude-sonnet-4-6", Some(60.0), None);
+        official.is_official = true;
+        let specs =
+            build_aux_candidate_specs(&[relay, official], 1_700_000_000_000.0, 300_000.0, true);
+        let mk_input = |rules: Option<&str>| TaskEvalInput {
+            text: "帮我写一个函数".to_string(),
+            candidate_catalog: specs.clone(),
+            custom_rules: rules.map(str::to_string),
+            ..Default::default()
+        };
+        let (sys, user) = build_aux_eval_prompt(&mk_input(Some("  优先用完中转站额度  ")));
+        assert!(sys.contains("<custom_rules>\n优先用完中转站额度\n</custom_rules>"));
+        assert!(user.contains("type=第三方/中转"));
+        assert!(user.contains("type=官方"));
+        let (sys_none, _) = build_aux_eval_prompt(&mk_input(None));
+        assert!(!sys_none.contains("custom_rules"));
+        let (sys_blank, _) = build_aux_eval_prompt(&mk_input(Some("   ")));
+        assert!(!sys_blank.contains("custom_rules"));
+
+        // 缓存指纹必须随规则变化
+        let fp_a = aux_catalog_fingerprint(&specs, None, Some("规则A"));
+        let fp_b = aux_catalog_fingerprint(&specs, None, Some("规则B"));
+        let fp_none = aux_catalog_fingerprint(&specs, None, None);
+        assert_ne!(fp_a, fp_b);
+        assert_ne!(fp_a, fp_none);
+        assert_eq!(fp_none, aux_catalog_fingerprint(&specs, None, Some("  ")));
+
+        assert_eq!(clean_custom_rules("  "), None);
+        assert_eq!(
+            clean_custom_rules(&"字".repeat(MAX_CUSTOM_RULES_CHARS + 50))
+                .unwrap()
+                .chars()
+                .count(),
+            MAX_CUSTOM_RULES_CHARS
+        );
     }
 
     #[test]

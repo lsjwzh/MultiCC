@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "revision": 1,
-  "updatedAt": "2026-12-02T00:00:00Z",
+  "revision": 3,
+  "updatedAt": "2026-12-12T00:00:00Z",
   "defaults": {
     "unknownModelScore": 66.0,
     "effortDelta": {
@@ -30,24 +30,47 @@
     }
   },
   "aliases": [
-    { "pattern": "^claude-opus-5", "target": "claude-opus-5-5" },
-    { "pattern": "^claude-sonnet-5", "target": "claude-sonnet-5-5" },
+    { "pattern": "^claude-fable-latest", "target": "claude-fable-5-2" },
+    { "pattern": "^claude-fable-5\\.2", "target": "claude-fable-5-2" },
+    { "pattern": "^claude-fable-5\\.1", "target": "claude-fable-5-1" },
+    { "pattern": "^claude-mythos-latest", "target": "claude-mythos-5-2" },
+    { "pattern": "^claude-mythos-5\\.2", "target": "claude-mythos-5-2" },
+    { "pattern": "^claude-mythos-5\\.1", "target": "claude-mythos-5-1" },
+    { "pattern": "^claude-opus-4\\.8", "target": "claude-opus-4-8" },
+    { "pattern": "^claude-opus-4[._-]8", "target": "claude-opus-4-8" },
+    { "pattern": "^claude-opus-4\\.7", "target": "claude-opus-4-7" },
+    { "pattern": "^claude-opus-4[._-]7", "target": "claude-opus-4-7" },
+    { "pattern": "^claude-opus-5\\.5", "target": "claude-opus-5-5" },
+    { "pattern": "^claude-opus-5[._-]5", "target": "claude-opus-5-5" },
+    { "pattern": "^claude-opus-5", "target": "claude-opus-5" },
+    { "pattern": "^claude-sonnet-5\\.5", "target": "claude-sonnet-5-5" },
+    { "pattern": "^claude-sonnet-5[._-]5", "target": "claude-sonnet-5-5" },
+    { "pattern": "^claude-sonnet-5", "target": "claude-sonnet-5" },
     { "pattern": "^claude-haiku-5", "target": "claude-haiku-5-5" },
     { "pattern": "^claude-opus-4-6", "target": "claude-opus-4-6" },
     { "pattern": "^claude-opus-4", "target": "claude-opus-4-6" },
     { "pattern": "^claude-sonnet-4-6", "target": "claude-sonnet-4-6" },
     { "pattern": "^claude-sonnet-4", "target": "claude-sonnet-4-6" },
     { "pattern": "^claude-haiku-4", "target": "claude-haiku-4-5" },
-    { "pattern": "^opus$", "target": "claude-opus-4-6" },
-    { "pattern": "^sonnet$", "target": "claude-sonnet-4-6" },
-    { "pattern": "^haiku$", "target": "claude-haiku-4-5" },
+    { "pattern": "^opus$", "target": "claude-opus-5-5" },
+    { "pattern": "^sonnet$", "target": "claude-sonnet-5-5" },
+    { "pattern": "^haiku$", "target": "claude-haiku-5-5" },
     { "pattern": "^gpt-5\\.4-pro", "target": "gpt-5.4-pro" },
     { "pattern": "^gpt-5\\.4-codex", "target": "gpt-5.4" },
     { "pattern": "^gpt-5\\.4-mini", "target": "gpt-5.4-mini" },
     { "pattern": "^gpt-5\\.4", "target": "gpt-5.4" },
     { "pattern": "^gpt-5\\.3-codex", "target": "gpt-5.3-codex" },
     { "pattern": "^gpt-5\\.2-codex", "target": "gpt-5.2-codex" },
-    { "pattern": "^gpt-5-codex", "target": "gpt-5.2-codex" },
+    { "pattern": "^gpt-5-codex", "target": "gpt-5.3-codex" },
+    { "pattern": "^gpt-6-2-astra", "target": "gpt-6.2-astra" },
+    { "pattern": "^gpt-6-2-sol", "target": "gpt-6.2-sol" },
+    { "pattern": "^gpt-6-1-sol", "target": "gpt-6.1-sol" },
+    { "pattern": "^gpt-6-1-terra", "target": "gpt-6.1-terra" },
+    { "pattern": "^gpt-5-6-sol", "target": "gpt-5.6-sol" },
+    { "pattern": "^gpt-5-6-terra", "target": "gpt-5.6-terra" },
+    { "pattern": "^gpt-5-6-luna", "target": "gpt-5.6-luna" },
+    { "pattern": "^gpt-5-5$", "target": "gpt-5.5" },
+    { "pattern": "^gpt-6$", "target": "gpt-6-sol" },
     { "pattern": "^gpt-5-mini", "target": "gpt-5.4-mini" },
     { "pattern": "^gpt-5-nano", "target": "gpt-5-nano" },
     { "pattern": "^o3-pro", "target": "o3-pro" },
@@ -81,6 +104,7 @@
   "models": {
     "claude-opus-5-5": {
       "family": "claude-opus",
+      "tierGroup": "claude-opus",
       "baseScore": 95.0,
       "domains": { "coding": 96.0, "reasoning": 95.0, "architecture": 97.0, "debug": 96.0, "quick": 82.0, "writing": 95.0 },
       "effortDelta": { "low": -5.0, "medium": 0.0, "high": 4.0, "xhigh": 5.0, "max": 5.0 },
@@ -89,8 +113,119 @@
       "capabilities": ["tools", "vision", "prompt_cache"],
       "relativeCost": 5.5
     },
+    "claude-fable-5-2": {
+      "family": "claude-fable",
+      "tierGroup": "claude-fable",
+      "baseScore": 97.0,
+      "domains": { "coding": 98.0, "reasoning": 97.0, "architecture": 99.0, "debug": 98.0, "quick": 84.0, "writing": 97.0 },
+      "effortDelta": { "low": -5.0, "medium": 0.0, "high": 4.0, "xhigh": 5.0, "max": 5.0 },
+      "effortCostMultiplier": { "low": 0.72, "medium": 1.0, "high": 1.45, "xhigh": 2.0, "max": 2.5 },
+      "contextWindow": 1000000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 6.0
+    },
+    "claude-fable-5-1": {
+      "family": "claude-fable",
+      "tierGroup": "claude-fable",
+      "baseScore": 96.0,
+      "domains": { "coding": 97.0, "reasoning": 96.0, "architecture": 98.0, "debug": 97.0, "quick": 83.0, "writing": 96.0 },
+      "effortDelta": { "low": -5.0, "medium": 0.0, "high": 4.0, "xhigh": 5.0, "max": 5.0 },
+      "effortCostMultiplier": { "low": 0.72, "medium": 1.0, "high": 1.45, "xhigh": 2.0, "max": 2.5 },
+      "contextWindow": 1000000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 6.0
+    },
+    "claude-fable-5": {
+      "family": "claude-fable",
+      "tierGroup": "claude-fable",
+      "baseScore": 95.0,
+      "domains": { "coding": 96.0, "reasoning": 95.0, "architecture": 97.0, "debug": 96.0, "quick": 82.0, "writing": 95.0 },
+      "effortDelta": { "low": -5.0, "medium": 0.0, "high": 4.0, "xhigh": 5.0, "max": 5.0 },
+      "effortCostMultiplier": { "low": 0.72, "medium": 1.0, "high": 1.45, "xhigh": 2.0, "max": 2.5 },
+      "contextWindow": 1000000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 6.0
+    },
+    "claude-mythos-5-2": {
+      "family": "claude-mythos",
+      "tierGroup": "claude-mythos",
+      "baseScore": 97.0,
+      "domains": { "coding": 98.0, "reasoning": 97.0, "architecture": 99.0, "debug": 98.0, "quick": 84.0, "writing": 97.0 },
+      "effortDelta": { "low": -5.0, "medium": 0.0, "high": 4.0, "xhigh": 5.0, "max": 5.0 },
+      "effortCostMultiplier": { "low": 0.72, "medium": 1.0, "high": 1.45, "xhigh": 2.0, "max": 2.5 },
+      "contextWindow": 1000000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 6.0
+    },
+    "claude-mythos-5-1": {
+      "family": "claude-mythos",
+      "tierGroup": "claude-mythos",
+      "baseScore": 96.0,
+      "domains": { "coding": 97.0, "reasoning": 96.0, "architecture": 98.0, "debug": 97.0, "quick": 83.0, "writing": 96.0 },
+      "effortDelta": { "low": -5.0, "medium": 0.0, "high": 4.0, "xhigh": 5.0, "max": 5.0 },
+      "effortCostMultiplier": { "low": 0.72, "medium": 1.0, "high": 1.45, "xhigh": 2.0, "max": 2.5 },
+      "contextWindow": 1000000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 6.0
+    },
+    "claude-mythos-5": {
+      "family": "claude-mythos",
+      "tierGroup": "claude-mythos",
+      "baseScore": 95.0,
+      "domains": { "coding": 96.0, "reasoning": 95.0, "architecture": 97.0, "debug": 96.0, "quick": 82.0, "writing": 95.0 },
+      "effortDelta": { "low": -5.0, "medium": 0.0, "high": 4.0, "xhigh": 5.0, "max": 5.0 },
+      "effortCostMultiplier": { "low": 0.72, "medium": 1.0, "high": 1.45, "xhigh": 2.0, "max": 2.5 },
+      "contextWindow": 1000000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 6.0
+    },
+    "claude-opus-5": {
+      "family": "claude-opus",
+      "tierGroup": "claude-opus",
+      "baseScore": 94.0,
+      "domains": { "coding": 96.0, "reasoning": 95.0, "architecture": 97.0, "debug": 96.0, "quick": 82.0, "writing": 95.0 },
+      "effortDelta": { "low": -5.0, "medium": 0.0, "high": 4.0, "xhigh": 5.0, "max": 5.0 },
+      "effortCostMultiplier": { "low": 0.72, "medium": 1.0, "high": 1.45, "xhigh": 2.0, "max": 2.5 },
+      "contextWindow": 1000000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 5.0
+    },
+    "claude-opus-4-8": {
+      "family": "claude-opus",
+      "tierGroup": "claude-opus",
+      "baseScore": 93.0,
+      "domains": { "coding": 95.0, "reasoning": 94.0, "architecture": 96.0, "debug": 95.0, "quick": 81.0, "writing": 94.0 },
+      "effortDelta": { "low": -5.0, "medium": 0.0, "high": 4.0, "xhigh": 5.0, "max": 5.0 },
+      "effortCostMultiplier": { "low": 0.72, "medium": 1.0, "high": 1.45, "xhigh": 2.0, "max": 2.5 },
+      "contextWindow": 1000000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 5.0
+    },
+    "claude-opus-4-7": {
+      "family": "claude-opus",
+      "tierGroup": "claude-opus",
+      "baseScore": 92.5,
+      "domains": { "coding": 94.5, "reasoning": 93.5, "architecture": 95.5, "debug": 94.5, "quick": 80.5, "writing": 93.5 },
+      "effortDelta": { "low": -5.0, "medium": 0.0, "high": 4.0, "xhigh": 5.0, "max": 5.0 },
+      "effortCostMultiplier": { "low": 0.72, "medium": 1.0, "high": 1.45, "xhigh": 2.0, "max": 2.5 },
+      "contextWindow": 1000000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 5.0
+    },
+    "claude-sonnet-5": {
+      "family": "claude-sonnet",
+      "tierGroup": "claude-sonnet",
+      "baseScore": 85.5,
+      "domains": { "coding": 87.5, "reasoning": 84.5, "architecture": 84.5, "debug": 86.5, "quick": 88.5, "writing": 86.5 },
+      "effortDelta": { "low": -4.0, "medium": 0.0, "high": 4.5, "xhigh": 6.0, "max": 7.0 },
+      "effortCostMultiplier": { "low": 0.75, "medium": 1.0, "high": 1.4, "xhigh": 1.9, "max": 2.3 },
+      "contextWindow": 1000000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 2.0
+    },
     "claude-sonnet-5-5": {
       "family": "claude-sonnet",
+      "tierGroup": "claude-sonnet",
       "baseScore": 87.0,
       "domains": { "coding": 89.0, "reasoning": 86.0, "architecture": 86.0, "debug": 88.0, "quick": 88.0, "writing": 88.0 },
       "effortDelta": { "low": -4.0, "medium": 0.0, "high": 4.5, "xhigh": 6.0, "max": 7.0 },
@@ -101,6 +236,7 @@
     },
     "claude-haiku-5-5": {
       "family": "claude-haiku",
+      "tierGroup": "claude-haiku",
       "baseScore": 71.0,
       "domains": { "coding": 72.0, "reasoning": 68.0, "architecture": 65.0, "debug": 70.0, "quick": 90.0, "writing": 74.0 },
       "contextWindow": 200000,
@@ -109,6 +245,7 @@
     },
     "claude-opus-4-6": {
       "family": "claude-opus",
+      "tierGroup": "claude-opus",
       "baseScore": 92.0,
       "domains": { "coding": 94.0, "reasoning": 93.0, "architecture": 95.0, "debug": 94.0, "quick": 80.0, "writing": 93.0 },
       "effortDelta": { "low": -5.0, "medium": 0.0, "high": 4.5, "max": 7.0 },
@@ -119,6 +256,7 @@
     },
     "claude-sonnet-4-6": {
       "family": "claude-sonnet",
+      "tierGroup": "claude-sonnet",
       "baseScore": 84.0,
       "domains": { "coding": 86.0, "reasoning": 83.0, "architecture": 83.0, "debug": 85.0, "quick": 87.0, "writing": 85.0 },
       "effortDelta": { "low": -4.0, "medium": 0.0, "high": 4.5, "max": 6.5 },
@@ -129,6 +267,7 @@
     },
     "claude-haiku-4-5": {
       "family": "claude-haiku",
+      "tierGroup": "claude-haiku",
       "baseScore": 67.0,
       "domains": { "coding": 68.0, "reasoning": 64.0, "architecture": 60.0, "debug": 66.0, "quick": 89.0, "writing": 70.0 },
       "contextWindow": 200000,
@@ -136,6 +275,7 @@
       "relativeCost": 0.45
     },
     "gpt-5.4-pro": {
+      "tierGroup": "gpt-astra",
       "family": "gpt-5",
       "baseScore": 94.0,
       "domains": { "coding": 95.0, "reasoning": 96.0, "architecture": 95.0, "debug": 95.0, "quick": 78.0, "writing": 92.0 },
@@ -145,7 +285,151 @@
       "capabilities": ["tools", "vision", "prompt_cache"],
       "relativeCost": 5.2
     },
+    "gpt-6.3-astra": {
+      "family": "gpt-astra",
+      "tierGroup": "gpt-astra",
+      "baseScore": 96.0,
+      "domains": { "coding": 97.0, "reasoning": 98.0, "architecture": 97.0, "debug": 97.0, "quick": 80.0, "writing": 94.0 },
+      "effortDelta": { "low": -5.0, "medium": 0.0, "high": 4.0, "xhigh": 5.5, "max": 6.0, "ultra": 6.0 },
+      "effortCostMultiplier": { "low": 0.75, "medium": 1.0, "high": 1.5, "xhigh": 2.1, "max": 2.6, "ultra": 3.2 },
+      "contextWindow": 1050000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 6.0
+    },
+    "gpt-6.2-astra": {
+      "family": "gpt-astra",
+      "tierGroup": "gpt-astra",
+      "baseScore": 95.5,
+      "domains": { "coding": 96.5, "reasoning": 97.5, "architecture": 96.5, "debug": 96.5, "quick": 79.5, "writing": 93.5 },
+      "effortDelta": { "low": -5.0, "medium": 0.0, "high": 4.0, "xhigh": 5.5, "max": 6.0, "ultra": 6.0 },
+      "effortCostMultiplier": { "low": 0.75, "medium": 1.0, "high": 1.5, "xhigh": 2.1, "max": 2.6, "ultra": 3.2 },
+      "contextWindow": 1050000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 6.0
+    },
+    "gpt-6-astra": {
+      "family": "gpt-astra",
+      "tierGroup": "gpt-astra",
+      "baseScore": 95.0,
+      "domains": { "coding": 96.0, "reasoning": 97.0, "architecture": 96.0, "debug": 96.0, "quick": 79.0, "writing": 93.0 },
+      "effortDelta": { "low": -5.0, "medium": 0.0, "high": 4.0, "xhigh": 5.5, "max": 6.0, "ultra": 6.0 },
+      "effortCostMultiplier": { "low": 0.75, "medium": 1.0, "high": 1.5, "xhigh": 2.1, "max": 2.6, "ultra": 3.2 },
+      "contextWindow": 1050000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 6.0
+    },
+    "gpt-5.5-pro": {
+      "family": "gpt-astra",
+      "tierGroup": "gpt-astra",
+      "baseScore": 94.5,
+      "domains": { "coding": 95.5, "reasoning": 96.5, "architecture": 95.5, "debug": 95.5, "quick": 78.5, "writing": 92.5 },
+      "effortDelta": { "low": -5.0, "medium": 0.0, "high": 4.0, "xhigh": 5.5, "max": 6.0, "ultra": 6.0 },
+      "effortCostMultiplier": { "low": 0.75, "medium": 1.0, "high": 1.5, "xhigh": 2.1, "max": 2.6, "ultra": 3.2 },
+      "contextWindow": 1050000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 6.0
+    },
+    "gpt-6.2-sol": {
+      "family": "gpt-sol",
+      "tierGroup": "gpt-sol",
+      "baseScore": 92.5,
+      "domains": { "coding": 94.5, "reasoning": 93.5, "architecture": 93.5, "debug": 94.5, "quick": 85.5, "writing": 91.5 },
+      "effortDelta": { "none": -10.0, "minimal": -7.0, "low": -4.0, "medium": 0.0, "high": 4.5, "xhigh": 7.0, "max": 8.0, "ultra": 8.5 },
+      "effortCostMultiplier": { "none": 0.55, "minimal": 0.65, "low": 0.78, "medium": 1.0, "high": 1.45, "xhigh": 1.95, "max": 2.5, "ultra": 3.0 },
+      "contextWindow": 1050000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 1.9
+    },
+    "gpt-6.1-sol": {
+      "family": "gpt-sol",
+      "tierGroup": "gpt-sol",
+      "baseScore": 92.0,
+      "domains": { "coding": 94.0, "reasoning": 93.0, "architecture": 93.0, "debug": 94.0, "quick": 85.0, "writing": 91.0 },
+      "effortDelta": { "none": -10.0, "minimal": -7.0, "low": -4.0, "medium": 0.0, "high": 4.5, "xhigh": 7.0, "max": 8.0, "ultra": 8.5 },
+      "effortCostMultiplier": { "none": 0.55, "minimal": 0.65, "low": 0.78, "medium": 1.0, "high": 1.45, "xhigh": 1.95, "max": 2.5, "ultra": 3.0 },
+      "contextWindow": 1050000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 1.9
+    },
+    "gpt-6-sol": {
+      "family": "gpt-sol",
+      "tierGroup": "gpt-sol",
+      "baseScore": 91.5,
+      "domains": { "coding": 93.5, "reasoning": 92.5, "architecture": 92.5, "debug": 93.5, "quick": 84.5, "writing": 90.5 },
+      "effortDelta": { "none": -10.0, "minimal": -7.0, "low": -4.0, "medium": 0.0, "high": 4.5, "xhigh": 7.0, "max": 8.0, "ultra": 8.5 },
+      "effortCostMultiplier": { "none": 0.55, "minimal": 0.65, "low": 0.78, "medium": 1.0, "high": 1.45, "xhigh": 1.95, "max": 2.5, "ultra": 3.0 },
+      "contextWindow": 1050000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 1.9
+    },
+    "gpt-5.6-sol": {
+      "family": "gpt-sol",
+      "tierGroup": "gpt-sol",
+      "baseScore": 91.0,
+      "domains": { "coding": 93.0, "reasoning": 92.0, "architecture": 92.0, "debug": 93.0, "quick": 84.0, "writing": 90.0 },
+      "effortDelta": { "none": -10.0, "minimal": -7.0, "low": -4.0, "medium": 0.0, "high": 4.5, "xhigh": 7.0, "max": 8.0, "ultra": 8.5 },
+      "effortCostMultiplier": { "none": 0.55, "minimal": 0.65, "low": 0.78, "medium": 1.0, "high": 1.45, "xhigh": 1.95, "max": 2.5, "ultra": 3.0 },
+      "contextWindow": 1050000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 3.8
+    },
+    "gpt-5.5": {
+      "family": "gpt-5",
+      "tierGroup": "gpt-sol",
+      "baseScore": 90.5,
+      "domains": { "coding": 92.5, "reasoning": 91.5, "architecture": 91.5, "debug": 92.5, "quick": 83.5, "writing": 89.5 },
+      "effortDelta": { "none": -10.0, "minimal": -7.0, "low": -4.0, "medium": 0.0, "high": 4.5, "xhigh": 7.0, "max": 8.0, "ultra": 8.5 },
+      "effortCostMultiplier": { "none": 0.55, "minimal": 0.65, "low": 0.78, "medium": 1.0, "high": 1.45, "xhigh": 1.95, "max": 2.5, "ultra": 3.0 },
+      "contextWindow": 1050000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 5.6
+    },
+    "gpt-6.1-terra": {
+      "family": "gpt-terra",
+      "tierGroup": "gpt-terra",
+      "baseScore": 85.0,
+      "domains": { "coding": 87.0, "reasoning": 86.0, "architecture": 86.0, "debug": 87.0, "quick": 90.0, "writing": 84.0 },
+      "effortDelta": { "none": -8.0, "minimal": -6.0, "low": -3.0, "medium": 0.0, "high": 4.0, "xhigh": 6.0, "max": 5.5, "ultra": 6.0 },
+      "effortCostMultiplier": { "none": 0.55, "minimal": 0.65, "low": 0.78, "medium": 1.0, "high": 1.45, "xhigh": 1.95, "max": 2.0, "ultra": 2.4 },
+      "contextWindow": 1050000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 0.9
+    },
+    "gpt-5.6-terra": {
+      "family": "gpt-terra",
+      "tierGroup": "gpt-terra",
+      "baseScore": 84.0,
+      "domains": { "coding": 86.0, "reasoning": 85.0, "architecture": 85.0, "debug": 86.0, "quick": 89.0, "writing": 83.0 },
+      "effortDelta": { "none": -8.0, "minimal": -6.0, "low": -3.0, "medium": 0.0, "high": 4.0, "xhigh": 6.0, "max": 5.5, "ultra": 6.0 },
+      "effortCostMultiplier": { "none": 0.55, "minimal": 0.65, "low": 0.78, "medium": 1.0, "high": 1.45, "xhigh": 1.95, "max": 2.0, "ultra": 2.4 },
+      "contextWindow": 1050000,
+      "capabilities": ["tools", "vision", "prompt_cache"],
+      "relativeCost": 2.2
+    },
+    "gpt-6-luna": {
+      "family": "gpt-luna",
+      "tierGroup": "gpt-luna",
+      "baseScore": 72.0,
+      "domains": { "coding": 73.0, "reasoning": 71.0, "architecture": 66.0, "debug": 72.0, "quick": 94.0, "writing": 74.0 },
+      "effortDelta": { "none": -8.0, "minimal": -6.0, "low": -3.0, "medium": 0.0, "high": 4.0, "xhigh": 6.0, "max": 5.5, "ultra": 6.0 },
+      "effortCostMultiplier": { "none": 0.55, "minimal": 0.65, "low": 0.78, "medium": 1.0, "high": 1.45, "xhigh": 1.95, "max": 2.0, "ultra": 2.4 },
+      "contextWindow": 1050000,
+      "capabilities": ["tools", "prompt_cache"],
+      "relativeCost": 0.2
+    },
+    "gpt-5.6-luna": {
+      "family": "gpt-luna",
+      "tierGroup": "gpt-luna",
+      "baseScore": 70.0,
+      "domains": { "coding": 71.0, "reasoning": 69.0, "architecture": 64.0, "debug": 70.0, "quick": 92.0, "writing": 72.0 },
+      "effortDelta": { "none": -8.0, "minimal": -6.0, "low": -3.0, "medium": 0.0, "high": 4.0, "xhigh": 6.0, "max": 5.5, "ultra": 6.0 },
+      "effortCostMultiplier": { "none": 0.55, "minimal": 0.65, "low": 0.78, "medium": 1.0, "high": 1.45, "xhigh": 1.95, "max": 2.0, "ultra": 2.4 },
+      "contextWindow": 1050000,
+      "capabilities": ["tools", "prompt_cache"],
+      "relativeCost": 0.2
+    },
     "gpt-5.4": {
+      "tierGroup": "gpt-sol",
       "family": "gpt-5",
       "baseScore": 90.0,
       "domains": { "coding": 92.0, "reasoning": 91.0, "architecture": 91.0, "debug": 92.0, "quick": 83.0, "writing": 89.0 },
@@ -157,6 +441,7 @@
     },
     "gpt-5.3-codex": {
       "family": "gpt-5-codex",
+      "tierGroup": "gpt-codex",
       "baseScore": 89.0,
       "domains": { "coding": 92.0, "reasoning": 89.0, "architecture": 90.0, "debug": 92.0, "quick": 82.0, "writing": 84.0 },
       "effortDelta": { "none": -10.0, "minimal": -7.0, "low": -4.0, "medium": 0.0, "high": 4.5, "xhigh": 7.0, "max": 8.0, "ultra": 8.5 },
@@ -167,6 +452,7 @@
     },
     "gpt-5.2-codex": {
       "family": "gpt-5-codex",
+      "tierGroup": "gpt-codex",
       "baseScore": 86.0,
       "domains": { "coding": 89.0, "reasoning": 86.0, "architecture": 86.0, "debug": 88.0, "quick": 82.0, "writing": 81.0 },
       "effortDelta": { "none": -10.0, "minimal": -7.0, "low": -4.0, "medium": 0.0, "high": 4.5, "xhigh": 6.5, "max": 7.5, "ultra": 8.0 },
@@ -310,6 +596,7 @@
     },
     "glm-5.3": {
       "family": "glm",
+      "tierGroup": "glm",
       "baseScore": 83.0,
       "domains": { "coding": 85.0, "reasoning": 82.0, "architecture": 82.0, "debug": 84.0, "quick": 85.0, "writing": 83.0 },
       "contextWindow": 256000,
@@ -318,6 +605,7 @@
     },
     "glm-5.2": {
       "family": "glm",
+      "tierGroup": "glm",
       "baseScore": 77.0,
       "domains": { "coding": 78.0, "reasoning": 76.0, "architecture": 75.0, "debug": 77.0, "quick": 86.0, "writing": 78.0 },
       "contextWindow": 200000,
@@ -373,12 +661,22 @@
       "relativeCost": 0.15
     },
     "minimax-m3": {
+      "tierGroup": "minimax",
       "family": "minimax",
       "baseScore": 81.0,
       "domains": { "coding": 82.0, "reasoning": 80.0, "architecture": 79.0, "debug": 81.0, "quick": 85.0, "writing": 83.0 },
       "contextWindow": 256000,
       "capabilities": ["tools"],
       "relativeCost": 0.5
+    },
+    "minimax-m4": {
+      "family": "minimax",
+      "tierGroup": "minimax",
+      "baseScore": 83.0,
+      "domains": { "coding": 84.0, "reasoning": 82.0, "architecture": 81.0, "debug": 83.0, "quick": 87.0, "writing": 85.0 },
+      "contextWindow": 1000000,
+      "capabilities": ["tools", "vision"],
+      "relativeCost": 1.3
     },
     "minimax-m3.1-flash": {
       "family": "minimax",
@@ -389,12 +687,47 @@
       "relativeCost": 0.2
     },
     "grok-4": {
+      "tierGroup": "grok",
       "family": "grok",
       "baseScore": 88.0,
       "domains": { "coding": 88.0, "reasoning": 89.0, "architecture": 87.0, "debug": 88.0, "quick": 84.0, "writing": 87.0 },
       "contextWindow": 256000,
       "capabilities": ["tools", "vision"],
       "relativeCost": 2.2
+    },
+    "grok-4.7": {
+      "family": "grok",
+      "tierGroup": "grok",
+      "baseScore": 89.5,
+      "domains": { "coding": 89.5, "reasoning": 90.5, "architecture": 88.5, "debug": 89.5, "quick": 85.5, "writing": 88.5 },
+      "contextWindow": 500000,
+      "capabilities": ["tools", "vision"],
+      "relativeCost": 0.9
+    },
+    "grok-4.6": {
+      "family": "grok",
+      "tierGroup": "grok",
+      "baseScore": 89.0,
+      "domains": { "coding": 89.0, "reasoning": 90.0, "architecture": 88.0, "debug": 89.0, "quick": 85.0, "writing": 88.0 },
+      "contextWindow": 500000,
+      "capabilities": ["tools", "vision"],
+      "relativeCost": 0.9
+    },
+    "grok-4.5": {
+      "family": "grok",
+      "baseScore": 85.0,
+      "domains": { "coding": 85.0, "reasoning": 86.0, "architecture": 84.0, "debug": 85.0, "quick": 81.0, "writing": 84.0 },
+      "contextWindow": 500000,
+      "capabilities": ["tools", "vision"],
+      "relativeCost": 0.9
+    },
+    "grok-4.3": {
+      "family": "grok",
+      "baseScore": 83.5,
+      "domains": { "coding": 83.5, "reasoning": 84.5, "architecture": 82.5, "debug": 83.5, "quick": 79.5, "writing": 82.5 },
+      "contextWindow": 1000000,
+      "capabilities": ["tools", "vision"],
+      "relativeCost": 0.4
     },
     "gpt-oss-120b": {
       "family": "gpt-oss",

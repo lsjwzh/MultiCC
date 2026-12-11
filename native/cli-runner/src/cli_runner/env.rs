@@ -1,6 +1,5 @@
 //! Account isolation, vendor provider home materialization, and DSH profile
 //! bootstrapping for non-Claude/Codex native chat CLIs.
-use crate::app::account_routes::key_accounts;
 use multicc_core::{
     agy_accounts::{self, ResolvedAgyAccount},
     agy_stream, cli_capability,
@@ -180,7 +179,7 @@ export default function multiccRouterExtension(pi) {
 "#;
 
 #[derive(Clone, Debug)]
-pub(crate) struct VendorProviderPlan {
+pub struct VendorProviderPlan {
     pub id: String,
     pub name: String,
     pub model: Option<String>,
@@ -189,7 +188,7 @@ pub(crate) struct VendorProviderPlan {
     pub redactions: Vec<String>,
 }
 
-pub(super) struct PreparedAccount {
+pub struct PreparedAccount {
     pub set: Vec<(String, String)>,
     pub unset: Vec<String>,
     pub redactions: Vec<String>,
@@ -211,14 +210,14 @@ impl Default for PreparedAccount {
     }
 }
 
-pub(crate) fn supports_vendor_provider(cli: &str) -> bool {
+pub fn supports_vendor_provider(cli: &str) -> bool {
     matches!(
         cli_capability::name_of(cli).as_str(),
         "opencode" | "zcode" | "kimi" | "grok" | "dsh"
     )
 }
 
-pub(crate) fn prepare_vendor_provider_for_candidate(
+pub fn prepare_vendor_provider_for_candidate(
     data_root: &Path,
     home: &Path,
     cli: &str,
@@ -340,7 +339,7 @@ pub(crate) fn prepare_vendor_provider_for_candidate(
     }))
 }
 
-pub(super) async fn prepare_cli_account(
+pub async fn prepare_cli_account(
     home: &Path,
     cli: &str,
     account_id: Option<&str>,
@@ -418,7 +417,7 @@ pub(super) async fn prepare_cli_account(
             let Some(id) = account_id.map(str::trim).filter(|s| !s.is_empty()) else {
                 return Ok(out);
             };
-            let key = key_accounts::read_cli_key(home, &lane, id).await?;
+            let key = crate::read_cli_key(home, &lane, id).await?;
             let Some(key) = key else {
                 let label = super::super::store::display_name(&lane);
                 return Err(format!(
@@ -472,7 +471,7 @@ fn merge_opencode_account_config(existing_raw: Option<&str>) -> String {
     Value::Object(root).to_string()
 }
 
-pub(super) fn configure_agy_router_mcp(target_home: &Path) {
+pub fn configure_agy_router_mcp(target_home: &Path) {
     let Ok(gateway) = std::env::current_exe() else {
         return;
     };
@@ -480,14 +479,14 @@ pub(super) fn configure_agy_router_mcp(target_home: &Path) {
     let _ = agy_stream::ensure_router_mcp(target_home, &gw, crate::router_mcp::COMMAND);
 }
 
-pub(super) fn claude_like_mcp_config() -> Option<String> {
+pub fn claude_like_mcp_config() -> Option<String> {
     let spec = crate::cli_relay_bridge::RouterMcpSpec::native().ok()?;
     let mut servers = Map::new();
     servers.insert("multicc_router".into(), spec.stdio_config());
     Some(json!({"mcpServers": servers}).to_string())
 }
 
-pub(super) fn ensure_pi_router_extension(home: &Path) -> Result<PathBuf, String> {
+pub fn ensure_pi_router_extension(home: &Path) -> Result<PathBuf, String> {
     let path = home
         .join(".multicc")
         .join("runtime")
@@ -496,7 +495,7 @@ pub(super) fn ensure_pi_router_extension(home: &Path) -> Result<PathBuf, String>
     Ok(path)
 }
 
-pub(super) fn ensure_dsh_profile(home: &Path, data_root: &Path) -> Result<(), String> {
+pub fn ensure_dsh_profile(home: &Path, data_root: &Path) -> Result<(), String> {
     let dir = home.join(".dsh").join("profiles").join(DSH_PROFILE);
     let stamp = dir.join(".multicc-profile-version");
     let dest = dir.join("node_modules").join("multicc-dsh-runner");

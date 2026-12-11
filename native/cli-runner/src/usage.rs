@@ -114,14 +114,14 @@ fn codex_snapshot(row: &V, key: &str) -> Option<Value> {
 }
 
 #[derive(Default)]
-pub(super) struct History {
+pub struct History {
     baselines: HashMap<String, CodexUsage>,
     counts: Counts,
 }
 
 impl History {
     /// Observe every saved row in order before selecting the requested page.
-    pub(super) fn observe(&mut self, row: &V, per_turn: bool) -> Option<V> {
+    pub fn observe(&mut self, row: &V, per_turn: bool) -> Option<V> {
         if !super::is_role(row, "assistant") {
             return None;
         }
@@ -150,7 +150,7 @@ impl History {
         projected.map(super::value)
     }
 
-    pub(super) fn total(&self) -> V {
+    pub fn total(&self) -> V {
         super::value(
             Counts {
                 known: true,
@@ -161,7 +161,7 @@ impl History {
     }
 }
 
-pub(super) fn wire_row(row: &mut V, usage: Option<V>) {
+pub fn wire_row(row: &mut V, usage: Option<V>) {
     if let V::Object(fields) = row {
         fields.retain(|(key, _)| key != "usageCumulative" && key != "usageEpoch");
     }
@@ -337,7 +337,7 @@ fn update_frame(file: &Path, update: impl FnOnce(&mut Value)) -> Result<Value, S
     Ok(data)
 }
 
-pub(super) fn record(
+pub fn record(
     root: &Path,
     session: &str,
     provider: &str,
@@ -366,7 +366,7 @@ pub(super) fn record(
     Ok(Some(ledger[session].clone()))
 }
 
-pub(super) fn windows(root: &Path, session: &str, provider: &str) -> Result<Value, String> {
+pub fn windows(root: &Path, session: &str, provider: &str) -> Result<Value, String> {
     let day = Local::now().date_naive();
     let month = day.with_day(1).expect("first of the month");
     let week = day - chrono::Duration::days(i64::from(day.weekday().num_days_from_monday()));
@@ -410,7 +410,7 @@ pub(super) fn windows(root: &Path, session: &str, provider: &str) -> Result<Valu
     Ok(windows)
 }
 
-pub(super) fn role(usage: &Value, provider: &str, name: &str, model: &Value) -> Option<Value> {
+pub fn role(usage: &Value, provider: &str, name: &str, model: &Value) -> Option<Value> {
     let counts = Counts::result(usage)?;
     Some(json!({
         "main":{"inputTokens":counts.fresh,"outputTokens":counts.output,"cacheWrite":counts.write,"cacheRead":counts.read},
@@ -421,7 +421,7 @@ pub(super) fn role(usage: &Value, provider: &str, name: &str, model: &Value) -> 
 }
 
 #[derive(Default)]
-pub(super) struct ObservedRoles {
+pub struct ObservedRoles {
     messages: BTreeMap<(bool, String), (String, Counts)>,
     main_order: Vec<String>,
     active_streams: HashMap<Option<String>, (bool, String, String)>,
@@ -448,7 +448,7 @@ impl ObservedRoles {
         self.messages.insert(key, (resolved_model, counts));
     }
 
-    pub(super) fn observe(&mut self, event: &Value) {
+    pub fn observe(&mut self, event: &Value) {
         let message = &event["message"];
         let Some(id) = message["id"].as_str().filter(|id| !id.is_empty()) else {
             return;
@@ -463,7 +463,7 @@ impl ObservedRoles {
         self.record_message(sub, id, model, &message["usage"]);
     }
 
-    pub(super) fn observe_stream_event(&mut self, event: &Value) {
+    pub fn observe_stream_event(&mut self, event: &Value) {
         let inner = &event["event"];
         let Some(kind) = inner["type"].as_str() else {
             return;
@@ -503,7 +503,7 @@ impl ObservedRoles {
         }
     }
 
-    pub(super) fn request_metrics(
+    pub fn request_metrics(
         &self,
         cli: &str,
         thread_id: &str,
@@ -536,7 +536,7 @@ impl ObservedRoles {
         })
     }
 
-    pub(super) fn snapshot(
+    pub fn snapshot(
         &self,
         provider: &str,
         name: &str,

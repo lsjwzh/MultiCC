@@ -8,8 +8,8 @@
 //! mode), with full writer-group fencing, cancellation, account isolation, and
 //! vendor provider routing.
 mod decode;
-pub(crate) mod env;
-pub(crate) mod opencode_log;
+pub mod env;
+pub mod opencode_log;
 
 use self::{
     decode::{Decoder, Protocol},
@@ -185,7 +185,7 @@ fn agy_has_recent_brain_activity(
     false
 }
 
-pub(super) struct Launch {
+pub struct Launch {
     pub cli: String,
     pub cwd: PathBuf,
     pub home: PathBuf,
@@ -204,7 +204,7 @@ pub(super) struct Launch {
 
 /// Whether a non-Claude `cli_runner` CLI accepts `--append-system-prompt`
 /// natively rather than prepending `[Role prompt]` to the first-turn user message.
-pub(super) fn uses_append_system_prompt_cli(cli: &str) -> bool {
+pub fn uses_append_system_prompt_cli(cli: &str) -> bool {
     matches!(cli, "qoder" | "codebuddy" | "pi")
 }
 
@@ -603,7 +603,7 @@ async fn stop(child: &mut Child) -> bool {
     stopped && multicc_core::writer_group::stop_owned(pid).await
 }
 
-pub(super) async fn run_owned<F, Fut, Started, StartFuture>(
+pub async fn run_owned<F, Fut, Started, StartFuture>(
     launch: Launch,
     prompt: &str,
     mut cancel: oneshot::Receiver<()>,
@@ -929,7 +929,22 @@ where
             launch.cli
         ));
     }
-    if let Outcome::Failed(error) = &mut outcome {
+    let failure_message = match &mut outcome {
+        Outcome::Failed(error) => Some(error),
+        Outcome::Result(event)
+            if event["subtype"] == multicc_core::mutagen_runtime::AGY_WORKSPACE_SYNC_ERROR =>
+        {
+            event
+                .get_mut("errors")
+                .and_then(|errors| errors.get_mut(0))
+                .and_then(|message| match message {
+                    Value::String(error) => Some(error),
+                    _ => None,
+                })
+        }
+        _ => None,
+    };
+    if let Some(error) = failure_message {
         for secret in launch
             .redactions
             .iter()
@@ -1004,6 +1019,25 @@ mod tests {
             "result":{"status":"SUCCESS","usage":{"input_tokens":10,"output_tokens":5}}
         })));
         assert!(matches!(done, Outcome::Result(v) if v["subtype"] == "success"));
+    }
+
+    #[test]
+    fn agy_decoder_preserves_workspace_sync_failure_code() {
+        use multicc_core::mutagen_runtime::AGY_WORKSPACE_SYNC_ERROR;
+
+        let mut decoder = Decoder::new("agy", Protocol::Agy);
+        let error = terminal(decoder.decode_frame(json!({
+            "event": "result",
+            "result": {
+                "status": "ERROR",
+                "error": "Mutagen 同步根目录不存在",
+                "finished_reason": AGY_WORKSPACE_SYNC_ERROR
+            }
+        })));
+        assert!(matches!(error, Outcome::Result(event)
+            if event["is_error"] == true
+                && event["subtype"] == AGY_WORKSPACE_SYNC_ERROR
+                && event["errors"][0] == "Mutagen 同步根目录不存在"));
     }
 
     #[test]

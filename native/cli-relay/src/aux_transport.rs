@@ -11,7 +11,7 @@ use std::{path::Path, time::Duration};
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
-pub(crate) fn config(root: &Path) -> Value {
+pub fn config(root: &Path) -> Value {
     let v = provider_store::read(&root.join("aux-config.json"))
         .ok()
         .flatten()
@@ -25,7 +25,7 @@ pub(crate) fn config(root: &Path) -> Value {
 }
 
 /// 返回 Aux 辅助模型配置摘要（不含密钥），供智能路由面板展示就绪状态。
-pub(crate) fn status_summary(root: &Path) -> Value {
+pub fn status_summary(root: &Path) -> Value {
     let cfg = config(root);
     let provider_id = cfg["providerId"]
         .as_str()
@@ -42,7 +42,7 @@ pub(crate) fn status_summary(root: &Path) -> Value {
         "model": model,
     })
 }
-pub(super) fn set_config(root: &Path, home: &Path, v: &Value) -> (u16, Value) {
+pub fn set_config(root: &Path, home: &Path, v: &Value) -> (u16, Value) {
     let fail = |s: &str| (400, json!({"ok":false,"error":s}));
     let protocol = text(&v["protocol"]).to_ascii_lowercase();
     if !matches!(protocol.as_str(), "anthropic" | "openai") {
@@ -310,7 +310,7 @@ async fn observed_ip(client: &reqwest::Client, url: &str) -> Option<String> {
     ip.parse::<std::net::IpAddr>().ok().map(|_| ip.to_owned())
 }
 
-pub(super) async fn verify_exit(
+pub async fn verify_exit(
     client: &reqwest::Client,
     allowed: &[String],
     urls: &[&str],
@@ -415,7 +415,7 @@ async fn send(request: Request, wire: &str, timeout: u64) -> Result<String, Stri
     }
     parse(wire, sse, &body).map(&redact).map_err(redact)
 }
-pub(super) async fn execute(
+pub async fn execute(
     root: std::path::PathBuf,
     home: std::path::PathBuf,
     job: Value,
@@ -521,7 +521,7 @@ pub async fn execute_quick_with_meta(
 }
 
 #[allow(dead_code)]
-pub(crate) async fn execute_quick(
+pub async fn execute_quick(
     root: std::path::PathBuf,
     home: std::path::PathBuf,
     system_prompt: String,

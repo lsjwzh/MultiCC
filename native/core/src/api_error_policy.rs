@@ -141,7 +141,7 @@ const PROVIDER_TRANSIENT_CODES: [&str; 7] = [
     "internal_server_error",
     "server_error_mid_response",
 ];
-const CONFIG_CODES: [&str; 14] = [
+const CONFIG_CODES: [&str; 15] = [
     "provider_unavailable",
     "provider_config_invalid",
     "missing_provider",
@@ -156,6 +156,7 @@ const CONFIG_CODES: [&str; 14] = [
     "spawn_enoent",
     "spawn_enoexec",
     "exit_13",
+    crate::mutagen_runtime::AGY_WORKSPACE_SYNC_ERROR,
 ];
 const TOOL_CODES: [&str; 5] = [
     "invalid_tool_arguments",
@@ -1586,7 +1587,9 @@ fn user_action(
             // (or its sibling helper, e.g. multicc-gateway next to the Rust addon)
             // is gone from disk. Tell the user to rebuild instead of sending them
             // hunting through CLI/Provider settings.
-            if code == "enoent" || code == "spawn_enoent" {
+            if code == crate::mutagen_runtime::AGY_WORKSPACE_SYNC_ERROR {
+                "按错误详情检查借道工作区同步状态后重试"
+            } else if code == "enoent" || code == "spawn_enoent" {
                 "启动的本地可执行文件不存在（spawn ENOENT）：请确认对应 CLI 已安装且路径正确；源码部署时在仓库根目录重新执行 ./multicc start 自动重建 Rust 前门与原生模块"
             } else {
                 "检查 CLI、Provider 和适配器配置"
@@ -2640,6 +2643,13 @@ pub fn retry_notice(decision: &JsValue) -> JsString {
         ])
     };
     let user_action = js_to_string(&get(&error, "userAction").unwrap_or(JsValue::Undefined));
+    if strict_string(&code, crate::mutagen_runtime::AGY_WORKSPACE_SYNC_ERROR) {
+        return cat(&[
+            jstr("反重力借道工作区同步失败。"),
+            cause_notice,
+            user_action,
+        ]);
+    }
     let category = get(&error, "category").unwrap_or(JsValue::Undefined);
     if strict_string(&Some(category.clone()), "adapter_configuration") {
         return cat(&[
@@ -2768,7 +2778,7 @@ mod tests {
 
     #[test]
     fn tables_match_the_javascript_contract() {
-        assert_eq!(CONFIG_CODES.len(), 14);
+        assert_eq!(CONFIG_CODES.len(), 15);
         assert_eq!(SDK_STARTUP_FAILURE_LABELS.len(), 17);
         assert_eq!(HOST_STOP_LABELS.len(), 9);
         assert_eq!(CATEGORIES.len(), 12);
@@ -2940,6 +2950,30 @@ mod tests {
             text_fallback_category(&js(r#"Antigravity 出错：conversation "[ID]" not found"#)),
             "adapter_configuration"
         );
+    }
+
+    #[test]
+    fn agy_workspace_sync_failure_identifies_the_bridge_in_the_retry_notice() {
+        let raw = js_object(vec![
+            ("message", js("Mutagen 同步根目录不存在")),
+            ("code", js(crate::mutagen_runtime::AGY_WORKSPACE_SYNC_ERROR)),
+        ]);
+        let deps = NormalizeDeps {
+            source: "agy_event".into(),
+            provider: "agy".into(),
+            upstream: JsValue::Null,
+            failure: JsValue::Null,
+            rejection: JsValue::Null,
+            now: 0.0,
+            known: false,
+        };
+        let context = js_object(vec![("phase", js("before_first_token"))]);
+        let decision = decide(&raw, &context, &deps, &no_date, &mut || 0.0);
+        let notice = retry_notice(&decision).to_string_lossy();
+        assert!(notice.starts_with("反重力借道工作区同步失败。"));
+        assert!(notice.contains("Mutagen 同步根目录不存在"));
+        let error = get(&decision, "error").unwrap();
+        assert_eq!(get(&error, "safeToRetry"), Some(JsValue::Bool(false)));
     }
 
     #[test]

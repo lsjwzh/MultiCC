@@ -1317,7 +1317,7 @@
     return false;
   }
 
-  function createSmartSection({ doc, el, option, segment, segButton, show, tt, request, isAlive, onPreference, onEvaluator, onReeval, onPoolMode }) {
+  function createSmartSection({ doc, el, option, segment, segButton, show, tt, request, isAlive, onPreference, onEvaluator, onReeval, onPoolMode, onCustomRules }) {
     const smartBox = el(doc, 'div', 'rc-smart-box');
     const prefRow = el(doc, 'div', 'rc-tier-row');
     prefRow.append(el(doc, 'span', null, tt('runConfigSmartPrefLabel', '策略偏好')));
@@ -1338,6 +1338,15 @@
     evalHint.id = 'rc-evaluator-hint';
     evalSelect.setAttribute('aria-describedby', evalHint.id);
     evalRow.append(evalSelect);
+    const rulesBox = el(doc, 'label', 'rc-smart-rules');
+    rulesBox.append(el(doc, 'span', null, tt('runConfigSmartRulesLabel', '自定义选线规则（可选）')));
+    const rulesInput = el(doc, 'textarea', 'rc-smart-rules-input');
+    rulesInput.id = 'rc-smart-rules';
+    rulesInput.rows = 2;
+    rulesInput.maxLength = 1000;
+    rulesInput.placeholder = tt('runConfigSmartRulesPlaceholder', '例如：优先用完中转站的额度，再用官方账号');
+    const rulesHint = el(doc, 'p', 'rc-fine', tt('runConfigSmartRulesHint', '写给 AI 的额外选线要求，最多 1000 字。只在 AI 判断开启时生效；额度耗尽、线路异常等硬性限制不会被它覆盖。'));
+    rulesBox.append(rulesInput, rulesHint);
     const reevalRow = el(doc, 'div', 'rc-tier-row');
     reevalRow.append(el(doc, 'span', null, tt('runConfigSmartReevalLabel', '任务中重评')));
     const reevalSelect = el(doc, 'select', 'rc-select');
@@ -1356,7 +1365,7 @@
     const catalogSyncBtn = el(doc, 'button', 'rc-smart-catalog-sync', tt('runConfigCatalogSync', '同步 GitHub 智能表与规则'));
     catalogSyncBtn.type = 'button';
     catalogBar.append(catalogStatus, catalogSyncBtn);
-    smartBox.append(prefRow, evalRow, evalHint, reevalRow, aiNote, catalogBar);
+    smartBox.append(prefRow, evalRow, evalHint, rulesBox, reevalRow, aiNote, catalogBar);
 
     const poolModeBar = el(doc, 'div', 'rc-smart-pool-mode');
     poolModeBar.append(el(doc, 'span', 'rc-field-label', tt('runConfigSmartPoolModeLabel', '选线方式')));
@@ -1409,6 +1418,7 @@
     prefBalanced.onclick = () => onPreference?.('balanced');
     prefSaver.onclick = () => onPreference?.('quota_saver');
     evalSelect.onchange = () => onEvaluator?.(evalSelect.value);
+    rulesInput.oninput = () => onCustomRules?.(rulesInput.value);
     reevalSelect.onchange = () => onReeval?.(Math.max(0, Number(reevalSelect.value) || 0));
     modeExclude.onclick = () => onPoolMode?.('exclude');
     modeInclude.onclick = () => onPoolMode?.('include');
@@ -1421,7 +1431,7 @@
 
     return {
       smartBox, reevalRow, poolModeBar,
-      sync({ visible, preference, evaluator, reevalIntervalMs, poolMode }) {
+      sync({ visible, preference, evaluator, reevalIntervalMs, poolMode, customRules = '' }) {
         show(smartBox, visible);
         show(poolModeBar, visible);
         if (visible) loadCatalogMeta();
@@ -1429,6 +1439,8 @@
         prefBalanced.setAttribute('aria-checked', String(preference === 'balanced'));
         prefSaver.setAttribute('aria-checked', String(preference === 'quota_saver'));
         evalSelect.value = evaluator;
+        if (rulesInput.value !== customRules) rulesInput.value = customRules;
+        show(rulesBox, evaluator !== 'local');
         reevalSelect.value = String(reevalIntervalMs);
         evalHint.textContent = evalHints[evaluator] || evalHints.aux;
         modeExclude.setAttribute('aria-checked', String(poolMode === 'exclude'));
@@ -1573,11 +1585,20 @@
     return item.official === true || String(item.id || '').trim() === OFFICIAL_GLOBAL_SMART_PRESET_ID;
   }
 
-  function officialPresets(tt) {
+  // The only keys a user may override on the built-in official preset; mirrors
+  // `OFFICIAL_OVERRIDE_KEYS` in native/core/src/run_config_presets.rs. Its
+  // identity and shape always come from the built-in base, so changing the base
+  // still reaches machines that already saved an override.
+  const OFFICIAL_OVERRIDE_KEYS = Object.freeze([
+    'customRules', 'excludedProviders', 'smartPreference', 'evaluator',
+    'allowAutoEffort', 'preferMaxQuota', 'reevalIntervalMs', 'sticky', 'savedAt',
+  ]);
+
+  function officialPresetBase(tt) {
     const label = typeof tt === 'function'
       ? tt('runConfigOfficialGlobalSmart', '全局智能')
       : '全局智能';
-    return [Object.freeze({
+    return {
       id: OFFICIAL_GLOBAL_SMART_PRESET_ID,
       name: label,
       official: true,
@@ -1587,7 +1608,7 @@
       smartPreference: 'balanced',
       evaluator: 'aux',
       poolMode: 'exclude',
-      excludedProviders: Object.freeze([]),
+      excludedProviders: [],
       allowAutoEffort: true,
       preferMaxQuota: true,
       reevalIntervalMs: OFFICIAL_DEFAULT_REEVAL_MS,
@@ -1595,16 +1616,154 @@
       sticky: true,
       recent: false,
       savedAt: 0,
-      candidates: Object.freeze([]),
-    })];
+      candidates: [],
+    };
   }
 
-  function mergeWithOfficialPresets(list, tt) {
-    const builtins = officialPresets(tt);
+  // What the user actually edited, measured against the built-in base. Returns
+  // null when nothing differs, so an untouched official preset is never stored.
+  function officialOverrideOf(entry, tt) {
+    if (!entry || typeof entry !== 'object') return null;
+    const base = officialPresetBase(tt);
+    // 「没设过」和「设成空」是一回事：空串/空数组不算覆盖，否则清空规则会留下一条
+    // 等价于默认值的覆盖层。
+    const blank = value => value === undefined || value === null
+      || (typeof value === 'string' && value.trim() === '')
+      || (Array.isArray(value) && value.length === 0);
+    const out = {};
+    let touched = false;
+    for (const key of OFFICIAL_OVERRIDE_KEYS) {
+      if (entry[key] === undefined) continue;
+      if (blank(entry[key]) && blank(base[key])) continue;
+      if (JSON.stringify(entry[key]) === JSON.stringify(base[key])) continue;
+      out[key] = entry[key];
+      if (key !== 'savedAt') touched = true;
+    }
+    // savedAt alone is not an override: it only timestamps the other fields.
+    return touched ? out : null;
+  }
+
+  function officialPresets(tt, override) {
+    const preset = officialPresetBase(tt);
+    if (override && typeof override === 'object') {
+      for (const key of OFFICIAL_OVERRIDE_KEYS) {
+        if (override[key] !== undefined) preset[key] = override[key];
+      }
+    }
+    return [Object.freeze(preset)];
+  }
+
+  // 官方预设「全局智能」存不进用户预设表（那份只放用户预设），用户对它的改动
+  // 单独缓存在这个键下；服务端 run-config-presets.json 的 officialOverride 才权威。
+  const OFFICIAL_OVERRIDE_KEY = 'multicc.autoProvider.officialOverride.v1';
+
+  function createOfficialOverrideStore({ storage, tt }) {
+    const read = () => {
+      try {
+        const store = storage();
+        if (!store) return null;
+        const raw = JSON.parse(store.getItem(OFFICIAL_OVERRIDE_KEY) || 'null');
+        return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
+      } catch (_) { return null; }
+    };
+    const write = (value) => {
+      try {
+        const store = storage();
+        if (!store) return false;
+        if (value) store.setItem(OFFICIAL_OVERRIDE_KEY, JSON.stringify(value));
+        else store.removeItem(OFFICIAL_OVERRIDE_KEY);
+        return true;
+      } catch (_) { return false; }
+    };
+    // 发给服务端的预设表：用户预设 + 官方条目。官方条目只有在本机确实改过时才带
+    // 上 —— 服务端把「body 里没有官方条目」理解为「别动已存的覆盖层」，这样旧客
+    // 户端（以及还不认识这个键的 App）整表 PUT 时不会抹掉用户的全局规则。
+    const payload = (userPresets) => {
+      const override = read();
+      const list = Array.isArray(userPresets) ? userPresets : [];
+      return override ? [{ ...officialPresets(tt, override)[0] }, ...list] : list;
+    };
+    // 把草稿里属于官方预设的那几项折成覆盖层。全部回到内置默认时给一条只有
+    // savedAt 的条目 —— 服务端据此清空覆盖层（「没有官方条目」另有含义：别动）。
+    const draftOverride = (draft) => {
+      const savedAt = Date.now();
+      return officialOverrideOf({ ...officialPresets(tt)[0], ...draft, savedAt }, tt) || { savedAt };
+    };
+    return { read, write, payload, draftOverride };
+  }
+
+  function mergeWithOfficialPresets(list, tt, override) {
+    const builtins = officialPresets(tt, override);
     const ids = new Set(builtins.map(item => item.id));
     const user = (Array.isArray(list) ? list : [])
       .filter(item => item && !isOfficialPreset(item) && !ids.has(String(item.id || '').trim()));
     return [...builtins, ...user];
+  }
+
+  // 「这份池子出自哪份预设」的判定与出处。纯函数，run-config.js 只做转发。
+  function createPresetMatcher({ clean }) {
+    const rows = list => poolRows(list, clean);
+    // 认出一份预设：presetId 最可靠（预设后来改名或加减线路也还指着它）；老记录
+    // 退回池子指纹；再退一步，池子是某份预设删过线路后的样子 —— 只有唯一命中才算，
+    // 两份预设都包含它就宁可不说名字。
+    function matchPreset(selection, presets) {
+      const named = (Array.isArray(presets) ? presets : [])
+        .filter(item => item && !item.recent && clean(item.name) && Array.isArray(item.candidates));
+      if (!named.length) return null;
+      const presetId = clean(selection && selection.presetId);
+      if (presetId) {
+        const byId = named.find(item => clean(item.id) === presetId);
+        if (byId) return byId;
+      }
+      const pool = rows(selection && selection.candidates);
+      if (!pool.length) return null;
+      const exact = named.find(item => samePool(rows(item.candidates), pool));
+      if (exact) return exact;
+      const contains = named.filter(item => poolIsSubset(pool, rows(item.candidates)));
+      return contains.length === 1 ? contains[0] : null;
+    }
+    // 保存时把出处写进 providerSelection：用户明确套用过的优先，否则由 matchPreset
+    // 按池子认；都不中就不写，免得给手搭的池子凭空安一个名字。
+    function presetProvenance(selection, presets, activeId) {
+      const list = Array.isArray(presets) ? presets : [];
+      const applied = list.find(item => item && !item.recent && clean(item.name) && clean(item.id) === clean(activeId));
+      if (applied) return clean(applied.id);
+      const hit = matchPreset(selection, list);
+      return hit ? clean(hit.id) : '';
+    }
+    return { matchPreset, presetProvenance };
+  }
+
+  // 首次引导只记「看过了」这一个事实；存储被禁（Safari 私密窗口等）时读不到
+  // 就当作没看过，写失败也不抛 —— 引导只是提示，不能拦住对话框。
+  function createGuideFlags(key) {
+    const seen = (storage) => {
+      try {
+        if (!storage || typeof storage.getItem !== 'function') return false;
+        return !!storage.getItem(key);
+      } catch (_) { return false; }
+    };
+    const mark = (storage) => {
+      try {
+        if (!storage || typeof storage.setItem !== 'function') return false;
+        storage.setItem(key, '1');
+        return true;
+      } catch (_) { return false; }
+    };
+    return { seen, mark };
+  }
+
+  function routeLabel(pickLabel, count, presetName) {
+    return `⚡ 自动 · ${presetName ? `${presetName} · ` : ''}${pickLabel} · ${count} 条`;
+  }
+
+  // 把 pillModel 的结果拼成一行文字（含「本轮 …」那段）。
+  function pillText(model) {
+    if (!model) return '';
+    const head = model.tone === 'auto'
+      ? [model.text, model.turn ? `本轮 ${model.turn}` : ''].filter(Boolean).join(' ｜')
+      : model.text;
+    return head;
   }
 
   function renderPresetBar({ doc, el, option, show, tt, presets, activePresetId, presetSelect, presetDelete, presetChips, missingCount, missingSuffix, onApply, onDelete }) {
@@ -1652,5 +1811,5 @@
     return resolvedActiveId;
   }
 
-  return Object.freeze({ BORROWED_ONLY_CLIS, OFFICIAL_GLOBAL_SMART_PRESET_ID, collectPrimarySmartLines, createJevPanel, createAccountSection, createCatalogLoader, createModelCatalogSync, createModelPicker, createPoolList, createSmartExcludeList, createSmartSection, createSubagentSummaries, effortChoiceLabel, isOfficialPreset, isOriginalProviderForCli, mergeWithOfficialPresets, officialPresets, poolRows, reasoningValues, renderPresetBar, samePool, poolIsSubset, reasoningPreferences, renderEffortPicker, syncOptions });
+  return Object.freeze({ BORROWED_ONLY_CLIS, OFFICIAL_GLOBAL_SMART_PRESET_ID, collectPrimarySmartLines, createJevPanel, createAccountSection, createCatalogLoader, createGuideFlags, createModelCatalogSync, createOfficialOverrideStore, createPresetMatcher, createModelPicker, createPoolList, createSmartExcludeList, createSmartSection, createSubagentSummaries, effortChoiceLabel, isOfficialPreset, isOriginalProviderForCli, mergeWithOfficialPresets, officialOverrideOf, officialPresets, poolRows, pillText, routeLabel, reasoningValues, renderPresetBar, samePool, poolIsSubset, reasoningPreferences, renderEffortPicker, syncOptions });
 });

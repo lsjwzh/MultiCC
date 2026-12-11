@@ -1750,6 +1750,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "multicc-cli-relay"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "futures-util",
+ "getrandom 0.3.4",
+ "multicc-cli-bridges",
+ "multicc-core",
+ "multicc-cpr",
+ "multicc-relay-transport",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-tungstenite",
+ "url",
+]
+
+[[package]]
+name = "multicc-cli-runner"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "libc",
+ "multicc-cli-bridges",
+ "multicc-cli-relay",
+ "multicc-core",
+ "multicc-relay-transport",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
 name = "multicc-core"
 version = "0.1.0"
 dependencies = [
@@ -1833,12 +1871,14 @@ dependencies = [
  "if-addrs",
  "libc",
  "multicc-cli-bridges",
+ "multicc-cli-relay",
+ "multicc-cli-runner",
  "multicc-core",
  "multicc-cpr",
  "multicc-mbrowser",
  "multicc-relay-transport",
+ "multicc-terminal",
  "p256",
- "portable-pty",
  "rand_core 0.6.4",
  "regex",
  "reqwest",
@@ -1921,6 +1961,17 @@ dependencies = [
  "serde_json",
  "tokio",
  "webrtc",
+]
+
+[[package]]
+name = "multicc-terminal"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "libc",
+ "portable-pty",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

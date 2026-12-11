@@ -5,7 +5,7 @@ use crate::{
 };
 use multicc_core::{
     docs_memory_routes::{find_blocking_service, WorktreeServiceBlocker, WORKTREE_SUBDIR},
-    js, orchestration_store, service_routes,
+    js, mutagen_runtime, orchestration_store, service_routes,
     task_store::TaskStore,
 };
 use serde_json::{json, Value};
@@ -374,28 +374,57 @@ async fn maintain_paused(app: &App, record: Value, operation: Operation) -> Resu
     let (pause, _) = lifecycle::pause_and_wait(app, session, policy)
         .await
         .map_err(pause_failure)?;
-    if matches!(operation, Operation::Hibernate) {
+    let mutagen_lock = if matches!(operation, Operation::Hibernate) {
         idle(app, session).await?;
-        if record["workspaceState"] != "hibernating" {
-            if let Some(blocker) = active_worktree_service(app, &path).await {
-                eprintln!(
-                    "[multicc/hibernation] skipping worktree {} (occupied by active service {} '{}' [{}])",
-                    path.display(),
-                    blocker.id,
-                    blocker.title,
-                    blocker.reason
-                );
-                return Err(Failure::new(
-                    409,
-                    "workspace_service_active",
-                    format!(
-                        "工作区正被运行中的服务「{}」占用，已跳过休眠",
-                        blocker.title
-                    ),
-                ));
-            }
+        let lock =
+            mutagen_runtime::lock_sync_worktree(Some(&app.home_dir), &path, Duration::from_secs(1))
+                .await
+                .map_err(|error| {
+                    let message = format!("无法获取工作区的 Mutagen 同步锁，已跳过休眠：{error}");
+                    eprintln!(
+                        "[multicc/hibernation] skipping worktree {} ({message})",
+                        path.display()
+                    );
+                    Failure::new(409, "workspace_mutagen_lock_unavailable", message)
+                })?;
+        Some(lock)
+    } else {
+        None
+    };
+    let mutagen_blocker = if mutagen_lock.is_some() && record["workspaceState"] != "hibernating" {
+        if let Some(blocker) = active_worktree_service(app, &path).await {
+            eprintln!(
+                "[multicc/hibernation] skipping worktree {} (occupied by active service {} '{}' [{}])",
+                path.display(),
+                blocker.id,
+                blocker.title,
+                blocker.reason
+            );
+            return Err(Failure::new(
+                409,
+                "workspace_service_active",
+                format!(
+                    "工作区正被运行中的服务「{}」占用，已跳过休眠",
+                    blocker.title
+                ),
+            ));
         }
-    }
+        match mutagen_runtime::worktree_has_sync_session(Some(&app.home_dir), &path).await {
+            Ok(false) => None,
+            Ok(true) => Some(Failure::new(
+                409,
+                "workspace_mutagen_linked",
+                "工作区仍关联 Mutagen 同步会话，已跳过休眠",
+            )),
+            Err(error) => Some(Failure::new(
+                409,
+                "workspace_mutagen_status_unavailable",
+                format!("无法确认工作区的 Mutagen 同步状态，已跳过休眠：{error}"),
+            )),
+        }
+    } else {
+        None
+    };
     let root = app.data_root.clone();
     let prior = record.clone();
     let base = dir.base_branch.clone();
@@ -404,6 +433,18 @@ async fn maintain_paused(app: &App, record: Value, operation: Operation) -> Resu
         creation::transaction(&mut store, |store| {
             let session = text(&prior["id"]);
             let current = creation::get(store, SESSION_FENCE, session)?;
+            // The durable fence may already exist when the session still reports awake.
+            // Finish an existing transition through the normal recovery path.
+            if current.is_null() {
+                if let Some(blocker) = mutagen_blocker {
+                    eprintln!(
+                        "[multicc/hibernation] skipping worktree {} ({})",
+                        text(&prior["worktreePath"]),
+                        blocker.message
+                    );
+                    return Err(blocker);
+                }
+            }
             if !current.is_null() && current["airWorkspacePhase"] != operation.transition() {
                 return Err(busy());
             }
@@ -473,6 +514,7 @@ async fn maintain_paused(app: &App, record: Value, operation: Operation) -> Resu
             json!({"worktreePath":worktree,"head":head})
         }
     };
+    drop(mutagen_lock);
     let (state, residency) = operation.completed();
     let expected = record.clone();
     let saved = result.clone();

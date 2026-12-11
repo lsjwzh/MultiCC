@@ -68,19 +68,7 @@ fn api_key(v: Option<&Value>) -> Result<String, Reply> {
 
 /// Native CLI spawn callers may resolve the selected key from the same
 /// credential file as the account-management API. Never use this in a DTO.
-pub async fn read_cli_key(home: &Path, cli: &str, id: &str) -> Result<Option<String>, String> {
-    if !matches!(cli, "commandcode" | "opencode") || !multicc_core::official_accounts::valid_id(id)
-    {
-        return Ok(None);
-    }
-    let lane = official_root(home).join("cli-keys").join(cli);
-    let file = account_file(&lane, id);
-    blocking(move || {
-        let value = data(&file).unwrap_or_default();
-        Ok(api_key(value.get("apiKey").filter(|v| v.is_string())).ok())
-    })
-    .await
-}
+pub use multicc_cli_runner::read_cli_key;
 
 pub(super) async fn handle(
     app: &Arc<App>,

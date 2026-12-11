@@ -17,6 +17,9 @@ use std::sync::{Arc, LazyLock, RwLock};
 pub const MAX_BYTES: usize = 512 * 1024;
 pub const SCHEMA_VERSION: u32 = 1;
 const TIER_SUFFIXES: [&str; 6] = ["-ultra", "-xhigh", "-max", "-high", "-medium", "-low"];
+/// `TIER_SUFFIXES` without the dash, in the same order: the effort-level names
+/// the effort tables are keyed by.
+const TIER_LEVELS: [&str; 6] = ["ultra", "xhigh", "max", "high", "medium", "low"];
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -40,6 +43,14 @@ pub struct ModelAlias {
 pub struct ModelProfile {
     #[serde(default)]
     pub family: String,
+    /// Models that are the *same tier* and differ only by generation, e.g.
+    /// `claude-opus-5-5` and `claude-opus-4-6` both carry `claude-opus`.
+    /// Within one group the newest generation (highest `baseScore`) is the
+    /// default pick; older ones stay selectable as a fallback. Leave unset
+    /// when members would be different tiers (`gpt-5.4-pro` vs `gpt-5.4`) —
+    /// grouping those would wrongly retire a whole tier.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tier_group: String,
     pub base_score: f64,
     #[serde(default)]
     pub domains: BTreeMap<String, f64>,
@@ -439,6 +450,7 @@ pub fn resolve_model(model_id: &str) -> ResolvedModel {
         match_kind: "unknown",
         profile: ModelProfile {
             family: String::new(),
+            tier_group: String::new(),
             base_score: active.catalog.defaults.unknown_model_score,
             domains: BTreeMap::new(),
             effort_delta: BTreeMap::new(),
@@ -487,6 +499,48 @@ pub fn effort_cost_multiplier(model_id: &str, effort: Option<&str>) -> f64 {
         .or_else(|| active.catalog.defaults.effort_cost_multiplier.get(&level))
         .copied()
         .unwrap_or(1.0)
+}
+
+/// `(tier group, is the newest generation in it)` for a model, or `None` when
+/// the model carries no tier group (then nothing is superseded).
+///
+/// "Newest" is the highest `baseScore` in the group, so a table that scores a
+/// new generation at or above the one it replaces needs no extra bookkeeping.
+pub fn tier_standing(model_id: &str) -> Option<(String, bool)> {
+    let resolved = resolve_model(model_id);
+    let group = resolved.profile.tier_group.trim().to_ascii_lowercase();
+    if group.is_empty() {
+        return None;
+    }
+    let active = ACTIVE.read().unwrap().clone();
+    let best = active
+        .catalog
+        .models
+        .values()
+        .filter(|profile| profile.tier_group.trim().eq_ignore_ascii_case(&group))
+        .map(|profile| profile.base_score)
+        .fold(f64::NEG_INFINITY, f64::max);
+    // Ties count as newest: a group whose members score identically has no
+    // older generation to retire.
+    Some((group, resolved.profile.base_score >= best))
+}
+
+/// The reasoning level a model id carries in its own name, when the id is just
+/// `<base model>-<level>`: agy lists one concrete model per rung
+/// ("gemini-4-neon-high") and takes no separate effort. `None` for ids without a
+/// rung — and for anything else the normalizer may have stripped (vendor prefix,
+/// date suffix), so `qwen3.7-max`-style names of other vendors are untouched
+/// because callers only ask for the agy lane.
+pub fn embedded_effort(model_id: &str) -> Option<&'static str> {
+    let raw = model_id.trim().to_ascii_lowercase();
+    let base = normalize_model_id(&raw);
+    if raw == base {
+        return None;
+    }
+    TIER_SUFFIXES
+        .iter()
+        .position(|suffix| raw.strip_suffix(suffix) == Some(base.as_str()))
+        .map(|at| TIER_LEVELS[at])
 }
 
 pub fn supports_capability(model_id: &str, capability: &str) -> Option<bool> {
@@ -543,6 +597,132 @@ mod tests {
     }
 
     #[test]
+    fn tier_groups_mark_generations_and_the_bare_tier_aliases_point_at_the_newest() {
+        for (old_id, new_id) in [
+            ("claude-opus-4-6", "claude-opus-5-5"),
+            ("claude-sonnet-4-6", "claude-sonnet-5-5"),
+            ("claude-haiku-4-5", "claude-haiku-5-5"),
+            ("gpt-5.2-codex", "gpt-5.3-codex"),
+        ] {
+            let (old_group, old_is_newest) = tier_standing(old_id).expect("grouped");
+            let (new_group, new_is_newest) = tier_standing(new_id).expect("grouped");
+            assert_eq!(old_group, new_group);
+            assert!(!old_is_newest, "{old_id}");
+            assert!(new_is_newest, "{new_id}");
+        }
+        // The bare tier names a user types resolve to the newest generation.
+        for (bare, newest) in [
+            ("opus", "claude-opus-5-5"),
+            ("sonnet", "claude-sonnet-5-5"),
+            ("haiku", "claude-haiku-5-5"),
+        ] {
+            assert_eq!(
+                resolve_model(bare).matched_key.as_deref(),
+                Some(newest),
+                "{bare}"
+            );
+        }
+        // Unknown models and tiers that are not generations carry no group.
+        assert!(tier_standing("some-unknown-model").is_none());
+
+        // OpenAI names its tiers astra / sol / terra / luna; each has several
+        // generations and only the newest one is "current".
+        for (tier, newest, older) in [
+            ("gpt-astra", "gpt-6.3-astra", vec!["gpt-6.2-astra", "gpt-6-astra", "gpt-5.5-pro", "gpt-5.4-pro"]),
+            ("gpt-sol", "gpt-6.2-sol", vec!["gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol", "gpt-5.5", "gpt-5.4"]),
+            ("gpt-terra", "gpt-6.1-terra", vec!["gpt-5.6-terra"]),
+            ("gpt-luna", "gpt-6-luna", vec!["gpt-5.6-luna"]),
+            ("claude-opus", "claude-opus-5-5", vec!["claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6"]),
+            ("claude-sonnet", "claude-sonnet-5-5", vec!["claude-sonnet-5", "claude-sonnet-4-6"]),
+            ("claude-fable", "claude-fable-5-2", vec!["claude-fable-5-1", "claude-fable-5"]),
+            ("claude-mythos", "claude-mythos-5-2", vec!["claude-mythos-5-1", "claude-mythos-5"]),
+            ("grok", "grok-4.7", vec!["grok-4.6", "grok-4"]),
+            ("minimax", "minimax-m4", vec!["minimax-m3"]),
+        ] {
+            assert_eq!(tier_standing(newest), Some((tier.to_string(), true)), "{newest}");
+            for id in older {
+                assert_eq!(tier_standing(id), Some((tier.to_string(), false)), "{id}");
+            }
+        }
+
+        // `claude-opus-5` and `claude-sonnet-5` are their own, older models: the
+        // generic tier pattern must no longer fold them onto the .5 release.
+        for (raw, expected) in [
+            ("claude-opus-5", "claude-opus-5"),
+            ("claude-opus-5-fast", "claude-opus-5"),
+            ("claude-opus-5.5", "claude-opus-5-5"),
+            ("claude-opus-5-5-fast", "claude-opus-5-5"),
+            ("claude-opus-4.7", "claude-opus-4-7"),
+            ("claude-opus-4-8-fast", "claude-opus-4-8"),
+            ("claude-sonnet-5", "claude-sonnet-5"),
+            ("claude-sonnet-5.5", "claude-sonnet-5-5"),
+            ("claude-fable-5.2", "claude-fable-5-2"),
+            ("claude-fable-latest", "claude-fable-5-2"),
+        ] {
+            assert_eq!(resolve_model(raw).matched_key.as_deref(), Some(expected), "{raw}");
+        }
+        // Vendor prefixes, relay spellings and the -fast / -pro variants.
+        for (raw, expected) in [
+            ("openai/gpt-6.1-sol", "gpt-6.1-sol"),
+            ("gpt-6-1-sol", "gpt-6.1-sol"),
+            ("gpt-6.1-sol-pro", "gpt-6.1-sol"),
+            ("gpt-6.2-sol-fast", "gpt-6.2-sol"),
+            ("gpt-6-2-astra", "gpt-6.2-astra"),
+            ("gpt-5-6-luna", "gpt-5.6-luna"),
+            ("gpt-6-1-terra", "gpt-6.1-terra"),
+            ("MiniMax-M4", "minimax-m4"),
+            ("minimax/MiniMax-M4", "minimax-m4"),
+            ("x-ai/grok-4.7", "grok-4.7"),
+        ] {
+            assert_eq!(resolve_model(raw).matched_key.as_deref(), Some(expected), "{raw}");
+        }
+        // The cheaper Grok line is a tier of its own: it must not be retired as an
+        // "older generation" of the frontier one.
+        assert!(tier_standing("grok-4.5").is_none());
+        assert!(tier_standing("grok-4.3").is_none());
+    }
+
+    #[test]
+    fn embedded_effort_reads_the_rung_off_a_model_id() {
+        for (raw, expected) in [
+            ("gemini-4-neon-high", Some("high")),
+            ("GEMINI-4-NEON-XHIGH", Some("xhigh")),
+            ("claude-opus-5-5-low", Some("low")),
+            ("gemini-4-neon-max", Some("max")),
+            ("gemini-4-neon", None),
+            ("", None),
+            // A vendor prefix was stripped too: the id is not `<base>-<level>`.
+            ("openai/gemini-4-neon-high", None),
+        ] {
+            assert_eq!(embedded_effort(raw), expected, "{raw}");
+        }
+    }
+
+    /// Every model the official Codex catalog lists (cli 0.177, 2026-12) must be
+    /// a known model: an unknown one scores as a mid-tier generic and loses to
+    /// whichever older model happens to be in the table.
+    #[test]
+    fn every_listed_codex_model_is_known_to_the_catalog() {
+        for slug in [
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-terra",
+            "gpt-6.1-sol",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-5.6-luna",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+        ] {
+            let resolved = resolve_model(slug);
+            assert_eq!(resolved.match_kind, "exact", "{slug}");
+            assert_eq!(resolved.matched_key.as_deref(), Some(slug));
+        }
+    }
+
+    #[test]
     fn effort_adjusts_effective_score_and_cost_multiplier() {
         let low = effective_score("claude-opus-4-6", Some("low"), Some("coding"));
         let med = effective_score("claude-opus-4-6", Some("medium"), Some("coding"));
@@ -572,6 +752,7 @@ mod tests {
             "my-private-coder".to_string(),
             ModelProfile {
                 family: "custom".to_string(),
+                tier_group: String::new(),
                 base_score: 91.5,
                 domains: BTreeMap::new(),
                 effort_delta: BTreeMap::new(),

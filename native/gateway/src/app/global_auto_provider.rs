@@ -26,12 +26,32 @@ const PROVIDERS_FILE: &str = "providers.json";
 const PRESETS_FILE: &str = "run-config-presets.json";
 const LIMITS_FILE: &str = "provider-limit-cache.db";
 
-fn read_config(data_root: &Path) -> GlobalAutoConfig {
+/// The effective global smart policy: `provider-defaults.json` → `globalAuto`
+/// folded with the saved edits on the 「全局智能」 preset. `None` when there is
+/// no usable policy at all (absent or malformed).
+pub fn load_config(data_root: &Path) -> Option<GlobalAutoConfig> {
     let store = ProviderDefaultsStore::open(data_root.join(DEFAULTS_FILE));
     let snap = js::to_serde(&store.snapshot());
-    snap.get("globalAuto")
-        .and_then(|v| global_auto_provider::normalize(v).ok())
-        .unwrap_or_default()
+    global_auto_provider::normalize_with_official_preset(
+        snap.get("globalAuto").unwrap_or(&Value::Null),
+        &super::run_config_presets::load_official_preset(data_root),
+    )
+    .ok()
+}
+
+fn read_config(data_root: &Path) -> GlobalAutoConfig {
+    load_config(data_root).unwrap_or_default()
+}
+
+/// Keys of `globalAuto` that the 「全局智能」 preset now owns. A PUT carries
+/// them into the preset's saved override (the single source of truth) and they
+/// are not kept in `globalAuto` any more, so no stale copy can resurface.
+fn owns(key: &str) -> bool {
+    matches!(
+        key,
+        "excludedProviders" | "customRules" | "smartPreference" | "evaluator" | "allowAutoEffort"
+            | "preferMaxQuota" | "reevalIntervalMs" | "sticky" | "allowCrossTrust"
+    )
 }
 
 fn read_providers(data_root: &Path) -> Vec<Value> {
@@ -118,6 +138,43 @@ pub fn put(data_root: &Path, body: &Value) -> (u16, Value) {
             );
         }
     };
+    // Exactly one 「全局智能」: the smart fields written here land on the preset's
+    // saved override, the same store the run-config dialog writes to. A body
+    // that names none of them leaves that override alone.
+    let source_obj = source.as_object();
+    let carries_smart_fields = source_obj.is_some_and(|object| {
+        object.keys().any(|key| owns(key))
+            || object
+                .get("smart")
+                .and_then(Value::as_object)
+                .is_some_and(|smart| smart.keys().any(|key| owns(key)))
+    });
+    if carries_smart_fields {
+        // Preset-shaped copy of the validated smart fields (the preset keeps
+        // them flat; `globalAuto` nests some under `smart`).
+        let fields = json!({
+            "excludedProviders": normalized.excluded_providers,
+            "customRules": normalized.smart.custom_rules,
+            "smartPreference": normalized.smart.preference,
+            "evaluator": normalized.smart.evaluator,
+            "allowAutoEffort": normalized.smart.allow_auto_effort,
+            "preferMaxQuota": normalized.smart.prefer_max_quota,
+            "reevalIntervalMs": normalized.smart.reeval_interval_ms,
+            "sticky": normalized.smart.sticky,
+            "savedAt": auth_runtime::now_ms(),
+        });
+        if super::run_config_presets::store_official_override(data_root, &fields).is_err()
+        {
+            return (
+                500,
+                json!({
+                    "ok": false,
+                    "error": "全局智能预设保存失败",
+                    "code": "preset_store_write_failed"
+                }),
+            );
+        }
+    }
     let defaults_file = data_root.join(DEFAULTS_FILE);
     let _guard = match multicc_core::provider_store::lock(&defaults_file) {
         Ok(guard) => guard,
@@ -133,7 +190,25 @@ pub fn put(data_root: &Path, body: &Value) -> (u16, Value) {
     if !next.is_object() {
         next = json!({ "claude": null, "codex": null });
     }
-    let serialized = serde_json::to_value(&normalized).unwrap_or(Value::Null);
+    let mut serialized = serde_json::to_value(&normalized).unwrap_or(Value::Null);
+    if let Some(object) = serialized.as_object_mut() {
+        for key in ["excludedProviders", "allowCrossTrust"] {
+            object.remove(key);
+        }
+        if let Some(smart) = object.get_mut("smart").and_then(Value::as_object_mut) {
+            for key in [
+                "customRules",
+                "preference",
+                "evaluator",
+                "allowAutoEffort",
+                "preferMaxQuota",
+                "reevalIntervalMs",
+                "sticky",
+            ] {
+                smart.remove(key);
+            }
+        }
+    }
     if let Some(obj) = next.as_object_mut() {
         obj.insert("globalAuto".to_string(), serialized);
     }
@@ -319,6 +394,7 @@ pub async fn preview_async(data_root: &Path, home_dir: &Path, body: &Value) -> (
         route_health_notes: health_notes,
         candidate_catalog,
         preference: Some(preference),
+        custom_rules: smart_routing::clean_custom_rules(&config.smart.custom_rules),
         ..Default::default()
     };
     let external = super::smart_eval::evaluate_for_smart(

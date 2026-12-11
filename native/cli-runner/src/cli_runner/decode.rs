@@ -3,13 +3,14 @@
 //! and `chat_turn_host::Outcome` frames consumed by `ws_chat_native`.
 use super::super::codex::Event;
 use multicc_core::{
-    agy_stream::AgyStreamDecoder, chat_turn_host::Outcome, zcode_app_server::is_zcode_session_id,
+    agy_stream::AgyStreamDecoder, chat_turn_host::Outcome,
+    mutagen_runtime::AGY_WORKSPACE_SYNC_ERROR, zcode_app_server::is_zcode_session_id,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Protocol {
+pub enum Protocol {
     Agy,
     Acp,
     Zcode,
@@ -22,7 +23,7 @@ pub(super) enum Protocol {
 }
 
 impl Protocol {
-    pub(super) fn of(cli: &str) -> Option<Self> {
+    pub fn of(cli: &str) -> Option<Self> {
         match multicc_core::cli_capability::name_of(cli).as_str() {
             "agy" => Some(Self::Agy),
             "opencode" | "grok" => Some(Self::Acp),
@@ -38,7 +39,7 @@ impl Protocol {
     }
 }
 
-pub(super) struct Decoder {
+pub struct Decoder {
     protocol: Protocol,
     cli: String,
     agy: AgyStreamDecoder,
@@ -54,7 +55,7 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
-    pub(super) fn new(cli: &str, protocol: Protocol) -> Self {
+    pub fn new(cli: &str, protocol: Protocol) -> Self {
         Self {
             protocol,
             cli: cli.to_owned(),
@@ -71,15 +72,15 @@ impl Decoder {
         }
     }
 
-    pub(super) fn seen_session_id(&self) -> Option<&str> {
+    pub fn seen_session_id(&self) -> Option<&str> {
         self.seen_session_id.as_deref()
     }
 
-    pub(super) fn has_last_error(&self) -> bool {
+    pub fn has_last_error(&self) -> bool {
         self.last_error.is_some()
     }
 
-    pub(super) fn decode_frame(&mut self, frame: Value) -> Result<Vec<Event>, Outcome> {
+    pub fn decode_frame(&mut self, frame: Value) -> Result<Vec<Event>, Outcome> {
         match self.protocol {
             Protocol::Agy => self.decode_agy(frame),
             Protocol::Acp => self.decode_acp(frame),
@@ -92,7 +93,7 @@ impl Decoder {
         }
     }
 
-    pub(super) fn finish_on_eof(&mut self, exit_code: Option<i32>, diagnostic: &str) -> Outcome {
+    pub fn finish_on_eof(&mut self, exit_code: Option<i32>, diagnostic: &str) -> Outcome {
         if let Some(error) = self.last_error.take() {
             return Outcome::Failed(error);
         }
@@ -222,6 +223,16 @@ impl Decoder {
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or("CLI turn failed")
                         .to_owned();
+                    if self.protocol == Protocol::Agy
+                        && item["error"]["code"] == AGY_WORKSPACE_SYNC_ERROR
+                    {
+                        return Err(Outcome::Result(json!({
+                            "type": "result",
+                            "subtype": AGY_WORKSPACE_SYNC_ERROR,
+                            "is_error": true,
+                            "errors": [message]
+                        })));
+                    }
                     self.last_error = Some(message.clone());
                     return Err(Outcome::Failed(message));
                 }

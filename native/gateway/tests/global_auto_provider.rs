@@ -100,6 +100,82 @@ fn persists_global_auto_preserving_legacy_defaults_and_previews_smart_choice() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// One 「全局智能」 for every caller: rules saved through this API land on the
+/// official run-config preset, and whatever that preset carries is what the
+/// turn-time policy resolves with.
+#[test]
+fn global_smart_rules_are_stored_on_the_official_preset_and_read_back_from_it() {
+    let root =
+        std::env::temp_dir().join(format!("multicc-global-smart-one-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("providers.json"),
+        serde_json::to_string_pretty(&json!([
+            { "id": "off", "name": "官方", "appType": "claude", "isOfficial": true },
+            { "id": "relay-a", "name": "中转 A", "appType": "claude", "isOfficial": false },
+            { "id": "relay-b", "name": "中转 B", "appType": "claude", "isOfficial": false }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (status, saved) = global_auto_provider::put(
+        &root,
+        &json!({ "config": {
+            "enabled": true, "strategy": "smart", "scope": "all_available",
+            "excludedProviders": ["relay-a"],
+            "smart": { "customRules": "优先用完中转站的额度" }
+        }}),
+    );
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["config"]["smart"]["customRules"], "优先用完中转站的额度");
+
+    // Stored on the official preset, not as a second copy under globalAuto.
+    let store: Value =
+        serde_json::to_value(multicc_gateway::app::run_config_presets::load_official_preset(&root))
+            .unwrap();
+    assert_eq!(store["id"], "official:global-smart");
+    assert_eq!(store["customRules"], "优先用完中转站的额度");
+    assert_eq!(store["excludedProviders"], json!(["relay-a"]));
+    let on_disk: Value =
+        serde_json::from_slice(&fs::read(root.join("provider-defaults.json")).unwrap()).unwrap();
+    assert!(on_disk["globalAuto"].get("excludedProviders").is_none(), "{on_disk}");
+    assert!(on_disk["globalAuto"]["smart"].get("customRules").is_none());
+    // ...and every reader resolves the policy with them folded back in.
+    let config = global_auto_provider::load_config(&root).unwrap();
+    assert_eq!(config.smart.custom_rules, "优先用完中转站的额度");
+    assert_eq!(config.excluded_providers, vec!["relay-a".to_string()]);
+    assert!(config.allow_cross_trust);
+
+    // A rule saved from the run-config dialog is honoured here too.
+    multicc_gateway::app::run_config_presets::store_official_override(
+        &root,
+        &json!({ "customRules": "界面里写的规则", "excludedProviders": [] }),
+    )
+    .unwrap();
+    let config = global_auto_provider::load_config(&root).unwrap();
+    assert_eq!(config.smart.custom_rules, "界面里写的规则");
+    assert!(config.excluded_providers.is_empty());
+    // An over-long rule is refused up front and never displaces a stored one.
+    let (status, _) = global_auto_provider::put(
+        &root,
+        &json!({ "config": { "enabled": true, "smart": { "customRules": "字".repeat(1001) } } }),
+    );
+    assert_eq!(status, 400);
+    assert_eq!(
+        global_auto_provider::load_config(&root).unwrap().smart.custom_rules,
+        "界面里写的规则"
+    );
+
+    // Lines are lines: official and relay providers share the pool.
+    let (status, preview) = global_auto_provider::get(&root);
+    assert_eq!(status, 200);
+    assert_eq!(preview["effectiveCandidates"], 3);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[tokio::test]
 async fn aux_semantic_evaluator_leads_by_default_and_falls_back_to_local_rules() {
     use axum::{http::StatusCode, routing::post, Router};

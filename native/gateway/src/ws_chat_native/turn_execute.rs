@@ -820,7 +820,7 @@ pub(super) async fn run_turn(
     };
 
     let usage_durable = matches!(&result.outcome, chat_turn_host::Outcome::Result(event) if event["usage"].is_object());
-    let (phase, awaiting, text, unattended) =
+    let (phase, awaiting, text, unattended, failure) =
         finish(app, id, session, &turn_id, result.outcome).await;
     let finalized = !session
         .lock()
@@ -848,6 +848,7 @@ pub(super) async fn run_turn(
         parked: finalized && parked,
         usage_durable: usage_durable && phase == "succeeded",
         unattended,
+        failure,
     };
     if end.parked {
         if let Some(resident) = session.lock().await.resident_claude.as_mut() {
@@ -1180,6 +1181,7 @@ async fn park_or_verify_writer_stop(
                 parked: false,
                 usage_durable: false,
                 unattended: None,
+                failure: None,
             }));
         }
     }
