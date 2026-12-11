@@ -32,6 +32,7 @@ hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "client-legacy"] }
 multicc-cli-bridges = { path = "../cli-bridges" }
 multicc-cli-relay = { path = "../cli-relay" }
+multicc-cli-runner = { path = "../cli-runner" }
 multicc-core = { path = "../core" }
 multicc-cpr = { path = "../cpr" }
 multicc-mbrowser = { path = "../mbrowser" }

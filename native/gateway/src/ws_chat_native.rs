@@ -5,8 +5,6 @@ mod air;
 mod auth;
 mod claude_resident;
 mod cli_handoff;
-mod cli_runner;
-mod codex;
 pub(crate) use cli_handoff::switch_cli;
 pub(crate) mod first_tasks;
 pub(crate) mod frames;
@@ -16,7 +14,6 @@ mod launch;
 #[path = "app/session_routes/native_state.rs"]
 pub(crate) mod lifecycle;
 pub(crate) mod orchestration;
-mod prompt_assembly;
 pub(crate) mod provider;
 mod question;
 pub(crate) mod question_delivery;
@@ -29,7 +26,9 @@ mod turn_execute;
 mod turn_finalization;
 mod turn_prepare;
 mod turn_runtime;
-mod usage;
+
+pub(crate) use multicc_cli_runner::{cli_runner, codex, prompt_assembly, usage};
+use store::HISTORY_PAGE;
 
 pub use auth::ConnectionRequest;
 pub(crate) use im::{im_admit, im_record, im_wait};
@@ -79,7 +78,6 @@ const CLOSE_GRACE: Duration = Duration::from_secs(30);
 const QUEUE_CAPACITY: usize = 512;
 const QUEUE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
-const HISTORY_PAGE: usize = 5;
 
 type SessionCell = Arc<OnceCell<Arc<Mutex<Session>>>>;
 

@@ -1,6 +1,6 @@
 [workspace]
-members = ["core", "cli-bridges", "relay-transport", "cli-relay", "cpr", "remote", "cdpd", "desktop-agent", "mbrowser", "gateway", "writer-launcher"]
-default-members = ["core", "cli-bridges", "relay-transport", "cli-relay", "cpr", "remote", "cdpd", "desktop-agent", "mbrowser", "gateway", "writer-launcher"]
+members = ["core", "cli-bridges", "relay-transport", "cli-relay", "cli-runner", "cpr", "remote", "cdpd", "desktop-agent", "mbrowser", "gateway", "writer-launcher"]
+default-members = ["core", "cli-bridges", "relay-transport", "cli-relay", "cli-runner", "cpr", "remote", "cdpd", "desktop-agent", "mbrowser", "gateway", "writer-launcher"]
 resolver = "2"
 
 # Optimize CPU-bound crypto, TLS certificate parsing, and compression crates in

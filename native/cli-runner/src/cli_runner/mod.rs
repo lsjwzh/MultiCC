@@ -8,8 +8,8 @@
 //! mode), with full writer-group fencing, cancellation, account isolation, and
 //! vendor provider routing.
 mod decode;
-pub(crate) mod env;
-pub(crate) mod opencode_log;
+pub mod env;
+pub mod opencode_log;
 
 use self::{
     decode::{Decoder, Protocol},
@@ -185,7 +185,7 @@ fn agy_has_recent_brain_activity(
     false
 }
 
-pub(super) struct Launch {
+pub struct Launch {
     pub cli: String,
     pub cwd: PathBuf,
     pub home: PathBuf,
@@ -204,7 +204,7 @@ pub(super) struct Launch {
 
 /// Whether a non-Claude `cli_runner` CLI accepts `--append-system-prompt`
 /// natively rather than prepending `[Role prompt]` to the first-turn user message.
-pub(super) fn uses_append_system_prompt_cli(cli: &str) -> bool {
+pub fn uses_append_system_prompt_cli(cli: &str) -> bool {
     matches!(cli, "qoder" | "codebuddy" | "pi")
 }
 
@@ -603,7 +603,7 @@ async fn stop(child: &mut Child) -> bool {
     stopped && multicc_core::writer_group::stop_owned(pid).await
 }
 
-pub(super) async fn run_owned<F, Fut, Started, StartFuture>(
+pub async fn run_owned<F, Fut, Started, StartFuture>(
     launch: Launch,
     prompt: &str,
     mut cancel: oneshot::Receiver<()>,

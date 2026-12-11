@@ -25,21 +25,21 @@ use std::{
     time::Duration,
 };
 
-pub(super) const DEFAULT_MIN_SILENCE_MS: u64 = 10_000;
-pub(super) const DEFAULT_POLL_MS: u64 = 5_000;
-pub(super) const TAIL_BYTES: usize = 512 * 1024;
+pub const DEFAULT_MIN_SILENCE_MS: u64 = 10_000;
+pub const DEFAULT_POLL_MS: u64 = 5_000;
+pub const TAIL_BYTES: usize = 512 * 1024;
 const CLOCK_SKEW_MS: f64 = 5_000.0;
 const DIR_MATCH_PRE_MS: f64 = 10_000.0;
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct CorrelatedError {
+pub struct CorrelatedError {
     pub timestamp_ms: f64,
     pub text: String,
     pub run: String,
     pub session_id: String,
 }
 
-pub(super) fn min_silence() -> Duration {
+pub fn min_silence() -> Duration {
     let ms = std::env::var("MULTICC_OPENCODE_LOG_MIN_SILENCE_MS")
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
@@ -47,7 +47,7 @@ pub(super) fn min_silence() -> Duration {
     Duration::from_millis(ms)
 }
 
-pub(super) fn poll_interval() -> Duration {
+pub fn poll_interval() -> Duration {
     let ms = std::env::var("MULTICC_OPENCODE_LOG_POLL_MS")
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
@@ -56,7 +56,7 @@ pub(super) fn poll_interval() -> Duration {
     Duration::from_millis(ms)
 }
 
-pub(super) fn resolve_log_path(
+pub fn resolve_log_path(
     account: &PreparedAccount,
     vendor_env: &[(String, String)],
     launch_home: &Path,
@@ -88,7 +88,7 @@ pub(super) fn resolve_log_path(
         .join("opencode.log")
 }
 
-pub(super) fn read_tail(path: &Path, max_bytes: usize) -> Option<String> {
+pub fn read_tail(path: &Path, max_bytes: usize) -> Option<String> {
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     if len == 0 {
@@ -117,7 +117,7 @@ pub(super) fn read_tail(path: &Path, max_bytes: usize) -> Option<String> {
     }
 }
 
-pub(super) fn check_correlated_error(
+pub fn check_correlated_error(
     log_path: &Path,
     native_session_id: Option<&str>,
     cwd: &Path,
@@ -188,7 +188,7 @@ fn extract_field(line: &str, key: &str) -> String {
     start.split_whitespace().next().unwrap_or("").to_owned()
 }
 
-pub(super) fn extract_error_text(line: &str) -> String {
+pub fn extract_error_text(line: &str) -> String {
     let from_error_error = extract_field(line, "error.error");
     if !from_error_error.is_empty() {
         return from_error_error;
@@ -212,7 +212,7 @@ fn parse_line(line: &str) -> Option<ParsedLine> {
     })
 }
 
-pub(super) fn find_correlated_error(
+pub fn find_correlated_error(
     tail: &str,
     native_session_id: Option<&str>,
     cwd: &str,
@@ -294,7 +294,7 @@ pub(super) fn find_correlated_error(
 
 /// Preserve safe action URLs (such as OpenCode workspace billing links) while
 /// sanitizing secrets/tokens through `api_contract::sanitize`.
-pub(crate) fn sanitize_with_urls(raw: &str) -> String {
+pub fn sanitize_with_urls(raw: &str) -> String {
     static URL_RE: OnceLock<Regex> = OnceLock::new();
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -321,7 +321,7 @@ pub(crate) fn sanitize_with_urls(raw: &str) -> String {
     sanitized.trim().to_owned()
 }
 
-pub(crate) fn parse_reset_delay_ms(text: &str) -> Option<u64> {
+pub fn parse_reset_delay_ms(text: &str) -> Option<u64> {
     static RESETS_IN_RE: OnceLock<Regex> = OnceLock::new();
     static UNIT_RE: OnceLock<Regex> = OnceLock::new();
     let resets_re = RESETS_IN_RE
@@ -357,7 +357,7 @@ pub(crate) fn parse_reset_delay_ms(text: &str) -> Option<u64> {
     }
 }
 
-pub(crate) fn rate_limit_info_from_error(message: &str, now_ms: f64) -> Option<Value> {
+pub fn rate_limit_info_from_error(message: &str, now_ms: f64) -> Option<Value> {
     static WEEKLY_RE: OnceLock<Regex> = OnceLock::new();
     static FIVE_HOUR_RE: OnceLock<Regex> = OnceLock::new();
     let weekly = WEEKLY_RE

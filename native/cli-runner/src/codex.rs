@@ -27,10 +27,10 @@ const PROGRESS_NOTICE: Duration = Duration::from_secs(90);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_FRAME: u64 = 4 * 1024 * 1024;
 const TAIL_BYTES: usize = 8192;
-pub(super) const DEFAULT_PROVIDER_ID: &str = "codex-official";
-pub(super) const DEFAULT_PROVIDER_NAME: &str = "同 Codex 终端";
+pub const DEFAULT_PROVIDER_ID: &str = "codex-official";
+pub const DEFAULT_PROVIDER_NAME: &str = "同 Codex 终端";
 
-pub(super) struct Launch {
+pub struct Launch {
     pub cwd: PathBuf,
     pub home: PathBuf,
     pub thread: Option<String>,
@@ -40,24 +40,24 @@ pub(super) struct Launch {
     pub artifact_env: Vec<(&'static str, OsString)>,
 }
 
-pub(super) struct Managed {
+pub struct Managed {
     pub home: PathBuf,
     pub endpoint: String,
     pub token: String,
     pub subagent_model: Option<String>,
 }
 
-pub(super) enum Event {
+pub enum Event {
     Thread(String),
     Frame(Value),
     Frames(Vec<Value>),
 }
 
-pub(super) fn binary() -> OsString {
+pub fn binary() -> OsString {
     crate::cli_bin::resolve_codex_bin()
 }
 
-pub(super) fn valid_thread(id: &str) -> bool {
+pub fn valid_thread(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id
@@ -65,7 +65,7 @@ pub(super) fn valid_thread(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
-pub(super) async fn managed_home(home: &Path, session: &str) -> Result<PathBuf, String> {
+pub async fn managed_home(home: &Path, session: &str) -> Result<PathBuf, String> {
     let prefix = session
         .to_ascii_lowercase()
         .trim_matches('-')
@@ -82,7 +82,7 @@ pub(super) async fn managed_home(home: &Path, session: &str) -> Result<PathBuf, 
         .join(".multicc")
         .join("codex-session-homes")
         .join(format!("{prefix}-{}", &hash[..20]));
-    super::shell::blocking(move || {
+    crate::blocking(move || {
         for path in [&home, &home.join("sessions")] {
             match fs::symlink_metadata(path) {
                 Ok(metadata) if !metadata.is_dir() => {
@@ -129,7 +129,7 @@ pub(super) async fn managed_home(home: &Path, session: &str) -> Result<PathBuf, 
 }
 
 impl Launch {
-    pub(super) fn relay_options(
+    pub fn relay_options(
         &self,
         prompt: &str,
     ) -> crate::codex_relay_client::CodexCliRelayTurnOptions {
@@ -433,7 +433,7 @@ async fn stop(child: &mut Child) -> bool {
 
 #[allow(dead_code)]
 // kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
-pub(super) async fn run<F, Fut>(
+pub async fn run<F, Fut>(
     launch: Launch,
     prompt: &str,
     cancel: oneshot::Receiver<()>,
@@ -448,7 +448,7 @@ where
 
 #[allow(dead_code)]
 // kept: not reachable from the Rust front door yet; wiring lands with the remaining no-node batches
-pub(super) async fn run_bound<F, Fut, Started, StartFuture>(
+pub async fn run_bound<F, Fut, Started, StartFuture>(
     launch: Launch,
     prompt: &str,
     cancel: oneshot::Receiver<()>,
@@ -477,7 +477,7 @@ where
     .await
 }
 
-pub(super) async fn run_owned<F, Fut, Started, StartFuture>(
+pub async fn run_owned<F, Fut, Started, StartFuture>(
     launch: Launch,
     prompt: &str,
     mut cancel: oneshot::Receiver<()>,
@@ -639,7 +639,7 @@ where
 }
 
 #[derive(Default)]
-pub(super) struct Decoder {
+pub struct Decoder {
     ready: bool,
     turn_id: Option<String>,
     deltas: HashSet<String>,
@@ -651,7 +651,7 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
-    pub(super) fn decode_relay(&mut self, frame: Value) -> Result<Option<Event>, Outcome> {
+    pub fn decode_relay(&mut self, frame: Value) -> Result<Option<Event>, Outcome> {
         if frame["method"] == "thread/started" && !self.ready {
             return self.decode(json!({
                 "method": "multicc/chat_thread_ready",

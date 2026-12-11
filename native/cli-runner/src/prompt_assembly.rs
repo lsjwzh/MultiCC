@@ -17,7 +17,7 @@ use super::{store, usage};
 
 /// Result of composing the CLI-channel-specific static/first-turn instructions.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ChannelPrompts {
+pub struct ChannelPrompts {
     /// Passed via native append-system-prompt (`initialize.appendSystemPrompt`
     /// for Claude, `--append-system-prompt` for Qoder/Codebuddy/Pi).
     pub system_prompt_append: Option<String>,
@@ -27,13 +27,13 @@ pub(super) struct ChannelPrompts {
     pub first_turn_prefix: String,
 }
 
-pub(super) fn is_system_session(record: &V) -> bool {
+pub fn is_system_session(record: &V) -> bool {
     matches!(store::text(record, "type").as_str(), "aux" | "gateway")
 }
 
 /// Whether `cli` accepts an additive native system-prompt channel rather than
 /// prepending efficiency/role instructions to the first-turn user message.
-pub(super) fn uses_native_append_system_prompt(cli: &str) -> bool {
+pub fn uses_native_append_system_prompt(cli: &str) -> bool {
     let normalized = cli.trim().to_ascii_lowercase();
     matches!(normalized.as_str(), "claude" | "claude-exp")
         || super::cli_runner::uses_append_system_prompt_cli(&normalized)
@@ -50,7 +50,7 @@ pub(super) fn uses_native_append_system_prompt(cli: &str) -> bool {
 ///   Codex's `config.toml` `developer_instructions` and never mutating cached
 ///   prefixes on resumed turns.
 /// - System sessions (`aux`, `gateway`): omit `EXECUTION_EFFICIENCY`.
-pub(super) fn assemble_channel_prompts(
+pub fn assemble_channel_prompts(
     cli: &str,
     is_first_turn: bool,
     role_prompt: Option<&str>,
@@ -81,7 +81,7 @@ pub(super) fn assemble_channel_prompts(
     }
 }
 
-pub(super) fn load_ledger(record: &V) -> Option<ThreadPromptLedger> {
+pub fn load_ledger(record: &V) -> Option<ThreadPromptLedger> {
     let raw = record.get("nativePromptLedger")?;
     if raw.is_nullish() {
         return None;
@@ -89,7 +89,7 @@ pub(super) fn load_ledger(record: &V) -> Option<ThreadPromptLedger> {
     serde_json::from_value(js::to_serde(raw)).ok()
 }
 
-pub(super) fn load_last_context_usage(record: &V) -> Option<LastContextUsage> {
+pub fn load_last_context_usage(record: &V) -> Option<LastContextUsage> {
     let raw = record.get("lastContextUsage")?;
     if raw.is_nullish() {
         return None;
@@ -100,7 +100,7 @@ pub(super) fn load_last_context_usage(record: &V) -> Option<LastContextUsage> {
 /// Append deduplicated `[AutoCommit status]` and `[Curated Memory]` overlays to
 /// `reference_seed` and return the `PendingLedgerUpdate` to be committed ONLY
 /// if the turn completes successfully.
-pub(super) fn apply_turn_dedup_overlays(
+pub fn apply_turn_dedup_overlays(
     reference_seed: &mut String,
     effective_ledger: Option<&ThreadPromptLedger>,
     system_session: bool,
@@ -136,7 +136,7 @@ pub(super) fn apply_turn_dedup_overlays(
 /// Extract unified request-level context usage from either Claude's
 /// `ObservedRoles` stream tracker or provider/CLI `event_usage` JSON (Codex,
 /// AGY, OpenCode, etc.).
-pub(super) fn extract_last_context_usage(
+pub fn extract_last_context_usage(
     cli: &str,
     thread_id: &str,
     at_ms: i64,
@@ -239,7 +239,7 @@ pub(super) fn extract_last_context_usage(
 /// Compute the next persisted `ThreadPromptLedger` after a completed turn.
 /// Resets the ledger to `None` if native compaction was observed on the same
 /// native thread so the following turn re-delivers curated memories and rules.
-pub(super) fn finalize_turn_ledger(
+pub fn finalize_turn_ledger(
     prev_record: &V,
     cli: &str,
     thread_id: &str,
