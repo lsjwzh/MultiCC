@@ -1337,14 +1337,58 @@ impl Delivery {
             "released" => "cancelled",
             _ => "failed",
         };
+        let failed = status == "failed";
+        // A genuinely failed turn is reported as `turn_failed`, never as the
+        // bare `turn_end` that the scheduler rewrites into
+        // `missing_dispatch_slave`: that rewrite would hide the real upstream
+        // cause behind "the dispatched turn ended without calling
+        // dispatch_slave" and leave the Master unable to decide on a retry.
         let mut outcome = json!({
-            "status":status,"text":end.text,"source":"turn_end","turnId":end.id,
+            "status":status,"text":end.text,"turnId":end.id,
+            "source": if failed { "turn_failed" } else { "turn_end" },
         });
         if end.phase == "waiting" {
             outcome["waitingForUser"] = json!(true);
         }
+        if failed {
+            outcome = Self::describe_failure(outcome, end);
+        }
         self.complete_outcome(end.phase, end.awaiting.as_deref(), outcome)
             .await
+    }
+
+    /// Lifts the turn's failure facts into the dispatch result so an async
+    /// Master can route on them (`errorCategory` / `retryable` / `providerId`)
+    /// instead of parsing free text. `apiError` keeps the full typed object.
+    fn describe_failure(mut outcome: Value, end: &TurnEnd) -> Value {
+        let failure = end.failure.clone().unwrap_or(Value::Null);
+        let message = failure["message"]
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .or_else(|| Some(end.text.trim()).filter(|text| !text.is_empty()))
+            .unwrap_or("the dispatched turn failed without a reported reason");
+        outcome["error"] = json!(message);
+        let api_error = &failure["apiError"];
+        if !api_error.is_object() {
+            return outcome;
+        }
+        for (field, source) in [
+            ("errorCategory", "category"),
+            ("errorCode", "code"),
+            ("httpStatus", "httpStatus"),
+            ("retryable", "retryable"),
+            ("retryAfterMs", "retryAfterMs"),
+            ("providerId", "providerId"),
+            ("providerName", "providerName"),
+            ("cli", "provider"),
+        ] {
+            if !api_error[source].is_null() {
+                outcome[field] = api_error[source].clone();
+            }
+        }
+        outcome["apiError"] = api_error.clone();
+        outcome
     }
 
     async fn complete_outcome(

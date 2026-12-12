@@ -41,7 +41,8 @@ fn list(db: &Connection, action: &str, input: &Value) -> Result<Value> {
              AND ?1='' AND id>?2
              AND json_type(data_json,'$.spec.remoteMachineId')='text'
              AND (status NOT IN ('completed','failed','cancelled','interrupted')
-                  OR json_extract(data_json,'$.result.source')='missing_dispatch_slave'
+                  OR json_extract(data_json,'$.result.source')
+                       IN ('missing_dispatch_slave','turn_failed')
                   OR COALESCE(json_extract(data_json,'$.crossMachineReceivedSettle'),0)
                        > COALESCE(json_extract(data_json,'$.crossMachineSentAck'),0))
              ORDER BY id LIMIT 100",

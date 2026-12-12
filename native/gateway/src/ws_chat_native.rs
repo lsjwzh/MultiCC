@@ -1457,7 +1457,7 @@ async fn reconcile_unverified_stop_locked(
         &recovery.outcome,
         chat_turn_host::Outcome::Result(event) if event["usage"].is_object()
     );
-    let (phase, awaiting, text, unattended) =
+    let (phase, awaiting, text, unattended, failure) =
         finish(app, id, session, &turn_id, recovery.outcome.clone()).await;
     let finalized = !session
         .lock()
@@ -1494,6 +1494,7 @@ async fn reconcile_unverified_stop_locked(
         parked: false,
         usage_durable: usage_durable && phase == "succeeded",
         unattended,
+        failure,
     };
     if let Some((writer, delivery)) = recovery.shell {
         let mut completed = false;
