@@ -40,6 +40,14 @@ pub struct ModelAlias {
 pub struct ModelProfile {
     #[serde(default)]
     pub family: String,
+    /// Models that are the *same tier* and differ only by generation, e.g.
+    /// `claude-opus-5-5` and `claude-opus-4-6` both carry `claude-opus`.
+    /// Within one group the newest generation (highest `baseScore`) is the
+    /// default pick; older ones stay selectable as a fallback. Leave unset
+    /// when members would be different tiers (`gpt-5.4-pro` vs `gpt-5.4`) —
+    /// grouping those would wrongly retire a whole tier.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tier_group: String,
     pub base_score: f64,
     #[serde(default)]
     pub domains: BTreeMap<String, f64>,
@@ -439,6 +447,7 @@ pub fn resolve_model(model_id: &str) -> ResolvedModel {
         match_kind: "unknown",
         profile: ModelProfile {
             family: String::new(),
+            tier_group: String::new(),
             base_score: active.catalog.defaults.unknown_model_score,
             domains: BTreeMap::new(),
             effort_delta: BTreeMap::new(),
@@ -487,6 +496,30 @@ pub fn effort_cost_multiplier(model_id: &str, effort: Option<&str>) -> f64 {
         .or_else(|| active.catalog.defaults.effort_cost_multiplier.get(&level))
         .copied()
         .unwrap_or(1.0)
+}
+
+/// `(tier group, is the newest generation in it)` for a model, or `None` when
+/// the model carries no tier group (then nothing is superseded).
+///
+/// "Newest" is the highest `baseScore` in the group, so a table that scores a
+/// new generation at or above the one it replaces needs no extra bookkeeping.
+pub fn tier_standing(model_id: &str) -> Option<(String, bool)> {
+    let resolved = resolve_model(model_id);
+    let group = resolved.profile.tier_group.trim().to_ascii_lowercase();
+    if group.is_empty() {
+        return None;
+    }
+    let active = ACTIVE.read().unwrap().clone();
+    let best = active
+        .catalog
+        .models
+        .values()
+        .filter(|profile| profile.tier_group.trim().eq_ignore_ascii_case(&group))
+        .map(|profile| profile.base_score)
+        .fold(f64::NEG_INFINITY, f64::max);
+    // Ties count as newest: a group whose members score identically has no
+    // older generation to retire.
+    Some((group, resolved.profile.base_score >= best))
 }
 
 pub fn supports_capability(model_id: &str, capability: &str) -> Option<bool> {
@@ -543,6 +576,36 @@ mod tests {
     }
 
     #[test]
+    fn tier_groups_mark_generations_and_the_bare_tier_aliases_point_at_the_newest() {
+        for (old_id, new_id) in [
+            ("claude-opus-4-6", "claude-opus-5-5"),
+            ("claude-sonnet-4-6", "claude-sonnet-5-5"),
+            ("claude-haiku-4-5", "claude-haiku-5-5"),
+            ("gpt-5.2-codex", "gpt-5.3-codex"),
+        ] {
+            let (old_group, old_is_newest) = tier_standing(old_id).expect("grouped");
+            let (new_group, new_is_newest) = tier_standing(new_id).expect("grouped");
+            assert_eq!(old_group, new_group);
+            assert!(!old_is_newest, "{old_id}");
+            assert!(new_is_newest, "{new_id}");
+        }
+        // The bare tier names a user types resolve to the newest generation.
+        for (bare, newest) in [
+            ("opus", "claude-opus-5-5"),
+            ("sonnet", "claude-sonnet-5-5"),
+            ("haiku", "claude-haiku-5-5"),
+        ] {
+            assert_eq!(
+                resolve_model(bare).matched_key.as_deref(),
+                Some(newest),
+                "{bare}"
+            );
+        }
+        // Unknown models and tiers that are not generations carry no group.
+        assert!(tier_standing("some-unknown-model").is_none());
+    }
+
+    #[test]
     fn effort_adjusts_effective_score_and_cost_multiplier() {
         let low = effective_score("claude-opus-4-6", Some("low"), Some("coding"));
         let med = effective_score("claude-opus-4-6", Some("medium"), Some("coding"));
@@ -572,6 +635,7 @@ mod tests {
             "my-private-coder".to_string(),
             ModelProfile {
                 family: "custom".to_string(),
+                tier_group: String::new(),
                 base_score: 91.5,
                 domains: BTreeMap::new(),
                 effort_delta: BTreeMap::new(),

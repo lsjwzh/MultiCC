@@ -46,6 +46,7 @@ import 'run_labels.dart';
 
 part 'run_config_sheet_agy.dart';
 part 'run_config_sheet_auto.dart';
+part 'run_config_sheet_smart.dart';
 
 /// 首次打开面板时那张「子 agent 可以单独选线路」强引导的持久化标记。关掉之后
 /// 不再出现；没有这个 key = 还没看过。
@@ -134,6 +135,14 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
   List<Widget> buildAutoSection();
   Future<void> loadAgyAccounts({bool force = false});
   Widget _agyAccountPicker();
+  /// 自动挑选草稿的 wire 折算，实现在 `RunConfigAutoSection`。
+  AutoWireResult _autoSelectionResult();
+  /// 当前套用官方「全局智能」时要写回的机器级覆盖层；不适用返回 null。
+  /// 实现在 `RunConfigAutoSection`。
+  Map<String, dynamic>? _officialSmartOverrideEntry();
+  /// 打开面板时把会话的 providerSelection 读回草稿，实现在
+  /// `RunConfigSmartSection`。
+  void _seedAuto();
 
   RunConfigMode _mode = RunConfigMode.fixed;
 
@@ -232,6 +241,16 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
   bool _autoMore = false;
   String _autoError = '';
   SessionProviderRouting? _seededRouting;
+
+  // 智能切换状态（UI 与 seed 都在 part 里；字段放这里是为了让两个 mixin 都能
+  // 直接读，避免 abstract getter 铺一屏）。
+  String _smartPreference = kSmartDefaultPreference;
+  String _smartEvaluator = kSmartDefaultEvaluator;
+  bool _allowAutoEffort = true;
+  int _reevalIntervalMs = kSmartDefaultReevalIntervalMs;
+  String _smartPoolMode = 'exclude';
+  final Set<String> _smartExcluded = <String>{};
+  final TextEditingController _smartRulesCtrl = TextEditingController();
   late final RunConfigPresetStore _presetStore = RunConfigPresetStore(
     settings: widget.settings,
     httpClient: widget.httpClient,
@@ -314,6 +333,7 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
     _customCtrl.dispose();
     _subCustomCtrl.dispose();
     _agentCtrl.dispose();
+    _smartRulesCtrl.dispose();
     super.dispose();
   }
 
@@ -857,53 +877,6 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
     _seededPresetId = _activePresetId;
   }
 
-  void _seedAuto() {
-    final selection = widget.providerSelection;
-    if (selection == null) return;
-    _seededRouting = selection.routing;
-    _maxAttempts = selection.maxAttempts;
-    _sticky = selection.sticky;
-    _preferQuota = selection.preferMaxQuota;
-    _order = selection.routing != null
-        ? RunPickOrder.difficulty
-        : RunPickOrder.order;
-    // 按价格（或还没配过 Jev 的新池子、以及只有 routing 没有档位的遗留池）
-    // 一律落「交给 Jev」——那是这一档的默认；服务端认得的手标池（tiers 非空
-    // 且没有 tiering）才落「我自己标」。
-    final seeded = selection.routing;
-    final legacyManual =
-        seeded != null && seeded.tiering != 'price' && seeded.tiers.isNotEmpty;
-    _tiering = legacyManual ? RunTiering.manual : RunTiering.jev;
-    for (final candidate in selection.candidates) {
-      final lane = (candidate.cli ?? '').trim().isEmpty
-          ? widget.cli.name
-          : candidate.cli!.trim();
-      final openCodeNative = isOpenCodeNativeProvider(candidate.providerId);
-      final vendorNative = vendorNativeProviderOf(candidate.providerId);
-      final nativeLane = openCodeNative ? 'opencode' : vendorNative;
-      final wrongLane = nativeLane.isNotEmpty && lane != nativeLane;
-      final rung = autoRungFor(candidate, selection.routing?.tiers ?? const []);
-      _rows.add(
-        RunPoolRow(
-          agyAccountId: widget.agyAccountId,
-          lane: lane,
-          providerId: candidate.providerId,
-          model: candidate.model ?? '',
-          effort: candidate.effort ?? '',
-          claudeWorkflow: candidate.claudeWorkflow,
-          autoModel: candidate.autoModel,
-          markedTier: rung > 0 ? rung : null,
-          problem: wrongLane
-              ? (openCodeNative
-                    ? 'OpenCode 原生线路只能跑在 OpenCode 车道上'
-                    : '${vendorNativeProviderDisplayName(nativeLane)} 原生线路只能跑在它自己的车道上')
-              : null,
-          sendable: !wrongLane,
-        ),
-      );
-    }
-  }
-
   // ── 车道目录 ──────────────────────────────────────────────────────────
 
   /// 只展示当前聊天车道。旧会话保留原 id（`claude-exp` 仍能解析），但退役 id 不进
@@ -1261,6 +1234,12 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
         : collected;
     final selection = _stampPreset(result.selection);
     final presetName = runConfigPresetNameFor(selection);
+    // 套用官方「全局智能」时，面板里的 smart 设置是机器级覆盖层：随这次保存
+    // 异步写回，失败静默、不打断会话保存。
+    final officialOverride = _officialSmartOverrideEntry();
+    if (officialOverride != null && widget.settings != null) {
+      unawaited(_presetStore.pushOfficialOverride(officialOverride));
+    }
     Navigator.pop(
       context,
       RunConfigOutcome(
@@ -1290,42 +1269,6 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
     if (selection == null) return null;
     final preset = runConfigPresetProvenance(selection, _activePresetId);
     return preset.isEmpty ? selection : selection.withPreset(preset);
-  }
-
-  AutoWireResult _autoSelectionResult() {
-    // 「我自己标」：没点过档位的行按模型名先猜一次（flash/mini 这类归简单），
-    // 和 web 的 syncRungs 同一条规则 —— 不然刚切过来的池子会因为「只有一档」
-    // 存不出去。猜不出来的（名字分不出高下）按顺序第一条接简单任务。
-    if (_order == RunPickOrder.difficulty && _tiering == RunTiering.manual) {
-      final plan = resolveAutoRungs(
-        rowTexts: [
-          for (final row in _rows)
-            '${runLineName(row.providerId, _poolFor(row.lane))}（${row.model}）',
-        ],
-        chosenRungs: [for (final row in _rows) row.markedTier],
-      );
-      for (var i = 0; i < _rows.length; i += 1) {
-        _rows[i].markedTier ??= plan.rungs[i];
-      }
-    }
-    for (final row in _rows) {
-      if (!_supportsWorkflow(tryParseCli(row.lane), row.providerId, row.model)) {
-        row.claudeWorkflow = false;
-      }
-    }
-    return buildAutoSelection(
-      AutoWireInput(
-        sessionLane: widget.cli.name,
-        rows: _rows,
-        pickOrder: _order,
-        tiering: _tiering,
-        maxAttempts: _maxAttempts,
-        sticky: _sticky,
-        allowCrossTrust: _poolCrossesTrust(),
-        previousRouting: _seededRouting,
-        preferMaxQuota: _preferQuota,
-      ),
-    );
   }
 
   // ── 小工具 ────────────────────────────────────────────────────────────
@@ -2586,7 +2529,7 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
 
 /// 真正的 State：把「固定一条」的状态基类与「自动挑选」的 mixin 拼在一起。
 class RunConfigSheetState extends RunConfigSheetBase
-    with RunConfigAutoSection, RunConfigAgySection {
+    with RunConfigAutoSection, RunConfigSmartSection, RunConfigAgySection {
   @override
   Widget build(BuildContext context) => buildSheet(context);
 }

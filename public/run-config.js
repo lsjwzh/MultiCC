@@ -229,24 +229,12 @@
     BORROWED_ONLY_CLIS, OFFICIAL_GLOBAL_SMART_PRESET_ID, isOfficialPreset,
     isOriginalProviderForCli, mergeWithOfficialPresets, officialOverrideOf, officialPresets, samePool, poolIsSubset,
   } = controlApi;
+  const guideFlags = controlApi.createGuideFlags(SUBAGENT_GUIDE_KEY);
+  const guideSeen = storage => guideFlags.seen(storage);
+  const markGuideSeen = storage => guideFlags.mark(storage);
+  const { matchPreset, presetProvenance } = controlApi.createPresetMatcher({ clean });
+  const pillText = model => controlApi.pillText(model);
   const { syncSummary, clearSummary } = controlApi.createSubagentSummaries({ tt, clean, subagentFamilyLabel });
-
-  // 首次引导只记「看过了」这一个事实；存储被禁（Safari 私密窗口等）时读不到
-  // 就当作没看过，写失败也不抛 —— 引导只是提示，不能拦住对话框。
-  function guideSeen(storage) {
-    try {
-      if (!storage || typeof storage.getItem !== 'function') return false;
-      return !!storage.getItem(SUBAGENT_GUIDE_KEY);
-    } catch (_) { return false; }
-  }
-
-  function markGuideSeen(storage) {
-    try {
-      if (!storage || typeof storage.setItem !== 'function') return false;
-      storage.setItem(SUBAGENT_GUIDE_KEY, '1');
-      return true;
-    } catch (_) { return false; }
-  }
 
   // ── 兼容矩阵（纯）────────────────────────────────────────────────────────
   // 返回值永远是 { ok } 或 { ok:false, code, reason, short }。reason 是可以直接
@@ -587,7 +575,7 @@
         tone: 'auto',
         pending,
         mark: '⚡',
-        text: [currentRouteLabel(pickLabel, count, matchPresetName(selection)), pending ? pendingLabel : ''].filter(Boolean).join(' · '),
+        text: [controlApi.routeLabel(({ [PICK_SMART]: '智能切换', [PICK_DIFFICULTY]: '按难度' })[pickLabel] || '按顺序', count, matchPresetName(selection)), pending ? pendingLabel : ''].filter(Boolean).join(' · '),
         turn: route || model ? [route || (catalog && catalog.nativeRouteLabel ? catalog.nativeRouteLabel(current.cli) : ''), model].filter(Boolean).join(' · ') : '',
       };
     }
@@ -603,12 +591,14 @@
     };
   }
 
-  function currentRouteLabel(pick, count, presetName) {
-    const pickLabel = pick === PICK_SMART ? '智能切换' : (pick === PICK_DIFFICULTY ? '按难度' : '按顺序');
-    return `⚡ 自动 · ${presetName ? `${presetName} · ` : ''}${pickLabel} · ${count} 条`;
-  }
-
   const poolRows = list => controlApi.poolRows(list, clean);
+
+  function matchPresetName(selection) {
+    try {
+      const hit = matchPreset(selection, pillPresets());
+      return hit ? clean(hit.name) : '';
+    } catch (_) { return ''; }
+  }
 
   function readPresetStore() {
     try {
@@ -660,56 +650,10 @@
     return mergeWithOfficialPresets([...remote, ...local.filter(item => !ids.has(clean(item.id)))], tt, override);
   }
 
-  // 认出一份预设：presetId 最可靠（预设后来改名或加减线路也还指着它）；老记录
-  // 退回池子指纹；再退一步，池子是某份预设删过线路后的样子 —— 只有唯一命中才算，
-  // 两份预设都包含它就宁可不说名字。
-  function matchPreset(selection, presets) {
-    const named = (Array.isArray(presets) ? presets : [])
-      .filter(item => item && !item.recent && clean(item.name) && Array.isArray(item.candidates));
-    if (!named.length) return null;
-    const presetId = clean(selection && selection.presetId);
-    if (presetId) {
-      const byId = named.find(item => clean(item.id) === presetId);
-      if (byId) return byId;
-    }
-    const pool = poolRows(selection && selection.candidates);
-    if (!pool.length) return null;
-    const exact = named.find(item => samePool(poolRows(item.candidates), pool));
-    if (exact) return exact;
-    const contains = named.filter(item => poolIsSubset(pool, poolRows(item.candidates)));
-    return contains.length === 1 ? contains[0] : null;
-  }
-
-  function matchPresetName(selection) {
-    try {
-      const hit = matchPreset(selection, pillPresets());
-      return hit ? clean(hit.name) : '';
-    } catch (_) { return ''; }
-  }
-
-  // 保存时把出处写进 providerSelection：用户明确套用过的优先，否则由 matchPreset
-  // 按池子认；都不中就不写，免得给手搭的池子凭空安一个名字。
-  function presetProvenance(selection, presets, activeId) {
-    const list = Array.isArray(presets) ? presets : [];
-    const applied = list.find(item => item && !item.recent && clean(item.name) && clean(item.id) === clean(activeId));
-    if (applied) return clean(applied.id);
-    const hit = matchPreset(selection, list);
-    return hit ? clean(hit.id) : '';
-  }
-
   // 单行文案里的「车道 + 线路」两段：自持账号的车道路由名就是它的产品名，只说一遍。
   function laneRoute(cliLabel, cli, route) {
     const name = cliLabel(cli);
     return route && route !== name ? `${name} · ${route}` : name;
-  }
-
-  // 把 pillModel 的结果拼成一行文字（含「本轮 …」那段）。测试与旧调用点都用它。
-  function pillText(model) {
-    if (!model) return '';
-    const head = model.tone === 'auto'
-      ? [model.text, model.turn ? `本轮 ${model.turn}` : ''].filter(Boolean).join(' ｜')
-      : model.text;
-    return head;
   }
 
   // ── DOM 小工具 ───────────────────────────────────────────────────────────

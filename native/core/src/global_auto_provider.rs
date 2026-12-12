@@ -104,7 +104,11 @@ pub struct GlobalAutoConfig {
     pub selected_providers: Vec<String>,
     #[serde(default = "default_true")]
     pub allow_cross_cli: bool,
-    #[serde(default)]
+    /// Lines are lines: official and third-party providers take part in the
+    /// same pool by default. `false` opts back into keeping only one trust
+    /// domain. The session-level pool has the same switch and the web dialog
+    /// already turns it on for a mixed pool.
+    #[serde(default = "default_true")]
     pub allow_cross_trust: bool,
     #[serde(default)]
     pub smart: GlobalSmartOptions,
@@ -124,7 +128,7 @@ impl Default for GlobalAutoConfig {
             excluded_providers: Vec::new(),
             selected_providers: Vec::new(),
             allow_cross_cli: true,
-            allow_cross_trust: false,
+            allow_cross_trust: true,
             smart: GlobalSmartOptions::default(),
             sequential: GlobalSequentialOptions::default(),
         }
@@ -231,7 +235,7 @@ pub fn normalize(raw: &Value) -> Result<GlobalAutoConfig, String> {
     let allow_cross_trust = obj
         .get("allowCrossTrust")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(true);
 
     let smart_obj = obj.get("smart").and_then(Value::as_object);
     let preference = smart_obj
@@ -396,6 +400,68 @@ fn provider_cli(provider: &Value) -> String {
     }
 }
 
+/// The `globalAuto` policy with the 「全局智能」 preset's saved edits folded in.
+///
+/// There is exactly one 「全局智能」: whatever the user saved on the preset
+/// (excluded lines, custom routing rules, preference, evaluator, re-evaluation
+/// interval, auto effort, quota preference, stickiness) wins over the same keys
+/// in `globalAuto`, and the pool is not split by trust domain. What only
+/// `globalAuto` can express stays its own — whether unpinned sessions follow it
+/// at all, the sequential strategy, scope / hand-picked lines, allowed CLIs,
+/// cross-CLI switching and the Aux timeout.
+pub fn normalize_with_official_preset(
+    raw: &Value,
+    preset: &Value,
+) -> Result<GlobalAutoConfig, String> {
+    let mut config = normalize(raw)?;
+    let Some(preset) = preset.as_object() else {
+        return Ok(config);
+    };
+    let take = |key: &str| preset.get(key).filter(|value| !value.is_null()).cloned();
+    if let Some(Value::Array(excluded)) = take("excludedProviders") {
+        config.excluded_providers = excluded
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+    }
+    if let Some(Value::String(rules)) = take("customRules") {
+        config.smart.custom_rules = rules.trim().to_owned();
+    }
+    // A preset may name `jev`, which the global policy has no slot for: an
+    // unknown value is ignored rather than failing the whole config.
+    let named = |key: &str, allowed: &[&str]| -> Option<String> {
+        match take(key) {
+            Some(Value::String(value)) => {
+                let value = value.trim().to_ascii_lowercase();
+                allowed.contains(&value.as_str()).then_some(value)
+            }
+            _ => None,
+        }
+    };
+    if let Some(value) = named("smartPreference", &ALLOWED_PREFERENCES) {
+        config.smart.preference = value;
+    }
+    if let Some(value) = named("evaluator", &ALLOWED_EVALUATORS) {
+        config.smart.evaluator = value;
+    }
+    match take("reevalIntervalMs").and_then(|value| value.as_u64()) {
+        Some(ms) if ms <= MAX_REEVAL_INTERVAL_MS => config.smart.reeval_interval_ms = ms,
+        _ => {}
+    }
+    if let Some(value) = take("allowAutoEffort").and_then(|value| value.as_bool()) {
+        config.smart.allow_auto_effort = value;
+    }
+    if let Some(value) = take("preferMaxQuota").and_then(|value| value.as_bool()) {
+        config.smart.prefer_max_quota = value;
+    }
+    if let Some(value) = take("sticky").and_then(|value| value.as_bool()) {
+        config.smart.sticky = value;
+    }
+    config.allow_cross_trust = true;
+    Ok(config)
+}
+
 /// 根据全局自动策略和当前可用线路/预设，生成标准 `providerSelection`（供新会话或试算使用）。
 ///
 /// * 若全局自动未开启，返回 `None`；
@@ -535,7 +601,8 @@ pub fn build_selection(
         }
     }
 
-    // 信任域过滤：默认不混切官方与第三方（以第一条候选的信任域为基准，或当 allowCrossTrust=true 时全保留）
+    // 信任域过滤：仅当显式 allowCrossTrust=false 时才按第一条候选的信任域剔除
+    // 混进来的另一类；默认官方与第三方同池。
     if !config.allow_cross_trust && candidates.len() >= 2 {
         let official_of = |pid: &str| -> Option<bool> {
             providers
@@ -669,6 +736,77 @@ mod tests {
             normalize(&json!({ "enabled": true, "smart": { "customRules": too_long } })).is_err()
         );
         assert!(normalize(&json!({ "enabled": true, "smart": { "customRules": 5 } })).is_err());
+    }
+
+    /// One 「全局智能」: the preset's saved edits win over the same keys in
+    /// `globalAuto`, which keeps only what the preset cannot express.
+    #[test]
+    fn official_preset_edits_override_the_legacy_global_auto_keys() {
+        let merged = normalize_with_official_preset(
+            &json!({
+                "enabled": true,
+                "strategy": "smart",
+                "scope": "selected",
+                "selectedProviders": ["keep-1"],
+                "excludedProviders": ["legacy-excluded"],
+                "smart": { "customRules": "旧规则", "preference": "quality" },
+            }),
+            &json!({
+                "excludedProviders": ["claude:relay-1"],
+                "customRules": "优先用完中转站额度",
+                "smartPreference": "quota_saver",
+                "evaluator": "local",
+                "reevalIntervalMs": 0,
+                "preferMaxQuota": false,
+            }),
+        )
+        .unwrap();
+        assert_eq!(merged.excluded_providers, vec!["claude:relay-1".to_string()]);
+        assert_eq!(merged.smart.custom_rules, "优先用完中转站额度");
+        assert_eq!(merged.smart.preference, "quota_saver");
+        assert_eq!(merged.smart.evaluator, "local");
+        assert_eq!(merged.smart.reeval_interval_ms, 0);
+        assert!(!merged.smart.prefer_max_quota);
+        assert!(merged.allow_cross_trust);
+        // Untouched by the preset.
+        assert_eq!(merged.scope, "selected");
+        assert_eq!(merged.selected_providers, vec!["keep-1".to_string()]);
+        assert!(merged.enabled);
+        // An absent policy reads as the defaults.
+        assert!(!normalize_with_official_preset(&Value::Null, &Value::Null)
+            .unwrap()
+            .enabled);
+    }
+
+    /// Lines are lines: official and third-party providers share one pool
+    /// unless the user explicitly opts out.
+    #[test]
+    fn official_and_third_party_lines_share_the_pool_by_default() {
+        let providers = vec![
+            json!({ "id": "off", "appType": "claude", "isOfficial": true }),
+            json!({ "id": "off-2", "appType": "claude", "isOfficial": true }),
+            json!({ "id": "relay", "appType": "claude", "isOfficial": false }),
+        ];
+        let cfg = normalize(&json!({ "enabled": true, "strategy": "smart" })).unwrap();
+        assert!(cfg.allow_cross_trust);
+        let ids = |config: &GlobalAutoConfig| -> Vec<String> {
+            build_selection(config, &providers, &[], "claude")
+                .unwrap()["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["providerId"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(ids(&cfg), ["off", "off-2", "relay"]);
+        assert_eq!(
+            build_selection(&cfg, &providers, &[], "claude").unwrap()["allowCrossTrust"],
+            true
+        );
+
+        // Explicit opt-out keeps only the first candidate's trust domain.
+        let strict = normalize(&json!({ "enabled": true, "allowCrossTrust": false })).unwrap();
+        assert_eq!(ids(&strict), ["off", "off-2"]);
     }
 
     /// Resolving 「全局智能」 by name must route by the user's saved edits, not

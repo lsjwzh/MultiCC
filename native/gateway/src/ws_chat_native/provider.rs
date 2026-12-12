@@ -158,14 +158,7 @@ impl Provider {
                 let home_owned = home.to_owned();
                 let record_json = js::to_serde(record);
                 tokio::task::spawn_blocking(move || {
-                    let defaults =
-                        multicc_core::provider_defaults_store::ProviderDefaultsStore::open(
-                            root_owned.join("provider-defaults.json"),
-                        );
-                    let snap = js::to_serde(&defaults.snapshot());
-                    let cfg = snap
-                        .get("globalAuto")
-                        .and_then(|v| multicc_core::global_auto_provider::normalize(v).ok())?;
+                    let cfg = crate::app::global_auto_provider::load_config(&root_owned)?;
                     if !cfg.enabled {
                         return None;
                     }
@@ -238,14 +231,7 @@ impl Provider {
                 || sel["routing"]["tiering"] == "intelligence";
         }
         if super::optional_text(record, "provider").is_none() {
-            let defaults = multicc_core::provider_defaults_store::ProviderDefaultsStore::open(
-                root.join("provider-defaults.json"),
-            );
-            let snap = js::to_serde(&defaults.snapshot());
-            if let Some(cfg) = snap
-                .get("globalAuto")
-                .and_then(|v| multicc_core::global_auto_provider::normalize(v).ok())
-            {
+            if let Some(cfg) = crate::app::global_auto_provider::load_config(root) {
                 return cfg.enabled && cfg.strategy == "smart";
             }
         }

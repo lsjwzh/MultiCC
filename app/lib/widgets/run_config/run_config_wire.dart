@@ -20,8 +20,8 @@ import 'run_config_lanes.dart';
 /// 面板顶部的两段：固定一条 / 自动挑选。
 enum RunConfigMode { fixed, auto }
 
-/// 自动挑选怎么挑：按顺序（failover）还是按难度（每轮判档）。
-enum RunPickOrder { order, difficulty }
+/// 自动挑选怎么挑：按顺序（failover）、按难度（每轮判档）还是智能切换。
+enum RunPickOrder { order, difficulty, smart }
 
 /// 按难度时档位从哪来：交给 Jev（按价格）/ 我自己标。
 enum RunTiering { jev, manual }
@@ -229,6 +229,13 @@ class AutoWireInput {
     required this.allowCrossTrust,
     required this.previousRouting,
     this.preferMaxQuota = true,
+    this.smartPreference = kSmartDefaultPreference,
+    this.evaluator = kSmartDefaultEvaluator,
+    this.allowAutoEffort = true,
+    this.reevalIntervalMs = kSmartDefaultReevalIntervalMs,
+    this.customRules = '',
+    this.poolMode = 'exclude',
+    this.excludedProviders = const [],
   });
 
   final String sessionLane;
@@ -243,6 +250,16 @@ class AutoWireInput {
   /// 额度优先：两条线路都有额度读数时，剩余额度多的优先。见
   /// SessionProviderSelection.preferMaxQuota。
   final bool preferMaxQuota;
+
+  /// 智能切换（[pickOrder] == [RunPickOrder.smart]）的旋钮，见
+  /// [SmartRoutingSpec] 与 `public/run-config.js` 的 buildAutoSelection。
+  final String smartPreference;
+  final String evaluator;
+  final bool allowAutoEffort;
+  final int reevalIntervalMs;
+  final String customRules;
+  final String poolMode;
+  final List<String> excludedProviders;
 }
 
 class AutoWireResult {
@@ -278,7 +295,16 @@ class AutoWireResult {
 }
 
 AutoWireResult buildAutoSelection(AutoWireInput input) {
-  final usable = input.rows.where((row) => row.sendable).toList();
+  final smart = input.pickOrder == RunPickOrder.smart;
+  final excluded = input.excludedProviders.map((item) => item.trim()).toSet();
+  bool isExcluded(RunPoolRow row) =>
+      excluded.contains(row.providerId) ||
+      excluded.contains('${row.lane}:${row.providerId}');
+  var usable = input.rows.where((row) => row.sendable).toList();
+  // 智能切换 · 排除模式：候选池 = 全部原始线路 − 已排除。
+  if (smart && input.poolMode == 'exclude') {
+    usable = usable.where((row) => !isExcluded(row)).toList();
+  }
   if (usable.length < 2) {
     return const AutoWireResult.failure(
       '至少要有两条能用的线路',
@@ -286,12 +312,55 @@ AutoWireResult buildAutoSelection(AutoWireInput input) {
     );
   }
   final protocol = _deriveProtocol(usable);
-  final difficulty = input.pickOrder == RunPickOrder.difficulty;
-  final priceTiered = difficulty && input.tiering == RunTiering.jev;
+  final difficulty = smart || input.pickOrder == RunPickOrder.difficulty;
+  final priceTiered = !smart && difficulty && input.tiering == RunTiering.jev;
 
   SessionProviderRouting? routing;
   var candidates = <SessionProviderCandidate>[];
-  if (difficulty) {
+  if (smart) {
+    final order = usable.toList();
+    final result = serializeAutoRouting(
+      routes: [
+        for (var index = 0; index < order.length; index += 1)
+          AutoRoutedRoute(
+            providerId: order[index].providerId,
+            model: null,
+            priority: index + 1,
+            rung: 0,
+          ),
+      ],
+      onUnknown: 'strong',
+      previous: input.previousRouting,
+      smart: SmartRoutingSpec(
+        evaluator: input.evaluator,
+        preference: input.smartPreference,
+        allowAutoEffort: input.allowAutoEffort,
+        reevalIntervalMs: input.reevalIntervalMs,
+        customRules: input.customRules,
+        poolMode: input.poolMode,
+        excludedProviders: input.excludedProviders,
+      ),
+    );
+    if (!result.ok) {
+      return AutoWireResult.failure(
+        result.error ?? '智能切换配置不合法',
+        code: result.code,
+      );
+    }
+    routing = result.routing;
+    candidates = [
+      for (var index = 0; index < order.length; index += 1)
+        SessionProviderCandidate(
+          providerId: order[index].providerId,
+          model: null,
+          priority: index + 1,
+          enabled: true,
+          cli: order[index].lane,
+          effort: input.allowAutoEffort ? 'auto' : null,
+          autoModel: true,
+        ),
+    ];
+  } else if (difficulty) {
     final order = input.rows.where((row) => row.sendable).toList();
     final result = serializeAutoRouting(
       routes: [

@@ -259,13 +259,7 @@ fn lane_follows_global_smart(root: &std::path::Path, cli: &str) -> bool {
     if matches!(cli, "codex" | "codex-exp") {
         return false;
     }
-    let defaults = multicc_core::provider_defaults_store::ProviderDefaultsStore::open(
-        root.join("provider-defaults.json"),
-    );
-    js::to_serde(&defaults.snapshot())
-        .get("globalAuto")
-        .and_then(|raw| multicc_core::global_auto_provider::normalize(raw).ok())
-        .is_some_and(|config| config.enabled)
+    crate::app::global_auto_provider::load_config(root).is_some_and(|config| config.enabled)
 }
 
 /// This machine's configured default line for the lane, mirroring the task

@@ -134,6 +134,36 @@ class AutoRoutedRoute {
   final int rung;
 }
 
+/// The smart-routing knobs the panel writes when 「怎么挑 = 智能切换」。
+/// `serializeAutoRouting` folds them into the block once so the wire rules live
+/// here, next to the rest of the routing serialization.
+class SmartRoutingSpec {
+  const SmartRoutingSpec({
+    this.evaluator = 'aux',
+    this.preference = 'balanced',
+    this.allowAutoEffort = true,
+    this.reevalIntervalMs = kSmartDefaultReevalIntervalMs,
+    this.customRules = '',
+    this.poolMode = 'exclude',
+    this.excludedProviders = const [],
+  });
+
+  final String evaluator;
+  final String preference;
+  final bool allowAutoEffort;
+  final int reevalIntervalMs;
+  final String customRules;
+  final String poolMode;
+  final List<String> excludedProviders;
+}
+
+/// Mirror of the web/server smart defaults (public/run-config.js).
+const String kSmartDefaultEvaluator = 'aux';
+const String kSmartDefaultPreference = 'balanced';
+const int kSmartDefaultReevalIntervalMs = 86400000;
+const List<String> kSmartPreferences = ['quality', 'balanced', 'quota_saver'];
+const List<String> kSmartEvaluators = ['aux', 'jev', 'local'];
+
 /// Outcome of [serializeAutoRouting]: either the routed candidates plus the
 /// frozen block, or the message the editor shows and the code the server would
 /// have answered with.
@@ -173,12 +203,75 @@ AutoRoutingResult serializeAutoRouting({
   required String onUnknown,
   SessionProviderRouting? previous,
   String? tiering,
+  SmartRoutingSpec? smart,
 }) {
   if (routes.length < 2) {
     return AutoRoutingResult._(
       ok: false,
       error: t('autoEditorRoutingNeedsTwo'),
       code: 'insufficient_candidates',
+    );
+  }
+  if (smart != null) {
+    final evaluator = kSmartEvaluators.contains(smart.evaluator)
+        ? smart.evaluator
+        : kSmartDefaultEvaluator;
+    final preference = kSmartPreferences.contains(smart.preference)
+        ? smart.preference
+        : kSmartDefaultPreference;
+    final poolMode =
+        smart.poolMode == 'exclude' || smart.poolMode == 'include'
+        ? smart.poolMode
+        : null;
+    final rules = smart.customRules.trim();
+    final excluded = <String>[];
+    final seen = <String>{};
+    if (poolMode == 'exclude') {
+      for (final item in smart.excludedProviders) {
+        final text = item.trim();
+        if (text.isEmpty || !seen.add(text)) continue;
+        excluded.add(text);
+      }
+    }
+    return AutoRoutingResult._(
+      ok: true,
+      candidates: [
+        // 智能切换由服务端统一决定模型与强度：每条候选只声明线路/车道。
+        for (final route in routes)
+          SessionProviderCandidate(
+            providerId: route.providerId,
+            model: null,
+            priority: route.priority,
+            enabled: true,
+            effort: smart.allowAutoEffort ? 'auto' : null,
+            autoModel: true,
+          ),
+      ],
+      routing: SessionProviderRouting(
+        version: 1,
+        // 显式的 smart 盖过 previous?.provider（智能池可能是从 jev 池改建的）。
+        provider: 'smart',
+        apiKeyName:
+            previous?.apiKeyName ?? SessionProviderRouting.defaultApiKeyName,
+        onUnknown: 'strong',
+        tiering: 'intelligence',
+        tiers: const [],
+        evaluator: evaluator,
+        preference: preference,
+        allowAutoEffort: smart.allowAutoEffort,
+        reevalIntervalMs: smart.reevalIntervalMs < 0
+            ? 0
+            : smart.reevalIntervalMs,
+        // 只在 AI 判断开启（非 local）且非空时写规则。
+        customRules: evaluator != 'local' && rules.isNotEmpty
+            ? (rules.length > 1000 ? rules.substring(0, 1000) : rules)
+            : null,
+        poolMode: poolMode,
+        excludedProviders: excluded.isEmpty ? null : excluded,
+        model: previous?.model,
+        timeoutMs: previous?.timeoutMs,
+        escalation: previous?.escalation,
+      ),
     );
   }
   final price = tiering == 'price';
