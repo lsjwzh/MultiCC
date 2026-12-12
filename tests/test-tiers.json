@@ -820,6 +820,11 @@
       "lane": "flutter"
     },
     {
+      "path": "app/test/run_config_smart_test.dart",
+      "tier": "flow",
+      "lane": "flutter"
+    },
+    {
       "path": "app/test/scheduled_send_test.dart",
       "tier": "flow",
       "lane": "flutter"
