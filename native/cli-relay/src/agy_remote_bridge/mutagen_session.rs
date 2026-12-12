@@ -2,7 +2,9 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use multicc_core::agy_remote::{posix_shell_quote, resolve_mutagen_ignores, RemoteAgyTarget};
+use multicc_core::agy_remote::{
+    posix_shell_quote, resolve_mutagen_ignores, RemoteAgyTarget, RemoteWorkspaceRecord,
+};
 use multicc_core::mutagen_runtime::{list_sync_sessions, lock_sync_worktree, MutagenSyncSession};
 use tokio::process::Command;
 
@@ -12,13 +14,30 @@ use super::{apply_mutagen_ssh_env, bootstrap_remote_workspace, home_dir, mutagen
 const ROOT_DELETION: &str = "halted-on-root-deletion";
 
 #[derive(Clone)]
-struct Mutagen {
+pub(super) struct Mutagen {
     bin: String,
     env_dirs: Option<(PathBuf, PathBuf)>,
 }
 
 impl Mutagen {
-    async fn list(&self) -> Result<Vec<MutagenSyncSession>, String> {
+    pub(super) fn new(target: &RemoteAgyTarget) -> Result<Self, String> {
+        Ok(Self {
+            bin: mutagen_bin(),
+            env_dirs: prepare_mutagen_ssh_env(target)?,
+        })
+    }
+
+    /// Terminating a session only drops Mutagen's own record of it; both roots stay on
+    /// disk, which is why reclaiming a remote replica also has to delete the directory.
+    pub(super) async fn terminate(&self, id: &str) -> Result<(), String> {
+        self.command(
+            &["terminate".into(), "--".into(), id.to_string()],
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
+    pub(super) async fn list(&self) -> Result<Vec<MutagenSyncSession>, String> {
         let (data, ssh) = self.env_dirs.as_ref().map_or((None, None), |(data, ssh)| {
             (Some(data.as_path()), Some(ssh.as_path()))
         });
@@ -95,6 +114,10 @@ impl ActiveSession {
 
     pub(super) async fn flush(&self) -> Result<(), String> {
         self.operation("flush").await
+    }
+
+    pub(super) fn cli(&self) -> &Mutagen {
+        &self.mutagen
     }
 
     async fn state(&self) -> Result<MutagenSyncSession, String> {
@@ -356,6 +379,7 @@ pub(super) async fn initialize(
     name: &str,
     local: &Path,
     remote_workspace: &str,
+    record: &RemoteWorkspaceRecord,
 ) -> Result<(String, ActiveSession), String> {
     let local_absolute = normalize_local_path(local)?;
     let _lock = lock_sync_worktree(
@@ -365,10 +389,7 @@ pub(super) async fn initialize(
     )
     .await?;
     check_local(&local_absolute, false).await?;
-    let mutagen = Mutagen {
-        bin: mutagen_bin(),
-        env_dirs: prepare_mutagen_ssh_env(target)?,
-    };
+    let mutagen = Mutagen::new(target)?;
     let existing = named_session(mutagen.list().await?, name)?;
     let recover = if let Some(session) = &existing {
         ensure_endpoints(session, target, &local_absolute)?;
@@ -383,6 +404,7 @@ pub(super) async fn initialize(
         target,
         remote_workspace,
         expected.map(|path| (path, recover)),
+        record,
     )
     .await?;
     if !remote.starts_with('/') || expected.is_some_and(|path| path != remote) {
