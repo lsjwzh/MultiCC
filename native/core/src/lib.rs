@@ -74,7 +74,6 @@ pub mod event_routes;
 pub mod events;
 pub mod exact_secret;
 pub mod git_history;
-pub mod global_auto_provider;
 pub mod goal_precheck;
 pub mod handoff_zip;
 pub mod host_battery;

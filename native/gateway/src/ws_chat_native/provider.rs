@@ -150,33 +150,7 @@ impl Provider {
         }
         let root = &app.data_root;
         let home = &app.home_dir;
-        let effective_selection = match selection(record)? {
-            Some(sel) => Some(sel),
-            None if super::optional_text(record, "provider").is_none() => {
-                // 未显式锁定 provider 时，自动检查全局自动 Provider 策略
-                let root_owned = root.to_owned();
-                let home_owned = home.to_owned();
-                let record_json = js::to_serde(record);
-                tokio::task::spawn_blocking(move || {
-                    let cfg = crate::app::global_auto_provider::load_config(&root_owned)?;
-                    if !cfg.enabled {
-                        return None;
-                    }
-                    let list = provider_catalog::list(&root_owned, &home_owned, "claude").ok()?;
-                    let presets = std::fs::read(root_owned.join("run-config-presets.json"))
-                        .ok()
-                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                        .and_then(|v| v.get("presets").and_then(Value::as_array).cloned())
-                        .unwrap_or_default();
-                    let cli = record_json["cli"].as_str().unwrap_or("claude");
-                    multicc_core::global_auto_provider::build_selection(&cfg, &list, &presets, cli)
-                })
-                .await
-                .map_err(|error| error.to_string())?
-            }
-            None => None,
-        };
-        let Some(sel) = effective_selection else {
+        let Some(sel) = selection(record)? else {
             if !attempted.is_empty() {
                 return Err("AUTO_PROVIDER_POOL_EXHAUSTED".into());
             }
@@ -222,18 +196,13 @@ impl Provider {
         Ok(loaded)
     }
 
-    pub(super) fn uses_smart_routing(root: &Path, record: &V) -> bool {
+    pub(super) fn uses_smart_routing(record: &V) -> bool {
         if !super::store::is_claude(record) {
             return false;
         }
         if let Ok(Some(sel)) = selection(record) {
             return sel["routing"]["provider"] == "smart"
                 || sel["routing"]["tiering"] == "intelligence";
-        }
-        if super::optional_text(record, "provider").is_none() {
-            if let Some(cfg) = crate::app::global_auto_provider::load_config(root) {
-                return cfg.enabled && cfg.strategy == "smart";
-            }
         }
         false
     }

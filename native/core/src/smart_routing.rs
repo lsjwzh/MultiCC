@@ -1994,9 +1994,7 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
             }
             let resolved = intelligence_catalog::resolve_model(model_str);
             let superseded = intelligence_catalog::tier_standing(model_str)
-                .is_some_and(|(group, is_newest)| {
-                    !is_newest && tiers_with_newest.contains(&group)
-                });
+                .is_some_and(|(group, is_newest)| !is_newest && tiers_with_newest.contains(&group));
 
             // Agy 不同模型可能属于不同配额桶（Gemini vs Claude/GPT），按模型重算额度健康度
             let health = if c.cli == "agy" && model_opt.is_some() {
@@ -2453,16 +2451,25 @@ mod tests {
             ("帮我翻译一下 Hello World", "claude-sonnet-5-5"),
             (hard, "claude-opus-5-5"),
         ] {
-            let out = select_best(&base_req(text, vec![both.clone()])).chosen.expect("a pick");
+            let out = select_best(&base_req(text, vec![both.clone()]))
+                .chosen
+                .expect("a pick");
             assert_eq!(out.model.as_deref(), Some(expected), "{text}");
         }
         // Mid-tier demand lands on the newest sonnet, not on the previous one.
-        let out = select_best(&base_req("给这个函数补三处单元测试并修一个类型报错", vec![both.clone()])).chosen.expect("a pick");
+        let out = select_best(&base_req(
+            "给这个函数补三处单元测试并修一个类型报错",
+            vec![both.clone()],
+        ))
+        .chosen
+        .expect("a pick");
         assert_eq!(out.model.as_deref(), Some("claude-sonnet-5-5"));
 
         // Control: a line that only has the previous generation is picked as before.
         let old_only = mk_candidate(0, "claude", "p-old", "claude-opus-4-6", Some(10.0), None);
-        let out = select_best(&base_req(hard, vec![old_only])).chosen.expect("a pick");
+        let out = select_best(&base_req(hard, vec![old_only]))
+            .chosen
+            .expect("a pick");
         assert_eq!(out.model.as_deref(), Some("claude-opus-4-6"));
 
         // Same for codex: the previous codex generation yields to the newest.
@@ -2470,7 +2477,9 @@ mod tests {
         codex.auto_model = true;
         codex.model = None;
         codex.model_options = vec!["gpt-5.2-codex".to_string(), "gpt-5.3-codex".to_string()];
-        let out = select_best(&base_req(hard, vec![codex])).chosen.expect("a pick");
+        let out = select_best(&base_req(hard, vec![codex]))
+            .chosen
+            .expect("a pick");
         assert_eq!(out.model.as_deref(), Some("gpt-5.3-codex"));
     }
 
@@ -2481,29 +2490,56 @@ mod tests {
     #[test]
     fn deepseek_flash_is_chosen_over_the_older_v4_pro() {
         let hard = "重构这个支付模块的架构：拆分幂等、对账与退款三条链路，排查偶发的双扣 bug 并给出迁移方案";
-        let mut both = mk_candidate(0, "claude", "p-deepseek", "DeepSeek-V4-pro", Some(10.0), None);
+        let mut both = mk_candidate(
+            0,
+            "claude",
+            "p-deepseek",
+            "DeepSeek-V4-pro",
+            Some(10.0),
+            None,
+        );
         both.auto_model = true;
         both.model = None;
-        both.model_options = vec!["DeepSeek-V4-pro".to_string(), "DeepSeek-V4-Flash".to_string()];
-        for text in ["帮我翻译一下 Hello World", "给这个函数补三处单元测试并修一个类型报错", hard] {
-            let out = select_best(&base_req(text, vec![both.clone()])).chosen.expect("a pick");
+        both.model_options = vec![
+            "DeepSeek-V4-pro".to_string(),
+            "DeepSeek-V4-Flash".to_string(),
+        ];
+        for text in [
+            "帮我翻译一下 Hello World",
+            "给这个函数补三处单元测试并修一个类型报错",
+            hard,
+        ] {
+            let out = select_best(&base_req(text, vec![both.clone()]))
+                .chosen
+                .expect("a pick");
             assert_eq!(out.model.as_deref(), Some("DeepSeek-V4-Flash"), "{text}");
         }
         // The relay's own spelling of the same release is just as good.
         let mut relay = both.clone();
-        relay.model_options = vec!["deepseek-v4-pro".to_string(), "deepseek-v4.1-flash".to_string()];
-        let out = select_best(&base_req(hard, vec![relay])).chosen.expect("a pick");
+        relay.model_options = vec![
+            "deepseek-v4-pro".to_string(),
+            "deepseek-v4.1-flash".to_string(),
+        ];
+        let out = select_best(&base_req(hard, vec![relay]))
+            .chosen
+            .expect("a pick");
         assert_eq!(out.model.as_deref(), Some("deepseek-v4.1-flash"));
         // Control: nothing newer on the line, so V4-Pro stays selectable.
         let old_only = mk_candidate(0, "claude", "p-old", "DeepSeek-V4-pro", Some(10.0), None);
-        let out = select_best(&base_req(hard, vec![old_only])).chosen.expect("a pick");
+        let out = select_best(&base_req(hard, vec![old_only]))
+            .chosen
+            .expect("a pick");
         assert_eq!(out.model.as_deref(), Some("DeepSeek-V4-pro"));
     }
 
     #[test]
     fn waste_share_grows_with_cost_and_is_bounded() {
         assert_eq!(waste_cost_share(WASTE_FULL_COST), 1.0);
-        assert_eq!(waste_cost_share(6.0), 1.0, "dear models keep today's penalty");
+        assert_eq!(
+            waste_cost_share(6.0),
+            1.0,
+            "dear models keep today's penalty"
+        );
         assert_eq!(waste_cost_share(0.0), WASTE_MIN_SHARE);
         assert_eq!(waste_cost_share(-1.0), WASTE_MIN_SHARE);
         let mut last = 0.0;
@@ -2524,7 +2560,11 @@ mod tests {
         let pinned = mk_candidate(0, "claude", "ds-pro", "DeepSeek-V4-pro", Some(10.0), None);
         let flash = mk_candidate(1, "claude", "ds-flash", "deepseek-flash", Some(10.0), None);
         let hard = "重构这个支付模块的架构：拆分幂等、对账与退款三条链路，排查偶发的双扣 bug 并给出迁移方案";
-        for text in ["帮我翻译一下 Hello World", "给这个函数补三处单元测试并修一个类型报错", hard] {
+        for text in [
+            "帮我翻译一下 Hello World",
+            "给这个函数补三处单元测试并修一个类型报错",
+            hard,
+        ] {
             let out = select_best(&base_req(text, vec![pinned.clone(), flash.clone()]))
                 .chosen
                 .expect("a pick");
@@ -2550,7 +2590,9 @@ mod tests {
         assert_ne!(easy.model.as_deref(), Some("claude-opus-5-5"));
         // And the hard task still earns the top model.
         let hard = "重构这个支付模块的架构：拆分幂等、对账与退款三条链路，排查偶发的双扣 bug 并给出迁移方案";
-        let out = select_best(&base_req(hard, vec![line])).chosen.expect("a pick");
+        let out = select_best(&base_req(hard, vec![line]))
+            .chosen
+            .expect("a pick");
         assert_eq!(out.model.as_deref(), Some("claude-opus-5-5"));
     }
 
@@ -2584,7 +2626,14 @@ mod tests {
             "gpt-5.6-sol",
             "gpt-5.6-terra",
         ];
-        let mut line = mk_candidate(0, "codex", "codex-official", "gpt-6.3-astra", Some(10.0), None);
+        let mut line = mk_candidate(
+            0,
+            "codex",
+            "codex-official",
+            "gpt-6.3-astra",
+            Some(10.0),
+            None,
+        );
         line.auto_model = true;
         line.model = None;
         line.model_options = LISTED.iter().map(|s| s.to_string()).collect();
@@ -2619,7 +2668,14 @@ mod tests {
         assert_eq!(out.model.as_deref(), Some("gpt-6.3-astra"));
 
         // Same for Claude: the 4.7 / 4.8 / 5 releases sit between two table entries.
-        let mut claude = mk_candidate(0, "claude", "claude-official", "claude-opus-5-5", Some(10.0), None);
+        let mut claude = mk_candidate(
+            0,
+            "claude",
+            "claude-official",
+            "claude-opus-5-5",
+            Some(10.0),
+            None,
+        );
         claude.auto_model = true;
         claude.model = None;
         claude.model_options = [

@@ -98,10 +98,9 @@ pub(crate) async fn create_dispatch_target(
         // Routing is deliberately NOT inherited from the dispatching session.
         // Copying the Master's pinned `provider`/`model` pins the new task to a
         // single line, and a pinned line has no failover pool: one upstream 429
-        // then kills the whole task. Leaving both `provider` and
-        // `providerSelection` unset is exactly what lets the global smart
-        // policy (`provider-defaults.json` → `globalAuto`) choose per task,
-        // with the static default as the graceful fallback.
+        // then kills the whole task. Callers request `"smart"` or a preset via
+        // `providerSelection`, or leave both unset to fall back to the lane's
+        // static default.
         for key in ["model", "provider", "providerSelection"] {
             if let Some(value) = spec.get(key).cloned() {
                 runtime.insert(key.into(), value);
@@ -139,14 +138,14 @@ pub(crate) async fn create_dispatch_target(
                 None => runtime.remove("providerSelection"),
             };
         }
-        // Nothing pinned and no pool for the turn to fail over inside (only
-        // the claude lane consults the global smart policy): fall back to this
-        // machine's default line for the lane, exactly as the task-creation
-        // route does, instead of silently reusing the dispatcher's own line.
+        // Nothing pinned and no pool for the turn to fail over inside: fall
+        // back to this machine's default line for the lane, exactly as the
+        // task-creation route does, instead of silently reusing the
+        // dispatcher's own line.
         let pinned = ["provider", "providerSelection"]
             .iter()
             .any(|key| runtime.get(*key).is_some_and(|value| !value.is_null()));
-        if !pinned && !lane_follows_global_smart(&root, &cli_name) {
+        if !pinned {
             if let Some(default) = lane_default_provider(&root, &home, &cli_name)? {
                 runtime.insert("provider".into(), default);
             }
@@ -185,7 +184,7 @@ fn resolve_provider_selection(
     cli: &str,
     request: &str,
 ) -> Result<Option<Value>, String> {
-    use multicc_core::global_auto_provider::{self as auto, GlobalAutoConfig};
+    use multicc_core::run_config_presets;
     let document: Value = std::fs::read(root.join("run-config-presets.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -195,47 +194,27 @@ fn resolve_provider_selection(
         .get(crate::app::run_config_presets::OFFICIAL_OVERRIDE_KEY)
         .filter(|value| value.is_object())
         .cloned();
-    let smart = request.eq_ignore_ascii_case("smart");
-    if !smart
-        && !presets
-            .iter()
-            .any(|preset| preset["id"].as_str() == Some(request))
-        && request != multicc_core::run_config_presets::OFFICIAL_GLOBAL_SMART_ID
+    let preset = if request.eq_ignore_ascii_case("smart")
+        || request == run_config_presets::OFFICIAL_GLOBAL_SMART_ID
     {
-        return Err("provider_selection_not_found".into());
-    }
-    // The official "全局智能" preset carries an empty candidate list (it means
-    // "every line except the excluded ones"), so it resolves through the same
-    // all-available pool builder as a bare "smart" request.
-    let scoped_preset =
-        !smart && request != multicc_core::run_config_presets::OFFICIAL_GLOBAL_SMART_ID;
-    let config = if scoped_preset {
-        GlobalAutoConfig {
-            enabled: true,
-            strategy: "smart".into(),
-            scope: "preset".into(),
-            preset_id: Some(request.to_owned()),
-            ..GlobalAutoConfig::default()
-        }
+        run_config_presets::official_preset_with_override(official_override.as_ref())
     } else {
-        // Named by the official preset (or a bare "smart"): route by whatever
-        // the user saved on 「全局智能」 — exclusions and custom routing rules
-        // included — instead of the bare defaults.
-        auto::config_for_official_preset(
-            &multicc_core::run_config_presets::official_preset_with_override(
-                official_override.as_ref(),
-            ),
-        )
+        presets
+            .into_iter()
+            .find(|preset| preset["id"].as_str() == Some(request))
+            .ok_or_else(|| "provider_selection_not_found".to_string())?
     };
     let providers = provider_catalog_for(root, home, cli);
-    Ok(auto::build_selection(&config, &providers, &presets, cli))
+    Ok(run_config_presets::build_selection_from_preset(
+        &preset, &providers, cli,
+    ))
 }
 
 /// Runs a caller-supplied literal selection through the same normalizer the
 /// session configuration route uses, so a dispatched task never persists a
 /// shape the turn-time resolver would reject. `None` means "use the default
-/// policy". Server-built selections skip this: `build_selection` already emits
-/// the canonical shape the global policy feeds in directly.
+/// policy". Server-built selections skip this: `build_selection_from_preset`
+/// already emits the canonical shape the turn-time resolver expects.
 fn normalize_selection(selection: &Value) -> Option<Value> {
     let request = json!({
         "input": selection,
@@ -250,16 +229,6 @@ fn normalize_selection(selection: &Value) -> Option<Value> {
         .get("selection")
         .cloned()
         .filter(|value| !value.is_null())
-}
-
-/// True when the turn-time resolver hands this lane to the global smart policy
-/// as soon as nothing is pinned. Only the claude lane consults `globalAuto`;
-/// codex resolves its own provider before that check is ever reached.
-fn lane_follows_global_smart(root: &std::path::Path, cli: &str) -> bool {
-    if matches!(cli, "codex" | "codex-exp") {
-        return false;
-    }
-    crate::app::global_auto_provider::load_config(root).is_some_and(|config| config.enabled)
 }
 
 /// This machine's configured default line for the lane, mirroring the task
