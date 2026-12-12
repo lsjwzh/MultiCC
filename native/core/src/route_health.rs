@@ -20,6 +20,9 @@ const HEALTH_FILE: &str = "route-health.json";
 const MAX_RECORDS: usize = 128;
 const RECORD_RETAIN_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
 const REFRESH_NOTE_WINDOW_MS: f64 = 30.0 * 60.0 * 1000.0;
+/// A quota or balance snapshot older than this proves nothing about the account
+/// today, so it cannot release a payment, credential or model block.
+const RELEASE_EVIDENCE_MAX_AGE_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -106,6 +109,20 @@ impl FaultKind {
             ),
             FaultKind::RequestSide => (0.0, 1.0, 0.0, 0.0, 0.0, 0.0),
         }
+    }
+
+    /// Failures about payment, credentials or the model itself. They do not heal
+    /// with time: a line whose subscription ran out or whose key was revoked is
+    /// just as broken a day later, so the cooldown clock never releases it. Only
+    /// a healthy quota refresh newer than the failure, a successful call, or a
+    /// manual clear does. (Load conflicts, 5xx, network and CLI failures are the
+    /// opposite: they pass by themselves, so they only block while cooling and
+    /// are then probed again.)
+    pub fn needs_evidence_to_release(self) -> bool {
+        matches!(
+            self,
+            FaultKind::QuotaExhausted | FaultKind::AuthError | FaultKind::ModelUnsupported
+        )
     }
 
     pub fn recovers_on_quota_refresh(self) -> bool {
@@ -390,6 +407,16 @@ pub struct RouteHealthSignal {
     pub recovered_by_refresh: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_note: Option<String>,
+    /// The route must not be picked by the smart pool at all while this is set:
+    /// either it is inside a short cooldown, or the failure was about payment,
+    /// credentials or the model and only a refresh, a success or a manual clear
+    /// releases it (never the clock). `state` stays `"cooling_down"` so every
+    /// existing `state == "cooling_down"` check keeps treating it as unusable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hard_blocked: bool,
+    /// Why `hard_blocked` is set, in plain words, for `skipped` reasons and UI notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_reason: Option<String>,
 }
 
 impl RouteHealthSignal {
@@ -403,6 +430,8 @@ impl RouteHealthSignal {
             consecutive_failures: 0,
             recovered_by_refresh: false,
             context_note: None,
+            hard_blocked: false,
+            block_reason: None,
         }
     }
 }
@@ -676,7 +705,9 @@ impl RouteHealthLedger {
         let cli_norm = cli.trim().to_ascii_lowercase();
         let mut changed = false;
         for rec in self.records.values_mut() {
-            if rec.scope != "provider" || rec.provider_id != pid {
+            // 线路级和模型级记录都跟随该线路的额度刷新（模型级的 404 / 模型不支持
+            // 同样要等到这个线路被证明可用才放行）。CLI 级记录与线路无关，不在此列。
+            if !matches!(rec.scope.as_str(), "provider" | "model") || rec.provider_id != pid {
                 continue;
             }
             if !cli_norm.is_empty() && rec.cli != cli_norm {
@@ -690,16 +721,19 @@ impl RouteHealthLedger {
             if rec.consecutive_failures == 0 && rec.cooldown_until_ms <= 0.0 {
                 continue;
             }
-            if !rec.kind.recovers_on_quota_refresh() {
+            if !rec.kind.recovers_on_quota_refresh() && rec.kind != FaultKind::ModelUnsupported {
                 continue;
             }
-            if healthy_refresh && fetched_at.is_some_and(|f| f > rec.last_failure_at_ms) {
+            // 这份快照要新鲜（一天内）且晚于失败，才算「最近的余额信息」。
+            let fresh = fetched_at.is_some_and(|f| now_ms - f <= RELEASE_EVIDENCE_MAX_AGE_MS);
+            if healthy_refresh && fresh && fetched_at.is_some_and(|f| f > rec.last_failure_at_ms) {
                 rec.consecutive_failures = 0;
                 rec.cooldown_until_ms = 0.0;
                 rec.last_recovered_at_ms = fetched_at.or(Some(now_ms));
                 rec.recovered_reason = Some(match rec.kind {
                     FaultKind::QuotaExhausted => "额度/余额刷新后已恢复可用".to_string(),
                     FaultKind::AuthError => "凭据/额度刷新正常，已解除异常降权".to_string(),
+                    FaultKind::ModelUnsupported => "线路额度刷新正常，已重新放行该模型".to_string(),
                     _ => "最新状态刷新健康，已解除短暂避让".to_string(),
                 });
                 changed = true;
@@ -818,12 +852,13 @@ impl RouteHealthLedger {
             let remaining = rec.cooldown_until_ms - now_ms;
             let label = rec.provider_name.as_deref().unwrap_or(&rec.provider_id);
 
-            let signal = if remaining > 0.0 {
+            let signal = if remaining > 0.0 && !rec.kind.needs_evidence_to_release() {
+                // 并发冲突 / 5xx / 网络 / CLI：冷却期内硬排除，冷却过后自动半开探测。
                 let extra = ((rec.consecutive_failures.saturating_sub(1)) as f64 * 3.0).min(8.0);
                 let penalty = (cool_penalty + extra).min(45.0);
                 let secs = (remaining / 1000.0).ceil() as u64;
                 let note = format!(
-                    "{label}({}) {}（连续{}次，冷却剩余约{}s，过后自动复测）",
+                    "{label}({}) {}（连续{}次，冷却剩余约{}s，冷却期内不参与选线，过后自动复测）",
                     rec.cli,
                     rec.kind.zh_label(),
                     rec.consecutive_failures,
@@ -838,6 +873,29 @@ impl RouteHealthLedger {
                     consecutive_failures: rec.consecutive_failures,
                     recovered_by_refresh: false,
                     context_note: Some(note),
+                    hard_blocked: true,
+                    block_reason: Some(format!("冷却中（{}）", rec.kind.zh_label())),
+                }
+            } else if rec.kind.needs_evidence_to_release() {
+                // 付费 / 凭据 / 模型：不因时间放行。要等额度刷新健康、一次成功调用或手动清除。
+                let remaining = remaining.max(0.0);
+                let note = format!(
+                    "{label}({}) {}（连续{}次，已排除出选线，需额度刷新成功或手动刷新/清除后才会恢复）",
+                    rec.cli,
+                    rec.kind.zh_label(),
+                    rec.consecutive_failures
+                );
+                RouteHealthSignal {
+                    state: "cooling_down".to_string(),
+                    penalty: 45.0,
+                    fault_kind: Some(rec.kind),
+                    analysis: Some(rec.analysis.clone()),
+                    cooldown_remaining_ms: remaining,
+                    consecutive_failures: rec.consecutive_failures,
+                    recovered_by_refresh: false,
+                    context_note: Some(note),
+                    hard_blocked: true,
+                    block_reason: Some(format!("{}，等待额度刷新或手动恢复", rec.kind.zh_label())),
                 }
             } else {
                 let elapsed_after = -remaining;
@@ -858,14 +916,26 @@ impl RouteHealthLedger {
                         consecutive_failures: rec.consecutive_failures,
                         recovered_by_refresh: false,
                         context_note: Some(note),
+                        ..RouteHealthSignal::healthy()
                     }
                 } else {
                     RouteHealthSignal::healthy()
                 }
             };
 
-            if signal.penalty > worst.penalty {
+            // 一旦任何一层（CLI / 线路 / 模型）把这条路由硬阻断，结果就是硬阻断，
+            // 不能被另一层扣分更高但仍可用的信号盖掉。
+            let blocked_before = worst.hard_blocked;
+            let blocked_by = signal.hard_blocked;
+            if signal.penalty > worst.penalty || (blocked_by && !blocked_before) {
+                let keep_block = blocked_before && !blocked_by;
+                let (reason, flag) = (worst.block_reason.clone(), worst.hard_blocked);
                 worst = signal;
+                if keep_block {
+                    worst.hard_blocked = flag;
+                    worst.block_reason = reason;
+                    worst.state = "cooling_down".to_string();
+                }
             }
         }
 
@@ -964,6 +1034,10 @@ impl RouteHealthLedger {
 
     fn prune(&mut self, now_ms: f64) {
         self.records.retain(|_, r| {
+            // 仍在等证据才能放行的阻断记录不能被时间清掉，否则 24h 后会悄悄放行。
+            if r.consecutive_failures > 0 && r.kind.needs_evidence_to_release() {
+                return true;
+            }
             let latest = r
                 .last_failure_at_ms
                 .max(r.last_recovered_at_ms.unwrap_or(0.0));
@@ -973,10 +1047,16 @@ impl RouteHealthLedger {
             if let Some(oldest) = self
                 .records
                 .iter()
+                // 先淘汰可以靠时间放行的记录；等证据放行的阻断记录最后才动。
                 .min_by(|a, b| {
-                    a.1.last_failure_at_ms
-                        .partial_cmp(&b.1.last_failure_at_ms)
-                        .unwrap_or(std::cmp::Ordering::Equal)
+                    let pinned = |r: &RouteHealthRecord| {
+                        r.consecutive_failures > 0 && r.kind.needs_evidence_to_release()
+                    };
+                    pinned(a.1).cmp(&pinned(b.1)).then_with(|| {
+                        a.1.last_failure_at_ms
+                            .partial_cmp(&b.1.last_failure_at_ms)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
                 })
                 .map(|(k, _)| k.clone())
             {
@@ -1141,6 +1221,58 @@ pub fn evaluate_route(
             ),
             false,
         )
+    })
+}
+
+/// The subset of `models` of one line that a model-level record blocks right now.
+///
+/// A line lists several models (`ANTHROPIC_MODEL`, the tier slots, `modelOptions`)
+/// but `evaluate_route` is asked about one. A 404 on one of them must keep only
+/// that model out of the pool, not the whole line, so the smart pool asks here
+/// per model. One ledger read answers for all of them; `evaluate_route` per model
+/// would read the file once for each.
+///
+/// A line-level block (payment, credentials, a cooling line) is not reported
+/// here: it already excludes the line as a whole.
+pub fn blocked_models(
+    data_root: Option<&Path>,
+    cli: &str,
+    provider_id: &str,
+    models: &[String],
+    now_ms: f64,
+) -> Vec<String> {
+    if models.is_empty() {
+        return Vec::new();
+    }
+    with_ledger_mut(data_root, false, |ledger| {
+        let line_blocked = ledger
+            .evaluate_route(cli, provider_id, None, now_ms)
+            .hard_blocked;
+        let mut out = Vec::new();
+        for model in models {
+            let trimmed = model.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let upstream = match data_root {
+                Some(root) if ledger.has_foreign_model_record(cli, provider_id, trimmed) => {
+                    resolve_provider_upstream(root, cli, provider_id)
+                }
+                _ => None,
+            };
+            let signal = ledger.evaluate_route_with_upstream(
+                cli,
+                provider_id,
+                upstream.as_deref(),
+                Some(trimmed),
+                now_ms,
+            );
+            // Blocked for this model only: the line itself is fine without it.
+            if signal.hard_blocked && !line_blocked {
+                out.push(model.clone());
+            }
+        }
+        (out, false)
     })
 }
 
@@ -1313,6 +1445,300 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("恢复可用"));
+    }
+
+    const DAY: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
+
+    fn fail(
+        ledger: &mut RouteHealthLedger,
+        status: u16,
+        message: &str,
+        model: Option<&str>,
+        at: f64,
+    ) {
+        ledger.record_failure(
+            &FaultReport {
+                cli: "claude".to_string(),
+                provider_id: "line".to_string(),
+                model: model.map(str::to_string),
+                http_status: Some(status),
+                message: Some(message.to_string()),
+                ..Default::default()
+            },
+            at,
+        );
+    }
+
+    /// A refresh snapshot as the quota bar caches it.
+    fn healthy_snapshot(fetched_at: f64) -> Value {
+        json!({ "fetchedAt": fetched_at, "status": "ok", "summary": { "windows": [ { "usedPercent": 10.0 } ] } })
+    }
+
+    /// Short failures block only while cooling and then are probed again.
+    #[test]
+    fn short_failures_are_blocked_while_cooling_and_released_by_the_clock() {
+        let mut ledger = RouteHealthLedger::default();
+        let t0 = 1_760_000_000_000.0;
+        fail(&mut ledger, 503, "upstream bad gateway", None, t0);
+        let cooling = ledger.evaluate_route("claude", "line", None, t0 + 10_000.0);
+        assert!(cooling.hard_blocked, "{cooling:?}");
+        assert_eq!(cooling.state, "cooling_down");
+        // 60s cooldown, then a 4 minute half-open probe, then healthy again.
+        let probing = ledger.evaluate_route("claude", "line", None, t0 + 2.0 * 60_000.0);
+        assert!(!probing.hard_blocked, "{probing:?}");
+        assert_eq!(probing.state, "recovering");
+        let healed = ledger.evaluate_route("claude", "line", None, t0 + 10.0 * 60_000.0);
+        assert!(
+            !healed.hard_blocked && healed.state == "healthy",
+            "{healed:?}"
+        );
+    }
+
+    /// Payment, credential and model failures do not heal with time.
+    #[test]
+    fn payment_credential_and_model_failures_stay_blocked_until_evidence() {
+        let t0 = 1_760_000_000_000.0;
+        for (status, message, model, kind) in [
+            (402, "insufficient balance", None, FaultKind::QuotaExhausted),
+            (
+                400,
+                "your subscription has expired",
+                None,
+                FaultKind::QuotaExhausted,
+            ),
+            (401, "invalid api key", None, FaultKind::AuthError),
+            (
+                404,
+                "model not found",
+                Some("m-1"),
+                FaultKind::ModelUnsupported,
+            ),
+        ] {
+            let mut ledger = RouteHealthLedger::default();
+            fail(&mut ledger, status, message, model, t0);
+            for later in [1_000.0, 20.0 * 60_000.0, DAY - 1.0, 3.0 * DAY] {
+                let signal = ledger.evaluate_route("claude", "line", model, t0 + later);
+                assert!(signal.hard_blocked, "{kind:?} after {later}ms: {signal:?}");
+                assert_eq!(
+                    signal.state, "cooling_down",
+                    "existing checks must still see it"
+                );
+                assert_eq!(signal.fault_kind, Some(kind));
+                assert!(signal.block_reason.is_some());
+            }
+            // The 24h record retention must not quietly release it either.
+            ledger
+                .records
+                .values_mut()
+                .for_each(|r| r.last_failure_at_ms = t0);
+            ledger.prune(t0 + 3.0 * DAY);
+            assert!(
+                ledger
+                    .evaluate_route("claude", "line", model, t0 + 3.0 * DAY)
+                    .hard_blocked,
+                "{kind:?} was pruned"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fresh_healthy_refresh_after_the_failure_releases_a_payment_block() {
+        let mut ledger = RouteHealthLedger::default();
+        let t0 = 1_760_000_000_000.0;
+        fail(&mut ledger, 402, "insufficient balance", None, t0);
+        let now = t0 + 2.0 * 60.0 * 60_000.0;
+
+        // A snapshot from before the failure proves nothing.
+        assert!(!ledger.reconcile_with_limit_entry(
+            "claude",
+            "line",
+            &healthy_snapshot(t0 - 1_000.0),
+            now
+        ));
+        assert!(
+            ledger
+                .evaluate_route("claude", "line", None, now)
+                .hard_blocked
+        );
+
+        // A healthy snapshot after the failure but more than a day old is stale.
+        let late = t0 + 3.0 * DAY;
+        assert!(!ledger.reconcile_with_limit_entry(
+            "claude",
+            "line",
+            &healthy_snapshot(t0 + 60_000.0),
+            late
+        ));
+        assert!(
+            ledger
+                .evaluate_route("claude", "line", None, late)
+                .hard_blocked
+        );
+
+        // An exhausted account is not evidence of recovery.
+        let exhausted = json!({ "fetchedAt": now, "status": "exhausted" });
+        assert!(!ledger.reconcile_with_limit_entry("claude", "line", &exhausted, now));
+        assert!(
+            ledger
+                .evaluate_route("claude", "line", None, now)
+                .hard_blocked
+        );
+
+        // Fresh, healthy and newer than the failure: released.
+        assert!(ledger.reconcile_with_limit_entry(
+            "claude",
+            "line",
+            &healthy_snapshot(now - 1_000.0),
+            now
+        ));
+        let released = ledger.evaluate_route("claude", "line", None, now + 1_000.0);
+        assert!(!released.hard_blocked, "{released:?}");
+        assert_eq!(released.state, "healthy");
+    }
+
+    #[test]
+    fn a_healthy_refresh_also_releases_a_blocked_model_but_a_success_or_clear_works_too() {
+        let t0 = 1_760_000_000_000.0;
+        let now = t0 + 60_000.0 * 30.0;
+
+        let mut by_refresh = RouteHealthLedger::default();
+        fail(&mut by_refresh, 404, "model not found", Some("m-1"), t0);
+        assert!(
+            by_refresh
+                .evaluate_route("claude", "line", Some("m-1"), now)
+                .hard_blocked
+        );
+        assert!(by_refresh.reconcile_with_limit_entry(
+            "claude",
+            "line",
+            &healthy_snapshot(now - 5_000.0),
+            now
+        ));
+        assert!(
+            !by_refresh
+                .evaluate_route("claude", "line", Some("m-1"), now)
+                .hard_blocked
+        );
+
+        let mut by_success = RouteHealthLedger::default();
+        fail(&mut by_success, 401, "invalid api key", None, t0);
+        assert!(by_success.record_success("claude", "line", None, now));
+        assert!(
+            !by_success
+                .evaluate_route("claude", "line", None, now)
+                .hard_blocked
+        );
+
+        let mut by_clear = RouteHealthLedger::default();
+        fail(&mut by_clear, 402, "insufficient balance", None, t0);
+        assert_eq!(by_clear.clear(Some("claude"), Some("line")), 1);
+        assert!(
+            !by_clear
+                .evaluate_route("claude", "line", None, now)
+                .hard_blocked
+        );
+    }
+
+    /// The model layer blocks one model only; the other models of the line stay usable.
+    #[test]
+    fn a_blocked_model_does_not_block_its_siblings_and_layers_combine_to_blocked() {
+        let t0 = 1_760_000_000_000.0;
+        let now = t0 + 10.0 * 60_000.0;
+        let mut ledger = RouteHealthLedger::default();
+        fail(&mut ledger, 404, "model not found", Some("m-bad"), t0);
+        assert!(
+            ledger
+                .evaluate_route("claude", "line", Some("m-bad"), now)
+                .hard_blocked
+        );
+        assert!(
+            !ledger
+                .evaluate_route("claude", "line", Some("m-good"), now)
+                .hard_blocked
+        );
+
+        // The line is in a half-open probe, the model is blocked: blocked wins even
+        // though the probe's penalty is the smaller one.
+        let mut mixed = RouteHealthLedger::default();
+        fail(&mut mixed, 503, "bad gateway", None, t0);
+        fail(&mut mixed, 404, "model not found", Some("m-bad"), t0);
+        let signal =
+            mixed.evaluate_route("claude", "line", Some("m-bad"), t0 + 90_000.0 + 10_000.0);
+        assert!(signal.hard_blocked, "{signal:?}");
+
+        // The line is blocked and the model is merely cooling: still blocked.
+        let mut other = RouteHealthLedger::default();
+        fail(&mut other, 401, "invalid api key", None, t0);
+        fail(&mut other, 503, "bad gateway", Some("m-1"), t0);
+        let signal = other.evaluate_route("claude", "line", Some("m-1"), t0 + 5_000.0);
+        assert!(signal.hard_blocked, "{signal:?}");
+    }
+
+    /// 128 records is a cap, and it must drop what time heals before a block that is
+    /// waiting for evidence.
+    #[test]
+    fn blocked_models_lists_only_the_models_a_model_record_blocks() {
+        let t0 = 1_760_000_000_000.0;
+        let now = t0 + 60_000.0;
+        let models: Vec<String> = ["ark-code-latest", "deepseek-v4-pro", "glm-5.2"]
+            .iter()
+            .map(|m| m.to_string())
+            .collect();
+        let dir =
+            std::env::temp_dir().join(format!("multicc-blocked-models-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let report = |status, message: &str, model: Option<&str>| FaultReport {
+            cli: "claude".to_string(),
+            provider_id: "line".to_string(),
+            model: model.map(str::to_string),
+            http_status: Some(status),
+            message: Some(message.to_string()),
+            ..Default::default()
+        };
+        // Nothing recorded: nothing blocked.
+        assert!(blocked_models(Some(&dir), "claude", "line", &models, now).is_empty());
+        // A 404 on one model blocks that model and not its siblings.
+        record_failure(
+            Some(&dir),
+            &report(404, "model not found", Some("ark-code-latest")),
+            t0,
+        );
+        assert_eq!(
+            blocked_models(Some(&dir), "claude", "line", &models, now),
+            vec!["ark-code-latest".to_string()]
+        );
+        // A line-level block is the line's business: it is not repeated per model.
+        record_failure(Some(&dir), &report(401, "invalid api key", None), t0);
+        assert!(blocked_models(Some(&dir), "claude", "line", &models, now).is_empty());
+        assert!(evaluate_route(Some(&dir), "claude", "line", None, now).hard_blocked);
+        // Another line is untouched.
+        assert!(blocked_models(Some(&dir), "claude", "other", &models, now).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_record_cap_never_evicts_a_block_waiting_for_evidence() {
+        let t0 = 1_760_000_000_000.0;
+        let mut ledger = RouteHealthLedger::default();
+        fail(&mut ledger, 402, "insufficient balance", None, t0);
+        for i in 0..(MAX_RECORDS + 20) {
+            ledger.record_failure(
+                &FaultReport {
+                    cli: "claude".to_string(),
+                    provider_id: format!("noise-{i}"),
+                    http_status: Some(503),
+                    ..Default::default()
+                },
+                t0 + 1_000.0 + i as f64,
+            );
+        }
+        assert!(ledger.records.len() <= MAX_RECORDS);
+        assert!(
+            ledger
+                .evaluate_route("claude", "line", None, t0 + 5_000.0)
+                .hard_blocked
+        );
     }
 
     #[test]

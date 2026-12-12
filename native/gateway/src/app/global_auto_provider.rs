@@ -267,8 +267,9 @@ fn build_preview_candidates(
                 .as_str()
                 .or_else(|| meta.and_then(|p| p["model"].as_str()))
                 .map(str::to_string);
+            // 线路级信号只看 provider/CLI 层（model=None），型号级阻断走 blocked_models。
             let route_health_sig =
-                route_health::evaluate_route(Some(data_root), &cli, &pid, model.as_deref(), now);
+                route_health::evaluate_route(Some(data_root), &cli, &pid, None, now);
             let model_options: Vec<String> = meta
                 .and_then(|p| p["modelOptions"].as_array())
                 .map(|arr| {
@@ -278,6 +279,10 @@ fn build_preview_candidates(
                         .collect()
                 })
                 .unwrap_or_default();
+            let mut pool_models: Vec<String> = model.iter().cloned().collect();
+            pool_models.extend(model_options.iter().cloned());
+            let blocked_models =
+                route_health::blocked_models(Some(data_root), &cli, &pid, &pool_models, now);
             SmartCandidateInput {
                 index: idx,
                 cli,
@@ -299,6 +304,7 @@ fn build_preview_candidates(
                 in_flight_turns: 0,
                 claude_workflow: None,
                 route_health: Some(route_health_sig),
+                blocked_models,
             }
         })
         .collect()

@@ -490,6 +490,11 @@ impl Provider {
                 now,
             );
             if health.state == "cooling_down" {
+                // Hard-blocked routes are not a fallback: only short cooldowns may
+                // be retried after every healthy line is gone.
+                if health.hard_blocked {
+                    continue;
+                }
                 cooling.push((id, model));
             } else {
                 healthy.push((id, model));
@@ -1512,6 +1517,11 @@ pub(super) fn next_cross_cli_candidate(
             now,
         );
         if health.state == "cooling_down" {
+            // Same rule as the same-lane fallback: a hard-blocked cross-CLI
+            // target is never the last resort.
+            if health.hard_blocked {
+                continue;
+            }
             cooling.push(cand);
         } else {
             healthy.push(cand);
@@ -2104,11 +2114,22 @@ async fn prepare_smart_verdict(
                 };
                 let key = format!("claude:{id}");
                 let entry = snap_json.get("entries").and_then(|m| m.get(&key)).cloned();
+                // 线路级信号只看 provider/CLI 层（model=None）；型号级阻断单独落到
+                // blocked_models，避免默认型号坏掉时整条线路被误排除。
                 let route_health_sig = multicc_core::route_health::evaluate_route(
                     Some(&root_for_health),
                     "claude",
                     id,
-                    model.as_deref(),
+                    None,
+                    now,
+                );
+                let mut pool_models: Vec<String> = model.iter().cloned().collect();
+                pool_models.extend(model_options.iter().cloned());
+                let blocked_models = multicc_core::route_health::blocked_models(
+                    Some(&root_for_health),
+                    "claude",
+                    id,
+                    &pool_models,
                     now,
                 );
                 smart_cands.push(multicc_core::smart_routing::SmartCandidateInput {
@@ -2129,6 +2150,7 @@ async fn prepare_smart_verdict(
                     in_flight_turns: 0,
                     claude_workflow: row["claudeWorkflow"].as_bool(),
                     route_health: Some(route_health_sig),
+                    blocked_models,
                 });
             }
         }
@@ -2365,11 +2387,13 @@ fn choose(
                     multicc_core::route_health::sync_limit_entry(Some(root), "claude", &id, e, now);
                 }
                 let model_opt = c["model"].as_str().map(ToOwned::to_owned);
+                // 线路级信号只看 provider/CLI 层（model=None）；型号级阻断落到
+                // blocked_models，默认型号坏掉不会牵连整条线路。
                 let route_health_sig = multicc_core::route_health::evaluate_route(
                     Some(root),
                     "claude",
                     &id,
-                    model_opt.as_deref(),
+                    None,
                     now,
                 );
                 let models: Vec<String> = providers
@@ -2377,6 +2401,15 @@ fn choose(
                     .and_then(|p| p.as_ref())
                     .map(collect_provider_models)
                     .unwrap_or_default();
+                let mut pool_models: Vec<String> = model_opt.iter().cloned().collect();
+                pool_models.extend(models.iter().cloned());
+                let blocked_models = multicc_core::route_health::blocked_models(
+                    Some(root),
+                    "claude",
+                    &id,
+                    &pool_models,
+                    now,
+                );
                 multicc_core::smart_routing::SmartCandidateInput {
                     index: idx,
                     cli: "claude".to_string(),
@@ -2396,6 +2429,7 @@ fn choose(
                     in_flight_turns: 0,
                     claude_workflow: c["claudeWorkflow"].as_bool(),
                     route_health: Some(route_health_sig),
+                    blocked_models,
                 }
             })
             .collect();
