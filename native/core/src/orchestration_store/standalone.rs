@@ -186,7 +186,14 @@ fn failure_tag(result: &Value) -> String {
         parts.push(name.to_owned());
     }
     if let Some(retryable) = result["retryable"].as_bool() {
-        parts.push(if retryable { "可重试" } else { "不可重试" }.to_owned());
+        parts.push(
+            if retryable {
+                "可重试"
+            } else {
+                "不可重试"
+            }
+            .to_owned(),
+        );
     }
     if parts.is_empty() {
         return String::new();
@@ -1063,7 +1070,9 @@ mod tests {
         for source in ["turn_failed", "missing_dispatch_slave"] {
             assert!(super::super::is_correctable_failure_source(source));
         }
-        assert!(!super::super::is_correctable_failure_source("dispatch_cancel"));
+        assert!(!super::super::is_correctable_failure_source(
+            "dispatch_cancel"
+        ));
 
         // One-way dispatch never synthesizes a receipt verdict at all.
         let one_way = to_serde(&outcome(

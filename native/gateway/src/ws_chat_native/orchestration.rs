@@ -110,11 +110,7 @@ pub(crate) async fn create_dispatch_target(
         // Effort and agent shape *how* the worker works rather than which line
         // it dials, so they still follow the source within the same CLI family.
         for key in ["effort", "agent"] {
-            let inherited = if inherit_shape {
-                source.get(key)
-            } else {
-                None
-            };
+            let inherited = if inherit_shape { source.get(key) } else { None };
             if let Some(value) = spec
                 .get(key)
                 .cloned()
@@ -212,7 +208,11 @@ fn resolve_provider_selection(
     let config = GlobalAutoConfig {
         enabled: true,
         strategy: "smart".into(),
-        scope: if scoped_preset { "preset".into() } else { "all_available".into() },
+        scope: if scoped_preset {
+            "preset".into()
+        } else {
+            "all_available".into()
+        },
         preset_id: scoped_preset.then(|| request.to_owned()),
         ..GlobalAutoConfig::default()
     };
@@ -284,11 +284,7 @@ fn lane_default_provider(
     .map_err(str::to_owned)
 }
 
-fn provider_catalog_for(
-    root: &std::path::Path,
-    home: &std::path::Path,
-    cli: &str,
-) -> Vec<Value> {
+fn provider_catalog_for(root: &std::path::Path, home: &std::path::Path, cli: &str) -> Vec<Value> {
     let kind = if matches!(cli, "codex" | "codex-exp") {
         "codex"
     } else {

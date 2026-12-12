@@ -2,9 +2,8 @@
 //!
 //! 执行流程（对上层完全透明，stdout 输出标准 `agy --output-format stream-json` NDJSON）：
 //! 1. 解析目标配置（优先读环境变量 `MULTICC_AGY_REMOTE_ACCOUNT_JSON`，不暴露于 argv）；
-//! 2. SSH 幂等引导远端 VPS：部署零依赖 `~/.multicc-remote/bin/host-exec-mcp.cjs`、写入
-//!    `$HOME/.gemini/config/mcp_config.json`（无密钥），并创建/解析远端工作区绝对路径；
-//! 3. 若 `fileMode == "mutagen"`，校验并创建/刷新 Mutagen 纯源码双向同步会话；
+//! 2. 定位既有 Mutagen 会话，SSH 引导远端 VPS 并检查其工作区，新会话按需创建目录；
+//! 3. 若 `fileMode == "mutagen"`，校验两端工作区并完成启动前同步；
 //! 4. 在本机 `127.0.0.1:0` 启动一次性 Host-Exec 环回服务（256-bit 随机 Bearer Token + 严格
 //!    工作区路径越狱防护），并在每次命令前后自动 `mutagen sync flush`；
 //! 5. 通过 `ssh -R 127.0.0.1:<remotePort>:127.0.0.1:<localPort>` 建立反向隧道，经 stdin
@@ -23,16 +22,18 @@ use tokio::sync::Mutex;
 
 use multicc_core::agy_remote::{
     build_remote_agy_exec_command, build_remote_bootstrap_script, mutagen_session_name,
-    parse_remote_target, posix_shell_quote, remote_workspace_rel_or_abs, resolve_mutagen_ignores,
-    RemoteAgyTarget, RemoteExecSpec, DEFAULT_REMOTE_AGY_BIN, FILE_MODE_MUTAGEN,
-    REMOTE_COMMON_PATH_EXPORT,
+    parse_remote_target, posix_shell_quote, remote_workspace_rel_or_abs, RemoteAgyTarget,
+    RemoteExecSpec, DEFAULT_REMOTE_AGY_BIN, FILE_MODE_MUTAGEN, REMOTE_COMMON_PATH_EXPORT,
 };
 use multicc_core::mutagen_runtime::{
     executable_name, has_complete_managed_install, managed_mutagen_agents, managed_mutagen_bin,
-    managed_mutagen_dir, release_asset_for, resolve_mutagen_bin, MUTAGEN_VERSION,
+    managed_mutagen_data_dir, managed_mutagen_dir, release_asset_for, resolve_mutagen_bin,
+    AGY_WORKSPACE_SYNC_ERROR, MUTAGEN_VERSION,
 };
 
 use crate::host_exec::{generate_token, start_host_exec_server, AsyncHook, HostExecServerConfig};
+
+mod mutagen_session;
 
 const REMOTE_WS_MARKER: &str = "MULTICC_REMOTE_WS=";
 
@@ -89,13 +90,17 @@ pub fn build_ssh_base_args(target: &RemoteAgyTarget) -> Vec<String> {
 /// 发出一条符合 `agy --output-format stream-json` 协议的错误帧，确保 MultiCC
 /// 聊天视图能清晰展示远端桥接失败原因（如缺少 mutagen / SSH 不可达）。
 fn emit_bridge_error(message: &str) {
+    emit_bridge_result_error(message, "remote_bridge_error");
+}
+
+fn emit_bridge_result_error(message: &str, reason: &str) {
     let evt = json!({
         "event": "result",
         "result": {
             "conversation_id": "",
             "status": "ERROR",
             "error": message,
-            "finished_reason": "remote_bridge_error",
+            "finished_reason": reason,
         }
     });
     println!("{evt}");
@@ -209,21 +214,28 @@ pub async fn run_ssh_script(
 async fn bootstrap_remote_workspace(
     target: &RemoteAgyTarget,
     remote_ws_rel_or_abs: &str,
+    existing: Option<(&str, bool)>,
 ) -> Result<String, String> {
     let ws_expr = if remote_ws_rel_or_abs.starts_with('/') {
         posix_shell_quote(remote_ws_rel_or_abs)
     } else {
         format!("\"$HOME/\"{}", posix_shell_quote(remote_ws_rel_or_abs))
     };
-    let full_script = if target.host_account_id.is_some() {
-        format!(
-            "set -e\nmkdir -p {ws_expr}\ncd {ws_expr}\nprintf '{REMOTE_WS_MARKER}%s\\n' \"$(pwd)\"\n"
-        )
+    let bootstrap = if target.host_account_id.is_some() {
+        String::new()
     } else {
-        let bootstrap = build_remote_bootstrap_script(target.remote_home.as_deref());
-        format!(
-            "{bootstrap}\nmkdir -p {ws_expr}\ncd {ws_expr}\nprintf '{REMOTE_WS_MARKER}%s\\n' \"$(pwd)\"\n"
-        )
+        build_remote_bootstrap_script(target.remote_home.as_deref())
+    };
+    let full_script = if let Some((expected_path, require_contents)) = existing {
+        let check = mutagen_session::remote_workspace_check_script(
+            target,
+            remote_ws_rel_or_abs,
+            expected_path,
+            require_contents,
+        );
+        format!("{check}\n{bootstrap}\nprintf '{REMOTE_WS_MARKER}%s\\n' \"$multicc_workspace\"\n")
+    } else {
+        format!("set -e\n{bootstrap}\nmkdir -p {ws_expr}\ncd {ws_expr}\nprintf '{REMOTE_WS_MARKER}%s\\n' \"$(pwd)\"\n")
     };
 
     let (code, stdout, stderr) =
@@ -256,6 +268,9 @@ async fn bootstrap_remote_workspace(
                 return Ok(trimmed.to_string());
             }
         }
+    }
+    if existing.is_some() {
+        return Err("远端 SSH 引导未返回 Mutagen 工作区绝对路径".into());
     }
     Ok(remote_ws_rel_or_abs.to_string())
 }
@@ -456,15 +471,6 @@ pub async fn install_managed_mutagen() -> Result<Value, String> {
     install_managed_mutagen_to(&home, None).await
 }
 
-fn mutagen_remote_endpoint(target: &RemoteAgyTarget, remote_abs_ws: &str) -> String {
-    if let Some(port) = target.ssh_port {
-        if !target.ssh_target.contains(':') {
-            return format!("{}:{port}:{remote_abs_ws}", target.ssh_target);
-        }
-    }
-    format!("{}:{remote_abs_ws}", target.ssh_target)
-}
-
 #[cfg(unix)]
 fn resolve_real_binary(name: &str, exclude_dir: &Path) -> String {
     if name == "ssh" {
@@ -605,7 +611,7 @@ fn prepare_mutagen_ssh_env_in(
     };
     use std::os::unix::fs::PermissionsExt;
 
-    let data_dir = home.join(".multicc").join("mutagen-data");
+    let data_dir = managed_mutagen_data_dir(home);
     let ssh_dir = home.join(".multicc").join("mutagen-ssh");
     std::fs::create_dir_all(&data_dir)
         .map_err(|err| format!("创建 Mutagen 数据目录失败: {err}"))?;
@@ -676,91 +682,6 @@ fn apply_mutagen_ssh_env(cmd: &mut Command, env_dirs: &Option<(PathBuf, PathBuf)
         cmd.env("MUTAGEN_DATA_DIRECTORY", data_dir)
             .env("MUTAGEN_SSH_PATH", ssh_dir);
     }
-}
-
-async fn ensure_mutagen_session(
-    target: &RemoteAgyTarget,
-    session_name: &str,
-    local_cwd: &Path,
-    remote_abs_ws: &str,
-) -> Result<(), String> {
-    let bin = mutagen_bin();
-    let env_dirs = prepare_mutagen_ssh_env(target)?;
-    let mut check_cmd = Command::new(&bin);
-    check_cmd
-        .args(["sync", "list", session_name])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    apply_mutagen_ssh_env(&mut check_cmd, &env_dirs);
-    let check = check_cmd.status().await;
-    if check.is_ok_and(|s| s.success()) {
-        return Ok(());
-    }
-
-    let mut args = vec![
-        "sync".to_string(),
-        "create".to_string(),
-        "--name".to_string(),
-        session_name.to_string(),
-        "--sync-mode".to_string(),
-        "two-way-resolved".to_string(),
-    ];
-    for pattern in resolve_mutagen_ignores(&target.extra_ignores) {
-        args.push("--ignore".to_string());
-        args.push(pattern);
-    }
-    args.push(local_cwd.to_string_lossy().into_owned());
-    args.push(mutagen_remote_endpoint(target, remote_abs_ws));
-
-    let mut create_cmd = Command::new(&bin);
-    create_cmd
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    apply_mutagen_ssh_env(&mut create_cmd, &env_dirs);
-    let out = tokio::time::timeout(Duration::from_secs(45), create_cmd.output())
-        .await
-        .map_err(|_| "创建 Mutagen 同步会话超时".to_string())?
-        .map_err(|err| format!("启动 mutagen sync create 失败: {err}"))?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let detail = if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        };
-        return Err(format!("创建 Mutagen 同步会话失败: {detail}"));
-    }
-    Ok(())
-}
-
-async fn flush_mutagen_session(target: &RemoteAgyTarget, session_name: &str) -> Result<(), String> {
-    let bin = mutagen_bin();
-    let env_dirs = prepare_mutagen_ssh_env(target)?;
-    let mut flush_cmd = Command::new(&bin);
-    flush_cmd
-        .args(["sync", "flush", session_name])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    apply_mutagen_ssh_env(&mut flush_cmd, &env_dirs);
-    let out = tokio::time::timeout(Duration::from_secs(30), flush_cmd.output())
-        .await
-        .map_err(|_| "mutagen sync flush 超时".to_string())?
-        .map_err(|err| format!("执行 mutagen sync flush 失败: {err}"))?;
-
-    if !out.status.success() {
-        let detail = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("mutagen sync flush 失败: {}", detail.trim()));
-    }
-    Ok(())
 }
 
 /// 连通性探针（供 `POST /api/agy/accounts/:id/test` 调用）。
@@ -1036,36 +957,29 @@ pub async fn serve(args: &[String]) -> i32 {
         &machine_id,
         &local_root_str,
     );
-    let use_mutagen = target.file_mode == FILE_MODE_MUTAGEN;
-    let mutagen_session = mutagen_session_name(&machine_id, &local_root_str);
-
-    if use_mutagen {
+    let (remote_abs_ws, mutagen_session) = if target.file_mode == FILE_MODE_MUTAGEN {
         if let Err(err) = check_mutagen_available().await {
-            emit_bridge_error(&err);
+            emit_bridge_result_error(&err, AGY_WORKSPACE_SYNC_ERROR);
             return 1;
         }
-    }
-
-    let remote_abs_ws = match bootstrap_remote_workspace(&target, &remote_ws_rel).await {
-        Ok(ws) => ws,
-        Err(err) => {
-            emit_bridge_error(&err);
-            return 1;
+        let session_name = mutagen_session_name(&machine_id, &local_root_str);
+        match mutagen_session::initialize(&target, &session_name, &local_root, &remote_ws_rel).await
+        {
+            Ok((ws, session)) => (ws, Some(session)),
+            Err(err) => {
+                emit_bridge_result_error(&err, AGY_WORKSPACE_SYNC_ERROR);
+                return 1;
+            }
+        }
+    } else {
+        match bootstrap_remote_workspace(&target, &remote_ws_rel, None).await {
+            Ok(ws) => (ws, None),
+            Err(err) => {
+                emit_bridge_error(&err);
+                return 1;
+            }
         }
     };
-
-    if use_mutagen {
-        if let Err(err) =
-            ensure_mutagen_session(&target, &mutagen_session, &local_root, &remote_abs_ws).await
-        {
-            emit_bridge_error(&err);
-            return 1;
-        }
-        if let Err(err) = flush_mutagen_session(&target, &mutagen_session).await {
-            emit_bridge_error(&err);
-            return 1;
-        }
-    }
 
     let token = match generate_token() {
         Ok(t) => t,
@@ -1075,34 +989,22 @@ pub async fn serve(args: &[String]) -> i32 {
         }
     };
 
-    let (before_exec, after_exec): (Option<AsyncHook>, Option<AsyncHook>) = if use_mutagen {
-        let t1 = target.clone();
-        let t2 = target.clone();
-        let s1 = mutagen_session.clone();
-        let s2 = mutagen_session.clone();
-        (
-            Some(Arc::new(move || {
-                let t = t1.clone();
-                let s = s1.clone();
-                Box::pin(async move { flush_mutagen_session(&t, &s).await })
-            })),
-            Some(Arc::new(move || {
-                let t = t2.clone();
-                let s = s2.clone();
-                Box::pin(async move { flush_mutagen_session(&t, &s).await })
-            })),
-        )
-    } else {
-        (None, None)
-    };
+    let flush_hook: Option<AsyncHook> = mutagen_session.as_ref().map(|session| {
+        let session = session.clone();
+        let hook: AsyncHook = Arc::new(move || {
+            let session = session.clone();
+            Box::pin(async move { session.flush().await })
+        });
+        hook
+    });
 
     let (local_addr, server_handle) = match start_host_exec_server(HostExecServerConfig {
         local_root: local_root.clone(),
         remote_root: remote_abs_ws.clone(),
         file_mode: target.file_mode.clone(),
         token: token.clone(),
-        before_exec,
-        after_exec,
+        before_exec: flush_hook.clone(),
+        after_exec: flush_hook,
     })
     .await
     {
@@ -1231,8 +1133,8 @@ pub async fn serve(args: &[String]) -> i32 {
     };
     let stderr_tail = stderr_task.await.unwrap_or_default();
 
-    if use_mutagen {
-        if let Err(err) = flush_mutagen_session(&target, &mutagen_session).await {
+    if let Some(session) = mutagen_session {
+        if let Err(err) = session.flush().await {
             eprintln!("[agy-remote-bridge] post-turn mutagen flush warning: {err}");
         }
     }

@@ -620,7 +620,9 @@ mod tests {
         assert!(sel["routing"].get("customRules").is_none());
 
         let too_long = "字".repeat(smart_routing::MAX_CUSTOM_RULES_CHARS + 1);
-        assert!(normalize(&json!({ "enabled": true, "smart": { "customRules": too_long } })).is_err());
+        assert!(
+            normalize(&json!({ "enabled": true, "smart": { "customRules": too_long } })).is_err()
+        );
         assert!(normalize(&json!({ "enabled": true, "smart": { "customRules": 5 } })).is_err());
     }
 

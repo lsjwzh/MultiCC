@@ -114,8 +114,7 @@ pub async fn evaluate_for_smart(
 
     let now_ms = auth_runtime::now_ms();
     let health_fp = multicc_core::route_health::health_fingerprint(Some(root), now_ms);
-    let catalog_fp =
-        smart_routing::aux_catalog_fingerprint(
+    let catalog_fp = smart_routing::aux_catalog_fingerprint(
         &input.candidate_catalog,
         input.preference,
         input.custom_rules.as_deref(),
