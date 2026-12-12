@@ -185,6 +185,15 @@ function extractArchive(archive, dest, { run = spawnSync } = {}) {
   const attempts = archive.endsWith('.zip')
     ? [['unzip', ['-q', '-o', name, '-d', dest]], ['tar', ['-xf', name, '-C', dest]]]
     : [['tar', ['-xzf', name, '-C', dest]]];
+  if (archive.endsWith('.zip') && process.platform === 'win32') {
+    // Bad runners can shadow the real zip tools: Git-for-Windows GNU tar has no
+    // zip support and unzip may be absent, so fall back to the OS bsdtar at a
+    // fixed path and finally PowerShell's Expand-Archive.
+    attempts.push(
+      [path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe'), ['-xf', name, '-C', dest]],
+      ['powershell', ['-NoProfile', '-Command', `Expand-Archive -LiteralPath '${name}' -DestinationPath '${dest}' -Force`]],
+    );
+  }
   for (const [command, args] of attempts) {
     const result = run(command, args, { cwd: path.dirname(archive), stdio: 'ignore' });
     if (!result.error && result.status === 0) return;
