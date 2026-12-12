@@ -343,6 +343,51 @@ pub fn normalize(raw: &Value) -> Result<GlobalAutoConfig, String> {
     })
 }
 
+/// The smart policy the built-in 「全局智能」 preset stands for, including
+/// whatever the user saved on it (exclusions, custom routing rules, preference,
+/// re-evaluation interval…). Callers pass the merged preset from
+/// `run_config_presets::official_preset_with_override`.
+///
+/// Without this, every path that resolves the official preset by name would
+/// fall back to `GlobalAutoConfig::default()` and silently drop the user's
+/// exclusions and custom rules — the preset's whole point.
+pub fn config_for_official_preset(preset: &Value) -> GlobalAutoConfig {
+    let mut smart = serde_json::Map::new();
+    for (target, source) in [
+        ("preference", "smartPreference"),
+        ("allowAutoEffort", "allowAutoEffort"),
+        ("preferMaxQuota", "preferMaxQuota"),
+        ("reevalIntervalMs", "reevalIntervalMs"),
+        ("sticky", "sticky"),
+        ("customRules", "customRules"),
+    ] {
+        if let Some(value) = preset.get(source) {
+            smart.insert(target.to_owned(), value.clone());
+        }
+    }
+    // Presets also offer `jev`, which the global policy has no equivalent for:
+    // leave it unset so the default (`aux`) applies instead of failing.
+    if let Some(evaluator) = preset
+        .get("evaluator")
+        .and_then(Value::as_str)
+        .filter(|name| ALLOWED_EVALUATORS.contains(name))
+    {
+        smart.insert("evaluator".to_owned(), json!(evaluator));
+    }
+    let raw = json!({
+        "enabled": true,
+        "strategy": "smart",
+        "scope": "all_available",
+        "excludedProviders": preset.get("excludedProviders").cloned().unwrap_or_else(|| json!([])),
+        "smart": Value::Object(smart),
+    });
+    normalize(&raw).unwrap_or(GlobalAutoConfig {
+        enabled: true,
+        strategy: "smart".to_owned(),
+        ..GlobalAutoConfig::default()
+    })
+}
+
 fn provider_cli(provider: &Value) -> String {
     match provider["appType"].as_str() {
         Some("codex") => "codex".to_string(),
@@ -624,6 +669,56 @@ mod tests {
             normalize(&json!({ "enabled": true, "smart": { "customRules": too_long } })).is_err()
         );
         assert!(normalize(&json!({ "enabled": true, "smart": { "customRules": 5 } })).is_err());
+    }
+
+    /// Resolving 「全局智能」 by name must route by the user's saved edits, not
+    /// by bare defaults — otherwise their exclusions and custom rules are
+    /// silently dropped on every dispatched task.
+    #[test]
+    fn official_preset_config_carries_the_users_edits() {
+        let preset = crate::run_config_presets::official_preset_with_override(Some(&json!({
+            "customRules": "优先用完中转站额度",
+            "excludedProviders": ["claude:relay-1"],
+            "smartPreference": "quota_saver",
+            "reevalIntervalMs": 0,
+            "preferMaxQuota": false,
+        })));
+        let cfg = config_for_official_preset(&preset);
+        assert!(cfg.enabled && cfg.strategy == "smart" && cfg.scope == "all_available");
+        assert_eq!(cfg.smart.custom_rules, "优先用完中转站额度");
+        assert_eq!(cfg.smart.preference, "quota_saver");
+        assert_eq!(cfg.smart.reeval_interval_ms, 0);
+        assert!(!cfg.smart.prefer_max_quota);
+        assert_eq!(cfg.excluded_providers, vec!["claude:relay-1".to_string()]);
+
+        let providers = vec![
+            json!({ "id": "relay-1", "appType": "claude", "isOfficial": false }),
+            json!({ "id": "relay-2", "appType": "claude", "isOfficial": false }),
+            json!({ "id": "relay-3", "appType": "claude", "isOfficial": false }),
+        ];
+        let sel = build_selection(&cfg, &providers, &[], "claude").unwrap();
+        assert_eq!(sel["routing"]["customRules"], "优先用完中转站额度");
+        let ids: Vec<&str> = sel["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["providerId"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["relay-2", "relay-3"], "excluded line must be gone");
+
+        // Untouched preset = the previous bare-default behaviour.
+        let plain = config_for_official_preset(
+            &crate::run_config_presets::official_global_smart_preset(),
+        );
+        assert!(plain.smart.custom_rules.is_empty());
+        assert!(plain.excluded_providers.is_empty());
+        assert_eq!(plain.smart.preference, "balanced");
+
+        // Presets also offer `evaluator: "jev"`, which the global policy has no
+        // equivalent for: it must fall back to the default rather than fail.
+        let jev = config_for_official_preset(&json!({ "evaluator": "jev" }));
+        assert_eq!(jev.smart.evaluator, "aux");
+        assert!(jev.enabled);
     }
 
     #[test]

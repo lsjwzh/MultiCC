@@ -869,8 +869,11 @@ const REVIEWED_EXEMPTIONS = Object.freeze({
     // +7 双语键（attachClickToPreview / attachPreview*）：输入框与消息列表附件预览弹窗文案，
     // 重跑 scripts/generate-i18n.js 实测 11366/741933。
     // +1 双语键（writerStopUnverifiedNotice）：上一轮写锁未释放提示文案，重跑实测 11368/742208。
-    maxLines: 11368,
-    maxBytes: 742208,
+    // +1 双语键（runConfigPresetOfficialAppliedSaved）：套用官方预设「全局智能」时提示
+    // 它带着本机保存过的自定义规则/排除线路，重跑实测 11370/742634
+    // （countLines 量法是 split(/\n/).length，比 wc -l 多一格行尾换行）。
+    maxLines: 11370,
+    maxBytes: 742634,
     reason: 'generated bilingual dictionary (scripts/generate-i18n.js) — data, not hand-written source',
   }),
 });

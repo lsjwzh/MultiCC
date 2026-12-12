@@ -17,6 +17,11 @@ use super::express::js_json_value;
 /// is refused instead of truncated.
 pub const MAX_BODY_ENTRIES: usize = 100;
 pub const FILE_NAME: &str = "run-config-presets.json";
+/// Where the user's edits to the built-in 「全局智能」 preset live. Kept out of
+/// `presets` so the override can never take one of the 20 user-named slots,
+/// be reordered by the merge, or be mistaken for a user preset by a reader
+/// that does not know about it.
+pub const OFFICIAL_OVERRIDE_KEY: &str = "officialOverride";
 
 fn unavailable() -> (u16, Value) {
     (
@@ -29,16 +34,82 @@ fn unavailable() -> (u16, Value) {
 }
 
 /// A missing or corrupt file reads as no presets (they are rebuildable).
-fn read_stored(file: &Path) -> Value {
+/// `(user presets, official override)`. Either half reads as absent when the
+/// file is missing, corrupt or predates the key.
+fn read_file(file: &Path) -> (Value, Option<Value>) {
     let Ok(bytes) = std::fs::read(file) else {
-        return json!([]);
+        return (json!([]), None);
     };
-    match js_json_value(&String::from_utf8_lossy(&bytes)) {
-        Some(Value::Object(object)) => match object.get("presets") {
-            Some(Value::Array(list)) => Value::Array(list.clone()),
-            _ => json!([]),
-        },
+    let Some(Value::Object(object)) = js_json_value(&String::from_utf8_lossy(&bytes)) else {
+        return (json!([]), None);
+    };
+    let presets = match object.get("presets") {
+        Some(Value::Array(list)) => Value::Array(list.clone()),
         _ => json!([]),
+    };
+    let override_value = object
+        .get(OFFICIAL_OVERRIDE_KEY)
+        .filter(|value| value.is_object())
+        .cloned();
+    (presets, override_value)
+}
+
+/// Runs a client-sent official entry through the preset kernel and keeps only
+/// the whitelisted, validated half of it. Folding the entry over the built-in
+/// base first means the kernel always sees a complete, well-formed preset, so
+/// a partial entry validates the same as a full one. `Err(())` means the
+/// kernel refused it outright — the caller keeps whatever was already stored
+/// rather than silently wiping the user's rules.
+#[allow(clippy::result_unit_err)]
+fn validated_override(entry: &Value) -> Result<Option<Value>, ()> {
+    let requested = run_config_presets::official_override_of(entry);
+    let folded = run_config_presets::official_preset_with_override(requested.as_ref());
+    let input = js_json_stringify(&json!({ "presets": [folded] }));
+    let output = run_config_presets::normalize(&input).map_err(|_| ())?;
+    let accepted = presets_of(&output);
+    let first = accepted.as_array().and_then(|list| list.first()).ok_or(())?;
+    Ok(run_config_presets::official_override_of(first))
+}
+
+/// Picks the official override to persist. An incoming list that carries no
+/// official entry leaves the stored one alone: older clients (and the App
+/// before it learns the key) drop the official preset from their payloads, and
+/// a plain `PUT` from one of them must not wipe a rule the user set elsewhere.
+/// Clearing is therefore explicit — send the official entry back at its
+/// built-in values.
+fn resolve_override(incoming: &[Value], stored: Option<Value>) -> Option<Value> {
+    let Some(entry) = incoming
+        .iter()
+        .find(|item| run_config_presets::is_official_preset(item))
+    else {
+        return stored;
+    };
+    match validated_override(entry) {
+        Ok(value) => value,
+        Err(()) => stored,
+    }
+}
+
+/// Cross-device merge for the override itself: newer `savedAt` wins, ties go
+/// to the stored copy, matching how the kernel merges user presets.
+fn merge_override(stored: Option<Value>, incoming: Option<Value>) -> Option<Value> {
+    let saved_at = |value: &Option<Value>| -> i64 {
+        value
+            .as_ref()
+            .and_then(|v| v.get("savedAt"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+    };
+    match (&stored, &incoming) {
+        (Some(_), Some(_)) => {
+            if saved_at(&incoming) > saved_at(&stored) {
+                incoming
+            } else {
+                stored
+            }
+        }
+        (None, Some(_)) => incoming,
+        _ => stored,
     }
 }
 
@@ -86,8 +157,10 @@ fn strip_official(presets: Value) -> Value {
     )
 }
 
-fn with_official(user_presets: Value) -> Value {
-    let mut out = vec![run_config_presets::official_global_smart_preset()];
+fn with_official(user_presets: Value, override_value: Option<&Value>) -> Value {
+    let mut out = vec![run_config_presets::official_preset_with_override(
+        override_value,
+    )];
     if let Value::Array(list) = user_presets {
         for item in list {
             if !run_config_presets::is_official_preset(&item) {
@@ -98,10 +171,13 @@ fn with_official(user_presets: Value) -> Value {
     Value::Array(out)
 }
 
-fn persist_and_answer(file: &Path, presets: Value) -> (u16, Value) {
+fn persist_and_answer(file: &Path, presets: Value, override_value: Option<Value>) -> (u16, Value) {
     let user_only = strip_official(presets);
-    if state_file::write_json_atomic(file, &json!({ "version": 1, "presets": user_only })).is_err()
-    {
+    let mut document = json!({ "version": 1, "presets": user_only.clone() });
+    if let (Some(object), Some(value)) = (document.as_object_mut(), override_value.clone()) {
+        object.insert(OFFICIAL_OVERRIDE_KEY.to_owned(), value);
+    }
+    if state_file::write_json_atomic(file, &document).is_err() {
         return (
             500,
             json!({ "error": "预设保存失败", "code": "preset_store_write_failed" }),
@@ -109,17 +185,21 @@ fn persist_and_answer(file: &Path, presets: Value) -> (u16, Value) {
     }
     (
         200,
-        json!({ "ok": true, "presets": with_official(user_only) }),
+        json!({ "ok": true, "presets": with_official(user_only, override_value.as_ref()) }),
     )
 }
 
 /// `GET /api/run-config/presets`.
 pub fn get(data_root: &Path) -> (u16, Value) {
-    let input = js_json_stringify(&json!({ "presets": read_stored(&data_root.join(FILE_NAME)) }));
+    let (stored, override_value) = read_file(&data_root.join(FILE_NAME));
+    let input = js_json_stringify(&json!({ "presets": stored }));
     match run_config_presets::normalize(&input) {
         Ok(output) => (
             200,
-            json!({ "ok": true, "presets": with_official(presets_of(&output)) }),
+            json!({
+                "ok": true,
+                "presets": with_official(presets_of(&output), override_value.as_ref()),
+            }),
         ),
         Err(_) => unavailable(),
     }
@@ -136,9 +216,11 @@ pub fn put(data_root: &Path, body: &Value) -> (u16, Value) {
         .filter(|item| !run_config_presets::is_official_preset(item))
         .cloned()
         .collect();
+    let file = data_root.join(FILE_NAME);
+    let override_value = resolve_override(list, read_file(&file).1);
     let input = js_json_stringify(&json!({ "presets": user_only }));
     match run_config_presets::normalize(&input) {
-        Ok(output) => persist_and_answer(&data_root.join(FILE_NAME), presets_of(&output)),
+        Ok(output) => persist_and_answer(&file, presets_of(&output), override_value),
         Err(error) => invalid(error),
     }
 }
@@ -155,9 +237,18 @@ pub fn merge(data_root: &Path, body: &Value) -> (u16, Value) {
         .cloned()
         .collect();
     let file = data_root.join(FILE_NAME);
-    let input = js_json_stringify(&json!({ "stored": read_stored(&file), "incoming": user_only }));
+    let (stored, stored_override) = read_file(&file);
+    // A merge is the cross-device fold, so an incoming override competes with
+    // the stored one on savedAt instead of simply replacing it.
+    let incoming_override = list
+        .iter()
+        .find(|item| run_config_presets::is_official_preset(item))
+        .and_then(|entry| validated_override(entry).ok())
+        .flatten();
+    let override_value = merge_override(stored_override, incoming_override);
+    let input = js_json_stringify(&json!({ "stored": stored, "incoming": user_only }));
     match run_config_presets::merge(&input) {
-        Ok(output) => persist_and_answer(&file, presets_of(&output)),
+        Ok(output) => persist_and_answer(&file, presets_of(&output), override_value),
         Err(error) => invalid(error),
     }
 }
@@ -193,6 +284,98 @@ mod tests {
         assert_eq!(get(&dir), (200, json!({"ok": true, "presets": [official]})));
         std::fs::write(dir.join(FILE_NAME), "\u{feff}{\"presets\":[1]}").unwrap();
         assert_eq!(get(&dir).1["presets"], json!([official]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The built-in official preset with the user's edits folded in.
+    fn edited_official(rules: &str, excluded: &[&str], saved_at: i64) -> Value {
+        let mut entry = run_config_presets::official_global_smart_preset();
+        let object = entry.as_object_mut().unwrap();
+        object.insert("customRules".into(), json!(rules));
+        object.insert("excludedProviders".into(), json!(excluded));
+        object.insert("savedAt".into(), json!(saved_at));
+        entry
+    }
+
+    /// The whole point of 「全局智能」: edits to it are machine-wide, so a later
+    /// read must hand back the saved rules instead of the built-in template.
+    #[test]
+    fn official_preset_edits_survive_a_round_trip() {
+        let dir = temp("official");
+        let (status, body) = put(
+            &dir,
+            &json!({ "presets": [edited_official("优先用完中转站额度", &["claude:relay-1"], 7)] }),
+        );
+        assert_eq!(status, 200, "{body}");
+        let official = &body["presets"][0];
+        assert_eq!(official["id"], run_config_presets::OFFICIAL_GLOBAL_SMART_ID);
+        assert_eq!(official["customRules"], "优先用完中转站额度");
+        assert_eq!(official["excludedProviders"], json!(["claude:relay-1"]));
+        // Identity and shape still come from the built-in base.
+        assert_eq!(official["pick"], "smart");
+        assert_eq!(official["poolMode"], "exclude");
+        assert_eq!(get(&dir).1["presets"][0], *official);
+
+        // A client that knows nothing about the official entry (the App PUTs
+        // its table without it) must not wipe the rules.
+        let (status, body) = put(&dir, &json!({ "presets": [preset("one", 1)] }));
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["presets"][0]["customRules"], "优先用完中转站额度");
+
+        // Clearing is explicit: send the official entry back at its defaults.
+        let (status, body) = put(
+            &dir,
+            &json!({ "presets": [edited_official("", &[], 9), preset("one", 1)] }),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(body["presets"][0].get("customRules").is_none());
+        assert_eq!(
+            body["presets"][0],
+            run_config_presets::official_global_smart_preset()
+        );
+        let written = std::fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+        assert!(!written.contains(OFFICIAL_OVERRIDE_KEY), "{written}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Cross-device fold: the newer edit wins, and a device that sends no
+    /// official entry still inherits the stored one.
+    #[test]
+    fn official_override_merges_on_saved_at() {
+        let dir = temp("official-merge");
+        put(&dir, &json!({ "presets": [edited_official("老规则", &[], 10)] }));
+        let (_, body) = merge(&dir, &json!({ "presets": [edited_official("新规则", &[], 20)] }));
+        assert_eq!(body["presets"][0]["customRules"], "新规则");
+        // Older incoming edit loses; stored wins ties.
+        let (_, body) = merge(&dir, &json!({ "presets": [edited_official("更老", &[], 5)] }));
+        assert_eq!(body["presets"][0]["customRules"], "新规则");
+        let (_, body) = merge(&dir, &json!({ "presets": [preset("two", 2)] }));
+        assert_eq!(body["presets"][0]["customRules"], "新规则");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A stored entry may only change the whitelisted half; it can never
+    /// redefine what 「全局智能」 is.
+    #[test]
+    fn official_override_cannot_redefine_the_preset() {
+        let dir = temp("official-guard");
+        let mut hostile = edited_official("规则", &[], 3);
+        let object = hostile.as_object_mut().unwrap();
+        object.insert("name".into(), json!("冒名"));
+        object.insert("pick".into(), json!("order"));
+        object.insert("poolMode".into(), json!("include"));
+        object.insert("protocol".into(), json!("openai_responses"));
+        let (status, body) = put(&dir, &json!({ "presets": [hostile] }));
+        assert_eq!(status, 200, "{body}");
+        let official = &body["presets"][0];
+        assert_eq!(
+            official["name"],
+            run_config_presets::OFFICIAL_GLOBAL_SMART_NAME
+        );
+        assert_eq!(official["pick"], "smart");
+        assert_eq!(official["poolMode"], "exclude");
+        assert_eq!(official["protocol"], "anthropic");
+        assert_eq!(official["customRules"], "规则");
         let _ = std::fs::remove_dir_all(dir);
     }
 

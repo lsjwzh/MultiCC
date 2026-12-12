@@ -227,7 +227,7 @@
     ? require('./run-config-controls') : scope().MultiCCRunConfigControls);
   const {
     BORROWED_ONLY_CLIS, OFFICIAL_GLOBAL_SMART_PRESET_ID, isOfficialPreset,
-    isOriginalProviderForCli, mergeWithOfficialPresets, officialPresets, samePool, poolIsSubset,
+    isOriginalProviderForCli, mergeWithOfficialPresets, officialOverrideOf, officialPresets, samePool, poolIsSubset,
   } = controlApi;
   const { syncSummary, clearSummary } = controlApi.createSubagentSummaries({ tt, clean, subagentFamilyLabel });
 
@@ -621,6 +621,11 @@
     } catch (_) { return []; }
   }
 
+  const officialOverride = controlApi.createOfficialOverrideStore({
+    storage: () => scope() && scope().localStorage, tt,
+  });
+  const presetsPayload = () => officialOverride.payload(readPresetStore());
+
   // The pill must also work before the configuration dialog has ever opened on
   // this browser. Keep the shared catalog in memory; do not replace the local
   // cache, which may contain presets that still need to be merged by the editor.
@@ -646,10 +651,13 @@
 
   function pillPresets() {
     const local = readPresetStore();
-    if (!sharedPresets) return mergeWithOfficialPresets(local, tt);
+    // 服务端那份官方条目（已折入覆盖层）优先；没取到就用本机缓存的覆盖层。
+    const remoteOfficial = (sharedPresets || []).find(item => item && isOfficialPreset(item));
+    const override = (remoteOfficial && officialOverrideOf(remoteOfficial, tt)) || officialOverride.read();
+    if (!sharedPresets) return mergeWithOfficialPresets(local, tt, override);
     const remote = sharedPresets.filter(item => item && !isOfficialPreset(item));
     const ids = new Set(remote.map(item => clean(item && item.id)).filter(Boolean));
-    return mergeWithOfficialPresets([...remote, ...local.filter(item => !ids.has(clean(item.id)))], tt);
+    return mergeWithOfficialPresets([...remote, ...local.filter(item => !ids.has(clean(item.id)))], tt, override);
   }
 
   // 认出一份预设：presetId 最可靠（预设后来改名或加减线路也还指着它）；老记录
@@ -2119,7 +2127,7 @@
     }
 
     function readPresets() {
-      return mergeWithOfficialPresets(readPresetStore(), tt);
+      return mergeWithOfficialPresets(readPresetStore(), tt, officialOverride.read());
     }
 
     // 保存时把「这套池子来自哪份预设」写进 providerSelection.presetId：之后预设
@@ -2134,6 +2142,13 @@
         if (!storage) return false;
         const userOnly = (Array.isArray(list) ? list : []).filter(item => item && !isOfficialPreset(item));
         storage.setItem(PRESET_KEY, JSON.stringify(userOnly));
+        // 服务端带回的官方条目已折入覆盖层：缓存下来，药丸和下次开面板直接可读。
+        // 但旧服务端不认这个键，会把官方条目重建成内置模板；新服务端收到我们带上
+        // 的覆盖层一定原样回显，所以「发了却没回」只能是旧服务端 —— 这时保住本机
+        // 刚保存的规则。代价是别的设备上的「清空」传不过来（宁可多留不可丢）。
+        const official = (Array.isArray(list) ? list : []).find(item => item && isOfficialPreset(item));
+        const fromServer = official ? officialOverrideOf(official, tt) : null;
+        if (official && (fromServer || !officialOverride.read())) officialOverride.write(fromServer);
         // An in-flight read must not restore an older name after an edit.
         presetCatalogVersion++;
         sharedPresets = null;
@@ -2148,7 +2163,7 @@
     let presetSyncSeq = 0;
     function syncPresets() {
       const seq = ++presetSyncSeq;
-      request('/api/run-config/presets/merge', { presets: readPresetStore() }).then((result) => {
+      request('/api/run-config/presets/merge', { presets: presetsPayload() }).then((result) => {
         if (closed || seq !== presetSyncSeq) return;
         const remote = Array.isArray(result && result.presets) ? result.presets : null;
         if (!remote || !writePresets(remote)) return;
@@ -2160,7 +2175,7 @@
 
     function pushPresets() {
       ++presetSyncSeq;
-      request('/api/run-config/presets', { presets: readPresetStore() }, 'PUT').then(
+      request('/api/run-config/presets', { presets: presetsPayload() }, 'PUT').then(
         () => { /* 服务端已归一化；本地缓存保持原样 */ },
         () => { /* 同步失败只是这台设备暂时不同步，不打断保存 */ },
       );
@@ -2188,6 +2203,21 @@
 
     function missingLinesText(list) {
       return list.map(item => item.label).join('、');
+    }
+
+    // 「全局智能」是官方预设，按定义就是机器级的：把草稿里属于它的那几项折成
+    // 覆盖层存下来并推给服务端，之后每次套用它都带着这些设置，而不是又回到内置
+    // 模板。全部回到内置默认时写一条只有 savedAt 的条目 —— 服务端据此清空覆盖层
+    // （「body 里没有官方条目」另有含义：别动已存的）。
+    function persistOfficialOverride() {
+      officialOverride.write(officialOverride.draftOverride({
+        smartPreference, evaluator, allowAutoEffort, preferMaxQuota, reevalIntervalMs,
+        sticky: sticky !== false,
+        customRules: evaluator !== 'local' ? customRules.trim() : '',
+        excludedProviders: smartPoolMode === POOL_MODE_EXCLUDE ? [...smartExcluded] : [],
+      }));
+      renderPresets();
+      pushPresets();
     }
 
     let savingPreset = false;
@@ -2512,8 +2542,13 @@
       renderAuto();
       renderSub(true);
       renderFooter();
+      // 官方预设带着本机保存过的设置时，「默认全部原始线路参与」就不准了。
+      const officialSaved = official && !!(customRules.trim() || smartExcluded.size);
       presetStatus.textContent = official
-        ? tt('runConfigPresetOfficialApplied', '已套用官方预设「全局智能」；默认全部原始线路参与，可按需排除后点击底部“保存”。')
+        ? (officialSaved
+          ? tt('runConfigPresetOfficialAppliedSaved',
+            '已套用官方预设「全局智能」，含你保存过的自定义规则/排除线路。改完点底部“保存”会更新它，之后每次套用都带着。')
+          : tt('runConfigPresetOfficialApplied', '已套用官方预设「全局智能」；默认全部原始线路参与，可按需排除后点击底部“保存”。'))
         : gone.length
           ? tt('runConfigPresetAppliedSkipped', '已套用 {count} 条有效线路，跳过已失效的：{lines}。检查后点击底部“保存”。',
             { count: kept.length, lines: missingLinesText(gone) })
@@ -2611,6 +2646,9 @@
       // 出处只影响胶囊文案；它进 providerSelection 之前先由服务端归一化保留。
       const presetId = provenanceFor(selection);
       if (presetId) selection.presetId = presetId;
+      if (activePresetId === OFFICIAL_GLOBAL_SMART_PRESET_ID && isSmartMode()) {
+        persistOfficialOverride();
+      }
       const primary = selection.candidates[0];
       // 子任务的高级设置和固定一条共用：留空 = 跟随主线路（resolveSubagent 会给 null）。
       const subagent = collectSubagent();
@@ -2987,6 +3025,7 @@
     nativeLineId,
     nativeLineValue,
     normalizeSubagentRoute,
+    officialOverrideOf,
     officialPresets,
     openCodeRouteName,
     open,

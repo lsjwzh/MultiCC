@@ -58,6 +58,76 @@ pub fn is_official_preset(value: &Value) -> bool {
         || trimmed(obj.get("id")).as_deref() == Some(OFFICIAL_GLOBAL_SMART_ID)
 }
 
+/// The only keys a user may override on the built-in official preset. Its
+/// identity and shape (`id`, `name`, `protocol`, `pick`, `tiering`,
+/// `poolMode`, `candidates`, …) always come from
+/// `official_global_smart_preset()`, so a later change to the built-in base
+/// still reaches machines that already saved an override, and a stored entry
+/// can never redefine what "全局智能" means.
+const OFFICIAL_OVERRIDE_KEYS: [&str; 9] = [
+    "customRules",
+    "excludedProviders",
+    "smartPreference",
+    "evaluator",
+    "allowAutoEffort",
+    "preferMaxQuota",
+    "reevalIntervalMs",
+    "sticky",
+    // Carried so a cross-device merge can tell which edit is newer.
+    "savedAt",
+];
+
+/// Extracts the user-editable half of a stored official preset entry, dropping
+/// anything that still equals the built-in base. `None` means "nothing
+/// overridden", so an untouched official preset never takes space on disk.
+pub fn official_override_of(entry: &Value) -> Option<Value> {
+    let object = entry.as_object()?;
+    let base = official_global_smart_preset();
+    let base = base.as_object()?;
+    // "never set" and "set to empty" mean the same thing: a blank value is not
+    // an override, otherwise clearing the rules would leave behind an override
+    // identical to the default.
+    let blank = |value: Option<&Value>| match value {
+        None | Some(Value::Null) => true,
+        Some(Value::String(text)) => text.trim().is_empty(),
+        Some(Value::Array(list)) => list.is_empty(),
+        _ => false,
+    };
+    let mut out = Map::new();
+    for key in OFFICIAL_OVERRIDE_KEYS {
+        let Some(value) = object.get(key) else {
+            continue;
+        };
+        if base.get(key) == Some(value) || (blank(Some(value)) && blank(base.get(key))) {
+            continue;
+        }
+        out.insert(key.to_owned(), value.clone());
+    }
+    // savedAt alone is not an override: it only timestamps the other fields.
+    if out.keys().all(|key| key == "savedAt") {
+        return None;
+    }
+    Some(Value::Object(out))
+}
+
+/// The official preset every client sees: the built-in base with the stored
+/// user override folded in.
+pub fn official_preset_with_override(stored: Option<&Value>) -> Value {
+    let mut preset = official_global_smart_preset();
+    let (Some(fields), Some(object)) = (
+        stored.and_then(Value::as_object),
+        preset.as_object_mut(),
+    ) else {
+        return preset;
+    };
+    for key in OFFICIAL_OVERRIDE_KEYS {
+        if let Some(value) = fields.get(key) {
+            object.insert(key.to_owned(), value.clone());
+        }
+    }
+    preset
+}
+
 fn invalid(reason: &str) -> String {
     format!("{INVALID}: {reason}")
 }
@@ -950,6 +1020,47 @@ mod tests {
             json!({ "providerId": "sp", "model": "sm" })
         );
         assert!(out["presets"][1].get("subagent").is_none());
+    }
+
+    #[test]
+    fn official_override_keeps_only_the_user_editable_half() {
+        // Untouched, and blank-equals-default, are both "no override".
+        assert!(official_override_of(&official_global_smart_preset()).is_none());
+        let mut blanked = official_global_smart_preset();
+        let object = blanked.as_object_mut().unwrap();
+        object.insert("customRules".into(), json!("   "));
+        object.insert("excludedProviders".into(), json!([]));
+        object.insert("savedAt".into(), json!(42));
+        assert!(official_override_of(&blanked).is_none());
+
+        let mut edited = official_global_smart_preset();
+        let object = edited.as_object_mut().unwrap();
+        object.insert("customRules".into(), json!("优先用完中转站额度"));
+        object.insert("excludedProviders".into(), json!(["claude:relay-1"]));
+        object.insert("savedAt".into(), json!(7));
+        // Identity and shape are not overridable, so they never reach the diff.
+        object.insert("name".into(), json!("冒名"));
+        object.insert("pick".into(), json!("order"));
+        let override_value = official_override_of(&edited).expect("override");
+        assert_eq!(
+            override_value,
+            json!({
+                "customRules": "优先用完中转站额度",
+                "excludedProviders": ["claude:relay-1"],
+                "savedAt": 7,
+            })
+        );
+
+        let merged = official_preset_with_override(Some(&override_value));
+        assert_eq!(merged["customRules"], "优先用完中转站额度");
+        assert_eq!(merged["excludedProviders"], json!(["claude:relay-1"]));
+        assert_eq!(merged["name"], OFFICIAL_GLOBAL_SMART_NAME);
+        assert_eq!(merged["pick"], "smart");
+        assert_eq!(merged["poolMode"], "exclude");
+        assert_eq!(
+            official_preset_with_override(None),
+            official_global_smart_preset()
+        );
     }
 
     #[test]
