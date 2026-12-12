@@ -315,6 +315,17 @@ pub(crate) async fn patch_provider_session(
     native::patch_provider_session(app, id, row, body, dry_run, require_idle).await
 }
 
+/// 调用方（`provider_sessions::delete`）已经持有 `app.session_routes_write` 锁，
+/// 此处不得再次加锁，否则会触发同任务死锁。
+pub(crate) async fn detach_provider_session(
+    app: &App,
+    id: &str,
+    kind: &str,
+    provider_id: &str,
+) -> Result<Value, String> {
+    native::detach_provider_session(app, id, kind, provider_id).await
+}
+
 /// This cluster's own share of Express's automatic `OPTIONS` `Allow` for the
 /// front-door union (`super::OPTIONS_SOURCES`): `/api/sessions/:id` contributes
 /// `PATCH,DELETE`, the `import` literals `PATCH,POST,DELETE`, and so on.

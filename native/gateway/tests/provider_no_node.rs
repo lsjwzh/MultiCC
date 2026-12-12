@@ -312,39 +312,143 @@ async fn no_node_force_delete_detaches_active_and_saved_cli_routes() {
 }
 
 #[tokio::test]
-async fn no_node_force_delete_preserves_pending_and_virtual_references() {
+async fn no_node_force_delete_blocks_virtual_and_detaches_idle_pending_references() {
     let gateway = Gateway::start(|root| {
         let routes = json!([
             {"appType":"claude","id":"old","name":"In a pool"},
             {"appType":"claude","id":"pool","name":"Pool","virtual":{"members":[{"id":"old"}]}},
-            {"appType":"claude","id":"pending","name":"Pending switch"}
+            {"appType":"claude","id":"pending","name":"Pending switch"},
+            {"appType":"codex","id":"codex-target","name":"Codex target"},
+            {"appType":"codex","id":"codex-other","name":"Codex other"},
+            {"appType":"codex","id":"codex-handoff","name":"Codex handoff"},
+            {"appType":"claude","id":"claude-auto","name":"Auto with dead sibling"}
         ]);
         fs::write(root.join("data/providers.json"), routes.to_string()).unwrap();
-        let rows = json!([{"id":"switched","kind":"chat","cli":"codex",
-            "pendingConfiguration":{"cli":"codex","profile":{"model":"next-model"}},
-            "cliStates":{"claude":{"provider":"pending","model":"saved-model"}}}]);
+        fs::write(
+            root.join("data/provider-defaults.json"),
+            json!({"claude": null, "codex": "codex-target"}).to_string(),
+        )
+        .unwrap();
+        let rows = json!([
+            {"id":"switched","kind":"chat","cli":"codex",
+             "pendingConfiguration":{"cli":"codex","profile":{"model":"next-model"}},
+             "cliStates":{"claude":{"provider":"pending","model":"saved-model"}}},
+            {"id":"stale-pending","kind":"chat","cli":"codex","provider":"codex-other","model":"m-old",
+             "pendingConfiguration":{"cli":"codex","fresh":false,
+              "profile":{"provider":"codex-target","providerSelection":null,"model":"m-next","effort":"high"}}},
+            {"id":"switched-away","kind":"chat","cli":"codex","provider":"codex-target","model":"m-old",
+             "pendingConfiguration":{"cli":"codex","fresh":false,
+              "profile":{"provider":"codex-other","providerSelection":null,"model":"m-other"}}},
+            {"id":"handoff-idle","kind":"chat","cli":"codex","provider":"codex-handoff","model":"m-h",
+             "pendingConfiguration":{"cli":"claude","fresh":false,"source":"cli_handoff"}},
+            {"id":"fresh-idle","kind":"chat","cli":"codex","provider":"codex-other","model":"m-f",
+             "pendingConfiguration":{"cli":"codex","fresh":true,
+              "profile":{"provider":"codex-handoff","providerSelection":null,"model":"m-h2"}}},
+            {"id":"auto-dead-sibling","kind":"chat","cli":"claude","provider":"claude-auto","model":"m-a",
+             "providerSelection":{"mode":"auto","candidates":[
+                 {"providerId":"claude-auto","model":"m-a"},
+                 {"providerId":"already-gone","model":"m-dead"}
+             ]}}
+        ]);
         fs::write(root.join("data/sessions.json"), rows.to_string()).unwrap();
     })
     .await;
+
+    // 1. Virtual provider members still cannot be force-deleted.
     let blocked = gateway
         .admin_json(Method::DELETE, "/api/providers/claude/old?force=1", 409)
         .await;
     assert_eq!(blocked["forceable"], false);
     assert_eq!(blocked["references"][0]["kind"], "virtual_member");
-    let busy = gateway
-        .admin_json(Method::DELETE, "/api/providers/claude/pending?force=1", 409)
+
+    // 2. Idle session with pendingConfiguration detaches saved cliStates without losing pendingConfiguration.
+    let deleted_saved = gateway
+        .admin_json(Method::DELETE, "/api/providers/claude/pending?force=1", 200)
         .await;
-    assert_eq!(busy["code"], "PROVIDER_DETACH_FAILED");
-    assert_eq!(busy["references"][0]["kind"], "cli_state");
-    assert_eq!(busy["references"][0]["cli"], "claude");
-    assert_eq!(
-        busy["references"][0]["error"],
-        "session configuration is active or pending"
-    );
-    let row = gateway
+    assert_eq!(deleted_saved["ok"], true);
+    assert_eq!(deleted_saved["forced"], true);
+    let switched = gateway
         .admin_json(Method::GET, "/api/sessions/switched", 200)
         .await;
-    assert_eq!(row["cliStates"]["claude"]["provider"], "pending");
+    assert_eq!(switched["cliStates"]["claude"]["provider"], Value::Null);
+    assert_eq!(
+        switched["pendingConfiguration"]["profile"]["model"],
+        "next-model"
+    );
+
+    // 3. Idle sessions with stale pendingConfiguration referencing or switching away from a Codex default route.
+    let deleted_codex = gateway
+        .admin_json(
+            Method::DELETE,
+            "/api/providers/codex/codex-target?force=1",
+            200,
+        )
+        .await;
+    assert_eq!(deleted_codex["ok"], true);
+    assert_eq!(deleted_codex["forced"], true);
+    let stale = gateway
+        .admin_json(Method::GET, "/api/sessions/stale-pending", 200)
+        .await;
+    assert_eq!(stale["provider"], Value::Null);
+    assert_eq!(stale["model"], Value::Null);
+    assert_eq!(stale["effort"], "high");
+    assert_eq!(stale["pendingConfiguration"], Value::Null);
+    let switched_away = gateway
+        .admin_json(Method::GET, "/api/sessions/switched-away", 200)
+        .await;
+    assert_eq!(switched_away["provider"], "codex-other");
+    assert_eq!(switched_away["model"], "m-other");
+    assert_eq!(switched_away["pendingConfiguration"], Value::Null);
+    let defaults = gateway
+        .admin_json(Method::GET, "/api/provider-defaults", 200)
+        .await;
+    assert_eq!(defaults["codex"], Value::Null);
+
+    // 4. Idle session with cli_handoff/fresh pendingConfiguration preserves staged handoff metadata while detaching.
+    let deleted_handoff = gateway
+        .admin_json(
+            Method::DELETE,
+            "/api/providers/codex/codex-handoff?force=1",
+            200,
+        )
+        .await;
+    assert_eq!(deleted_handoff["ok"], true);
+    let handoff = gateway
+        .admin_json(Method::GET, "/api/sessions/handoff-idle", 200)
+        .await;
+    assert_eq!(handoff["provider"], Value::Null);
+    assert_eq!(handoff["pendingConfiguration"]["source"], "cli_handoff");
+    assert_eq!(handoff["pendingConfiguration"]["cli"], "claude");
+    assert_eq!(handoff["pendingConfiguration"]["fresh"], false);
+    let fresh = gateway
+        .admin_json(Method::GET, "/api/sessions/fresh-idle", 200)
+        .await;
+    assert_eq!(fresh["provider"], "codex-other");
+    assert_eq!(fresh["pendingConfiguration"]["fresh"], true);
+    assert_eq!(
+        fresh["pendingConfiguration"]["profile"]["provider"],
+        Value::Null
+    );
+    assert_eq!(
+        fresh["pendingConfiguration"]["profile"]["model"],
+        Value::Null
+    );
+
+    // 5. Auto selection whose only remaining candidate no longer exists falls back cleanly to null.
+    let deleted_auto = gateway
+        .admin_json(
+            Method::DELETE,
+            "/api/providers/claude/claude-auto?force=1",
+            200,
+        )
+        .await;
+    assert_eq!(deleted_auto["ok"], true);
+    let auto_row = gateway
+        .admin_json(Method::GET, "/api/sessions/auto-dead-sibling", 200)
+        .await;
+    assert_eq!(auto_row["provider"], Value::Null);
+    assert_eq!(auto_row["model"], Value::Null);
+    assert_eq!(auto_row["providerSelection"], Value::Null);
 }
 
 #[tokio::test]
