@@ -389,9 +389,15 @@ pub fn build_aux_candidate_specs(
                     .into_iter()
                     .flatten()
                     .collect();
+            // agy 的档位揉在型号名里、没有 efforts 列表：按该档的实际分数报给
+            // 辅助模型，否则同一模型的各档在候选表里看起来完全一样。
+            let base_score = match scoring_effort(&c.cli, model_str, None) {
+                Some(level) => intelligence_catalog::effective_score(model_str, Some(level), None),
+                None => resolved.profile.base_score,
+            };
             model_specs.push(AuxModelSpec {
                 model: model_str.to_string(),
-                base_score: (resolved.profile.base_score * 10.0).round() / 10.0,
+                base_score: (base_score * 10.0).round() / 10.0,
                 relative_cost: resolved.profile.relative_cost,
                 efforts,
             });
@@ -1753,6 +1759,23 @@ fn candidate_efforts(
     non_empty.into_iter().map(Some).collect()
 }
 
+/// The effort level a candidate is scored at. agy takes no separate effort: it
+/// folds the level into the model id and lists one concrete model per rung
+/// (`gemini-4-neon-low` / `-high` / `-xhigh`), so the level is read off the id.
+/// Without that every rung of a model scored the same and a hard task landed on
+/// whichever rung was listed first. Scoring only: such a model must still be
+/// invoked without `--effort`, so the pick keeps the caller's own effort. Other
+/// lanes are not inspected — they have models whose names merely end in a level
+/// word (`qwen3.7-max`).
+fn scoring_effort<'a>(cli: &str, model: &str, effort: Option<&'a str>) -> Option<&'a str> {
+    let embedded = if cli == "agy" {
+        intelligence_catalog::embedded_effort(model)
+    } else {
+        None
+    };
+    embedded.or(effort)
+}
+
 fn preference_weights(pref: SmartPreference) -> (f64, f64, f64) {
     // (过配浪费权重, 额度压力权重, 订阅优先加成)
     match pref {
@@ -1950,16 +1973,17 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
 
             let efforts = candidate_efforts(c, model_opt.as_deref(), req.allow_auto_effort);
             for effort_opt in efforts {
+                let scoring_effort = scoring_effort(&c.cli, model_str, effort_opt.as_deref());
                 let eff_score = intelligence_catalog::effective_score(
                     model_str,
-                    effort_opt.as_deref(),
+                    scoring_effort,
                     Some(&demand.domain),
                 );
                 // 通用能力级别（用于判断是否“杀鸡用牛刀”，避免把轻量模型在 quick 领域的专长分误判为过配）
                 let general_score =
-                    intelligence_catalog::effective_score(model_str, effort_opt.as_deref(), None);
+                    intelligence_catalog::effective_score(model_str, scoring_effort, None);
                 let cost_mult =
-                    intelligence_catalog::effort_cost_multiplier(model_str, effort_opt.as_deref());
+                    intelligence_catalog::effort_cost_multiplier(model_str, scoring_effort);
                 let rel_cost = resolved.profile.relative_cost.unwrap_or(1.5);
                 let total_cost_factor =
                     (cost_mult * (0.65 + rel_cost.ln_1p() * 0.45)).clamp(0.4, 6.0);
@@ -1980,9 +2004,9 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                         overshoot * waste_weight * pressure_amp * (0.5 + total_cost_factor * 0.4);
                 }
 
-                // 显式强度提示微调
+                // 显式强度提示微调（agy 的提示对应型号名里的那一档）
                 if let Some(hint) = demand.effort_hint.as_deref() {
-                    if effort_opt.as_deref() == Some(hint) {
+                    if scoring_effort == Some(hint) {
                         utility += 3.0;
                     }
                 }
@@ -2460,6 +2484,117 @@ mod tests {
                 "{text} -> {model}"
             );
         }
+    }
+
+    fn agy_line() -> SmartCandidateInput {
+        let mut agy = mk_candidate(0, "agy", "agy-native:agy", "gemini-4-neon-high", Some(10.0), None);
+        agy.auto_model = true;
+        agy.model = None;
+        // What the agy catalog lists: one concrete model per rung.
+        agy.model_options = [
+            "gemini-4-neon-low",
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon-max",
+            "gemini-4-argon-low",
+            "gemini-4-argon-high",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        agy
+    }
+
+    /// agy folds the reasoning level into the model id, so the level has to be
+    /// read off the id when scoring. Without that every rung of a model scored
+    /// the same and a hard task landed on whichever one was listed first.
+    #[test]
+    fn agy_rungs_in_the_model_id_are_scored_as_effort_levels() {
+        const HARD: &str = "重构这个支付模块的架构：拆分幂等、对账与退款三条链路，排查偶发的双扣 bug 并给出迁移方案";
+        let mut req = base_req(HARD, vec![agy_line()]);
+        req.home_cli = "agy".to_string();
+        let out = select_best(&req);
+        let by_model = |model: &str| {
+            out.alternatives
+                .iter()
+                .chain(out.chosen.iter())
+                .find(|pick| pick.model.as_deref() == Some(model))
+                .map(|pick| pick.effective_intelligence)
+        };
+        // Rungs of one model now score differently, in rung order.
+        let low = by_model("gemini-4-neon-low").expect("scored");
+        let high = by_model("gemini-4-neon-high").expect("scored");
+        let max = by_model("gemini-4-neon-max").expect("scored");
+        assert!(low < high && high < max, "{low} {high} {max}");
+        // Hard work no longer lands on the lowest rung.
+        let chosen = out.chosen.expect("a pick");
+        assert_ne!(chosen.model.as_deref(), Some("gemini-4-neon-low"));
+        assert!(["gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-neon-max"]
+            .contains(&chosen.model.as_deref().unwrap()));
+        // The pick still carries no separate effort: these models must be
+        // invoked without `--effort`.
+        assert_eq!(chosen.effort, None);
+
+        // Easy work stays on the cheap end instead of paying for the top rung.
+        let mut req = base_req("帮我翻译一下 Hello World", vec![agy_line()]);
+        req.home_cli = "agy".to_string();
+        let chosen = select_best(&req).chosen.expect("a pick");
+        assert_eq!(chosen.model.as_deref(), Some("gemini-4-argon-low"));
+    }
+
+    /// The Aux evaluator leads the decision when it is configured, so its
+    /// candidate table has to tell agy's rungs apart too.
+    #[test]
+    fn aux_candidate_table_scores_agy_rungs_apart() {
+        let specs = build_aux_candidate_specs(&[agy_line()], 1_700_000_000_000.0, 300_000.0, true);
+        let models = &specs[0].models;
+        let score = |model: &str| {
+            models
+                .iter()
+                .find(|spec| spec.model == model)
+                .map(|spec| spec.base_score)
+                .expect("listed")
+        };
+        let (low, high, max) = (
+            score("gemini-4-neon-low"),
+            score("gemini-4-neon-high"),
+            score("gemini-4-neon-max"),
+        );
+        assert!(low < high && high < max, "{low} {high} {max}");
+        // No separate effort to choose from for these models.
+        assert!(models.iter().all(|spec| spec.efforts.is_empty()));
+    }
+
+    /// Only agy encodes the rung in the id. Elsewhere a name that merely ends in
+    /// a level word is a model of its own and must keep its plain score.
+    #[test]
+    fn a_level_word_in_a_model_name_is_not_an_effort_outside_agy() {
+        assert_eq!(
+            intelligence_catalog::embedded_effort("qwen3.7-max"),
+            Some("max"),
+            "the helper itself is vendor-agnostic; callers gate it to agy"
+        );
+        let line = mk_candidate(0, "codex", "relay-qwen", "qwen3.7-max", Some(10.0), None);
+        // No separate effort either, so the only thing that could move the score
+        // is the "max" in the name.
+        let mut req = base_req("帮我翻译一下 Hello World", vec![line]);
+        req.allow_auto_effort = false;
+        let out = select_best(&req);
+        let chosen = out.chosen.expect("a pick");
+        // The pick's score is the task-domain score; compare like with like.
+        let domain = out.demand.domain.clone();
+        let plain = intelligence_catalog::effective_score("qwen3.7-max", None, Some(&domain));
+        let as_max =
+            intelligence_catalog::effective_score("qwen3.7-max", Some("max"), Some(&domain));
+        assert!(
+            plain != as_max,
+            "the two readings must differ for this check to mean anything"
+        );
+        assert_eq!(
+            chosen.effective_intelligence,
+            (plain * 10.0).round() / 10.0,
+            "must be the model's own score, with no effort delta applied"
+        );
     }
 
     /// Different tiers are never folded into one group: the pro model keeps
