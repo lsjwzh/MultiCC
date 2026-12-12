@@ -93,6 +93,8 @@ pub struct ResolvedModel {
 struct CompiledCatalog {
     catalog: Arc<IntelligenceCatalog>,
     compiled_aliases: Vec<(Regex, String)>,
+    /// `loose_key` of every model id, longest first, for `resolve_loose`.
+    loose_index: Vec<(String, String)>,
     source: &'static str,
 }
 
@@ -177,9 +179,17 @@ fn compile(
             Regex::new(&format!("(?i){}", alias.pattern)).map_err(|_| "智能水平表别名正则无效")?;
         compiled_aliases.push((regex, alias.target.clone()));
     }
+    let mut loose_index: Vec<(String, String)> = catalog
+        .models
+        .keys()
+        .map(|id| (loose_key(id), id.clone()))
+        .filter(|(key, _)| !key.is_empty())
+        .collect();
+    loose_index.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
     Ok(CompiledCatalog {
         catalog: Arc::new(catalog),
         compiled_aliases,
+        loose_index,
         source,
     })
 }
@@ -358,6 +368,102 @@ pub fn normalize_model_id(raw: &str) -> String {
     s
 }
 
+/// Words relays and clouds put in front of or behind a model name without
+/// changing which model it is: Bedrock's `anthropic.` / `us.anthropic.`, a
+/// trailing `-v1:0`, `-official`, `-latest`, `:free`.
+const RELAY_PREFIXES: [&str; 5] = [
+    "us.anthropic.",
+    "eu.anthropic.",
+    "global.anthropic.",
+    "anthropic.",
+    "models/",
+];
+const RELAY_SUFFIXES: [&str; 6] = [
+    "-v1:0",
+    "-v2:0",
+    "-official",
+    "-latest",
+    ":free",
+    ":thinking",
+];
+
+/// A spelling-insensitive key: letters and digits only, so `claude-opus-4.6`,
+/// `Claude_Opus_4-6` and `claude-opus-46` all read the same. Relays rewrite the
+/// dots of a version number as dashes (`gpt-6-1-sol`, `kimi-k3-1-pro`) and vary
+/// the case (`DeepSeek-V4-Flash`), and a handwritten alias list never ends.
+fn loose_key(raw: &str) -> String {
+    // Not `normalize_model_id`: it also strips a trailing `-max` / `-high` as an
+    // agy reasoning rung, and `qwen3.8-max` is a model name, not a rung.
+    let mut s = raw.trim().to_ascii_lowercase();
+    if let Some(bracket) = s.rfind('[') {
+        if s.ends_with(']') {
+            s.truncate(bracket);
+        }
+    }
+    if let Some((_, tail)) = s.rsplit_once('/') {
+        if !tail.is_empty() {
+            s = tail.to_string();
+        }
+    }
+    for sep in ['-', '@'] {
+        if let Some((head, tail)) = s.rsplit_once(sep) {
+            if tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_digit()) && !head.is_empty() {
+                s = head.to_string();
+                break;
+            }
+        }
+    }
+    loop {
+        let before = s.len();
+        for prefix in RELAY_PREFIXES {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest.to_string();
+            }
+        }
+        for suffix in RELAY_SUFFIXES {
+            if let Some(rest) = s.strip_suffix(suffix) {
+                s = rest.to_string();
+            }
+        }
+        if s.len() == before {
+            break;
+        }
+    }
+    s.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
+}
+
+/// The catalog model a relay's spelling points at, by `loose_key`.
+///
+/// `whole_only` asks for the whole key to match. Without it the longest model
+/// key the name starts with also counts when what follows is a variant tail
+/// (`-preview`, `-fast`, `-thinking`...). A digit right after the match means a
+/// different version (`glm5` must not claim `glm51`), so that never matches.
+fn resolve_loose<'a>(
+    raw: &str,
+    active: &'a CompiledCatalog,
+    whole_only: bool,
+) -> Option<(&'a String, &'a ModelProfile)> {
+    let wanted = loose_key(raw);
+    if wanted.is_empty() {
+        return None;
+    }
+    // `loose_index` is longest first, so the first hit is the longest model key.
+    for (candidate, id) in &active.loose_index {
+        if !wanted.starts_with(candidate.as_str()) {
+            continue;
+        }
+        let tail = &wanted.as_bytes()[candidate.len()..];
+        if whole_only && !tail.is_empty() {
+            continue;
+        }
+        if tail.first().is_some_and(u8::is_ascii_digit) {
+            continue;
+        }
+        return active.catalog.models.get_key_value(id);
+    }
+    None
+}
+
 /// 解析模型智能画像（本地覆盖 → 精确匹配 → 归一化匹配 → 别名正则 → 家族前缀 → 默认兜底）。
 pub fn resolve_model(model_id: &str) -> ResolvedModel {
     let trimmed = model_id.trim().to_ascii_lowercase();
@@ -399,6 +505,18 @@ pub fn resolve_model(model_id: &str) -> ResolvedModel {
             return ResolvedModel {
                 matched_key: Some(normalized),
                 match_kind: "normalized",
+                profile: profile.clone(),
+            };
+        }
+        // 3b. Same model, different spelling: case, dots vs dashes, a vendor or
+        // cloud prefix, and a variant tail (`-fast`, `-preview`, `-1017`). It
+        // starts from a whole model key and takes the longest one, so it is more
+        // specific than the family patterns among the aliases (`^deepseek-v4`,
+        // `^grok-4`), which would otherwise claim a newer model first.
+        if let Some((key, profile)) = resolve_loose(&trimmed, &active, false) {
+            return ResolvedModel {
+                matched_key: Some(key.clone()),
+                match_kind: "loose",
                 profile: profile.clone(),
             };
         }
@@ -507,7 +625,7 @@ pub fn effort_cost_multiplier(model_id: &str, effort: Option<&str>) -> f64 {
 /// (the vendor's own wording decides: "previous generation", "most capable
 /// reasoning model", same list price): `gpt-5.4-pro` and `gpt-5.4` together
 /// would retire a whole tier.
-const TIER_GROUPS: [(&str, &[&str]); 18] = [
+const TIER_GROUPS: [(&str, &[&str]); 19] = [
     (
         "claude-opus",
         &[
@@ -570,6 +688,7 @@ const TIER_GROUPS: [(&str, &[&str]); 18] = [
         &["glm-5.4", "glm-5.3", "glm-5.2", "glm-5.1", "glm-5"],
     ),
     ("kimi", &["kimi-k3.1-pro", "kimi-k3"]),
+    ("deepseek", &["deepseek-flash", "deepseek-v4-pro"]),
     ("qwen-max", &["qwen4-max", "qwen3.8-max", "qwen3.7-max"]),
     ("minimax", &["minimax-m4", "minimax-m3"]),
     ("grok", &["grok-4.7", "grok-4.6", "grok-4", "grok-4.5"]),
@@ -662,8 +781,14 @@ mod tests {
         assert_eq!(agy_tier.match_kind, "normalized");
         assert_eq!(agy_tier.matched_key.as_deref(), Some("gemini-4-neon"));
 
+        // Which layer finds it (spelling match or alias) is an implementation
+        // detail; what the name resolves to is the contract.
         let alias = resolve_model("gpt-5.4-codex-preview");
-        assert_eq!(alias.match_kind, "alias");
+        assert!(
+            ["alias", "loose"].contains(&alias.match_kind),
+            "{}",
+            alias.match_kind
+        );
         assert_eq!(alias.matched_key.as_deref(), Some("gpt-5.4"));
 
         let unknown = resolve_model("custom-private-llm-v9");
@@ -828,6 +953,103 @@ mod tests {
             assert_eq!(resolved.match_kind, "exact", "{slug}");
             assert_eq!(resolved.matched_key.as_deref(), Some(slug));
         }
+    }
+
+    /// Relays rename models: case, dots written as dashes, a vendor or cloud
+    /// prefix, a variant tail. Each of these names used to score as another
+    /// model (a broad `^deepseek-v4` / `^grok-4` alias claimed it first) or as
+    /// unknown (66). Names are the ones seen in a real provider list, plus the
+    /// spellings of the same models on Bedrock and OpenRouter.
+    #[test]
+    fn relay_spellings_resolve_to_the_model_they_name() {
+        for (raw, expected) in [
+            // The DeepSeek release that supersedes V4-Pro, however it is spelled.
+            ("deepseek-v4.1-flash", "deepseek-flash"),
+            ("DeepSeek-V4.1-Flash", "deepseek-flash"),
+            ("deepseek-v4-1-flash", "deepseek-flash"),
+            ("DeepSeek-V4.1-Flash-1017", "deepseek-flash"),
+            ("deepseek-v4-flash", "deepseek-flash"),
+            ("DeepSeek-V4-pro", "deepseek-v4-pro"),
+            ("deepseek-ai/DeepSeek-V4-Pro", "deepseek-v4-pro"),
+            // A variant of a new model must not be scored as its older sibling.
+            ("grok-4.7-fast", "grok-4.7"),
+            ("grok-4.7-reasoning", "grok-4.7"),
+            ("grok-4-7", "grok-4.7"),
+            ("kimi-k3-1-pro", "kimi-k3.1-pro"),
+            ("kimi-k3.1-pro-highspeed", "kimi-k3.1-pro"),
+            ("glm-5-2", "glm-5.2"),
+            ("glm-5.4-air", "glm-5.4"),
+            ("glm-5.3-flashx", "glm-5.3-flash"),
+            ("Qwen/Qwen3.8-Max", "qwen3.8-max"),
+            ("qwen3-8-max", "qwen3.8-max"),
+            ("qwen3.8-max-preview", "qwen3.8-max"),
+            ("alibaba/qwen4-max", "qwen4-max"),
+            ("qwen4-max-latest", "qwen4-max"),
+            ("MiniMaxAI/MiniMax-M4", "minimax-m4"),
+            ("gpt-6.1-sol-official", "gpt-6.1-sol"),
+            ("gpt-6.1-sol:free", "gpt-6.1-sol"),
+            ("gpt-6.2-astra-ultrafast", "gpt-6.2-astra"),
+            ("gpt-5.3-codex-official", "gpt-5.3-codex"),
+            // Bedrock and OpenRouter spell the same Claude models differently.
+            ("us.anthropic.claude-opus-5-5-v1:0", "claude-opus-5-5"),
+            ("anthropic.claude-sonnet-5-5", "claude-sonnet-5-5"),
+            ("anthropic/claude-opus-5.5", "claude-opus-5-5"),
+            ("claude-opus-5-5-thinking", "claude-opus-5-5"),
+            ("gemini-4-carbon-preview", "gemini-4-carbon"),
+            ("models/gemini-4-hydrogen", "gemini-4-hydrogen"),
+        ] {
+            assert_eq!(
+                resolve_model(raw).matched_key.as_deref(),
+                Some(expected),
+                "{raw}"
+            );
+        }
+        // A digit right after a model key means another release, so the spelling
+        // match never folds it onto the shorter model (`glm-5` / `glm-5.3`,
+        // `grok-4` / `grok-4.7` all nest like this). The longest key wins, and
+        // a relay that drops the dot (`glm-51`) still finds the real model.
+        for (raw, expected) in [
+            ("glm-5.3-air", "glm-5.3"),
+            ("glm-51", "glm-5.1"),
+            ("kimi-k31-pro", "kimi-k3.1-pro"),
+            ("grok-420", "grok-4.20"),
+            ("claude-opus-55", "claude-opus-5-5"),
+        ] {
+            assert_eq!(
+                resolve_model(raw).matched_key.as_deref(),
+                Some(expected),
+                "{raw}"
+            );
+        }
+        for raw in ["glm-5.9", "qwen4-max2", "minimax-m39"] {
+            assert_ne!(resolve_model(raw).match_kind, "loose", "{raw}");
+        }
+        // Names a provider invents for itself stay unknown rather than guessed.
+        for raw in ["ark-code-latest", "kimi-for-coding", "k3", "my-private-llm"] {
+            assert_eq!(resolve_model(raw).match_kind, "unknown", "{raw}");
+        }
+    }
+
+    /// DeepSeek's own announcement: V4.1-Flash is "ahead of V4-Pro on
+    /// performance, cost, speed & total runtime", and V4-Pro is being phased
+    /// out. It has to win in every domain, not tie on the headline number.
+    #[test]
+    fn deepseek_flash_outranks_the_older_v4_pro_everywhere() {
+        let flash = resolve_model("DeepSeek-V4.1-Flash").profile;
+        let pro = resolve_model("DeepSeek-V4-pro").profile;
+        assert!(flash.base_score > pro.base_score);
+        for (domain, flash_score) in &flash.domains {
+            assert!(*flash_score > pro.domains[domain], "{domain}");
+        }
+        assert!(flash.relative_cost < pro.relative_cost);
+        assert_eq!(
+            tier_standing("deepseek-flash"),
+            Some(("deepseek".to_string(), true))
+        );
+        assert_eq!(
+            tier_standing("DeepSeek-V4-pro"),
+            Some(("deepseek".to_string(), false))
+        );
     }
 
     /// The models Antigravity offered on 2026-12-12, rungs included. An unknown

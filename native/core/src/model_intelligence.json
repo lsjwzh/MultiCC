@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "revision": 4,
+  "revision": 5,
   "updatedAt": "2026-12-12T00:00:00Z",
   "defaults": {
     "unknownModelScore": 66.0,
@@ -89,6 +89,7 @@
     { "pattern": "^gemini-3\\.8-flash", "target": "gemini-3.8-flash" },
     { "pattern": "^gemini-2\\.5-pro", "target": "gemini-2.5-pro" },
     { "pattern": "^gemini-2\\.5-flash", "target": "gemini-2.5-flash" },
+    { "pattern": "^deepseek-v4[._-]1", "target": "deepseek-flash" },
     { "pattern": "^deepseek-v4-pro", "target": "deepseek-v4-pro" },
     { "pattern": "^deepseek-v4-flash", "target": "deepseek-flash" },
     { "pattern": "^deepseek-v4", "target": "deepseek-v4-pro" },
@@ -630,8 +631,8 @@
     },
     "deepseek-v4-pro": {
       "family": "deepseek",
-      "baseScore": 86.0,
-      "domains": { "coding": 88.0, "reasoning": 87.0, "architecture": 85.0, "debug": 87.0, "quick": 84.0, "writing": 85.0 },
+      "baseScore": 83.5,
+      "domains": { "coding": 85.0, "reasoning": 84.0, "architecture": 82.0, "debug": 84.0, "quick": 82.0, "writing": 83.0 },
       "contextWindow": 1000000,
       "capabilities": ["tools", "prompt_cache"],
       "relativeCost": 0.7
@@ -654,8 +655,8 @@
     },
     "deepseek-flash": {
       "family": "deepseek",
-      "baseScore": 86.5,
-      "domains": { "coding": 88.0, "reasoning": 86.0, "architecture": 85.0, "debug": 87.0, "quick": 90.0, "writing": 86.0 },
+      "baseScore": 87.0,
+      "domains": { "coding": 89.0, "reasoning": 87.0, "architecture": 86.0, "debug": 88.0, "quick": 91.0, "writing": 87.0 },
       "contextWindow": 1000000,
       "capabilities": ["tools", "vision", "prompt_cache"],
       "relativeCost": 0.2
