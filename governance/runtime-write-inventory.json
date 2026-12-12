@@ -36,7 +36,7 @@
       "migrationStrategy": "Create a gateway workspace port and relocate only after active-session detection plus worktree/CLI resume tests exist.",
       "sources": [
         {
-          "file": "native/gateway/src/ws_chat_native/store.rs",
+          "file": "native/cli-runner/src/store.rs",
           "anchor": "home.join(\".multicc/gateway\")"
         }
       ]
@@ -49,7 +49,7 @@
       "migrationStrategy": "Add a bridge-workspace port, detect active sessions, then copy or relocate one bridge at a time with rollback markers.",
       "sources": [
         {
-          "file": "native/gateway/src/acp_bridge.rs",
+          "file": "native/cli-bridges/src/acp_bridge.rs",
           "anchor": "acp_bridge,"
         }
       ]
@@ -153,8 +153,8 @@
       "migrationStrategy": "Make MULTICC_DATA_DIR mandatory, copy qoder-cookies.json forward atomically with private permissions, retain a read-only legacy fallback for one migration window, then remove historical-root writes.",
       "sources": [
         {
-          "file": "native/gateway/src/app/mod.rs",
-          "anchor": "(\"/api/Qoder/Models/\", Catalog::Qoder),"
+          "file": "native/gateway/src/app/quota_native.rs",
+          "anchor": "let path = app.data_root.join(\"qoder-cookies.json\");"
         }
       ]
     },
@@ -324,7 +324,7 @@
       "migrationStrategy": "Recreate disposable login working directories beneath the configured data root when the layout changes; retain account credentials in the native CLI's own credential store.",
       "sources": [
         {
-          "file": "native/gateway/src/agy_remote_bridge.rs",
+          "file": "native/cli-relay/src/agy_remote_bridge.rs",
           "anchor": "ACCT_HOME=\"$ORIG_HOME/.multicc/official-accounts/agy/\"{host_id_q}\".home\""
         }
       ]
@@ -467,7 +467,7 @@
       "migrationStrategy": "Resolve the browser-profile root through createPaths when the data root becomes mandatory; no copy-forward of profiles or cookies is needed.",
       "sources": [
         {
-          "file": "native/gateway/src/agy_relay_client.rs",
+          "file": "native/cli-relay/src/agy_relay_client.rs",
           "anchor": "pub enum RelayQuotaError {"
         }
       ]
@@ -644,7 +644,7 @@
       "migrationStrategy": "Keep the current records persistence port and workspace permit; once that execution owner is fully native, remove the N-API port without changing the record schema.",
       "sources": [
         {
-          "file": "native/gateway/src/agy_relay_client.rs",
+          "file": "native/cli-relay/src/agy_relay_client.rs",
           "anchor": "let client_ws = root.join(\"client-workspace\");"
         }
       ]

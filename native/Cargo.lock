@@ -1877,8 +1877,8 @@ dependencies = [
  "multicc-cpr",
  "multicc-mbrowser",
  "multicc-relay-transport",
+ "multicc-terminal",
  "p256",
- "portable-pty",
  "rand_core 0.6.4",
  "regex",
  "reqwest",
@@ -1961,6 +1961,17 @@ dependencies = [
  "serde_json",
  "tokio",
  "webrtc",
+]
+
+[[package]]
+name = "multicc-terminal"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "libc",
+ "portable-pty",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
