@@ -778,6 +778,20 @@ async fn open_provider_proxy_for_runner(
             let home = codex::managed_home(&app.home_dir, id)
                 .await
                 .map_err(|error| ("chat_provider_unavailable", error))?;
+            if let Some(thread) = options.thread.clone() {
+                let home_dir = app.home_dir.clone();
+                let session_id = id.to_owned();
+                shell::blocking(move || {
+                    multicc_core::cli_switch_route::ensure_turn_rollout(
+                        &home_dir,
+                        &session_id,
+                        &thread,
+                        true,
+                    )
+                })
+                .await
+                .map_err(|error| ("chat_provider_unavailable", error))?;
+            }
             options.model = provider.model.clone();
             let subagent_model = provider.subagent.as_deref().map(|sub| sub.model.clone());
             let (proxy, endpoint, token) = provider
@@ -791,6 +805,23 @@ async fn open_provider_proxy_for_runner(
                 subagent_model,
             });
             Some(proxy)
+        }
+        (None, TurnRunner::Codex(options)) if relay.is_none() => {
+            if let Some(thread) = options.thread.clone() {
+                let home_dir = app.home_dir.clone();
+                let session_id = id.to_owned();
+                shell::blocking(move || {
+                    multicc_core::cli_switch_route::ensure_turn_rollout(
+                        &home_dir,
+                        &session_id,
+                        &thread,
+                        false,
+                    )
+                })
+                .await
+                .map_err(|error| ("chat_provider_unavailable", error))?;
+            }
+            None
         }
         (Some(provider), TurnRunner::Cli(options)) => {
             if let Some(model) = provider.model {

@@ -813,6 +813,8 @@ pub(super) async fn apply_pending(app: &App, id: &str, state: &mut Session) -> R
                 let Some(configuration) = pending.get("profile") else {
                     return Err("invalid pending configuration".into());
                 };
+                let old_provider = store::optional_text(row, "provider");
+                let old_native_id = store::optional_text(row, "cliSessionId");
                 for key in multicc_core::session_pending_configuration::CONFIG_FIELDS {
                     if let Some(setting) = configuration.get(key) {
                         quota_guard::set(row, key, setting.clone());
@@ -830,6 +832,27 @@ pub(super) async fn apply_pending(app: &App, id: &str, state: &mut Session) -> R
                     };
                     quota_guard::set(row, "cliSessionId", native_id);
                     quota_guard::set(row, "_streamSessionId", V::Null);
+                } else if store::is_codex(row) {
+                    let new_provider = store::optional_text(row, "provider");
+                    if old_provider != new_provider {
+                        if let Some(native_id) = old_native_id {
+                            let prepared = multicc_core::cli_switch_route::prepare(
+                                &multicc_core::cli_switch_route::Input {
+                                    cli: "codex".into(),
+                                    logical_session_id: id.clone(),
+                                    home_dir: home.clone(),
+                                    native_session_id: Some(native_id),
+                                    from_provider_id: old_provider,
+                                    to_provider_id: new_provider,
+                                    fresh: false,
+                                },
+                            )?;
+                            if prepared.native_session_exists == Some(false) {
+                                quota_guard::set(row, "cliSessionId", V::Null);
+                                quota_guard::set(row, "_streamSessionId", V::Null);
+                            }
+                        }
+                    }
                 }
                 if let Some(V::Object(_)) = row.get("taskState") {
                     let mut task_state = row.get("taskState").cloned().unwrap_or(V::Null);

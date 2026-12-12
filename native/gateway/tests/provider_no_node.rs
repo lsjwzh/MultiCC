@@ -999,3 +999,101 @@ async fn no_node_auto_provider_routing_test_uses_local_vault() {
         .to_ascii_lowercase()
         .contains("authorization: bearer vck_route_test"));
 }
+
+#[tokio::test]
+async fn no_node_codex_provider_patch_syncs_rollout_and_clears_missing_thread() {
+    let rollout_body = concat!(
+        r#"{"timestamp":"2026-12-12T11:51:32.021Z","ordinal":0,"type":"session_meta","payload":{"account_scoped":true,"creator_user_id":"user-1","creator_account_id":"acct-1","id":"thread-sync-1","model_provider":"openai"}}"#,
+        "\n",
+        r#"{"timestamp":"2026-12-12T11:51:51.783Z","ordinal":1,"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"thread-sync-1","thread_settings":{"model":"gpt-6.3-astra","model_provider_id":"openai"}}}"#,
+        "\n",
+    );
+    let gateway = Gateway::start(|root| {
+        let providers = json!([
+            {
+                "id": "codex-managed-1",
+                "appType": "codex",
+                "apiFormat": "openai_responses",
+                "name": "Managed Codex",
+                "settingsConfig": {
+                    "auth": { "OPENAI_API_KEY": PROVIDER_KEY },
+                    "config": "model_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"http://127.0.0.1:1/v1\"\nwire_api = \"responses\"\n"
+                }
+            }
+        ]);
+        fs::write(root.join("data/providers.json"), providers.to_string()).unwrap();
+        let rollout = root
+            .join("home/.codex/sessions/2026/12/12/rollout-2026-12-12T19-51-31-thread-sync-1.jsonl");
+        fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+        fs::write(&rollout, rollout_body).unwrap();
+        fs::write(
+            root.join("data/sessions.json"),
+            json!([
+                {
+                    "id": "codex-sync",
+                    "kind": "chat",
+                    "cli": "codex",
+                    "provider": "codex-official",
+                    "cliSessionId": "thread-sync-1"
+                },
+                {
+                    "id": "codex-swept",
+                    "kind": "chat",
+                    "cli": "codex",
+                    "provider": "codex-official",
+                    "cliSessionId": "thread-swept-gone"
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+    })
+    .await;
+
+    // 1) Switching codex-official -> managed migrates rollout and rewrites model_provider.
+    let patched = gateway
+        .admin(Method::PATCH, "/api/sessions/codex-sync")
+        .json(&json!({"provider": "codex-managed-1"}))
+        .send()
+        .await
+        .unwrap();
+    let patched_json = json_body(patched, 200).await;
+    assert_eq!(patched_json["provider"], "codex-managed-1");
+    assert_eq!(patched_json["cliSessionId"], "thread-sync-1");
+
+    let session_homes = gateway.root.join("home/.multicc/codex-session-homes");
+    let mut migrated = None;
+    for entry in fs::read_dir(&session_homes).unwrap() {
+        let candidate = entry
+            .unwrap()
+            .path()
+            .join("sessions/2026/12/12/rollout-2026-12-12T19-51-31-thread-sync-1.jsonl");
+        if candidate.is_file() {
+            migrated = Some(candidate);
+            break;
+        }
+    }
+    let migrated = migrated.expect("expected rollout to be synced into codex-session-homes");
+    let lines: Vec<Value> = fs::read_to_string(&migrated)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines[0]["payload"]["model_provider"], "multicc_native");
+    assert!(lines[0]["payload"].get("creator_user_id").is_none());
+    assert_eq!(
+        lines[1]["payload"]["thread_settings"]["model_provider_id"],
+        "multicc_native"
+    );
+
+    // 2) Switching when rollout was swept clears stale cliSessionId instead of failing.
+    let swept = gateway
+        .admin(Method::PATCH, "/api/sessions/codex-swept")
+        .json(&json!({"provider": "codex-managed-1"}))
+        .send()
+        .await
+        .unwrap();
+    let swept_json = json_body(swept, 200).await;
+    assert_eq!(swept_json["provider"], "codex-managed-1");
+    assert!(swept_json["cliSessionId"].is_null());
+}

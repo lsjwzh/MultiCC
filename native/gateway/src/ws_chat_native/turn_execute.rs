@@ -1027,6 +1027,20 @@ async fn build_failover_runner(
             }
             (Some(provider), None) => {
                 let home = codex::managed_home(&app.home_dir, id).await.ok()?;
+                if let Some(thread) = next_options.thread.clone() {
+                    let home_dir = app.home_dir.clone();
+                    let session_id = id.to_owned();
+                    shell::blocking(move || {
+                        multicc_core::cli_switch_route::ensure_turn_rollout(
+                            &home_dir,
+                            &session_id,
+                            &thread,
+                            true,
+                        )
+                    })
+                    .await
+                    .ok()?;
+                }
                 next_options.model = provider.model.clone();
                 let subagent_model = provider.subagent.as_deref().map(|sub| sub.model.clone());
                 let (proxy, endpoint, token) = provider.start_proxy(id).await.ok()?;
@@ -1038,7 +1052,24 @@ async fn build_failover_runner(
                 });
                 Some(proxy)
             }
-            (None, _) => None,
+            (None, None) => {
+                if let Some(thread) = next_options.thread.clone() {
+                    let home_dir = app.home_dir.clone();
+                    let session_id = id.to_owned();
+                    shell::blocking(move || {
+                        multicc_core::cli_switch_route::ensure_turn_rollout(
+                            &home_dir,
+                            &session_id,
+                            &thread,
+                            false,
+                        )
+                    })
+                    .await
+                    .ok()?;
+                }
+                None
+            }
+            (None, Some(_)) => None,
         };
         let home = app.home_dir.clone();
         let effort = next_options.effort.clone();
