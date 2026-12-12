@@ -628,18 +628,57 @@ mod tests {
         // OpenAI names its tiers astra / sol / terra / luna; each has several
         // generations and only the newest one is "current".
         for (tier, newest, older) in [
-            ("gpt-astra", "gpt-6.3-astra", vec!["gpt-6.2-astra", "gpt-6-astra", "gpt-5.5-pro", "gpt-5.4-pro"]),
-            ("gpt-sol", "gpt-6.2-sol", vec!["gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol", "gpt-5.5", "gpt-5.4"]),
+            (
+                "gpt-astra",
+                "gpt-6.3-astra",
+                vec!["gpt-6.2-astra", "gpt-6-astra", "gpt-5.5-pro", "gpt-5.4-pro"],
+            ),
+            (
+                "gpt-sol",
+                "gpt-6.2-sol",
+                vec![
+                    "gpt-6.1-sol",
+                    "gpt-6-sol",
+                    "gpt-5.6-sol",
+                    "gpt-5.5",
+                    "gpt-5.4",
+                ],
+            ),
             ("gpt-terra", "gpt-6.1-terra", vec!["gpt-5.6-terra"]),
             ("gpt-luna", "gpt-6-luna", vec!["gpt-5.6-luna"]),
-            ("claude-opus", "claude-opus-5-5", vec!["claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6"]),
-            ("claude-sonnet", "claude-sonnet-5-5", vec!["claude-sonnet-5", "claude-sonnet-4-6"]),
-            ("claude-fable", "claude-fable-5-2", vec!["claude-fable-5-1", "claude-fable-5"]),
-            ("claude-mythos", "claude-mythos-5-2", vec!["claude-mythos-5-1", "claude-mythos-5"]),
+            (
+                "claude-opus",
+                "claude-opus-5-5",
+                vec![
+                    "claude-opus-5",
+                    "claude-opus-4-8",
+                    "claude-opus-4-7",
+                    "claude-opus-4-6",
+                ],
+            ),
+            (
+                "claude-sonnet",
+                "claude-sonnet-5-5",
+                vec!["claude-sonnet-5", "claude-sonnet-4-6"],
+            ),
+            (
+                "claude-fable",
+                "claude-fable-5-2",
+                vec!["claude-fable-5-1", "claude-fable-5"],
+            ),
+            (
+                "claude-mythos",
+                "claude-mythos-5-2",
+                vec!["claude-mythos-5-1", "claude-mythos-5"],
+            ),
             ("grok", "grok-4.7", vec!["grok-4.6", "grok-4"]),
             ("minimax", "minimax-m4", vec!["minimax-m3"]),
         ] {
-            assert_eq!(tier_standing(newest), Some((tier.to_string(), true)), "{newest}");
+            assert_eq!(
+                tier_standing(newest),
+                Some((tier.to_string(), true)),
+                "{newest}"
+            );
             for id in older {
                 assert_eq!(tier_standing(id), Some((tier.to_string(), false)), "{id}");
             }
@@ -659,7 +698,11 @@ mod tests {
             ("claude-fable-5.2", "claude-fable-5-2"),
             ("claude-fable-latest", "claude-fable-5-2"),
         ] {
-            assert_eq!(resolve_model(raw).matched_key.as_deref(), Some(expected), "{raw}");
+            assert_eq!(
+                resolve_model(raw).matched_key.as_deref(),
+                Some(expected),
+                "{raw}"
+            );
         }
         // Vendor prefixes, relay spellings and the -fast / -pro variants.
         for (raw, expected) in [
@@ -674,7 +717,11 @@ mod tests {
             ("minimax/MiniMax-M4", "minimax-m4"),
             ("x-ai/grok-4.7", "grok-4.7"),
         ] {
-            assert_eq!(resolve_model(raw).matched_key.as_deref(), Some(expected), "{raw}");
+            assert_eq!(
+                resolve_model(raw).matched_key.as_deref(),
+                Some(expected),
+                "{raw}"
+            );
         }
         // The cheaper Grok line is a tier of its own: it must not be retired as an
         // "older generation" of the frontier one.

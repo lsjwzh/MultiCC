@@ -114,10 +114,8 @@ pub fn official_override_of(entry: &Value) -> Option<Value> {
 /// user override folded in.
 pub fn official_preset_with_override(stored: Option<&Value>) -> Value {
     let mut preset = official_global_smart_preset();
-    let (Some(fields), Some(object)) = (
-        stored.and_then(Value::as_object),
-        preset.as_object_mut(),
-    ) else {
+    let (Some(fields), Some(object)) = (stored.and_then(Value::as_object), preset.as_object_mut())
+    else {
         return preset;
     };
     for key in OFFICIAL_OVERRIDE_KEYS {

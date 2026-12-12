@@ -129,7 +129,10 @@ fn global_smart_rules_are_stored_on_the_official_preset_and_read_back_from_it() 
         }}),
     );
     assert_eq!(status, 200, "{saved}");
-    assert_eq!(saved["config"]["smart"]["customRules"], "优先用完中转站的额度");
+    assert_eq!(
+        saved["config"]["smart"]["customRules"],
+        "优先用完中转站的额度"
+    );
 
     // Stored on the official preset, not as a second copy under globalAuto.
     let store: Value =
@@ -140,7 +143,10 @@ fn global_smart_rules_are_stored_on_the_official_preset_and_read_back_from_it() 
     assert_eq!(store["excludedProviders"], json!(["relay-a"]));
     let on_disk: Value =
         serde_json::from_slice(&fs::read(root.join("provider-defaults.json")).unwrap()).unwrap();
-    assert!(on_disk["globalAuto"].get("excludedProviders").is_none(), "{on_disk}");
+    assert!(
+        on_disk["globalAuto"].get("excludedProviders").is_none(),
+        "{on_disk}"
+    );
     assert!(on_disk["globalAuto"]["smart"].get("customRules").is_none());
     // ...and every reader resolves the policy with them folded back in.
     let config = global_auto_provider::load_config(&root).unwrap();
@@ -164,7 +170,10 @@ fn global_smart_rules_are_stored_on_the_official_preset_and_read_back_from_it() 
     );
     assert_eq!(status, 400);
     assert_eq!(
-        global_auto_provider::load_config(&root).unwrap().smart.custom_rules,
+        global_auto_provider::load_config(&root)
+            .unwrap()
+            .smart
+            .custom_rules,
         "界面里写的规则"
     );
 

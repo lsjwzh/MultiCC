@@ -1,5 +1,6 @@
 //! CLI installation and version state. The Node host supplies process/file facts;
 //! this owner alone holds jobs, cache TTLs, mutexes and public response policy.
+use crate::claude_models::{sdk_executable, sdk_packages};
 use crate::homebrew_takeover::{is_npm_global_install as npm_global, takeover_command};
 use crate::js::serde::{js_string, truthy};
 use crate::js::{from_serde, js_trim, to_serde, JsString, JsValue};
@@ -7,6 +8,8 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
+use std::env::consts::{ARCH, OS};
+use std::path::Path;
 use std::sync::LazyLock;
 
 const TTL: f64 = 86_400_000.0;
@@ -95,6 +98,13 @@ fn cmd_env(cli: &str) -> Option<&'static str> {
 pub fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
+fn is_claude_sdk_binary(cmd: &str, real: &str) -> bool {
+    sdk_packages(OS, ARCH).any(|package| {
+        let suffix = Path::new(&package).join(sdk_executable(OS));
+        Path::new(cmd).ends_with(&suffix) || Path::new(real).ends_with(&suffix)
+    })
+}
+
 fn native_upgrade(
     cmd: &str,
     real: &str,
@@ -118,20 +128,24 @@ fn native_upgrade(
         "opencode" => ("upgrade", vec!["/.opencode/bin/"]),
         _ => return None,
     };
-    markers
-        .iter()
-        .any(|v| {
-            let marker = v.replace('/', sep);
-            real.contains(&marker) || cmd.contains(&marker)
-        })
-        .then(|| {
-            if target == "claude" {
-                if let Some(ver) = version {
-                    return format!("{} install --force {}", shell_quote(cmd), shell_quote(ver));
-                }
+    let native = markers.iter().any(|v| {
+        let marker = v.replace('/', sep);
+        real.contains(&marker) || cmd.contains(&marker)
+    });
+    // The SDK binary can bootstrap a versioned user install without npm. It
+    // stays in the package, so an explicit pin to it must still be reported.
+    if target == "claude" {
+        if let Some(ver) = version {
+            if native || (sep == "/" && is_claude_sdk_binary(cmd, real)) {
+                return Some(format!(
+                    "{} install --force {}",
+                    shell_quote(cmd),
+                    shell_quote(ver)
+                ));
             }
-            format!("{} {}", shell_quote(cmd), sub)
-        })
+        }
+    }
+    native.then(|| format!("{} {}", shell_quote(cmd), sub))
 }
 fn hint(log: &str) -> Value {
     let value = if TLS.is_match(log) {
@@ -976,6 +990,41 @@ mod tests {
             native_upgrade("/opt/bin/claude", "/opt/bin/claude", "claude", "/", None),
             None
         );
+    }
+    #[test]
+    #[cfg(unix)]
+    fn claude_sdk_bootstraps_the_requested_version_without_npm_or_brew() {
+        let mut runtime = runtime();
+        let sdk = format!(
+            "/Applications/Multi CC/node_modules/{}/{}",
+            sdk_packages(OS, ARCH).next().unwrap(),
+            sdk_executable(OS)
+        );
+        for cmd in [&sdk[..], "/opt/bin/claude"] {
+            let native = runtime.data_request(
+                "nativeUpgrade",
+                &json!({"target":"claude","cmd":cmd,"real":sdk,"version":"2.1.332"}),
+            );
+            assert_eq!(native, format!("'{cmd}' install --force '2.1.332'"));
+            assert_eq!(
+                runtime.data_request(
+                    "needsBrewProbe",
+                    &json!({"nativeUpgrade":native,"command":"npm install -g @anthropic-ai/claude-code"}),
+                ),
+                false
+            );
+        }
+        // A pinned SDK path won't follow the newly installed user binary.
+        assert_eq!(native_upgrade(&sdk, &sdk, "claude", "/", None), None);
+        for other in [
+            "/opt/node_modules/@anthropic-ai/claude-code/cli.js".to_owned(),
+            format!("{sdk}-wrapper"),
+        ] {
+            assert_eq!(
+                native_upgrade(&other, &other, "claude", "/", Some("2.1.332")),
+                None
+            );
+        }
     }
     #[test]
     fn log_ring_preserves_the_low_surrogate_at_a_utf16_tail_boundary() {

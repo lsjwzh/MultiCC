@@ -1934,9 +1934,7 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
             let model_str = model_opt.as_deref().unwrap_or("");
             let resolved = intelligence_catalog::resolve_model(model_str);
             let superseded = intelligence_catalog::tier_standing(model_str)
-                .is_some_and(|(group, is_newest)| {
-                    !is_newest && tiers_with_newest.contains(&group)
-                });
+                .is_some_and(|(group, is_newest)| !is_newest && tiers_with_newest.contains(&group));
 
             // Agy 不同模型可能属于不同配额桶（Gemini vs Claude/GPT），按模型重算额度健康度
             let health = if c.cli == "agy" && model_opt.is_some() {
@@ -2380,16 +2378,25 @@ mod tests {
             ("帮我翻译一下 Hello World", "claude-sonnet-5-5"),
             (hard, "claude-opus-5-5"),
         ] {
-            let out = select_best(&base_req(text, vec![both.clone()])).chosen.expect("a pick");
+            let out = select_best(&base_req(text, vec![both.clone()]))
+                .chosen
+                .expect("a pick");
             assert_eq!(out.model.as_deref(), Some(expected), "{text}");
         }
         // Mid-tier demand lands on the newest sonnet, not on the previous one.
-        let out = select_best(&base_req("给这个函数补三处单元测试并修一个类型报错", vec![both.clone()])).chosen.expect("a pick");
+        let out = select_best(&base_req(
+            "给这个函数补三处单元测试并修一个类型报错",
+            vec![both.clone()],
+        ))
+        .chosen
+        .expect("a pick");
         assert_eq!(out.model.as_deref(), Some("claude-sonnet-5-5"));
 
         // Control: a line that only has the previous generation is picked as before.
         let old_only = mk_candidate(0, "claude", "p-old", "claude-opus-4-6", Some(10.0), None);
-        let out = select_best(&base_req(hard, vec![old_only])).chosen.expect("a pick");
+        let out = select_best(&base_req(hard, vec![old_only]))
+            .chosen
+            .expect("a pick");
         assert_eq!(out.model.as_deref(), Some("claude-opus-4-6"));
 
         // Same for codex: the previous codex generation yields to the newest.
@@ -2397,7 +2404,9 @@ mod tests {
         codex.auto_model = true;
         codex.model = None;
         codex.model_options = vec!["gpt-5.2-codex".to_string(), "gpt-5.3-codex".to_string()];
-        let out = select_best(&base_req(hard, vec![codex])).chosen.expect("a pick");
+        let out = select_best(&base_req(hard, vec![codex]))
+            .chosen
+            .expect("a pick");
         assert_eq!(out.model.as_deref(), Some("gpt-5.3-codex"));
     }
 
@@ -2418,7 +2427,14 @@ mod tests {
             "gpt-5.6-sol",
             "gpt-5.6-terra",
         ];
-        let mut line = mk_candidate(0, "codex", "codex-official", "gpt-6.3-astra", Some(10.0), None);
+        let mut line = mk_candidate(
+            0,
+            "codex",
+            "codex-official",
+            "gpt-6.3-astra",
+            Some(10.0),
+            None,
+        );
         line.auto_model = true;
         line.model = None;
         line.model_options = LISTED.iter().map(|s| s.to_string()).collect();
@@ -2453,7 +2469,14 @@ mod tests {
         assert_eq!(out.model.as_deref(), Some("gpt-6.3-astra"));
 
         // Same for Claude: the 4.7 / 4.8 / 5 releases sit between two table entries.
-        let mut claude = mk_candidate(0, "claude", "claude-official", "claude-opus-5-5", Some(10.0), None);
+        let mut claude = mk_candidate(
+            0,
+            "claude",
+            "claude-official",
+            "claude-opus-5-5",
+            Some(10.0),
+            None,
+        );
         claude.auto_model = true;
         claude.model = None;
         claude.model_options = [
@@ -2487,7 +2510,14 @@ mod tests {
     }
 
     fn agy_line() -> SmartCandidateInput {
-        let mut agy = mk_candidate(0, "agy", "agy-native:agy", "gemini-4-neon-high", Some(10.0), None);
+        let mut agy = mk_candidate(
+            0,
+            "agy",
+            "agy-native:agy",
+            "gemini-4-neon-high",
+            Some(10.0),
+            None,
+        );
         agy.auto_model = true;
         agy.model = None;
         // What the agy catalog lists: one concrete model per rung.
@@ -2529,8 +2559,12 @@ mod tests {
         // Hard work no longer lands on the lowest rung.
         let chosen = out.chosen.expect("a pick");
         assert_ne!(chosen.model.as_deref(), Some("gemini-4-neon-low"));
-        assert!(["gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-neon-max"]
-            .contains(&chosen.model.as_deref().unwrap()));
+        assert!([
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon-max"
+        ]
+        .contains(&chosen.model.as_deref().unwrap()));
         // The pick still carries no separate effort: these models must be
         // invoked without `--effort`.
         assert_eq!(chosen.effort, None);
