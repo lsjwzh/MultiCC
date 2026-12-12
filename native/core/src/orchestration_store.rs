@@ -73,6 +73,19 @@ pub fn is_terminal_task_status(status: &str) -> bool {
     TERMINAL_TASK_STATES.contains(&status)
 }
 
+/// Dispatch `result.source` values that a late `dispatch_slave` receipt may
+/// still correct. Both are the server's own guess about an operation whose
+/// worker may yet deliver: `missing_dispatch_slave` is "the turn ended without
+/// a receipt", `turn_failed` is "the turn died on its own" (an upstream 429,
+/// an overloaded provider, a non-durable result). A receipt that arrives after
+/// either verdict is the authoritative outcome and replaces it.
+pub const CORRECTABLE_FAILURE_SOURCES: [&str; 2] = ["missing_dispatch_slave", "turn_failed"];
+
+/// `CORRECTABLE_FAILURE_SOURCES.has(source)` for a plain source string.
+pub fn is_correctable_failure_source(source: &str) -> bool {
+    CORRECTABLE_FAILURE_SOURCES.contains(&source)
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionScheduleTruth {
     pub state: Option<String>,

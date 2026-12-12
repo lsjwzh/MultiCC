@@ -164,6 +164,36 @@ fn projected(db: &Connection, op: &V) -> Result<Value> {
     Ok(value)
 }
 
+/// A short, greppable prefix for a failed dispatch result (`[429 · 可重试]`)
+/// so the Master can route on the typed cause without parsing worker prose.
+/// Empty when the turn carried no structured API error.
+fn failure_tag(result: &Value) -> String {
+    if result["status"] == "completed" {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    match &result["errorCategory"] {
+        Value::String(text) if !text.is_empty() => parts.push(text.clone()),
+        Value::Number(code) => parts.push(code.to_string()),
+        _ => {}
+    }
+    if let Some(name) = result["providerName"]
+        .as_str()
+        .or(result["providerId"].as_str())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        parts.push(name.to_owned());
+    }
+    if let Some(retryable) = result["retryable"].as_bool() {
+        parts.push(if retryable { "可重试" } else { "不可重试" }.to_owned());
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!("[{}] ", parts.join(" · "))
+}
+
 fn enqueue_result(
     db: &Connection,
     op: &V,
@@ -204,6 +234,7 @@ fn enqueue_result(
         .as_str()
         .or(result["text"].as_str())
         .unwrap_or_default();
+    let tag = failure_tag(&result);
     let correction = if corrected {
         "📜 dispatch 迟到回执（已校正此前的自动判失败）\n"
     } else {
@@ -216,7 +247,8 @@ fn enqueue_result(
     };
     let payload = from_serde(&json!({
         "type":"dispatch.result", "operationId":id, "targetId":target, "result":result,
-        "deliveryText":format!("{correction}📜 dispatch 结果回流 [{label}]: {failed}{detail}"),
+        "deliveryText":
+            format!("{correction}📜 dispatch 结果回流 [{label}]: {failed}{tag}{detail}"),
     }));
     let hash = operation_admit::digest(&operation_admit::canonical(&payload)?);
     let mut item = from_serde(&json!({
@@ -338,10 +370,10 @@ fn settle(db: &Connection, input: &Value, at: i64) -> Result<Value> {
     if !cancel && !["async", "tool"].iter().any(|value| is(&mode, value)) {
         return Ok(failure("invalid_result_mode"));
     }
-    let missing = is(
-        &field(&field(&op, "result"), "source"),
-        "missing_dispatch_slave",
-    );
+    let prior_source = to_serde(&field(&field(&op, "result"), "source"));
+    let missing = prior_source
+        .as_str()
+        .is_some_and(super::is_correctable_failure_source);
     if !cancel && !field(&op, "cancelRequestedAt").is_nullish() && !terminal(&op) {
         return Ok(failure("dispatch_cancellation_in_progress"));
     }
@@ -996,6 +1028,70 @@ mod tests {
         assert_eq!(
             ready,
             ["garbled", "mixed", "no-state", "none", "plain", "replaced", "resolved"]
+        );
+    }
+
+    fn operation(mode: &str) -> V {
+        from_serde(&json!({"kind":"dispatch","spec":{"resultMode":mode}}))
+    }
+
+    #[test]
+    fn a_turn_that_died_on_its_own_keeps_its_real_cause() {
+        let op = operation("async");
+        let settled = to_serde(&outcome(
+            &op,
+            &json!({"status":"failed","source":"turn_failed","text":"",
+                "error":"upstream 429 (anthropic-official)","errorCategory":"429",
+                "retryable":true}),
+        ));
+        // The missing-receipt rewrite must not swallow a real upstream failure:
+        // that is what left the Master unable to decide on a retry.
+        assert_eq!(settled["source"], "turn_failed");
+        assert_eq!(settled["error"], "upstream 429 (anthropic-official)");
+        assert_eq!(settled["errorCategory"], "429");
+        assert_eq!(settled["retryable"], true);
+
+        // A turn that ended cleanly without a receipt is still auto-failed.
+        let silent = to_serde(&outcome(
+            &op,
+            &json!({"status":"completed","source":"turn_end","text":"done"}),
+        ));
+        assert_eq!(silent["status"], "failed");
+        assert_eq!(silent["source"], "missing_dispatch_slave");
+
+        // Both verdicts stay correctable by a late receipt.
+        for source in ["turn_failed", "missing_dispatch_slave"] {
+            assert!(super::super::is_correctable_failure_source(source));
+        }
+        assert!(!super::super::is_correctable_failure_source("dispatch_cancel"));
+
+        // One-way dispatch never synthesizes a receipt verdict at all.
+        let one_way = to_serde(&outcome(
+            &operation("none"),
+            &json!({"status":"completed","source":"turn_end","text":"done"}),
+        ));
+        assert_eq!(one_way["status"], "completed");
+        assert_eq!(one_way["source"], "turn_end");
+    }
+
+    #[test]
+    fn the_delivery_tag_reports_only_typed_failure_causes() {
+        assert_eq!(
+            failure_tag(&json!({"status":"failed","errorCategory":"429",
+                "providerName":"官方线路","retryable":true})),
+            "[429 · 官方线路 · 可重试] "
+        );
+        // A numeric category and a provider id-only result still read cleanly.
+        assert_eq!(
+            failure_tag(&json!({"status":"failed","errorCategory":404,
+                "providerId":"line-7","retryable":false})),
+            "[404 · line-7 · 不可重试] "
+        );
+        // Untyped failures and successes both stay bare.
+        assert_eq!(failure_tag(&json!({"status":"failed","error":"boom"})), "");
+        assert_eq!(
+            failure_tag(&json!({"status":"completed","errorCategory":"429"})),
+            ""
         );
     }
 }

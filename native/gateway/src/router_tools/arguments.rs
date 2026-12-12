@@ -183,7 +183,10 @@ impl Receipt {
         let terminal = operation["status"]
             .as_str()
             .is_some_and(multicc_core::orchestration_store::is_terminal_task_status);
-        if terminal && operation["result"]["source"] != "missing_dispatch_slave" {
+        let correctable = operation["result"]["source"]
+            .as_str()
+            .is_some_and(multicc_core::orchestration_store::is_correctable_failure_source);
+        if terminal && !correctable {
             return Ok(ReceiptAction::Duplicate(json!({
                 "ok": operation["status"] == "completed", "accepted": true, "duplicate": true,
                 "status": operation["status"], "operation_id": self.operation_id,
@@ -227,7 +230,8 @@ pub enum Call {
         cancel_running: bool,
     },
     /// Only spec.chatId can settle an async/tool operation. Permit one late
-    /// correction of missing_dispatch_slave; normal duplicates are no-ops.
+    /// correction of a server-guessed failure (`CORRECTABLE_FAILURE_SOURCES`);
+    /// normal duplicates are no-ops.
     DispatchReceipt(Receipt),
     ListMachines {
         machine_id: Option<String>,
@@ -412,8 +416,16 @@ fn dispatch(tool: &str, args: &Value) -> Result<Call, Error> {
             let mut create =
                 json!({"title": clean(&args["new_task"]["title"], "new_task.title", 120)?});
             for key in task.keys() {
-                if !["title", "dir_id", "cli", "model", "provider", "effort"]
-                    .contains(&key.as_str())
+                if ![
+                    "title",
+                    "dir_id",
+                    "cli",
+                    "model",
+                    "provider",
+                    "provider_selection",
+                    "effort",
+                ]
+                .contains(&key.as_str())
                 {
                     return Err(invalid(format!("{key} is not accepted by this tool")));
                 }
@@ -430,6 +442,18 @@ fn dispatch(tool: &str, args: &Value) -> Result<Call, Error> {
                 if !value.is_null() {
                     create[key] = json!(clean(value, &format!("new_task.{key}"), 256)?);
                 }
+            }
+            // Appended after the legacy keys so existing retry hashes are
+            // unchanged for callers that never pass a routing policy.
+            let selection = &args["new_task"]["provider_selection"];
+            if !selection.is_null() {
+                if !args["new_task"]["provider"].is_null() {
+                    return Err(invalid(
+                        "new_task.provider_selection and new_task.provider are exclusive",
+                    ));
+                }
+                create["providerSelection"] =
+                    json!(clean(selection, "new_task.provider_selection", 256)?);
             }
             Target::NewTask(create)
         }
@@ -696,4 +720,64 @@ pub(super) fn map(turn: &Turn, tool: &str, schema: &Value, args: Value) -> Resul
             ))
         }
     })
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Error` carries no `Debug`, so unwrap helpers are spelled out here.
+    fn spec(task: Value) -> Value {
+        let args = json!({"mode":"async","message":"a self-contained task","new_task":task});
+        match dispatch("dispatch_master", &args) {
+            Ok(Call::Dispatch(Dispatch {
+                target: Target::NewTask(spec),
+                ..
+            })) => spec,
+            Ok(_) => panic!("expected a new-task dispatch"),
+            Err(error) => panic!("unexpected rejection: {}", error.message),
+        }
+    }
+
+    fn rejection(task: Value) -> (StatusCode, String) {
+        let args = json!({"mode":"async","message":"a self-contained task","new_task":task});
+        match dispatch("dispatch_master", &args) {
+            Ok(_) => panic!("expected a rejection"),
+            Err(error) => (error.status, error.message),
+        }
+    }
+
+    #[test]
+    fn new_task_accepts_a_routing_policy_but_never_with_a_pinned_line() {
+        // A policy is the Master's handle for retrying a task that just failed
+        // on one provider; it lands on the canonical camelCase spec key.
+        let smart = spec(json!({"title":"Retry under smart routing",
+            "provider_selection":"smart"}));
+        assert_eq!(smart["providerSelection"], "smart");
+        assert!(smart["provider"].is_null());
+
+        let preset = spec(json!({"title":"Named preset",
+            "provider_selection":"official:global-smart"}));
+        assert_eq!(preset["providerSelection"], "official:global-smart");
+
+        // Pinning one line and asking for a pool are contradictory.
+        let (status, message) = rejection(json!({"title":"Both","provider":"line-1",
+            "provider_selection":"smart"}));
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(message.contains("exclusive"), "{message}");
+
+        // Unlisted keys are still refused (the camelCase spelling included).
+        let (status, _) = rejection(json!({"title":"Nope","providerSelection":"smart"}));
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // The legacy keys keep working and add no policy of their own.
+        let legacy = spec(json!({"title":"Pinned","cli":"codex","model":"gpt-5",
+            "provider":"line-1","effort":"high"}));
+        assert_eq!(legacy["cli"], "codex");
+        assert_eq!(legacy["model"], "gpt-5");
+        assert_eq!(legacy["provider"], "line-1");
+        assert_eq!(legacy["effort"], "high");
+        assert!(legacy["providerSelection"].is_null());
+    }
 }

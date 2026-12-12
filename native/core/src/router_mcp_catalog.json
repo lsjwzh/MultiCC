@@ -509,6 +509,12 @@
                 "minLength": 1,
                 "maxLength": 256
               },
+              "provider_selection": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "Routing policy instead of one pinned line: \"smart\" for the global smart pool (use this when a dispatch just failed on a single provider), or a saved run-config preset id. Exclusive with provider; omit for this machine's default policy."
+              },
               "effort": {
                 "type": "string",
                 "minLength": 1,
@@ -687,6 +693,12 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 256
+              },
+              "provider_selection": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "Routing policy instead of one pinned line: \"smart\" for the global smart pool (use this when a dispatch just failed on a single provider), or a saved run-config preset id. Exclusive with provider; omit for this machine's default policy."
               },
               "effort": {
                 "type": "string",

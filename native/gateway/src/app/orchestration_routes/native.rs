@@ -43,6 +43,9 @@ fn target_error(code: String) -> Error {
         | "target_task_not_found"
         | "target_directory_not_found"
         | "source_session_missing" => Error::new(StatusCode::NOT_FOUND, &code, &code),
+        // A `new_task.provider_selection` naming a preset this machine does
+        // not have is the caller's mistake, not a server fault.
+        "provider_selection_not_found" => Error::new(StatusCode::BAD_REQUEST, &code, &code),
         _ => internal(code),
     }
 }
