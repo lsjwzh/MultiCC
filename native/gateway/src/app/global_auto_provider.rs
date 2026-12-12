@@ -319,6 +319,7 @@ pub async fn preview_async(data_root: &Path, home_dir: &Path, body: &Value) -> (
         route_health_notes: health_notes,
         candidate_catalog,
         preference: Some(preference),
+        custom_rules: smart_routing::clean_custom_rules(&config.smart.custom_rules),
         ..Default::default()
     };
     let external = super::smart_eval::evaluate_for_smart(

@@ -814,6 +814,19 @@ test('胶囊在未打开配置面板时读取共享预设，并保留本机离�
   } finally { delete global.window; }
 });
 
+test('buildAutoSelection：智能切换带上去空白的自定义选线规则，空串与本地评估不写入', () => {
+  const rows = [
+    { providerId: 'a', cli: 'claude', autoModel: true, effort: 'auto' },
+    { providerId: 'b', cli: 'codex', model: 'gpt-5.4', effort: 'auto' },
+  ];
+  const base = { pick: run.PICK_SMART, tiering: run.INTELLIGENCE_TIERING, rows };
+  const withRules = run.buildAutoSelection({ ...base, customRules: '  优先用完中转站额度  ' });
+  assert.equal(withRules.value.routing.customRules, '优先用完中转站额度');
+  assert.equal('customRules' in run.buildAutoSelection({ ...base, customRules: '   ' }).value.routing, false);
+  assert.equal('customRules' in run.buildAutoSelection({ ...base, customRules: 'x', evaluator: 'local' }).value.routing, false);
+  assert.equal(run.buildAutoSelection({ ...base, customRules: 'a'.repeat(1500) }).value.routing.customRules.length, 1000);
+});
+
 test('buildAutoSelection：智能切换走 intelligence 智能水平表，无需 Jev Key 且支持自动强度', () => {
   const result = run.buildAutoSelection({
     pick: run.PICK_SMART,

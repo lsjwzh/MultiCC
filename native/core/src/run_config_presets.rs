@@ -245,6 +245,7 @@ struct Preset {
     tiering: String,
     smart_preference: String,
     evaluator: String,
+    custom_rules: Option<String>,
     pool_mode: Option<String>,
     excluded_providers: Vec<String>,
     allow_auto_effort: bool,
@@ -332,6 +333,10 @@ impl Preset {
             Some("jev") => "jev".to_owned(),
             _ => "aux".to_owned(),
         };
+        let custom_rules = object
+            .get("customRules")
+            .and_then(Value::as_str)
+            .and_then(crate::smart_routing::clean_custom_rules);
         let mut excluded_providers = Vec::new();
         if let Some(items) = object.get("excludedProviders").and_then(Value::as_array) {
             let mut seen = HashSet::new();
@@ -396,6 +401,7 @@ impl Preset {
             tiering,
             smart_preference,
             evaluator,
+            custom_rules,
             pool_mode,
             excluded_providers,
             allow_auto_effort,
@@ -428,6 +434,9 @@ impl Preset {
         }
         if self.evaluator != "aux" {
             object.insert("evaluator".into(), Value::String(self.evaluator.clone()));
+        }
+        if let Some(rules) = &self.custom_rules {
+            object.insert("customRules".into(), Value::String(rules.clone()));
         }
         if let Some(pm) = &self.pool_mode {
             object.insert("poolMode".into(), Value::String(pm.clone()));

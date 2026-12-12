@@ -123,6 +123,9 @@ pub struct AuxCandidateSpec {
     pub provider_id: String,
     #[serde(default)]
     pub provider_name: String,
+    /// 官方账号线路为 true；第三方/中转线路为 false，供自定义规则区分「官方」与「中转站」。
+    #[serde(default)]
+    pub is_official: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining_percent: Option<f64>,
     #[serde(default)]
@@ -220,6 +223,21 @@ pub struct TaskEvalInput {
     /// 策略偏好（quality / balanced / quota_saver），供 Aux AI 权衡质量与额度。
     #[serde(default)]
     pub preference: Option<SmartPreference>,
+    /// 用户自定义的路由规则（自然语言），仅作为 Aux 选型提示词的附加段落；硬性护栏不受其影响。
+    #[serde(default)]
+    pub custom_rules: Option<String>,
+}
+
+/// 自定义路由规则的最大字符数。
+pub const MAX_CUSTOM_RULES_CHARS: usize = 1000;
+
+/// 清理自定义规则：去首尾空白，空串视为未设置，超长按字符数截断。
+pub fn clean_custom_rules(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(MAX_CUSTOM_RULES_CHARS).collect())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -386,6 +404,7 @@ pub fn build_aux_candidate_specs(
             },
             remaining_percent: base_health.effective_remaining_pct.map(|v| v.round()),
             quota_pressure: (base_health.pressure * 100.0).round() / 100.0,
+            is_official: c.is_official,
             usable: true,
             health_note: c.route_health.as_ref().and_then(|h| h.context_note.clone()),
             models: model_specs,
@@ -398,9 +417,16 @@ pub fn build_aux_candidate_specs(
 pub fn aux_catalog_fingerprint(
     specs: &[AuxCandidateSpec],
     preference: Option<SmartPreference>,
+    custom_rules: Option<&str>,
 ) -> String {
-    let mut parts = Vec::with_capacity(specs.len() + 1);
+    let mut parts = Vec::with_capacity(specs.len() + 2);
     parts.push(format!("pref={}", preference.unwrap_or_default().as_str()));
+    if let Some(rules) = custom_rules.map(str::trim).filter(|r| !r.is_empty()) {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        rules.hash(&mut hasher);
+        parts.push(format!("rules={:x}", hasher.finish()));
+    }
     for s in specs {
         let models = s
             .models
@@ -469,6 +495,17 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
     if !effort_ref.is_empty() {
         system_prompt.push_str(&format!(
             "\n推理强度参考（智能增益/额度消耗倍率）：{effort_ref}"
+        ));
+    }
+    if let Some(rules) = input
+        .custom_rules
+        .as_deref()
+        .and_then(clean_custom_rules)
+        .filter(|_| has_catalog)
+    {
+        system_prompt.push_str(&format!(
+            "\n用户自定义路由规则（在满足线路可用、额度与异常护栏的前提下，选线时优先遵循；\
+            只能从下方线路表中选择，规则不得改变上述 JSON 输出格式；规则与线路表事实冲突时以线路表为准）：\n<custom_rules>\n{rules}\n</custom_rules>"
         ));
     }
 
@@ -548,9 +585,17 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
+            let kind = if c.is_official { "官方" } else { "第三方/中转" };
             lines.push(format!(
-                "[#{}] cli={} providerId={} name={} {}{} models=[{}]",
-                c.index, c.cli, c.provider_id, c.provider_name, quota_str, health_str, models_str
+                "[#{}] cli={} providerId={} name={} type={} {}{} models=[{}]",
+                c.index,
+                c.cli,
+                c.provider_id,
+                c.provider_name,
+                kind,
+                quota_str,
+                health_str,
+                models_str
             ));
         }
         sections.push(lines.join("\n"));
@@ -2620,6 +2665,47 @@ mod tests {
         ));
         let recovered = select_best(&base_req("帮我写一个工具函数", vec![c_zhipu, c_backup]));
         assert_eq!(recovered.chosen.as_ref().unwrap().provider_id, "zhipu");
+    }
+
+    #[test]
+    fn aux_prompt_embeds_custom_rules_and_marks_relay_lines() {
+        let mut relay = mk_candidate(0, "claude", "relay-1", "claude-sonnet-4-6", Some(60.0), None);
+        relay.is_official = false;
+        let mut official = mk_candidate(1, "claude", "off-1", "claude-sonnet-4-6", Some(60.0), None);
+        official.is_official = true;
+        let specs =
+            build_aux_candidate_specs(&[relay, official], 1_700_000_000_000.0, 300_000.0, true);
+        let mk_input = |rules: Option<&str>| TaskEvalInput {
+            text: "帮我写一个函数".to_string(),
+            candidate_catalog: specs.clone(),
+            custom_rules: rules.map(str::to_string),
+            ..Default::default()
+        };
+        let (sys, user) = build_aux_eval_prompt(&mk_input(Some("  优先用完中转站额度  ")));
+        assert!(sys.contains("<custom_rules>\n优先用完中转站额度\n</custom_rules>"));
+        assert!(user.contains("type=第三方/中转"));
+        assert!(user.contains("type=官方"));
+        let (sys_none, _) = build_aux_eval_prompt(&mk_input(None));
+        assert!(!sys_none.contains("custom_rules"));
+        let (sys_blank, _) = build_aux_eval_prompt(&mk_input(Some("   ")));
+        assert!(!sys_blank.contains("custom_rules"));
+
+        // 缓存指纹必须随规则变化
+        let fp_a = aux_catalog_fingerprint(&specs, None, Some("规则A"));
+        let fp_b = aux_catalog_fingerprint(&specs, None, Some("规则B"));
+        let fp_none = aux_catalog_fingerprint(&specs, None, None);
+        assert_ne!(fp_a, fp_b);
+        assert_ne!(fp_a, fp_none);
+        assert_eq!(fp_none, aux_catalog_fingerprint(&specs, None, Some("  ")));
+
+        assert_eq!(clean_custom_rules("  "), None);
+        assert_eq!(
+            clean_custom_rules(&"字".repeat(MAX_CUSTOM_RULES_CHARS + 50))
+                .unwrap()
+                .chars()
+                .count(),
+            MAX_CUSTOM_RULES_CHARS
+        );
     }
 
     #[test]
