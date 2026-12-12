@@ -28,6 +28,16 @@ use tokio::sync::{oneshot, Mutex};
 const STOP_PROOF_GRACE: Duration = Duration::from_secs(3);
 const STOP_PROOF_POLL: Duration = Duration::from_millis(100);
 
+/// Upper bound for one writer transition against the orchestration owner.
+///
+/// A transition is a short SQLite write performed by a local child process;
+/// 20s tolerates slow disks and schema upgrades while staying below the 30s
+/// owner transport timeout (so the caller gets this specific error first) and
+/// far below the 10-minute native turn idle deadline. Without this bound a
+/// wedged owner recorded by `started(pid)` prevented `initialize`/the prompt
+/// from ever reaching a freshly spawned CLI.
+const OWNER_TRANSITION_TIMEOUT: Duration = Duration::from_secs(20);
+
 pub(super) fn reservation(turn: &str, attempt: &str, workspace: Option<&Value>) -> Value {
     json!({
         "turnId":turn, "attemptId":attempt, "transport":"reserved",
@@ -65,19 +75,43 @@ pub(super) async fn transition(
     record: &V,
     command: Value,
 ) -> Result<(), String> {
+    let action = command
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
     let (scheduler, session, record) = (app.orchestration.clone(), id.to_owned(), record.clone());
-    shell::blocking(move || {
-        let outcome = question::transition(&scheduler, &session, &record, value(command))?;
-        if outcome.result["ok"] == true {
-            Ok(())
-        } else {
-            Err(outcome.result["code"]
-                .as_str()
-                .unwrap_or("writer_transition_rejected")
-                .to_owned())
+    let started = Instant::now();
+    let bounded = tokio::time::timeout(
+        OWNER_TRANSITION_TIMEOUT,
+        shell::blocking(move || {
+            let outcome = question::transition(&scheduler, &session, &record, value(command))?;
+            if outcome.result["ok"] == true {
+                Ok(())
+            } else {
+                Err(outcome.result["code"]
+                    .as_str()
+                    .unwrap_or("writer_transition_rejected")
+                    .to_owned())
+            }
+        }),
+    )
+    .await;
+    match bounded {
+        Ok(result) => result,
+        Err(_) => {
+            let elapsed_ms = started.elapsed().as_millis();
+            eprintln!(
+                "[multicc-gateway] writer transition timed out (session {id}, step {action}, after {elapsed_ms}ms)"
+            );
+            // The turn's existing failure path surfaces this to the user; a
+            // later failover attempt must be able to recover without a stale
+            // error bubble from the failed attempt.
+            Err(format!(
+                "chat_writer_transition_timeout: native writer startup timed out after {elapsed_ms}ms waiting for the session work owner ({action})"
+            ))
         }
-    })
-    .await
+    }
 }
 
 pub(super) async fn local_guard(app: &App, turn: &str) -> Result<ChatWriter, String> {
