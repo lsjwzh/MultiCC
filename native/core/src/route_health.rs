@@ -9,7 +9,7 @@
 //!    与最新余额/窗口状态做时间因果对齐，用户充值、窗口重置或刷新健康后立刻解除旧异常降权；
 //! 4. **反馈给下一次智能判定**：既向 Rust 打分器输出软降权信号，也向 Aux 语义评估器提供精简
 //!    健康上下文摘要与状态指纹，确保异常或恢复后不会命中过期缓存。
-use crate::provider_store;
+use crate::{provider_catalog, provider_catalog_snapshot, provider_store};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -207,9 +207,26 @@ pub fn analyze_fault(report: &FaultReport) -> FaultAnalysis {
         };
     }
 
-    // 3. 额度/余额耗尽（402 / billing_quota / 余额不足），充值或窗口重置即可恢复
+    // 3. 额度/余额耗尽（402 / billing_quota / 余额不足 / 订阅失效过期），充值、续订或窗口重置即可恢复
+    //
+    // 订阅类 400（如火山 CodingPlan：`does not have a valid ... subscription, or your subscription
+    // has expired`）是账号付费状态问题，不是上游瞬时波动。这里用「subscription/订阅/套餐 + 失效语义」
+    // 组合匹配，避免把普通的 `token expired`（凭据问题）或正文里偶然出现 `expired` 的请求侧错误吞进来。
+    let subscription_invalid = (msg.contains("subscription")
+        && (msg.contains("expired")
+            || msg.contains("expire")
+            || msg.contains("invalid")
+            || msg.contains("not valid")
+            || msg.contains("no valid")
+            || msg.contains("does not have")))
+        || ((msg.contains("订阅") || msg.contains("套餐"))
+            && (msg.contains("过期")
+                || msg.contains("失效")
+                || msg.contains("无效")
+                || msg.contains("到期")));
     let quota_hint = status == Some(402)
         || cat == "billing_quota"
+        || subscription_invalid
         || msg.contains("insufficient")
         || msg.contains("balance")
         || msg.contains("quota")
@@ -289,10 +306,15 @@ pub fn analyze_fault(report: &FaultReport) -> FaultAnalysis {
         || msg.contains("[1211]")
         || msg.contains("model not found")
         || msg.contains("unsupported model")
+        || msg.contains("model not supported")
+        || msg.contains("model is not supported")
+        || msg.contains("does not support model")
         || msg.contains("unknown model")
         || msg.contains("invalid model")
+        || msg.contains("selected model")
         || msg.contains("does not exist")
-        || msg.contains("模型不存在");
+        || msg.contains("模型不存在")
+        || msg.contains("模型不支持");
     if model_hint
         && report
             .model
@@ -333,6 +355,10 @@ pub struct RouteHealthRecord {
     pub provider_name: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    /// 上游主机（归一化后的 host，不含 scheme/路径/凭据）。仅 model 级记录用于
+    /// 跨兄弟 provider 共享「同一上游、同一模型」的坏模型信号。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
     pub kind: FaultKind,
     pub analysis: String,
     #[serde(default)]
@@ -412,6 +438,44 @@ fn model_key(cli: &str, provider_id: &str, model: &str) -> String {
         provider_id.trim(),
         model.trim().to_ascii_lowercase()
     )
+}
+
+/// 从 base_url（或已是 host 的值）提取归一化上游主机：小写、去 scheme/路径/端口/用户信息。
+/// 这样落盘的 route-health.json 不会带凭据，也能让同主机的兄弟线路互相识别。
+fn upstream_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        if let Some(host) = parsed.host_str() {
+            return host.trim_end_matches('.').to_ascii_lowercase();
+        }
+    }
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host);
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// 从 provider 目录读取某个线路的配置 base_url 并归一化为 host（用于兄弟线路共享判定）。
+fn resolve_provider_upstream(data_root: &Path, cli: &str, provider_id: &str) -> Option<String> {
+    let empty_home = Path::new("");
+    let row = provider_catalog::lookup(data_root, empty_home, "", provider_id)
+        .ok()
+        .flatten()
+        .or_else(|| {
+            provider_catalog::lookup(data_root, empty_home, cli, provider_id)
+                .ok()
+                .flatten()
+        })?;
+    let base = provider_catalog_snapshot::provider_base_url(&row);
+    let host = upstream_host(&base);
+    (!host.is_empty()).then_some(host)
 }
 
 /// 从 `provider-limit-cache` 条目判断该快照是否代表一次有效且健康的刷新（如充值或配额正常）。
@@ -494,6 +558,18 @@ fn limit_entry_refresh_health(entry: &Value, now_ms: f64) -> (Option<f64>, bool,
 
 impl RouteHealthLedger {
     pub fn record_failure(&mut self, report: &FaultReport, now_ms: f64) -> FaultAnalysis {
+        self.record_failure_with_upstream(report, None, now_ms)
+    }
+
+    /// 记录一次故障，并显式带上该线路的上游 host（或 base_url，内部会归一化）。
+    /// `upstream` 仅落到 model 级记录上，用于「同一上游、同一模型」的兄弟线路共享；
+    /// 同一次失败只计一次连败，不做额外的重复计数。
+    pub fn record_failure_with_upstream(
+        &mut self,
+        report: &FaultReport,
+        upstream: Option<&str>,
+        now_ms: f64,
+    ) -> FaultAnalysis {
         let analysis = analyze_fault(report);
         if !analysis.penalize {
             return analysis;
@@ -534,6 +610,9 @@ impl RouteHealthLedger {
                 provider_id: report.provider_id.trim().to_string(),
                 provider_name: report.provider_name.clone(),
                 model: report.model.clone(),
+                upstream: (analysis.scope == "model")
+                    .then(|| upstream.map(upstream_host).filter(|host| !host.is_empty()))
+                    .flatten(),
                 kind: analysis.kind,
                 analysis: analysis.summary.clone(),
                 http_status: report.http_status,
@@ -640,6 +719,25 @@ impl RouteHealthLedger {
         changed
     }
 
+    /// 是否存在同一 CLI、同一模型、但属于其他 provider 的 model 级记录。
+    /// 仅在命中时才需要去读 provider 目录解析本线路 upstream，避免热路径上的无谓磁盘读取。
+    pub fn has_foreign_model_record(&self, cli: &str, provider_id: &str, model: &str) -> bool {
+        let cli_low = cli.trim().to_ascii_lowercase();
+        let pid = provider_id.trim();
+        let model_low = model.trim().to_ascii_lowercase();
+        self.records.values().any(|rec| {
+            rec.scope == "model"
+                && rec.cli == cli_low
+                && rec.provider_id != pid
+                && rec
+                    .model
+                    .as_deref()
+                    .map(|m| m.trim().to_ascii_lowercase())
+                    .as_deref()
+                    == Some(model_low.as_str())
+        })
+    }
+
     /// 评估单条候选线路（结合 provider / cli / model 三层记录）在 `now_ms` 时刻的动态健康信号。
     pub fn evaluate_route(
         &self,
@@ -648,9 +746,49 @@ impl RouteHealthLedger {
         model: Option<&str>,
         now_ms: f64,
     ) -> RouteHealthSignal {
+        self.evaluate_route_with_upstream(cli, provider_id, None, model, now_ms)
+    }
+
+    /// 与 [`Self::evaluate_route`] 相同，但额外带上候选线路的上游 host：
+    /// 只把「同 CLI + 同上游 host + 同模型名」的 model 级记录共享给兄弟线路，
+    /// provider 级冷却（账号/额度状态）绝不跨线路扩散。
+    pub fn evaluate_route_with_upstream(
+        &self,
+        cli: &str,
+        provider_id: &str,
+        upstream: Option<&str>,
+        model: Option<&str>,
+        now_ms: f64,
+    ) -> RouteHealthSignal {
         let mut keys = vec![cli_key(cli), provider_key(cli, provider_id)];
-        if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
+        let model_norm = model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(|m| m.to_ascii_lowercase());
+        if let Some(m) = model_norm.as_deref() {
             keys.push(model_key(cli, provider_id, m));
+        }
+
+        // 兄弟线路共享坏模型信号：仅 model 级 + 同 CLI + 同上游 host + 同模型名。
+        let upstream_norm = upstream.map(upstream_host).filter(|host| !host.is_empty());
+        if let (Some(model_low), Some(host)) = (model_norm.as_deref(), upstream_norm.as_deref()) {
+            let cli_low = cli.trim().to_ascii_lowercase();
+            for rec in self.records.values() {
+                if rec.scope != "model" || rec.cli != cli_low || keys.contains(&rec.key) {
+                    continue;
+                }
+                let same_model = rec
+                    .model
+                    .as_deref()
+                    .map(|m| m.trim().to_ascii_lowercase())
+                    .as_deref()
+                    == Some(model_low);
+                let same_upstream =
+                    rec.upstream.as_deref().map(upstream_host).as_deref() == Some(host);
+                if same_model && same_upstream {
+                    keys.push(rec.key.clone());
+                }
+            }
         }
 
         let mut worst = RouteHealthSignal::healthy();
@@ -933,7 +1071,14 @@ pub fn record_failure(
     now_ms: f64,
 ) -> FaultAnalysis {
     with_ledger_mut(data_root, true, |ledger| {
-        let analysis = ledger.record_failure(report, now_ms);
+        // 只有 model 级记录才需要上游 host 做兄弟共享，其它层级不读 provider 目录。
+        let upstream = match data_root {
+            Some(root) if analyze_fault(report).scope == "model" => {
+                resolve_provider_upstream(root, &report.cli, &report.provider_id)
+            }
+            _ => None,
+        };
+        let analysis = ledger.record_failure_with_upstream(report, upstream.as_deref(), now_ms);
         let dirty = analysis.penalize;
         (analysis, dirty)
     })
@@ -968,6 +1113,9 @@ pub fn sync_limit_entry(
 }
 
 /// 查询某条候选线路当前健康信号（按 `data_root` 隔离，自动合入磁盘最新状态）。
+///
+/// 若账本里已存在「同 CLI + 同模型」的兄弟线路 model 级故障记录，会从 provider 目录
+/// 解析本线路 upstream host 并交给账本做兄弟共享判定；没有这种记录时不做额外磁盘读取。
 pub fn evaluate_route(
     data_root: Option<&Path>,
     cli: &str,
@@ -976,8 +1124,21 @@ pub fn evaluate_route(
     now_ms: f64,
 ) -> RouteHealthSignal {
     with_ledger_mut(data_root, false, |ledger| {
+        let model_trimmed = model.map(str::trim).filter(|m| !m.is_empty());
+        let upstream = match (data_root, model_trimmed) {
+            (Some(root), Some(m)) if ledger.has_foreign_model_record(cli, provider_id, m) => {
+                resolve_provider_upstream(root, cli, provider_id)
+            }
+            _ => None,
+        };
         (
-            ledger.evaluate_route(cli, provider_id, model, now_ms),
+            ledger.evaluate_route_with_upstream(
+                cli,
+                provider_id,
+                upstream.as_deref(),
+                model,
+                now_ms,
+            ),
             false,
         )
     })
@@ -1152,6 +1313,128 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("恢复可用"));
+    }
+
+    #[test]
+    fn subscription_expired_400_is_quota_not_transient() {
+        // 火山 CodingPlan 的真实 400 正文：账号没有有效订阅/订阅过期。
+        // 这属于账号付费状态问题，不能被归成 provider 级瞬时波动。
+        let expired = analyze_fault(&FaultReport {
+            cli: "claude".to_string(),
+            provider_id: "84b04302000000000000000000000000".to_string(),
+            model: Some("ark-code-latest".to_string()),
+            http_status: Some(400),
+            message: Some(
+                "HTTP 400: Your account (2100000001) does not have a valid CodingPlan subscription, or your subscription has expired."
+                    .to_string(),
+            ),
+            ..Default::default()
+        });
+        assert_ne!(expired.kind, FaultKind::TransientUpstream);
+        assert_eq!(expired.kind, FaultKind::QuotaExhausted);
+        assert_eq!(expired.scope, "provider");
+        assert!(expired.penalize);
+
+        // `token expired` 不能被订阅匹配吞掉，仍是凭据异常。
+        let token_expired = analyze_fault(&FaultReport {
+            cli: "claude".to_string(),
+            provider_id: "p1".to_string(),
+            http_status: Some(401),
+            message: Some("token expired".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(token_expired.kind, FaultKind::AuthError);
+    }
+
+    #[test]
+    fn sibling_provider_shares_model_cooldown_only_within_same_upstream_and_model() {
+        let mut ledger = RouteHealthLedger::default();
+        let t0 = 1_760_000_000_000.0;
+        let upstream_a = "https://ark.cn-beijing.volces.com/api/coding";
+        let upstream_b_same = "https://ark.cn-beijing.volces.com/api/agent";
+        let upstream_other = "https://api.example.com/v1";
+
+        // A 线路 404 model_unsupported，记录带上游 host。
+        let analysis = ledger.record_failure_with_upstream(
+            &FaultReport {
+                cli: "claude".to_string(),
+                provider_id: "provider-a".to_string(),
+                provider_name: Some("火山 Codingplan".to_string()),
+                model: Some("ark-code-latest".to_string()),
+                http_status: Some(404),
+                message: Some(
+                    "HTTP 404: There's an issue with the selected model (ark-code-latest)"
+                        .to_string(),
+                ),
+                ..Default::default()
+            },
+            Some(upstream_a),
+            t0,
+        );
+        assert_eq!(analysis.kind, FaultKind::ModelUnsupported);
+        assert_eq!(analysis.scope, "model");
+        // 落盘/内存记录里只保留归一化 host，不含路径或凭据。
+        assert_eq!(
+            ledger
+                .records
+                .get(&model_key("claude", "provider-a", "ark-code-latest"))
+                .and_then(|r| r.upstream.as_deref()),
+            Some("ark.cn-beijing.volces.com")
+        );
+
+        // B 线路（同上游 host、同模型）共享 model 级冷却。
+        let b_same = ledger.evaluate_route_with_upstream(
+            "claude",
+            "provider-b",
+            Some(upstream_b_same),
+            Some("ark-code-latest"),
+            t0 + 1_000.0,
+        );
+        assert_eq!(b_same.state, "cooling_down");
+        assert_eq!(b_same.fault_kind, Some(FaultKind::ModelUnsupported));
+
+        // B 线路的其他模型不受影响。
+        let b_other_model = ledger.evaluate_route_with_upstream(
+            "claude",
+            "provider-b",
+            Some(upstream_b_same),
+            Some("ark-code-flash"),
+            t0 + 1_000.0,
+        );
+        assert_eq!(b_other_model.state, "healthy");
+
+        // 另一个上游的同名模型不受影响。
+        let b_other_upstream = ledger.evaluate_route_with_upstream(
+            "claude",
+            "provider-b",
+            Some(upstream_other),
+            Some("ark-code-latest"),
+            t0 + 1_000.0,
+        );
+        assert_eq!(b_other_upstream.state, "healthy");
+
+        // provider 级记录（额度/账号状态）不向兄弟线路扩散。
+        let quota = ledger.record_failure(
+            &FaultReport {
+                cli: "claude".to_string(),
+                provider_id: "provider-c".to_string(),
+                model: Some("some-model".to_string()),
+                http_status: Some(402),
+                message: Some("余额不足".to_string()),
+                ..Default::default()
+            },
+            t0,
+        );
+        assert_eq!(quota.kind, FaultKind::QuotaExhausted);
+        assert_eq!(quota.scope, "provider");
+        let b_provider_scope = ledger.evaluate_route_with_upstream(
+            "claude",
+            "provider-b",
+            Some(upstream_b_same),
+            Some("some-model"),
+            t0 + 1_000.0,
+        );
+        assert_eq!(b_provider_scope.state, "healthy");
     }
 
     #[test]

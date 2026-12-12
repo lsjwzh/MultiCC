@@ -783,6 +783,14 @@ pub(super) async fn run_turn(
             launched.attempt_id = next_attempt_id;
             current_provider = next_provider;
             current_relay = next_relay;
+            if let Some(provider) = current_provider.as_ref() {
+                // Correlates a later `started`/transition timeout with the
+                // provider that was about to be launched.
+                eprintln!(
+                    "[multicc-gateway] failover attempt {next_attempt_no} for {id}: starting provider {} ({})",
+                    provider.id, provider.name
+                );
+            }
         }
     }
     .await;
