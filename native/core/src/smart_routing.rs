@@ -2401,6 +2401,32 @@ mod tests {
         assert_eq!(out.model.as_deref(), Some("gpt-5.3-codex"));
     }
 
+    /// DeepSeek retired V4-Pro in favour of V4.1-Flash, which its own
+    /// announcement calls ahead on performance, cost and speed. A line that lists
+    /// both, spelled the way a relay spells them, must land on Flash for any
+    /// task; a line that only has V4-Pro still gets it.
+    #[test]
+    fn deepseek_flash_is_chosen_over_the_older_v4_pro() {
+        let hard = "重构这个支付模块的架构：拆分幂等、对账与退款三条链路，排查偶发的双扣 bug 并给出迁移方案";
+        let mut both = mk_candidate(0, "claude", "p-deepseek", "DeepSeek-V4-pro", Some(10.0), None);
+        both.auto_model = true;
+        both.model = None;
+        both.model_options = vec!["DeepSeek-V4-pro".to_string(), "DeepSeek-V4-Flash".to_string()];
+        for text in ["帮我翻译一下 Hello World", "给这个函数补三处单元测试并修一个类型报错", hard] {
+            let out = select_best(&base_req(text, vec![both.clone()])).chosen.expect("a pick");
+            assert_eq!(out.model.as_deref(), Some("DeepSeek-V4-Flash"), "{text}");
+        }
+        // The relay's own spelling of the same release is just as good.
+        let mut relay = both.clone();
+        relay.model_options = vec!["deepseek-v4-pro".to_string(), "deepseek-v4.1-flash".to_string()];
+        let out = select_best(&base_req(hard, vec![relay])).chosen.expect("a pick");
+        assert_eq!(out.model.as_deref(), Some("deepseek-v4.1-flash"));
+        // Control: nothing newer on the line, so V4-Pro stays selectable.
+        let old_only = mk_candidate(0, "claude", "p-old", "DeepSeek-V4-pro", Some(10.0), None);
+        let out = select_best(&base_req(hard, vec![old_only])).chosen.expect("a pick");
+        assert_eq!(out.model.as_deref(), Some("DeepSeek-V4-pro"));
+    }
+
     /// The official Codex catalog, as listed on a real account: every tier must
     /// resolve to its newest generation, whatever the task.
     #[test]
