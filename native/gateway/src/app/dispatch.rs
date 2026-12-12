@@ -356,8 +356,6 @@ pub async fn handle(
         Route::IntelligenceCatalogOptions => return options(&ctx, "GET,HEAD"),
         Route::IntelligenceCatalogRefreshOptions => return options(&ctx, "POST"),
         Route::IntelligenceCatalogOverridesOptions => return options(&ctx, "PUT"),
-        Route::GlobalAutoProviderOptions => return options(&ctx, "GET,HEAD,PUT"),
-        Route::GlobalAutoProviderPreviewOptions => return options(&ctx, "POST"),
         Route::RouteHealthOptions => return options(&ctx, "GET,HEAD"),
         Route::RouteHealthClearOptions => return options(&ctx, "POST"),
         Route::PresetsMergeOptions | Route::DownloadTicketOptions => return options(&ctx, "POST"),
@@ -531,11 +529,6 @@ pub async fn handle(
                 crate::intelligence_catalog_update::save_overrides_request(&app, &body);
             return express::json(&ctx, status, &payload, &[]);
         }
-        Route::GlobalAutoProviderPreviewPost => {
-            let (status, payload) =
-                global_auto_provider::preview_async(&app.data_root, &app.home_dir, &body).await;
-            return express::json(&ctx, status, &payload, &[]);
-        }
         Route::RouteHealthGet => {
             let root = app.data_root.clone();
             let snap = tokio::task::spawn_blocking(move || {
@@ -623,8 +616,6 @@ pub async fn handle(
             Route::PresetsGet => run_config_presets::get(root),
             Route::PresetsPut => run_config_presets::put(root, &body),
             Route::PresetsMerge => run_config_presets::merge(root, &body),
-            Route::GlobalAutoProviderGet => global_auto_provider::get(root),
-            Route::GlobalAutoProviderPut => global_auto_provider::put(root, &body),
             Route::UploadStats => uploads::stats(),
             Route::UploadCleanup => uploads::cleanup(),
             _ => unreachable!("answered above"),

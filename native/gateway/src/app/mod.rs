@@ -41,7 +41,6 @@ pub mod event_routes;
 pub mod express;
 pub mod external_workspaces;
 pub mod file_transfer;
-pub mod global_auto_provider;
 mod host_battery;
 mod host_doctor;
 mod host_lifecycle;

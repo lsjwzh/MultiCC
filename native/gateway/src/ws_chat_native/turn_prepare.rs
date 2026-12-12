@@ -696,8 +696,8 @@ async fn load_provider_for_runner(
     turn_id: &str,
     prompt: &str,
 ) -> Result<Option<provider::Provider>, (&'static str, String)> {
-    let smart_waiting = matches!(runner, TurnRunner::Claude(_))
-        && provider::Provider::uses_smart_routing(&app.data_root, record);
+    let smart_waiting =
+        matches!(runner, TurnRunner::Claude(_)) && provider::Provider::uses_smart_routing(record);
     if smart_waiting {
         app.native_chat.publish(
             id,

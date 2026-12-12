@@ -40,11 +40,6 @@ pub enum Route {
     IntelligenceCatalogRefreshOptions,
     IntelligenceCatalogOverridesPut,
     IntelligenceCatalogOverridesOptions,
-    GlobalAutoProviderGet,
-    GlobalAutoProviderPut,
-    GlobalAutoProviderOptions,
-    GlobalAutoProviderPreviewPost,
-    GlobalAutoProviderPreviewOptions,
     RouteHealthGet,
     RouteHealthOptions,
     RouteHealthClearPost,
@@ -560,13 +555,6 @@ pub fn claim(method: &Method, path: &str) -> Option<Route> {
         ("intelligence-catalog/overrides", "PUT") => Some(Route::IntelligenceCatalogOverridesPut),
         ("intelligence-catalog/overrides", "OPTIONS") => {
             Some(Route::IntelligenceCatalogOverridesOptions)
-        }
-        ("global-auto-provider", "GET" | "HEAD") => Some(Route::GlobalAutoProviderGet),
-        ("global-auto-provider", "PUT") => Some(Route::GlobalAutoProviderPut),
-        ("global-auto-provider", "OPTIONS") => Some(Route::GlobalAutoProviderOptions),
-        ("global-auto-provider/preview", "POST") => Some(Route::GlobalAutoProviderPreviewPost),
-        ("global-auto-provider/preview", "OPTIONS") => {
-            Some(Route::GlobalAutoProviderPreviewOptions)
         }
         ("route-health", "GET" | "HEAD") => Some(Route::RouteHealthGet),
         ("route-health", "OPTIONS") => Some(Route::RouteHealthOptions),

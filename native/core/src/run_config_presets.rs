@@ -22,9 +22,14 @@ const MAX_NAMED: usize = 20;
 const MAX_RECENT: usize = 5;
 const PROTOCOLS: [&str; 2] = ["anthropic", "openai_responses"];
 const TIERS: [&str; 6] = ["t1", "t2", "t3", "t4", "t5", "t6"];
+const BORROWED_ONLY_CLIS: [&str; 2] = ["zcode", "kimi"];
+const ALLOWED_SMART_PREFERENCES: [&str; 3] = ["quality", "balanced", "quota_saver"];
+const ALLOWED_SMART_EVALUATORS: [&str; 2] = ["aux", "local"];
 pub const OFFICIAL_GLOBAL_SMART_ID: &str = "official:global-smart";
 pub const OFFICIAL_GLOBAL_SMART_NAME: &str = "全局智能";
 const DEFAULT_REEVAL_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
+const MAX_REEVAL_INTERVAL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+const DEFAULT_AUX_TIMEOUT_MS: u64 = 2_500;
 
 /// Built-in official preset: pre-selects smart routing + exclusion mode
 /// (all primary original providers included by default; users can exclude any).
@@ -124,6 +129,206 @@ pub fn official_preset_with_override(stored: Option<&Value>) -> Value {
         }
     }
     preset
+}
+
+fn provider_cli(provider: &Value) -> String {
+    match provider["appType"].as_str() {
+        Some("codex") => "codex".to_string(),
+        Some(other) if !other.is_empty() => other.to_string(),
+        _ => "claude".to_string(),
+    }
+}
+
+/// Materializes the official 「全局智能」 preset (with saved user overrides)
+/// or a named user preset into a concrete `providerSelection` payload for
+/// dispatched/new tasks. Returns `None` when fewer than 2 usable candidates
+/// remain, so the caller can fall back to the lane's default line.
+pub fn build_selection_from_preset(
+    preset: &Value,
+    providers: &[Value],
+    home_cli: &str,
+) -> Option<Value> {
+    let official = is_official_preset(preset);
+    let excluded: HashSet<&str> = preset
+        .get("excludedProviders")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let preference = preset
+        .get("smartPreference")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .filter(|value| ALLOWED_SMART_PREFERENCES.contains(&value.as_str()))
+        .unwrap_or_else(|| "balanced".to_string());
+    // Presets also offer `jev`, which smart routing's built-in evaluator slot
+    // does not accept directly; fall back to `aux`.
+    let evaluator = preset
+        .get("evaluator")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .filter(|value| ALLOWED_SMART_EVALUATORS.contains(&value.as_str()))
+        .unwrap_or_else(|| "aux".to_string());
+    let allow_auto_effort = preset
+        .get("allowAutoEffort")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let prefer_max_quota = preset
+        .get("preferMaxQuota")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let sticky = preset
+        .get("sticky")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let reeval_interval_ms = preset
+        .get("reevalIntervalMs")
+        .and_then(Value::as_u64)
+        .filter(|&ms| ms <= MAX_REEVAL_INTERVAL_MS)
+        .unwrap_or(DEFAULT_REEVAL_INTERVAL_MS as u64);
+    let custom_rules = preset
+        .get("customRules")
+        .and_then(Value::as_str)
+        .and_then(crate::smart_routing::clean_custom_rules);
+
+    let raw_candidates = preset.get("candidates").and_then(Value::as_array);
+    let dynamic_exclude = official
+        || (preset.get("poolMode").and_then(Value::as_str) == Some("exclude")
+            && raw_candidates.is_none_or(Vec::is_empty));
+
+    let mut candidates: Vec<Value> = Vec::new();
+    if dynamic_exclude {
+        let mut seen = HashSet::new();
+        for p in providers {
+            let Some(pid) = p["id"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let cli = provider_cli(p);
+            if BORROWED_ONLY_CLIS.contains(&cli.as_str()) {
+                continue;
+            }
+            let composite = format!("{cli}:{pid}");
+            let chat_composite = if cli == "codex" {
+                format!("codex-exp:{pid}")
+            } else {
+                composite.clone()
+            };
+            if excluded.contains(pid)
+                || excluded.contains(composite.as_str())
+                || excluded.contains(chat_composite.as_str())
+            {
+                continue;
+            }
+            if !seen.insert(composite) {
+                continue;
+            }
+            let mut item = json!({
+                "providerId": pid,
+                "cli": cli,
+                "priority": (candidates.len() as i64) + 1,
+                "enabled": true,
+                "autoModel": true,
+                "model": Value::Null,
+            });
+            if allow_auto_effort {
+                item["effort"] = json!("auto");
+            }
+            candidates.push(item);
+        }
+    } else if let Some(list) = raw_candidates {
+        let existing_ids: HashSet<&str> =
+            providers.iter().filter_map(|p| p["id"].as_str()).collect();
+        for row in list {
+            let Some(pid) = row["providerId"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            // 跳过已被删除的托管线路（原生线路如 `agy-native:agy` 保留）
+            let is_native = pid.contains("-native:");
+            if !is_native && !existing_ids.contains(pid) {
+                continue;
+            }
+            let cli = row["cli"].as_str().unwrap_or(home_cli).to_string();
+            let composite = format!("{cli}:{pid}");
+            if excluded.contains(pid) || excluded.contains(composite.as_str()) {
+                continue;
+            }
+            let mut item = json!({
+                "providerId": pid,
+                "cli": cli,
+                "model": row["model"].clone(),
+                "priority": (candidates.len() as i64) + 1,
+                "enabled": true,
+            });
+            if row["autoModel"] == true {
+                item["autoModel"] = json!(true);
+                item["model"] = Value::Null;
+            }
+            if let Some(eff) = row["effort"].as_str().filter(|s| !s.is_empty()) {
+                item["effort"] = json!(eff);
+            } else if allow_auto_effort {
+                item["effort"] = json!("auto");
+            }
+            candidates.push(item);
+        }
+    }
+
+    if candidates.len() < MIN_CANDIDATES {
+        return None;
+    }
+
+    let protocol = candidates
+        .first()
+        .and_then(|c| c["cli"].as_str())
+        .map(|cli| {
+            if cli.starts_with("codex") {
+                "openai_responses"
+            } else {
+                "anthropic"
+            }
+        })
+        .unwrap_or("anthropic");
+
+    let mut selection = json!({
+        "version": 1,
+        "mode": "auto",
+        "protocol": protocol,
+        "candidates": candidates,
+        "maxAttempts": candidates.len(),
+        "sticky": sticky,
+        "preferMaxQuota": prefer_max_quota,
+        "allowCrossTrust": true,
+        "cliSwitch": "routing",
+        "routing": {
+            "version": 1,
+            "provider": "smart",
+            "tiering": "intelligence",
+            "evaluator": evaluator,
+            "auxTimeoutMs": DEFAULT_AUX_TIMEOUT_MS,
+            "preference": preference,
+            "allowAutoEffort": allow_auto_effort,
+            "reevalIntervalMs": reeval_interval_ms,
+            "onUnknown": "strong",
+            "tiers": [],
+            "escalation": {},
+        },
+    });
+    if let Some(rules) = custom_rules {
+        selection["routing"]["customRules"] = json!(rules);
+    }
+    if !official {
+        if let Some(pid) = trimmed(preset.get("id")) {
+            selection["presetId"] = json!(pid);
+        }
+    }
+    Some(selection)
 }
 
 fn invalid(reason: &str) -> String {
@@ -1093,5 +1298,76 @@ mod tests {
             excl["presets"][0]["excludedProviders"],
             json!(["claude:slow-1"])
         );
+    }
+
+    #[test]
+    fn build_selection_from_official_preset_honors_overrides_and_skips_borrowed_clis() {
+        let preset = official_preset_with_override(Some(&json!({
+            "customRules": "优先用完中转站额度",
+            "excludedProviders": ["claude:relay-1"],
+            "smartPreference": "quota_saver",
+            "reevalIntervalMs": 0,
+            "preferMaxQuota": false,
+            "evaluator": "jev",
+        })));
+        let providers = vec![
+            json!({ "id": "off-claude", "appType": "claude", "isOfficial": true }),
+            json!({ "id": "relay-1", "appType": "claude", "isOfficial": false }),
+            json!({ "id": "relay-2", "appType": "codex", "isOfficial": false }),
+            json!({ "id": "borrowed-zcode", "appType": "zcode", "isOfficial": true }),
+            json!({ "id": "borrowed-kimi", "appType": "kimi", "isOfficial": true }),
+        ];
+        let sel = build_selection_from_preset(&preset, &providers, "claude").unwrap();
+        assert!(sel.get("presetId").is_none());
+        assert_eq!(sel["allowCrossTrust"], true);
+        assert_eq!(sel["preferMaxQuota"], false);
+        assert_eq!(sel["routing"]["customRules"], "优先用完中转站额度");
+        assert_eq!(sel["routing"]["preference"], "quota_saver");
+        assert_eq!(sel["routing"]["reevalIntervalMs"], 0);
+        assert_eq!(sel["routing"]["evaluator"], "aux");
+        let cands = sel["candidates"].as_array().unwrap();
+        let ids: Vec<&str> = cands
+            .iter()
+            .map(|c| c["providerId"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["off-claude", "relay-2"]);
+        assert_eq!(cands[0]["autoModel"], true);
+        assert!(cands[0]["model"].is_null());
+        assert_eq!(cands[0]["effort"], "auto");
+    }
+
+    #[test]
+    fn build_selection_from_named_preset_drops_deleted_lines_and_keeps_native_lines() {
+        let providers = vec![
+            json!({ "id": "off-claude", "appType": "claude", "isOfficial": true }),
+            json!({ "id": "off-codex", "appType": "codex", "isOfficial": true }),
+        ];
+        let preset = json!({
+            "id": "p1",
+            "candidates": [
+                { "providerId": "gone-id", "cli": "claude" },
+                { "providerId": "off-claude", "cli": "claude", "model": "claude-opus-4-6" },
+                { "providerId": "agy-native:agy", "cli": "agy", "autoModel": true },
+            ]
+        });
+        let sel = build_selection_from_preset(&preset, &providers, "claude").unwrap();
+        assert_eq!(sel["presetId"], "p1");
+        let cands = sel["candidates"].as_array().unwrap();
+        assert_eq!(cands.len(), 2);
+        assert_eq!(cands[0]["providerId"], "off-claude");
+        assert_eq!(cands[0]["model"], "claude-opus-4-6");
+        assert_eq!(cands[1]["providerId"], "agy-native:agy");
+        assert_eq!(cands[1]["autoModel"], true);
+        assert!(cands[1]["model"].is_null());
+
+        // Fewer than 2 surviving lines returns None for default fallback.
+        let too_small = json!({
+            "id": "p2",
+            "candidates": [
+                { "providerId": "gone-id", "cli": "claude" },
+                { "providerId": "off-claude", "cli": "claude" },
+            ]
+        });
+        assert!(build_selection_from_preset(&too_small, &providers, "claude").is_none());
     }
 }
