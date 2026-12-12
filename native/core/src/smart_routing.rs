@@ -2486,23 +2486,33 @@ mod tests {
         }
     }
 
-    fn agy_line() -> SmartCandidateInput {
-        let mut agy = mk_candidate(0, "agy", "agy-native:agy", "gemini-4-neon-high", Some(10.0), None);
+    /// What the agy catalog listed on 2026-12-12: Gemini 4 in three tiers, one
+    /// concrete model per rung. Google calls Carbon its "most capable reasoning
+    /// model", Neon the fast frontier tier and Hydrogen the efficient one.
+    const AGY_MODELS: [&str; 11] = [
+        "gemini-4-neon-low",
+        "gemini-4-neon-medium",
+        "gemini-4-neon-high",
+        "gemini-4-neon-xhigh",
+        "gemini-4-carbon-low",
+        "gemini-4-carbon-medium",
+        "gemini-4-carbon-high",
+        "gemini-4-hydrogen-low",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-xhigh",
+    ];
+
+    fn agy_line_with(models: &[&str]) -> SmartCandidateInput {
+        let mut agy = mk_candidate(0, "agy", "agy-native:agy", models[1], Some(10.0), None);
         agy.auto_model = true;
         agy.model = None;
-        // What the agy catalog lists: one concrete model per rung.
-        agy.model_options = [
-            "gemini-4-neon-low",
-            "gemini-4-neon-high",
-            "gemini-4-neon-xhigh",
-            "gemini-4-neon-max",
-            "gemini-4-argon-low",
-            "gemini-4-argon-high",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+        agy.model_options = models.iter().map(|s| s.to_string()).collect();
         agy
+    }
+
+    fn agy_line() -> SmartCandidateInput {
+        agy_line_with(&AGY_MODELS)
     }
 
     /// agy folds the reasoning level into the model id, so the level has to be
@@ -2510,36 +2520,59 @@ mod tests {
     /// the same and a hard task landed on whichever one was listed first.
     #[test]
     fn agy_rungs_in_the_model_id_are_scored_as_effort_levels() {
+        // One model, four rungs: every candidate stays visible in the result.
+        const NEON: [&str; 4] = [
+            "gemini-4-neon-low",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+        ];
         const HARD: &str = "重构这个支付模块的架构：拆分幂等、对账与退款三条链路，排查偶发的双扣 bug 并给出迁移方案";
-        let mut req = base_req(HARD, vec![agy_line()]);
+        let mut req = base_req(HARD, vec![agy_line_with(&NEON)]);
         req.home_cli = "agy".to_string();
         let out = select_best(&req);
-        let by_model = |model: &str| {
+        let scored = |model: &str| {
             out.alternatives
                 .iter()
                 .chain(out.chosen.iter())
                 .find(|pick| pick.model.as_deref() == Some(model))
                 .map(|pick| pick.effective_intelligence)
+                .expect("scored")
         };
         // Rungs of one model now score differently, in rung order.
-        let low = by_model("gemini-4-neon-low").expect("scored");
-        let high = by_model("gemini-4-neon-high").expect("scored");
-        let max = by_model("gemini-4-neon-max").expect("scored");
-        assert!(low < high && high < max, "{low} {high} {max}");
-        // Hard work no longer lands on the lowest rung.
+        let (low, medium, high, xhigh) = (
+            scored(NEON[0]),
+            scored(NEON[1]),
+            scored(NEON[2]),
+            scored(NEON[3]),
+        );
+        assert!(
+            low < medium && medium < high && high < xhigh,
+            "{low} {medium} {high} {xhigh}"
+        );
+        // Hard work no longer lands on the lowest rung…
         let chosen = out.chosen.expect("a pick");
-        assert_ne!(chosen.model.as_deref(), Some("gemini-4-neon-low"));
-        assert!(["gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-neon-max"]
-            .contains(&chosen.model.as_deref().unwrap()));
-        // The pick still carries no separate effort: these models must be
+        assert_ne!(chosen.model.as_deref(), Some(NEON[0]));
+        // …and the pick still carries no separate effort: these models must be
         // invoked without `--effort`.
         assert_eq!(chosen.effort, None);
 
-        // Easy work stays on the cheap end instead of paying for the top rung.
+        // Easy work stays on the cheap end instead of paying for a top rung.
+        let mut req = base_req("帮我翻译一下 Hello World", vec![agy_line_with(&NEON)]);
+        req.home_cli = "agy".to_string();
+        let chosen = select_best(&req).chosen.expect("a pick");
+        assert_eq!(chosen.model.as_deref(), Some(NEON[0]));
+    }
+
+    /// On the real catalog easy work goes to the efficient tier's lowest rung.
+    /// The table used to score Argon as a budget model (79), below Hydrogen,
+    /// although Google sells it at Carbon's price as a frontier reasoning model.
+    #[test]
+    fn agy_easy_work_lands_on_the_efficient_tier() {
         let mut req = base_req("帮我翻译一下 Hello World", vec![agy_line()]);
         req.home_cli = "agy".to_string();
         let chosen = select_best(&req).chosen.expect("a pick");
-        assert_eq!(chosen.model.as_deref(), Some("gemini-4-argon-low"));
+        assert_eq!(chosen.model.as_deref(), Some("gemini-4-hydrogen-low"));
     }
 
     /// The Aux evaluator leads the decision when it is configured, so its
@@ -2555,12 +2588,25 @@ mod tests {
                 .map(|spec| spec.base_score)
                 .expect("listed")
         };
-        let (low, high, max) = (
-            score("gemini-4-neon-low"),
-            score("gemini-4-neon-high"),
-            score("gemini-4-neon-max"),
-        );
-        assert!(low < high && high < max, "{low} {high} {max}");
+        for [low, medium, high, xhigh] in [
+            [
+                "gemini-4-neon-low",
+                "gemini-4-neon-medium",
+                "gemini-4-neon-high",
+                "gemini-4-neon-xhigh",
+            ],
+            [
+                "gemini-4-hydrogen-low",
+                "gemini-4-hydrogen-medium",
+                "gemini-4-hydrogen-high",
+                "gemini-4-hydrogen-xhigh",
+            ],
+        ] {
+            let (a, b, c, d) = (score(low), score(medium), score(high), score(xhigh));
+            assert!(a < b && b < c && c < d, "{a} {b} {c} {d}");
+        }
+        // Carbon takes no xhigh rung; the three tiers score apart as well.
+        assert!(score("gemini-4-carbon-low") < score("gemini-4-carbon-high"));
         // No separate effort to choose from for these models.
         assert!(models.iter().all(|spec| spec.efforts.is_empty()));
     }
