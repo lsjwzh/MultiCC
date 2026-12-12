@@ -17,6 +17,9 @@ use std::sync::{Arc, LazyLock, RwLock};
 pub const MAX_BYTES: usize = 512 * 1024;
 pub const SCHEMA_VERSION: u32 = 1;
 const TIER_SUFFIXES: [&str; 6] = ["-ultra", "-xhigh", "-max", "-high", "-medium", "-low"];
+/// `TIER_SUFFIXES` without the dash, in the same order: the effort-level names
+/// the effort tables are keyed by.
+const TIER_LEVELS: [&str; 6] = ["ultra", "xhigh", "max", "high", "medium", "low"];
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -522,6 +525,24 @@ pub fn tier_standing(model_id: &str) -> Option<(String, bool)> {
     Some((group, resolved.profile.base_score >= best))
 }
 
+/// The reasoning level a model id carries in its own name, when the id is just
+/// `<base model>-<level>`: agy lists one concrete model per rung
+/// ("gemini-4-neon-high") and takes no separate effort. `None` for ids without a
+/// rung — and for anything else the normalizer may have stripped (vendor prefix,
+/// date suffix), so `qwen3.7-max`-style names of other vendors are untouched
+/// because callers only ask for the agy lane.
+pub fn embedded_effort(model_id: &str) -> Option<&'static str> {
+    let raw = model_id.trim().to_ascii_lowercase();
+    let base = normalize_model_id(&raw);
+    if raw == base {
+        return None;
+    }
+    TIER_SUFFIXES
+        .iter()
+        .position(|suffix| raw.strip_suffix(suffix) == Some(base.as_str()))
+        .map(|at| TIER_LEVELS[at])
+}
+
 pub fn supports_capability(model_id: &str, capability: &str) -> Option<bool> {
     let resolved = resolve_model(model_id);
     if resolved.match_kind == "unknown" || resolved.profile.capabilities.is_empty() {
@@ -659,6 +680,22 @@ mod tests {
         // "older generation" of the frontier one.
         assert!(tier_standing("grok-4.5").is_none());
         assert!(tier_standing("grok-4.3").is_none());
+    }
+
+    #[test]
+    fn embedded_effort_reads_the_rung_off_a_model_id() {
+        for (raw, expected) in [
+            ("gemini-4-neon-high", Some("high")),
+            ("GEMINI-4-NEON-XHIGH", Some("xhigh")),
+            ("claude-opus-5-5-low", Some("low")),
+            ("gemini-4-neon-max", Some("max")),
+            ("gemini-4-neon", None),
+            ("", None),
+            // A vendor prefix was stripped too: the id is not `<base>-<level>`.
+            ("openai/gemini-4-neon-high", None),
+        ] {
+            assert_eq!(embedded_effort(raw), expected, "{raw}");
+        }
     }
 
     /// Every model the official Codex catalog lists (cli 0.177, 2026-12) must be

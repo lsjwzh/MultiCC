@@ -842,7 +842,15 @@ mod tests {
 
     #[test]
     fn invocation_puts_print_flag_last_and_wraps_first_turn_role() {
-        let first = build_invocation(&InvocationInput {
+        // The fallback shape: with no account catalog to look the rung up in,
+        // `gemini-4-neon` + `high` is sent as `--model` + `--effort`. Going
+        // through `build_invocation` would read the developer's real agy model
+        // cache (`$HOME`), and a fresh one folds the level into the model id
+        // (`gemini-4-neon-high`, no `--effort`) — which made this test red for
+        // ten minutes after every agy catalog refresh. The folded shape is
+        // covered by `concrete_tier_precedes_flag_and_preserves_requested_family`.
+        const NO_CATALOG: &str = "__test_no_catalog__";
+        let first = build_with_models(&InvocationInput {
             cmd: "/bin/agy".into(),
             effective_model: None,
             model: Some("gemini-4-neon".into()),
@@ -851,7 +859,7 @@ mod tests {
             is_first_turn: true,
             role_prompt: Some("reviewer".into()),
             prompt: "hello".into(),
-        });
+        }, NO_CATALOG, None);
         assert_eq!(
             first.args,
             vec![
@@ -870,7 +878,7 @@ mod tests {
             "[Role prompt]\nreviewer\n[End of role prompt]\n\nhello"
         );
 
-        let resume = build_invocation(&InvocationInput {
+        let resume = build_with_models(&InvocationInput {
             cmd: "/bin/agy".into(),
             effective_model: None,
             model: Some("gemini-4-neon".into()),
@@ -879,7 +887,7 @@ mod tests {
             is_first_turn: false,
             role_prompt: Some("reviewer".into()),
             prompt: "- follow up".into(),
-        });
+        }, NO_CATALOG, None);
         assert_eq!(
             resume.args,
             vec![
