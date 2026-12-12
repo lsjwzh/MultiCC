@@ -20,11 +20,11 @@ pub mod claude_relay_session;
 pub mod codex_relay_client;
 pub mod codex_relay_session;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use agy_relay_session as ws_agy_relay;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use claude_relay_session as ws_claude_relay;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use codex_relay_session as ws_codex_relay;
 
 pub(crate) fn decode_uri_component(text: &str) -> Option<String> {
