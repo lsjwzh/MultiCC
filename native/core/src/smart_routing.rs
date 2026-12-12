@@ -2377,12 +2377,104 @@ mod tests {
         assert_eq!(out.model.as_deref(), Some("gpt-5.3-codex"));
     }
 
+    /// The official Codex catalog, as listed on a real account: every tier must
+    /// resolve to its newest generation, whatever the task.
+    #[test]
+    fn official_codex_catalog_always_resolves_to_the_newest_generation() {
+        const LISTED: [&str; 11] = [
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-terra",
+            "gpt-6.1-sol",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-5.6-luna",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+        ];
+        let mut line = mk_candidate(0, "codex", "codex-official", "gpt-6.3-astra", Some(10.0), None);
+        line.auto_model = true;
+        line.model = None;
+        line.model_options = LISTED.iter().map(|s| s.to_string()).collect();
+        let superseded = [
+            "gpt-6.2-astra",
+            "gpt-6-astra",
+            "gpt-6.1-sol",
+            "gpt-6-sol",
+            "gpt-5.6-luna",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+        ];
+        for text in [
+            "重构这个支付模块的架构：拆分幂等、对账与退款三条链路，排查偶发的双扣 bug 并给出迁移方案",
+            "给这个函数补三处单元测试并修一个类型报错",
+            "帮我翻译一下 Hello World",
+            "把这个 CSV 的第二列改成日期格式",
+        ] {
+            let out = select_best(&base_req(text, vec![line.clone()]))
+                .chosen
+                .expect("a pick");
+            let model = out.model.as_deref().expect("a model");
+            assert!(!superseded.contains(&model), "{text} -> {model}");
+        }
+        // Hard work goes to the newest of the top tier.
+        let out = select_best(&base_req(
+            "重构这个支付模块的架构：拆分幂等、对账与退款三条链路，排查偶发的双扣 bug 并给出迁移方案",
+            vec![line.clone()],
+        ))
+        .chosen
+        .expect("a pick");
+        assert_eq!(out.model.as_deref(), Some("gpt-6.3-astra"));
+
+        // Same for Claude: the 4.7 / 4.8 / 5 releases sit between two table entries.
+        let mut claude = mk_candidate(0, "claude", "claude-official", "claude-opus-5-5", Some(10.0), None);
+        claude.auto_model = true;
+        claude.model = None;
+        claude.model_options = [
+            "claude-opus-4-6",
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "claude-opus-5",
+            "claude-opus-5-5",
+            "claude-sonnet-4-6",
+            "claude-sonnet-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        for text in [
+            "重构这个支付模块的架构：拆分幂等、对账与退款三条链路，排查偶发的双扣 bug 并给出迁移方案",
+            "给这个函数补三处单元测试并修一个类型报错",
+            "帮我翻译一下 Hello World",
+        ] {
+            let out = select_best(&base_req(text, vec![claude.clone()]))
+                .chosen
+                .expect("a pick");
+            let model = out.model.as_deref().expect("a model");
+            assert!(
+                ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"].contains(&model),
+                "{text} -> {model}"
+            );
+        }
+    }
+
     /// Different tiers are never folded into one group: the pro model keeps
     /// winning hard tasks even though the standard model scores close to it.
     #[test]
     fn different_tiers_are_not_treated_as_generations() {
-        assert!(intelligence_catalog::tier_standing("gpt-5.4-pro").is_none());
-        assert!(intelligence_catalog::tier_standing("gpt-5.4").is_none());
+        // The pro model belongs to the top tier (astra), the standard one to sol.
+        assert_eq!(
+            intelligence_catalog::tier_standing("gpt-5.4-pro").map(|(group, _)| group),
+            Some("gpt-astra".to_string())
+        );
+        assert_eq!(
+            intelligence_catalog::tier_standing("gpt-5.4").map(|(group, _)| group),
+            Some("gpt-sol".to_string())
+        );
         let mut line = mk_candidate(0, "codex", "p-gpt", "gpt-5.4", Some(10.0), None);
         line.auto_model = true;
         line.model = None;
