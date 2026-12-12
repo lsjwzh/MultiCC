@@ -483,6 +483,110 @@ fn apply_preferences(home: &Path, record: &mut Value, body: &Value) -> Result<()
     Ok(())
 }
 
+fn clear_stale_task_error(record: &mut Value) {
+    if let Some(ts) = record["taskState"].as_object_mut() {
+        ts.insert("apiError".into(), Value::Null);
+        if ts.get("runState").and_then(Value::as_str) == Some("error") {
+            ts.insert("runState".into(), json!("idle"));
+        }
+        if ts.get("classifyState").and_then(Value::as_str) == Some("E") {
+            ts.insert("classifyState".into(), Value::Null);
+        }
+    }
+}
+
+fn sync_active_cli_state(record: &mut Value) {
+    if record["kind"] == "chat" {
+        let cli = text(&record["cli"]).to_owned();
+        if !cli.is_empty() {
+            if let Ok(active) = cli_switch::active_state(
+                record,
+                &json!(super::super::now_ms()),
+                cli_capability::is_providerless(&cli),
+                &[],
+            ) {
+                record["cliStates"][&cli] = active;
+            }
+        }
+    }
+}
+
+fn is_materializable_pending(record: &Value, pending: &Value) -> bool {
+    if pending.is_null() {
+        return false;
+    }
+    if pending["source"].as_str() == Some("cli_handoff") || pending["fresh"] == true {
+        return false;
+    }
+    if !pending["profile"].is_object() {
+        return false;
+    }
+    let active_cli = record["cli"].as_str().unwrap_or("claude");
+    pending["cli"]
+        .as_str()
+        .is_none_or(|cli| cli.is_empty() || cli == active_cli)
+}
+
+fn materialize_pending_profile(record: &mut Value) {
+    let pending = record["pendingConfiguration"].clone();
+    let Some(profile) = pending["profile"].as_object() else {
+        return;
+    };
+    let prev_provider = record["provider"].clone();
+    let prev_selection = record["providerSelection"].clone();
+    for key in CONFIG_FIELDS {
+        if let Some(setting) = profile.get(key) {
+            record[key] = setting.clone();
+        }
+    }
+    if record["provider"] != prev_provider || record["providerSelection"] != prev_selection {
+        if let Some(map) = record.as_object_mut() {
+            map.remove("autoProviderLastRoute");
+        }
+    }
+    record["pendingConfiguration"] = Value::Null;
+}
+
+fn detach_view(
+    root: &Path,
+    home: &Path,
+    draft: &mut Value,
+    provider_id: &str,
+) -> Result<bool, String> {
+    let (patch, fallback) = super::super::providers::sessions::detach_patch(draft, provider_id);
+    if patch.as_object().is_none_or(|fields| fields.is_empty()) {
+        return Ok(false);
+    }
+    let mut candidate = draft.clone();
+    let result = apply_profile(root, home, &mut candidate, &patch);
+    let result = match (result, fallback) {
+        (Err(error), Some(manual)) if error.starts_with("HTTP:400:") => {
+            candidate = draft.clone();
+            apply_profile(root, home, &mut candidate, &manual)
+        }
+        (result, _) => result,
+    };
+    let result = match result {
+        Err(error) if error.starts_with("HTTP:400:") => {
+            let mut reset = Map::new();
+            if patch.get("provider").is_some() || patch.get("providerSelection").is_some() {
+                reset.insert("providerSelection".into(), Value::Null);
+                reset.insert("provider".into(), Value::Null);
+                reset.insert("model".into(), Value::Null);
+            }
+            if patch.get("subagent").is_some() {
+                reset.insert("subagent".into(), Value::Null);
+            }
+            candidate = draft.clone();
+            apply_profile(root, home, &mut candidate, &Value::Object(reset))
+        }
+        other => other,
+    };
+    result?;
+    *draft = candidate;
+    Ok(true)
+}
+
 async fn patch(app: &App, id: &str, body: &Value, require_idle: bool) -> Result<Value, String> {
     if body.get("cli").is_some() {
         return Err(fail(
@@ -530,40 +634,12 @@ async fn patch(app: &App, id: &str, body: &Value, require_idle: bool) -> Result<
                 let config_changed = draft != *record;
                 *record = draft;
                 if config_changed {
-                    if let Some(ts) = record["taskState"].as_object_mut() {
-                        ts.insert("apiError".into(), Value::Null);
-                        if ts.get("runState").and_then(Value::as_str) == Some("error") {
-                            ts.insert("runState".into(), json!("idle"));
-                        }
-                        if ts.get("classifyState").and_then(Value::as_str) == Some("E") {
-                            ts.insert("classifyState".into(), Value::Null);
-                        }
-                    }
+                    clear_stale_task_error(record);
                 }
-                if record["kind"] == "chat" {
-                    let cli = text(&record["cli"]).to_owned();
-                    if !cli.is_empty() {
-                        if let Ok(active) = cli_switch::active_state(
-                            record,
-                            &json!(super::super::now_ms()),
-                            cli_capability::is_providerless(&cli),
-                            &[],
-                        ) {
-                            record["cliStates"][&cli] = active;
-                        }
-                    }
-                }
+                sync_active_cli_state(record);
             }
         } else if cli_accounts_changed && !busy {
-            if let Some(ts) = record["taskState"].as_object_mut() {
-                ts.insert("apiError".into(), Value::Null);
-                if ts.get("runState").and_then(Value::as_str) == Some("error") {
-                    ts.insert("runState".into(), json!("idle"));
-                }
-                if ts.get("classifyState").and_then(Value::as_str) == Some("E") {
-                    ts.insert("classifyState".into(), Value::Null);
-                }
-            }
+            clear_stale_task_error(record);
         }
         Ok(())
     })
@@ -623,6 +699,82 @@ pub(super) async fn patch_provider_session(
         preview["appliesOn"] = json!("next_turn");
     }
     Ok(preview)
+}
+
+pub(super) async fn detach_provider_session(
+    app: &App,
+    id: &str,
+    kind: &str,
+    provider_id: &str,
+) -> Result<Value, String> {
+    let (root, home, kind, provider_id) = (
+        app.data_root.clone(),
+        app.home_dir.clone(),
+        kind.to_owned(),
+        provider_id.to_owned(),
+    );
+    let record = owner::change_record(app, id, move |record, busy| {
+        if matches!(record["type"].as_str(), Some("aux" | "gateway")) {
+            return Err(fail(400, "system session cannot be renamed"));
+        }
+        if busy {
+            return Err(fail(409, "session configuration is active or pending"));
+        }
+        let original = record.clone();
+        let mut active_changed = false;
+        if is_materializable_pending(record, &record["pendingConfiguration"]) {
+            materialize_pending_profile(record);
+            active_changed = true;
+        }
+        if super::super::providers::sessions::matches_cli(record, &kind)
+            && super::super::providers::sessions::fields(record, &provider_id)
+                .iter()
+                .any(|(_, matched)| *matched)
+            && detach_view(&root, &home, record, &provider_id)?
+        {
+            active_changed = true;
+        }
+        if !record["pendingConfiguration"].is_null()
+            && record["pendingConfiguration"]["profile"].is_object()
+        {
+            let mut draft = record.clone();
+            let pending = &record["pendingConfiguration"];
+            if let Some(pending_cli) = pending["cli"].as_str().filter(|s| !s.is_empty()) {
+                draft["cli"] = json!(pending_cli);
+            }
+            if let Some(profile) = pending["profile"].as_object() {
+                draft
+                    .as_object_mut()
+                    .expect("session")
+                    .extend(profile.clone());
+            }
+            if super::super::providers::sessions::matches_cli(&draft, &kind)
+                && super::super::providers::sessions::fields(&draft, &provider_id)
+                    .iter()
+                    .any(|(_, matched)| *matched)
+                && detach_view(&root, &home, &mut draft, &provider_id)?
+            {
+                let profile = CONFIG_FIELDS
+                    .into_iter()
+                    .map(|key| (key.to_owned(), draft[key].clone()))
+                    .collect::<Map<String, Value>>();
+                record["pendingConfiguration"]["profile"] = Value::Object(profile);
+                record["pendingConfiguration"]["updatedAt"] = json!(iso_timestamp_now());
+            }
+        }
+        if active_changed && *record != original {
+            clear_stale_task_error(record);
+            sync_active_cli_state(record);
+        }
+        Ok(())
+    })
+    .await?;
+    let mut result = record;
+    result
+        .as_object_mut()
+        .ok_or("invalid session record")?
+        .remove("creationRequestHash");
+    Ok(result)
 }
 
 async fn create(app: &App, dir_id: &str, body: &Value) -> Result<Value, String> {

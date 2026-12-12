@@ -38,7 +38,7 @@ fn label(row: &Value, keys: &[&str], fallback: &str) -> String {
     }
 }
 
-fn matches_cli(profile: &Value, kind: &str) -> bool {
+pub(in crate::app) fn matches_cli(profile: &Value, kind: &str) -> bool {
     let cli = profile["cli"].as_str().or(Some("claude"));
     rules::reference_cli_spans_pools(cli) || rules::reference_app_type_for_cli(cli) == Some(kind)
 }
@@ -66,7 +66,7 @@ fn auto_candidates(view: &Value) -> Option<&[Value]> {
     }
 }
 
-fn fields(view: &Value, id: &str) -> [(&'static str, bool); 3] {
+pub(in crate::app) fn fields(view: &Value, id: &str) -> [(&'static str, bool); 3] {
     [
         ("main", view["provider"] == id),
         (
@@ -170,7 +170,7 @@ async fn references(
     }).await.map_err(|_| "provider reference read failed")?
 }
 
-fn detach_patch(view: &Value, id: &str) -> (Value, Option<Value>) {
+pub(in crate::app) fn detach_patch(view: &Value, id: &str) -> (Value, Option<Value>) {
     let mut patch = json!({});
     let mut fallback = None;
     if let Some(candidates) =
@@ -222,32 +222,16 @@ fn patch_error(error: &str) -> String {
     public_error(Some(&error), "session patch rejected")
 }
 
-async fn apply_detach(app: &App, row: &Value, id: &str) -> Result<Value, String> {
+async fn apply_detach(app: &App, row: &Value, kind: &str, id: &str) -> Result<Value, String> {
     let session_id = text(row, "id");
-    let (patch, fallback) = detach_patch(&desired(row), id);
-    if patch.as_object().is_some_and(|fields| fields.is_empty()) {
-        return Err("session configuration is still using the provider".into());
-    }
-    let result = super::super::session_routes::patch_provider_session(
-        app, session_id, row, &patch, false, true,
-    )
-    .await;
-    match (result, fallback) {
-        (Err(error), Some(fallback)) if error.starts_with("HTTP:400:") => {
-            super::super::session_routes::patch_provider_session(
-                app, session_id, row, &fallback, false, true,
-            )
-            .await
-        }
-        (result, _) => result,
-    }
+    super::super::session_routes::detach_provider_session(app, session_id, kind, id).await
 }
 
 async fn detach_saved_cli(app: &App, reference: &Value, id: &str) -> Result<(), String> {
     let cli = text(reference, "cli").to_owned();
     let id = id.to_owned();
     lifecycle::change_record(app, text(reference, "sessionId"), move |row, busy| {
-        if busy || !row["pendingConfiguration"].is_null() {
+        if busy {
             return Err("session configuration is active or pending".into());
         }
         if row["cli"].as_str().unwrap_or("claude") == cli
@@ -363,7 +347,7 @@ pub(super) async fn delete(
             continue;
         };
         let mut effect = session_ref("session", row);
-        match apply_detach(app, row, id).await {
+        match apply_detach(app, row, kind, id).await {
             Ok(result) => {
                 effect["deferred"] = json!(result["deferred"] == true);
                 detached.push(effect);

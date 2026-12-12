@@ -49,7 +49,7 @@ mod diagnostics;
 #[path = "provider_records.rs"]
 pub(super) mod records;
 #[path = "provider_sessions.rs"]
-mod sessions;
+pub(super) mod sessions;
 use records::share_call;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
