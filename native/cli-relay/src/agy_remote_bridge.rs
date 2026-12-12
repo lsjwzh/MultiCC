@@ -26,10 +26,12 @@ use multicc_core::agy_remote::{
     RemoteAgyTarget, RemoteExecSpec, RemoteWorkspaceRecord, DEFAULT_REMOTE_AGY_BIN,
     FILE_MODE_MUTAGEN, REMOTE_COMMON_PATH_EXPORT,
 };
+#[cfg(unix)]
+use multicc_core::mutagen_runtime::managed_mutagen_data_dir;
 use multicc_core::mutagen_runtime::{
     executable_name, has_complete_managed_install, managed_mutagen_agents, managed_mutagen_bin,
-    managed_mutagen_data_dir, managed_mutagen_dir, release_asset_for, resolve_mutagen_bin,
-    AGY_WORKSPACE_SYNC_ERROR, MUTAGEN_VERSION,
+    managed_mutagen_dir, release_asset_for, resolve_mutagen_bin, AGY_WORKSPACE_SYNC_ERROR,
+    MUTAGEN_VERSION,
 };
 
 use crate::host_exec::{generate_token, start_host_exec_server, AsyncHook, HostExecServerConfig};
