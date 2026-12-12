@@ -783,6 +783,14 @@ pub(super) async fn run_turn(
             launched.attempt_id = next_attempt_id;
             current_provider = next_provider;
             current_relay = next_relay;
+            if let Some(provider) = current_provider.as_ref() {
+                // Correlates a later `started`/transition timeout with the
+                // provider that was about to be launched.
+                eprintln!(
+                    "[multicc-gateway] failover attempt {next_attempt_no} for {id}: starting provider {} ({})",
+                    provider.id, provider.name
+                );
+            }
         }
     }
     .await;
@@ -1027,6 +1035,20 @@ async fn build_failover_runner(
             }
             (Some(provider), None) => {
                 let home = codex::managed_home(&app.home_dir, id).await.ok()?;
+                if let Some(thread) = next_options.thread.clone() {
+                    let home_dir = app.home_dir.clone();
+                    let session_id = id.to_owned();
+                    shell::blocking(move || {
+                        multicc_core::cli_switch_route::ensure_turn_rollout(
+                            &home_dir,
+                            &session_id,
+                            &thread,
+                            true,
+                        )
+                    })
+                    .await
+                    .ok()?;
+                }
                 next_options.model = provider.model.clone();
                 let subagent_model = provider.subagent.as_deref().map(|sub| sub.model.clone());
                 let (proxy, endpoint, token) = provider.start_proxy(id).await.ok()?;
@@ -1038,7 +1060,24 @@ async fn build_failover_runner(
                 });
                 Some(proxy)
             }
-            (None, _) => None,
+            (None, None) => {
+                if let Some(thread) = next_options.thread.clone() {
+                    let home_dir = app.home_dir.clone();
+                    let session_id = id.to_owned();
+                    shell::blocking(move || {
+                        multicc_core::cli_switch_route::ensure_turn_rollout(
+                            &home_dir,
+                            &session_id,
+                            &thread,
+                            false,
+                        )
+                    })
+                    .await
+                    .ok()?;
+                }
+                None
+            }
+            (None, Some(_)) => None,
         };
         let home = app.home_dir.clone();
         let effort = next_options.effort.clone();

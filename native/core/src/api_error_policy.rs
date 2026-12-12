@@ -317,6 +317,7 @@ const TEXT_FALLBACK_INVALID_SESSION_SOURCE: &str = r"invalid session id\. must b
 pub const TEXT_FALLBACK_NO_SESSION_SOURCE: &str = r"no conversation found with session id\b";
 const TEXT_FALLBACK_AGY_NO_CONVERSATION_SOURCE: &str =
     r#"\bconversation\s+(?:"[^"\r\n]+"|'[^'\r\n]+'|\[id\]|[^\s\r\n]+)\s+not found\b"#;
+const TEXT_FALLBACK_CODEX_NO_ROLLOUT_SOURCE: &str = r"no rollout found for thread id\b|cannot change this thread's model provider\b|uses model provider\b[^\n]{0,160}?which is no longer configured";
 const TEXT_FALLBACK_SESSION_BUSY_SOURCE: &str = r"\bsession id\s+\S+\s+is already in use\b";
 const TEXT_FALLBACK_CONFIG_SOURCE: &str = r"provider (?:config|configuration).*(?:missing|invalid)|missing (?:provider|base url)|cli not installed|spawn failed|\b(?:eacces|enoent|enoexec)\b|\bexit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*-13\b";
 const TEXT_FALLBACK_TIMEOUT_SOURCE: &str =
@@ -1467,6 +1468,7 @@ fn text_fallback_category(message: &JsValue) -> &'static str {
     static INVALID_SESSION: OnceLock<Regex> = OnceLock::new();
     static NO_SESSION: OnceLock<Regex> = OnceLock::new();
     static AGY_NO_CONVERSATION: OnceLock<Regex> = OnceLock::new();
+    static CODEX_NO_ROLLOUT: OnceLock<Regex> = OnceLock::new();
     static SESSION_BUSY: OnceLock<Regex> = OnceLock::new();
     static CONFIG: OnceLock<Regex> = OnceLock::new();
     static TIMEOUT: OnceLock<Regex> = OnceLock::new();
@@ -1503,6 +1505,7 @@ fn text_fallback_category(message: &JsValue) -> &'static str {
             &AGY_NO_CONVERSATION,
             TEXT_FALLBACK_AGY_NO_CONVERSATION_SOURCE,
         )
+        || test(&CODEX_NO_ROLLOUT, TEXT_FALLBACK_CODEX_NO_ROLLOUT_SOURCE)
         || test(&SESSION_BUSY, TEXT_FALLBACK_SESSION_BUSY_SOURCE)
         || test(&CONFIG, TEXT_FALLBACK_CONFIG_SOURCE)
     {
@@ -3024,5 +3027,42 @@ mod tests {
             "No conversation found with session ID 14416f6b-517b-462a-9014-de7a117be276"
         ));
         assert!(!is_session_id_in_use("mysession id abc is already in use"));
+    }
+
+    #[test]
+    fn codex_missing_rollout_and_provider_mismatch_are_adapter_configuration() {
+        let context = js_object(vec![
+            ("phase", js("before_first_token")),
+            ("attempt", JsValue::Number(1.0)),
+            ("maxAttempts", JsValue::Number(1.0)),
+        ]);
+        let deps = NormalizeDeps {
+            source: "codex_event".into(),
+            provider: "codex".into(),
+            upstream: JsValue::Null,
+            failure: JsValue::Null,
+            rejection: JsValue::Null,
+            now: 0.0,
+            known: false,
+        };
+        let raw = js_object(vec![(
+            "message",
+            js("Codex bridge exited before completing the turn\n[codex-exp] no rollout found for thread id [ID]"),
+        )]);
+        let decision = decide(&raw, &context, &deps, &no_date, &mut || 0.0);
+        let error = get(&decision, "error").unwrap();
+        assert_eq!(get(&decision, "action"), Some(js("fail_fast")));
+        assert_eq!(get(&error, "category"), Some(js("adapter_configuration")));
+        assert_eq!(get(&error, "safeToRetry"), Some(JsValue::Bool(false)));
+        let notice = retry_notice(&decision).to_string_lossy();
+        assert!(notice.starts_with("CLI 或适配器配置错误，未自动重试。"));
+        assert!(!notice.contains("自动重试次数已用尽"));
+
+        assert_eq!(
+            text_fallback_category(&js(
+                "failed to load configuration: Cannot change this thread's model provider from `openai` to `multicc_native` on resume."
+            )),
+            "adapter_configuration"
+        );
     }
 }

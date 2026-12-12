@@ -25,6 +25,28 @@ const MAX_EXPANDED_MODELS_PER_PROVIDER: usize = 12;
 /// while staying below the hard signals (cross-CLI 14 is a different axis, and
 /// an exhausted or unhealthy line is filtered out before scoring).
 const SUPERSEDED_TIER_PENALTY: f64 = 18.0;
+
+/// Relative cost at and above which an over-qualified pick is penalised in full.
+/// 1.0 is the table's "ordinary paid model"; most Opus / Sonnet / GPT sol-astra /
+/// Gemini neon-carbon entries sit above it, so their behaviour is unchanged.
+const WASTE_FULL_COST: f64 = 1.0;
+/// The smallest share of the over-qualification penalty a very cheap model pays.
+/// Not zero: a cheap model that is far too strong still wastes a little, and the
+/// cost figure is an estimate.
+const WASTE_MIN_SHARE: f64 = 0.15;
+
+/// How much of the over-qualification penalty a model of this relative cost pays.
+///
+/// The penalty exists so that easy work does not burn expensive quota on a
+/// frontier model. A model that is both strong and cheap wastes nothing by
+/// doing easy work (DeepSeek V4.1-Flash scores above V4-Pro for a third of the
+/// price); charging it for being "too good" made the pool pick the weaker and
+/// dearer one. So the penalty scales with what the model costs, from
+/// `WASTE_MIN_SHARE` at the cheapest up to 1.0 at `WASTE_FULL_COST`.
+fn waste_cost_share(relative_cost: f64) -> f64 {
+    (relative_cost / WASTE_FULL_COST).clamp(WASTE_MIN_SHARE, 1.0)
+}
+
 const MAX_AUX_PROMPT_CHARS: usize = 2400;
 const MAX_AUX_CANDIDATES_IN_PROMPT: usize = 24;
 
@@ -339,6 +361,10 @@ pub fn build_aux_candidate_specs(
         if !c.enabled || !c.cli_available {
             continue;
         }
+        // Never offer the Aux evaluator a line the smart pool would reject anyway.
+        if c.route_health.as_ref().is_some_and(|h| h.hard_blocked) {
+            continue;
+        }
         let base_health = if c.cli == "agy" && c.auto_model {
             evaluate_quota_health(
                 c.limit_entry.as_ref(),
@@ -383,6 +409,9 @@ pub fn build_aux_candidate_specs(
                 }
             }
             let model_str = model_opt.as_deref().unwrap_or("");
+            if model_is_hard_blocked(c, model_str) {
+                continue;
+            }
             let resolved = intelligence_catalog::resolve_model(model_str);
             let efforts: Vec<String> =
                 candidate_efforts(c, model_opt.as_deref(), allow_auto_effort)
@@ -1590,6 +1619,9 @@ pub struct SmartCandidateInput {
     /// 该候选线路的动态异常健康信号（由 `route_health` 结合最新额度刷新计算）。
     #[serde(default)]
     pub route_health: Option<RouteHealthSignal>,
+    /// 线路内被「型号级」异常记录硬阻断的型号；只排除这些型号，线路本身仍可用。
+    #[serde(default)]
+    pub blocked_models: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -1683,6 +1715,14 @@ pub struct SmartSelectResult {
     pub reason_summary: String,
     #[serde(default)]
     pub health_notes: Vec<String>,
+}
+
+fn model_is_hard_blocked(c: &SmartCandidateInput, model: &str) -> bool {
+    let model = model.trim();
+    !model.is_empty()
+        && c.blocked_models
+            .iter()
+            .any(|blocked| blocked.trim().eq_ignore_ascii_case(model))
 }
 
 fn candidate_models(c: &SmartCandidateInput) -> Vec<Option<String>> {
@@ -1830,6 +1870,18 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
             });
             continue;
         }
+        // A hard-blocked route (payment/credential/model failures, plus anything
+        // inside its short cooldown) is never a smart-pool pick. This is a line-level
+        // exclusion placed with the other hard filters, before availability/trust.
+        if c.route_health.as_ref().is_some_and(|h| h.hard_blocked) {
+            skipped.push(SkippedCandidate {
+                candidate_index: c.index,
+                cli: c.cli.clone(),
+                provider_id: c.provider_id.clone(),
+                reason: "route_blocked".to_string(),
+            });
+            continue;
+        }
         if !c.cli_available {
             skipped.push(SkippedCandidate {
                 candidate_index: c.index,
@@ -1920,6 +1972,8 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
     let mut scored: Vec<(SmartPick, i64)> = Vec::new();
     for (c, base_health) in &eligible {
         let models = candidate_models(c);
+        let mut expanded_models = 0usize;
+        let mut blocked_count = 0usize;
         // Tier groups whose newest generation this line actually offers. An
         // older generation of the same tier is then only a fallback: a newer
         // model does the same job in fewer tokens, so defaulting to the older
@@ -1931,10 +1985,18 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
             .filter_map(|(group, is_newest)| is_newest.then_some(group))
             .collect();
         for model_opt in models {
+            expanded_models += 1;
             let model_str = model_opt.as_deref().unwrap_or("");
+            if model_is_hard_blocked(c, model_str) {
+                // 型号级硬阻断只排除这个型号；线路的其他型号仍参与打分。
+                blocked_count += 1;
+                continue;
+            }
             let resolved = intelligence_catalog::resolve_model(model_str);
             let superseded = intelligence_catalog::tier_standing(model_str)
-                .is_some_and(|(group, is_newest)| !is_newest && tiers_with_newest.contains(&group));
+                .is_some_and(|(group, is_newest)| {
+                    !is_newest && tiers_with_newest.contains(&group)
+                });
 
             // Agy 不同模型可能属于不同配额桶（Gemini vs Claude/GPT），按模型重算额度健康度
             let health = if c.cli == "agy" && model_opt.is_some() {
@@ -1998,8 +2060,11 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                     // 高于需求 6 分以上的通用过配部分，随额度紧张程度、模型成本与强度倍率扣分
                     let overshoot = (general_score - demand.required_score - 6.0).max(0.0);
                     let pressure_amp = 1.0 + pool_avg_pressure * 0.9 + health.pressure * 0.8;
-                    utility -=
-                        overshoot * waste_weight * pressure_amp * (0.5 + total_cost_factor * 0.4);
+                    utility -= overshoot
+                        * waste_weight
+                        * pressure_amp
+                        * (0.5 + total_cost_factor * 0.4)
+                        * waste_cost_share(rel_cost);
                 }
 
                 // 显式强度提示微调（agy 的提示对应型号名里的那一档）
@@ -2086,6 +2151,15 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                     c.priority,
                 ));
             }
+        }
+        if expanded_models > 0 && blocked_count == expanded_models {
+            // 被展开的型号全部硬阻断：整条线路无可选型号，按线路级排除上报。
+            skipped.push(SkippedCandidate {
+                candidate_index: c.index,
+                cli: c.cli.clone(),
+                provider_id: c.provider_id.clone(),
+                reason: "route_blocked".to_string(),
+            });
         }
     }
 
@@ -2355,6 +2429,7 @@ mod tests {
             in_flight_turns: 0,
             claude_workflow: None,
             route_health: None,
+            blocked_models: Vec::new(),
         }
     }
 
@@ -2378,25 +2453,16 @@ mod tests {
             ("帮我翻译一下 Hello World", "claude-sonnet-5-5"),
             (hard, "claude-opus-5-5"),
         ] {
-            let out = select_best(&base_req(text, vec![both.clone()]))
-                .chosen
-                .expect("a pick");
+            let out = select_best(&base_req(text, vec![both.clone()])).chosen.expect("a pick");
             assert_eq!(out.model.as_deref(), Some(expected), "{text}");
         }
         // Mid-tier demand lands on the newest sonnet, not on the previous one.
-        let out = select_best(&base_req(
-            "给这个函数补三处单元测试并修一个类型报错",
-            vec![both.clone()],
-        ))
-        .chosen
-        .expect("a pick");
+        let out = select_best(&base_req("给这个函数补三处单元测试并修一个类型报错", vec![both.clone()])).chosen.expect("a pick");
         assert_eq!(out.model.as_deref(), Some("claude-sonnet-5-5"));
 
         // Control: a line that only has the previous generation is picked as before.
         let old_only = mk_candidate(0, "claude", "p-old", "claude-opus-4-6", Some(10.0), None);
-        let out = select_best(&base_req(hard, vec![old_only]))
-            .chosen
-            .expect("a pick");
+        let out = select_best(&base_req(hard, vec![old_only])).chosen.expect("a pick");
         assert_eq!(out.model.as_deref(), Some("claude-opus-4-6"));
 
         // Same for codex: the previous codex generation yields to the newest.
@@ -2404,10 +2470,101 @@ mod tests {
         codex.auto_model = true;
         codex.model = None;
         codex.model_options = vec!["gpt-5.2-codex".to_string(), "gpt-5.3-codex".to_string()];
-        let out = select_best(&base_req(hard, vec![codex]))
+        let out = select_best(&base_req(hard, vec![codex])).chosen.expect("a pick");
+        assert_eq!(out.model.as_deref(), Some("gpt-5.3-codex"));
+    }
+
+    /// DeepSeek retired V4-Pro in favour of V4.1-Flash, which its own
+    /// announcement calls ahead on performance, cost and speed. A line that lists
+    /// both, spelled the way a relay spells them, must land on Flash for any
+    /// task; a line that only has V4-Pro still gets it.
+    #[test]
+    fn deepseek_flash_is_chosen_over_the_older_v4_pro() {
+        let hard = "重构这个支付模块的架构：拆分幂等、对账与退款三条链路，排查偶发的双扣 bug 并给出迁移方案";
+        let mut both = mk_candidate(0, "claude", "p-deepseek", "DeepSeek-V4-pro", Some(10.0), None);
+        both.auto_model = true;
+        both.model = None;
+        both.model_options = vec!["DeepSeek-V4-pro".to_string(), "DeepSeek-V4-Flash".to_string()];
+        for text in ["帮我翻译一下 Hello World", "给这个函数补三处单元测试并修一个类型报错", hard] {
+            let out = select_best(&base_req(text, vec![both.clone()])).chosen.expect("a pick");
+            assert_eq!(out.model.as_deref(), Some("DeepSeek-V4-Flash"), "{text}");
+        }
+        // The relay's own spelling of the same release is just as good.
+        let mut relay = both.clone();
+        relay.model_options = vec!["deepseek-v4-pro".to_string(), "deepseek-v4.1-flash".to_string()];
+        let out = select_best(&base_req(hard, vec![relay])).chosen.expect("a pick");
+        assert_eq!(out.model.as_deref(), Some("deepseek-v4.1-flash"));
+        // Control: nothing newer on the line, so V4-Pro stays selectable.
+        let old_only = mk_candidate(0, "claude", "p-old", "DeepSeek-V4-pro", Some(10.0), None);
+        let out = select_best(&base_req(hard, vec![old_only])).chosen.expect("a pick");
+        assert_eq!(out.model.as_deref(), Some("DeepSeek-V4-pro"));
+    }
+
+    #[test]
+    fn waste_share_grows_with_cost_and_is_bounded() {
+        assert_eq!(waste_cost_share(WASTE_FULL_COST), 1.0);
+        assert_eq!(waste_cost_share(6.0), 1.0, "dear models keep today's penalty");
+        assert_eq!(waste_cost_share(0.0), WASTE_MIN_SHARE);
+        assert_eq!(waste_cost_share(-1.0), WASTE_MIN_SHARE);
+        let mut last = 0.0;
+        for cost in [0.2, 0.4, 0.7, 0.9, 1.0] {
+            let share = waste_cost_share(cost);
+            assert!(share >= last, "{cost}: {share} < {last}");
+            last = share;
+        }
+        assert!((waste_cost_share(0.5) - 0.5).abs() < 1e-9);
+    }
+
+    /// The user's two DeepSeek lines: one pinned to V4-Pro in every slot, one on
+    /// the Flash release. For any kind of task the pool has to pick the Flash
+    /// line. It used to pick V4-Pro for easy work because Flash was charged for
+    /// being too strong, although it costs a third as much.
+    #[test]
+    fn the_flash_deepseek_line_beats_the_line_pinned_to_v4_pro() {
+        let pinned = mk_candidate(0, "claude", "ds-pro", "DeepSeek-V4-pro", Some(10.0), None);
+        let flash = mk_candidate(1, "claude", "ds-flash", "deepseek-flash", Some(10.0), None);
+        let hard = "重构这个支付模块的架构：拆分幂等、对账与退款三条链路，排查偶发的双扣 bug 并给出迁移方案";
+        for text in ["帮我翻译一下 Hello World", "给这个函数补三处单元测试并修一个类型报错", hard] {
+            let out = select_best(&base_req(text, vec![pinned.clone(), flash.clone()]))
+                .chosen
+                .expect("a pick");
+            assert_eq!(out.provider_id, "ds-flash", "{text}");
+        }
+    }
+
+    /// The other side of the change: a dear frontier model is still charged for
+    /// doing easy work, so the pool does not hand it a translation.
+    #[test]
+    fn a_dear_frontier_model_is_still_penalised_for_easy_work() {
+        let mut line = mk_candidate(0, "claude", "p-claude", "claude-opus-5-5", Some(10.0), None);
+        line.auto_model = true;
+        line.model = None;
+        line.model_options = vec![
+            "claude-opus-5-5".to_string(),
+            "claude-sonnet-5-5".to_string(),
+            "claude-haiku-5-5".to_string(),
+        ];
+        let easy = select_best(&base_req("帮我翻译一下 Hello World", vec![line.clone()]))
             .chosen
             .expect("a pick");
-        assert_eq!(out.model.as_deref(), Some("gpt-5.3-codex"));
+        assert_ne!(easy.model.as_deref(), Some("claude-opus-5-5"));
+        // And the hard task still earns the top model.
+        let hard = "重构这个支付模块的架构：拆分幂等、对账与退款三条链路，排查偶发的双扣 bug 并给出迁移方案";
+        let out = select_best(&base_req(hard, vec![line])).chosen.expect("a pick");
+        assert_eq!(out.model.as_deref(), Some("claude-opus-5-5"));
+    }
+
+    /// Being cheap is not a free pass: a weak cheap model still loses a hard task
+    /// to a stronger one, because the deficit penalty is not scaled by cost.
+    #[test]
+    fn a_cheap_weak_model_does_not_win_a_hard_task() {
+        let hard = "重构这个支付模块的架构：拆分幂等、对账与退款三条链路，排查偶发的双扣 bug 并给出迁移方案";
+        let cheap_weak = mk_candidate(0, "claude", "p-nano", "gpt-5-nano", Some(10.0), None);
+        let dear_strong = mk_candidate(1, "claude", "p-opus", "claude-opus-5-5", Some(10.0), None);
+        let out = select_best(&base_req(hard, vec![cheap_weak, dear_strong]))
+            .chosen
+            .expect("a pick");
+        assert_eq!(out.provider_id, "p-opus");
     }
 
     /// The official Codex catalog, as listed on a real account: every tier must
@@ -2427,14 +2584,7 @@ mod tests {
             "gpt-5.6-sol",
             "gpt-5.6-terra",
         ];
-        let mut line = mk_candidate(
-            0,
-            "codex",
-            "codex-official",
-            "gpt-6.3-astra",
-            Some(10.0),
-            None,
-        );
+        let mut line = mk_candidate(0, "codex", "codex-official", "gpt-6.3-astra", Some(10.0), None);
         line.auto_model = true;
         line.model = None;
         line.model_options = LISTED.iter().map(|s| s.to_string()).collect();
@@ -2469,14 +2619,7 @@ mod tests {
         assert_eq!(out.model.as_deref(), Some("gpt-6.3-astra"));
 
         // Same for Claude: the 4.7 / 4.8 / 5 releases sit between two table entries.
-        let mut claude = mk_candidate(
-            0,
-            "claude",
-            "claude-official",
-            "claude-opus-5-5",
-            Some(10.0),
-            None,
-        );
+        let mut claude = mk_candidate(0, "claude", "claude-official", "claude-opus-5-5", Some(10.0), None);
         claude.auto_model = true;
         claude.model = None;
         claude.model_options = [
@@ -2509,30 +2652,33 @@ mod tests {
         }
     }
 
-    fn agy_line() -> SmartCandidateInput {
-        let mut agy = mk_candidate(
-            0,
-            "agy",
-            "agy-native:agy",
-            "gemini-4-neon-high",
-            Some(10.0),
-            None,
-        );
+    /// What the agy catalog listed on 2026-12-12: Gemini 4 in three tiers, one
+    /// concrete model per rung. Google calls Carbon its "most capable reasoning
+    /// model", Neon the fast frontier tier and Hydrogen the efficient one.
+    const AGY_MODELS: [&str; 11] = [
+        "gemini-4-neon-low",
+        "gemini-4-neon-medium",
+        "gemini-4-neon-high",
+        "gemini-4-neon-xhigh",
+        "gemini-4-carbon-low",
+        "gemini-4-carbon-medium",
+        "gemini-4-carbon-high",
+        "gemini-4-hydrogen-low",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-xhigh",
+    ];
+
+    fn agy_line_with(models: &[&str]) -> SmartCandidateInput {
+        let mut agy = mk_candidate(0, "agy", "agy-native:agy", models[1], Some(10.0), None);
         agy.auto_model = true;
         agy.model = None;
-        // What the agy catalog lists: one concrete model per rung.
-        agy.model_options = [
-            "gemini-4-neon-low",
-            "gemini-4-neon-high",
-            "gemini-4-neon-xhigh",
-            "gemini-4-neon-max",
-            "gemini-4-argon-low",
-            "gemini-4-argon-high",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+        agy.model_options = models.iter().map(|s| s.to_string()).collect();
         agy
+    }
+
+    fn agy_line() -> SmartCandidateInput {
+        agy_line_with(&AGY_MODELS)
     }
 
     /// agy folds the reasoning level into the model id, so the level has to be
@@ -2540,40 +2686,59 @@ mod tests {
     /// the same and a hard task landed on whichever one was listed first.
     #[test]
     fn agy_rungs_in_the_model_id_are_scored_as_effort_levels() {
+        // One model, four rungs: every candidate stays visible in the result.
+        const NEON: [&str; 4] = [
+            "gemini-4-neon-low",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+        ];
         const HARD: &str = "重构这个支付模块的架构：拆分幂等、对账与退款三条链路，排查偶发的双扣 bug 并给出迁移方案";
-        let mut req = base_req(HARD, vec![agy_line()]);
+        let mut req = base_req(HARD, vec![agy_line_with(&NEON)]);
         req.home_cli = "agy".to_string();
         let out = select_best(&req);
-        let by_model = |model: &str| {
+        let scored = |model: &str| {
             out.alternatives
                 .iter()
                 .chain(out.chosen.iter())
                 .find(|pick| pick.model.as_deref() == Some(model))
                 .map(|pick| pick.effective_intelligence)
+                .expect("scored")
         };
         // Rungs of one model now score differently, in rung order.
-        let low = by_model("gemini-4-neon-low").expect("scored");
-        let high = by_model("gemini-4-neon-high").expect("scored");
-        let max = by_model("gemini-4-neon-max").expect("scored");
-        assert!(low < high && high < max, "{low} {high} {max}");
-        // Hard work no longer lands on the lowest rung.
+        let (low, medium, high, xhigh) = (
+            scored(NEON[0]),
+            scored(NEON[1]),
+            scored(NEON[2]),
+            scored(NEON[3]),
+        );
+        assert!(
+            low < medium && medium < high && high < xhigh,
+            "{low} {medium} {high} {xhigh}"
+        );
+        // Hard work no longer lands on the lowest rung…
         let chosen = out.chosen.expect("a pick");
-        assert_ne!(chosen.model.as_deref(), Some("gemini-4-neon-low"));
-        assert!([
-            "gemini-4-neon-high",
-            "gemini-4-neon-xhigh",
-            "gemini-4-neon-max"
-        ]
-        .contains(&chosen.model.as_deref().unwrap()));
-        // The pick still carries no separate effort: these models must be
+        assert_ne!(chosen.model.as_deref(), Some(NEON[0]));
+        // …and the pick still carries no separate effort: these models must be
         // invoked without `--effort`.
         assert_eq!(chosen.effort, None);
 
-        // Easy work stays on the cheap end instead of paying for the top rung.
+        // Easy work stays on the cheap end instead of paying for a top rung.
+        let mut req = base_req("帮我翻译一下 Hello World", vec![agy_line_with(&NEON)]);
+        req.home_cli = "agy".to_string();
+        let chosen = select_best(&req).chosen.expect("a pick");
+        assert_eq!(chosen.model.as_deref(), Some(NEON[0]));
+    }
+
+    /// On the real catalog easy work goes to the efficient tier's lowest rung.
+    /// The table used to score Argon as a budget model (79), below Hydrogen,
+    /// although Google sells it at Carbon's price as a frontier reasoning model.
+    #[test]
+    fn agy_easy_work_lands_on_the_efficient_tier() {
         let mut req = base_req("帮我翻译一下 Hello World", vec![agy_line()]);
         req.home_cli = "agy".to_string();
         let chosen = select_best(&req).chosen.expect("a pick");
-        assert_eq!(chosen.model.as_deref(), Some("gemini-4-argon-low"));
+        assert_eq!(chosen.model.as_deref(), Some("gemini-4-hydrogen-low"));
     }
 
     /// The Aux evaluator leads the decision when it is configured, so its
@@ -2589,12 +2754,25 @@ mod tests {
                 .map(|spec| spec.base_score)
                 .expect("listed")
         };
-        let (low, high, max) = (
-            score("gemini-4-neon-low"),
-            score("gemini-4-neon-high"),
-            score("gemini-4-neon-max"),
-        );
-        assert!(low < high && high < max, "{low} {high} {max}");
+        for [low, medium, high, xhigh] in [
+            [
+                "gemini-4-neon-low",
+                "gemini-4-neon-medium",
+                "gemini-4-neon-high",
+                "gemini-4-neon-xhigh",
+            ],
+            [
+                "gemini-4-hydrogen-low",
+                "gemini-4-hydrogen-medium",
+                "gemini-4-hydrogen-high",
+                "gemini-4-hydrogen-xhigh",
+            ],
+        ] {
+            let (a, b, c, d) = (score(low), score(medium), score(high), score(xhigh));
+            assert!(a < b && b < c && c < d, "{a} {b} {c} {d}");
+        }
+        // Carbon takes no xhigh rung; the three tiers score apart as well.
+        assert!(score("gemini-4-carbon-low") < score("gemini-4-carbon-high"));
         // No separate effort to choose from for these models.
         assert!(models.iter().all(|spec| spec.efforts.is_empty()));
     }
@@ -3005,9 +3183,14 @@ mod tests {
         assert!(aux_user_prompt.contains("当前线路运行/异常参考"));
         assert!(aux_user_prompt.contains("智谱 GLM"));
 
-        // 3. 绝不永久判死刑：即便只有智谱在冷却，全池无其他线路时仍可选中兜底；冷却过后恢复优先
+        // 3. 冷却期内即使全池只剩智谱也不选它：硬排除优先于「有线路总比没有好」的兜底；
+        //    冷却过后（半开探测期）恢复可选（绝不永久判死刑）。
         let only_zhipu = select_best(&base_req("帮我写一个工具函数", vec![c_zhipu.clone()]));
-        assert_eq!(only_zhipu.chosen.as_ref().unwrap().provider_id, "zhipu");
+        assert!(only_zhipu.chosen.is_none());
+        assert!(only_zhipu
+            .skipped
+            .iter()
+            .any(|s| s.provider_id == "zhipu" && s.reason == "route_blocked"));
 
         c_zhipu.route_health = Some(ledger.evaluate_route(
             "claude",
@@ -3017,6 +3200,224 @@ mod tests {
         ));
         let recovered = select_best(&base_req("帮我写一个工具函数", vec![c_zhipu, c_backup]));
         assert_eq!(recovered.chosen.as_ref().unwrap().provider_id, "zhipu");
+    }
+
+    fn hard_blocked_candidate(
+        index: usize,
+        cli: &str,
+        id: &str,
+        model: &str,
+    ) -> SmartCandidateInput {
+        let mut c = mk_candidate(index, cli, id, model, Some(10.0), None);
+        c.route_health = Some(RouteHealthSignal {
+            state: "cooling_down".to_string(),
+            hard_blocked: true,
+            block_reason: Some("model unsupported".to_string()),
+            penalty: 20.0,
+            ..Default::default()
+        });
+        c
+    }
+
+    /// A hard-blocked line is skipped outright, never merely down-weighted.
+    #[test]
+    fn hard_blocked_route_is_excluded_and_the_healthy_line_is_chosen() {
+        let blocked = hard_blocked_candidate(0, "claude", "blocked", "claude-sonnet-4-6");
+        let healthy = mk_candidate(
+            1,
+            "claude",
+            "healthy",
+            "claude-sonnet-4-6",
+            Some(10.0),
+            None,
+        );
+        let picked = select_best(&base_req(
+            "帮我写一个 Rust HTTP 客户端工具函数",
+            vec![blocked, healthy],
+        ));
+        assert_eq!(
+            picked.chosen.as_ref().expect("a pick").provider_id,
+            "healthy"
+        );
+        assert!(picked
+            .skipped
+            .iter()
+            .any(|s| s.provider_id == "blocked" && s.reason == "route_blocked"));
+    }
+
+    /// No healthy alternative means no pick: the pool must surface exhaustion
+    /// instead of quietly falling back to the blocked line.
+    #[test]
+    fn a_sole_hard_blocked_route_yields_no_choice() {
+        let blocked = hard_blocked_candidate(0, "claude", "only", "claude-sonnet-4-6");
+        let picked = select_best(&base_req(
+            "帮我写一个 Rust HTTP 客户端工具函数",
+            vec![blocked],
+        ));
+        assert!(picked.chosen.is_none());
+        assert!(picked
+            .skipped
+            .iter()
+            .any(|s| s.provider_id == "only" && s.reason == "route_blocked"));
+    }
+
+    /// A short cooldown that is not a hard block keeps the old soft-penalty
+    /// behaviour: still selectable when it is all the pool has.
+    #[test]
+    fn soft_cooling_route_is_still_selectable() {
+        let mut cooling = mk_candidate(
+            0,
+            "claude",
+            "cooling",
+            "claude-sonnet-4-6",
+            Some(10.0),
+            None,
+        );
+        cooling.route_health = Some(RouteHealthSignal {
+            state: "cooling_down".to_string(),
+            penalty: 20.0,
+            ..Default::default()
+        });
+        let picked = select_best(&base_req("帮我写一个工具函数", vec![cooling]));
+        assert_eq!(
+            picked.chosen.as_ref().expect("a pick").provider_id,
+            "cooling"
+        );
+        assert!(picked.skipped.is_empty());
+    }
+
+    /// The Aux candidate table must not advertise a line the pool rejects.
+    #[test]
+    fn aux_candidate_specs_omit_hard_blocked_routes() {
+        let blocked = hard_blocked_candidate(0, "claude", "blocked", "claude-sonnet-4-6");
+        let healthy = mk_candidate(
+            1,
+            "claude",
+            "healthy",
+            "claude-sonnet-4-6",
+            Some(10.0),
+            None,
+        );
+        let specs =
+            build_aux_candidate_specs(&[blocked, healthy], 1_700_000_000_000.0, 300_000.0, true);
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].provider_id, "healthy");
+    }
+
+    /// An Aux verdict naming an excluded line cannot match any scored entry, so
+    /// selection falls back to the local best instead of the blocked route.
+    #[test]
+    fn aux_verdict_on_hard_blocked_route_falls_back_to_rule_pick() {
+        let blocked = hard_blocked_candidate(0, "claude", "blocked", "claude-sonnet-4-6");
+        let healthy = mk_candidate(
+            1,
+            "claude",
+            "healthy",
+            "claude-sonnet-4-6",
+            Some(10.0),
+            None,
+        );
+        let mut req = base_req(
+            "帮我写一个 Rust HTTP 客户端工具函数",
+            vec![blocked, healthy],
+        );
+        req.task.external_verdict = Some(ExternalVerdict {
+            ok: true,
+            source: Some("aux".to_string()),
+            selected_candidate_index: Some(0),
+            selected_provider_id: Some("blocked".to_string()),
+            selected_cli: Some("claude".to_string()),
+            ..Default::default()
+        });
+        let picked = select_best(&req);
+        assert_eq!(
+            picked.chosen.as_ref().expect("a pick").provider_id,
+            "healthy"
+        );
+    }
+
+    fn auto_line_with(index: usize, id: &str, models: &[&str]) -> SmartCandidateInput {
+        let mut c = mk_candidate(index, "claude", id, models[0], Some(10.0), None);
+        c.auto_model = true;
+        c.model = None;
+        c.model_options = models.iter().map(|s| s.to_string()).collect();
+        c
+    }
+
+    /// A model-level block removes only that model; the line's other models stay
+    /// pickable. Matching is trimmed and case-insensitive.
+    #[test]
+    fn blocked_model_is_skipped_but_the_rest_of_the_line_stays_usable() {
+        let mut line = auto_line_with(0, "volcano", &["claude-opus-5-5", "claude-sonnet-5-5"]);
+        line.blocked_models = vec![" CLAUDE-OPUS-5-5 ".to_string()];
+        let hard = "重构这个支付模块的架构：拆分幂等、对账与退款三条链路，排查偶发的双扣 bug 并给出迁移方案";
+        let picked = select_best(&base_req(hard, vec![line]));
+        let chosen = picked.chosen.expect("a pick");
+        assert_eq!(chosen.model.as_deref(), Some("claude-sonnet-5-5"));
+        assert!(!picked
+            .skipped
+            .iter()
+            .any(|s| s.provider_id == "volcano" && s.reason == "route_blocked"));
+    }
+
+    /// When every model of a line is blocked, the line is excluded as a whole —
+    /// for auto-expanded lines and for a fixed single-model line alike.
+    #[test]
+    fn a_line_with_every_model_blocked_is_skipped_as_route_blocked() {
+        let mut auto = auto_line_with(0, "volcano", &["claude-opus-5-5", "claude-sonnet-5-5"]);
+        auto.blocked_models = vec![
+            "claude-opus-5-5".to_string(),
+            "claude-sonnet-5-5".to_string(),
+        ];
+        let picked = select_best(&base_req("帮我写一个工具函数", vec![auto]));
+        assert!(picked.chosen.is_none());
+        assert!(picked
+            .skipped
+            .iter()
+            .any(|s| s.provider_id == "volcano" && s.reason == "route_blocked"));
+
+        let mut fixed = mk_candidate(1, "claude", "fixed", "claude-sonnet-4-6", Some(10.0), None);
+        fixed.blocked_models = vec!["claude-sonnet-4-6".to_string()];
+        let picked = select_best(&base_req("帮我写一个工具函数", vec![fixed]));
+        assert!(picked.chosen.is_none());
+        assert!(picked
+            .skipped
+            .iter()
+            .any(|s| s.provider_id == "fixed" && s.reason == "route_blocked"));
+    }
+
+    /// Older payloads without `blockedModels` still parse (absent = empty).
+    #[test]
+    fn legacy_json_without_blocked_models_parses() {
+        let parsed: SmartSelectRequest = crate::json_lenient::from_str(
+            r#"{
+                "homeCli": "claude",
+                "nowMs": 1700000000000.0,
+                "task": {},
+                "candidates": [{
+                    "index": 0,
+                    "cli": "claude",
+                    "providerId": "legacy",
+                    "model": "claude-sonnet-4-6"
+                }]
+            }"#,
+        )
+        .expect("legacy json parses");
+        assert!(parsed.candidates[0].blocked_models.is_empty());
+        let picked = select_best(&parsed);
+        assert_eq!(picked.chosen.expect("a pick").provider_id, "legacy");
+    }
+
+    /// The Aux table drops a blocked model but keeps the line's other models.
+    #[test]
+    fn aux_candidate_specs_omit_blocked_models_but_keep_the_line() {
+        let mut line = auto_line_with(0, "volcano", &["claude-opus-5-5", "claude-sonnet-5-5"]);
+        line.blocked_models = vec!["claude-opus-5-5".to_string()];
+        let specs = build_aux_candidate_specs(&[line], 1_700_000_000_000.0, 300_000.0, true);
+        assert_eq!(specs.len(), 1);
+        let models: Vec<&str> = specs[0].models.iter().map(|m| m.model.as_str()).collect();
+        assert!(models.contains(&"claude-sonnet-5-5"));
+        assert!(!models.contains(&"claude-opus-5-5"));
     }
 
     #[test]

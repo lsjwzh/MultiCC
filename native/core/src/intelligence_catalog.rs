@@ -43,14 +43,6 @@ pub struct ModelAlias {
 pub struct ModelProfile {
     #[serde(default)]
     pub family: String,
-    /// Models that are the *same tier* and differ only by generation, e.g.
-    /// `claude-opus-5-5` and `claude-opus-4-6` both carry `claude-opus`.
-    /// Within one group the newest generation (highest `baseScore`) is the
-    /// default pick; older ones stay selectable as a fallback. Leave unset
-    /// when members would be different tiers (`gpt-5.4-pro` vs `gpt-5.4`) —
-    /// grouping those would wrongly retire a whole tier.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub tier_group: String,
     pub base_score: f64,
     #[serde(default)]
     pub domains: BTreeMap<String, f64>,
@@ -101,6 +93,8 @@ pub struct ResolvedModel {
 struct CompiledCatalog {
     catalog: Arc<IntelligenceCatalog>,
     compiled_aliases: Vec<(Regex, String)>,
+    /// `loose_key` of every model id, longest first, for `resolve_loose`.
+    loose_index: Vec<(String, String)>,
     source: &'static str,
 }
 
@@ -185,9 +179,17 @@ fn compile(
             Regex::new(&format!("(?i){}", alias.pattern)).map_err(|_| "智能水平表别名正则无效")?;
         compiled_aliases.push((regex, alias.target.clone()));
     }
+    let mut loose_index: Vec<(String, String)> = catalog
+        .models
+        .keys()
+        .map(|id| (loose_key(id), id.clone()))
+        .filter(|(key, _)| !key.is_empty())
+        .collect();
+    loose_index.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
     Ok(CompiledCatalog {
         catalog: Arc::new(catalog),
         compiled_aliases,
+        loose_index,
         source,
     })
 }
@@ -366,6 +368,102 @@ pub fn normalize_model_id(raw: &str) -> String {
     s
 }
 
+/// Words relays and clouds put in front of or behind a model name without
+/// changing which model it is: Bedrock's `anthropic.` / `us.anthropic.`, a
+/// trailing `-v1:0`, `-official`, `-latest`, `:free`.
+const RELAY_PREFIXES: [&str; 5] = [
+    "us.anthropic.",
+    "eu.anthropic.",
+    "global.anthropic.",
+    "anthropic.",
+    "models/",
+];
+const RELAY_SUFFIXES: [&str; 6] = [
+    "-v1:0",
+    "-v2:0",
+    "-official",
+    "-latest",
+    ":free",
+    ":thinking",
+];
+
+/// A spelling-insensitive key: letters and digits only, so `claude-opus-4.6`,
+/// `Claude_Opus_4-6` and `claude-opus-46` all read the same. Relays rewrite the
+/// dots of a version number as dashes (`gpt-6-1-sol`, `kimi-k3-1-pro`) and vary
+/// the case (`DeepSeek-V4-Flash`), and a handwritten alias list never ends.
+fn loose_key(raw: &str) -> String {
+    // Not `normalize_model_id`: it also strips a trailing `-max` / `-high` as an
+    // agy reasoning rung, and `qwen3.8-max` is a model name, not a rung.
+    let mut s = raw.trim().to_ascii_lowercase();
+    if let Some(bracket) = s.rfind('[') {
+        if s.ends_with(']') {
+            s.truncate(bracket);
+        }
+    }
+    if let Some((_, tail)) = s.rsplit_once('/') {
+        if !tail.is_empty() {
+            s = tail.to_string();
+        }
+    }
+    for sep in ['-', '@'] {
+        if let Some((head, tail)) = s.rsplit_once(sep) {
+            if tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_digit()) && !head.is_empty() {
+                s = head.to_string();
+                break;
+            }
+        }
+    }
+    loop {
+        let before = s.len();
+        for prefix in RELAY_PREFIXES {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest.to_string();
+            }
+        }
+        for suffix in RELAY_SUFFIXES {
+            if let Some(rest) = s.strip_suffix(suffix) {
+                s = rest.to_string();
+            }
+        }
+        if s.len() == before {
+            break;
+        }
+    }
+    s.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
+}
+
+/// The catalog model a relay's spelling points at, by `loose_key`.
+///
+/// `whole_only` asks for the whole key to match. Without it the longest model
+/// key the name starts with also counts when what follows is a variant tail
+/// (`-preview`, `-fast`, `-thinking`...). A digit right after the match means a
+/// different version (`glm5` must not claim `glm51`), so that never matches.
+fn resolve_loose<'a>(
+    raw: &str,
+    active: &'a CompiledCatalog,
+    whole_only: bool,
+) -> Option<(&'a String, &'a ModelProfile)> {
+    let wanted = loose_key(raw);
+    if wanted.is_empty() {
+        return None;
+    }
+    // `loose_index` is longest first, so the first hit is the longest model key.
+    for (candidate, id) in &active.loose_index {
+        if !wanted.starts_with(candidate.as_str()) {
+            continue;
+        }
+        let tail = &wanted.as_bytes()[candidate.len()..];
+        if whole_only && !tail.is_empty() {
+            continue;
+        }
+        if tail.first().is_some_and(u8::is_ascii_digit) {
+            continue;
+        }
+        return active.catalog.models.get_key_value(id);
+    }
+    None
+}
+
 /// 解析模型智能画像（本地覆盖 → 精确匹配 → 归一化匹配 → 别名正则 → 家族前缀 → 默认兜底）。
 pub fn resolve_model(model_id: &str) -> ResolvedModel {
     let trimmed = model_id.trim().to_ascii_lowercase();
@@ -410,6 +508,18 @@ pub fn resolve_model(model_id: &str) -> ResolvedModel {
                 profile: profile.clone(),
             };
         }
+        // 3b. Same model, different spelling: case, dots vs dashes, a vendor or
+        // cloud prefix, and a variant tail (`-fast`, `-preview`, `-1017`). It
+        // starts from a whole model key and takes the longest one, so it is more
+        // specific than the family patterns among the aliases (`^deepseek-v4`,
+        // `^grok-4`), which would otherwise claim a newer model first.
+        if let Some((key, profile)) = resolve_loose(&trimmed, &active, false) {
+            return ResolvedModel {
+                matched_key: Some(key.clone()),
+                match_kind: "loose",
+                profile: profile.clone(),
+            };
+        }
         // 4. 别名正则匹配（同时试原始串与去 vendor 前缀后的归一化串）
         for (regex, target) in &active.compiled_aliases {
             if regex.is_match(&trimmed) || regex.is_match(&normalized) {
@@ -450,7 +560,6 @@ pub fn resolve_model(model_id: &str) -> ResolvedModel {
         match_kind: "unknown",
         profile: ModelProfile {
             family: String::new(),
-            tier_group: String::new(),
             base_score: active.catalog.defaults.unknown_model_score,
             domains: BTreeMap::new(),
             effort_delta: BTreeMap::new(),
@@ -501,28 +610,116 @@ pub fn effort_cost_multiplier(model_id: &str, effort: Option<&str>) -> f64 {
         .unwrap_or(1.0)
 }
 
+/// Models that are the *same tier* and differ only by generation, e.g.
+/// `claude-opus-5-5` and `claude-opus-4-6` both belong to `claude-opus`.
+///
+/// This is code, not a field of `model_intelligence.json`, on purpose. That
+/// file is also served from GitHub to every installed build, and those builds
+/// parse it strictly: one unknown field and they refuse the whole update (a
+/// `tierGroup` field published on 2026-12-12 did exactly that). A generation
+/// added to the table has to be added here as well; until then it is ranked by
+/// score alone, which never retires anything.
+///
+/// Within a group the member with the highest `baseScore` is the newest
+/// generation and the others are its fallback. Only group models of one tier
+/// (the vendor's own wording decides: "previous generation", "most capable
+/// reasoning model", same list price): `gpt-5.4-pro` and `gpt-5.4` together
+/// would retire a whole tier.
+const TIER_GROUPS: [(&str, &[&str]); 19] = [
+    (
+        "claude-opus",
+        &[
+            "claude-opus-5-5",
+            "claude-opus-5",
+            "claude-opus-4-8",
+            "claude-opus-4-7",
+            "claude-opus-4-6",
+            "claude-opus-4-5",
+        ],
+    ),
+    (
+        "claude-fable",
+        &["claude-fable-5-2", "claude-fable-5-1", "claude-fable-5"],
+    ),
+    (
+        "claude-mythos",
+        &["claude-mythos-5-2", "claude-mythos-5-1", "claude-mythos-5"],
+    ),
+    (
+        "claude-sonnet",
+        &[
+            "claude-sonnet-5-5",
+            "claude-sonnet-5",
+            "claude-sonnet-4-6",
+            "claude-sonnet-4-5",
+        ],
+    ),
+    ("claude-haiku", &["claude-haiku-5-5", "claude-haiku-4-5"]),
+    (
+        "gpt-astra",
+        &[
+            "gpt-6.3-astra",
+            "gpt-6.2-astra",
+            "gpt-6-astra",
+            "gpt-5.5-pro",
+            "gpt-5.4-pro",
+            "gpt-5.2-pro",
+        ],
+    ),
+    (
+        "gpt-sol",
+        &[
+            "gpt-6.2-sol",
+            "gpt-6.1-sol",
+            "gpt-6-sol",
+            "gpt-5.6-sol",
+            "gpt-5.5",
+            "gpt-5.4",
+            "gpt-5.2",
+            "gpt-5.1",
+        ],
+    ),
+    ("gpt-terra", &["gpt-6.1-terra", "gpt-5.6-terra"]),
+    ("gpt-luna", &["gpt-6-luna", "gpt-5.6-luna"]),
+    ("gpt-codex", &["gpt-5.3-codex", "gpt-5.2-codex"]),
+    ("gpt-nano", &["gpt-5.4-nano", "gpt-5-nano"]),
+    (
+        "glm",
+        &["glm-5.4", "glm-5.3", "glm-5.2", "glm-5.1", "glm-5"],
+    ),
+    ("kimi", &["kimi-k3.1-pro", "kimi-k3"]),
+    ("deepseek", &["deepseek-flash", "deepseek-v4-pro"]),
+    ("qwen-max", &["qwen4-max", "qwen3.8-max", "qwen3.7-max"]),
+    ("minimax", &["minimax-m4", "minimax-m3"]),
+    ("grok", &["grok-4.7", "grok-4.6", "grok-4", "grok-4.5"]),
+    ("gemini-4-carbon", &["gemini-4-carbon", "gemini-4-argon"]),
+    ("gemini-flash", &["gemini-3.8-flash", "gemini-3.6-flash"]),
+];
+
+fn tier_group_of(model_key: &str) -> Option<(&'static str, &'static [&'static str])> {
+    TIER_GROUPS
+        .iter()
+        .find(|(_, members)| members.contains(&model_key))
+        .map(|(group, members)| (*group, *members))
+}
+
 /// `(tier group, is the newest generation in it)` for a model, or `None` when
-/// the model carries no tier group (then nothing is superseded).
+/// the model belongs to no tier group (then nothing is superseded).
 ///
 /// "Newest" is the highest `baseScore` in the group, so a table that scores a
 /// new generation at or above the one it replaces needs no extra bookkeeping.
 pub fn tier_standing(model_id: &str) -> Option<(String, bool)> {
-    let resolved = resolve_model(model_id);
-    let group = resolved.profile.tier_group.trim().to_ascii_lowercase();
-    if group.is_empty() {
-        return None;
-    }
     let active = ACTIVE.read().unwrap().clone();
-    let best = active
-        .catalog
-        .models
-        .values()
-        .filter(|profile| profile.tier_group.trim().eq_ignore_ascii_case(&group))
+    let resolved = resolve_model(model_id);
+    let (group, members) = tier_group_of(resolved.matched_key.as_deref()?)?;
+    let best = members
+        .iter()
+        .filter_map(|id| active.catalog.models.get(*id))
         .map(|profile| profile.base_score)
         .fold(f64::NEG_INFINITY, f64::max);
     // Ties count as newest: a group whose members score identically has no
     // older generation to retire.
-    Some((group, resolved.profile.base_score >= best))
+    Some((group.to_string(), resolved.profile.base_score >= best))
 }
 
 /// The reasoning level a model id carries in its own name, when the id is just
@@ -584,8 +781,14 @@ mod tests {
         assert_eq!(agy_tier.match_kind, "normalized");
         assert_eq!(agy_tier.matched_key.as_deref(), Some("gemini-4-neon"));
 
+        // Which layer finds it (spelling match or alias) is an implementation
+        // detail; what the name resolves to is the contract.
         let alias = resolve_model("gpt-5.4-codex-preview");
-        assert_eq!(alias.match_kind, "alias");
+        assert!(
+            ["alias", "loose"].contains(&alias.match_kind),
+            "{}",
+            alias.match_kind
+        );
         assert_eq!(alias.matched_key.as_deref(), Some("gpt-5.4"));
 
         let unknown = resolve_model("custom-private-llm-v9");
@@ -625,61 +828,24 @@ mod tests {
         // Unknown models and tiers that are not generations carry no group.
         assert!(tier_standing("some-unknown-model").is_none());
 
-        // OpenAI names its tiers astra / sol / terra / luna; each has several
-        // generations and only the newest one is "current".
-        for (tier, newest, older) in [
-            (
-                "gpt-astra",
-                "gpt-6.3-astra",
-                vec!["gpt-6.2-astra", "gpt-6-astra", "gpt-5.5-pro", "gpt-5.4-pro"],
-            ),
-            (
-                "gpt-sol",
-                "gpt-6.2-sol",
-                vec![
-                    "gpt-6.1-sol",
-                    "gpt-6-sol",
-                    "gpt-5.6-sol",
-                    "gpt-5.5",
-                    "gpt-5.4",
-                ],
-            ),
-            ("gpt-terra", "gpt-6.1-terra", vec!["gpt-5.6-terra"]),
-            ("gpt-luna", "gpt-6-luna", vec!["gpt-5.6-luna"]),
-            (
-                "claude-opus",
-                "claude-opus-5-5",
-                vec![
-                    "claude-opus-5",
-                    "claude-opus-4-8",
-                    "claude-opus-4-7",
-                    "claude-opus-4-6",
-                ],
-            ),
-            (
-                "claude-sonnet",
-                "claude-sonnet-5-5",
-                vec!["claude-sonnet-5", "claude-sonnet-4-6"],
-            ),
-            (
-                "claude-fable",
-                "claude-fable-5-2",
-                vec!["claude-fable-5-1", "claude-fable-5"],
-            ),
-            (
-                "claude-mythos",
-                "claude-mythos-5-2",
-                vec!["claude-mythos-5-1", "claude-mythos-5"],
-            ),
-            ("grok", "grok-4.7", vec!["grok-4.6", "grok-4"]),
-            ("minimax", "minimax-m4", vec!["minimax-m3"]),
-        ] {
+        // Members are listed from the highest score down: the first one is the
+        // newest generation and every other member is its fallback. A score
+        // that does not decrease would leave two "newest" models in a group.
+        for (tier, members) in TIER_GROUPS {
+            let scores: Vec<f64> = members
+                .iter()
+                .map(|id| resolve_model(id).profile.base_score)
+                .collect();
+            for pair in scores.windows(2) {
+                assert!(pair[0] > pair[1], "{tier}: {scores:?}");
+            }
             assert_eq!(
-                tier_standing(newest),
+                tier_standing(members[0]),
                 Some((tier.to_string(), true)),
-                "{newest}"
+                "{}",
+                members[0]
             );
-            for id in older {
+            for id in &members[1..] {
                 assert_eq!(tier_standing(id), Some((tier.to_string(), false)), "{id}");
             }
         }
@@ -716,6 +882,21 @@ mod tests {
             ("MiniMax-M4", "minimax-m4"),
             ("minimax/MiniMax-M4", "minimax-m4"),
             ("x-ai/grok-4.7", "grok-4.7"),
+            // Added from the vendors' sites on 2026-12-12. A narrower alias has
+            // to win over the broader one next to it: `^gpt-5\.4` used to score
+            // gpt-5.4-nano as the flagship, `^glm-5\.3` scored the Flash as 5.3.
+            ("gpt-5.4-nano", "gpt-5.4-nano"),
+            ("gpt-5.2", "gpt-5.2"),
+            ("gpt-5.2-pro", "gpt-5.2-pro"),
+            ("glm-5.3-flashx", "glm-5.3-flash"),
+            ("deepseek-v4-flash-vision-exp", "deepseek-flash"),
+            ("grok-4.20-0309-reasoning", "grok-4.20"),
+            ("MiniMax-M3.1-Flash", "minimax-m3.1-flash"),
+            ("qwen3.8-max-0902", "qwen3.8-max"),
+            // Antigravity's orchestrators are built on these Gemini 4 models.
+            ("gemini-pro-orchestrator", "gemini-4-carbon"),
+            ("gemini-pro-orchestrator-neon", "gemini-4-neon"),
+            ("gemini-pro-orchestrator-argon", "gemini-4-argon"),
         ] {
             assert_eq!(
                 resolve_model(raw).matched_key.as_deref(),
@@ -723,10 +904,15 @@ mod tests {
                 "{raw}"
             );
         }
-        // The cheaper Grok line is a tier of its own: it must not be retired as an
-        // "older generation" of the frontier one.
-        assert!(tier_standing("grok-4.5").is_none());
+        // The cheaper Grok line (4.3 and 4.20 cost a quarter of the flagship)
+        // is a tier of its own: it must not be retired as an "older generation"
+        // of the frontier one. 4.5 is "the previous generation" of it.
         assert!(tier_standing("grok-4.3").is_none());
+        assert!(tier_standing("grok-4.20").is_none());
+        assert_eq!(
+            tier_standing("grok-4.5").map(|(group, _)| group),
+            Some("grok".to_string())
+        );
     }
 
     #[test]
@@ -769,6 +955,155 @@ mod tests {
         }
     }
 
+    /// Relays rename models: case, dots written as dashes, a vendor or cloud
+    /// prefix, a variant tail. Each of these names used to score as another
+    /// model (a broad `^deepseek-v4` / `^grok-4` alias claimed it first) or as
+    /// unknown (66). Names are the ones seen in a real provider list, plus the
+    /// spellings of the same models on Bedrock and OpenRouter.
+    #[test]
+    fn relay_spellings_resolve_to_the_model_they_name() {
+        for (raw, expected) in [
+            // The DeepSeek release that supersedes V4-Pro, however it is spelled.
+            ("deepseek-v4.1-flash", "deepseek-flash"),
+            ("DeepSeek-V4.1-Flash", "deepseek-flash"),
+            ("deepseek-v4-1-flash", "deepseek-flash"),
+            ("DeepSeek-V4.1-Flash-1017", "deepseek-flash"),
+            ("deepseek-v4-flash", "deepseek-flash"),
+            ("DeepSeek-V4-pro", "deepseek-v4-pro"),
+            ("deepseek-ai/DeepSeek-V4-Pro", "deepseek-v4-pro"),
+            // A variant of a new model must not be scored as its older sibling.
+            ("grok-4.7-fast", "grok-4.7"),
+            ("grok-4.7-reasoning", "grok-4.7"),
+            ("grok-4-7", "grok-4.7"),
+            ("kimi-k3-1-pro", "kimi-k3.1-pro"),
+            ("kimi-k3.1-pro-highspeed", "kimi-k3.1-pro"),
+            ("glm-5-2", "glm-5.2"),
+            ("glm-5.4-air", "glm-5.4"),
+            ("glm-5.3-flashx", "glm-5.3-flash"),
+            ("Qwen/Qwen3.8-Max", "qwen3.8-max"),
+            ("qwen3-8-max", "qwen3.8-max"),
+            ("qwen3.8-max-preview", "qwen3.8-max"),
+            ("alibaba/qwen4-max", "qwen4-max"),
+            ("qwen4-max-latest", "qwen4-max"),
+            ("MiniMaxAI/MiniMax-M4", "minimax-m4"),
+            ("gpt-6.1-sol-official", "gpt-6.1-sol"),
+            ("gpt-6.1-sol:free", "gpt-6.1-sol"),
+            ("gpt-6.2-astra-ultrafast", "gpt-6.2-astra"),
+            ("gpt-5.3-codex-official", "gpt-5.3-codex"),
+            // Bedrock and OpenRouter spell the same Claude models differently.
+            ("us.anthropic.claude-opus-5-5-v1:0", "claude-opus-5-5"),
+            ("anthropic.claude-sonnet-5-5", "claude-sonnet-5-5"),
+            ("anthropic/claude-opus-5.5", "claude-opus-5-5"),
+            ("claude-opus-5-5-thinking", "claude-opus-5-5"),
+            ("gemini-4-carbon-preview", "gemini-4-carbon"),
+            ("models/gemini-4-hydrogen", "gemini-4-hydrogen"),
+        ] {
+            assert_eq!(
+                resolve_model(raw).matched_key.as_deref(),
+                Some(expected),
+                "{raw}"
+            );
+        }
+        // A digit right after a model key means another release, so the spelling
+        // match never folds it onto the shorter model (`glm-5` / `glm-5.3`,
+        // `grok-4` / `grok-4.7` all nest like this). The longest key wins, and
+        // a relay that drops the dot (`glm-51`) still finds the real model.
+        for (raw, expected) in [
+            ("glm-5.3-air", "glm-5.3"),
+            ("glm-51", "glm-5.1"),
+            ("kimi-k31-pro", "kimi-k3.1-pro"),
+            ("grok-420", "grok-4.20"),
+            ("claude-opus-55", "claude-opus-5-5"),
+        ] {
+            assert_eq!(
+                resolve_model(raw).matched_key.as_deref(),
+                Some(expected),
+                "{raw}"
+            );
+        }
+        for raw in ["glm-5.9", "qwen4-max2", "minimax-m39"] {
+            assert_ne!(resolve_model(raw).match_kind, "loose", "{raw}");
+        }
+        // Names a provider invents for itself stay unknown rather than guessed.
+        for raw in ["ark-code-latest", "kimi-for-coding", "k3", "my-private-llm"] {
+            assert_eq!(resolve_model(raw).match_kind, "unknown", "{raw}");
+        }
+    }
+
+    /// DeepSeek's own announcement: V4.1-Flash is "ahead of V4-Pro on
+    /// performance, cost, speed & total runtime", and V4-Pro is being phased
+    /// out. It has to win in every domain, not tie on the headline number.
+    #[test]
+    fn deepseek_flash_outranks_the_older_v4_pro_everywhere() {
+        let flash = resolve_model("DeepSeek-V4.1-Flash").profile;
+        let pro = resolve_model("DeepSeek-V4-pro").profile;
+        assert!(flash.base_score > pro.base_score);
+        for (domain, flash_score) in &flash.domains {
+            assert!(*flash_score > pro.domains[domain], "{domain}");
+        }
+        assert!(flash.relative_cost < pro.relative_cost);
+        assert_eq!(
+            tier_standing("deepseek-flash"),
+            Some(("deepseek".to_string(), true))
+        );
+        assert_eq!(
+            tier_standing("DeepSeek-V4-pro"),
+            Some(("deepseek".to_string(), false))
+        );
+    }
+
+    /// The models Antigravity offered on 2026-12-12, rungs included. An unknown
+    /// one scores as a mid-tier generic and loses to whatever older model the
+    /// line also lists.
+    #[test]
+    fn every_model_antigravity_lists_is_known_to_the_catalog() {
+        for slug in [
+            "claude-opus-5-5-high",
+            "claude-sonnet-5-5-low",
+            "gemini-4-carbon-medium",
+            "gemini-4-hydrogen-xhigh",
+            "gemini-4-neon-high",
+            "gemini-pro-orchestrator",
+            "gemini-pro-orchestrator-neon",
+            "gemini-pro-orchestrator-argon",
+        ] {
+            assert_ne!(resolve_model(slug).match_kind, "unknown", "{slug}");
+        }
+    }
+
+    /// Facts the vendor pages state and the router turns into hard penalties: a
+    /// model without `vision` loses 40 points on a vision task, one whose
+    /// `contextWindow` is too small 35 on a long prompt. The table used to say
+    /// GLM-5.3 sees images (docs.z.ai: "text-only inputs") and that GPT-5.4,
+    /// GLM-5.3 and Kimi K3 stop at 256K-400K tokens.
+    #[test]
+    fn official_input_limits_reach_the_router() {
+        for (id, vision) in [
+            ("glm-5.3", false),
+            ("qwen3.7-max", false),
+            ("deepseek-flash", true),
+            ("glm-5.4", true),
+        ] {
+            assert_eq!(supports_capability(id, "vision"), Some(vision), "{id}");
+        }
+        for (id, window) in [
+            ("gpt-5.4", 1_050_000),
+            ("gpt-5.4-pro", 1_050_000),
+            ("claude-haiku-5-5", 1_000_000),
+            ("glm-5.3", 1_000_000),
+            ("qwen3.7-max", 1_000_000),
+            ("kimi-k3", 1_048_576),
+            ("deepseek-flash", 1_000_000),
+            ("gemini-4-carbon", 1_048_576),
+        ] {
+            assert_eq!(
+                resolve_model(id).profile.context_window,
+                Some(window),
+                "{id}"
+            );
+        }
+    }
+
     #[test]
     fn effort_adjusts_effective_score_and_cost_multiplier() {
         let low = effective_score("claude-opus-4-6", Some("low"), Some("coding"));
@@ -789,6 +1124,65 @@ mod tests {
         assert!(parse(br#"{"schemaVersion":1,"revision":2,"updatedAt":"2026-12-02","defaults":{"unknownModelScore":60},"aliases":[{"pattern":"^x","target":"missing"}],"models":{"a":{"baseScore":80}}}"#).is_err());
     }
 
+    /// The bundled file is what GitHub serves to every installed build, and
+    /// released builds parse it strictly. `ModelProfile` here is only as strict
+    /// as the fields it declares, so a field added to both in one change
+    /// compiles and tests green while every released build refuses the update.
+    #[test]
+    fn bundled_table_only_uses_the_fields_released_builds_can_parse() {
+        const ROOT: &[&str] = &[
+            "schemaVersion",
+            "revision",
+            "updatedAt",
+            "defaults",
+            "aliases",
+            "models",
+        ];
+        const DEFAULTS: &[&str] = &["unknownModelScore", "effortDelta", "effortCostMultiplier"];
+        const ALIAS: &[&str] = &["pattern", "target"];
+        const PROFILE: &[&str] = &[
+            "family",
+            "baseScore",
+            "domains",
+            "effortDelta",
+            "effortCostMultiplier",
+            "contextWindow",
+            "capabilities",
+            "relativeCost",
+        ];
+        let raw: serde_json::Value =
+            serde_json::from_slice(include_bytes!("model_intelligence.json")).unwrap();
+        let unknown = |value: &serde_json::Value, allowed: &[&str]| -> Vec<String> {
+            value
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(key, _)| key)
+                .filter(|key| !allowed.contains(&key.as_str()))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(unknown(&raw, ROOT), Vec::<String>::new(), "root");
+        assert_eq!(unknown(&raw["defaults"], DEFAULTS), Vec::<String>::new());
+        for alias in raw["aliases"].as_array().into_iter().flatten() {
+            assert_eq!(unknown(alias, ALIAS), Vec::<String>::new(), "{alias}");
+        }
+        for (id, profile) in raw["models"].as_object().into_iter().flatten() {
+            assert_eq!(unknown(profile, PROFILE), Vec::<String>::new(), "{id}");
+        }
+    }
+
+    /// A misspelled member would silently take its whole group out of service.
+    #[test]
+    fn every_tier_group_member_is_a_model_in_the_bundled_table() {
+        let snap = snapshot();
+        for (group, members) in TIER_GROUPS {
+            for id in members {
+                assert!(snap.models.contains_key(*id), "{group}: {id}");
+            }
+        }
+    }
+
     #[test]
     fn overrides_take_precedence_without_touching_active_catalog() {
         let dir =
@@ -799,7 +1193,6 @@ mod tests {
             "my-private-coder".to_string(),
             ModelProfile {
                 family: "custom".to_string(),
-                tier_group: String::new(),
                 base_score: 91.5,
                 domains: BTreeMap::new(),
                 effort_delta: BTreeMap::new(),

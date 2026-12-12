@@ -594,7 +594,12 @@ async fn patch(app: &App, id: &str, body: &Value, require_idle: bool) -> Result<
             "cli cannot be changed with PATCH; use POST /api/sessions/:id/switch-cli",
         ));
     }
-    let (root, home, request) = (app.data_root.clone(), app.home_dir.clone(), body.clone());
+    let (root, home, request, session_id) = (
+        app.data_root.clone(),
+        app.home_dir.clone(),
+        body.clone(),
+        id.to_owned(),
+    );
     let route_mutation = CONFIG_FIELDS.iter().any(|key| body.get(*key).is_some());
     let record = owner::change_record(app, id, move |record, busy| {
         if matches!(record["type"].as_str(), Some("aux" | "gateway")) {
@@ -632,6 +637,45 @@ async fn patch(app: &App, id: &str, body: &Value, require_idle: bool) -> Result<
                 record["pendingConfiguration"] = next_pending;
             } else {
                 let config_changed = draft != *record;
+                let codex_provider_changed = record["kind"] == "chat"
+                    && cli_capability::name_of(text(&draft["cli"])) == "codex"
+                    && draft["provider"] != record["provider"];
+                if codex_provider_changed {
+                    let native_id = record["cliSessionId"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    if let Some(native_id) = native_id {
+                        let prepared = multicc_core::cli_switch_route::prepare(
+                            &multicc_core::cli_switch_route::Input {
+                                cli: "codex".into(),
+                                logical_session_id: session_id.clone(),
+                                home_dir: home.clone(),
+                                native_session_id: Some(native_id),
+                                from_provider_id: record["provider"].as_str().map(str::to_owned),
+                                to_provider_id: draft["provider"].as_str().map(str::to_owned),
+                                fresh: false,
+                            },
+                        )
+                        .map_err(|error| {
+                            if error.starts_with("CODEX_SESSION_ROLLOUT_AMBIGUOUS:")
+                                || error.starts_with("CODEX_SESSION_ROUTE_SOURCE_CHANGED:")
+                                || error.starts_with("CODEX_SESSION_ROLLOUT_RACE:")
+                            {
+                                fail(409, &error)
+                            } else {
+                                error
+                            }
+                        })?;
+                        if prepared.native_session_exists == Some(false) {
+                            draft["cliSessionId"] = Value::Null;
+                            if let Some(map) = draft.as_object_mut() {
+                                map.remove("_streamSessionId");
+                            }
+                        }
+                    }
+                }
                 *record = draft;
                 if config_changed {
                     clear_stale_task_error(record);

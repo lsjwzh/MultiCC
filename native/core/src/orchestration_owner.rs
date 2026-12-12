@@ -14,11 +14,20 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 /// Incremented whenever owner semantics change, even if framing is unchanged.
 pub const OWNER_PROTOCOL_VERSION: u32 = 33;
+
+/// Maximum time to wait for the owner to answer one framed request.
+///
+/// The owner is a local child process and each request is a short SQLite
+/// transaction. A wedged reply used to hold the shared scheduler lock forever,
+/// which is how a switched turn could stay `in_flight` with no prompt ever
+/// reaching the CLI. 30s leaves room for schema upgrades and large records on
+/// slow hosts while staying far below the 10-minute native turn idle deadline.
+pub const OWNER_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 // serde_json's reader parser consumes individual bytes. Small frames are read
 // into a strictly bounded buffer to avoid amplifying synchronous RPC latency;
 // larger frames remain streaming and never reserve their advertised length.
@@ -221,24 +230,65 @@ fn parse_reply(mut envelope: Value) -> Option<OwnerReply> {
     }
 }
 
+/// One request handed to the dedicated owner worker thread.
+struct Job {
+    value: Value,
+    reply: mpsc::Sender<io::Result<Value>>,
+}
+
+/// Owns both protocol pipes. Running the blocking request/response exchange on
+/// its own thread lets the caller bound the wait without being able to cancel a
+/// blocking pipe read; killing the child on timeout unblocks the worker.
+fn owner_worker(
+    mut input: ChildStdin,
+    output: ChildStdout,
+    max_bytes: u64,
+    jobs: mpsc::Receiver<Job>,
+) {
+    let mut output = BufReader::new(output);
+    while let Ok(job) = jobs.recv() {
+        let result = (|| -> io::Result<Value> {
+            write_value(&mut input, &job.value, max_bytes)?;
+            read_value(&mut output, max_bytes)?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "owner exited"))
+        })();
+        let failed = result.is_err();
+        let _ = job.reply.send(result);
+        if failed {
+            break;
+        }
+    }
+}
+
 /// Client for the owner protocol. Transport errors poison the
 /// client: replaying a command after losing its response could double-commit.
 pub struct OwnerClient {
     child: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
-    max_bytes: u64,
+    requests: Option<mpsc::Sender<Job>>,
+    timeout: Duration,
     failed: bool,
 }
 
 impl OwnerClient {
     fn abandon(&mut self) {
         self.failed = true;
+        // Closing the channel lets an idle worker exit; killing the child
+        // unblocks one that is mid-read so it can exit too.
+        self.requests = None;
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 
     pub fn spawn(binary: &Path, open: &Value, max_bytes: u64) -> Result<Self, String> {
+        Self::spawn_with_timeout(binary, open, max_bytes, OWNER_EXCHANGE_TIMEOUT)
+    }
+
+    fn spawn_with_timeout(
+        binary: &Path,
+        open: &Value,
+        max_bytes: u64,
+        timeout: Duration,
+    ) -> Result<Self, String> {
         if !binary.is_absolute() {
             return Err("ORCHESTRATION_SQLITE_ERROR:owner executable path must be absolute".into());
         }
@@ -257,11 +307,21 @@ impl OwnerClient {
             .stdout
             .take()
             .ok_or("ORCHESTRATION_SQLITE_ERROR:owner stdout missing")?;
+        let (requests, jobs) = mpsc::channel();
+        if let Err(error) = std::thread::Builder::new()
+            .name("multicc-orchestration-owner".into())
+            .spawn(move || owner_worker(input, output, max_bytes, jobs))
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "ORCHESTRATION_SQLITE_ERROR:owner worker spawn failed: {error}"
+            ));
+        }
         let mut client = Self {
             child,
-            input,
-            output: BufReader::new(output),
-            max_bytes,
+            requests: Some(requests),
+            timeout,
             failed: false,
         };
         client.exchange(open)?;
@@ -272,18 +332,46 @@ impl OwnerClient {
         if self.failed {
             return Err("ORCHESTRATION_SQLITE_ERROR:owner connection lost".into());
         }
-        let transport = (|| -> io::Result<Value> {
-            write_value(&mut self.input, value, self.max_bytes)?;
-            read_value(&mut self.output, self.max_bytes)?
-                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "owner exited"))
-        })();
-        let envelope = match transport {
-            Ok(envelope) => envelope,
+        let Some(requests) = self.requests.clone() else {
+            return Err("ORCHESTRATION_SQLITE_ERROR:owner connection lost".into());
+        };
+        let value = match serde_json::to_value(value) {
+            Ok(value) => value,
             Err(error) => {
                 self.abandon();
                 return Err(format!(
                     "ORCHESTRATION_SQLITE_ERROR:owner transport failed: {error}"
                 ));
+            }
+        };
+        let (reply, response) = mpsc::channel();
+        if requests.send(Job { value, reply }).is_err() {
+            self.abandon();
+            return Err(
+                "ORCHESTRATION_SQLITE_ERROR:owner transport failed: owner worker exited".into(),
+            );
+        }
+        let envelope = match response.recv_timeout(self.timeout) {
+            Ok(Ok(envelope)) => envelope,
+            Ok(Err(error)) => {
+                self.abandon();
+                return Err(format!(
+                    "ORCHESTRATION_SQLITE_ERROR:owner transport failed: {error}"
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let timeout_ms = self.timeout.as_millis();
+                self.abandon();
+                return Err(format!(
+                    "ORCHESTRATION_SQLITE_ERROR:owner transport failed: no reply within {timeout_ms}ms"
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.abandon();
+                return Err(
+                    "ORCHESTRATION_SQLITE_ERROR:owner transport failed: owner worker disconnected"
+                        .into(),
+                );
             }
         };
         match parse_reply(envelope) {
@@ -354,6 +442,7 @@ impl Drop for OwnerClient {
     fn drop(&mut self) {
         // No implicit retry or blocking close. Killing an owner rolls back any
         // uncommitted SQLite transaction and releases its locks.
+        self.requests = None;
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -668,6 +757,37 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("must be absolute"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exchange_times_out_when_the_owner_never_replies() {
+        use std::os::unix::fs::PermissionsExt;
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "multicc-owner-silent-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let script = directory.join("silent-owner");
+        // Consume every request but never answer: a wedged owner pipe.
+        std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let database = directory.join("orchestration.sqlite");
+        let error = match OwnerClient::spawn_with_timeout(
+            &script,
+            &json!({"version": OWNER_PROTOCOL_VERSION, "file": database, "now": 1, "policy": {}}),
+            u64::MAX,
+            Duration::from_millis(150),
+        ) {
+            Ok(_) => panic!("silent owner must time out instead of hanging"),
+            Err(error) => error,
+        };
+        assert!(error.contains("no reply within"), "{error}");
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

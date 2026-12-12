@@ -20,6 +20,17 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, oneshot, Notify};
 
+/// How long the host may take to record a freshly spawned lane before the CLI
+/// is declared unusable. The callback performs the orchestration-owner writer
+/// transition; without this bound a wedged owner pipe left a spawned CLI that
+/// never received `initialize` (and therefore never the prompt) while the turn
+/// stayed `in_flight`. 30s mirrors the initialize handshake budget below and is
+/// far below the 10-minute native turn idle deadline.
+const START_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The real CLI is given 30s to answer `initialize` (the existing default).
+const DEFAULT_INITIALIZE_TIMEOUT_MS: u64 = 30_000;
+
 #[derive(Debug)]
 pub struct LaneError(String);
 
@@ -465,7 +476,12 @@ impl ClaudeProcess {
         self.claim_start()?;
         let input: StartInput = crate::json_lenient::from_str(config)
             .map_err(|parse| error(format!("invalid Claude lane config: {parse}")))?;
-        self.spawn(input, |_| std::future::ready(Ok(()))).await
+        self.spawn(
+            input,
+            |_| std::future::ready(Ok(())),
+            START_HANDSHAKE_TIMEOUT,
+        )
+        .await
     }
 
     pub async fn start_native(&self, input: StartInput) -> Result<()> {
@@ -478,8 +494,24 @@ impl ClaudeProcess {
         F: FnOnce(i32) -> Fut,
         Fut: std::future::Future<Output = std::result::Result<(), String>>,
     {
+        self.start_native_bound_with_timeout(input, started, START_HANDSHAKE_TIMEOUT)
+            .await
+    }
+
+    /// Same as [`Self::start_native_bound`] but with an explicit callback
+    /// budget. Tests use a short budget instead of waiting the production 30s.
+    async fn start_native_bound_with_timeout<F, Fut>(
+        &self,
+        input: StartInput,
+        started: F,
+        start_timeout: Duration,
+    ) -> Result<()>
+    where
+        F: FnOnce(i32) -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<(), String>>,
+    {
         self.claim_start()?;
-        self.spawn(input, started).await.map(drop)
+        self.spawn(input, started, start_timeout).await.map(drop)
     }
 
     fn claim_start(&self) -> Result<()> {
@@ -489,7 +521,12 @@ impl ClaudeProcess {
         Ok(())
     }
 
-    async fn spawn<F, Fut>(&self, input: StartInput, started: F) -> Result<String>
+    async fn spawn<F, Fut>(
+        &self,
+        input: StartInput,
+        started: F,
+        start_timeout: Duration,
+    ) -> Result<String>
     where
         F: FnOnce(i32) -> Fut,
         Fut: std::future::Future<Output = std::result::Result<(), String>>,
@@ -497,6 +534,7 @@ impl ClaudeProcess {
         if input.binary.trim().is_empty() {
             return Err(error("Claude binary is missing"));
         }
+        let session_id = input.launch.session_id.clone();
         let launch = claude_lane::launch(&input.launch);
         if !input.launch.settings_path.is_empty() {
             let path = input.launch.settings_path.clone();
@@ -518,7 +556,7 @@ impl ClaudeProcess {
                 .initialize_timeout_ms
                 .filter(|ms| ms.is_finite() && *ms > 0.0)
                 .map(|ms| ms.min(600_000.0) as u64)
-                .unwrap_or(30_000),
+                .unwrap_or(DEFAULT_INITIALIZE_TIMEOUT_MS),
         );
 
         let mut command = tokio::process::Command::new(&input.binary);
@@ -580,7 +618,25 @@ impl ClaudeProcess {
             stdout_task,
             stderr_task,
         ));
-        started(pid).await.map_err(error)?;
+        // The host records the writer (and, on failover, transitions the
+        // orchestration owner) before `initialize` is written. Bound that
+        // callback so a stuck transition fails the start instead of leaving a
+        // spawned CLI that never receives the prompt.
+        let started_at = std::time::Instant::now();
+        match tokio::time::timeout(start_timeout, started(pid)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(message)) => return Err(error(message)),
+            Err(_) => {
+                eprintln!(
+                    "[multicc-claude-process] start handshake timed out after {}ms (pid {pid}, session {session_id})",
+                    started_at.elapsed().as_millis()
+                );
+                return Err(error(format!(
+                    "claude_start_handshake_timeout: Claude lane did not record its writer within {}ms (pid {pid}); initialize was never sent",
+                    start_timeout.as_millis()
+                )));
+            }
+        }
 
         let request_id = {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -595,11 +651,16 @@ impl ClaudeProcess {
 
         // Fail closed when the real CLI never answers initialize.
         let inner = self.inner.clone();
+        let initialize_session = session_id;
         tokio::spawn(async move {
             if tokio::time::timeout(initialize_timeout, inner.wait_initialized())
                 .await
                 .is_err()
             {
+                eprintln!(
+                    "[multicc-claude-process] initialize handshake timed out after {}ms (pid {pid}, session {initialize_session})",
+                    initialize_timeout.as_millis()
+                );
                 inner.fail_protocol("Claude Code did not answer initialize");
             }
         });
@@ -938,6 +999,58 @@ fn signal_child(pid: Option<u32>, signal: &str) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// The host `started` callback performs the orchestration-owner writer
+    /// transition. If that owner pipe wedges, the CLI must not stay spawned
+    /// forever waiting for `initialize`.
+    #[tokio::test]
+    async fn start_handshake_timeout_fails_when_started_callback_never_returns() {
+        let lane = ClaudeProcess::new(|_| {});
+        let input = StartInput {
+            binary: "/bin/sh".into(),
+            binary_args: vec!["-c".into(), "exec /bin/sleep 60".into()],
+            ..Default::default()
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            lane.start_native_bound_with_timeout(
+                input,
+                |_pid| std::future::pending::<std::result::Result<(), String>>(),
+                Duration::from_millis(150),
+            ),
+        )
+        .await
+        .expect("the start handshake must be bounded");
+        let error = result.expect_err("a hung started callback must fail the start");
+        assert!(
+            error.to_string().contains("did not record its writer"),
+            "{error}"
+        );
+    }
+
+    /// A CLI that consumes `initialize` but never answers must fail `send_user`
+    /// rather than hang the caller forever.
+    #[tokio::test]
+    async fn initialize_timeout_fails_when_cli_never_answers() {
+        let lane = ClaudeProcess::new(|_| {});
+        let input = StartInput {
+            binary: "/bin/sh".into(),
+            binary_args: vec!["-c".into(), "while IFS= read -r line; do :; done".into()],
+            initialize_timeout_ms: Some(150.0),
+            ..Default::default()
+        };
+        lane.start_native_bound(input, |_| std::future::ready(Ok(())))
+            .await
+            .expect("lane must spawn");
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            lane.send_user(r#"{"type":"user"}"#.into()),
+        )
+        .await
+        .expect("send_user must not hang on an unanswered initialize")
+        .expect_err("an unanswered initialize must fail send_user");
+        assert!(error.to_string().contains("initialize"), "{error}");
+    }
 
     /// Exercise the process owner directly. The fake CLI uses an absolute
     /// system shell and runs with an empty PATH.

@@ -407,8 +407,26 @@ fn choose_smart(
             if let Some(ref entry) = real_limit_entry {
                 health_ledger.reconcile_with_limit_entry(&cli, &provider_id, entry, now_ms);
             }
-            let route_health =
-                health_ledger.evaluate_route(&cli, &provider_id, model.as_deref(), now_ms);
+            let model_options = extract_model_options(c);
+            // 线路级信号只看 provider/CLI 层；型号级硬阻断单独收集，避免默认型号
+            // 坏掉时整条线路被排除。
+            let route_health = health_ledger.evaluate_route(&cli, &provider_id, None, now_ms);
+            let blocked_models: Vec<String> = if route_health.hard_blocked {
+                Vec::new()
+            } else {
+                let mut pool_models: Vec<String> = model.iter().cloned().collect();
+                pool_models.extend(model_options.iter().cloned());
+                pool_models
+                    .into_iter()
+                    .filter(|m| {
+                        let trimmed = m.trim();
+                        !trimmed.is_empty()
+                            && health_ledger
+                                .evaluate_route(&cli, &provider_id, Some(trimmed), now_ms)
+                                .hard_blocked
+                    })
+                    .collect()
+            };
             let limit_entry = real_limit_entry.or_else(|| {
                 field(Some(c), "usedPercent")
                     .and_then(Value::as_f64)
@@ -427,7 +445,7 @@ fn choose_smart(
                 provider_name,
                 enabled,
                 model,
-                model_options: extract_model_options(c),
+                model_options,
                 auto_model,
                 effort,
                 priority,
@@ -438,6 +456,7 @@ fn choose_smart(
                 in_flight_turns: 0,
                 claude_workflow: field(Some(c), "claudeWorkflow").and_then(Value::as_bool),
                 route_health: Some(route_health),
+                blocked_models,
             }
         })
         .collect();
