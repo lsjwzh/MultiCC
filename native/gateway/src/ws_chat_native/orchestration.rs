@@ -186,11 +186,15 @@ fn resolve_provider_selection(
     request: &str,
 ) -> Result<Option<Value>, String> {
     use multicc_core::global_auto_provider::{self as auto, GlobalAutoConfig};
-    let presets: Vec<Value> = std::fs::read(root.join("run-config-presets.json"))
+    let document: Value = std::fs::read(root.join("run-config-presets.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|value| value["presets"].as_array().cloned())
-        .unwrap_or_default();
+        .unwrap_or(Value::Null);
+    let presets: Vec<Value> = document["presets"].as_array().cloned().unwrap_or_default();
+    let official_override = document
+        .get(crate::app::run_config_presets::OFFICIAL_OVERRIDE_KEY)
+        .filter(|value| value.is_object())
+        .cloned();
     let smart = request.eq_ignore_ascii_case("smart");
     if !smart
         && !presets
@@ -205,16 +209,23 @@ fn resolve_provider_selection(
     // all-available pool builder as a bare "smart" request.
     let scoped_preset =
         !smart && request != multicc_core::run_config_presets::OFFICIAL_GLOBAL_SMART_ID;
-    let config = GlobalAutoConfig {
-        enabled: true,
-        strategy: "smart".into(),
-        scope: if scoped_preset {
-            "preset".into()
-        } else {
-            "all_available".into()
-        },
-        preset_id: scoped_preset.then(|| request.to_owned()),
-        ..GlobalAutoConfig::default()
+    let config = if scoped_preset {
+        GlobalAutoConfig {
+            enabled: true,
+            strategy: "smart".into(),
+            scope: "preset".into(),
+            preset_id: Some(request.to_owned()),
+            ..GlobalAutoConfig::default()
+        }
+    } else {
+        // Named by the official preset (or a bare "smart"): route by whatever
+        // the user saved on 「全局智能」 — exclusions and custom routing rules
+        // included — instead of the bare defaults.
+        auto::config_for_official_preset(
+            &multicc_core::run_config_presets::official_preset_with_override(
+                official_override.as_ref(),
+            ),
+        )
     };
     let providers = provider_catalog_for(root, home, cli);
     Ok(auto::build_selection(&config, &providers, &presets, cli))

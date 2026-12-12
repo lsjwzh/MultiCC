@@ -1585,11 +1585,20 @@
     return item.official === true || String(item.id || '').trim() === OFFICIAL_GLOBAL_SMART_PRESET_ID;
   }
 
-  function officialPresets(tt) {
+  // The only keys a user may override on the built-in official preset; mirrors
+  // `OFFICIAL_OVERRIDE_KEYS` in native/core/src/run_config_presets.rs. Its
+  // identity and shape always come from the built-in base, so changing the base
+  // still reaches machines that already saved an override.
+  const OFFICIAL_OVERRIDE_KEYS = Object.freeze([
+    'customRules', 'excludedProviders', 'smartPreference', 'evaluator',
+    'allowAutoEffort', 'preferMaxQuota', 'reevalIntervalMs', 'sticky', 'savedAt',
+  ]);
+
+  function officialPresetBase(tt) {
     const label = typeof tt === 'function'
       ? tt('runConfigOfficialGlobalSmart', '全局智能')
       : '全局智能';
-    return [Object.freeze({
+    return {
       id: OFFICIAL_GLOBAL_SMART_PRESET_ID,
       name: label,
       official: true,
@@ -1599,7 +1608,7 @@
       smartPreference: 'balanced',
       evaluator: 'aux',
       poolMode: 'exclude',
-      excludedProviders: Object.freeze([]),
+      excludedProviders: [],
       allowAutoEffort: true,
       preferMaxQuota: true,
       reevalIntervalMs: OFFICIAL_DEFAULT_REEVAL_MS,
@@ -1607,12 +1616,84 @@
       sticky: true,
       recent: false,
       savedAt: 0,
-      candidates: Object.freeze([]),
-    })];
+      candidates: [],
+    };
   }
 
-  function mergeWithOfficialPresets(list, tt) {
-    const builtins = officialPresets(tt);
+  // What the user actually edited, measured against the built-in base. Returns
+  // null when nothing differs, so an untouched official preset is never stored.
+  function officialOverrideOf(entry, tt) {
+    if (!entry || typeof entry !== 'object') return null;
+    const base = officialPresetBase(tt);
+    // 「没设过」和「设成空」是一回事：空串/空数组不算覆盖，否则清空规则会留下一条
+    // 等价于默认值的覆盖层。
+    const blank = value => value === undefined || value === null
+      || (typeof value === 'string' && value.trim() === '')
+      || (Array.isArray(value) && value.length === 0);
+    const out = {};
+    let touched = false;
+    for (const key of OFFICIAL_OVERRIDE_KEYS) {
+      if (entry[key] === undefined) continue;
+      if (blank(entry[key]) && blank(base[key])) continue;
+      if (JSON.stringify(entry[key]) === JSON.stringify(base[key])) continue;
+      out[key] = entry[key];
+      if (key !== 'savedAt') touched = true;
+    }
+    // savedAt alone is not an override: it only timestamps the other fields.
+    return touched ? out : null;
+  }
+
+  function officialPresets(tt, override) {
+    const preset = officialPresetBase(tt);
+    if (override && typeof override === 'object') {
+      for (const key of OFFICIAL_OVERRIDE_KEYS) {
+        if (override[key] !== undefined) preset[key] = override[key];
+      }
+    }
+    return [Object.freeze(preset)];
+  }
+
+  // 官方预设「全局智能」存不进用户预设表（那份只放用户预设），用户对它的改动
+  // 单独缓存在这个键下；服务端 run-config-presets.json 的 officialOverride 才权威。
+  const OFFICIAL_OVERRIDE_KEY = 'multicc.autoProvider.officialOverride.v1';
+
+  function createOfficialOverrideStore({ storage, tt }) {
+    const read = () => {
+      try {
+        const store = storage();
+        if (!store) return null;
+        const raw = JSON.parse(store.getItem(OFFICIAL_OVERRIDE_KEY) || 'null');
+        return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
+      } catch (_) { return null; }
+    };
+    const write = (value) => {
+      try {
+        const store = storage();
+        if (!store) return false;
+        if (value) store.setItem(OFFICIAL_OVERRIDE_KEY, JSON.stringify(value));
+        else store.removeItem(OFFICIAL_OVERRIDE_KEY);
+        return true;
+      } catch (_) { return false; }
+    };
+    // 发给服务端的预设表：用户预设 + 官方条目。官方条目只有在本机确实改过时才带
+    // 上 —— 服务端把「body 里没有官方条目」理解为「别动已存的覆盖层」，这样旧客
+    // 户端（以及还不认识这个键的 App）整表 PUT 时不会抹掉用户的全局规则。
+    const payload = (userPresets) => {
+      const override = read();
+      const list = Array.isArray(userPresets) ? userPresets : [];
+      return override ? [{ ...officialPresets(tt, override)[0] }, ...list] : list;
+    };
+    // 把草稿里属于官方预设的那几项折成覆盖层。全部回到内置默认时给一条只有
+    // savedAt 的条目 —— 服务端据此清空覆盖层（「没有官方条目」另有含义：别动）。
+    const draftOverride = (draft) => {
+      const savedAt = Date.now();
+      return officialOverrideOf({ ...officialPresets(tt)[0], ...draft, savedAt }, tt) || { savedAt };
+    };
+    return { read, write, payload, draftOverride };
+  }
+
+  function mergeWithOfficialPresets(list, tt, override) {
+    const builtins = officialPresets(tt, override);
     const ids = new Set(builtins.map(item => item.id));
     const user = (Array.isArray(list) ? list : [])
       .filter(item => item && !isOfficialPreset(item) && !ids.has(String(item.id || '').trim()));
@@ -1664,5 +1745,5 @@
     return resolvedActiveId;
   }
 
-  return Object.freeze({ BORROWED_ONLY_CLIS, OFFICIAL_GLOBAL_SMART_PRESET_ID, collectPrimarySmartLines, createJevPanel, createAccountSection, createCatalogLoader, createModelCatalogSync, createModelPicker, createPoolList, createSmartExcludeList, createSmartSection, createSubagentSummaries, effortChoiceLabel, isOfficialPreset, isOriginalProviderForCli, mergeWithOfficialPresets, officialPresets, poolRows, reasoningValues, renderPresetBar, samePool, poolIsSubset, reasoningPreferences, renderEffortPicker, syncOptions });
+  return Object.freeze({ BORROWED_ONLY_CLIS, OFFICIAL_GLOBAL_SMART_PRESET_ID, collectPrimarySmartLines, createJevPanel, createAccountSection, createCatalogLoader, createModelCatalogSync, createOfficialOverrideStore, createModelPicker, createPoolList, createSmartExcludeList, createSmartSection, createSubagentSummaries, effortChoiceLabel, isOfficialPreset, isOriginalProviderForCli, mergeWithOfficialPresets, officialOverrideOf, officialPresets, poolRows, reasoningValues, renderPresetBar, samePool, poolIsSubset, reasoningPreferences, renderEffortPicker, syncOptions });
 });

@@ -3341,6 +3341,7 @@
   "runConfigPresetOfficialOption": "{name}（官方）",
   "runConfigPresetOfficialNoOverwrite": "官方预设不可覆盖，请换一个名称保存。",
   "runConfigPresetOfficialApplied": "已套用官方预设「全局智能」；默认全部原始线路参与，可按需排除后点击底部“保存”。",
+  "runConfigPresetOfficialAppliedSaved": "已套用官方预设「全局智能」，含你保存过的自定义规则/排除线路。改完点底部“保存”会更新它，之后每次套用都带着。",
   "runConfigModelRefresh": "刷新模型",
   "runConfigModelRefreshHint": "重新读取本机 CLI 的模型列表",
   "runConfigModelRefreshing": "刷新中…",

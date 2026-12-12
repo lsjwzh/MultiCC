@@ -1008,6 +1008,43 @@ test('官方预设「全局智能」预置智能切换与排除模式，胶囊�
   assert.equal(officialPill.text, '⚡ 自动 · 全局智能 · 智能切换 · 2 条');
 });
 
+test('官方预设「全局智能」可承载机器级覆盖层：自定义规则与排除线路跟着它走', () => {
+  // 覆盖层折进来后，套用它拿到的就是用户存过的设置，而不是内置模板。
+  const override = {
+    customRules: '优先用完中转站额度',
+    excludedProviders: ['claude:relay-1'],
+    smartPreference: 'quota_saver',
+    savedAt: 7,
+  };
+  const [merged] = run.officialPresets(undefined, override);
+  assert.equal(merged.customRules, '优先用完中转站额度');
+  assert.deepEqual([...merged.excludedProviders], ['claude:relay-1']);
+  assert.equal(merged.smartPreference, 'quota_saver');
+  // 身份与形态始终来自内置基准，覆盖层改不动。
+  assert.equal(merged.id, run.OFFICIAL_GLOBAL_SMART_PRESET_ID);
+  assert.equal(merged.pick, run.PICK_SMART);
+  assert.equal(merged.poolMode, run.POOL_MODE_EXCLUDE);
+
+  // 反向：从条目里只摘出用户改过的那半边。
+  assert.deepEqual(run.officialOverrideOf(merged), override);
+  const [pristine] = run.officialPresets();
+  assert.equal(run.officialOverrideOf(pristine), null);
+  // 「没设过」和「设成空」等价：清空规则不留下等于默认值的覆盖层。
+  assert.equal(run.officialOverrideOf({ ...pristine, customRules: '   ', excludedProviders: [], savedAt: 9 }), null);
+  // 想改身份的条目摘不出任何东西。
+  assert.equal(run.officialOverrideOf({ ...pristine, name: '冒名', pick: run.PICK_ORDER }), null);
+
+  // 合并进表时官方条目仍排第一，且带着覆盖层。
+  const listed = run.mergeWithOfficialPresets
+    ? run.mergeWithOfficialPresets([{ id: 'u1', name: 'U1', candidates: [] }], undefined, override)
+    : null;
+  if (listed) {
+    assert.equal(listed[0].id, run.OFFICIAL_GLOBAL_SMART_PRESET_ID);
+    assert.equal(listed[0].customRules, '优先用完中转站额度');
+    assert.equal(listed[1].id, 'u1');
+  }
+});
+
 test('设置页（air-provider.js）不再包含独立的全局自动 Provider 设置卡片', () => {
   const fs = require('node:fs');
   const path = require('node:path');

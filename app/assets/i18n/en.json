@@ -3341,6 +3341,7 @@
   "runConfigPresetOfficialOption": "{name} (Official)",
   "runConfigPresetOfficialNoOverwrite": "Official presets cannot be overwritten. Choose a different name.",
   "runConfigPresetOfficialApplied": "Applied official preset Global Smart. All primary routes are enabled by default; exclude any you don't want and save below.",
+  "runConfigPresetOfficialAppliedSaved": "Applied official preset Global Smart, including the custom rules and excluded routes you saved. Edit and save below to update it; every later use carries these settings.",
   "runConfigModelRefresh": "Refresh models",
   "runConfigModelRefreshHint": "Re-read the model list from the local CLI install",
   "runConfigModelRefreshing": "Refreshing…",
