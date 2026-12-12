@@ -487,6 +487,7 @@
       const reevalMs = Number.isFinite(Number(draft.reevalIntervalMs)) && Number(draft.reevalIntervalMs) >= 0
         ? Math.trunc(Number(draft.reevalIntervalMs))
         : DEFAULT_REEVAL_INTERVAL_MS;
+      const customRules = typeof draft.customRules === 'string' ? draft.customRules.trim().slice(0, 1000) : '';
       const target = evaluator === 'jev' ? routingOf(draft) : null;
       if (target?.gateway === 'custom') {
         const error = (scope()?.MultiCCAutoProviderEditor
@@ -505,6 +506,7 @@
         preference: pref,
         allowAutoEffort: true,
         reevalIntervalMs: reevalMs,
+        ...(customRules && evaluator !== 'local' ? { customRules } : {}),
         ...(poolMode ? { poolMode } : {}),
         ...(excludedProviders.length ? { excludedProviders } : {}),
         ...(target ? {
@@ -808,6 +810,7 @@
     let allowAutoEffort = true;
     let preferMaxQuota = true;
     let reevalIntervalMs = DEFAULT_REEVAL_INTERVAL_MS;
+    let customRules = '';
     let smartPoolMode = POOL_MODE_EXCLUDE;
     let smartExcluded = new Set();
     let warmingOtherClis = false;
@@ -1255,6 +1258,7 @@
       onPreference: value => { smartPreference = value; renderAuto(); renderFooter(); },
       onEvaluator: value => { evaluator = value; renderAuto(); renderFooter(); },
       onReeval: value => { reevalIntervalMs = value; renderFooter(); },
+      onCustomRules: value => { customRules = value; renderFooter(); },
       onPoolMode: value => {
         if (smartPoolMode === value) return;
         smartPoolMode = value;
@@ -1942,7 +1946,7 @@
       difficultyRow.set(isSmart || isLegacyManual);
       orderRow.node.setAttribute('aria-checked', String(pick === PICK_ORDER));
       difficultyRow.node.setAttribute('aria-checked', String(isSmart || isLegacyManual));
-      smartSection.sync({ visible: isSmart, preference: smartPreference, evaluator, reevalIntervalMs, poolMode: smartPoolMode });
+      smartSection.sync({ visible: isSmart, preference: smartPreference, evaluator, reevalIntervalMs, poolMode: smartPoolMode, customRules });
       const useJev = isLegacyManual || (isSmart && evaluator === 'jev');
       const jevContainer = isSmart ? smartSection.smartBox : autoSection;
       if (jevHost.parentNode !== jevContainer) jevContainer.insertBefore(jevHost, isSmart ? smartSection.reevalRow : tierRow);
@@ -2191,7 +2195,7 @@
       if (savingPreset) return;
       const draftRows = effectiveAutoRows();
       const built = buildAutoSelection({
-        rows: draftRows, pick, tiering, smartPreference, evaluator, allowAutoEffort, preferMaxQuota, reevalIntervalMs,
+        rows: draftRows, pick, tiering, smartPreference, evaluator, allowAutoEffort, preferMaxQuota, reevalIntervalMs, customRules,
         poolMode: isSmartMode() ? smartPoolMode : undefined,
         excludedProviders: isSmartMode() && smartPoolMode === POOL_MODE_EXCLUDE ? [...smartExcluded] : undefined,
         routing: jev ? jev.read() : null,
@@ -2228,6 +2232,7 @@
       const entry = {
         id: existing?.id || `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
         name, protocol, pick, tiering, smartPreference, evaluator, allowAutoEffort, preferMaxQuota, reevalIntervalMs,
+        ...(isSmartMode() && evaluator !== 'local' && customRules.trim() ? { customRules: customRules.trim() } : {}),
         ...(isSmartMode() ? { poolMode: smartPoolMode } : {}),
         ...(isSmartMode() && smartPoolMode === POOL_MODE_EXCLUDE && smartExcluded.size ? { excludedProviders: [...smartExcluded] } : {}),
         maxAttempts: built.value.maxAttempts,
@@ -2484,6 +2489,7 @@
       }
       if (SMART_PREFERENCES.includes(preset.smartPreference)) smartPreference = preset.smartPreference;
       evaluator = SMART_EVALUATORS.includes(preset.evaluator) ? preset.evaluator : DEFAULT_EVALUATOR;
+      customRules = typeof preset.customRules === 'string' ? preset.customRules : '';
       if (preset.allowAutoEffort != null) allowAutoEffort = preset.allowAutoEffort !== false;
       if (preset.preferMaxQuota != null) preferMaxQuota = preset.preferMaxQuota !== false;
       if (preset.reevalIntervalMs != null && Number.isFinite(Number(preset.reevalIntervalMs))) {
@@ -2594,7 +2600,7 @@
       }
       const draftRows = effectiveAutoRows();
       const built = buildAutoSelection({
-        rows: draftRows, pick, tiering, smartPreference, evaluator, allowAutoEffort, preferMaxQuota, reevalIntervalMs,
+        rows: draftRows, pick, tiering, smartPreference, evaluator, allowAutoEffort, preferMaxQuota, reevalIntervalMs, customRules,
         poolMode: isSmartMode() ? smartPoolMode : undefined,
         excludedProviders: isSmartMode() && smartPoolMode === POOL_MODE_EXCLUDE ? [...smartExcluded] : undefined,
         routing: jev ? jev.read() : null,
@@ -2916,6 +2922,7 @@
       tiering = initialTiering();
       const rt = configuredRouting;
       if (rt && SMART_PREFERENCES.includes(rt.preference)) smartPreference = rt.preference;
+      if (rt && typeof rt.customRules === 'string') customRules = rt.customRules;
       if (rt && SMART_EVALUATORS.includes(rt.evaluator)) evaluator = rt.evaluator;
       else if (rt?.gateway || rt?.endpoint || rt?.provider === 'jev') evaluator = 'jev';
       if (rt && rt.allowAutoEffort != null) allowAutoEffort = rt.allowAutoEffort !== false;

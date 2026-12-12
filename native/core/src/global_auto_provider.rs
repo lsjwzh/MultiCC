@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
+use crate::smart_routing;
+
 /// 仅借用别家 provider 协议的 CLI（无独立托管池），智能切换中只保留主 CLI 配原始 provider。
 const BORROWED_ONLY_CLIS: [&str; 2] = ["zcode", "kimi"];
 pub const DEFAULT_REEVAL_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -40,6 +42,9 @@ pub struct GlobalSmartOptions {
     /// 任务中重新触发智能判定的缓存保留间隔（毫秒），默认 24 小时；0 表示每轮重评。
     #[serde(default = "default_reeval_interval_ms")]
     pub reeval_interval_ms: u64,
+    /// 用户自定义路由规则（自然语言，如「优先用完中转站额度」），仅在 Aux 判定时并入提示词。
+    #[serde(default)]
+    pub custom_rules: String,
 }
 
 impl Default for GlobalSmartOptions {
@@ -52,6 +57,7 @@ impl Default for GlobalSmartOptions {
             prefer_max_quota: true,
             sticky: true,
             reeval_interval_ms: DEFAULT_REEVAL_INTERVAL_MS,
+            custom_rules: String::new(),
         }
     }
 }
@@ -274,7 +280,22 @@ pub fn normalize(raw: &Value) -> Result<GlobalAutoConfig, String> {
             ms
         }
     };
+    let custom_rules = match smart_obj.and_then(|s| s.get("customRules")) {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            if text.chars().count() > smart_routing::MAX_CUSTOM_RULES_CHARS {
+                return Err(format!(
+                    "smart.customRules 不能超过 {} 个字符",
+                    smart_routing::MAX_CUSTOM_RULES_CHARS
+                ));
+            }
+            text.to_string()
+        }
+        Some(_) => return Err("smart.customRules 必须是字符串".to_string()),
+    };
     let smart = GlobalSmartOptions {
+        custom_rules,
         preference,
         evaluator,
         aux_timeout_ms,
@@ -532,6 +553,9 @@ pub fn build_selection(
             "tiers": [],
             "escalation": {}
         });
+        if !config.smart.custom_rules.is_empty() {
+            selection["routing"]["customRules"] = json!(config.smart.custom_rules);
+        }
     }
     if let Some(pid) = &config.preset_id {
         if config.scope == "preset" {
@@ -572,6 +596,32 @@ mod tests {
 
         assert!(normalize(&json!({ "enabled": true, "strategy": "magic" })).is_err());
         assert!(normalize(&json!({ "enabled": true, "scope": "preset" })).is_err());
+    }
+
+    #[test]
+    fn smart_custom_rules_roundtrip_and_validation() {
+        let cfg = normalize(&json!({
+            "enabled": true,
+            "strategy": "smart",
+            "smart": { "customRules": "  优先用完中转站额度  " }
+        }))
+        .unwrap();
+        assert_eq!(cfg.smart.custom_rules, "优先用完中转站额度");
+        let providers = vec![
+            json!({ "id": "a", "appType": "claude", "isOfficial": true, "model": "claude-sonnet-4-6" }),
+            json!({ "id": "b", "appType": "claude", "isOfficial": true, "model": "claude-opus-4-6" }),
+        ];
+        let sel = build_selection(&cfg, &providers, &[], "claude").unwrap();
+        assert_eq!(sel["routing"]["customRules"], "优先用完中转站额度");
+
+        let plain = normalize(&json!({ "enabled": true, "strategy": "smart" })).unwrap();
+        assert_eq!(plain.smart.custom_rules, "");
+        let sel = build_selection(&plain, &providers, &[], "claude").unwrap();
+        assert!(sel["routing"].get("customRules").is_none());
+
+        let too_long = "字".repeat(smart_routing::MAX_CUSTOM_RULES_CHARS + 1);
+        assert!(normalize(&json!({ "enabled": true, "smart": { "customRules": too_long } })).is_err());
+        assert!(normalize(&json!({ "enabled": true, "smart": { "customRules": 5 } })).is_err());
     }
 
     #[test]

@@ -302,3 +302,6 @@ html.provider-overlay #sidebar { display:none !important; }
 html.provider-overlay body { grid-template-columns:minmax(0,1fr); }
 html.provider-overlay main { margin-left:0; width:100%; min-width:0; }
 html.provider-overlay #task-header .breadcrumb { display:none; }
+.rc-smart-rules { display: block; margin: 0 0 13px; }
+.rc-smart-rules > span { display: block; margin-bottom: 5px; }
+.rc-smart-rules-input { box-sizing: border-box; width: 100%; resize: vertical; min-height: 44px; font: inherit; }

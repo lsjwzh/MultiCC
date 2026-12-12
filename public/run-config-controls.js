@@ -1317,7 +1317,7 @@
     return false;
   }
 
-  function createSmartSection({ doc, el, option, segment, segButton, show, tt, request, isAlive, onPreference, onEvaluator, onReeval, onPoolMode }) {
+  function createSmartSection({ doc, el, option, segment, segButton, show, tt, request, isAlive, onPreference, onEvaluator, onReeval, onPoolMode, onCustomRules }) {
     const smartBox = el(doc, 'div', 'rc-smart-box');
     const prefRow = el(doc, 'div', 'rc-tier-row');
     prefRow.append(el(doc, 'span', null, tt('runConfigSmartPrefLabel', '策略偏好')));
@@ -1338,6 +1338,15 @@
     evalHint.id = 'rc-evaluator-hint';
     evalSelect.setAttribute('aria-describedby', evalHint.id);
     evalRow.append(evalSelect);
+    const rulesBox = el(doc, 'label', 'rc-smart-rules');
+    rulesBox.append(el(doc, 'span', null, tt('runConfigSmartRulesLabel', '自定义选线规则（可选）')));
+    const rulesInput = el(doc, 'textarea', 'rc-smart-rules-input');
+    rulesInput.id = 'rc-smart-rules';
+    rulesInput.rows = 2;
+    rulesInput.maxLength = 1000;
+    rulesInput.placeholder = tt('runConfigSmartRulesPlaceholder', '例如：优先用完中转站的额度，再用官方账号');
+    const rulesHint = el(doc, 'p', 'rc-fine', tt('runConfigSmartRulesHint', '写给 AI 的额外选线要求，最多 1000 字。只在 AI 判断开启时生效；额度耗尽、线路异常等硬性限制不会被它覆盖。'));
+    rulesBox.append(rulesInput, rulesHint);
     const reevalRow = el(doc, 'div', 'rc-tier-row');
     reevalRow.append(el(doc, 'span', null, tt('runConfigSmartReevalLabel', '任务中重评')));
     const reevalSelect = el(doc, 'select', 'rc-select');
@@ -1356,7 +1365,7 @@
     const catalogSyncBtn = el(doc, 'button', 'rc-smart-catalog-sync', tt('runConfigCatalogSync', '同步 GitHub 智能表与规则'));
     catalogSyncBtn.type = 'button';
     catalogBar.append(catalogStatus, catalogSyncBtn);
-    smartBox.append(prefRow, evalRow, evalHint, reevalRow, aiNote, catalogBar);
+    smartBox.append(prefRow, evalRow, evalHint, rulesBox, reevalRow, aiNote, catalogBar);
 
     const poolModeBar = el(doc, 'div', 'rc-smart-pool-mode');
     poolModeBar.append(el(doc, 'span', 'rc-field-label', tt('runConfigSmartPoolModeLabel', '选线方式')));
@@ -1409,6 +1418,7 @@
     prefBalanced.onclick = () => onPreference?.('balanced');
     prefSaver.onclick = () => onPreference?.('quota_saver');
     evalSelect.onchange = () => onEvaluator?.(evalSelect.value);
+    rulesInput.oninput = () => onCustomRules?.(rulesInput.value);
     reevalSelect.onchange = () => onReeval?.(Math.max(0, Number(reevalSelect.value) || 0));
     modeExclude.onclick = () => onPoolMode?.('exclude');
     modeInclude.onclick = () => onPoolMode?.('include');
@@ -1421,7 +1431,7 @@
 
     return {
       smartBox, reevalRow, poolModeBar,
-      sync({ visible, preference, evaluator, reevalIntervalMs, poolMode }) {
+      sync({ visible, preference, evaluator, reevalIntervalMs, poolMode, customRules = '' }) {
         show(smartBox, visible);
         show(poolModeBar, visible);
         if (visible) loadCatalogMeta();
@@ -1429,6 +1439,8 @@
         prefBalanced.setAttribute('aria-checked', String(preference === 'balanced'));
         prefSaver.setAttribute('aria-checked', String(preference === 'quota_saver'));
         evalSelect.value = evaluator;
+        if (rulesInput.value !== customRules) rulesInput.value = customRules;
+        show(rulesBox, evaluator !== 'local');
         reevalSelect.value = String(reevalIntervalMs);
         evalHint.textContent = evalHints[evaluator] || evalHints.aux;
         modeExclude.setAttribute('aria-checked', String(poolMode === 'exclude'));

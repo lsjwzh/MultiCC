@@ -2161,6 +2161,9 @@ async fn prepare_smart_verdict(
         route_health_notes: health_notes,
         candidate_catalog,
         preference: Some(preference),
+        custom_rules: routing["customRules"]
+            .as_str()
+            .and_then(multicc_core::smart_routing::clean_custom_rules),
         ..Default::default()
     };
     crate::app::smart_eval::evaluate_for_smart(
