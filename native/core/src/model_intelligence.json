@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "revision": 5,
+  "revision": 6,
   "updatedAt": "2026-12-12T00:00:00Z",
   "defaults": {
     "unknownModelScore": 66.0,
@@ -706,7 +706,8 @@
       "baseScore": 74.0,
       "domains": { "coding": 75.0, "reasoning": 73.0, "architecture": 72.0, "debug": 74.0, "quick": 83.0, "writing": 75.0 },
       "contextWindow": 200000,
-      "capabilities": ["tools"]
+      "capabilities": ["tools"],
+      "relativeCost": 0.4
     },
     "kimi-k3.1-pro": {
       "family": "kimi",
