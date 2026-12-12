@@ -49,8 +49,15 @@ fn read_config(data_root: &Path) -> GlobalAutoConfig {
 fn owns(key: &str) -> bool {
     matches!(
         key,
-        "excludedProviders" | "customRules" | "smartPreference" | "evaluator" | "allowAutoEffort"
-            | "preferMaxQuota" | "reevalIntervalMs" | "sticky" | "allowCrossTrust"
+        "excludedProviders"
+            | "customRules"
+            | "smartPreference"
+            | "evaluator"
+            | "allowAutoEffort"
+            | "preferMaxQuota"
+            | "reevalIntervalMs"
+            | "sticky"
+            | "allowCrossTrust"
     )
 }
 
@@ -163,8 +170,7 @@ pub fn put(data_root: &Path, body: &Value) -> (u16, Value) {
             "sticky": normalized.smart.sticky,
             "savedAt": auth_runtime::now_ms(),
         });
-        if super::run_config_presets::store_official_override(data_root, &fields).is_err()
-        {
+        if super::run_config_presets::store_official_override(data_root, &fields).is_err() {
             return (
                 500,
                 json!({

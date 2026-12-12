@@ -67,7 +67,10 @@ fn validated_override(entry: &Value) -> Result<Option<Value>, ()> {
     let input = js_json_stringify(&json!({ "presets": [folded] }));
     let output = run_config_presets::normalize(&input).map_err(|_| ())?;
     let accepted = presets_of(&output);
-    let first = accepted.as_array().and_then(|list| list.first()).ok_or(())?;
+    let first = accepted
+        .as_array()
+        .and_then(|list| list.first())
+        .ok_or(())?;
     Ok(run_config_presets::official_override_of(first))
 }
 
@@ -211,17 +214,22 @@ pub fn store_official_override(data_root: &Path, fields: &Value) -> Result<Value
     if fields
         .get("customRules")
         .and_then(Value::as_str)
-        .is_some_and(|rules| rules.chars().count() > multicc_core::smart_routing::MAX_CUSTOM_RULES_CHARS)
+        .is_some_and(|rules| {
+            rules.chars().count() > multicc_core::smart_routing::MAX_CUSTOM_RULES_CHARS
+        })
     {
         return Err("customRules too long".to_string());
     }
-    let override_value = validated_override(fields)
-        .map_err(|_| "official preset entry rejected".to_string())?;
+    let override_value =
+        validated_override(fields).map_err(|_| "official preset entry rejected".to_string())?;
     let input = js_json_stringify(&json!({ "presets": stored }));
     let output = run_config_presets::normalize(&input)?;
     let (status, body) = persist_and_answer(&file, presets_of(&output), override_value);
     if status != 200 {
-        return Err(body["error"].as_str().unwrap_or("preset store write failed").to_string());
+        return Err(body["error"]
+            .as_str()
+            .unwrap_or("preset store write failed")
+            .to_string());
     }
     Ok(body["presets"][0].clone())
 }
@@ -380,11 +388,20 @@ mod tests {
     #[test]
     fn official_override_merges_on_saved_at() {
         let dir = temp("official-merge");
-        put(&dir, &json!({ "presets": [edited_official("老规则", &[], 10)] }));
-        let (_, body) = merge(&dir, &json!({ "presets": [edited_official("新规则", &[], 20)] }));
+        put(
+            &dir,
+            &json!({ "presets": [edited_official("老规则", &[], 10)] }),
+        );
+        let (_, body) = merge(
+            &dir,
+            &json!({ "presets": [edited_official("新规则", &[], 20)] }),
+        );
         assert_eq!(body["presets"][0]["customRules"], "新规则");
         // Older incoming edit loses; stored wins ties.
-        let (_, body) = merge(&dir, &json!({ "presets": [edited_official("更老", &[], 5)] }));
+        let (_, body) = merge(
+            &dir,
+            &json!({ "presets": [edited_official("更老", &[], 5)] }),
+        );
         assert_eq!(body["presets"][0]["customRules"], "新规则");
         let (_, body) = merge(&dir, &json!({ "presets": [preset("two", 2)] }));
         assert_eq!(body["presets"][0]["customRules"], "新规则");

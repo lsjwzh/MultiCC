@@ -850,16 +850,20 @@ mod tests {
         // ten minutes after every agy catalog refresh. The folded shape is
         // covered by `concrete_tier_precedes_flag_and_preserves_requested_family`.
         const NO_CATALOG: &str = "__test_no_catalog__";
-        let first = build_with_models(&InvocationInput {
-            cmd: "/bin/agy".into(),
-            effective_model: None,
-            model: Some("gemini-4-neon".into()),
-            effort: Some("high".into()),
-            conversation_id: Some("ignored-on-first".into()),
-            is_first_turn: true,
-            role_prompt: Some("reviewer".into()),
-            prompt: "hello".into(),
-        }, NO_CATALOG, None);
+        let first = build_with_models(
+            &InvocationInput {
+                cmd: "/bin/agy".into(),
+                effective_model: None,
+                model: Some("gemini-4-neon".into()),
+                effort: Some("high".into()),
+                conversation_id: Some("ignored-on-first".into()),
+                is_first_turn: true,
+                role_prompt: Some("reviewer".into()),
+                prompt: "hello".into(),
+            },
+            NO_CATALOG,
+            None,
+        );
         assert_eq!(
             first.args,
             vec![
@@ -878,16 +882,20 @@ mod tests {
             "[Role prompt]\nreviewer\n[End of role prompt]\n\nhello"
         );
 
-        let resume = build_with_models(&InvocationInput {
-            cmd: "/bin/agy".into(),
-            effective_model: None,
-            model: Some("gemini-4-neon".into()),
-            effort: Some("low".into()),
-            conversation_id: Some("conv-123".into()),
-            is_first_turn: false,
-            role_prompt: Some("reviewer".into()),
-            prompt: "- follow up".into(),
-        }, NO_CATALOG, None);
+        let resume = build_with_models(
+            &InvocationInput {
+                cmd: "/bin/agy".into(),
+                effective_model: None,
+                model: Some("gemini-4-neon".into()),
+                effort: Some("low".into()),
+                conversation_id: Some("conv-123".into()),
+                is_first_turn: false,
+                role_prompt: Some("reviewer".into()),
+                prompt: "- follow up".into(),
+            },
+            NO_CATALOG,
+            None,
+        );
         assert_eq!(
             resume.args,
             vec![

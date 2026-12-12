@@ -761,7 +761,10 @@ mod tests {
             }),
         )
         .unwrap();
-        assert_eq!(merged.excluded_providers, vec!["claude:relay-1".to_string()]);
+        assert_eq!(
+            merged.excluded_providers,
+            vec!["claude:relay-1".to_string()]
+        );
         assert_eq!(merged.smart.custom_rules, "优先用完中转站额度");
         assert_eq!(merged.smart.preference, "quota_saver");
         assert_eq!(merged.smart.evaluator, "local");
@@ -773,9 +776,11 @@ mod tests {
         assert_eq!(merged.selected_providers, vec!["keep-1".to_string()]);
         assert!(merged.enabled);
         // An absent policy reads as the defaults.
-        assert!(!normalize_with_official_preset(&Value::Null, &Value::Null)
-            .unwrap()
-            .enabled);
+        assert!(
+            !normalize_with_official_preset(&Value::Null, &Value::Null)
+                .unwrap()
+                .enabled
+        );
     }
 
     /// Lines are lines: official and third-party providers share one pool
@@ -790,8 +795,7 @@ mod tests {
         let cfg = normalize(&json!({ "enabled": true, "strategy": "smart" })).unwrap();
         assert!(cfg.allow_cross_trust);
         let ids = |config: &GlobalAutoConfig| -> Vec<String> {
-            build_selection(config, &providers, &[], "claude")
-                .unwrap()["candidates"]
+            build_selection(config, &providers, &[], "claude").unwrap()["candidates"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -845,9 +849,8 @@ mod tests {
         assert_eq!(ids, ["relay-2", "relay-3"], "excluded line must be gone");
 
         // Untouched preset = the previous bare-default behaviour.
-        let plain = config_for_official_preset(
-            &crate::run_config_presets::official_global_smart_preset(),
-        );
+        let plain =
+            config_for_official_preset(&crate::run_config_presets::official_global_smart_preset());
         assert!(plain.smart.custom_rules.is_empty());
         assert!(plain.excluded_providers.is_empty());
         assert_eq!(plain.smart.preference, "balanced");
