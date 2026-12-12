@@ -1096,7 +1096,11 @@ fn validate_routing(facts: &Facts, input: Option<&Value>, candidates: &[Value]) 
                         "invalid_provider_routing",
                     ));
                 }
-                if text.is_empty() { None } else { Some(text.to_string()) }
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(text.to_string())
+                }
             }
             Some(_) => {
                 return RoutingOutcome::Failed(fail_with_code(

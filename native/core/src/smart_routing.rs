@@ -585,7 +585,11 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            let kind = if c.is_official { "官方" } else { "第三方/中转" };
+            let kind = if c.is_official {
+                "官方"
+            } else {
+                "第三方/中转"
+            };
             lines.push(format!(
                 "[#{}] cli={} providerId={} name={} type={} {}{} models=[{}]",
                 c.index,
@@ -2669,9 +2673,17 @@ mod tests {
 
     #[test]
     fn aux_prompt_embeds_custom_rules_and_marks_relay_lines() {
-        let mut relay = mk_candidate(0, "claude", "relay-1", "claude-sonnet-4-6", Some(60.0), None);
+        let mut relay = mk_candidate(
+            0,
+            "claude",
+            "relay-1",
+            "claude-sonnet-4-6",
+            Some(60.0),
+            None,
+        );
         relay.is_official = false;
-        let mut official = mk_candidate(1, "claude", "off-1", "claude-sonnet-4-6", Some(60.0), None);
+        let mut official =
+            mk_candidate(1, "claude", "off-1", "claude-sonnet-4-6", Some(60.0), None);
         official.is_official = true;
         let specs =
             build_aux_candidate_specs(&[relay, official], 1_700_000_000_000.0, 300_000.0, true);

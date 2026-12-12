@@ -722,7 +722,6 @@ pub(super) fn map(turn: &Turn, tool: &str, schema: &Value, args: Value) -> Resul
     })
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

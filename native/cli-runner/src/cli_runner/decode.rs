@@ -3,7 +3,8 @@
 //! and `chat_turn_host::Outcome` frames consumed by `ws_chat_native`.
 use super::super::codex::Event;
 use multicc_core::{
-    agy_stream::AgyStreamDecoder, chat_turn_host::Outcome, zcode_app_server::is_zcode_session_id,
+    agy_stream::AgyStreamDecoder, chat_turn_host::Outcome,
+    mutagen_runtime::AGY_WORKSPACE_SYNC_ERROR, zcode_app_server::is_zcode_session_id,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -222,6 +223,16 @@ impl Decoder {
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or("CLI turn failed")
                         .to_owned();
+                    if self.protocol == Protocol::Agy
+                        && item["error"]["code"] == AGY_WORKSPACE_SYNC_ERROR
+                    {
+                        return Err(Outcome::Result(json!({
+                            "type": "result",
+                            "subtype": AGY_WORKSPACE_SYNC_ERROR,
+                            "is_error": true,
+                            "errors": [message]
+                        })));
+                    }
                     self.last_error = Some(message.clone());
                     return Err(Outcome::Failed(message));
                 }

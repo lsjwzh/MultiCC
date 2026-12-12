@@ -929,7 +929,22 @@ where
             launch.cli
         ));
     }
-    if let Outcome::Failed(error) = &mut outcome {
+    let failure_message = match &mut outcome {
+        Outcome::Failed(error) => Some(error),
+        Outcome::Result(event)
+            if event["subtype"] == multicc_core::mutagen_runtime::AGY_WORKSPACE_SYNC_ERROR =>
+        {
+            event
+                .get_mut("errors")
+                .and_then(|errors| errors.get_mut(0))
+                .and_then(|message| match message {
+                    Value::String(error) => Some(error),
+                    _ => None,
+                })
+        }
+        _ => None,
+    };
+    if let Some(error) = failure_message {
         for secret in launch
             .redactions
             .iter()
@@ -1004,6 +1019,25 @@ mod tests {
             "result":{"status":"SUCCESS","usage":{"input_tokens":10,"output_tokens":5}}
         })));
         assert!(matches!(done, Outcome::Result(v) if v["subtype"] == "success"));
+    }
+
+    #[test]
+    fn agy_decoder_preserves_workspace_sync_failure_code() {
+        use multicc_core::mutagen_runtime::AGY_WORKSPACE_SYNC_ERROR;
+
+        let mut decoder = Decoder::new("agy", Protocol::Agy);
+        let error = terminal(decoder.decode_frame(json!({
+            "event": "result",
+            "result": {
+                "status": "ERROR",
+                "error": "Mutagen 同步根目录不存在",
+                "finished_reason": AGY_WORKSPACE_SYNC_ERROR
+            }
+        })));
+        assert!(matches!(error, Outcome::Result(event)
+            if event["is_error"] == true
+                && event["subtype"] == AGY_WORKSPACE_SYNC_ERROR
+                && event["errors"][0] == "Mutagen 同步根目录不存在"));
     }
 
     #[test]

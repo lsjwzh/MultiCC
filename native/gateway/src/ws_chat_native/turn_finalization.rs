@@ -601,7 +601,13 @@ pub(super) async fn finish(
     )
     .await;
 
-    (phase, awaiting, content, unattended, settled.failure.clone())
+    (
+        phase,
+        awaiting,
+        content,
+        unattended,
+        settled.failure.clone(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
