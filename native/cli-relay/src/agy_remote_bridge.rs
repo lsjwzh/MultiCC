@@ -22,8 +22,9 @@ use tokio::sync::Mutex;
 
 use multicc_core::agy_remote::{
     build_remote_agy_exec_command, build_remote_bootstrap_script, mutagen_session_name,
-    parse_remote_target, posix_shell_quote, remote_workspace_rel_or_abs, RemoteAgyTarget,
-    RemoteExecSpec, DEFAULT_REMOTE_AGY_BIN, FILE_MODE_MUTAGEN, REMOTE_COMMON_PATH_EXPORT,
+    parse_remote_target, posix_shell_quote, remote_workspace_rel_or_abs, workspace_hash,
+    RemoteAgyTarget, RemoteExecSpec, RemoteWorkspaceRecord, DEFAULT_REMOTE_AGY_BIN,
+    FILE_MODE_MUTAGEN, REMOTE_COMMON_PATH_EXPORT,
 };
 use multicc_core::mutagen_runtime::{
     executable_name, has_complete_managed_install, managed_mutagen_agents, managed_mutagen_bin,
@@ -34,6 +35,7 @@ use multicc_core::mutagen_runtime::{
 use crate::host_exec::{generate_token, start_host_exec_server, AsyncHook, HostExecServerConfig};
 
 mod mutagen_session;
+mod remote_gc;
 
 const REMOTE_WS_MARKER: &str = "MULTICC_REMOTE_WS=";
 
@@ -211,10 +213,29 @@ pub async fn run_ssh_script(
     ))
 }
 
+/// Either the existing-session check resolved `$multicc_workspace`, or this turn creates
+/// the directory and resolves it here; registration and the result marker then both read
+/// the one absolute path the remote actually reported.
+fn compose_bootstrap_script(
+    check: Option<&str>,
+    bootstrap: &str,
+    ws_expr: &str,
+    touch: &str,
+) -> String {
+    let prologue = match check {
+        Some(check) => format!("{check}\n{bootstrap}\n"),
+        None => format!(
+            "set -e\n{bootstrap}\nmkdir -p {ws_expr}\ncd {ws_expr}\nmulticc_workspace=\"$(pwd)\"\n"
+        ),
+    };
+    format!("{prologue}{touch}printf '{REMOTE_WS_MARKER}%s\\n' \"$multicc_workspace\"\n")
+}
+
 async fn bootstrap_remote_workspace(
     target: &RemoteAgyTarget,
     remote_ws_rel_or_abs: &str,
     existing: Option<(&str, bool)>,
+    record: &RemoteWorkspaceRecord,
 ) -> Result<String, String> {
     let ws_expr = if remote_ws_rel_or_abs.starts_with('/') {
         posix_shell_quote(remote_ws_rel_or_abs)
@@ -226,17 +247,20 @@ async fn bootstrap_remote_workspace(
     } else {
         build_remote_bootstrap_script(target.remote_home.as_deref())
     };
-    let full_script = if let Some((expected_path, require_contents)) = existing {
-        let check = mutagen_session::remote_workspace_check_script(
+    let check = existing.map(|(expected_path, require_contents)| {
+        mutagen_session::remote_workspace_check_script(
             target,
             remote_ws_rel_or_abs,
             expected_path,
             require_contents,
-        );
-        format!("{check}\n{bootstrap}\nprintf '{REMOTE_WS_MARKER}%s\\n' \"$multicc_workspace\"\n")
-    } else {
-        format!("set -e\n{bootstrap}\nmkdir -p {ws_expr}\ncd {ws_expr}\nprintf '{REMOTE_WS_MARKER}%s\\n' \"$(pwd)\"\n")
-    };
+        )
+    });
+    let full_script = compose_bootstrap_script(
+        check.as_deref(),
+        &bootstrap,
+        &ws_expr,
+        &remote_gc::touch_script(record),
+    );
 
     let (code, stdout, stderr) =
         run_ssh_script(target, &full_script, Duration::from_secs(30)).await?;
@@ -957,13 +981,30 @@ pub async fn serve(args: &[String]) -> i32 {
         &machine_id,
         &local_root_str,
     );
+    let session_name = mutagen_session_name(&machine_id, &local_root_str);
+    let record = RemoteWorkspaceRecord {
+        hash: workspace_hash(&local_root_str),
+        local_root: local_root_str.clone(),
+        session_name: if target.file_mode == FILE_MODE_MUTAGEN {
+            session_name.clone()
+        } else {
+            String::new()
+        },
+        last_used_at: remote_gc::now_secs(),
+    };
     let (remote_abs_ws, mutagen_session) = if target.file_mode == FILE_MODE_MUTAGEN {
         if let Err(err) = check_mutagen_available().await {
             emit_bridge_result_error(&err, AGY_WORKSPACE_SYNC_ERROR);
             return 1;
         }
-        let session_name = mutagen_session_name(&machine_id, &local_root_str);
-        match mutagen_session::initialize(&target, &session_name, &local_root, &remote_ws_rel).await
+        match mutagen_session::initialize(
+            &target,
+            &session_name,
+            &local_root,
+            &remote_ws_rel,
+            &record,
+        )
+        .await
         {
             Ok((ws, session)) => (ws, Some(session)),
             Err(err) => {
@@ -972,7 +1013,7 @@ pub async fn serve(args: &[String]) -> i32 {
             }
         }
     } else {
-        match bootstrap_remote_workspace(&target, &remote_ws_rel, None).await {
+        match bootstrap_remote_workspace(&target, &remote_ws_rel, None, &record).await {
             Ok(ws) => (ws, None),
             Err(err) => {
                 emit_bridge_error(&err);
@@ -1133,13 +1174,27 @@ pub async fn serve(args: &[String]) -> i32 {
     };
     let stderr_tail = stderr_task.await.unwrap_or_default();
 
-    if let Some(session) = mutagen_session {
+    if let Some(session) = mutagen_session.as_ref() {
         if let Err(err) = session.flush().await {
             eprintln!("[agy-remote-bridge] post-turn mutagen flush warning: {err}");
         }
     }
 
     server_handle.abort();
+
+    // Reclaiming idle replicas runs after the turn has fully delivered its result, so a
+    // slow or failing sweep can never degrade the turn itself.
+    if let Err(err) = remote_gc::maybe_sweep(
+        &target,
+        &remote_abs_ws,
+        mutagen_session
+            .as_ref()
+            .map(mutagen_session::ActiveSession::cli),
+    )
+    .await
+    {
+        eprintln!("[agy-remote-bridge] remote workspace sweep warning: {err}");
+    }
 
     if status_code != 0 && !saw_result_event {
         let detail = stderr_tail.trim();
@@ -1160,6 +1215,59 @@ mod tests {
     use axum::routing::get;
     use axum::Router;
     use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn bootstrap_creates_the_workspace_and_registers_it_outside_the_synced_root() {
+        let home = std::env::temp_dir().join(format!(
+            "multicc-bootstrap-compose-{}-{}",
+            std::process::id(),
+            remote_gc::now_secs()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let local_root = "/Users/me/it's mine/app";
+        let machine = "mac-a";
+        let remote_ws_rel = remote_workspace_rel_or_abs(None, machine, local_root);
+        let record = RemoteWorkspaceRecord {
+            hash: workspace_hash(local_root),
+            local_root: local_root.to_string(),
+            session_name: mutagen_session_name(machine, local_root),
+            last_used_at: 1_700_000_000,
+        };
+        let script = compose_bootstrap_script(
+            None,
+            "",
+            &format!("\"$HOME/\"{}", posix_shell_quote(&remote_ws_rel)),
+            &remote_gc::touch_script(&record),
+        );
+
+        let out = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let workspace = home.join(&remote_ws_rel);
+        let registry = workspace
+            .parent()
+            .unwrap()
+            .join(multicc_core::agy_remote::REMOTE_WORKSPACE_REGISTRY_DIR);
+        let registered = std::fs::read_to_string(registry.join(format!("{}.json", record.hash)));
+        let synced_entries = std::fs::read_dir(&workspace).map(|dir| dir.count());
+        std::fs::remove_dir_all(&home).unwrap();
+
+        assert_eq!(out.status.code(), Some(0));
+        // The marker reports the resolved absolute path, not the `$HOME`-relative form.
+        assert_eq!(
+            stdout.trim(),
+            format!("{REMOTE_WS_MARKER}{}", workspace.to_string_lossy())
+        );
+        // The replica is registered one level up, so the synced root stays empty.
+        assert_eq!(synced_entries.unwrap(), 0);
+        assert_eq!(
+            serde_json::from_str::<RemoteWorkspaceRecord>(registered.unwrap().trim()).unwrap(),
+            record
+        );
+    }
 
     #[tokio::test]
     async fn install_managed_mutagen_downloads_extracts_verifies_and_activates() {

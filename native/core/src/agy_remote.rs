@@ -68,6 +68,9 @@ pub struct RemoteAgyTarget {
     pub remote_home: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_workspace_base: Option<String>,
+    /// 远端副本保留期（天）：`None` 用默认 14 天，`Some(0)` 关闭自动回收。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_workspace_retention_days: Option<u64>,
     #[serde(default = "default_file_mode")]
     pub file_mode: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -100,6 +103,12 @@ pub struct RemoteAgyTarget {
 impl RemoteAgyTarget {
     pub fn is_relay(&self) -> bool {
         self.transport == TRANSPORT_RELAY
+    }
+
+    /// 远端副本保留期（天），0 表示用户显式关闭了自动回收。
+    pub fn retention_days(&self) -> u64 {
+        self.remote_workspace_retention_days
+            .unwrap_or(DEFAULT_REMOTE_WORKSPACE_RETENTION_DAYS)
     }
 
     /// 面向列表 API 的脱敏 JSON：绝不向浏览器明文回传 `relayAuthToken`，仅标出 `hasRelayToken`。
@@ -205,6 +214,7 @@ pub fn parse_remote_target(raw: &Value) -> Result<RemoteAgyTarget, String> {
             remote_agy_bin: None,
             remote_home: None,
             remote_workspace_base: None,
+            remote_workspace_retention_days: None,
             file_mode: FILE_MODE_REMOTE_MCP.to_string(),
             extra_ignores: Vec::new(),
             host_machine_id: None,
@@ -261,6 +271,7 @@ pub fn parse_remote_target(raw: &Value) -> Result<RemoteAgyTarget, String> {
     let remote_agy_bin = clean_opt("remoteAgyBin", false)?;
     let remote_home = clean_opt("remoteHome", true)?;
     let remote_workspace_base = clean_opt("remoteWorkspaceBase", false)?;
+    let remote_workspace_retention_days = parse_retention_days(obj)?;
     let host_machine_id = clean_opt("hostMachineId", false)?;
     let host_account_id = clean_opt("hostAccountId", false)?;
     if let Some(ref hid) = host_account_id {
@@ -304,6 +315,7 @@ pub fn parse_remote_target(raw: &Value) -> Result<RemoteAgyTarget, String> {
         remote_agy_bin,
         remote_home,
         remote_workspace_base,
+        remote_workspace_retention_days,
         file_mode,
         extra_ignores,
         host_machine_id,
@@ -314,6 +326,24 @@ pub fn parse_remote_target(raw: &Value) -> Result<RemoteAgyTarget, String> {
         relay_auth_token: None,
         relay_share_id: None,
     })
+}
+
+fn parse_retention_days(obj: &serde_json::Map<String, Value>) -> Result<Option<u64>, String> {
+    let invalid = || {
+        format!(
+            "remoteWorkspaceRetentionDays 必须是 0-{MAX_REMOTE_WORKSPACE_RETENTION_DAYS} 的整数天（0 表示不回收）"
+        )
+    };
+    let raw = match obj.get("remoteWorkspaceRetentionDays") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) if s.trim().is_empty() => return Ok(None),
+        Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+        Some(_) => None,
+    };
+    raw.filter(|days| *days <= MAX_REMOTE_WORKSPACE_RETENTION_DAYS)
+        .map(Some)
+        .ok_or_else(invalid)
 }
 
 /// 单引号安全转义（POSIX sh / bash / zsh 通用）。
@@ -377,6 +407,79 @@ pub fn mutagen_session_name(machine_id: &str, local_cwd: &str) -> String {
         .take(12)
         .collect();
     format!("multicc-{mid}-{}", workspace_hash(local_cwd))
+}
+
+/// 远端副本登记目录名：与各 `<workspace_hash>` 同机同级，位于所有 Mutagen 同步根之外，
+/// 因此登记信息既不会被同步回本地真机，也不会被 `<workspace_hash>` 的回收波及。
+pub const REMOTE_WORKSPACE_REGISTRY_DIR: &str = ".multicc-registry";
+/// 远端副本默认保留期：连续多少天未被任何回合使用后可回收（0 表示永不回收）。
+pub const DEFAULT_REMOTE_WORKSPACE_RETENTION_DAYS: u64 = 14;
+/// 保留期上限，避免把远端副本永久钉死在磁盘上又看不出是配置失误。
+pub const MAX_REMOTE_WORKSPACE_RETENTION_DAYS: u64 = 3650;
+
+/// 远端副本登记项：由本地真机在每轮引导时写入远端。
+/// `last_used_at` 取本地时钟，回收判定也在本地比较，远端时钟漂移不影响结论。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteWorkspaceRecord {
+    pub hash: String,
+    #[serde(default)]
+    pub local_root: String,
+    #[serde(default)]
+    pub session_name: String,
+    #[serde(default)]
+    pub last_used_at: u64,
+}
+
+/// `workspace_hash` 产出固定 12 位小写十六进制，回收前按同一形状复核，
+/// 确保永远不会把 `.multicc-registry` 或任何人工目录当成可回收副本。
+pub fn is_workspace_hash(value: &str) -> bool {
+    value.len() == 12
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// 从远端工作区绝对路径 `<base>/<machine_id>/<hash>` 推出同机登记目录与该副本的哈希段。
+/// 只接受绝对路径：回收永远基于远端引导实际返回的真实路径，不基于本地拼接的相对路径。
+pub fn split_remote_workspace_path(remote_workspace_abs: &str) -> Option<(String, String)> {
+    let (parent, hash) = remote_workspace_abs.rsplit_once('/')?;
+    if !parent.starts_with('/') || parent.len() < 2 || !is_workspace_hash(hash) {
+        return None;
+    }
+    Some((
+        format!("{parent}/{REMOTE_WORKSPACE_REGISTRY_DIR}"),
+        hash.to_string(),
+    ))
+}
+
+/// 纯决策：挑出可回收的远端副本。
+/// - 永不回收本轮正在使用的 `keep`；
+/// - 永不回收 `in_use` 中仍被本地同步会话正常引用的副本；
+/// - 仅回收最后使用时间早于保留期的副本；缺少时间基准（`last_used_at == 0`）的一律留待下轮补登记；
+/// - `retention_days` 为 0 时整体关闭回收。
+pub fn plan_remote_workspace_sweep(
+    records: &[RemoteWorkspaceRecord],
+    now: u64,
+    retention_days: u64,
+    keep: &str,
+    in_use: &[String],
+) -> Vec<String> {
+    if retention_days == 0 {
+        return Vec::new();
+    }
+    let cutoff = now.saturating_sub(retention_days.saturating_mul(86_400));
+    records
+        .iter()
+        .filter(|record| {
+            is_workspace_hash(&record.hash)
+                && record.hash != keep
+                && !in_use.iter().any(|hash| hash == &record.hash)
+                && record.last_used_at > 0
+                && record.last_used_at < cutoff
+        })
+        .map(|record| record.hash.clone())
+        .collect()
 }
 
 pub fn resolve_mutagen_ignores(extra: &[String]) -> Vec<String> {
@@ -835,6 +938,119 @@ mod tests {
         assert!(parse_remote_target(&json!({ "sshTarget": "-oProxyCommand=bad" })).is_err());
         assert!(parse_remote_target(&json!({ "sshTarget": "host with space" })).is_err());
         assert!(parse_remote_target(&json!({ "sshTarget": "vps", "fileMode": "ftp" })).is_err());
+    }
+
+    fn record(hash: &str, last_used_at: u64) -> RemoteWorkspaceRecord {
+        RemoteWorkspaceRecord {
+            hash: hash.to_string(),
+            local_root: "/Users/me/app".to_string(),
+            session_name: format!("multicc-macos-aaaa-{hash}"),
+            last_used_at,
+        }
+    }
+
+    #[test]
+    fn only_generated_hash_names_are_recognized_as_reclaimable_replicas() {
+        assert!(is_workspace_hash(&workspace_hash("/Users/me/app")));
+        assert!(is_workspace_hash("0123456789ab"));
+        assert!(!is_workspace_hash("0123456789AB"));
+        assert!(!is_workspace_hash("0123456789ab0"));
+        assert!(!is_workspace_hash("0123456789a"));
+        assert!(!is_workspace_hash(REMOTE_WORKSPACE_REGISTRY_DIR));
+        assert!(!is_workspace_hash(".."));
+        assert!(!is_workspace_hash(""));
+
+        let registry =
+            format!("/home/vps/.multicc-remote/workspaces/mac-a/{REMOTE_WORKSPACE_REGISTRY_DIR}");
+        assert_eq!(
+            split_remote_workspace_path("/home/vps/.multicc-remote/workspaces/mac-a/0123456789ab"),
+            Some((registry, "0123456789ab".to_string()))
+        );
+        // A relative path, a non-hash leaf or a root-level leaf never yields a sweep target.
+        assert_eq!(
+            split_remote_workspace_path(".multicc-remote/workspaces/mac-a/0123456789ab"),
+            None
+        );
+        assert_eq!(
+            split_remote_workspace_path("/home/vps/workspaces/scratch"),
+            None
+        );
+        assert_eq!(split_remote_workspace_path("/0123456789ab"), None);
+        assert_eq!(split_remote_workspace_path("0123456789ab"), None);
+    }
+
+    #[test]
+    fn sweep_spares_the_current_replica_live_sessions_and_anything_inside_retention() {
+        let now = 30 * 86_400;
+        let keep = "aaaaaaaaaaaa";
+        let records = vec![
+            record(keep, 1),
+            record("bbbbbbbbbbbb", 1),
+            record("cccccccccccc", now - 13 * 86_400),
+            record("dddddddddddd", now - 15 * 86_400),
+            record("eeeeeeeeeeee", 0),
+            record("not-a-hash", 1),
+        ];
+        let in_use = vec!["bbbbbbbbbbbb".to_string()];
+
+        // Default retention: only the long-idle replica with a known baseline is reclaimed.
+        assert_eq!(
+            plan_remote_workspace_sweep(
+                &records,
+                now,
+                DEFAULT_REMOTE_WORKSPACE_RETENTION_DAYS,
+                keep,
+                &in_use
+            ),
+            vec!["dddddddddddd".to_string()]
+        );
+        // Zero disables reclaiming entirely.
+        assert!(plan_remote_workspace_sweep(&records, now, 0, keep, &in_use).is_empty());
+        // Dropping the live session and shortening retention widens the set, but the
+        // current replica and the one without a baseline stay regardless.
+        assert_eq!(
+            plan_remote_workspace_sweep(&records, now, 12, keep, &[]),
+            vec![
+                "bbbbbbbbbbbb".to_string(),
+                "cccccccccccc".to_string(),
+                "dddddddddddd".to_string()
+            ]
+        );
+        // A clock far behind the recorded timestamps must not reclaim everything.
+        assert!(plan_remote_workspace_sweep(&records, 0, 1, keep, &[]).is_empty());
+    }
+
+    #[test]
+    fn retention_days_accepts_integers_and_digit_strings_only() {
+        let base =
+            |value: Value| json!({"sshTarget": "user@host", "remoteWorkspaceRetentionDays": value});
+        let days = |value: Value| {
+            parse_remote_target(&base(value))
+                .map(|target| target.retention_days())
+                .map_err(|err| err.contains("remoteWorkspaceRetentionDays"))
+        };
+        assert_eq!(
+            parse_remote_target(&json!({"sshTarget": "user@host"}))
+                .unwrap()
+                .retention_days(),
+            DEFAULT_REMOTE_WORKSPACE_RETENTION_DAYS
+        );
+        assert_eq!(days(json!(0)), Ok(0));
+        assert_eq!(days(json!(30)), Ok(30));
+        assert_eq!(days(json!("30")), Ok(30));
+        assert_eq!(days(json!("")), Ok(DEFAULT_REMOTE_WORKSPACE_RETENTION_DAYS));
+        assert_eq!(
+            days(json!(null)),
+            Ok(DEFAULT_REMOTE_WORKSPACE_RETENTION_DAYS)
+        );
+        assert_eq!(days(json!(-1)), Err(true));
+        assert_eq!(days(json!(1.5)), Err(true));
+        assert_eq!(days(json!("7 days")), Err(true));
+        assert_eq!(days(json!(true)), Err(true));
+        assert_eq!(
+            days(json!(MAX_REMOTE_WORKSPACE_RETENTION_DAYS + 1)),
+            Err(true)
+        );
     }
 
     #[test]
