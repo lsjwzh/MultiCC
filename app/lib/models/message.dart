@@ -1098,6 +1098,31 @@ class SessionProviderRouting {
   /// byte. An unknown future value is carried, never interpreted.
   final String? tiering;
 
+  // ── 智能切换（routing.provider == 'smart'）独有的旋钮 ───────────────────
+  //
+  // 和上面的 model/timeoutMs 一样：`null` = 存下来的块本来就没这个键，保存时
+  // 不能凭空补上。老池子（jev / price / manual）这些键一个都不写。
+  /// `'aux'` / `'jev'` / `'local'`：难度交给谁判断。
+  final String? evaluator;
+
+  /// `'quality'` / `'balanced'` / `'quota_saver'`。
+  final String? preference;
+
+  /// AI 是否可以自己调推理强度（false 时候选不写 `effort`）。
+  final bool? allowAutoEffort;
+
+  /// 任务中重新评估的间隔（毫秒；0 = 每轮）。
+  final int? reevalIntervalMs;
+
+  /// 写给 AI 的额外选线规则（≤1000 字；evaluator 为 local 时不写）。
+  final String? customRules;
+
+  /// `'exclude'`（排除若干原始线路）或 `'include'`（只用候选里的线路）。
+  final String? poolMode;
+
+  /// 排除的线路（`cli:providerId`）；只在 [poolMode] == 'exclude' 时有意义。
+  final List<String>? excludedProviders;
+
   const SessionProviderRouting({
     this.version = 1,
     this.provider = 'jev',
@@ -1108,10 +1133,20 @@ class SessionProviderRouting {
     this.timeoutMs,
     this.escalation,
     this.tiering,
+    this.evaluator,
+    this.preference,
+    this.allowAutoEffort,
+    this.reevalIntervalMs,
+    this.customRules,
+    this.poolMode,
+    this.excludedProviders,
   });
 
   /// Whether the ladder is the price table's rather than the pool's own.
   bool get priceTiered => tiering == 'price';
+
+  /// 智能切换（服务端把 provider 写成 smart / tiering 写成 intelligence）。
+  bool get smart => provider == 'smart' || tiering == 'intelligence';
 
   /// What the router does with a message it could not judge; the server reads a
   /// missing key as 'strong'.
@@ -1150,7 +1185,27 @@ class SessionProviderRouting {
       tiering: (json['tiering']?.toString().trim().isEmpty ?? true)
           ? null
           : json['tiering'].toString().trim(),
+      evaluator: _nonEmpty(json['evaluator']),
+      preference: _nonEmpty(json['preference']),
+      allowAutoEffort: json['allowAutoEffort'] is bool
+          ? json['allowAutoEffort'] as bool
+          : null,
+      reevalIntervalMs: (json['reevalIntervalMs'] as num?)?.toInt(),
+      customRules: _nonEmpty(json['customRules']),
+      poolMode: _nonEmpty(json['poolMode']),
+      excludedProviders: json['excludedProviders'] is List
+          ? [
+              for (final item in json['excludedProviders'] as List)
+                if (item?.toString().trim().isNotEmpty ?? false)
+                  item.toString().trim(),
+            ]
+          : null,
     );
+  }
+
+  static String? _nonEmpty(Object? value) {
+    final text = value?.toString().trim();
+    return text == null || text.isEmpty ? null : text;
   }
 
   Map<String, dynamic> toJson() => {
@@ -1165,6 +1220,14 @@ class SessionProviderRouting {
     if (model != null) 'model': model,
     if (timeoutMs != null) 'timeoutMs': timeoutMs,
     if (escalation != null) 'escalation': escalation,
+    // 智能切换的旋钮同样「absent 不写」：非 smart 块照旧逐字节不变。
+    if (evaluator != null) 'evaluator': evaluator,
+    if (preference != null) 'preference': preference,
+    if (allowAutoEffort != null) 'allowAutoEffort': allowAutoEffort,
+    if (reevalIntervalMs != null) 'reevalIntervalMs': reevalIntervalMs,
+    if (customRules != null) 'customRules': customRules,
+    if (poolMode != null) 'poolMode': poolMode,
+    if (excludedProviders != null) 'excludedProviders': excludedProviders,
   };
 }
 

@@ -32,6 +32,7 @@ async fn downloads_newer_catalog_falls_back_to_secondary_and_preserves_overrides
         "user-custom-v1".to_string(),
         ModelProfile {
             family: "custom".to_string(),
+            tier_group: String::new(),
             base_score: 96.0,
             domains: BTreeMap::new(),
             effort_delta: BTreeMap::new(),

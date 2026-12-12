@@ -19,6 +19,12 @@ pub const DEFAULT_CROSS_CLI_PENALTY: f64 = 14.0;
 pub const DEFAULT_SMART_EVALUATOR: &str = "aux";
 pub const DEFAULT_AUX_EVAL_TIMEOUT_MS: u64 = 2500;
 const MAX_EXPANDED_MODELS_PER_PROVIDER: usize = 12;
+/// Soft penalty on an older generation of a tier when the same line also offers
+/// the newest one. Sized to outrun the "over-provisioned" penalty a newer model
+/// pays for scoring ~3 points higher (up to ~11 under typical quota pressure),
+/// while staying below the hard signals (cross-CLI 14 is a different axis, and
+/// an exhausted or unhealthy line is filtered out before scoring).
+const SUPERSEDED_TIER_PENALTY: f64 = 18.0;
 const MAX_AUX_PROMPT_CHARS: usize = 2400;
 const MAX_AUX_CANDIDATES_IN_PROMPT: usize = 24;
 
@@ -1890,9 +1896,24 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
 
     let mut scored: Vec<(SmartPick, i64)> = Vec::new();
     for (c, base_health) in &eligible {
-        for model_opt in candidate_models(c) {
+        let models = candidate_models(c);
+        // Tier groups whose newest generation this line actually offers. An
+        // older generation of the same tier is then only a fallback: a newer
+        // model does the same job in fewer tokens, so defaulting to the older
+        // one costs more for less. Groups whose newest member is absent stay
+        // unpenalized — the old model is all this line has.
+        let tiers_with_newest: HashSet<String> = models
+            .iter()
+            .filter_map(|model| intelligence_catalog::tier_standing(model.as_deref()?))
+            .filter_map(|(group, is_newest)| is_newest.then_some(group))
+            .collect();
+        for model_opt in models {
             let model_str = model_opt.as_deref().unwrap_or("");
             let resolved = intelligence_catalog::resolve_model(model_str);
+            let superseded = intelligence_catalog::tier_standing(model_str)
+                .is_some_and(|(group, is_newest)| {
+                    !is_newest && tiers_with_newest.contains(&group)
+                });
 
             // Agy 不同模型可能属于不同配额桶（Gemini vs Claude/GPT），按模型重算额度健康度
             let health = if c.cli == "agy" && model_opt.is_some() {
@@ -2007,7 +2028,14 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                     utility -= req.cross_cli_penalty;
                 }
 
-                // 4) 用户原始优先级微弱平局打破
+                // 4) 同档位旧代让位：扣掉足以压过「过配惩罚」的分，这样额度紧张时
+                // 也不会为了省分去挑同档位的上一代（它更费 token，总成本更高）。
+                // 不是判死刑：最新代被额度/能力过滤掉后旧代仍会被选中。
+                if superseded {
+                    utility -= SUPERSEDED_TIER_PENALTY;
+                }
+
+                // 5) 用户原始优先级微弱平局打破
                 utility -= (c.priority.clamp(0, 100) as f64) * 0.05;
 
                 scored.push((
@@ -2306,6 +2334,65 @@ mod tests {
             claude_workflow: None,
             route_health: None,
         }
+    }
+
+    /// A line offering several generations of one tier defaults to the newest;
+    /// the older one is only a fallback when the line does not have the new one.
+    #[test]
+    fn newest_generation_of_a_tier_wins_when_the_line_offers_it() {
+        let mut both = mk_candidate(0, "claude", "p-both", "claude-opus-4-6", Some(10.0), None);
+        both.auto_model = true;
+        both.model = None;
+        both.model_options = vec![
+            "claude-opus-4-6".to_string(),
+            "claude-opus-5-5".to_string(),
+            "claude-sonnet-4-6".to_string(),
+            "claude-sonnet-5-5".to_string(),
+        ];
+        let hard = "重构这个支付模块的架构：拆分幂等、对账与退款三条链路，排查偶发的双扣 bug 并给出迁移方案";
+        // Easy tasks land on the mid tier, hard ones on the top tier — both
+        // times on the newest generation of that tier.
+        for (text, expected) in [
+            ("帮我翻译一下 Hello World", "claude-sonnet-5-5"),
+            (hard, "claude-opus-5-5"),
+        ] {
+            let out = select_best(&base_req(text, vec![both.clone()])).chosen.expect("a pick");
+            assert_eq!(out.model.as_deref(), Some(expected), "{text}");
+        }
+        // Mid-tier demand lands on the newest sonnet, not on the previous one.
+        let out = select_best(&base_req("给这个函数补三处单元测试并修一个类型报错", vec![both.clone()])).chosen.expect("a pick");
+        assert_eq!(out.model.as_deref(), Some("claude-sonnet-5-5"));
+
+        // Control: a line that only has the previous generation is picked as before.
+        let old_only = mk_candidate(0, "claude", "p-old", "claude-opus-4-6", Some(10.0), None);
+        let out = select_best(&base_req(hard, vec![old_only])).chosen.expect("a pick");
+        assert_eq!(out.model.as_deref(), Some("claude-opus-4-6"));
+
+        // Same for codex: the previous codex generation yields to the newest.
+        let mut codex = mk_candidate(0, "codex", "p-codex", "gpt-5.2-codex", Some(10.0), None);
+        codex.auto_model = true;
+        codex.model = None;
+        codex.model_options = vec!["gpt-5.2-codex".to_string(), "gpt-5.3-codex".to_string()];
+        let out = select_best(&base_req(hard, vec![codex])).chosen.expect("a pick");
+        assert_eq!(out.model.as_deref(), Some("gpt-5.3-codex"));
+    }
+
+    /// Different tiers are never folded into one group: the pro model keeps
+    /// winning hard tasks even though the standard model scores close to it.
+    #[test]
+    fn different_tiers_are_not_treated_as_generations() {
+        assert!(intelligence_catalog::tier_standing("gpt-5.4-pro").is_none());
+        assert!(intelligence_catalog::tier_standing("gpt-5.4").is_none());
+        let mut line = mk_candidate(0, "codex", "p-gpt", "gpt-5.4", Some(10.0), None);
+        line.auto_model = true;
+        line.model = None;
+        line.model_options = vec!["gpt-5.4".to_string(), "gpt-5.4-pro".to_string()];
+        let out = select_best(&base_req(
+            "重构这个支付模块的架构：拆分幂等、对账与退款三条链路，排查偶发的双扣 bug 并给出迁移方案",
+            vec![line],
+        ))
+        .chosen.expect("a pick");
+        assert_eq!(out.model.as_deref(), Some("gpt-5.4-pro"));
     }
 
     #[test]

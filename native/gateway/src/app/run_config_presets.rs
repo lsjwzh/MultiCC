@@ -189,6 +189,43 @@ fn persist_and_answer(file: &Path, presets: Value, override_value: Option<Value>
     )
 }
 
+/// The official 「全局智能」 preset as this machine knows it: the built-in base
+/// with the user's saved edits folded in. Every reader of the global smart
+/// policy goes through here, so there is one 「全局智能」 and not one per
+/// caller.
+pub fn load_official_preset(data_root: &Path) -> Value {
+    run_config_presets::official_preset_with_override(
+        read_file(&data_root.join(FILE_NAME)).1.as_ref(),
+    )
+}
+
+/// Saves the user-editable half of the official preset. `fields` may be a
+/// partial entry — anything left out reads as "built-in default". An empty
+/// diff clears the stored override. Returns the merged preset.
+pub fn store_official_override(data_root: &Path, fields: &Value) -> Result<Value, String> {
+    let file = data_root.join(FILE_NAME);
+    let (stored, _) = read_file(&file);
+    // The preset kernel truncates over-long rules rather than rejecting them,
+    // which is fine for a hand-typed entry but would silently replace good
+    // stored rules with a cut-off copy when a whole config is saved here.
+    if fields
+        .get("customRules")
+        .and_then(Value::as_str)
+        .is_some_and(|rules| rules.chars().count() > multicc_core::smart_routing::MAX_CUSTOM_RULES_CHARS)
+    {
+        return Err("customRules too long".to_string());
+    }
+    let override_value = validated_override(fields)
+        .map_err(|_| "official preset entry rejected".to_string())?;
+    let input = js_json_stringify(&json!({ "presets": stored }));
+    let output = run_config_presets::normalize(&input)?;
+    let (status, body) = persist_and_answer(&file, presets_of(&output), override_value);
+    if status != 200 {
+        return Err(body["error"].as_str().unwrap_or("preset store write failed").to_string());
+    }
+    Ok(body["presets"][0].clone())
+}
+
 /// `GET /api/run-config/presets`.
 pub fn get(data_root: &Path) -> (u16, Value) {
     let (stored, override_value) = read_file(&data_root.join(FILE_NAME));
@@ -376,6 +413,35 @@ mod tests {
         assert_eq!(official["poolMode"], "exclude");
         assert_eq!(official["protocol"], "anthropic");
         assert_eq!(official["customRules"], "规则");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Both APIs write the same store: what `/api/global-auto-provider` saves is
+    /// what the run-config dialog reads back, and the other way round.
+    #[test]
+    fn official_override_is_shared_by_store_and_presets_api() {
+        let dir = temp("official-shared");
+        let saved = store_official_override(
+            &dir,
+            &json!({ "customRules": "优先用完中转站额度", "excludedProviders": ["claude:relay-1"] }),
+        )
+        .unwrap();
+        assert_eq!(saved["customRules"], "优先用完中转站额度");
+        assert_eq!(get(&dir).1["presets"][0], saved);
+        assert_eq!(load_official_preset(&dir), saved);
+        // Rejected shapes never clobber what is stored.
+        let too_long = "字".repeat(1001);
+        assert!(store_official_override(&dir, &json!({ "customRules": too_long })).is_err());
+        assert_eq!(
+            load_official_preset(&dir)["customRules"],
+            "优先用完中转站额度"
+        );
+        // A save replaces the whole override: a field left out goes back to the
+        // built-in default (callers always send every field they own).
+        let updated =
+            store_official_override(&dir, &json!({ "smartPreference": "quality" })).unwrap();
+        assert_eq!(updated["smartPreference"], "quality");
+        assert!(updated.get("customRules").is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

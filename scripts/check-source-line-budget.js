@@ -872,8 +872,10 @@ const REVIEWED_EXEMPTIONS = Object.freeze({
     // +1 双语键（runConfigPresetOfficialAppliedSaved）：套用官方预设「全局智能」时提示
     // 它带着本机保存过的自定义规则/排除线路，重跑实测 11370/742634
     // （countLines 量法是 split(/\n/).length，比 wc -l 多一格行尾换行）。
-    maxLines: 11370,
-    maxBytes: 742634,
+    // +35 双语键（App 智能切换区：偏好/判断来源/重评间隔/自定义规则/排除线路），
+    // 重跑实测 11440/747959。
+    maxLines: 11440,
+    maxBytes: 747959,
     reason: 'generated bilingual dictionary (scripts/generate-i18n.js) — data, not hand-written source',
   }),
 });

@@ -1700,6 +1700,72 @@
     return [...builtins, ...user];
   }
 
+  // 「这份池子出自哪份预设」的判定与出处。纯函数，run-config.js 只做转发。
+  function createPresetMatcher({ clean }) {
+    const rows = list => poolRows(list, clean);
+    // 认出一份预设：presetId 最可靠（预设后来改名或加减线路也还指着它）；老记录
+    // 退回池子指纹；再退一步，池子是某份预设删过线路后的样子 —— 只有唯一命中才算，
+    // 两份预设都包含它就宁可不说名字。
+    function matchPreset(selection, presets) {
+      const named = (Array.isArray(presets) ? presets : [])
+        .filter(item => item && !item.recent && clean(item.name) && Array.isArray(item.candidates));
+      if (!named.length) return null;
+      const presetId = clean(selection && selection.presetId);
+      if (presetId) {
+        const byId = named.find(item => clean(item.id) === presetId);
+        if (byId) return byId;
+      }
+      const pool = rows(selection && selection.candidates);
+      if (!pool.length) return null;
+      const exact = named.find(item => samePool(rows(item.candidates), pool));
+      if (exact) return exact;
+      const contains = named.filter(item => poolIsSubset(pool, rows(item.candidates)));
+      return contains.length === 1 ? contains[0] : null;
+    }
+    // 保存时把出处写进 providerSelection：用户明确套用过的优先，否则由 matchPreset
+    // 按池子认；都不中就不写，免得给手搭的池子凭空安一个名字。
+    function presetProvenance(selection, presets, activeId) {
+      const list = Array.isArray(presets) ? presets : [];
+      const applied = list.find(item => item && !item.recent && clean(item.name) && clean(item.id) === clean(activeId));
+      if (applied) return clean(applied.id);
+      const hit = matchPreset(selection, list);
+      return hit ? clean(hit.id) : '';
+    }
+    return { matchPreset, presetProvenance };
+  }
+
+  // 首次引导只记「看过了」这一个事实；存储被禁（Safari 私密窗口等）时读不到
+  // 就当作没看过，写失败也不抛 —— 引导只是提示，不能拦住对话框。
+  function createGuideFlags(key) {
+    const seen = (storage) => {
+      try {
+        if (!storage || typeof storage.getItem !== 'function') return false;
+        return !!storage.getItem(key);
+      } catch (_) { return false; }
+    };
+    const mark = (storage) => {
+      try {
+        if (!storage || typeof storage.setItem !== 'function') return false;
+        storage.setItem(key, '1');
+        return true;
+      } catch (_) { return false; }
+    };
+    return { seen, mark };
+  }
+
+  function routeLabel(pickLabel, count, presetName) {
+    return `⚡ 自动 · ${presetName ? `${presetName} · ` : ''}${pickLabel} · ${count} 条`;
+  }
+
+  // 把 pillModel 的结果拼成一行文字（含「本轮 …」那段）。
+  function pillText(model) {
+    if (!model) return '';
+    const head = model.tone === 'auto'
+      ? [model.text, model.turn ? `本轮 ${model.turn}` : ''].filter(Boolean).join(' ｜')
+      : model.text;
+    return head;
+  }
+
   function renderPresetBar({ doc, el, option, show, tt, presets, activePresetId, presetSelect, presetDelete, presetChips, missingCount, missingSuffix, onApply, onDelete }) {
     const labelOf = item => {
       const base = item.name || tt('runConfigPresetRecent', '最近用过');
@@ -1745,5 +1811,5 @@
     return resolvedActiveId;
   }
 
-  return Object.freeze({ BORROWED_ONLY_CLIS, OFFICIAL_GLOBAL_SMART_PRESET_ID, collectPrimarySmartLines, createJevPanel, createAccountSection, createCatalogLoader, createModelCatalogSync, createOfficialOverrideStore, createModelPicker, createPoolList, createSmartExcludeList, createSmartSection, createSubagentSummaries, effortChoiceLabel, isOfficialPreset, isOriginalProviderForCli, mergeWithOfficialPresets, officialOverrideOf, officialPresets, poolRows, reasoningValues, renderPresetBar, samePool, poolIsSubset, reasoningPreferences, renderEffortPicker, syncOptions });
+  return Object.freeze({ BORROWED_ONLY_CLIS, OFFICIAL_GLOBAL_SMART_PRESET_ID, collectPrimarySmartLines, createJevPanel, createAccountSection, createCatalogLoader, createGuideFlags, createModelCatalogSync, createOfficialOverrideStore, createPresetMatcher, createModelPicker, createPoolList, createSmartExcludeList, createSmartSection, createSubagentSummaries, effortChoiceLabel, isOfficialPreset, isOriginalProviderForCli, mergeWithOfficialPresets, officialOverrideOf, officialPresets, poolRows, pillText, routeLabel, reasoningValues, renderPresetBar, samePool, poolIsSubset, reasoningPreferences, renderEffortPicker, syncOptions });
 });
