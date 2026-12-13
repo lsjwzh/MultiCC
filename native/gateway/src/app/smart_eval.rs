@@ -120,38 +120,81 @@ pub async fn evaluate_for_smart(
         input.custom_rules.as_deref(),
     );
     let key = cache_key(root, session_id, &input.text, &health_fp, &catalog_fp);
-    if let Some(hit) = get_cached(&key, now_ms) {
+    if let Some(mut hit) = get_cached(&key, now_ms) {
+        if let Some(trace) = hit.trace.as_mut() {
+            trace.cache_hit = true;
+        }
         return Some(hit);
     }
 
     let (system_prompt, user_prompt) = smart_routing::build_aux_eval_prompt(input);
+    let max_tokens: u64 = 2048;
     let started = Instant::now();
     let reply = aux_transport::execute_quick_with_meta(
         root.to_path_buf(),
         home.to_path_buf(),
-        system_prompt,
-        user_prompt,
+        system_prompt.clone(),
+        user_prompt.clone(),
         timeout_ms,
-        2048,
+        max_tokens,
     )
     .await;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let traced_sys = smart_routing::clip_trace_text(&system_prompt, 12_000);
+    let traced_user = smart_routing::clip_trace_text(&user_prompt, 12_000);
 
     match reply {
         Ok((raw, resolved_model)) => {
             match smart_routing::parse_aux_eval_response(&raw, Some(elapsed_ms)) {
                 Ok(mut verdict) => {
-                    verdict.evaluator_model = resolved_model;
+                    verdict.evaluator_model = resolved_model.clone();
+                    let mut trace = verdict.trace.take().unwrap_or_default();
+                    trace.evaluator = Some("aux".to_string());
+                    trace.model = resolved_model;
+                    trace.system_prompt = Some(traced_sys);
+                    trace.user_prompt = Some(traced_user);
+                    trace.raw_response = Some(smart_routing::clip_trace_text(&raw, 6_000));
+                    trace.timeout_ms = Some(timeout_ms);
+                    trace.max_tokens = Some(max_tokens);
+                    trace.cache_hit = false;
+                    verdict.trace = Some(trace);
                     put_cached(key, now_ms, verdict.clone());
                     Some(verdict)
                 }
                 Err(code) => {
                     let mut verdict = smart_routing::aux_fallback_verdict(code, Some(elapsed_ms));
-                    verdict.evaluator_model = resolved_model;
+                    verdict.evaluator_model = resolved_model.clone();
+                    verdict.trace = Some(smart_routing::EvalTrace {
+                        evaluator: Some("aux".to_string()),
+                        model: resolved_model,
+                        system_prompt: Some(traced_sys),
+                        user_prompt: Some(traced_user),
+                        raw_response: Some(smart_routing::clip_trace_text(&raw, 6_000)),
+                        parsed_verdict: None,
+                        error: Some(code.to_string()),
+                        cache_hit: false,
+                        timeout_ms: Some(timeout_ms),
+                        max_tokens: Some(max_tokens),
+                    });
                     Some(verdict)
                 }
             }
         }
-        Err(code) => Some(smart_routing::aux_fallback_verdict(code, Some(elapsed_ms))),
+        Err(code) => {
+            let mut verdict = smart_routing::aux_fallback_verdict(code.clone(), Some(elapsed_ms));
+            verdict.trace = Some(smart_routing::EvalTrace {
+                evaluator: Some("aux".to_string()),
+                model: None,
+                system_prompt: Some(traced_sys),
+                user_prompt: Some(traced_user),
+                raw_response: None,
+                parsed_verdict: None,
+                error: Some(code),
+                cache_hit: false,
+                timeout_ms: Some(timeout_ms),
+                max_tokens: Some(max_tokens),
+            });
+            Some(verdict)
+        }
     }
 }

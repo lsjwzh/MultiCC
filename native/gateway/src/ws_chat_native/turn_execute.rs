@@ -126,7 +126,7 @@ fn build_switch_routing_metadata(
     switch_reason_code: &str,
     prev_provider_name: &str,
 ) -> Value {
-    json!({
+    let mut out = json!({
         "source": "smart_switch",
         "evaluatorSource": "failover",
         "evaluatorModel": next_meta_routing
@@ -156,7 +156,14 @@ fn build_switch_routing_metadata(
             .cloned()
             .unwrap_or(Value::Null),
         "cacheLocked": false,
-    })
+    });
+    if let Some(summary) = next_meta_routing.and_then(|r| r.get("reasonSummary")) {
+        out["reasonSummary"] = summary.clone();
+    }
+    if let Some(trace) = next_meta_routing.and_then(|r| r.get("trace")) {
+        out["trace"] = trace.clone();
+    }
+    out
 }
 
 pub(super) async fn run_turn(
@@ -1346,6 +1353,8 @@ mod tests {
             "evalReason": "complex",
             "fallbackReason": null,
             "latencyMs": 42,
+            "reasonSummary": "AI 直选 · High",
+            "trace": { "version": 1, "response": { "decisionMode": "ai_direct" } },
         });
         let built = build_switch_routing_metadata(Some(&meta), "rate_limit", "Primary");
         assert_eq!(built["source"], "smart_switch");
@@ -1356,6 +1365,8 @@ mod tests {
         assert_eq!(built["prevProviderName"], "Primary");
         assert_eq!(built["latencyMs"], 42);
         assert_eq!(built["cacheLocked"], false);
+        assert_eq!(built["reasonSummary"], "AI 直选 · High");
+        assert_eq!(built["trace"]["version"], 1);
 
         let empty_prev = build_switch_routing_metadata(None, "provider_failover", "");
         assert_eq!(empty_prev["prevProviderName"], Value::Null);

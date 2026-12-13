@@ -136,6 +136,13 @@ impl TierNudge {
             Self::Down => "降档",
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Down => "down",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,6 +216,42 @@ pub struct AuxCandidateSpec {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct EvalTrace {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_response: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parsed_verdict: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub cache_hit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+}
+
+/// 按字符边界截断追踪文本，防止历史记录因超长提示词或响应无限膨胀。
+pub fn clip_trace_text(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_string();
+    }
+    let head: String = trimmed.chars().take(max_chars).collect();
+    format!("{head}\n...[已截断，原长 {count} 字符]")
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExternalVerdict {
     pub ok: bool,
     #[serde(default)]
@@ -247,6 +290,8 @@ pub struct ExternalVerdict {
     pub selected_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evaluator_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<EvalTrace>,
 }
 
 pub fn jev_external_verdict(raw: &serde_json::Value, latency_ms: Option<f64>) -> ExternalVerdict {
@@ -913,6 +958,12 @@ pub fn parse_aux_eval_response(
         selected_model,
         selected_effort,
         evaluator_model: None,
+        trace: Some(EvalTrace {
+            evaluator: Some("aux".to_string()),
+            raw_response: Some(clip_trace_text(raw, 6_000)),
+            parsed_verdict: Some(val),
+            ..Default::default()
+        }),
     })
 }
 
@@ -1772,6 +1823,10 @@ pub struct SmartSelectResult {
     pub reason_summary: String,
     #[serde(default)]
     pub health_notes: Vec<String>,
+    #[serde(default)]
+    pub ai_direct_picked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_direct_rejected_reason: Option<String>,
 }
 
 fn model_is_hard_blocked(c: &SmartCandidateInput, model: &str) -> bool {
@@ -2229,84 +2284,112 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
     // 若 Aux AI 已结合「模型智能表 + effort 表 + 额度」直接给出了合法且可用的选型，优先尊重 AI 决策；
     // 否则无缝回退到本地综合打分最高项。所有硬性护栏（额度耗尽/跨信任/跨CLI/重试排除）已由 eligible/scored 保障。
     let mut ai_direct_picked = false;
-    let chosen_pos = req
+    let mut ai_direct_rejected_reason: Option<String> = None;
+    let aux_proposed_pick = req
         .task
         .external_verdict
         .as_ref()
         .filter(|ext| ext.ok && ext.source.as_deref() == Some("aux"))
-        .and_then(|ext| {
-            let wants_cand =
-                ext.selected_candidate_index.is_some() || ext.selected_provider_id.is_some();
-            let wants_model = ext.selected_model.is_some();
-            let wants_effort = ext.selected_effort.is_some();
-            if !wants_cand && !wants_model && !wants_effort {
-                return None;
-            }
-            let same_cli = |pick_cli: &str, wanted_cli: &str| -> bool {
-                let a = pick_cli.strip_suffix("-exp").unwrap_or(pick_cli);
-                let b = wanted_cli.strip_suffix("-exp").unwrap_or(wanted_cli);
-                a.eq_ignore_ascii_case(b)
-            };
-            let matches_cand = |pick: &SmartPick| -> bool {
-                if let Some(pid) = ext.selected_provider_id.as_deref() {
-                    if !pick.provider_id.eq_ignore_ascii_case(pid) {
+        .filter(|ext| {
+            ext.selected_candidate_index.is_some()
+                || ext.selected_provider_id.is_some()
+                || ext.selected_model.is_some()
+                || ext.selected_effort.is_some()
+        });
+    let chosen_pos = aux_proposed_pick.and_then(|ext| {
+        let wants_cand =
+            ext.selected_candidate_index.is_some() || ext.selected_provider_id.is_some();
+        let wants_model = ext.selected_model.is_some();
+        let wants_effort = ext.selected_effort.is_some();
+        if !wants_cand && !wants_model && !wants_effort {
+            return None;
+        }
+        let same_cli = |pick_cli: &str, wanted_cli: &str| -> bool {
+            let a = pick_cli.strip_suffix("-exp").unwrap_or(pick_cli);
+            let b = wanted_cli.strip_suffix("-exp").unwrap_or(wanted_cli);
+            a.eq_ignore_ascii_case(b)
+        };
+        let matches_cand = |pick: &SmartPick| -> bool {
+            if let Some(pid) = ext.selected_provider_id.as_deref() {
+                if !pick.provider_id.eq_ignore_ascii_case(pid) {
+                    return false;
+                }
+                if let Some(cli) = ext.selected_cli.as_deref() {
+                    if !same_cli(&pick.cli, cli) {
                         return false;
                     }
-                    if let Some(cli) = ext.selected_cli.as_deref() {
-                        if !same_cli(&pick.cli, cli) {
-                            return false;
-                        }
-                    }
-                    return true;
                 }
-                if let Some(idx) = ext.selected_candidate_index {
-                    return pick.candidate_index == idx;
-                }
-                true
+                return true;
+            }
+            if let Some(idx) = ext.selected_candidate_index {
+                return pick.candidate_index == idx;
+            }
+            true
+        };
+        let matches_model = |pick: &SmartPick| -> bool {
+            let Some(wanted) = ext.selected_model.as_deref() else {
+                return true;
             };
-            let matches_model = |pick: &SmartPick| -> bool {
-                let Some(wanted) = ext.selected_model.as_deref() else {
-                    return true;
-                };
-                let Some(actual) = pick.model.as_deref() else {
-                    return false;
-                };
-                actual.eq_ignore_ascii_case(wanted)
-                    || intelligence_catalog::normalize_model_id(actual)
-                        == intelligence_catalog::normalize_model_id(wanted)
+            let Some(actual) = pick.model.as_deref() else {
+                return false;
             };
-            let matches_effort = |pick: &SmartPick| -> bool {
-                let Some(wanted) = ext.selected_effort.as_deref() else {
-                    return true;
-                };
-                pick.effort
-                    .as_deref()
-                    .is_some_and(|e| e.eq_ignore_ascii_case(wanted))
+            actual.eq_ignore_ascii_case(wanted)
+                || intelligence_catalog::normalize_model_id(actual)
+                    == intelligence_catalog::normalize_model_id(wanted)
+        };
+        let matches_effort = |pick: &SmartPick| -> bool {
+            let Some(wanted) = ext.selected_effort.as_deref() else {
+                return true;
             };
-            // 1. 精确命中 (线路 + 模型 + effort)
+            pick.effort
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case(wanted))
+        };
+        // 1. 精确命中 (线路 + 模型 + effort)
+        if let Some(pos) = scored
+            .iter()
+            .position(|(p, _)| matches_cand(p) && matches_model(p) && matches_effort(p))
+        {
+            return Some(pos);
+        }
+        // 2. 命中 (线路 + 模型)，若 AI 给的 effort 不在该模型支持列表里则取该模型最优 effort
+        if wants_model {
             if let Some(pos) = scored
                 .iter()
-                .position(|(p, _)| matches_cand(p) && matches_model(p) && matches_effort(p))
+                .position(|(p, _)| matches_cand(p) && matches_model(p))
             {
                 return Some(pos);
             }
-            // 2. 命中 (线路 + 模型)，若 AI 给的 effort 不在该模型支持列表里则取该模型最优 effort
-            if wants_model {
-                if let Some(pos) = scored
+        }
+        // 3. 仅指定线路（未指定模型）时取该线路下最优组合
+        if wants_cand && !wants_model {
+            if let Some(pos) = scored.iter().position(|(p, _)| matches_cand(p)) {
+                return Some(pos);
+            }
+        }
+        None
+    });
+
+    if chosen_pos.is_none() {
+        if let Some(ext) = aux_proposed_pick {
+            let skipped_hit = ext.selected_provider_id.as_deref().and_then(|pid| {
+                skipped
                     .iter()
-                    .position(|(p, _)| matches_cand(p) && matches_model(p))
-                {
-                    return Some(pos);
-                }
-            }
-            // 3. 仅指定线路（未指定模型）时取该线路下最优组合
-            if wants_cand && !wants_model {
-                if let Some(pos) = scored.iter().position(|(p, _)| matches_cand(p)) {
-                    return Some(pos);
-                }
-            }
-            None
-        });
+                    .find(|s| s.provider_id.eq_ignore_ascii_case(pid))
+            });
+            ai_direct_rejected_reason = Some(match skipped_hit {
+                Some(s) => format!(
+                    "AI 直选的线路 {} 已被护栏排除（{}），回退到本地打分选线",
+                    s.provider_id, s.reason
+                ),
+                None => format!(
+                    "AI 直选的组合（providerId={}, model={}）不在当前可用候选/模型范围内，回退到本地打分选线",
+                    ext.selected_provider_id.as_deref().unwrap_or("-"),
+                    ext.selected_model.as_deref().unwrap_or("-")
+                ),
+            });
+        }
+    }
 
     let (chosen, alternatives) = if let Some(pos) = chosen_pos {
         ai_direct_picked = true;
@@ -2405,7 +2488,159 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
         skipped,
         reason_summary,
         health_notes,
+        ai_direct_picked,
+        ai_direct_rejected_reason,
     }
+}
+
+/// 组装供前端「详情弹窗」和历史落盘使用的结构化智能路由判定追踪数据。
+/// 仅包含脱敏后的路由上下文、评估器原始请求/返回与候选打分明细，不含任何密钥。
+pub fn build_routing_trace(
+    req: &SmartSelectRequest,
+    result: &SmartSelectResult,
+    custom_rules: Option<&str>,
+) -> Value {
+    let candidates: Vec<Value> = req
+        .candidates
+        .iter()
+        .map(|c| {
+            let health = evaluate_quota_health(
+                c.limit_entry.as_ref(),
+                req.now_ms,
+                req.stale_after_ms,
+                c.model.as_deref(),
+                &c.cli,
+                c.is_official,
+                c.in_flight_turns,
+                c.guard_blocked_reason.as_deref(),
+            );
+            let rh = c.route_health.as_ref();
+            json!({
+                "index": c.index,
+                "cli": c.cli,
+                "providerId": c.provider_id,
+                "providerName": c.provider_name,
+                "enabled": c.enabled,
+                "model": c.model,
+                "modelOptions": c.model_options,
+                "autoModel": c.auto_model,
+                "effort": c.effort,
+                "priority": c.priority,
+                "isOfficial": c.is_official,
+                "remainingPercent": health.effective_remaining_pct.map(|v| v.round()),
+                "guardBlockedReason": c.guard_blocked_reason,
+                "healthState": rh.map(|h| h.state.as_str()).unwrap_or("healthy"),
+                "hardBlocked": rh.map(|h| h.hard_blocked).unwrap_or(false),
+                "healthNote": rh.and_then(|h| h.context_note.as_deref()),
+                "blockedModels": c.blocked_models,
+            })
+        })
+        .collect();
+
+    let evaluator_val = req
+        .task
+        .external_verdict
+        .as_ref()
+        .map(|ext| {
+            let tr = ext.trace.as_ref();
+            json!({
+                "ok": ext.ok,
+                "evaluator": tr.and_then(|t| t.evaluator.as_deref()).or(ext.source.as_deref()),
+                "model": tr.and_then(|t| t.model.as_deref()).or(ext.evaluator_model.as_deref()),
+                "code": ext.code,
+                "latencyMs": ext.latency_ms,
+                "cacheHit": tr.map(|t| t.cache_hit).unwrap_or(false),
+                "timeoutMs": tr.and_then(|t| t.timeout_ms),
+                "maxTokens": tr.and_then(|t| t.max_tokens),
+                "systemPrompt": tr.and_then(|t| t.system_prompt.as_deref()),
+                "userPrompt": tr.and_then(|t| t.user_prompt.as_deref()),
+                "rawResponse": tr.and_then(|t| t.raw_response.as_deref()),
+                "parsedVerdict": tr.and_then(|t| t.parsed_verdict.as_ref()),
+                "error": tr.and_then(|t| t.error.as_deref()),
+            })
+        })
+        .unwrap_or_else(|| {
+            json!({
+                "ok": true,
+                "evaluator": "local",
+                "model": Value::Null,
+                "code": Value::Null,
+                "latencyMs": result.demand.latency_ms,
+                "cacheHit": false,
+                "systemPrompt": Value::Null,
+                "userPrompt": Value::Null,
+                "rawResponse": Value::Null,
+                "parsedVerdict": Value::Null,
+                "error": Value::Null,
+            })
+        });
+
+    let skipped_enriched: Vec<Value> = result
+        .skipped
+        .iter()
+        .map(|s| {
+            let name = req
+                .candidates
+                .iter()
+                .find(|c| c.index == s.candidate_index && c.provider_id == s.provider_id)
+                .map(|c| c.provider_name.as_str())
+                .unwrap_or(s.provider_id.as_str());
+            json!({
+                "candidateIndex": s.candidate_index,
+                "cli": s.cli,
+                "providerId": s.provider_id,
+                "providerName": name,
+                "reason": s.reason,
+            })
+        })
+        .collect();
+
+    json!({
+        "version": 1,
+        "request": {
+            "homeCli": req.home_cli,
+            "preference": req.preference.as_str(),
+            "preferenceLabel": req.preference.zh_label(),
+            "allowCrossCli": req.allow_cross_cli,
+            "allowCrossTrust": req.allow_cross_trust,
+            "allowAutoEffort": req.allow_auto_effort,
+            "preferMaxQuota": req.prefer_max_quota,
+            "sticky": req.sticky,
+            "stickyProviderId": req.sticky_provider_id,
+            "previousFailed": req.task.previous_failed,
+            "attemptedProviderIds": req.attempted_provider_ids,
+            "tierNudge": req.task.tier_nudge.map(|n| n.as_str()),
+            "customRules": custom_rules.and_then(clean_custom_rules),
+            "promptText": clip_trace_text(&req.task.text, 2400),
+            "candidateCount": req.candidates.len(),
+            "candidates": candidates,
+        },
+        "evaluator": evaluator_val,
+        "response": {
+            "decisionMode": if result.ai_direct_picked { "ai_direct" } else { "rule_scored" },
+            "aiDirectPicked": result.ai_direct_picked,
+            "aiDirectRejectedReason": result.ai_direct_rejected_reason,
+            "demand": {
+                "tier": result.demand.tier.as_str(),
+                "tierLabel": result.demand.tier.zh_label(),
+                "domain": result.demand.domain,
+                "complexity": result.demand.complexity,
+                "requiredScore": result.demand.required_score,
+                "confidence": result.demand.confidence,
+                "source": result.demand.source,
+                "reason": result.demand.reason,
+                "fallbackReason": result.demand.fallback_reason,
+                "effortHint": result.demand.effort_hint,
+                "escalatedByRetry": result.demand.escalated_by_retry,
+                "tierNudge": req.task.tier_nudge.map(|n| n.as_str()),
+            },
+            "chosen": result.chosen,
+            "alternatives": result.alternatives,
+            "skipped": skipped_enriched,
+            "healthNotes": result.health_notes,
+            "reasonSummary": result.reason_summary,
+        },
+    })
 }
 
 /// JSON 入口，供 gateway / addon 跨边界调用。
@@ -3701,5 +3936,71 @@ mod tests {
         guarded_req.task.external_verdict = req.task.external_verdict;
         let guarded_res = select_best(&guarded_req);
         assert_eq!(guarded_res.chosen.as_ref().unwrap().provider_id, "p-claude");
+        assert!(!guarded_res.ai_direct_picked);
+        assert!(guarded_res
+            .ai_direct_rejected_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("p-codex")));
+    }
+
+    #[test]
+    fn build_routing_trace_captures_request_evaluator_and_scoring_details() {
+        let mut c_claude = mk_candidate(
+            0,
+            "claude",
+            "p-claude",
+            "claude-sonnet-4-6",
+            Some(30.0),
+            None,
+        );
+        c_claude.auto_model = true;
+        c_claude.model_options = vec![
+            "claude-sonnet-4-6".to_string(),
+            "claude-opus-4-6".to_string(),
+        ];
+        let mut c_blocked =
+            mk_candidate(1, "claude", "p-blocked", "deepseek-flash", Some(10.0), None);
+        c_blocked.guard_blocked_reason = Some("quota_exhausted".to_string());
+
+        let mut verdict = parse_aux_eval_response(
+            r#"{"tier":"complex","domain":"coding","complexity":76,"confidence":0.9,"selectedCandidateIndex":0,"selectedProviderId":"p-claude","selectedCli":"claude","selectedModel":"claude-opus-4-6","selectedEffort":"high","reason":"复杂重构需高智能模型"}"#,
+            Some(420.0),
+        )
+        .expect("should parse aux verdict");
+        verdict.evaluator_model = Some("deepseek-v4-flash".to_string());
+        if let Some(tr) = verdict.trace.as_mut() {
+            tr.model = Some("deepseek-v4-flash".to_string());
+            tr.system_prompt = Some("SYS_PROMPT".to_string());
+            tr.user_prompt = Some("USER_PROMPT".to_string());
+            tr.timeout_ms = Some(2500);
+            tr.max_tokens = Some(2048);
+        }
+
+        let mut req = base_req("重构多模块状态机", vec![c_claude, c_blocked]);
+        req.task.external_verdict = Some(verdict);
+        let res = select_best(&req);
+        let trace = build_routing_trace(&req, &res, Some("优先用官方 Claude"));
+
+        assert_eq!(trace["version"], 1);
+        assert_eq!(trace["request"]["promptText"], "重构多模块状态机");
+        assert_eq!(trace["request"]["customRules"], "优先用官方 Claude");
+        assert_eq!(trace["request"]["candidateCount"], 2);
+        assert_eq!(trace["evaluator"]["evaluator"], "aux");
+        assert_eq!(trace["evaluator"]["model"], "deepseek-v4-flash");
+        assert_eq!(trace["evaluator"]["systemPrompt"], "SYS_PROMPT");
+        assert_eq!(trace["evaluator"]["userPrompt"], "USER_PROMPT");
+        assert!(trace["evaluator"]["rawResponse"]
+            .as_str()
+            .is_some_and(|s| s.contains("claude-opus-4-6")));
+        assert_eq!(trace["evaluator"]["parsedVerdict"]["tier"], "complex");
+        assert_eq!(trace["response"]["decisionMode"], "ai_direct");
+        assert_eq!(trace["response"]["aiDirectPicked"], true);
+        assert_eq!(trace["response"]["chosen"]["providerId"], "p-claude");
+        assert_eq!(trace["response"]["chosen"]["model"], "claude-opus-4-6");
+        assert_eq!(
+            trace["response"]["skipped"].as_array().map(|a| a.len()),
+            Some(1)
+        );
+        assert_eq!(trace["response"]["skipped"][0]["providerId"], "p-blocked");
     }
 }

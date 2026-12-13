@@ -122,17 +122,26 @@ async fn fetch_jev(
     ))
 }
 
-async fn classify(
+async fn classify_with_trace(
     outbound: &Outbound,
     plan: &provider_misc::RoutingPlan,
     endpoint: &str,
     key: Option<String>,
     timeout_ms: u64,
-) -> Value {
-    let Some(key) = key else {
-        return json!({ "ok": false, "code": "jev_key_missing" });
-    };
+) -> (Value, smart_routing::EvalTrace) {
     let payload = provider_misc::routing_request_body(&plan.text, &plan.model);
+    let req_preview = serde_json::to_string_pretty(&payload).unwrap_or_default();
+    let mut trace = smart_routing::EvalTrace {
+        evaluator: Some("jev".to_string()),
+        model: Some(plan.model.clone()),
+        user_prompt: Some(smart_routing::clip_trace_text(&req_preview, 6_000)),
+        timeout_ms: Some(timeout_ms),
+        ..Default::default()
+    };
+    let Some(key) = key else {
+        trace.error = Some("jev_key_missing".to_string());
+        return (json!({ "ok": false, "code": "jev_key_missing" }), trace);
+    };
     match fetch_jev(
         outbound,
         endpoint,
@@ -142,10 +151,36 @@ async fn classify(
     )
     .await
     {
-        Ok((status, ok, raw)) => provider_misc::routing_verdict(status, ok, &raw),
-        Err(FetchError::Timeout) => json!({ "ok": false, "code": "jev_timeout" }),
-        Err(FetchError::Network) => json!({ "ok": false, "code": "jev_network" }),
+        Ok((status, ok, raw)) => {
+            trace.raw_response = Some(smart_routing::clip_trace_text(&raw, 6_000));
+            let verdict = provider_misc::routing_verdict(status, ok, &raw);
+            trace.parsed_verdict = Some(verdict.clone());
+            if verdict["ok"] != Value::Bool(true) {
+                trace.error = verdict["code"].as_str().map(str::to_owned);
+            }
+            (verdict, trace)
+        }
+        Err(FetchError::Timeout) => {
+            trace.error = Some("jev_timeout".to_string());
+            (json!({ "ok": false, "code": "jev_timeout" }), trace)
+        }
+        Err(FetchError::Network) => {
+            trace.error = Some("jev_network".to_string());
+            (json!({ "ok": false, "code": "jev_network" }), trace)
+        }
     }
+}
+
+async fn classify(
+    outbound: &Outbound,
+    plan: &provider_misc::RoutingPlan,
+    endpoint: &str,
+    key: Option<String>,
+    timeout_ms: u64,
+) -> Value {
+    classify_with_trace(outbound, plan, endpoint, key, timeout_ms)
+        .await
+        .0
 }
 
 pub(crate) async fn evaluate(
@@ -157,7 +192,7 @@ pub(crate) async fn evaluate(
     let started = Instant::now();
     let mut request = routing.clone();
     request["text"] = json!(prompt);
-    let verdict = match provider_misc::routing_plan(&request) {
+    let (verdict, trace) = match provider_misc::routing_plan(&request) {
         Ok(plan) => {
             let key = super::secrets_vault::read_key(
                 app,
@@ -166,11 +201,28 @@ pub(crate) async fn evaluate(
                 session_id,
             )
             .await;
-            classify(&app.outbound, &plan, &plan.endpoint, key, 2500).await
+            let (v, t) = classify_with_trace(&app.outbound, &plan, &plan.endpoint, key, 2500).await;
+            (v, Some(t))
         }
-        Err(verdict) => verdict,
+        Err(verdict) => {
+            let err_code = verdict["code"].as_str().map(str::to_owned);
+            (
+                verdict.clone(),
+                Some(smart_routing::EvalTrace {
+                    evaluator: Some("jev".to_string()),
+                    parsed_verdict: Some(verdict),
+                    error: err_code,
+                    ..Default::default()
+                }),
+            )
+        }
     };
-    smart_routing::jev_external_verdict(&verdict, Some(started.elapsed().as_secs_f64() * 1000.0))
+    let mut out = smart_routing::jev_external_verdict(
+        &verdict,
+        Some(started.elapsed().as_secs_f64() * 1000.0),
+    );
+    out.trace = trace;
+    out
 }
 
 pub async fn handle(app: &App, route: Route, ctx: &RequestCtx, body: &Value) -> Response<Body> {
