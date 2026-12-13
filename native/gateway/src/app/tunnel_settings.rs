@@ -17,13 +17,16 @@ use std::{
 };
 use tokio::process::Command;
 
+#[cfg(target_os = "macos")]
+mod sakura_repair;
 mod status;
 pub(super) use status::read as read_status;
 
 const PROVIDERS: [&str; 5] = ["phddns", "tailscale", "natapp", "cpolar", "sakurafrp"];
+const DEFAULT_FAIL_THRESHOLD: u32 = 4;
 const LIMITS: [(&str, u32, u32, u32); 4] = [
     ("intervalSec", 10, 2_147_483, 30),
-    ("failThreshold", 1, 100, 2),
+    ("failThreshold", 1, 100, DEFAULT_FAIL_THRESHOLD),
     ("restartCooldownSec", 0, 86_400, 120),
     ("maxRestartsPerHour", 1, 100, 5),
 ];
@@ -33,6 +36,7 @@ const ONE_HOUR_MS: i64 = 3_600_000;
 struct ProviderRuntime {
     healthy: Option<bool>,
     fail_streak: u32,
+    probe_url: String,
     last_check_at: Option<i64>,
     last_http_code: Option<u16>,
     last_restart_at: Option<i64>,
@@ -43,6 +47,19 @@ struct ProviderRuntime {
 }
 
 impl ProviderRuntime {
+    fn record_probe(&mut self, url: &str, healthy: bool, threshold: u32) -> bool {
+        if self.probe_url != url {
+            self.probe_url = url.to_owned();
+            self.fail_streak = 0;
+        }
+        if healthy {
+            self.fail_streak = 0;
+            return false;
+        }
+        self.fail_streak = self.fail_streak.saturating_add(1);
+        self.fail_streak >= threshold
+    }
+
     fn prune(&mut self, now: i64) {
         self.restart_times.retain(|&ts| now - ts < ONE_HOUR_MS);
     }
@@ -474,34 +491,6 @@ async fn restart_cli_provider(
         .or_else(|| default_command(provider))
         .ok_or_else(|| (400, format!("{provider} 缺少启动命令")))?;
 
-    if provider == "sakurafrp" {
-        if let Some(launcher) = sakura_launcher_app(&app.home_dir, Some(start_cmd)) {
-            let _ = run_bounded_output(
-                Path::new("/usr/bin/killall"),
-                &["SakuraLauncher", "frpc"],
-                10,
-            )
-            .await;
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            let launcher_str = launcher.to_string_lossy().into_owned();
-            let out = run_bounded_output(Path::new("/usr/bin/open"), &[&launcher_str], 15)
-                .await
-                .map_err(|e| (500, format!("SakuraLauncher start failed: {e}")))?;
-            if !out.status.success() {
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                return Err((
-                    400,
-                    if err.is_empty() {
-                        "SakuraLauncher start failed".to_owned()
-                    } else {
-                        err
-                    },
-                ));
-            }
-            return Ok("已重启 SakuraLauncher".to_owned());
-        }
-    }
-
     let extra: Vec<PathBuf> = match provider {
         "natapp" => vec![PathBuf::from("/opt/natapp/natapp")],
         "sakurafrp" => vec![frpc_extra_bin(app)],
@@ -612,11 +601,35 @@ pub(super) async fn restart_provider(
     let cfg = config(app)
         .await
         .map_err(|_| (500, "cannot read tunnel settings".to_owned()))?;
+    restart_configured(app, provider, &cfg, false).await
+}
+
+async fn restart_configured(
+    app: &Arc<App>,
+    provider: &str,
+    cfg: &Value,
+    automatic: bool,
+) -> Result<Value, (u16, String)> {
     let secret = cfg[provider]["authtoken"].as_str().unwrap_or("");
     let result = match provider {
         "phddns" => restart_phddns().await,
-        "tailscale" => restart_tailscale(&cfg).await,
-        "natapp" | "cpolar" | "sakurafrp" => restart_cli_provider(app, provider, &cfg).await,
+        "tailscale" => restart_tailscale(cfg).await,
+        // Never fall back to the process-wide CLI restart after a failed URL probe.
+        "sakurafrp"
+            if automatic
+                || sakura_launcher_app(&app.home_dir, cfg[provider]["startCmd"].as_str())
+                    .is_some() =>
+        {
+            #[cfg(target_os = "macos")]
+            {
+                sakura_repair::restart(&app.home_dir, &cfg[provider])
+                    .await
+                    .map_err(|msg| (409, msg.to_owned()))
+            }
+            #[cfg(not(target_os = "macos"))]
+            Err((409, "无法安全定位单条樱花隧道，已跳过自动重启".to_owned()))
+        }
+        "natapp" | "cpolar" | "sakurafrp" => restart_cli_provider(app, provider, cfg).await,
         _ => Err((400, "unknown provider".to_owned())),
     };
     let now = now_ms();
@@ -931,7 +944,7 @@ pub async fn run_monitor_loop(app: Arc<App>) {
         let fail_threshold = cfg["failThreshold"]
             .as_u64()
             .filter(|n| (1..=100).contains(n))
-            .unwrap_or(2) as u32;
+            .unwrap_or(u64::from(DEFAULT_FAIL_THRESHOLD)) as u32;
         let cooldown_ms = cfg["restartCooldownSec"]
             .as_u64()
             .filter(|s| *s <= 86_400)
@@ -969,12 +982,7 @@ pub async fn run_monitor_loop(app: Arc<App>) {
                         "unhealthy".to_owned()
                     };
                     rt.probe_error = err_code.to_owned();
-                    if healthy {
-                        rt.fail_streak = 0;
-                        return false;
-                    }
-                    rt.fail_streak = rt.fail_streak.saturating_add(1);
-                    if rt.fail_streak < fail_threshold {
+                    if !rt.record_probe(pc["url"].as_str().unwrap_or(""), healthy, fail_threshold) {
                         return false;
                     }
                     if !enabled || monitor_only {
@@ -1003,11 +1011,37 @@ pub async fn run_monitor_loop(app: Arc<App>) {
 
                 if should_restart {
                     let _guard = app.host_ops_write.clone().lock_owned().await;
-                    let _ = restart_provider(&app, provider).await;
+                    // The probe may have been in flight when its URL or policy changed.
+                    if config(&app).await.is_ok_and(|current| current == cfg) {
+                        let _ = restart_configured(&app, provider, &cfg, true).await;
+                    }
                 }
             }
         }
 
         tokio::time::sleep(Duration::from_secs(interval_sec)).await;
+    }
+}
+
+#[cfg(test)]
+mod monitor_tests {
+    use super::*;
+
+    #[test]
+    fn four_consecutive_failures_of_the_same_url_are_required_by_default() {
+        assert_eq!(defaults()["failThreshold"], 4);
+        let mut rt = ProviderRuntime::default();
+        for _ in 0..3 {
+            assert!(!rt.record_probe("a", false, DEFAULT_FAIL_THRESHOLD));
+        }
+        assert!(!rt.record_probe("a", true, DEFAULT_FAIL_THRESHOLD));
+        assert!(!rt.record_probe("a", false, DEFAULT_FAIL_THRESHOLD));
+        for _ in 0..3 {
+            assert!(!rt.record_probe("b", false, DEFAULT_FAIL_THRESHOLD));
+        }
+        assert!(rt.record_probe("b", false, DEFAULT_FAIL_THRESHOLD));
+        assert!(!rt.record_probe("b", true, DEFAULT_FAIL_THRESHOLD));
+        assert_eq!(rt.fail_streak, 0);
+        assert!(rt.record_probe("b", false, 1));
     }
 }
