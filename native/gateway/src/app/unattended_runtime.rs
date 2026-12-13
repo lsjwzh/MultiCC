@@ -476,6 +476,17 @@ pub(crate) async fn turn_ended(
             facts["now"] = now().into();
             let decision = rule(rules::decide_turn_end, facts.clone())?;
             let Some(next) = decision.get("nextState").filter(|state| state.is_object()) else { return Ok(None) };
+            // Every handled state write persists `lastSettleAt` (see
+            // docs/unattended-mode.md). The Node-era writer was dropped in the
+            // Rust migration, which left `fault_orphan` in `select_queued`
+            // dead: with no settle timestamp an E letter could never age past
+            // FAULT_FIFO_GRACE_MS into the ordinary FIFO, so a fault without a
+            // scheduled retry wedged the queue until a human stopped
+            // unattended mode.
+            let mut next = next.clone();
+            if next["status"] == "active" {
+                next["lastSettleAt"] = facts["now"].clone();
+            }
             let pending = if next["status"] != "active" || !next["retryAt"].is_null()
                 || decision["reason"] == "handoff_accepted" {
                 Value::Null
@@ -491,7 +502,7 @@ pub(crate) async fn turn_ended(
             let cancelled = if work != pending && work["kind"] == "evaluate" { work["id"].clone() } else { Value::Null };
             let action = decision["action"].as_str().map(str::to_owned);
             let message = decision["message"].as_str().map(str::to_owned);
-            save(record, next, &pending);
+            save(record, &next, &pending);
             Ok(Some((next.clone(), cancelled, action, message)))
         })
     }).await?;

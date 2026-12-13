@@ -686,6 +686,15 @@ pub(super) fn admit_receipt(
             "originContinue":true,"rolePrompt":role}});
     if source == "unattended" {
         request["options"]["unattendedSystem"] = Value::Bool(true);
+        // A fault-continue delivery is the session's recovery message, not
+        // ordinary automatic continuation: `select_queued` refuses to admit
+        // ordinary unattended work while a fault (E) is unresolved, so without
+        // this flag the queued recovery entry can never be claimed and the
+        // FIFO wedges until a human stops unattended mode. The runtime stamps
+        // recovery deliveries with an `unattended-recovery:` clientMsgId.
+        if receipt_id.starts_with("unattended-recovery:") {
+            request["options"]["unattendedRecovery"] = Value::Bool(true);
+        }
     }
     if payload["intent"] != "work" {
         request["options"]["taskShellControl"] =
