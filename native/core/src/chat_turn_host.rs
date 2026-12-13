@@ -295,6 +295,7 @@ impl ResidentClaude {
         let mut hold = Hold::new(QUIET_MS, DEFAULT_MAX_MS);
         let started_at = Instant::now();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let mut command_started = false;
         loop {
             tokio::select! {
                 biased;
@@ -317,6 +318,19 @@ impl ResidentClaude {
                             if is_turn_result(&event) {
                                 if hold.start(&event, true, background.active()) { continue; }
                                 break result_outcome(event);
+                            }
+                            if let Some(state) = command_lifecycle_state(&event, user_uuid) {
+                                match state {
+                                    "queued" | "started" => command_started = true,
+                                    "completed" if !command_started && !hold.is_held() => {
+                                        break Outcome::Failed(
+                                            "Claude process skipped user message without executing the turn (duplicate prompt UUID)".into(),
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            } else if is_execution_event(&event) {
+                                command_started = true;
                             }
                             tokio::select! {
                                 biased;
@@ -395,6 +409,18 @@ pub fn is_turn_result(event: &Value) -> bool {
     event["type"] == "result"
         && event["parent_tool_use_id"].is_null()
         && event["origin"]["kind"] != "task-notification"
+}
+
+fn command_lifecycle_state<'a>(event: &'a Value, user_uuid: &str) -> Option<&'a str> {
+    if event["type"] == "command_lifecycle" && event["command_uuid"].as_str() == Some(user_uuid) {
+        event["state"].as_str()
+    } else {
+        None
+    }
+}
+
+fn is_execution_event(event: &Value) -> bool {
+    matches!(event["type"].as_str(), Some("assistant" | "stream_event"))
 }
 
 pub fn result_outcome(event: Value) -> Outcome {
@@ -659,6 +685,37 @@ mod tests {
             lane.turn("must not run", "u2", rx, |_| async {}).await,
             Outcome::Failed(_)
         ));
+        assert!(lane.close(false).await);
+    }
+
+    #[tokio::test]
+    async fn duplicate_uuid_command_lifecycle_completed_fails_fast_without_idle_timeout() {
+        let mut options = fake_options();
+        options
+            .launch
+            .env
+            .insert("FAKE_CLAUDE_SCENARIO".into(), json!("duplicate-uuid-skip"));
+        let mut lane = match ResidentClaude::start(options, |_| async { Ok(()) }).await {
+            Ok(lane) => lane,
+            Err(_) => panic!("resident start failed"),
+        };
+        let (_tx, rx) = oneshot::channel();
+        let outcome = timeout(
+            Duration::from_secs(5),
+            lane.turn("retry prompt", "dup-uuid-1", rx, |_| async {}),
+        )
+        .await
+        .expect("duplicate UUID skip must fail fast instead of waiting for PULSE_TIMEOUT");
+        match outcome {
+            Outcome::Failed(message) => {
+                assert!(
+                    message.contains("skipped user message"),
+                    "unexpected failure message: {message}"
+                );
+            }
+            _ => panic!("expected Outcome::Failed on skipped duplicate UUID"),
+        }
+        assert!(!lane.reusable());
         assert!(lane.close(false).await);
     }
 
