@@ -1,9 +1,13 @@
 //! Bounded retention for disposable orchestration records.
 //!
-//! Task-board records, transcripts, operation idempotency records and unresolved
-//! deliveries are outside this policy. A terminal row is deletable only after a
-//! valid terminal timestamp and updated_at both pass the retention horizon and
-//! no durable recovery edge still names it. No payload crosses the native API.
+//! Task-board records, transcripts, local operation idempotency records and
+//! unresolved deliveries are outside this policy. A terminal row is deletable
+//! only after a valid terminal timestamp and updated_at both pass the retention
+//! horizon and no durable recovery edge still names it. Cross-machine dispatch
+//! rows are the one exception that cannot rely on a terminal timestamp: they
+//! expire once their receipt is acknowledged, or at a hard TTL if the peer
+//! never acknowledges, so an unreachable peer cannot grow the table forever.
+//! No payload crosses the native API.
 use fs2::FileExt;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -14,6 +18,8 @@ pub type Result<T> = std::result::Result<T, String>;
 const DAY_MS: i64 = 86_400_000;
 const HOUR_MS: i64 = 3_600_000;
 const TERMINAL_TASKS: &str = "'completed','failed','interrupted','cancelled'";
+/// Only cross-machine dispatch rows participate in operation retention.
+const CROSS: &str = "kind='dispatch' AND (json_type(data_json,'$.spec.remoteMachineId')='text' OR json_type(data_json,'$.spec.remoteMasterMachineId')='text')";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -21,6 +27,13 @@ pub struct RetentionPolicy {
     pub enabled: bool,
     pub task_days: i64,
     pub outbox_days: i64,
+    /// Horizon for terminal cross-machine dispatch rows whose receipt is fully
+    /// acknowledged. Nothing downstream still needs them.
+    pub operation_days: i64,
+    /// Hard TTL for a terminal cross-machine dispatch row the peer never
+    /// acknowledged. Until it expires the row stays available for SSE
+    /// catch-up; afterwards it stops growing the table forever.
+    pub unacked_operation_days: i64,
     pub batch_size: usize,
     /// Soft target for terminal tasks + delivered/cancelled outbox receipts.
     /// Recent or referenced receipts may exceed it; active and dead-letter rows do not count.
@@ -33,6 +46,8 @@ impl Default for RetentionPolicy {
             enabled: true,
             task_days: 30,
             outbox_days: 30,
+            operation_days: 7,
+            unacked_operation_days: 30,
             batch_size: 500,
             max_records: 5000,
             interval_ms: HOUR_MS,
@@ -68,6 +83,14 @@ impl RetentionPolicy {
                 &mut policy.outbox_days,
             ),
             (
+                "MULTICC_ORCHESTRATION_RETENTION_OPERATION_DAYS",
+                &mut policy.operation_days,
+            ),
+            (
+                "MULTICC_ORCHESTRATION_RETENTION_UNACKED_OPERATION_DAYS",
+                &mut policy.unacked_operation_days,
+            ),
+            (
                 "MULTICC_ORCHESTRATION_RETENTION_INTERVAL_MS",
                 &mut policy.interval_ms,
             ),
@@ -90,7 +113,11 @@ impl RetentionPolicy {
         Ok(policy)
     }
     pub fn validate(&self) -> Result<()> {
-        if !(1..=36_500).contains(&self.task_days) || !(1..=36_500).contains(&self.outbox_days) {
+        if !(1..=36_500).contains(&self.task_days)
+            || !(1..=36_500).contains(&self.outbox_days)
+            || !(1..=36_500).contains(&self.operation_days)
+            || !(1..=36_500).contains(&self.unacked_operation_days)
+        {
             return Err("orchestration retention days must be between 1 and 36500".into());
         }
         if !(1..=1_000_000).contains(&self.max_records) {
@@ -119,11 +146,17 @@ pub struct RetentionReport {
     pub terminal_tasks: u64,
     pub total_outbox: u64,
     pub terminal_outbox: u64,
+    /// Cross-machine dispatch rows only; local idempotency records are outside
+    /// this policy and are never counted or deleted here.
+    pub total_operations: u64,
+    pub terminal_operations: u64,
     /// Exact eligibility counts from this explicit inventory.
     pub eligible_tasks: u64,
     pub eligible_outbox: u64,
+    pub eligible_operations: u64,
     pub deleted_tasks: u64,
     pub deleted_outbox: u64,
+    pub deleted_operations: u64,
     pub revision: i64,
     pub checked_at: i64,
     pub next_run_at: Option<i64>,
@@ -273,7 +306,8 @@ pub fn install_indexes(connection: &Connection) -> Result<()> {
     connection.execute_batch("CREATE INDEX IF NOT EXISTS idx_orchestration_tasks_retention_scan ON orchestration_tasks(updated_at,id) WHERE status IN ('completed','failed','interrupted','cancelled') AND typeof(updated_at) IN ('integer','real') AND updated_at>0;
         CREATE INDEX IF NOT EXISTS idx_orchestration_outbox_retention_scan ON orchestration_outbox(updated_at,id) WHERE state IN ('delivered','cancelled') AND typeof(updated_at) IN ('integer','real') AND updated_at>0;
         CREATE INDEX IF NOT EXISTS idx_orchestration_tasks_retention_capacity ON orchestration_tasks(id) WHERE status IN ('completed','failed','interrupted','cancelled');
-        CREATE INDEX IF NOT EXISTS idx_orchestration_outbox_retention_capacity ON orchestration_outbox(id) WHERE state IN ('delivered','cancelled');").map_err(sql_error)?;
+        CREATE INDEX IF NOT EXISTS idx_orchestration_outbox_retention_capacity ON orchestration_outbox(id) WHERE state IN ('delivered','cancelled');
+        CREATE INDEX IF NOT EXISTS idx_orchestration_operations_retention_scan ON orchestration_operations(updated_at,id) WHERE kind='dispatch' AND status IN ('completed','failed','interrupted','cancelled') AND typeof(updated_at) IN ('integer','real') AND updated_at>0;").map_err(sql_error)?;
     let groups: &[(&str, &str, &[&str])] = &[
         (
             "orchestration_operations",
@@ -296,6 +330,8 @@ pub fn install_indexes(connection: &Connection) -> Result<()> {
                 "turnLineage.taskId",
                 "payload.activeEntryId",
                 "turnLineage.activeEntryId",
+                "source.operationId",
+                "payload.operationId",
             ],
         ),
         (
@@ -348,6 +384,28 @@ fn task_predicate() -> String {
         task_reference("delivery", &["source.taskId", "payload.taskId", "payload.options.taskId", "turnLineage.taskId"]),
         task_reference("operation", &["spec.taskId", "spec.options.taskId", "result.taskId"]),
         task_reference("wait", &["metadata.taskId"]))
+}
+/// A cross-machine dispatch row is settled once the side that owes an
+/// acknowledgement has sent or received one. Local dispatch rows are never
+/// candidates, so their idempotency guarantee is untouched.
+fn operation_settled() -> String {
+    let outgoing = "COALESCE(json_type(candidate.data_json,'$.spec.remoteMachineId'),'')!='text' OR (COALESCE(json_extract(candidate.data_json,'$.crossMachineReceivedSettle'),0) <= COALESCE(json_extract(candidate.data_json,'$.crossMachineSentAck'),0) AND COALESCE(json_extract(candidate.data_json,'$.result.source'),'') NOT IN ('missing_dispatch_slave','turn_failed'))";
+    let incoming = "COALESCE(json_type(candidate.data_json,'$.spec.remoteMasterMachineId'),'')!='text' OR COALESCE(json_extract(candidate.data_json,'$.remoteReceiptAckedSettle'),0) >= COALESCE(json_extract(candidate.data_json,'$.resultSettles'),1)";
+    format!("({outgoing}) AND ({incoming})")
+}
+/// Cutoffs are inlined because `scan_and_delete` binds a single bound; both
+/// values are integers this module computed from the validated policy.
+/// The outbox is the only table that names an operation (`requestOutboxId` /
+/// `resultOutboxId` outward, `source.operationId` / `payload.operationId`
+/// inward); waits and schedules reach a dispatch through those entries, and
+/// every field read here survives v2 receipt compaction.
+fn operation_predicate(acked_cutoff: i64, ttl_cutoff: i64) -> String {
+    format!("candidate.kind='dispatch' AND candidate.status IN ({TERMINAL_TASKS})
+        AND typeof(candidate.updated_at) IN ('integer','real') AND candidate.updated_at > 0 AND candidate.updated_at <= ?1
+        AND (json_type(candidate.data_json,'$.spec.remoteMachineId')='text' OR json_type(candidate.data_json,'$.spec.remoteMasterMachineId')='text')
+        AND (candidate.updated_at <= {ttl_cutoff} OR (candidate.updated_at <= {acked_cutoff} AND ({})))
+        AND NOT EXISTS (SELECT 1 FROM orchestration_outbox AS delivery WHERE (delivery.state IS NULL OR delivery.state NOT IN ('delivered','cancelled')) AND (delivery.id = json_extract(candidate.data_json,'$.requestOutboxId') OR delivery.id = json_extract(candidate.data_json,'$.resultOutboxId') OR json_extract(delivery.data_json,'$.source.operationId') = candidate.id OR json_extract(delivery.data_json,'$.payload.operationId') = candidate.id))",
+        operation_settled())
 }
 fn handoff_table_exists(connection: &Connection) -> Result<bool> {
     connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='orchestration_handoff_fences')", [], |r| r.get(0)).map_err(sql_error)
@@ -409,15 +467,31 @@ fn revision(connection: &Connection) -> Result<i64> {
     }
     Ok(value)
 }
-fn cutoffs(policy: &RetentionPolicy, now_ms: i64) -> Result<(i64, i64)> {
+struct Cutoffs {
+    task: i64,
+    outbox: i64,
+    /// Acknowledged dispatch rows expire here.
+    operation_acked: i64,
+    /// Never-acknowledged dispatch rows survive until here.
+    operation_ttl: i64,
+}
+impl Cutoffs {
+    /// The scan bound must admit every candidate either branch can delete.
+    fn operation_scan(&self) -> i64 {
+        self.operation_acked.max(self.operation_ttl)
+    }
+}
+fn cutoffs(policy: &RetentionPolicy, now_ms: i64) -> Result<Cutoffs> {
     policy.validate()?;
     if now_ms <= 0 || now_ms > 8_640_000_000_000_000 {
         return Err("orchestration retention requires a valid positive timestamp".into());
     }
-    Ok((
-        now_ms.saturating_sub(policy.task_days * DAY_MS),
-        now_ms.saturating_sub(policy.outbox_days * DAY_MS),
-    ))
+    Ok(Cutoffs {
+        task: now_ms.saturating_sub(policy.task_days * DAY_MS),
+        outbox: now_ms.saturating_sub(policy.outbox_days * DAY_MS),
+        operation_acked: now_ms.saturating_sub(policy.operation_days * DAY_MS),
+        operation_ttl: now_ms.saturating_sub(policy.unacked_operation_days * DAY_MS),
+    })
 }
 /// Stops after maxRecords + batchSize terminal receipts; only index keys are visited.
 /// The excess is a lower bound when a large backlog exists. It schedules earlier
@@ -438,7 +512,7 @@ pub fn report(
     policy: &RetentionPolicy,
     now_ms: i64,
 ) -> Result<RetentionReport> {
-    let (task_cutoff, outbox_cutoff) = cutoffs(policy, now_ms)?;
+    let cutoff = cutoffs(policy, now_ms)?;
     let total_tasks = count(connection, "SELECT count(*) FROM orchestration_tasks")?;
     let total_outbox = count(connection, "SELECT count(*) FROM orchestration_outbox")?;
     let terminal_tasks = count(
@@ -460,20 +534,35 @@ pub fn report(
         terminal_tasks,
         total_outbox,
         terminal_outbox,
+        total_operations: count(
+            connection,
+            &format!("SELECT count(*) FROM orchestration_operations WHERE {CROSS}"),
+        )?,
+        terminal_operations: count(
+            connection,
+            &format!("SELECT count(*) FROM orchestration_operations WHERE {CROSS} AND status IN ({TERMINAL_TASKS})"),
+        )?,
         eligible_tasks: count_eligible(
             connection,
             "orchestration_tasks",
             &task_predicate(),
-            task_cutoff,
+            cutoff.task,
         )?,
         eligible_outbox: count_eligible(
             connection,
             "orchestration_outbox",
             &outbox_predicate(handoff_table_exists(connection)?),
-            outbox_cutoff,
+            cutoff.outbox,
+        )?,
+        eligible_operations: count_eligible(
+            connection,
+            "orchestration_operations",
+            &operation_predicate(cutoff.operation_acked, cutoff.operation_ttl),
+            cutoff.operation_scan(),
         )?,
         deleted_tasks: 0,
         deleted_outbox: 0,
+        deleted_operations: 0,
         revision: revision(connection)?,
         checked_at: now_ms,
         next_run_at: policy
@@ -493,11 +582,14 @@ pub struct RetentionBatchReport {
     /// Candidate counts refer only to this bounded scan, not the whole database.
     pub eligible_tasks: u64,
     pub eligible_outbox: u64,
+    pub eligible_operations: u64,
     pub eligibility_exact: bool,
     pub scanned_tasks: u64,
     pub scanned_outbox: u64,
+    pub scanned_operations: u64,
     pub deleted_tasks: u64,
     pub deleted_outbox: u64,
+    pub deleted_operations: u64,
     pub revision: i64,
     pub checked_at: i64,
     pub next_run_at: Option<i64>,
@@ -615,7 +707,7 @@ pub fn prune_batch(
     policy: &RetentionPolicy,
     now_ms: i64,
 ) -> Result<RetentionBatchReport> {
-    let (task_cutoff, outbox_cutoff) = cutoffs(policy, now_ms)?;
+    let cutoff = cutoffs(policy, now_ms)?;
     let mut result = RetentionBatchReport {
         enabled: policy.enabled,
         dry_run: !policy.enabled,
@@ -623,11 +715,14 @@ pub fn prune_batch(
         capacity_excess: 0,
         eligible_tasks: 0,
         eligible_outbox: 0,
+        eligible_operations: 0,
         eligibility_exact: false,
         scanned_tasks: 0,
         scanned_outbox: 0,
+        scanned_operations: 0,
         deleted_tasks: 0,
         deleted_outbox: 0,
+        deleted_operations: 0,
         revision: revision(connection)?,
         checked_at: now_ms,
         next_run_at: policy
@@ -646,8 +741,16 @@ pub fn prune_batch(
     // never shortens the retention horizon or limits ordinary expiry cleanup.
     result.capacity_excess = capacity_excess(&transaction, policy)?;
     result.capacity_triggered = result.capacity_excess > 0;
-    let budget = policy.batch_size;
-    let old_outbox: bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM orchestration_outbox INDEXED BY idx_orchestration_outbox_retention_scan WHERE state IN ('delivered','cancelled') AND typeof(updated_at) IN ('integer','real') AND updated_at>0 AND updated_at<=?1)",[outbox_cutoff],|row|row.get(0)).map_err(sql_error)?;
+    // Dispatch rows are the smallest population but the one that grows without
+    // bound, so reserve them a slice instead of letting tasks/outbox starve it.
+    let old_operations: bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM orchestration_operations INDEXED BY idx_orchestration_operations_retention_scan WHERE kind='dispatch' AND status IN ('completed','failed','interrupted','cancelled') AND typeof(updated_at) IN ('integer','real') AND updated_at>0 AND updated_at<=?1)",[cutoff.operation_scan()],|row|row.get(0)).map_err(sql_error)?;
+    let reserved = if old_operations && policy.batch_size >= 4 {
+        policy.batch_size / 4
+    } else {
+        0
+    };
+    let budget = policy.batch_size - reserved;
+    let old_outbox: bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM orchestration_outbox INDEXED BY idx_orchestration_outbox_retention_scan WHERE state IN ('delivered','cancelled') AND typeof(updated_at) IN ('integer','real') AND updated_at>0 AND updated_at<=?1)",[cutoff.outbox],|row|row.get(0)).map_err(sql_error)?;
     // With a one-row budget, alternate tables even when every candidate is
     // protected and no domain revision changes. Otherwise one table can starve.
     let task_limit = if old_outbox && budget == 1 {
@@ -679,7 +782,7 @@ pub fn prune_batch(
             cursor_key: "retentionCursorTasks",
             state_filter: &format!("status IN ({TERMINAL_TASKS})"),
         },
-        task_cutoff,
+        cutoff.task,
         task_limit,
         scan_limit,
     )?;
@@ -692,13 +795,27 @@ pub fn prune_batch(
             cursor_key: "retentionCursorOutbox",
             state_filter: "state IN ('delivered','cancelled')",
         },
-        outbox_cutoff,
+        cutoff.outbox,
         budget - result.deleted_tasks as usize,
+        scan_limit,
+    )?;
+    (result.deleted_operations, result.scanned_operations) = scan_and_delete(
+        &transaction,
+        ScanTable {
+            table: "orchestration_operations",
+            index: "idx_orchestration_operations_retention_scan",
+            predicate: &operation_predicate(cutoff.operation_acked, cutoff.operation_ttl),
+            cursor_key: "retentionCursorOperations",
+            state_filter: &format!("kind='dispatch' AND status IN ({TERMINAL_TASKS})"),
+        },
+        cutoff.operation_scan(),
+        reserved + (budget - result.deleted_tasks as usize - result.deleted_outbox as usize),
         scan_limit,
     )?;
     result.eligible_tasks = result.deleted_tasks;
     result.eligible_outbox = result.deleted_outbox;
-    if result.deleted_tasks + result.deleted_outbox > 0 {
+    result.eligible_operations = result.deleted_operations;
+    if result.deleted_tasks + result.deleted_outbox + result.deleted_operations > 0 {
         result.revision += 1;
         transaction
             .execute(
@@ -727,7 +844,7 @@ mod tests {
             INSERT INTO orchestration_meta VALUES('revision','0'),('updatedAt','1');
             CREATE TABLE orchestration_tasks(id TEXT PRIMARY KEY,data_json TEXT NOT NULL,status TEXT,updated_at INTEGER);
             CREATE TABLE orchestration_outbox(id TEXT PRIMARY KEY,data_json TEXT NOT NULL,state TEXT,updated_at INTEGER);
-            CREATE TABLE orchestration_operations(id TEXT PRIMARY KEY,data_json TEXT NOT NULL,status TEXT);
+            CREATE TABLE orchestration_operations(id TEXT PRIMARY KEY,data_json TEXT NOT NULL,kind TEXT,status TEXT,updated_at INTEGER);
             CREATE TABLE orchestration_waits(id TEXT PRIMARY KEY,data_json TEXT NOT NULL,status TEXT);
             CREATE TABLE orchestration_session_schedules(session_id TEXT PRIMARY KEY,data_json TEXT NOT NULL);").unwrap();
         install_indexes(&connection).unwrap();
@@ -830,7 +947,7 @@ mod tests {
         );
         connection
             .execute(
-                "INSERT INTO orchestration_operations VALUES('o',?1,'running')",
+                "INSERT INTO orchestration_operations VALUES('o',?1,'dispatch','running',1)",
                 [json!({"spec":{"taskId":"cli-operation"},"requestOutboxId":"sent"}).to_string()],
             )
             .unwrap();
@@ -845,6 +962,232 @@ mod tests {
         assert_eq!(result.eligible_tasks, 0);
         assert_eq!(result.eligible_outbox, 0);
     }
+    /// `updated_at` is in days so a 45-day clock makes the row that many days old.
+    fn dispatch(
+        connection: &Connection,
+        id: &str,
+        status: &str,
+        age_days: i64,
+        data: serde_json::Value,
+    ) {
+        let mut body = json!({"id":id,"kind":"dispatch"});
+        for (key, value) in data.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        connection
+            .execute(
+                "INSERT INTO orchestration_operations VALUES(?1,?2,'dispatch',?3,?4)",
+                params![
+                    id,
+                    body.to_string(),
+                    status,
+                    (45 - age_days).max(0) * DAY_MS
+                ],
+            )
+            .unwrap();
+    }
+    fn remaining(connection: &Connection) -> Vec<String> {
+        let mut statement = connection
+            .prepare("SELECT id FROM orchestration_operations ORDER BY id")
+            .unwrap();
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        rows
+    }
+
+    #[test]
+    fn acknowledged_dispatch_rows_expire_and_unacknowledged_ones_wait_for_the_ttl() {
+        let mut connection = database();
+        let now = 45 * DAY_MS;
+        let outgoing = |settles: i64, ack: i64| {
+            json!({"spec":{"remoteMachineId":"peer"},
+                "crossMachineReceivedSettle":settles,"crossMachineSentAck":ack})
+        };
+        // Acknowledged and past the 7-day horizon: deletable.
+        dispatch(&connection, "acked-old", "completed", 10, outgoing(1, 1));
+        // Acknowledged but still inside the horizon: kept.
+        dispatch(&connection, "acked-fresh", "completed", 2, outgoing(1, 1));
+        // Never acknowledged, inside the 30-day TTL: kept for SSE catch-up.
+        dispatch(
+            &connection,
+            "unacked-young",
+            "completed",
+            10,
+            outgoing(1, 0),
+        );
+        // Never acknowledged, past the TTL: deletable so the table stops growing.
+        dispatch(&connection, "unacked-expired", "failed", 31, outgoing(1, 0));
+        // Still running: never a candidate whatever its age.
+        dispatch(&connection, "running", "running", 40, outgoing(0, 0));
+        // Terminal but reconciliation still wants it (empty slave result).
+        dispatch(
+            &connection,
+            "missing-slave",
+            "failed",
+            10,
+            json!({"spec":{"remoteMachineId":"peer"},
+                "result":{"source":"missing_dispatch_slave"}}),
+        );
+        // Receiving side: acked settle covers every result settle.
+        dispatch(
+            &connection,
+            "incoming-acked",
+            "completed",
+            10,
+            json!({"spec":{"remoteMasterMachineId":"boss"},
+                "resultSettles":2,"remoteReceiptAckedSettle":2}),
+        );
+        dispatch(
+            &connection,
+            "incoming-unacked",
+            "completed",
+            10,
+            json!({"spec":{"remoteMasterMachineId":"boss"},
+                "resultSettles":2,"remoteReceiptAckedSettle":1}),
+        );
+        // A local dispatch keeps its idempotency record forever.
+        dispatch(&connection, "local", "completed", 40, json!({"spec":{}}));
+
+        let policy = RetentionPolicy::default();
+        assert_eq!(
+            report(&connection, &policy, now)
+                .unwrap()
+                .eligible_operations,
+            3
+        );
+        let batch = prune_batch(&mut connection, &policy, now).unwrap();
+        assert_eq!(batch.deleted_operations, 3);
+        assert_eq!(
+            remaining(&connection),
+            [
+                "acked-fresh",
+                "incoming-unacked",
+                "local",
+                "missing-slave",
+                "running",
+                "unacked-young"
+            ]
+        );
+        // Both horizons eventually reach the rows that were merely waiting.
+        let later = now + 25 * DAY_MS;
+        prune_batch(&mut connection, &policy, later).unwrap();
+        assert_eq!(
+            remaining(&connection),
+            ["local", "running"],
+            "only local idempotency records and live dispatches survive"
+        );
+    }
+
+    #[test]
+    fn an_unresolved_edge_protects_a_dispatch_row_past_its_ttl() {
+        let mut connection = database();
+        let now = 45 * DAY_MS;
+        let body = |extra: serde_json::Value| {
+            let mut value = json!({"spec":{"remoteMachineId":"peer"},
+                "crossMachineReceivedSettle":1,"crossMachineSentAck":1});
+            for (key, inner) in extra.as_object().unwrap() {
+                value[key] = inner.clone();
+            }
+            value
+        };
+        dispatch(
+            &connection,
+            "request-edge",
+            "completed",
+            40,
+            body(json!({"requestOutboxId":"queued"})),
+        );
+        dispatch(
+            &connection,
+            "result-edge",
+            "completed",
+            40,
+            body(json!({"resultOutboxId":"unsent"})),
+        );
+        dispatch(
+            &connection,
+            "inbound-edge",
+            "completed",
+            40,
+            body(json!({})),
+        );
+        dispatch(
+            &connection,
+            "settled-edge",
+            "completed",
+            40,
+            body(json!({})),
+        );
+        dispatch(&connection, "free", "completed", 40, body(json!({})));
+        delivery(&connection, "queued", "pending", json!({}));
+        delivery(&connection, "unsent", "pending", json!({}));
+        delivery(
+            &connection,
+            "inbound",
+            "pending",
+            json!({"source":{"operationId":"inbound-edge"}}),
+        );
+        // A delivered receipt is a finished edge and protects nothing.
+        delivery(
+            &connection,
+            "done",
+            "delivered",
+            json!({"payload":{"operationId":"settled-edge"}}),
+        );
+        let policy = RetentionPolicy::default();
+        assert_eq!(
+            report(&connection, &policy, now)
+                .unwrap()
+                .eligible_operations,
+            2
+        );
+        assert_eq!(
+            prune_batch(&mut connection, &policy, now)
+                .unwrap()
+                .deleted_operations,
+            2
+        );
+        assert_eq!(
+            remaining(&connection),
+            ["inbound-edge", "request-edge", "result-edge"],
+            "an undelivered request or result keeps its dispatch row"
+        );
+    }
+
+    #[test]
+    fn dispatch_cleanup_keeps_a_share_of_the_batch_budget() {
+        let mut connection = database();
+        let now = 45 * DAY_MS;
+        for index in 0..8 {
+            task(&connection, &format!("t{index}"), "completed", json!(1));
+            dispatch(
+                &connection,
+                &format!("d{index}"),
+                "completed",
+                40,
+                json!({"spec":{"remoteMachineId":"peer"},
+                    "crossMachineReceivedSettle":1,"crossMachineSentAck":1}),
+            );
+        }
+        let policy = RetentionPolicy {
+            batch_size: 4,
+            ..RetentionPolicy::default()
+        };
+        let batch = prune_batch(&mut connection, &policy, now).unwrap();
+        assert_eq!(batch.deleted_tasks + batch.deleted_operations, 4);
+        assert!(
+            batch.deleted_operations > 0,
+            "a task backlog must not starve dispatch cleanup"
+        );
+        assert!(
+            batch.deleted_tasks > 0,
+            "dispatch cleanup must not starve tasks"
+        );
+    }
+
     #[test]
     fn batches_share_capacity_and_advance_revision_only_when_deleting() {
         let mut connection = database();

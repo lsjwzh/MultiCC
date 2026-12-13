@@ -23,6 +23,8 @@ fn help() -> &'static str {
   --compact                 清理后回收数据库空闲页，仅与 --apply 一起使用\n\
   --task-days N             终态任务保留天数，默认 30\n\
   --outbox-days N           已投递/取消的投递记录保留天数，默认 30\n\
+  --operation-days N        已销账的跨机派工记录保留天数，默认 7\n\
+  --unacked-operation-days N  对端始终未销账的跨机派工记录上限天数，默认 30\n\
   --max-records N           终态任务及已投递/取消回执的软目标，默认 5000；活动与死信不计\n\
   --batch-size N            每个事务最多删除条数，默认 500，上限 10000\n\
   --max-batches N           本次最多执行事务数，默认 1000，上限 10000\n\
@@ -64,6 +66,20 @@ fn parse() -> Result<Option<Options>> {
                     .ok_or("--outbox-days 缺少天数")?
                     .parse()
                     .map_err(|_| "--outbox-days 需要整数")?
+            }
+            "--operation-days" => {
+                options.policy.operation_days = args
+                    .next()
+                    .ok_or("--operation-days 缺少天数")?
+                    .parse()
+                    .map_err(|_| "--operation-days 需要整数")?
+            }
+            "--unacked-operation-days" => {
+                options.policy.unacked_operation_days = args
+                    .next()
+                    .ok_or("--unacked-operation-days 缺少天数")?
+                    .parse()
+                    .map_err(|_| "--unacked-operation-days 需要整数")?
             }
             "--max-records" => {
                 options.policy.max_records = args
@@ -369,20 +385,24 @@ fn run(options: Options) -> Result<()> {
     let mut batches = 0;
     let mut deleted_tasks = 0;
     let mut deleted_outbox = 0;
+    let mut deleted_operations = 0;
     while batches < options.max_batches {
         let report = retention::prune_batch(&mut connection, &options.policy, now)?;
         batches += 1;
         deleted_tasks += report.deleted_tasks;
         deleted_outbox += report.deleted_outbox;
+        deleted_operations += report.deleted_operations;
         eprintln!(
-            "清理批次 {batches}/{}：任务 {deleted_tasks} 条，投递 {deleted_outbox} 条",
+            "清理批次 {batches}/{}：任务 {deleted_tasks} 条，投递 {deleted_outbox} 条，跨机派工 {deleted_operations} 条",
             options.max_batches
         );
-        if report.deleted_tasks + report.deleted_outbox == 0 {
+        if report.deleted_tasks + report.deleted_outbox + report.deleted_operations == 0 {
             // A protected prefix may consume the entire bounded scan. Only an
             // exact inventory can prove completion; otherwise keep advancing.
             let remaining = retention::report(&connection, &options.policy, now)?;
-            if remaining.eligible_tasks + remaining.eligible_outbox == 0 {
+            if remaining.eligible_tasks + remaining.eligible_outbox + remaining.eligible_operations
+                == 0
+            {
                 break;
             }
         }
@@ -396,7 +416,7 @@ fn run(options: Options) -> Result<()> {
             .map_err(|e| format!("清理已提交，但压缩未完成：{e}"))?;
     }
     let after = retention::report(&connection, &options.policy, now)?;
-    println!("{}",serde_json::to_string_pretty(&json!({"database":database,"mode":"apply","backup":backup,"batches":batches,"deletedTasks":deleted_tasks,"deletedOutbox":deleted_outbox,"compacted":options.compact,"before":before,"after":after,"remainingEligible":after.eligible_tasks+after.eligible_outbox,"complete":after.eligible_tasks+after.eligible_outbox==0,"stoppedAtBatchLimit":batches==options.max_batches && after.eligible_tasks+after.eligible_outbox>0})).map_err(|e|e.to_string())?);
+    println!("{}",serde_json::to_string_pretty(&json!({"database":database,"mode":"apply","backup":backup,"batches":batches,"deletedTasks":deleted_tasks,"deletedOutbox":deleted_outbox,"deletedOperations":deleted_operations,"compacted":options.compact,"before":before,"after":after,"remainingEligible":after.eligible_tasks+after.eligible_outbox+after.eligible_operations,"complete":after.eligible_tasks+after.eligible_outbox+after.eligible_operations==0,"stoppedAtBatchLimit":batches==options.max_batches && after.eligible_tasks+after.eligible_outbox+after.eligible_operations>0})).map_err(|e|e.to_string())?);
     Ok(())
 }
 fn main() {

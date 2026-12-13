@@ -1908,7 +1908,9 @@ impl Store {
             .ok_or_else(|| err("database closed"))?;
         let report =
             orchestration_retention::prune_batch(connection, &self.policy, now).map_err(err)?;
-        if report.capacity_triggered && report.deleted_tasks + report.deleted_outbox > 0 {
+        if report.capacity_triggered
+            && report.deleted_tasks + report.deleted_outbox + report.deleted_operations > 0
+        {
             self.next_capacity_check_at = now.saturating_add(1000);
         }
         let mut result = serde_json::to_value(report).map_err(err)?;
