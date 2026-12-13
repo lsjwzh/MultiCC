@@ -1329,11 +1329,22 @@ pub(super) fn remembered_route(record: &V, route: &super::route::Route) -> Optio
     } else {
         now
     };
+    // 缓存复用轮不带新档位（它根本没重判）：此时沿用上次的锚点，否则一次
+    // 缓存命中就会把档位抹成空，下一条「继续」又退回按字面判。
+    let tier = match route.smart_tier.as_deref() {
+        Some(tier) => V::from(tier),
+        None => prev
+            .and_then(|p| p.get("tier"))
+            .filter(|t| matches!(t, V::String(_)))
+            .cloned()
+            .unwrap_or(V::Null),
+    };
     Some(V::object(vec![
         ("cli", super::property(&route.scope, "cli")),
         ("providerId", super::property(&route.scope, "providerId")),
         ("providerName", route.provider_name.clone()),
         ("model", route.model.clone()),
+        ("tier", tier),
         ("selectionKey", V::from(selection_key)),
         ("decidedAt", V::Number(decided_at)),
         ("lastActiveAt", V::Number(now)),
@@ -1935,6 +1946,31 @@ fn collect_provider_models(provider: &Provider) -> Vec<String> {
     models
 }
 
+/// 本轮判定可用的会话元信息：上一轮真实的单请求上下文水位与已发生的轮次数。
+///
+/// 这是新设计的判定单元「会话状态 × 当前消息」里的会话那一半：没有它，一条
+/// 「继续」在判定器眼里和首轮的「你好」完全同形。
+fn session_eval_meta(record: &Value) -> (u64, usize) {
+    let usage = &record["lastContextUsage"];
+    let context_tokens = usage["lastRequest"]["contextTokens"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .unwrap_or(0);
+    let turn_count = usage["requestCount"].as_u64().unwrap_or(0) as usize;
+    (context_tokens, turn_count)
+}
+
+/// 上次智能判定留下的档位锚点。
+fn last_route_tier(record: &Value) -> Option<multicc_core::smart_routing::TaskTier> {
+    match record["autoProviderLastRoute"]["tier"].as_str()?.trim() {
+        "simple" => Some(multicc_core::smart_routing::TaskTier::Simple),
+        "standard" => Some(multicc_core::smart_routing::TaskTier::Standard),
+        "complex" => Some(multicc_core::smart_routing::TaskTier::Complex),
+        "frontier" => Some(multicc_core::smart_routing::TaskTier::Frontier),
+        _ => None,
+    }
+}
+
 async fn prepare_smart_verdict(
     app: &crate::app::App,
     record: &Value,
@@ -1964,6 +2000,24 @@ async fn prepare_smart_verdict(
     if prompt_text.trim().is_empty() {
         return None;
     }
+    let (context_tokens, turn_count) = session_eval_meta(record);
+    let session_tier = last_route_tier(record);
+    // 门控：免评估 / 继承上次档位 / 送 Aux。判定单元是「会话状态 × 当前消息」，
+    // 所以 turn 与 contextTokens 必须在这里就填实（旧实现只看消息文本）。
+    let gate_probe = multicc_core::smart_routing::TaskEvalInput {
+        text: prompt_text.to_string(),
+        context_tokens,
+        turn_count,
+        ..Default::default()
+    };
+    match multicc_core::smart_routing::aux_gate(&gate_probe, session_tier) {
+        multicc_core::smart_routing::AuxGate::Skip => return None,
+        multicc_core::smart_routing::AuxGate::Inherit => {
+            return session_tier.map(multicc_core::smart_routing::inherited_verdict)
+        }
+        multicc_core::smart_routing::AuxGate::Eval => {}
+    }
+
     // 若在 24h 缓存保护窗口内且未触发显式高强度/纠错升级，跳过 Aux 调用保护缓存与延迟
     let reeval_interval = routing["reevalIntervalMs"]
         .as_f64()
@@ -1995,7 +2049,8 @@ async fn prepare_smart_verdict(
                 let quick_check = multicc_core::smart_routing::evaluate_task(
                     &multicc_core::smart_routing::TaskEvalInput {
                         text: prompt_text.to_string(),
-                        turn_count: 1,
+                        context_tokens,
+                        turn_count: turn_count.max(1),
                         ..Default::default()
                     },
                 );
@@ -2141,6 +2196,8 @@ async fn prepare_smart_verdict(
     .unwrap_or_default();
     let eval_input = multicc_core::smart_routing::TaskEvalInput {
         text: prompt_text.to_string(),
+        context_tokens,
+        turn_count,
         route_health_notes: health_notes,
         candidate_catalog,
         preference: Some(preference),
@@ -2268,6 +2325,7 @@ fn choose(
             .as_str()
             .or_else(|| record["promptText"].as_str())
             .unwrap_or("");
+        let (context_tokens, turn_count) = session_eval_meta(record);
         let reeval_interval = selection["routing"]["reevalIntervalMs"]
             .as_f64()
             .filter(|n| n.is_finite() && *n >= 0.0)
@@ -2292,7 +2350,8 @@ fn choose(
                         let demand = multicc_core::smart_routing::evaluate_task(
                             &multicc_core::smart_routing::TaskEvalInput {
                                 text: prompt_text.to_string(),
-                                turn_count: 1,
+                                context_tokens,
+                                turn_count: turn_count.max(1),
                                 ..Default::default()
                             },
                         );
@@ -2489,6 +2548,8 @@ fn choose(
             stale_after_ms: 5.0 * 60_000.0,
             task: multicc_core::smart_routing::TaskEvalInput {
                 text: prompt_text.to_string(),
+                context_tokens,
+                turn_count,
                 previous_failed: !attempted.is_empty(),
                 external_verdict,
                 route_health_notes: health_notes,
