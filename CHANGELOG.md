@@ -2,6 +2,13 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.14 - One-shot smart tier nudge for Air auto-routing (2026-12-13)
+
+- Add a one-shot **tier nudge** to the Air smart pool: an ↑ Up / ↓ Down button pair appears next to the capsule whenever routing is smart (Global Smart or Smart switch), and clicking it shifts the next smart re-evaluation exactly one demand rung (Simple ↔ Standard ↔ Complex ↔ Frontier, clamped at both edges) while skipping the 24-hour routing cache lock. The nudge is consumed on the next turn — `turn_prepare` reads `smartTierNudge`, applies it, drops a "已按用户要求升/降档重判" note into the decision, and clears the key so it never repeats.
+- Accept and validate the nudge over the session PATCH route (`smartTierNudge` must be `up`/`down`, otherwise 400), persist it on the session record, and clear it alongside `autoProviderLastRoute` whenever routing state is reset, so a stale nudge cannot leak into a later turn.
+- Ship the four bilingual `airTierNudge*` catalog keys and raise the i18n source-line budget accordingly (11448 lines / 748432 bytes).
+- Upgrade Android and iOS to **2.50.20 (build 224)**.
+
 ## v2.27.13 - Dispatch recovery backoff, dispatch-row retention, and process reclaim (2026-12-13)
 
 - Back off **per operation** in cross-machine dispatch recovery: an unreachable peer is re-probed on a 2s → 8s → 30s → 120s ladder instead of every 2 seconds, and the recovery loop now sleeps until the earliest due retry, so a dead peer no longer turns `recover_remote` into a CPU hot loop (the mechanism behind a serve process spinning at 159% CPU for 26+ hours while a paired machine was down).
