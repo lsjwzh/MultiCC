@@ -10,6 +10,9 @@ pub(super) struct Route {
     pub scope: V,
     pub model: V,
     pub provider_name: V,
+    /// 本轮智能判定出的任务档位（非智能路由时为 `None`）。落进
+    /// `autoProviderLastRoute.tier` 后，下一轮的极短延续指令靠它继承会话难度。
+    pub smart_tier: Option<String>,
     protocol: &'static str,
 }
 
@@ -92,6 +95,7 @@ impl Route {
             scope,
             model: model.map_or(V::Null, V::from),
             provider_name: V::from(provider_name),
+            smart_tier: provider.and_then(|p| p.smart_route.as_ref()?.tier.clone()),
             protocol,
         }
     }

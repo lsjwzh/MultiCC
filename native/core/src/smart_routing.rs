@@ -338,59 +338,102 @@ pub struct TaskDemand {
     pub latency_ms: Option<f64>,
 }
 
-/// 仅对空文本或极短纯寒暄短路免调 Aux；正常语义请求均交由 Aux 辅助模型判断。
-pub fn should_short_circuit_aux(input: &TaskEvalInput) -> bool {
+/// 消息进入 Aux 评估前的门控结论。
+///
+/// 取代旧的「关键词黑名单短路」：旧实现只看当前这条消息的文本，把延续会话里的
+/// 「继续/好的」与首轮寒暄同形误判——判定单元必须是「会话状态 × 当前消息」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuxGate {
+    /// 免评估：空文本，或首轮新会话里的极短寒暄——本地规则秒判即可，省下 Aux 调用。
+    Skip,
+    /// 极短延续指令且存在上次智能档位锚点：沿用上次档位（合成 inherited verdict），免调 Aux。
+    Inherit,
+    /// 送 Aux 语义评估（调用方负责把会话元信息填进 TaskEvalInput）。
+    Eval,
+}
+
+/// 门控判定：一条消息该「本地秒判 / 继承上次档位 / 送 Aux」中的哪条路。
+///
+/// `last_tier` 是本会话上次智能判定留下的档位锚点（`autoProviderLastRoute.tier`），
+/// 与缓存锁是否仍在 24h 窗口内无关——锁内由缓存复用整线，锁外靠它延续任务档位。
+pub fn aux_gate(input: &TaskEvalInput, last_tier: Option<TaskTier>) -> AuxGate {
     let trimmed = input.text.trim();
     if trimmed.is_empty() {
-        return true;
+        return AuxGate::Skip;
     }
     if input.has_images
         || input.attachment_count > 0
         || input.previous_failed
-        || input.context_tokens >= 4000
         || trimmed.contains("```")
     {
-        return false;
+        return AuxGate::Eval;
     }
     let char_count = trimmed.chars().count();
-    if char_count <= 6 {
-        let lower = trimmed.to_lowercase();
-        let trivial = [
-            "hi",
-            "hey",
-            "hello",
-            "ok",
-            "okay",
-            "yes",
-            "no",
-            "thx",
-            "thanks",
-            "ping",
-            "test",
-            "你好",
-            "您好",
-            "在吗",
-            "好的",
-            "收到",
-            "谢谢",
-            "嗯",
-            "哦",
-            "好",
-            "行",
-            "继续",
-            "はい",
-            "ありがとう",
-            "안녕",
-            "감사",
-            "merci",
-            "danke",
-            "hola",
-        ];
-        if trivial.contains(&lower.as_str()) {
-            return true;
-        }
+    if char_count > 6 {
+        return AuxGate::Eval;
     }
-    false
+    // 极短消息：先查档位锚点——「继续」在延续一个复杂调试任务时继承 complex，
+    // 而不是被词表当成寒暄判成 simple。
+    if last_tier.is_some() {
+        return AuxGate::Inherit;
+    }
+    // 无锚点但会话已有深度：送 Aux（提示词带 turn/contextTokens 元信息），
+    // 让辅助模型按会话复杂度判，而不是本地按 2 个字符判。
+    if input.context_tokens >= 4000 || input.turn_count >= 2 {
+        return AuxGate::Eval;
+    }
+    // 只有首轮新会话的纯寒暄才值得省下这次 Aux 调用。
+    let lower = trimmed.to_lowercase();
+    let trivial = [
+        "hi",
+        "hey",
+        "hello",
+        "ok",
+        "okay",
+        "yes",
+        "no",
+        "thx",
+        "thanks",
+        "ping",
+        "test",
+        "你好",
+        "您好",
+        "在吗",
+        "好的",
+        "收到",
+        "谢谢",
+        "嗯",
+        "哦",
+        "好",
+        "行",
+        "继续",
+        "はい",
+        "ありがとう",
+        "안녕",
+        "감사",
+        "merci",
+        "danke",
+        "hola",
+    ];
+    if trivial.contains(&lower.as_str()) {
+        return AuxGate::Skip;
+    }
+    AuxGate::Eval
+}
+
+/// 极短延续指令命中档位锚点时合成的继承判定：免调 Aux，沿用上次智能档位。
+pub fn inherited_verdict(tier: TaskTier) -> ExternalVerdict {
+    ExternalVerdict {
+        ok: true,
+        source: Some("inherited".to_string()),
+        tier: Some(tier),
+        complexity_score: Some(default_complexity_for_tier(tier)),
+        confidence: Some(0.7),
+        code: Some("session_inherit".to_string()),
+        latency_ms: Some(0.0),
+        reason: Some("极短延续指令，沿用会话上次判定".to_string()),
+        ..Default::default()
+    }
 }
 
 /// 根据当前候选池构建传给 Aux AI 的「线路 + 模型智能表 + 推理强度（effort）表 + 额度」清单。
@@ -565,7 +608,10 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
         - confidence: 必选，0.0 到 1.0 的小数\n\
         - effortHint: 可选，仅当用户明显要求深度思考(high)或快速简答(low)时填写 \"high\"|\"low\"，否则 null\n\
         - escalatedByRetry: 布尔值，若用户在纠错、指出上次不对或要求重做，填 true，否则 false\n\
-        - reason: 不超过 20 个字的简短中文判定理由",
+        - reason: 不超过 20 个字的简短中文判定理由\n\
+        重要：元信息里的 turn 与 contextTokens 表明这是一个已进行中的会话。\
+        当用户消息本身很短或只是「继续 / 接着做 / 好的」这类延续指令时，不要按字面长度判成简单任务，\
+        而要按它所延续的那个会话任务的真实难度判定（延续一个复杂调试任务仍是 complex）。",
     );
     if has_catalog {
         system_prompt.push_str(
@@ -1087,7 +1133,10 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
     // 外部语义判定融合：优先 Aux 主导（失败无缝回退本地），兼容 Jev L2 融合
     if let Some(ext) = input.external_verdict.as_ref() {
         latency_ms = ext.latency_ms;
-        let is_aux = ext.source.as_deref() == Some("aux");
+        // 「继承上次档位」与 Aux 判定走同一条融合路径（都是语义层给出的档位，
+        // 只是来源不同）：只有来源标签与置信度不同，护栏逻辑完全一致。
+        let verdict_source = ext.source.as_deref();
+        let is_aux = matches!(verdict_source, Some("aux") | Some("inherited"));
         if is_aux {
             if ext.ok {
                 let mut aux_tier = ext.tier.unwrap_or_else(|| {
@@ -1134,7 +1183,11 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
                     .map(|c| c.clamp(0.0, 1.0))
                     .unwrap_or(0.85);
                 final_reason = ext.reason.clone();
-                source = "aux".to_string();
+                source = if verdict_source == Some("inherited") {
+                    "inherited".to_string()
+                } else {
+                    "aux".to_string()
+                };
             } else {
                 // Aux 不可用/超时/解析失败：无缝回退本地多语言规则结果，并记录降级原因
                 source = "local_fallback".to_string();
@@ -3226,15 +3279,82 @@ mod tests {
         assert!(parse_aux_eval_response("I think this is hard", None).is_err());
         assert!(parse_aux_eval_response("{\"reason\":\"missing tier\"}", None).is_err());
 
-        // 6. 短路仅针对空文本与极短寒暄，正常问题交给 Aux
-        assert!(should_short_circuit_aux(&TaskEvalInput {
-            text: "你好".to_string(),
+        // 6. 门控：只有首轮新会话的纯寒暄才免评估，正常问题交给 Aux
+        assert_eq!(
+            aux_gate(
+                &TaskEvalInput {
+                    text: "你好".to_string(),
+                    ..Default::default()
+                },
+                None
+            ),
+            AuxGate::Skip
+        );
+        assert_eq!(
+            aux_gate(
+                &TaskEvalInput {
+                    text: "帮我看看这段代码为什么慢".to_string(),
+                    ..Default::default()
+                },
+                None
+            ),
+            AuxGate::Eval
+        );
+    }
+
+    /// 回归：延续会话里的「继续」不得被当成寒暄判成简单任务。
+    ///
+    /// 旧实现把「继续」写进短路词表，只看当前这一条消息的文本：一个正在延续
+    /// 复杂调试任务的「继续」被判成 simple，路由掉到了最弱的 flash 型号上。
+    #[test]
+    fn a_short_continuation_inherits_the_sessions_tier_instead_of_reading_as_small_talk() {
+        let cont = TaskEvalInput {
+            text: "继续".to_string(),
+            turn_count: 7,
+            context_tokens: 48_000,
             ..Default::default()
-        }));
-        assert!(!should_short_circuit_aux(&TaskEvalInput {
-            text: "帮我看看这段代码为什么慢".to_string(),
-            ..Default::default()
-        }));
+        };
+
+        // 有上次档位锚点：继承，免调 Aux。
+        assert_eq!(aux_gate(&cont, Some(TaskTier::Complex)), AuxGate::Inherit);
+        let inherited = evaluate_task(&TaskEvalInput {
+            external_verdict: Some(inherited_verdict(TaskTier::Complex)),
+            ..cont.clone()
+        });
+        assert_eq!(inherited.tier, TaskTier::Complex);
+        assert_eq!(inherited.source, "inherited");
+        assert!(inherited.fallback_reason.is_none());
+
+        // 无锚点但会话已有深度：交给 Aux，而不是本地按两个字符秒判。
+        assert_eq!(aux_gate(&cont, None), AuxGate::Eval);
+
+        // 首轮新会话里的「继续」仍是寒暄，免评估。
+        assert_eq!(
+            aux_gate(
+                &TaskEvalInput {
+                    text: "继续".to_string(),
+                    ..Default::default()
+                },
+                None
+            ),
+            AuxGate::Skip
+        );
+
+        // 带附件/图片/代码块或上一轮失败的短消息一律送 Aux，不受门控短路。
+        for probe in [
+            TaskEvalInput {
+                text: "继续".to_string(),
+                attachment_count: 1,
+                ..Default::default()
+            },
+            TaskEvalInput {
+                text: "继续".to_string(),
+                previous_failed: true,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(aux_gate(&probe, None), AuxGate::Eval);
+        }
     }
 
     // 胶囊上点出的升/降档：需求整体挪一格，两端夹住，并在判定理由里留下痕迹。
