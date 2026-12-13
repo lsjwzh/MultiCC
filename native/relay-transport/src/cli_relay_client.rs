@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use multicc_core::agy_remote::FILE_MODE_REMOTE_MCP;
+use multicc_core::relay_observability;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
@@ -38,6 +39,32 @@ use crate::router_mcp::{loopback_endpoint, CAPABILITY_HEADER, TOOL_PATH};
 use crate::ws_tls::Io;
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+/// WebSocket keepalive. A borrowed CLI can think for minutes without emitting
+/// a frame, and an idle NAT / frp / tunnel hop in between silently drops a
+/// socket that quiet — the failure then surfaces only as a mid-turn
+/// disconnect. A Ping every 30s keeps every hop's idle timer armed.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+/// No frame of any kind — CLI event, Pong, or control — for this long means
+/// the hop is gone rather than the remote CLI still thinking, because the
+/// heartbeat above guarantees traffic in both directions well inside it.
+const SILENCE_TIMEOUT: Duration = Duration::from_secs(90);
+
+#[derive(Clone, Copy)]
+struct HeartbeatTiming {
+    interval: Duration,
+    silence: Duration,
+}
+
+const DEFAULT_HEARTBEAT: HeartbeatTiming = HeartbeatTiming {
+    interval: HEARTBEAT_INTERVAL,
+    silence: SILENCE_TIMEOUT,
+};
+
+struct RelayTurnOptions<'a> {
+    router: Option<LocalRouterConfig>,
+    writer_turn: Option<&'a RelayWriterTurn>,
+    heartbeat: HeartbeatTiming,
+}
 
 #[derive(Clone, Copy)]
 pub enum RelayCli {
@@ -138,8 +165,11 @@ where
     let mut writer_stopped = true;
     relay_turn(
         turn,
-        router,
-        None,
+        RelayTurnOptions {
+            router,
+            writer_turn: None,
+            heartbeat: DEFAULT_HEARTBEAT,
+        },
         cancel,
         |line| {
             let emitted = emit(line);
@@ -172,8 +202,11 @@ where
     let mut writer_stopped = true;
     let result = relay_turn(
         turn,
-        router,
-        Some(writer_turn),
+        RelayTurnOptions {
+            router,
+            writer_turn: Some(writer_turn),
+            heartbeat: DEFAULT_HEARTBEAT,
+        },
         cancel,
         emit,
         || starting,
@@ -185,8 +218,7 @@ where
 
 async fn relay_turn<F, Fut, Starting, StartFuture>(
     turn: RelayTurn<'_>,
-    router: Option<LocalRouterConfig>,
-    writer_turn: Option<&RelayWriterTurn>,
+    options: RelayTurnOptions<'_>,
     cancel: impl Future<Output = ()>,
     mut emit: F,
     starting: Starting,
@@ -199,6 +231,11 @@ where
     StartFuture: Future<Output = Result<(), String>>,
 {
     use RelayTurnError::{Cancelled, DisconnectedAfterResult, Failed};
+    let RelayTurnOptions {
+        router,
+        writer_turn,
+        heartbeat,
+    } = options;
     let require_exit_proof = writer_turn.is_some();
 
     if router.as_ref().is_some_and(|context| !context.is_valid()) {
@@ -220,18 +257,116 @@ where
         _ = &mut cancel => return Err(Cancelled),
         result = prepared => result.map_err(|err| Failed(format!("读取借道工作区配置失败：{err}")))?,
     };
-    let ws = tokio::select! {
-        _ = &mut cancel => return Err(Cancelled),
-        result = dial_relay_ws(&url, turn.token, label) => result.map_err(Failed)?,
+    // L1 turn bracket. `host` and `shareFp` are the join keys every relay
+    // record shares; the credential itself is never written.
+    let host = relay_observability::host_label(&url);
+    let share_fp = relay_observability::share_fingerprint(turn.token);
+    let session_id = router
+        .as_ref()
+        .map_or("", |context| context.session_id.as_str())
+        .to_owned();
+    let turn_id = writer_turn
+        .map(|bound| bound.turn_id.as_str())
+        .or_else(|| {
+            router
+                .as_ref()
+                .map(|context| context.turn_id.as_str())
+                .filter(|id| !id.is_empty())
+        })
+        .unwrap_or("")
+        .to_owned();
+    let attempt_id = writer_turn.map_or("", |bound| bound.route_attempt_id.as_str());
+    let turn_started = tokio::time::Instant::now();
+    relay_observability::log(
+        "relay_turn_start",
+        &[
+            ("cli", json!(label)),
+            ("host", json!(host)),
+            ("shareFp", json!(share_fp)),
+            ("sessionId", json!(session_id)),
+            ("turnId", json!(turn_id)),
+            ("attemptId", json!(attempt_id)),
+            ("attachments", json!(attachments.len())),
+            ("skills", json!(skills.len())),
+            ("mcpServers", json!(specs.len())),
+            ("boundTurn", json!(writer_turn.is_some())),
+        ],
+    );
+    let end_log = |reason: &str,
+                   frames: u64,
+                   pongs: u64,
+                   bytes: u64,
+                   idle_ms: f64,
+                   close: &Value,
+                   error: Option<&str>| {
+        relay_observability::log(
+            "relay_turn_end",
+            &[
+                ("cli", json!(label)),
+                ("host", json!(host)),
+                ("shareFp", json!(share_fp)),
+                ("sessionId", json!(session_id)),
+                ("turnId", json!(turn_id)),
+                ("attemptId", json!(attempt_id)),
+                ("reason", json!(reason)),
+                ("framesIn", json!(frames)),
+                ("pongsIn", json!(pongs)),
+                ("bytesIn", json!(bytes)),
+                (
+                    "durationMs",
+                    relay_observability::round_ms(turn_started.elapsed().as_secs_f64() * 1000.0),
+                ),
+                ("lastFrameAgeMs", relay_observability::round_ms(idle_ms)),
+                ("closeCode", close.clone()),
+                ("error", error.map_or(Value::Null, |text| json!(text))),
+            ],
+        );
     };
-    let local_token = generate_token().map_err(Failed)?;
+    let ws = tokio::select! {
+        _ = &mut cancel => {
+            end_log("cancelled_before_dial", 0, 0, 0, 0.0, &Value::Null, None);
+            return Err(Cancelled);
+        }
+        result = dial_relay_ws(&url, turn.token, label) => match result {
+            Ok(ws) => ws,
+            Err(reason) => {
+                end_log("dial_failed", 0, 0, 0, 0.0, &Value::Null, Some(&reason));
+                return Err(Failed(reason));
+            }
+        },
+    };
+    let local_token = match generate_token() {
+        Ok(token) => token,
+        Err(reason) => {
+            end_log(
+                "local_setup_failed",
+                0,
+                0,
+                0,
+                0.0,
+                &Value::Null,
+                Some(&reason),
+            );
+            return Err(Failed(reason));
+        }
+    };
     let local_root = turn.cwd.to_string_lossy().into_owned();
     let mcp =
         (!specs.is_empty()).then(|| Arc::new(ClientMcpManager::new(specs, turn.cwd.to_path_buf())));
     let mut start = turn.start;
-    let fields = start
-        .as_object_mut()
-        .ok_or_else(|| Failed("借道启动帧格式无效".into()))?;
+    let Some(fields) = start.as_object_mut() else {
+        let reason = "借道启动帧格式无效".to_string();
+        end_log(
+            "local_setup_failed",
+            0,
+            0,
+            0,
+            0.0,
+            &Value::Null,
+            Some(&reason),
+        );
+        return Err(Failed(reason));
+    };
     fields.insert("type".into(), json!("start"));
     fields.insert("prompt".into(), json!(turn.prompt));
     fields.insert("localRoot".into(), json!(local_root));
@@ -252,7 +387,7 @@ where
         fields.insert("writerTurn".into(), json!(writer_turn));
     }
 
-    let (local_addr, server) = start_host_exec_server(HostExecServerConfig {
+    let (local_addr, server) = match start_host_exec_server(HostExecServerConfig {
         local_root: turn.cwd.to_path_buf(),
         remote_root: local_root,
         file_mode: FILE_MODE_REMOTE_MCP.to_string(),
@@ -261,15 +396,31 @@ where
         after_exec: None,
     })
     .await
-    .map_err(Failed)?;
+    {
+        Ok(bound) => bound,
+        Err(reason) => {
+            end_log(
+                "local_setup_failed",
+                0,
+                0,
+                0,
+                0.0,
+                &Value::Null,
+                Some(&reason),
+            );
+            return Err(Failed(reason));
+        }
+    };
     if let Err(error) = starting().await {
         server.abort();
+        end_log("starting_failed", 0, 0, 0, 0.0, &Value::Null, Some(&error));
         return Err(Failed(error));
     }
     tokio::select! {
         biased;
         _ = &mut cancel => {
             server.abort();
+            end_log("cancelled_before_start", 0, 0, 0, 0.0, &Value::Null, None);
             return Err(Cancelled);
         }
         _ = std::future::ready(()) => {}
@@ -280,8 +431,20 @@ where
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     tx.send(start.to_string()).expect("new relay writer queue");
     let mut writer = tokio::spawn(async move {
-        while let Some(text) = rx.recv().await {
-            if sink.send(Message::Text(text.into())).await.is_err() {
+        let mut beat = tokio::time::interval(heartbeat.interval);
+        // A heartbeat that fell behind must not fire a burst to catch up.
+        beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        beat.tick().await; // the first tick completes immediately
+        loop {
+            let message = tokio::select! {
+                biased;
+                text = rx.recv() => match text {
+                    Some(text) => Message::Text(text.into()),
+                    None => break,
+                },
+                _ = beat.tick() => Message::Ping(Vec::new().into()),
+            };
+            if sink.send(message).await.is_err() {
                 return;
             }
         }
@@ -293,7 +456,23 @@ where
     let mut waiting_for_user = false;
     let exit_timeout = tokio::time::sleep(Duration::from_secs(600));
     tokio::pin!(exit_timeout);
-    let disconnected = |terminal_seen| {
+    // Why the turn ended, recorded where it is still known. Reading it back
+    // out of the user-facing message would be guesswork.
+    let mut end_reason: &'static str = "unknown";
+    let mut end_error: Option<String> = None;
+    let mut frames_in: u64 = 0;
+    let mut pongs_in: u64 = 0;
+    let mut bytes_in: u64 = 0;
+    let mut close_code = Value::Null;
+    let mut last_frame_at = tokio::time::Instant::now();
+    let silence = tokio::time::sleep(heartbeat.silence);
+    tokio::pin!(silence);
+    let disconnected = |end_reason: &mut &'static str, terminal_seen, site: &'static str| {
+        *end_reason = if terminal_seen {
+            "disconnect_after_result"
+        } else {
+            site
+        };
         if terminal_seen {
             DisconnectedAfterResult
         } else {
@@ -301,9 +480,13 @@ where
         }
     };
     let result = loop {
+        // Order matters under `biased;`: `stream.next()` sits ahead of
+        // `silence` so a Pong or event already buffered in the socket wins
+        // over an expired deadline after a scheduler hiccup.
         let msg = tokio::select! {
             biased;
             _ = &mut cancel, if stop_reason.is_none() && !waiting_for_user => {
+                end_reason = "cancelled";
                 if !require_exit_proof {
                     break Err(Cancelled);
                 }
@@ -313,19 +496,61 @@ where
                 continue;
             }
             _ = &mut exit_timeout, if require_exit_proof => {
+                end_reason = "exit_timeout";
                 break Err(Failed(format!("远端 {label} CLI 未确认退出")));
             }
             msg = stream.next() => msg,
-            _ = &mut writer => break Err(disconnected(terminal_seen)),
+            // A turn parked on a question idles on purpose; only a running
+            // turn's silence means the hop died.
+            _ = &mut silence, if !waiting_for_user => {
+                break Err(stop_reason.unwrap_or_else(|| disconnected(&mut end_reason, terminal_seen, "idle_timeout")));
+            }
+            _ = &mut writer => {
+                break Err(stop_reason.unwrap_or_else(|| disconnected(&mut end_reason, terminal_seen, "writer_closed")));
+            }
         };
-        let Some(Ok(msg)) = msg else {
-            break Err(stop_reason.unwrap_or_else(|| disconnected(terminal_seen)));
+        let msg = match msg {
+            Some(Ok(msg)) => msg,
+            Some(Err(err)) => {
+                if end_error.is_none() {
+                    end_error = Some(err.to_string());
+                }
+                break Err(stop_reason.unwrap_or_else(|| {
+                    disconnected(&mut end_reason, terminal_seen, "stream_error")
+                }));
+            }
+            None => {
+                break Err(stop_reason.unwrap_or_else(|| {
+                    disconnected(&mut end_reason, terminal_seen, "stream_end")
+                }));
+            }
         };
+        // Any inbound frame proves the hop is alive, control frames included.
+        frames_in += 1;
+        bytes_in += msg.len() as u64;
+        last_frame_at = tokio::time::Instant::now();
+        silence.as_mut().reset(last_frame_at + heartbeat.silence);
         let text = match msg {
             Message::Text(text) => text,
-            Message::Close(_) => {
-                break Err(stop_reason.unwrap_or_else(|| disconnected(terminal_seen)))
+            Message::Close(frame) => {
+                if let Some(frame) = frame {
+                    close_code = json!(u16::from(frame.code));
+                    if end_error.is_none() && !frame.reason.is_empty() {
+                        end_error = Some(frame.reason.to_string());
+                    }
+                }
+                break Err(stop_reason.unwrap_or_else(|| {
+                    disconnected(&mut end_reason, terminal_seen, "peer_close")
+                }));
             }
+            Message::Pong(_) => {
+                pongs_in += 1;
+                continue;
+            }
+            // tungstenite queues the Pong on `read()` and flushes it on the
+            // next `stream.next()` through tokio-tungstenite's write waker
+            // proxy; queueing a manual Pong would send a duplicate frame.
+            Message::Ping(_) => continue,
             _ => continue,
         };
         let Ok(frame) = serde_json::from_str::<Value>(&text) else {
@@ -352,8 +577,10 @@ where
                     code.is_some() && (!require_exit_proof || frame["writerStopped"] == true);
                 if waiting_for_user {
                     break if *writer_stopped {
+                        end_reason = "waiting_for_user";
                         Ok(RelayCompletion::WaitingForUser)
                     } else {
+                        end_reason = "exit_unconfirmed";
                         Err(Failed(format!("远端 {label} CLI 未确认退出")))
                     };
                 }
@@ -362,10 +589,17 @@ where
                 }
                 break match code {
                     Some(0) if !terminal_seen => {
+                        end_reason = "no_result";
                         Err(Failed(format!("远端 {label} CLI 未返回回合结果")))
                     }
-                    Some(code) => Ok(RelayCompletion::Exited(code)),
-                    None => Err(Failed(format!("远端 {label} CLI 退出帧无效"))),
+                    Some(code) => {
+                        end_reason = if code == 0 { "ok" } else { "exit_nonzero" };
+                        Ok(RelayCompletion::Exited(code))
+                    }
+                    None => {
+                        end_reason = "exit_frame_invalid";
+                        Err(Failed(format!("远端 {label} CLI 退出帧无效")))
+                    }
                 };
             }
             _ => continue,
@@ -391,6 +625,7 @@ where
                 Ok(ControlFlow::Continue(())) => (),
                 Ok(ControlFlow::Break(())) => {
                     let Some(writer_turn) = writer_turn else {
+                        end_reason = "missing_writer_turn";
                         break Err(Failed("借道等待缺少已绑定的回合身份".into()));
                     };
                     waiting_for_user = true;
@@ -401,6 +636,10 @@ where
                     dispatcher.abort_all().await;
                 }
                 Err(error) => {
+                    end_reason = "emit_failed";
+                    if end_error.is_none() {
+                        end_error = Some(error.clone());
+                    }
                     if !require_exit_proof {
                         break Err(Failed(error));
                     }
@@ -416,6 +655,15 @@ where
         }
     };
 
+    end_log(
+        end_reason,
+        frames_in,
+        pongs_in,
+        bytes_in,
+        last_frame_at.elapsed().as_secs_f64() * 1000.0,
+        &close_code,
+        end_error.as_deref(),
+    );
     server.abort();
     // Pending RPC tasks may hold sender clones. Closing an active relay must
     // drop its WebSocket even if one of those tasks is still blocked.
@@ -526,62 +774,236 @@ pub async fn dial_relay_ws(
         .host_str()
         .ok_or_else(|| "借道地址缺少主机名".to_string())?
         .to_string();
+    let connect_host = host.trim_matches(['[', ']']).to_string();
     let port = url
         .port_or_known_default()
         .unwrap_or(if tls { 443 } else { 80 });
+    let host_label = format!("{host}:{port}");
+    let share_fp = relay_observability::share_fingerprint(token);
 
-    let tcp = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect((host.as_str(), port)))
-        .await
-        .map_err(|_| format!("连接远端借道服务超时（{host}:{port}）"))?
-        .map_err(|err| format!("无法连接到远端借道服务（{host}:{port}）: {err}"))?;
-    let _ = tcp.set_nodelay(true);
-
-    let io: Box<dyn Io> = if tls {
-        let tls_stream = tokio::time::timeout(DIAL_TIMEOUT, crate::ws_tls::connect(tcp, &host))
-            .await
-            .map_err(|_| format!("TLS 握手超时（{host}）"))?
-            .map_err(|reason| format!("TLS 握手失败（{host}）: {reason}"))?;
-        Box::new(tls_stream)
-    } else {
-        Box::new(tcp)
+    // One complete record per dial attempt, timing each leg separately: a
+    // tunnel that fails at TCP (the hop is gone), at TLS (which under a TUN
+    // proxy is also where an unreachable tunnel surfaces), and at WS upgrade
+    // (auth / account / host mismatch) need different fixes.
+    let dial_started = tokio::time::Instant::now();
+    let emit_dial = |phase: &str,
+                     peer: Option<&str>,
+                     via: Option<&str>,
+                     tcp_ms: Option<f64>,
+                     tls_ms: Option<f64>,
+                     handshake_ms: Option<f64>,
+                     error: Option<&str>| {
+        relay_observability::log(
+            "relay_dial",
+            &[
+                ("host", json!(host_label)),
+                ("shareFp", json!(share_fp)),
+                ("tls", json!(tls)),
+                ("phase", json!(phase)),
+                ("peer", peer.map_or(Value::Null, |text| json!(text))),
+                ("via", via.map_or(Value::Null, |text| json!(text))),
+                (
+                    "tcpMs",
+                    tcp_ms.map_or(Value::Null, relay_observability::round_ms),
+                ),
+                (
+                    "tlsMs",
+                    tls_ms.map_or(Value::Null, relay_observability::round_ms),
+                ),
+                (
+                    "handshakeMs",
+                    handshake_ms.map_or(Value::Null, relay_observability::round_ms),
+                ),
+                (
+                    "totalMs",
+                    relay_observability::round_ms(dial_started.elapsed().as_secs_f64() * 1000.0),
+                ),
+                ("error", error.map_or(Value::Null, |text| json!(text))),
+            ],
+        );
     };
 
-    let mut req = url
-        .as_str()
-        .into_client_request()
-        .map_err(|err| format!("构造 WebSocket 握手请求失败: {err}"))?;
-    let auth_val = HeaderValue::from_str(&format!("Bearer {token}"))
-        .map_err(|_| "借道凭据包含非法字符".to_string())?;
+    let tcp = match tokio::time::timeout(
+        DIAL_TIMEOUT,
+        TcpStream::connect((connect_host.as_str(), port)),
+    )
+    .await
+    {
+        Err(_) => {
+            let reason = format!("连接远端借道服务超时（{host_label}）");
+            emit_dial(
+                "tcp_timeout",
+                None,
+                None,
+                Some(dial_started.elapsed().as_secs_f64() * 1000.0),
+                None,
+                None,
+                Some(&reason),
+            );
+            return Err(reason);
+        }
+        Ok(Err(err)) => {
+            let reason = format!("无法连接到远端借道服务（{host_label}）: {err}");
+            emit_dial(
+                "tcp_error",
+                None,
+                None,
+                Some(dial_started.elapsed().as_secs_f64() * 1000.0),
+                None,
+                None,
+                Some(&reason),
+            );
+            return Err(reason);
+        }
+        Ok(Ok(tcp)) => tcp,
+    };
+    let tcp_ms = dial_started.elapsed().as_secs_f64() * 1000.0;
+    // The resolved address is the one fact a later triage cannot recover:
+    // these hosts are CNAMEs onto rotating tunnel nodes, so "which node did
+    // this turn actually land on" is only knowable at dial time.
+    let peer_addr = tcp.peer_addr().ok();
+    let peer = peer_addr.map(|addr| addr.to_string());
+    let via = relay_observability::via_label(tcp.local_addr().ok(), peer_addr);
+    let _ = tcp.set_nodelay(true);
+
+    let (io, tls_ms): (Box<dyn Io>, Option<f64>) = if tls {
+        let tls_started = tokio::time::Instant::now();
+        let handshake =
+            tokio::time::timeout(DIAL_TIMEOUT, crate::ws_tls::connect(tcp, &connect_host)).await;
+        let elapsed = tls_started.elapsed().as_secs_f64() * 1000.0;
+        match handshake {
+            Err(_) => {
+                let reason = format!("TLS 握手超时（{host}）");
+                emit_dial(
+                    "tls_timeout",
+                    peer.as_deref(),
+                    Some(via),
+                    Some(tcp_ms),
+                    Some(elapsed),
+                    None,
+                    Some(&reason),
+                );
+                return Err(reason);
+            }
+            Ok(Err(reason)) => {
+                let msg = format!("TLS 握手失败（{host}）: {reason}");
+                emit_dial(
+                    "tls_error",
+                    peer.as_deref(),
+                    Some(via),
+                    Some(tcp_ms),
+                    Some(elapsed),
+                    None,
+                    Some(&msg),
+                );
+                return Err(msg);
+            }
+            Ok(Ok(stream)) => (Box::new(stream), Some(elapsed)),
+        }
+    } else {
+        (Box::new(tcp), None)
+    };
+
+    let mut req = match url.as_str().into_client_request() {
+        Ok(req) => req,
+        Err(err) => {
+            let reason = format!("构造 WebSocket 握手请求失败: {err}");
+            emit_dial(
+                "request_invalid",
+                peer.as_deref(),
+                Some(via),
+                Some(tcp_ms),
+                tls_ms,
+                None,
+                Some(&reason),
+            );
+            return Err(reason);
+        }
+    };
+    let auth_val = match HeaderValue::from_str(&format!("Bearer {token}")) {
+        Ok(val) => val,
+        Err(_) => {
+            let reason = "借道凭据包含非法字符".to_string();
+            emit_dial(
+                "request_invalid",
+                peer.as_deref(),
+                Some(via),
+                Some(tcp_ms),
+                tls_ms,
+                None,
+                Some(&reason),
+            );
+            return Err(reason);
+        }
+    };
     req.headers_mut().insert(AUTHORIZATION, auth_val);
 
     let cfg = WebSocketConfig::default()
         .max_frame_size(Some(MAX_WS_PAYLOAD))
         .max_message_size(Some(MAX_WS_PAYLOAD));
 
-    match tokio::time::timeout(
+    let handshake_started = tokio::time::Instant::now();
+    let outcome = tokio::time::timeout(
         DIAL_TIMEOUT,
         tokio_tungstenite::client_async_with_config(req, io, Some(cfg)),
     )
-    .await
-    {
-        Ok(Ok((ws, _resp))) => Ok(ws),
+    .await;
+    let handshake_ms = handshake_started.elapsed().as_secs_f64() * 1000.0;
+    let rejected = |phase: &str, reason: String| {
+        emit_dial(
+            phase,
+            peer.as_deref(),
+            Some(via),
+            Some(tcp_ms),
+            tls_ms,
+            Some(handshake_ms),
+            Some(&reason),
+        );
+        reason
+    };
+    match outcome {
+        Ok(Ok((ws, _resp))) => {
+            emit_dial(
+                "open",
+                peer.as_deref(),
+                Some(via),
+                Some(tcp_ms),
+                tls_ms,
+                Some(handshake_ms),
+                None,
+            );
+            Ok(ws)
+        }
         Ok(Err(WsError::Http(resp))) => {
             let code = resp.status().as_u16();
             let loc = resp.headers().get("location").and_then(|v| v.to_str().ok());
             if is_auth_rejected_http(code, loc) {
-                Err(format!(
-                    "{product_label}借道分享码已被撤销或无效，请向出借方重新获取"
+                Err(rejected(
+                    "share_revoked",
+                    format!("{product_label}借道分享码已被撤销或无效，请向出借方重新获取"),
                 ))
             } else if code == 404 {
-                Err(format!(
-                    "远端 Host 上对应的{product_label}账号已不存在，或 Host 尚未升级支持{product_label} CLI 借道"
+                Err(rejected(
+                    "account_missing",
+                    format!(
+                        "远端 Host 上对应的{product_label}账号已不存在，或 Host 尚未升级支持{product_label} CLI 借道"
+                    ),
                 ))
             } else {
-                Err(format!("远端借道服务拒绝握手（HTTP {code}）"))
+                Err(rejected(
+                    "http_rejected",
+                    format!("远端借道服务拒绝握手（HTTP {code}）"),
+                ))
             }
         }
-        Ok(Err(err)) => Err(format!("WebSocket 握手失败: {err}")),
-        Err(_) => Err("WebSocket 握手超时".to_string()),
+        Ok(Err(err)) => Err(rejected(
+            "handshake_error",
+            format!("WebSocket 握手失败: {err}"),
+        )),
+        Err(_) => Err(rejected(
+            "handshake_timeout",
+            "WebSocket 握手超时".to_string(),
+        )),
     }
 }
 
@@ -976,5 +1398,143 @@ mod tests {
         assert_eq!(payload["enabled"], true);
         assert_eq!(payload["sessionId"], "sess-1");
         assert_eq!(payload["turnId"], "turn-2");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_keeps_silent_turn_alive_past_silence_window() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // Consume the `start` frame.
+            let first = ws.next().await.unwrap().unwrap();
+            assert!(matches!(first, Message::Text(_)));
+            // Stay silent at the protocol layer longer than `silence` while
+            // still reading the socket so tungstenite answers client Pings
+            // with Pongs — mirroring a remote CLI thinking quietly on an
+            // unmodified lender host.
+            let mut pings_seen = 0usize;
+            let quiet_until = tokio::time::Instant::now() + Duration::from_millis(240);
+            while tokio::time::Instant::now() < quiet_until {
+                match tokio::time::timeout(Duration::from_millis(40), ws.next()).await {
+                    Ok(Some(Ok(Message::Ping(_)))) => pings_seen += 1,
+                    Ok(Some(Ok(_))) => {}
+                    Ok(None) | Ok(Some(Err(_))) => break,
+                    Err(_) => {}
+                }
+            }
+            assert!(
+                pings_seen >= 2,
+                "expected client heartbeat pings, got {pings_seen}"
+            );
+            ws.send(Message::Text(
+                json!({
+                    "type": "agy_event",
+                    "line": json!({"event": "result", "text": "ok"}).to_string(),
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({"type": "exit", "code": 0}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("multicc-relay-hb-alive-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let base_url = format!("http://{addr}/agy-proxy/0123456789abcdef");
+        let mut writer_stopped = true;
+        let mut lines = Vec::new();
+        let outcome = relay_turn(
+            RelayTurn {
+                cli: RelayCli::Agy,
+                base_url: &base_url,
+                token: "test-token",
+                cwd: &dir,
+                prompt: "hi",
+                start: json!({}),
+            },
+            RelayTurnOptions {
+                router: None,
+                writer_turn: None,
+                heartbeat: HeartbeatTiming {
+                    interval: Duration::from_millis(35),
+                    silence: Duration::from_millis(120),
+                },
+            },
+            std::future::pending::<()>(),
+            |line| {
+                lines.push(line);
+                async { Ok(ControlFlow::Continue(())) }
+            },
+            || std::future::ready(Ok(())),
+            &mut writer_stopped,
+        )
+        .await;
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(matches!(outcome, Ok(RelayCompletion::Exited(0))));
+        assert_eq!(lines.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn silence_timeout_aborts_unresponsive_relay_socket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // Hold the upgraded socket open without reading or replying —
+            // simulating a half-open tunnel blackhole that swallows Pings.
+            let _ = done_rx.await;
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("multicc-relay-hb-dead-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let base_url = format!("http://{addr}/agy-proxy/0123456789abcdef");
+        let mut writer_stopped = true;
+        let started = tokio::time::Instant::now();
+        let outcome = relay_turn(
+            RelayTurn {
+                cli: RelayCli::Agy,
+                base_url: &base_url,
+                token: "test-token",
+                cwd: &dir,
+                prompt: "hi",
+                start: json!({}),
+            },
+            RelayTurnOptions {
+                router: None,
+                writer_turn: None,
+                heartbeat: HeartbeatTiming {
+                    interval: Duration::from_millis(25),
+                    silence: Duration::from_millis(100),
+                },
+            },
+            std::future::pending::<()>(),
+            |_line| async { Ok(ControlFlow::Continue(())) },
+            || std::future::ready(Ok(())),
+            &mut writer_stopped,
+        )
+        .await;
+        let elapsed = started.elapsed();
+        let _ = done_tx.send(());
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(matches!(outcome, Err(RelayTurnError::Failed(_))));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected prompt silence timeout, took {elapsed:?}"
+        );
     }
 }

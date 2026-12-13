@@ -116,6 +116,7 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         })
         .await;
     }
+    multicc_core::relay_observability::init(&app.data_root.join("logs"));
     // Pure-Rust mode owns the access token, shutdown flag, revision and
     // WS-ticket table locally. Without ACCESS_TOKEN the runtime runs in
     // tokenless loopback-only mode (non-local peers are rejected by http_gate).

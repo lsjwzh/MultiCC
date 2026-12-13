@@ -69,6 +69,7 @@ pub mod providers;
 pub mod push_routes;
 pub mod quota_guard;
 pub mod quota_routes;
+pub mod relay_probe;
 pub mod release_history_routes;
 pub mod remote_annotation;
 pub mod remote_screen;
