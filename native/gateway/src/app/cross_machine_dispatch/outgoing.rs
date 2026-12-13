@@ -11,6 +11,7 @@ use multicc_core::{
 use serde_json::{json, Value};
 
 use super::native::{load, store_admission};
+use super::recover_backoff;
 use crate::{app::App, router_tools::Progress};
 
 const DISPATCHES: &str = "/api/cross-machine/dispatches";
@@ -381,39 +382,67 @@ pub(crate) async fn cancel_remote(app: &App, owner: &str, id: &str, body: Value)
     Some(send_cancel(app, &op, &body).await)
 }
 
-async fn reconcile(app: &App, op: &Value) {
+/// False when the peer could not be reached or rejected the exchange, which
+/// is what puts the operation on the retry ladder.
+async fn reconcile(app: &App, op: &Value) -> bool {
     if op["crossMachineCancel"].is_object() && !terminal(op) {
-        send_cancel(app, op, &op["crossMachineCancel"]).await;
-        return;
+        return send_cancel(app, op, &op["crossMachineCancel"]).await.0 == 200;
     }
     if op["spec"]["remoteRequest"].is_object()
         && op["crossMachineAdmitted"] != true
         && send_admission(app, op).await.0 != 200
     {
-        return;
+        return false;
     }
-    refresh(app, op).await;
+    refresh(app, op).await.0 == 200
 }
 
 /// Start once after the 09 owner has recovered. The weak owner lets daemon
-/// shutdown drop the worker, and bounded batches isolate slow peers.
+/// shutdown drop the worker, and bounded batches isolate slow peers. Each
+/// operation carries its own failure ladder so an unreachable peer costs one
+/// request every two minutes instead of one every two seconds.
 pub(crate) async fn recover_remote(app: Weak<App>) {
     let mut after = Value::Null;
+    let mut backoff = recover_backoff::Backoff::default();
     loop {
         let Some(app) = app.upgrade() else { break };
-        if let Ok(batch) = app
+        let paging = if let Ok(batch) = app
             .orchestration
             .request("crossMachineOutgoing", json!({"after":after}))
             .await
         {
             after = batch["after"].clone();
-            stream::iter(batch["operations"].as_array().into_iter().flatten())
-                .for_each_concurrent(8, |op| reconcile(&app, op))
+            let now = tokio::time::Instant::now();
+            let peer = &*app;
+            let jobs = batch["operations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|op| backoff.due(text(op, "id"), now))
+                .map(|op| async move { (text(op, "id").to_owned(), reconcile(peer, op).await) })
+                .collect::<Vec<_>>();
+            let outcomes = stream::iter(jobs)
+                .buffer_unordered(8)
+                .collect::<Vec<_>>()
                 .await;
+            let settled = tokio::time::Instant::now();
+            for (id, ok) in outcomes {
+                backoff.record(&id, ok, settled);
+            }
+            after.is_string()
         } else {
             after = Value::Null;
-        }
+            false
+        };
+        // Only a completed pass proves an operation is gone from the table.
+        let now = tokio::time::Instant::now();
+        let idle = if paging {
+            recover_backoff::MIN_IDLE
+        } else {
+            backoff.prune(now);
+            backoff.idle(now)
+        };
         drop(app);
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(idle).await;
     }
 }

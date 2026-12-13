@@ -33,6 +33,7 @@ use crate::app::{options, App};
 
 mod native;
 mod outgoing;
+mod recover_backoff;
 mod router;
 pub(crate) use native::{remote_progress, RemoteProgress};
 pub(crate) use outgoing::{
