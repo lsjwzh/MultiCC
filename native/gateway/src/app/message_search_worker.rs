@@ -17,10 +17,10 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use multicc_core::{js, task_domain::message_search};
+use multicc_core::task_domain::message_search;
 use tokio::sync::mpsc;
 
-use super::{task_routes::native as task_native, App};
+use super::App;
 
 const PERIODIC_SYNC_SECS: u64 = 300;
 const SESSION_DEBOUNCE_MS: u64 = 100;
@@ -89,10 +89,8 @@ pub fn notify_session_updated(app: &Arc<App>, session_id: impl Into<String>) {
 async fn run_sync_all(app: &Arc<App>) -> Result<usize, String> {
     let app = Arc::clone(app);
     tokio::task::spawn_blocking(move || {
-        let sessions = task_native::records(&app)
-            .map(|(sessions, _)| sessions)
-            .unwrap_or_default();
-        message_search::sync_all(&app.data_root, &sessions)
+        let records = app.session_records()?.snapshot()?;
+        message_search::sync_records(&app.data_root, &records.sessions)
     })
     .await
     .map_err(|err| err.to_string())?
@@ -104,34 +102,16 @@ async fn sync_sessions_batch(app: &Arc<App>, session_ids: Vec<String>) {
     }
     let app = Arc::clone(app);
     let result = tokio::task::spawn_blocking(move || {
-        let dirs: HashMap<String, String> = app
+        let records = app
             .session_records()
-            .ok()
-            .and_then(|owner| {
-                owner
-                    .read(|tables| {
-                        tables
-                            .sessions
-                            .values()
-                            .filter_map(|rec| {
-                                let id = match rec.get("id") {
-                                    Some(js::JsValue::String(s)) => s.to_string_lossy(),
-                                    _ => return None,
-                                };
-                                let dir = match rec.get("dirId") {
-                                    Some(js::JsValue::String(s)) => s.to_string_lossy(),
-                                    _ => String::new(),
-                                };
-                                Some((id, dir))
-                            })
-                            .collect::<HashMap<_, _>>()
-                    })
-                    .ok()
-            })
-            .unwrap_or_default();
+            .and_then(|owner| owner.snapshot())
+            .ok();
         for sid in session_ids {
-            let dir = dirs.get(&sid).map(String::as_str).unwrap_or("");
-            if let Err(err) = message_search::sync_session(&app.data_root, &sid, dir) {
+            let dir = records
+                .as_ref()
+                .map(|rows| message_search::session_directory(&rows.sessions, &sid))
+                .unwrap_or_default();
+            if let Err(err) = message_search::sync_session(&app.data_root, &sid, &dir) {
                 eprintln!("[multicc/message-search] sync_session({sid}) failed: {err}");
             }
         }

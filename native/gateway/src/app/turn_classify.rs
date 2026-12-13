@@ -15,9 +15,9 @@ use std::sync::Arc;
 
 use chrono::DateTime;
 use multicc_core::{
+    chat_history_cache::{file_stamp, latest_string_assistant, FileStamp},
     js::{self, JsValue as V},
     random_id::random_uuid_v4,
-    session_admin as admin_rules,
     session_delivery::SYSTEM_PREFIX,
     task_domain::{board, classification, clean, num},
     turn_classify::{
@@ -942,6 +942,30 @@ struct ScanCandidate {
     session_id: String,
     task_id: Option<String>,
     reference_ts: f64,
+    activity_ts: f64,
+    last_classified: f64,
+}
+
+#[derive(Default)]
+struct ScanCache {
+    revision: multicc_core::session_records::RecordRevision,
+    candidates: Vec<ScanCandidate>,
+    no_reply: HashMap<String, FileStamp>,
+}
+
+// Only cache a successful negative result for the exact transcript revision.
+// Errors are retryable and the cache never retains reply text or tool output.
+fn scan_reply(
+    path: &std::path::Path,
+    previous: Option<FileStamp>,
+) -> std::io::Result<(String, Option<FileStamp>)> {
+    let before = file_stamp(path)?;
+    if previous == Some(before) {
+        return Ok((String::new(), previous));
+    }
+    let reply = latest_string_assistant(path, 20)?;
+    let empty = reply.trim().is_empty() && file_stamp(path)? == before;
+    Ok((reply, empty.then_some(before)))
 }
 
 fn parse_timestamp_ms(value: &Value) -> f64 {
@@ -987,15 +1011,10 @@ fn last_classify_timestamp(task_state: &Value) -> f64 {
     latest
 }
 
-fn select_scan_candidates(
-    records: &[Value],
-    inflight: &HashSet<String>,
-    cooldowns: &HashMap<String, ScanCooldownEntry>,
-    now_ms: f64,
-) -> Vec<ScanCandidate> {
+fn scan_candidates(records: impl Iterator<Item = Value>) -> Vec<ScanCandidate> {
     let mut candidates = Vec::new();
     for record in records {
-        if !record.is_object() || is_system_session(record) {
+        if !record.is_object() || is_system_session(&record) {
             continue;
         }
         if record["kind"].as_str() != Some("chat") {
@@ -1015,15 +1034,6 @@ fn select_scan_candidates(
         else {
             continue;
         };
-        if inflight.contains(sid) {
-            continue;
-        }
-        if cooldowns
-            .get(sid)
-            .is_some_and(|entry| entry.is_cooling_down(now_ms))
-        {
-            continue;
-        }
         let ts = record.get("taskState").unwrap_or(&Value::Null);
         let classify_state = ts["classifyState"].as_str().unwrap_or("").trim();
         if classify_state == "P" {
@@ -1038,9 +1048,6 @@ fn select_scan_candidates(
             continue;
         }
         let last_classified = last_classify_timestamp(ts);
-        if last_classified > 0.0 && (now_ms - last_classified) < SCAN_RETHROTTLE_MS {
-            continue;
-        }
         let goal_ok = is_goal_resolved_text(&ts["goal"]);
         let has_goal_state = ts["goalState"]
             .as_str()
@@ -1051,16 +1058,12 @@ fn select_scan_candidates(
             continue;
         }
 
-        let activity_ts = record_activity_timestamp_ms(record)
+        let activity_ts = record_activity_timestamp_ms(&record)
             .or_else(|| {
                 let created = parse_timestamp_ms(&record["createdAt"]);
                 (created > 0.0).then_some(created)
             })
             .unwrap_or(0.0);
-        if activity_ts > 0.0 && (now_ms - activity_ts) > SCAN_MAX_AGE_MS {
-            continue;
-        }
-
         let reference_ts = [
             activity_ts,
             parse_timestamp_ms(&ts["lastSummaryAt"]),
@@ -1081,6 +1084,8 @@ fn select_scan_candidates(
             session_id: sid.to_owned(),
             task_id,
             reference_ts,
+            activity_ts,
+            last_classified,
         });
     }
 
@@ -1092,9 +1097,28 @@ fn select_scan_candidates(
     candidates
 }
 
+fn select_scan_candidates<'a>(
+    candidates: &'a [ScanCandidate],
+    inflight: &HashSet<String>,
+    cooldowns: &HashMap<String, ScanCooldownEntry>,
+    now: f64,
+) -> Vec<&'a ScanCandidate> {
+    candidates
+        .iter()
+        .filter(|c| {
+            !inflight.contains(&c.session_id)
+                && !cooldowns
+                    .get(&c.session_id)
+                    .is_some_and(|entry| entry.is_cooling_down(now))
+                && (c.last_classified <= 0.0 || now - c.last_classified >= SCAN_RETHROTTLE_MS)
+                && (c.activity_ts <= 0.0 || now - c.activity_ts <= SCAN_MAX_AGE_MS)
+        })
+        .collect()
+}
+
 /// Run a single periodic `scanAndReclassify` pass, returning how many sessions
 /// were enqueued.
-pub(crate) async fn run_periodic_scan_once(app: &Arc<App>) -> usize {
+async fn run_periodic_scan_once(app: &Arc<App>, cache: &mut ScanCache) -> usize {
     let Some(aux) = app.aux_jobs.get().cloned() else {
         return 0;
     };
@@ -1112,19 +1136,34 @@ pub(crate) async fn run_periodic_scan_once(app: &Arc<App>) -> usize {
     let Ok(owner) = app.session_records() else {
         return 0;
     };
-    let Ok(Ok(records)) = tokio::task::spawn_blocking(move || {
-        owner.read(|tables| {
-            tables
-                .sessions
-                .values()
-                .map(js::to_serde)
-                .collect::<Vec<Value>>()
+    // Hold only compact candidate facts between ticks. Timers, live state and
+    // cooldowns are always rechecked, even if no session was edited.
+    let previous = std::mem::take(cache);
+    let Ok(Ok(next)) = tokio::task::spawn_blocking(move || {
+        let records = owner.snapshot()?.sessions;
+        if previous.revision.matches(&records) {
+            return Ok::<_, String>(previous);
+        }
+        let candidates = scan_candidates(records.values().map(js::to_serde));
+        Ok(ScanCache {
+            revision: records.revision(),
+            no_reply: candidates
+                .iter()
+                .filter_map(|c| {
+                    previous
+                        .no_reply
+                        .get(&c.session_id)
+                        .map(|stamp| (c.session_id.clone(), *stamp))
+                })
+                .collect(),
+            candidates,
         })
     })
     .await
     else {
         return 0;
     };
+    *cache = next;
     let inflight: HashSet<String> = {
         let guard = app.inflight_classify.lock().await;
         guard.keys().cloned().collect()
@@ -1135,7 +1174,7 @@ pub(crate) async fn run_periodic_scan_once(app: &Arc<App>) -> usize {
         .map(|guard| guard.clone())
         .unwrap_or_default();
     let scan_now = now_ms() as f64;
-    let candidates = select_scan_candidates(&records, &inflight, &cooldowns, scan_now);
+    let candidates = select_scan_candidates(&cache.candidates, &inflight, &cooldowns, scan_now);
 
     let mut enqueued = 0usize;
     for candidate in candidates {
@@ -1154,11 +1193,25 @@ pub(crate) async fn run_periodic_scan_once(app: &Arc<App>) -> usize {
         if live["streaming"] == true || live["working"] == true {
             continue;
         }
-        let Ok(history) = lifecycle::read_history(app, &candidate.session_id).await else {
+        if lifecycle::check_id(&candidate.session_id).is_err() {
+            continue;
+        }
+        let path = multicc_core::chat_history_file::transcript_path(
+            &app.data_root.join("chat_history"),
+            &candidate.session_id,
+        );
+        let previous = cache.no_reply.get(&candidate.session_id).copied();
+        let Ok(Ok((latest_reply, empty))) =
+            tokio::task::spawn_blocking(move || scan_reply(&path, previous)).await
+        else {
+            cache.no_reply.remove(&candidate.session_id);
             continue;
         };
-        let rows = Value::Array(history.iter().map(js::to_serde).collect());
-        let latest_reply = admin_rules::latest_string_assistant(&rows, 20);
+        if let Some(stamp) = empty {
+            cache.no_reply.insert(candidate.session_id.clone(), stamp);
+            continue;
+        }
+        cache.no_reply.remove(&candidate.session_id);
         if latest_reply.trim().is_empty() {
             continue;
         }
@@ -1171,9 +1224,9 @@ pub(crate) async fn run_periodic_scan_once(app: &Arc<App>) -> usize {
         spawn_turn_classify(
             app.clone(),
             TurnClassifyTrigger {
-                session_id: candidate.session_id,
+                session_id: candidate.session_id.clone(),
                 turn_id: None,
-                task_id: candidate.task_id,
+                task_id: candidate.task_id.clone(),
                 anchor_message_id: None,
                 latest_reply: Some(latest_reply),
                 source: "scan",
@@ -1397,9 +1450,10 @@ pub(crate) fn start_periodic_scan(app: Arc<App>) -> tokio::task::JoinHandle<()> 
         let mut interval =
             tokio::time::interval(std::time::Duration::from_secs(SCAN_INTERVAL_SECS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut cache = ScanCache::default();
         loop {
             interval.tick().await;
-            let _ = run_periodic_scan_once(&app).await;
+            let _ = run_periodic_scan_once(&app, &mut cache).await;
         }
     })
 }
@@ -1407,6 +1461,51 @@ pub(crate) fn start_periodic_scan(app: Arc<App>) -> tokio::task::JoinHandle<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_reply_hint_expires_after_append_replacement_or_error() {
+        use std::io::Write;
+        let dir = TestDir::new("no-reply");
+        let path = dir.path().join("s.json");
+        let blank = r#"{"role":"assistant","content":"                    "}"#;
+        let text = r#"{"role":"assistant","content":"12345678901234567890"}"#;
+        std::fs::write(&path, format!("{blank}\n")).unwrap();
+        let (_, hint) = scan_reply(&path, None).unwrap();
+        assert!(hint.is_some());
+        assert_eq!(scan_reply(&path, hint).unwrap(), (String::new(), hint));
+        let mut out = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(out, "{text}").unwrap();
+        drop(out);
+        assert_eq!(
+            scan_reply(&path, hint).unwrap(),
+            ("12345678901234567890".into(), None)
+        );
+        std::fs::write(&path, format!("{blank}\n")).unwrap();
+        let (_, hint) = scan_reply(&path, None).unwrap();
+        let replaced = path.with_extension("new");
+        std::fs::write(&replaced, format!("{text}\n")).unwrap();
+        std::fs::rename(replaced, &path).unwrap();
+        assert!(scan_reply(&path, hint).unwrap().1.is_none());
+        std::fs::write(&path, "{}\n{bad}\n{}\n").unwrap();
+        assert!(scan_reply(&path, hint).is_err());
+    }
+
+    #[test]
+    fn unchanged_candidate_list_rechecks_time_windows() {
+        let now = 1_700_000_500_000.0;
+        let records = scan_candidates(std::iter::once(json!({
+            "id":"s", "kind":"chat", "lastActivity":now,
+            "taskState":{"classifyUpdatedAt":now}
+        })));
+        let picked =
+            |at| select_scan_candidates(&records, &HashSet::new(), &HashMap::new(), at).len();
+        assert_eq!(picked(now), 0);
+        assert_eq!(picked(now + SCAN_RETHROTTLE_MS), 1);
+        assert_eq!(picked(now + SCAN_MAX_AGE_MS + 1.0), 0);
+    }
 
     #[test]
     fn select_scan_candidates_filters_and_sorts_newest_first() {
@@ -1435,6 +1534,7 @@ mod tests {
         ];
         let inflight = HashSet::from(["inflight-1".to_owned()]);
         let cooldowns = HashMap::new();
+        let records = scan_candidates(records.into_iter());
         let picked = select_scan_candidates(&records, &inflight, &cooldowns, now);
         let ids: Vec<&str> = picked.iter().map(|c| c.session_id.as_str()).collect();
         assert_eq!(
@@ -1465,6 +1565,7 @@ mod tests {
                 failures: 1,
             },
         )]);
+        let records = scan_candidates(records.into_iter());
         let picked = select_scan_candidates(&records, &inflight, &cooldowns, now);
         let ids: Vec<&str> = picked.iter().map(|c| c.session_id.as_str()).collect();
         assert_eq!(ids, vec!["fresh"]);

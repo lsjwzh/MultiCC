@@ -77,9 +77,11 @@ pub(super) const POLL_INDEXES: &str = "
     CREATE INDEX IF NOT EXISTS idx_operations_active_detached
         ON orchestration_operations(id)
         WHERE kind='detached' AND status IN ('admitted','running');
-    CREATE INDEX IF NOT EXISTS idx_operations_remote_dispatch
+    -- Keep damaged rows visible to the poller without parsing them at open.
+    DROP INDEX IF EXISTS idx_operations_remote_dispatch;
+    CREATE INDEX IF NOT EXISTS idx_operations_remote_dispatch_v2
         ON orchestration_operations(id)
-        WHERE kind='dispatch' AND json_type(data_json,'$.spec.remoteMachineId')='text';
+        WHERE kind='dispatch' AND (CASE WHEN json_valid(data_json) THEN json_type(data_json,'$.spec.remoteMachineId')='text' ELSE 1 END);
 ";
 
 #[cfg(test)]
@@ -99,6 +101,44 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap()
+    }
+
+    #[test]
+    fn idle_probe_keeps_future_waits_and_running_jobs_visible() {
+        use super::super::background_delivery::idle_claim;
+        use serde_json::json;
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(super::SQL).unwrap();
+        db.execute_batch(super::POLL_INDEXES).unwrap();
+        assert_eq!(
+            idle_claim(&db, &json!({"at":10})).unwrap(),
+            Some(json!({"polls":[],"processed":0}))
+        );
+        let probe = json!({"at":10,"checkDetached":true});
+        assert_eq!(
+            idle_claim(&db, &probe).unwrap().unwrap()["detachedIdle"],
+            true
+        );
+        db.execute_batch("INSERT INTO orchestration_operations(id,kind,status,data_json) VALUES('a','detached','running','{}');
+            INSERT INTO orchestration_waits(id,status,next_at,data_json) VALUES('w','pending',11,'{}');").unwrap();
+        assert_eq!(
+            idle_claim(&db, &probe).unwrap().unwrap()["detachedIdle"],
+            false
+        );
+        assert!(idle_claim(&db, &json!({"at":11})).unwrap().is_none());
+    }
+
+    #[test]
+    fn damaged_dispatch_does_not_prevent_opening_poll_indexes() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(super::SQL).unwrap();
+        db.execute_batch(
+            "INSERT INTO orchestration_operations(id,kind,status,data_json)
+            VALUES('bad','dispatch','running','{');",
+        )
+        .unwrap();
+        db.execute_batch(super::POLL_INDEXES).unwrap();
+        assert_eq!(ids(&db, OUTGOING_SQL, ["", ""]), ["bad"]);
     }
 
     #[test]

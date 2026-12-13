@@ -440,7 +440,9 @@ pub(crate) fn handles(call: &Call) -> bool {
 
 pub(super) async fn drain(app: &Arc<App>) -> Result<(), String> {
     let scheduler = &app.orchestration;
-    let timers = scheduler.request("timerDue", json!({"at":now()})).await?;
+    let timers = scheduler
+        .request("timerDue", json!({"at":now(),"includeReady":true}))
+        .await?;
     for timer in timers.as_array().into_iter().flatten() {
         let Some(session) = timer["sessionId"].as_str() else {
             continue;
@@ -466,9 +468,14 @@ pub(super) async fn drain(app: &Arc<App>) -> Result<(), String> {
         })
         .await?;
     }
-    let ready = scheduler
-        .request("schedulerReadySessions", json!({"at":now()}))
-        .await?;
+    let ready = match timers.get("ready") {
+        Some(ready) if ready.is_array() => ready.clone(),
+        _ => {
+            scheduler
+                .request("schedulerReadySessions", json!({"at":now()}))
+                .await?
+        }
+    };
     for session in ready
         .as_array()
         .into_iter()

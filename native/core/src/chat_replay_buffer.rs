@@ -8,6 +8,7 @@ pub const REPLAY_CAPACITY: usize = 500;
 
 pub struct Session<T, C> {
     replay: VecDeque<T>,
+    replay_bytes: Option<usize>,
     clients: Vec<C>,
 }
 
@@ -15,6 +16,7 @@ impl<T, C> Default for Session<T, C> {
     fn default() -> Self {
         Self {
             replay: VecDeque::new(),
+            replay_bytes: Some(0),
             clients: Vec::new(),
         }
     }
@@ -22,6 +24,7 @@ impl<T, C> Default for Session<T, C> {
 
 impl<T, C: PartialEq> Session<T, C> {
     pub fn push(&mut self, event: T) {
+        self.replay_bytes = None;
         self.replay.push_back(event);
         if self.replay.len() > REPLAY_CAPACITY {
             self.replay.pop_front();
@@ -29,24 +32,56 @@ impl<T, C: PartialEq> Session<T, C> {
     }
 
     pub fn clear_replay(&mut self) {
-        self.replay.clear();
+        self.replay = VecDeque::new();
+        self.replay_bytes = Some(0);
     }
     pub fn replay(&self) -> &VecDeque<T> {
         &self.replay
     }
+    /// Preserve the generic sizing API for non-byte events.
     pub fn limit_replay_bytes(&mut self, max: usize, size: impl Fn(&T) -> usize) {
-        let mut bytes = 0usize;
+        self.replay_bytes = None;
+        let mut remaining = max;
         let keep = self
             .replay
             .iter()
             .rev()
             .take_while(|frame| {
-                bytes = bytes.saturating_add(size(frame));
-                bytes <= max
+                if let Some(rest) = remaining.checked_sub(size(frame)) {
+                    remaining = rest;
+                    true
+                } else {
+                    false
+                }
             })
             .count();
         self.replay.drain(..self.replay.len() - keep);
     }
+
+    /// Count bytes incrementally for immutable byte frames. Generic pushes
+    /// and custom sizing invalidate the total before the next bounded push.
+    pub fn push_bounded(&mut self, event: T, max: usize)
+    where
+        T: AsRef<[u8]>,
+    {
+        let mut bytes = self
+            .replay_bytes
+            .unwrap_or_else(|| self.replay.iter().map(|frame| frame.as_ref().len()).sum());
+        let extra = event.as_ref().len();
+        if extra > max {
+            self.clear_replay();
+            return;
+        }
+        while bytes > max - extra || self.replay.len() >= REPLAY_CAPACITY {
+            let Some(old) = self.replay.pop_front() else {
+                break;
+            };
+            bytes -= old.as_ref().len();
+        }
+        self.replay.push_back(event);
+        self.replay_bytes = Some(bytes + extra);
+    }
+
     pub fn join(&mut self, client: C) {
         if !self.clients.contains(&client) {
             self.clients.push(client);
@@ -93,6 +128,23 @@ impl<T, C: PartialEq> Sessions<T, C> {
             session.leave(client);
         }
     }
+}
+
+#[test]
+fn byte_limit_tracks_eviction_clear_and_oversized_events() {
+    let mut buffer = Session::<&str, ()>::default();
+    buffer.push("x");
+    for msg in ["aa", "bbb", "c"] {
+        buffer.push_bounded(msg, 5);
+    }
+    assert_eq!(buffer.replay(), &["bbb", "c"]);
+    buffer.push_bounded("abcdef", 5);
+    assert!(buffer.replay().is_empty());
+    buffer.push_bounded("abcde", 5);
+    assert_eq!(buffer.replay(), &["abcde"]);
+    buffer.limit_replay_bytes(1, |_| 1);
+    buffer.push_bounded("f", 5);
+    assert_eq!(buffer.replay(), &["f"]);
 }
 
 #[cfg(test)]

@@ -324,9 +324,12 @@ pub(crate) async fn run(app: Arc<App>, records: Arc<SessionRecords>) {
     let mut supervision = tokio::time::interval(Duration::from_secs(1));
     supervision.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        let changed = records.changed();
+        let idle = records.no_supervised_sessions();
         tokio::select! {
             _ = ticks.tick() => (),
-            _ = supervision.tick() => {
+            _ = changed, if idle => continue,
+            _ = supervision.tick(), if !idle => {
                 let execution = app.cron_execution.for_rule("\0unattended-sweep").await;
                 if let Ok(guard) = execution.lock.clone().try_lock_owned() {
                     let (owner, records) = (app.clone(), records.clone());

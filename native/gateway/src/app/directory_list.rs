@@ -9,7 +9,7 @@ use std::{
 };
 
 use multicc_core::{
-    directory_routes::annotate_dir,
+    directory_routes::{counts_for, with_fields},
     durable_state,
     js::{self, JsValue},
     session_records::RecordTables,
@@ -272,13 +272,21 @@ pub(crate) fn records(path: &Path) -> Result<Vec<Value>, String> {
 
 pub async fn list(app: &Arc<super::App>) -> Result<Value, String> {
     use futures_util::stream::{self, StreamExt};
-    let (dirs, sessions) = record_snapshot(app).await?;
-    let mut by_dir: HashMap<String, Vec<Value>> = HashMap::new();
-    for session in sessions {
-        if let Some(dir) = session["dirId"].as_str() {
-            by_dir.entry(dir.to_owned()).or_default().push(session);
-        }
-    }
+    let dirs = read_records(app, |tables| {
+        tables
+            .directories
+            .values()
+            .map(|row| {
+                let dir = directory_json(row);
+                let counts = dir["id"].as_str().map_or_else(
+                    || counts_for(&[]),
+                    |id| tables.sessions.directory_counts(id),
+                );
+                with_fields(&dir, vec![("counts", counts)])
+            })
+            .collect::<Vec<_>>()
+    })
+    .await?;
     let targets: Vec<(PathBuf, String)> = dirs
         .iter()
         .map(|dir| {
@@ -297,11 +305,7 @@ pub async fn list(app: &Arc<super::App>) -> Result<Value, String> {
     .await;
     let mut result = Vec::with_capacity(dirs.len());
     for (dir, state) in dirs.into_iter().zip(states) {
-        let sessions = dir["id"]
-            .as_str()
-            .and_then(|id| by_dir.get(id))
-            .map_or(&[][..], Vec::as_slice);
-        result.push(annotate_dir(&dir, sessions, state));
+        result.push(with_fields(&dir, vec![("pushState", state)]));
     }
     Ok(Value::Array(result))
 }

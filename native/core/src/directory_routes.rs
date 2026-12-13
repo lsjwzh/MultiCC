@@ -206,17 +206,41 @@ pub fn counts_for(sessions: &[Value]) -> Value {
         }
     }
     for session in sessions {
-        let key = format!(
-            "{}_{}",
-            label(session.get("cli"), "claude"),
-            label(session.get("kind"), "terminal")
-        );
-        if let Some(Value::Number(count)) = counts.get_mut(&key) {
-            let next = count.as_i64().unwrap_or(0) + 1;
-            *count = serde_json::Number::from(next);
-        }
+        count_session(&mut counts, session.get("cli"), session.get("kind"));
     }
     Value::Object(counts)
+}
+
+fn count_session(counts: &mut Map<String, Value>, cli: Option<&Value>, kind: Option<&Value>) {
+    let key = format!("{}_{}", label(cli, "claude"), label(kind, "terminal"));
+    if let Some(Value::Number(count)) = counts.get_mut(&key) {
+        *count = serde_json::Number::from(count.as_i64().unwrap_or(0) + 1);
+    }
+}
+
+// Keep the same coercions and key order as counts_for, without cloning
+// session task state, history or worktree metadata into a directory response.
+pub(crate) fn counts_by_directory<'a>(
+    rows: impl Iterator<Item = &'a crate::js::JsValue>,
+) -> HashMap<String, Value> {
+    use crate::js::{to_serde, JsValue};
+    let mut by_dir = HashMap::new();
+    for row in rows {
+        let Some(JsValue::String(dir)) = row.get("dirId") else {
+            continue;
+        };
+        let entry = by_dir
+            .entry(dir.to_string_lossy())
+            .or_insert_with(|| counts_for(&[]));
+        if let Value::Object(counts) = entry {
+            count_session(
+                counts,
+                row.get("cli").map(to_serde).as_ref(),
+                row.get("kind").map(to_serde).as_ref(),
+            );
+        }
+    }
+    by_dir
 }
 
 /// `{ ...d, counts, pushState }`.

@@ -48,7 +48,15 @@ fn transcript_stem(session: &str) -> Result<(), String> {
 
 fn gateway_transcript_cache() -> &'static Mutex<TranscriptCache> {
     static CACHE: OnceLock<Mutex<TranscriptCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(TranscriptCache::default()))
+    // Live chats own their messages separately. Keep only a small working
+    // set of cold reads and pass larger transcripts straight to the caller.
+    CACHE.get_or_init(|| Mutex::new(TranscriptCache::new(16, 16 * 1024 * 1024)))
+}
+
+pub fn expire_cold_transcripts() {
+    if let Ok(mut cache) = gateway_transcript_cache().try_lock() {
+        cache.expire_idle(std::time::Duration::from_secs(5 * 60));
+    }
 }
 
 pub fn read_messages(path: &Path, session: &str) -> Result<Vec<V>, String> {

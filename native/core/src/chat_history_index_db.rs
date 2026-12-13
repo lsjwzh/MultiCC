@@ -11,6 +11,7 @@
 //! mismatch between the recorded `file_bytes` / `file_mtime` and the actual
 //! file invalidates the whole session's rows; the next writer rebuilds them.
 
+use crate::chat_history_cache::{file_stamp, FileStamp, LruBudget};
 use crate::chat_history_file::{
     safe_stem, scan_jsonl_projected_offsets, transcript_path, visit_jsonl_tail_reverse_projected,
     visit_transcript, visit_transcript_fields,
@@ -640,30 +641,78 @@ fn query_last_ts_if_fresh(
 
 const TIME_FIELDS: &[&str] = &["ts", "timestamp", "createdAt"];
 
-/// One read-only ledger handle for all sessions in a task-index request.
-/// Neither path inflates tool blobs or populates the transcript cache.
+type Summary = (usize, Option<f64>);
+type SummaryCache = LruBudget<PathBuf, (FileStamp, Summary)>;
+
+// Cache only counts and timestamps. A cold legacy ledger may include scalar
+// JSONL rows, so its row count alone is not evidence of a valid transcript.
+static SUMMARIES: std::sync::LazyLock<std::sync::Mutex<SummaryCache>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(SummaryCache::new(256, 256 * 1024)));
+
+fn indexed_object_count(db: &Connection, session: &str, revision: &Metadata) -> Option<u32> {
+    let tx = db.unchecked_transaction().ok()?;
+    let count = fresh_count(&tx, session, revision)?;
+    // Only validated object rows carry page metadata. A truncated or
+    // mismatched ledger must fall back to normal streaming validation.
+    let complete: bool = tx
+        .query_row(
+            "SELECT (SELECT count(*) FROM page_entries WHERE session_id=?1)=?2
+             AND (SELECT off+len FROM entries WHERE session_id=?1 AND seq=?2-1)=?3",
+            params![session, count, revision.len()],
+            |r| r.get(0),
+        )
+        .ok()?;
+    complete.then_some(count)
+}
+
+/// Reuse one read-only ledger handle on cache misses within a task-index request.
 pub struct TranscriptSummaries<'a> {
     root: &'a Path,
-    db: Option<Connection>,
+    db: std::cell::OnceCell<Option<Connection>>,
 }
 
 impl<'a> TranscriptSummaries<'a> {
     pub fn new(root: &'a Path) -> Self {
         Self {
             root,
-            db: open_existing(root),
+            db: std::cell::OnceCell::new(),
         }
     }
 
-    pub fn count_and_last_timestamp(&self, session: &str) -> std::io::Result<(usize, Option<f64>)> {
+    pub fn count_and_last_timestamp(&self, session: &str) -> std::io::Result<Summary> {
         let path = transcript_path(self.root, session);
-        if let Some(db) = &self.db {
+        let before = match file_stamp(&path) {
+            Ok(stamp) => stamp,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, None)),
+            Err(e) => return Err(e),
+        };
+        if let Ok(mut cache) = SUMMARIES.lock() {
+            if let Some((stamp, summary)) = cache.get_touch(&path) {
+                if *stamp == before {
+                    return Ok(*summary);
+                }
+            }
+        }
+        let summary = self.read_summary(&path, session)?;
+        if file_stamp(&path).is_ok_and(|after| after == before) {
+            if let Ok(mut cache) = SUMMARIES.lock() {
+                let cost =
+                    path.as_os_str().len() + std::mem::size_of::<(PathBuf, FileStamp, Summary)>();
+                cache.insert(path.clone(), (before, summary), cost as u64);
+                cache.evict_excluding(&path);
+            }
+        }
+        Ok(summary)
+    }
+
+    fn read_summary(&self, path: &Path, session: &str) -> std::io::Result<Summary> {
+        if let Some(db) = self.db.get_or_init(|| open_existing(self.root)) {
             if let Ok(revision) = path.metadata() {
-                if let Some(count) = fresh_count(db, session, &revision) {
-                    // Older ledgers only project numeric ts, so a newer row
-                    // using createdAt or timestamp can supersede the SQL value.
+                if let Some(count) = indexed_object_count(db, session, &revision) {
+                    // Older ledgers only project numeric ts. Newer rows using
+                    // timestamp or createdAt take precedence.
                     let mut last = None;
-                    let read = visit_jsonl_tail_reverse_projected(&path, TIME_FIELDS, |row| {
+                    let read = visit_jsonl_tail_reverse_projected(path, TIME_FIELDS, |row| {
                         last = row_timestamp_ms(&row);
                         last.is_none()
                     });
@@ -679,7 +728,7 @@ impl<'a> TranscriptSummaries<'a> {
         }
         let mut count = 0;
         let mut last = None;
-        visit_transcript_fields(&path, Some(TIME_FIELDS), |row| {
+        visit_transcript_fields(path, Some(TIME_FIELDS), |row| {
             if matches!(row, JsValue::Object(_)) {
                 count += 1;
                 last = row_timestamp_ms(&row).or(last);
@@ -926,6 +975,30 @@ mod tests {
         assert_eq!(read().unwrap(), (4, Some(123.0)));
         fs::write(&file, "{}\n{bad}\n{}\n").unwrap();
         assert!(read().is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn summary_rejects_non_object_rows_even_with_fresh_ledger() {
+        let root = temp_root("summary-index");
+        let file = transcript_path(&root, "s");
+        let bad = b"null\n{\"ts\":123}\n";
+        fs::write(&file, bad).unwrap();
+        let rows = rows_from_encoded(bad, &[5, bad.len() as u64], 0);
+        let (len, mtime) = path_stamp(&file).unwrap();
+        replace_session(&root, "s", len, mtime, &rows).unwrap();
+        let summaries = TranscriptSummaries::new(&root);
+        assert!(summaries.count_and_last_timestamp("s").is_err());
+        for ts in [123, 456] {
+            let next = root.join("new");
+            fs::write(&next, format!("{{\"ts\":{ts}}}\n")).unwrap();
+            fs::rename(next, &file).unwrap();
+            assert_eq!(
+                summaries.count_and_last_timestamp("s").unwrap(),
+                (1, Some(ts as f64))
+            );
+        }
+        drop(summaries);
         fs::remove_dir_all(root).unwrap();
     }
 

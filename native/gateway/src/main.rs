@@ -219,10 +219,17 @@ fn main() {
                     std::process::exit(2);
                 }
             };
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .expect("tokio runtime");
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            // File, database and process operations already run on the
+            // separate blocking pool. Limit idle stacks on high-core Macs,
+            // preserving the operator's explicit Tokio worker setting.
+            #[cfg(target_os = "macos")]
+            if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+                if let Ok(cores) = std::thread::available_parallelism() {
+                    builder.worker_threads(cores.get().min(4));
+                }
+            }
+            let runtime = builder.enable_all().build().expect("tokio runtime");
             let code = runtime.block_on(multicc_gateway::daemon::serve(options));
             std::process::exit(code);
         }

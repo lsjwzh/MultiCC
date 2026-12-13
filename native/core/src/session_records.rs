@@ -3,7 +3,8 @@ use crate::js::JsValue;
 
 mod owner;
 pub use owner::{
-    BootReport, MutationError, RecordTable, RecordTables, SessionRecords, TaskStateChange,
+    is_record_marked_processing, BootReport, MutationError, RecordRevision, RecordTable,
+    RecordTables, SessionRecords, TaskStateChange,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

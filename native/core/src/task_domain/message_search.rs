@@ -479,16 +479,46 @@ fn sync_file(
 }
 
 fn refresh(db: &mut Connection, root: &Path, sessions: &[Value]) -> Result<usize, String> {
+    let dirs = sessions
+        .iter()
+        .map(|r| (text(&r["id"]), text(&r["dirId"])))
+        .collect::<HashMap<_, _>>();
+    refresh_files(db, root, |id| {
+        dirs.get(id).copied().unwrap_or("").to_owned()
+    })
+}
+
+/// The standalone owner already indexes records by session ID. Look up only
+/// transcripts actually present on disk without materializing a second table.
+pub fn sync_records(
+    root: &Path,
+    sessions: &crate::session_records::RecordTable,
+) -> Result<usize, String> {
+    let mut db = open(root)?;
+    refresh_files(&mut db, root, |id| session_directory(sessions, id))
+}
+
+pub fn session_directory(sessions: &crate::session_records::RecordTable, id: &str) -> String {
+    match sessions
+        .get(&js::JsString::from(id))
+        .and_then(|row| row.get("dirId"))
+    {
+        Some(js::JsValue::String(dir)) => dir.to_string_lossy(),
+        _ => String::new(),
+    }
+}
+
+fn refresh_files(
+    db: &mut Connection,
+    root: &Path,
+    directory: impl Fn(&str) -> String,
+) -> Result<usize, String> {
     let history = root.join("chat_history");
     let files = match fs::read_dir(&history) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(err) => return Err(error(err)),
     };
-    let dirs = sessions
-        .iter()
-        .map(|r| (text(&r["id"]), text(&r["dirId"])))
-        .collect::<HashMap<_, _>>();
     let markers = {
         let mut statement = db
             .prepare("SELECT key, value FROM search_meta WHERE substr(key, 1, ?) = ?")
@@ -516,9 +546,9 @@ fn refresh(db: &mut Connection, root: &Path, sessions: &[Value]) -> Result<usize
             continue;
         }
         found.insert(id.to_owned());
-        let dir = dirs.get(id).copied().unwrap_or("");
+        let dir = directory(id);
         let key = format!("{MARKER}{id}");
-        let outcome = sync_file(db, id, dir, &path, markers.get(&key).map(String::as_str))?;
+        let outcome = sync_file(db, id, &dir, &path, markers.get(&key).map(String::as_str))?;
         if outcome.updated {
             refreshed += 1;
         }

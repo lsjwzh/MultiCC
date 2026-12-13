@@ -23,7 +23,7 @@ fn settle(op: &Value) -> u64 {
 pub(super) const OUTGOING_SQL: &str =
     "SELECT id FROM orchestration_operations WHERE kind='dispatch'
              AND ?1='' AND id>?2
-             AND json_type(data_json,'$.spec.remoteMachineId')='text'
+             AND (CASE WHEN json_valid(data_json) THEN json_type(data_json,'$.spec.remoteMachineId')='text' ELSE 1 END)
              AND (status NOT IN ('completed','failed','cancelled','interrupted')
                   OR json_extract(data_json,'$.result.source')
                        IN ('missing_dispatch_slave','turn_failed')

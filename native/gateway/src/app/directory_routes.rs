@@ -402,13 +402,6 @@ pub(crate) async fn directories(app: &App) -> Result<Vec<Value>, String> {
     .await
 }
 
-pub(crate) async fn sessions(app: &App) -> Result<Vec<Value>, String> {
-    directory_list::read_records(app, |tables| {
-        tables.sessions.values().map(js::to_serde).collect()
-    })
-    .await
-}
-
 type RegistryPaths = Vec<(Value, Value)>;
 
 fn registry_paths(rows: &[Value]) -> RegistryPaths {

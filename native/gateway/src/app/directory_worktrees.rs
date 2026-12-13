@@ -572,17 +572,27 @@ async fn claim_path(claimed: &mut HashSet<PathBuf>, path: &Path) {
 
 async fn claimed_paths(app: &App, tasks: TaskWorktreePaths) -> Result<HashSet<PathBuf>, String> {
     let mut claimed = HashSet::new();
-    for session in directory_routes::sessions(app).await? {
-        if let Some(path) = session["worktreePath"].as_str() {
-            claim_path(&mut claimed, Path::new(path)).await;
-        }
-        if let Some(retired) = session["retiredWorktrees"].as_array() {
-            for worktree in retired {
-                if let Some(path) = worktree["worktreePath"].as_str() {
-                    claim_path(&mut claimed, Path::new(path)).await;
+    let paths = super::read_records(app, |tables| {
+        use multicc_core::js::JsValue;
+        let mut paths = Vec::new();
+        let mut add = |record: &JsValue| {
+            if let Some(JsValue::String(path)) = record.get("worktreePath") {
+                paths.push(PathBuf::from(path.to_string_lossy()));
+            }
+        };
+        for row in tables.sessions.worktree_candidates() {
+            add(row);
+            if let Some(JsValue::Array(retired)) = row.get("retiredWorktrees") {
+                for worktree in retired {
+                    add(worktree);
                 }
             }
         }
+        paths
+    })
+    .await?;
+    for path in paths {
+        claim_path(&mut claimed, &path).await;
     }
     for path in tasks(app).await? {
         claim_path(&mut claimed, &path).await;

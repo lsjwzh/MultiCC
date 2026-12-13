@@ -134,12 +134,7 @@ pub(crate) fn start(app: Arc<App>) -> Handles {
                 let data_root = app.data_root.clone();
                 let now = now_ms() as f64;
                 match tokio::task::spawn_blocking(move || {
-                    let result = run_log_housekeeping_once(&data_root, now);
-                    // Reuse the post-startup and hourly maintenance worker.
-                    // Scanning allocator zones on a request path is expensive.
-                    #[cfg(target_os = "macos")]
-                    release_unused_pages();
-                    result
+                    run_log_housekeeping_once(&data_root, now)
                 })
                 .await
                 {
@@ -156,8 +151,19 @@ pub(crate) fn start(app: Arc<App>) -> Handles {
         }
     });
 
+    // Reclaim temporary startup allocations after catalog and archive work.
+    // Keep the cache sweep independent of the optional process watchdog.
+    let memory_task = spawn_periodic(Duration::from_secs(20), Duration::from_secs(60), || async {
+        let _ = tokio::task::spawn_blocking(|| {
+            multicc_cli_runner::store::expire_cold_transcripts();
+            #[cfg(target_os = "macos")]
+            release_unused_pages();
+        })
+        .await;
+    });
+
     Handles {
-        tasks: vec![artifact_task, history_task, log_task],
+        tasks: vec![artifact_task, history_task, log_task, memory_task],
     }
 }
 

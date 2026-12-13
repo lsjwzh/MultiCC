@@ -754,6 +754,10 @@ async fn run_schedule_sweep(app: &Arc<App>, deduper: &mut ScheduleDeduper) {
     let Ok(records) = app.session_records() else {
         return;
     };
+    if records.no_session_triggers() {
+        deduper.last_minute.clear();
+        return;
+    }
     let targets = match tokio::task::spawn_blocking(move || {
         records.read(|tables| {
             let mut out = Vec::new();
@@ -851,6 +855,10 @@ async fn run_file_change_sweep(app: &Arc<App>, file_watches: &mut FileWatchTrack
     let Ok(records) = app.session_records() else {
         return;
     };
+    if records.no_session_triggers() {
+        file_watches.entries.clear();
+        return;
+    }
     let scanned = match tokio::task::spawn_blocking(move || {
         let targets = {
             let tables = records.snapshot()?;
@@ -967,6 +975,15 @@ pub async fn run_trigger_loop(app: Arc<App>) {
     let mut file_watches = FileWatchTracker::default();
 
     loop {
+        if let Ok(records) = app.session_records() {
+            let changed = records.changed();
+            if records.no_session_triggers() {
+                schedule_deduper.last_minute.clear();
+                file_watches.entries.clear();
+                changed.await;
+                continue;
+            }
+        }
         tokio::select! {
             _ = schedule_tick.tick() => {
                 run_schedule_sweep(&app, &mut schedule_deduper).await;

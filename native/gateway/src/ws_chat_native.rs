@@ -913,6 +913,9 @@ where
         }
         (attached, frames, queue, machine_grant)
     };
+    // Initial frames already own the data needed for this connection. Do
+    // not pin a second replay window for the lifetime of the socket.
+    drop(std::mem::take(&mut attached.replay));
     drop(lifecycle);
     let resume_queue = queue.as_ref().is_ok_and(|frame| {
         store::text(frame, "state") == "idle"

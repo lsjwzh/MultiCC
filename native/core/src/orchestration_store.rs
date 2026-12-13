@@ -1296,6 +1296,11 @@ impl Store {
                 return Err(error);
             }
         }
+        if op == "backgroundWaitClaim" && !self.active && !self.pending {
+            if let Some(empty) = background_delivery::idle_claim(self.conn()?, input)? {
+                return Ok(empty);
+            }
+        }
         // A single owner shares this cache across sessions. Invalidate before
         // any existing or unknown write command, even if the write later
         // rolls back. Future cache-consuming commands must validate and then
@@ -1338,6 +1343,8 @@ impl Store {
                 | "backgroundWaitGet"
                 | "backgroundDetachedList"
                 | "backgroundDetachedActive"
+                | "crossMachineOutgoing"
+                | "crossMachinePendingReceipts"
                 | "close"
                 | "closeShared"
         ) {

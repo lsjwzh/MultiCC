@@ -74,7 +74,7 @@ const READY_SESSIONS_SQL: &str = "SELECT DISTINCT o.session_id FROM orchestratio
     ORDER BY o.session_id";
 
 fn query_ids<P: rusqlite::Params>(db: &Connection, sql: &str, args: P) -> Result<Vec<String>> {
-    let mut query = db.prepare(sql).map_err(err)?;
+    let mut query = db.prepare_cached(sql).map_err(err)?;
     let ids = query
         .query_map(args, |row| row.get(0))
         .map_err(err)?
@@ -565,6 +565,12 @@ fn timers(db: &Connection, action: &str, input: &Value) -> Result<Value> {
             [text(input, "sessionId")?],
         )?
     };
+    // Only combine the reads when no timer admission can enqueue work.
+    // A nonempty timer batch always requires a fresh query after admission.
+    if action == "timerDue" && input["includeReady"] == true && ids.is_empty() {
+        let at = input["at"].as_i64().ok_or("clock required")?;
+        return Ok(json!({"ready":query_ids(db,READY_SESSIONS_SQL,[at])?}));
+    }
     let waits = ids
         .into_iter()
         .map(|id| Ok(scheduled_view(&row(db, "waits", &id)?)))
@@ -1035,6 +1041,15 @@ mod tests {
         assert_eq!(
             ready,
             ["garbled", "mixed", "no-state", "none", "plain", "replaced", "resolved"]
+        );
+        db.execute_batch("CREATE TABLE orchestration_waits (id TEXT PRIMARY KEY,status TEXT,next_at INTEGER,data_json TEXT);").unwrap();
+        assert_eq!(
+            timers(&db, "timerDue", &json!({"at":10})).unwrap(),
+            json!([])
+        );
+        assert_eq!(
+            timers(&db, "timerDue", &json!({"at":10,"includeReady":true})).unwrap(),
+            json!({"ready":ready})
         );
     }
 

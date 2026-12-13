@@ -130,8 +130,7 @@ impl ChatHub {
             return Vec::new();
         };
         if replay {
-            state.push(event.clone());
-            state.limit_replay_bytes(MAX_REPLAY_BYTES, Bytes::len);
+            state.push_bounded(event.clone(), MAX_REPLAY_BYTES);
         }
         state
             .clients()

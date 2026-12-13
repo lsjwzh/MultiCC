@@ -8,7 +8,7 @@ use indexmap::IndexMap;
 use std::{
     fmt, fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, Weak},
 };
 
 mod migration;
@@ -24,10 +24,57 @@ pub use task_state::TaskStateChange;
 #[derive(Clone, Debug, Default)]
 pub struct RecordTable(Arc<Rows>);
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 struct Rows {
     map: IndexMap<JsString, Arc<V>>,
-    automation: OnceLock<Vec<usize>>,
+    background: OnceLock<BackgroundRows>,
+    counts: OnceLock<std::collections::HashMap<String, serde_json::Value>>,
+}
+
+impl Clone for Rows {
+    fn clone(&self) -> Self {
+        // Arc::make_mut is about to invalidate derived data.
+        Self {
+            map: self.map.clone(),
+            ..Self::default()
+        }
+    }
+}
+
+/// A weak revision marker lets background readers reuse projections without
+/// retaining the old table. Arc::make_mut detaches weak pointers on edit.
+#[derive(Default)]
+pub struct RecordRevision(Weak<Rows>);
+
+impl RecordRevision {
+    pub fn matches(&self, table: &RecordTable) -> bool {
+        self.0.as_ptr() == Arc::as_ptr(&table.0)
+    }
+}
+
+#[derive(Debug, Default)]
+struct BackgroundRows {
+    automation: Vec<usize>,
+    processing: Vec<usize>,
+    worktrees: Vec<usize>,
+    supervised: bool,
+    triggers: bool,
+}
+
+pub fn is_record_marked_processing(record: &V) -> bool {
+    let running =
+        |row: &V| matches!(row.get("runState"), Some(V::String(state)) if state == "running");
+    if record.get("processing") == Some(&V::Bool(true)) || running(record) {
+        return true;
+    }
+    record.get("taskState").is_some_and(|task| {
+        running(task)
+            || (matches!(task.get("classifyState"), Some(V::String(state)) if state == "P")
+                && matches!(
+                    task.get("cancelledAt"),
+                    None | Some(V::Null | V::Undefined | V::Bool(false))
+                ))
+    })
 }
 
 impl RecordTable {
@@ -52,7 +99,8 @@ impl RecordTable {
     // on this branch only. Snapshots keep their own immutable index.
     fn edit(&mut self) -> &mut IndexMap<JsString, Arc<V>> {
         let rows = Arc::make_mut(&mut self.0);
-        rows.automation.take();
+        rows.background.take();
+        rows.counts.take();
         &mut rows.map
     }
 
@@ -84,18 +132,64 @@ impl RecordTable {
         self.0.map.values().map(Arc::as_ref)
     }
 
-    /// Candidate sessions for the supervision and trigger timers. The polls
-    /// share one scan per table revision and retain positions, not row copies.
-    pub fn automation_candidates(&self) -> impl Iterator<Item = &V> {
-        let positions = self.0.automation.get_or_init(|| {
-            self.values().enumerate().filter_map(|(i, row)| {
+    pub fn revision(&self) -> RecordRevision {
+        RecordRevision(Arc::downgrade(&self.0))
+    }
+
+    fn background(&self) -> &BackgroundRows {
+        self.0.background.get_or_init(|| {
+            let mut index = BackgroundRows::default();
+            for (i, row) in self.values().enumerate() {
                 let triggers = matches!(row.get("triggers"), Some(V::Array(items)) if !items.is_empty());
                 let supervised = matches!(row.get("unattended").and_then(|state| state.get("status")),
                     Some(V::String(status)) if status == "active");
-                (triggers || supervised).then_some(i)
-            }).collect()
-        });
-        positions.iter().map(|&i| self.0.map[i].as_ref())
+                if triggers || supervised {
+                    index.automation.push(i);
+                    index.supervised |= supervised;
+                    index.triggers |= triggers;
+                }
+                if is_record_marked_processing(row) {
+                    index.processing.push(i);
+                }
+                if matches!(row.get("worktreePath"),Some(V::String(_))) ||
+                    matches!(row.get("retiredWorktrees"), Some(V::Array(items)) if !items.is_empty()) {
+                    index.worktrees.push(i);
+                }
+            }
+            index
+        })
+    }
+
+    pub fn automation_candidates(&self) -> impl Iterator<Item = &V> {
+        self.background()
+            .automation
+            .iter()
+            .map(|&i| self.0.map[i].as_ref())
+    }
+
+    pub fn processing_candidates(&self) -> impl Iterator<Item = &V> {
+        self.background()
+            .processing
+            .iter()
+            .map(|&i| self.0.map[i].as_ref())
+    }
+
+    pub fn worktree_candidates(&self) -> impl Iterator<Item = &V> {
+        self.background()
+            .worktrees
+            .iter()
+            .map(|&i| self.0.map[i].as_ref())
+    }
+
+    pub fn directory_counts(&self, id: &str) -> serde_json::Value {
+        let counts = self
+            .0
+            .counts
+            .get_or_init(|| crate::directory_routes::counts_by_directory(self.values()));
+        counts
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| crate::directory_routes::counts_for(&[]))
     }
 
     fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
@@ -253,6 +347,7 @@ struct Current {
 pub struct SessionRecords {
     paths: Paths,
     current: Mutex<Current>,
+    changes: tokio::sync::Notify,
     boot: BootReport,
     _ownership: SessionsLock,
 }
@@ -269,6 +364,7 @@ impl SessionRecords {
         };
         Ok(Self {
             paths,
+            changes: tokio::sync::Notify::new(),
             current: Mutex::new(Current {
                 committed,
                 staged: None,
@@ -288,6 +384,31 @@ impl SessionRecords {
         Ok(access(
             current.staged.as_ref().unwrap_or(&current.committed),
         ))
+    }
+
+    /// Create the future before checking the empty hint. notify_waiters
+    /// reaches already-created futures even when they have not yet been polled.
+    pub fn changed(&self) -> impl std::future::Future<Output = ()> + '_ {
+        self.changes.notified()
+    }
+
+    // Only skip a tick on a known-empty committed or staged revision.
+    // Contention, an unseen edit or a recovery error takes the normal path
+    // on a blocking worker. Never build the index on a Tokio runtime thread.
+    fn known_empty(&self, empty: impl FnOnce(&BackgroundRows) -> bool) -> bool {
+        let Ok(current) = self.current.try_lock() else {
+            return false;
+        };
+        let tables = current.staged.as_ref().unwrap_or(&current.committed);
+        !current.needs_recovery && tables.sessions.0.background.get().is_some_and(empty)
+    }
+
+    pub fn no_supervised_sessions(&self) -> bool {
+        self.known_empty(|index| !index.supervised)
+    }
+
+    pub fn no_session_triggers(&self) -> bool {
+        self.known_empty(|index| !index.triggers)
     }
 
     /// One consistent copy of both tables, including any accepted staged
@@ -339,7 +460,9 @@ impl SessionRecords {
         apply: impl FnOnce(&mut RecordTable) -> Result<T, String>,
     ) -> Result<T, String> {
         let mut current = self.ready().map_err(|error| error.to_string())?;
-        stage_sessions(&mut current, apply)
+        let result = stage_sessions(&mut current, apply)?;
+        self.changes.notify_waiters();
+        Ok(result)
     }
 
     /// Keep a session update in memory if it cannot be saved. The inner result
@@ -355,6 +478,9 @@ impl SessionRecords {
         let saved = self
             .flush_locked(&mut current, source)
             .map_err(|error| error.to_string());
+        // The staged update is visible even if persistence failed or
+        // reverted the last pending change without a commit.
+        self.changes.notify_waiters();
         Ok((result, saved))
     }
 
@@ -408,6 +534,7 @@ impl SessionRecords {
         }
         current.committed = committed;
         current.needs_recovery = false;
+        self.changes.notify_waiters();
         Ok(report)
     }
 
@@ -466,6 +593,7 @@ impl SessionRecords {
         }
         current.committed = next;
         current.staged = None;
+        self.changes.notify_waiters();
         Ok(())
     }
 }

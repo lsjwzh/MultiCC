@@ -80,6 +80,72 @@ fn automation_positions_follow_edits_and_removals_without_changing_snapshots() {
     assert_eq!(table.automation_candidates().next(), table.get(&b));
 }
 
+#[tokio::test]
+async fn idle_readers_wake_on_every_publication_even_before_first_poll() {
+    use tokio::time::{timeout, Duration};
+    let root = Root::new();
+    let records = SessionRecords::open(&root.0).unwrap();
+    let limit = Duration::from_secs(1);
+    let trigger = records.changed();
+    let supervisor = records.changed();
+    assert_eq!(
+        records
+            .snapshot()
+            .unwrap()
+            .sessions
+            .automation_candidates()
+            .count(),
+        0
+    );
+    assert!(records.no_session_triggers() && records.no_supervised_sessions());
+    records
+        .stage(|table| table.insert(js::json_parse(r#"{"id":"s","triggers":[{}]}"#).unwrap()))
+        .unwrap();
+    timeout(limit, trigger).await.unwrap();
+    timeout(limit, supervisor).await.unwrap();
+    assert!(!records.no_session_triggers());
+    let flushed = records.changed();
+    records.flush("test").unwrap();
+    timeout(limit, flushed).await.unwrap();
+    let updated = records.changed();
+    let (_, saved) = records
+        .best_effort("test", |table| Ok(table.remove(&"s".into())))
+        .unwrap();
+    saved.unwrap();
+    timeout(limit, updated).await.unwrap();
+    let recovered = records.changed();
+    records.recover().unwrap();
+    timeout(limit, recovered).await.unwrap();
+}
+
+#[test]
+fn background_and_directory_projections_follow_the_visible_revision() {
+    let root = Root::new();
+    let records = SessionRecords::open(&root.0).unwrap();
+    assert!(!records.no_session_triggers());
+    let old = records.snapshot().unwrap().sessions;
+    let revision = old.revision();
+    assert_eq!(old.processing_candidates().count(), 0);
+    assert!(records.no_supervised_sessions() && records.no_session_triggers());
+    let item = js::json_parse(r#"{"id":"s","dirId":"d","cli":"codex","kind":"chat","unattended":{"status":"active"},"processing":true,"retiredWorktrees":[{}]}"#).unwrap();
+    records.stage(|table| table.insert(item)).unwrap();
+    let visible = records.snapshot().unwrap().sessions;
+    assert!(!revision.matches(&visible));
+    assert_eq!(visible.worktree_candidates().count(), 1);
+    assert_eq!(visible.processing_candidates().count(), 1);
+    assert!(!records.no_supervised_sessions());
+    assert!(records.no_session_triggers());
+    assert_eq!(old.directory_counts("d")["codex_chat"], 0);
+    assert_eq!(visible.directory_counts("d")["codex_chat"], 1);
+    let mut copy = visible.clone();
+    copy.remove(&"s".into());
+    assert_eq!(copy.directory_counts("d")["codex_chat"], 0);
+    assert_eq!(visible.directory_counts("d")["codex_chat"], 1);
+    let before = copy.revision();
+    copy.insert(row("b", "d")).unwrap();
+    assert!(!before.matches(&copy));
+}
+
 #[test]
 fn replays_torn_legacy_directory_delete_before_publishing_tables() {
     let root = Root::new();

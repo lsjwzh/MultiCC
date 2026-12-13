@@ -34,6 +34,7 @@ use multicc_core::js::{self, JsValue};
 use multicc_core::network_policy::env_enabled;
 use multicc_core::official_accounts::{self, Vendor};
 use multicc_core::provider_credentials;
+use multicc_core::session_records::is_record_marked_processing;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
@@ -461,21 +462,6 @@ pub async fn run_process_watchdog_loop(app: Arc<App>) {
     }
 }
 
-fn is_record_marked_processing(record: &JsValue) -> bool {
-    let running = |row: &JsValue| matches!(row.get("runState"), Some(JsValue::String(state)) if state == "running");
-    if record.get("processing") == Some(&JsValue::Bool(true)) || running(record) {
-        return true;
-    }
-    record.get("taskState").is_some_and(|task| {
-        running(task)
-            || (matches!(task.get("classifyState"), Some(JsValue::String(state)) if state == "P")
-                && matches!(
-                    task.get("cancelledAt"),
-                    None | Some(JsValue::Null | JsValue::Undefined | JsValue::Bool(false))
-                ))
-    })
-}
-
 fn processing_candidate(record: &JsValue) -> Option<(String, Option<i64>)> {
     if record.get("taskExecutionSlot") == Some(&JsValue::Bool(true))
         || matches!(record.get("type"), Some(JsValue::String(kind)) if kind == "aux" || kind == "gateway" || kind == "system")
@@ -582,7 +568,7 @@ async fn sweep_zombie_processing_sessions(
         records.read(|tables| {
             tables
                 .sessions
-                .values()
+                .processing_candidates()
                 .filter_map(processing_candidate)
                 .collect::<Vec<_>>()
         })

@@ -21,7 +21,7 @@ fn write(db: &Connection, collection: &str, row: &Value) -> Result<()> {
 }
 
 fn ids(db: &Connection, sql: &str, args: impl Params) -> Result<Vec<String>> {
-    let mut stmt = db.prepare(sql).map_err(err)?;
+    let mut stmt = db.prepare_cached(sql).map_err(err)?;
     let rows = stmt.query_map(args, |row| row.get(0)).map_err(err)?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(err)
 }
@@ -597,6 +597,24 @@ fn inspect_wait(db: &Connection, input: &Value) -> Result<Value> {
 
 pub(super) const DETACHED_ACTIVE_SQL: &str = "SELECT id FROM orchestration_operations
             WHERE kind='detached' AND status IN ('admitted','running') AND id>?1 ORDER BY id LIMIT 64";
+
+// A miss on the indexed superset is conclusive. A hit still enters the
+// normal transaction and rechecks leases, ownership and due times there.
+pub(super) fn idle_claim(db: &Connection, input: &Value) -> Result<Option<Value>> {
+    let at = input["at"].as_i64().ok_or("delivery time required")?;
+    let due: bool = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM orchestration_waits WHERE status='pending' AND next_at<=?1)"
+    ).map_err(err)?.query_row([at], |r| r.get(0)).map_err(err)?;
+    if due {
+        return Ok(None);
+    }
+    let mut reply = json!({"polls":[],"processed":0});
+    if input["checkDetached"] == true {
+        let mut stmt = db.prepare_cached(DETACHED_ACTIVE_SQL).map_err(err)?;
+        reply["detachedIdle"] = Value::Bool(!stmt.exists([""]).map_err(err)?);
+    }
+    Ok(Some(reply))
+}
 
 pub(super) fn command(store: &mut Store, action: &str, input: &Value) -> Result<Value> {
     if store.active || store.pending {

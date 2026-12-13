@@ -706,10 +706,31 @@ pub(crate) async fn router(
     }
 }
 
-async fn probe(app: &App, client: &reqwest::Client, wait: &Value) -> Option<String> {
+async fn probe(
+    app: &App,
+    client: &tokio::sync::OnceCell<reqwest::Client>,
+    wait: &Value,
+) -> Result<Option<String>, String> {
     let meta = &wait["metadata"];
+    // Loading the system trust store may take time on macOS. A setup failure
+    // must leave the lease for retry, without consuming a poll or its timeout.
+    let http = if let Some(url) = meta["pollUrl"].as_str().filter(|s| !s.is_empty()) {
+        let client = client
+            .get_or_try_init(|| async {
+                tokio::task::spawn_blocking(|| {
+                    reqwest::Client::builder().timeout(POLL_TIMEOUT).build()
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())
+            })
+            .await?;
+        Some((client, url))
+    } else {
+        None
+    };
     let output = async {
-        if let Some(url) = meta["pollUrl"].as_str().filter(|s| !s.is_empty()) {
+        if let Some((client, url)) = http {
             let mut response = client.get(url).send().await.ok()?.error_for_status().ok()?;
             let mut bytes = Vec::new();
             while bytes.len() < POLL_BYTES {
@@ -750,22 +771,28 @@ async fn probe(app: &App, client: &reqwest::Client, wait: &Value) -> Option<Stri
         }
         Some(String::from_utf8_lossy(&output).into_owned())
     };
-    tokio::time::timeout(POLL_TIMEOUT, output)
+    Ok(tokio::time::timeout(POLL_TIMEOUT, output)
         .await
         .ok()
-        .flatten()
+        .flatten())
 }
 
-async fn polls(app: &Arc<App>, client: &reqwest::Client) -> Result<(), String> {
-    let due = command(&app.orchestration, "backgroundWaitClaim", json!({})).await?;
-    app.orchestration.wake();
+async fn polls(
+    app: &Arc<App>,
+    client: &Arc<tokio::sync::OnceCell<reqwest::Client>>,
+    due: Value,
+) -> Result<(), String> {
+    if due["processed"].as_u64().unwrap_or(0) > 0 {
+        // A resolved delay can enqueue work even when there are no HTTP polls.
+        app.orchestration.wake();
+    }
     let mut cases = JoinSet::new();
     let claims = due["polls"].as_array().ok_or("invalid poll claim batch")?;
     for wait in claims.iter().cloned() {
         let app = Arc::clone(app);
         let client = client.clone();
         cases.spawn(async move {
-            let output = probe(&app, &client, &wait).await;
+            let output = probe(&app, &client, &wait).await?;
             let metadata = &wait["metadata"];
             let matched = output.as_ref().is_some_and(|output| {
                 if let Some(needle) = metadata["untilContains"].as_str().filter(|s| !s.is_empty()) {
@@ -820,10 +847,7 @@ async fn detached(app: &App, launch_pending: bool) -> Result<(), String> {
 /// Recover through the shared owner after startup has restored the task FIFO.
 /// Return the runtime worker to the daemon for shutdown and reaping.
 pub(crate) async fn start(app: &Arc<App>) -> Result<JoinHandle<()>, String> {
-    let client = reqwest::Client::builder()
-        .timeout(POLL_TIMEOUT)
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = Arc::new(tokio::sync::OnceCell::new());
     let at = clock();
     loop {
         let batch = app
@@ -844,7 +868,23 @@ pub(crate) async fn start(app: &Arc<App>) -> Result<JoinHandle<()>, String> {
     Ok(tokio::spawn(async move {
         loop {
             let Some(app) = app.upgrade() else { break };
-            let (waits, jobs) = tokio::join!(polls(&app, &client), detached(&app, true));
+            let batch = command(
+                &app.orchestration,
+                "backgroundWaitClaim",
+                json!({"checkDetached":true}),
+            )
+            .await;
+            // Older owners and failed claims still reconcile detached jobs.
+            let idle = batch
+                .as_ref()
+                .is_ok_and(|value| value["detachedIdle"] == true);
+            let (waits, jobs) = tokio::join!(async { polls(&app, &client, batch?).await }, async {
+                if idle {
+                    Ok(())
+                } else {
+                    detached(&app, true).await
+                }
+            });
             if waits.is_err() || jobs.is_err() {
                 eprintln!("[multicc-gateway] failed to reconcile durable background delivery");
             }

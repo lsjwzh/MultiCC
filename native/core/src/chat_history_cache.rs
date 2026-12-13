@@ -12,7 +12,7 @@ use std::hash::Hash;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::chat_history_file::{read_transcript, visit_jsonl_tail_reverse_projected};
 use crate::events::conclusion_of_content;
@@ -99,10 +99,18 @@ where
         K: std::borrow::Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
+        self.get_touch_mut(key).map(|value| &*value)
+    }
+
+    fn get_touch_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         let next = self.next_tick();
         let entry = self.entries.get_mut(key)?;
         entry.last_used = next;
-        Some(&entry.value)
+        Some(&mut entry.value)
     }
 
     pub fn insert(&mut self, key: K, value: V, bytes: u64) -> Option<V> {
@@ -205,21 +213,33 @@ where
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileStamp {
+pub struct FileStamp {
     len: u64,
     modified: Option<SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: Option<SystemTime>,
 }
 
-fn file_stamp(path: &Path) -> io::Result<FileStamp> {
+pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
     let meta = fs::metadata(path)?;
     Ok(FileStamp {
         len: meta.len(),
         modified: meta.modified().ok(),
+        #[cfg(unix)]
+        identity: {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+        },
+        #[cfg(not(unix))]
+        created: meta.created().ok(),
     })
 }
 
 #[derive(Clone, Debug)]
 pub struct CachedTranscript {
+    last_read: Instant,
     stamp: FileStamp,
     pub messages: Arc<[JsValue]>,
     pub clean_disk: bool,
@@ -257,6 +277,7 @@ impl CachedTranscript {
     fn new(stamp: FileStamp, messages: Vec<JsValue>, bytes: u64) -> Self {
         Self {
             stamp,
+            last_read: Instant::now(),
             clean_disk: is_clean_disk_transcript(&messages),
             messages: Arc::from(messages),
             bytes,
@@ -310,10 +331,24 @@ impl TranscriptCache {
         self.budget.clear();
     }
 
+    /// Drop the cache's references only. Existing snapshots remain usable.
+    pub fn expire_idle(&mut self, age: Duration) {
+        let now = Instant::now();
+        let budget = &mut self.budget;
+        budget.entries.retain(|_, entry| {
+            if now.duration_since(entry.value.last_read) < age {
+                return true;
+            }
+            budget.total_bytes = budget.total_bytes.saturating_sub(entry.bytes);
+            false
+        });
+    }
+
     fn load(&mut self, path: &Path) -> io::Result<TranscriptRead> {
-        let stamp = file_stamp(path)?;
-        if let Some(hit) = self.budget.get_touch(path) {
+        let stamp = file_stamp(path).inspect_err(|_| self.invalidate(path))?;
+        if let Some(hit) = self.budget.get_touch_mut(path) {
             if hit.stamp == stamp {
+                hit.last_read = Instant::now();
                 return Ok(TranscriptRead::Shared(hit.clone()));
             }
             self.invalidate(path);
@@ -440,6 +475,22 @@ fn is_nudge_message(row: &JsValue) -> bool {
     let text = content.to_string_lossy();
     let trimmed = text.trim_start_matches(is_js_whitespace_char);
     trimmed.starts_with("🔇")
+}
+
+/// Periodic classification only needs the latest qualifying plain-text
+/// reply. Validate the entire file but never inflate tool blobs or retain it.
+pub fn latest_string_assistant(path: &Path, min_units: usize) -> io::Result<String> {
+    let mut last = String::new();
+    crate::chat_history_file::visit_transcript_fields(path, Some(&["role", "content"]), |row| {
+        if is_role(&row, "assistant") {
+            if let Some(JsValue::String(text)) = row.get("content") {
+                if text.len() >= min_units {
+                    last = text.to_string_lossy();
+                }
+            }
+        }
+    })?;
+    Ok(last)
 }
 
 fn assistant_text_len(row: &JsValue) -> Option<usize> {
@@ -785,6 +836,58 @@ mod tests {
             contains_delivery(&file, &JsString::from_rust_str("missing")).unwrap(),
             Some(false)
         );
+    }
+
+    #[test]
+    fn classification_projection_matches_legacy_rules_and_rejects_corruption() {
+        let dir = TestDir::new("classify");
+        let path = dir.path().join("s.json");
+        let rows = serde_json::json!([
+            {"role":"assistant","content":"first"},
+            {"role":"assistant","content":"你好🌏","tools":{"$blob":"missing"}},
+            {"role":"user","content":"not a reply"},
+            {"role":"assistant","content":[{"text":"block"}]},
+            {"role":"assistant","content":"ok"}
+        ]);
+        for text in [
+            rows.to_string(),
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .map(|r| format!("{r}\n"))
+                .collect(),
+        ] {
+            fs::write(&path, text).unwrap();
+            assert_eq!(
+                latest_string_assistant(&path, 4).unwrap(),
+                crate::session_admin::latest_string_assistant(&rows, 4)
+            );
+        }
+        fs::write(&path, "{}\n{bad}\n{}\n").unwrap();
+        assert!(latest_string_assistant(&path, 4).is_err());
+    }
+
+    #[test]
+    fn expired_history_leaves_live_snapshots_and_recent_cache_entries_intact() {
+        let dir = TestDir::new("idle-cache");
+        let cold = dir.path().join("cold.json");
+        let hot = dir.path().join("hot.json");
+        let mut cache = TranscriptCache::default();
+        fs::write(&cold, "{}").unwrap();
+        fs::write(&hot, "{}").unwrap();
+        let held = cache.get_or_load(&cold).unwrap();
+        let used = cache.get_or_load(&hot).unwrap().bytes;
+        for slot in cache.budget.entries.values_mut() {
+            slot.value.last_read -= Duration::from_secs(600);
+        }
+        cache.get_or_load(&hot).unwrap();
+        cache.expire_idle(Duration::from_secs(300));
+        assert_eq!(held.messages.len(), 1);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), used);
+        fs::remove_file(&hot).unwrap();
+        assert!(cache.read_owned(&hot).is_err());
+        assert!(cache.is_empty());
     }
 
     #[test]
