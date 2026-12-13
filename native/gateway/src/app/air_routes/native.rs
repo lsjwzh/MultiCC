@@ -304,6 +304,8 @@ fn runtime(record: &Value, open: bool, provider_name: Value) -> Value {
         "providerSelection":record["providerSelection"],
         "cliAccounts":record["cliAccounts"],
         "subagent":record["subagent"],"pendingConfiguration":record["pendingConfiguration"],
+        // 一次性升/降档提示：让胶囊按钮在下一轮重判前保持高亮，重判后被服务端清掉。
+        "smartTierNudge":record["smartTierNudge"],
     });
     if !open {
         config["effectiveEffort"] = record["effort"].clone();

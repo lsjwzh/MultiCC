@@ -293,6 +293,8 @@ pub(super) fn create(
         "rolePrompt",
         "rolePresetId",
         "cliAccounts",
+        // 新任务创建前点下的升/降档提示随首轮配置一起落到会话记录上。
+        "smartTierNudge",
     ];
     let mut runtime = Value::Object(
         runtime_keys

@@ -874,8 +874,9 @@ const REVIEWED_EXEMPTIONS = Object.freeze({
     // （countLines 量法是 split(/\n/).length，比 wc -l 多一格行尾换行）。
     // +35 双语键（App 智能切换区：偏好/判断来源/重评间隔/自定义规则/排除线路），
     // 重跑实测 11440/747959。
-    maxLines: 11440,
-    maxBytes: 747959,
+    // +4 双语键（airTierNudge*）：智能胶囊旁的一次性升/降档按钮，重跑实测 11448/748432。
+    maxLines: 11448,
+    maxBytes: 748432,
     reason: 'generated bilingual dictionary (scripts/generate-i18n.js) — data, not hand-written source',
   }),
 });

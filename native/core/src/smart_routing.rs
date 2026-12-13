@@ -97,6 +97,47 @@ impl TaskTier {
     }
 }
 
+/// 用户在智能线路胶囊上点出的「下一次重判升一档 / 降一档」。一次性提示：
+/// 只在下一轮判定时把任务难度整体挪一格，用掉就清。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TierNudge {
+    Up,
+    Down,
+}
+
+impl TierNudge {
+    pub fn parse(raw: Option<&str>) -> Option<Self> {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("up") => Some(Self::Up),
+            Some("down") => Some(Self::Down),
+            _ => None,
+        }
+    }
+
+    fn apply(self, tier: TaskTier) -> TaskTier {
+        match self {
+            Self::Up => match tier {
+                TaskTier::Simple => TaskTier::Standard,
+                TaskTier::Standard => TaskTier::Complex,
+                TaskTier::Complex | TaskTier::Frontier => TaskTier::Frontier,
+            },
+            Self::Down => match tier {
+                TaskTier::Frontier => TaskTier::Complex,
+                TaskTier::Complex => TaskTier::Standard,
+                TaskTier::Standard | TaskTier::Simple => TaskTier::Simple,
+            },
+        }
+    }
+
+    fn zh_label(self) -> &'static str {
+        match self {
+            Self::Up => "升档",
+            Self::Down => "降档",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SmartPreference {
@@ -254,6 +295,9 @@ pub struct TaskEvalInput {
     /// 用户自定义的路由规则（自然语言），仅作为 Aux 选型提示词的附加段落；硬性护栏不受其影响。
     #[serde(default)]
     pub custom_rules: Option<String>,
+    /// 胶囊按钮落下的一次性档位提示：下一次判定把需求整体升/降一档。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_nudge: Option<TierNudge>,
 }
 
 /// 自定义路由规则的最大字符数。
@@ -1145,7 +1189,7 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
     }
 
     let complexity = score.clamp(0.0, 100.0);
-    let tier = aux_tier_override.unwrap_or_else(|| {
+    let mut tier = aux_tier_override.unwrap_or_else(|| {
         if complexity >= scoring.tier_thresholds.frontier {
             TaskTier::Frontier
         } else if complexity >= scoring.tier_thresholds.complex {
@@ -1156,6 +1200,19 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
             TaskTier::Simple
         }
     });
+    // 用户手动升/降一档：在本地规则与 Aux 判定之后、换算需求分之前挪一格，
+    // 让 required/floor 与档位保持一致（需求分才是选型真正读的那份）。
+    if let Some(nudge) = input.tier_nudge {
+        let shifted = nudge.apply(tier);
+        if shifted != tier {
+            tier = shifted;
+            let note = format!("已按用户要求{}重判", nudge.zh_label());
+            final_reason = Some(match final_reason.take() {
+                Some(reason) if !reason.trim().is_empty() => format!("{reason}；{note}"),
+                _ => note,
+            });
+        }
+    }
     let (required_score, floor_score) = match tier {
         TaskTier::Simple => (
             scoring.tier_required_scores.simple,
@@ -3178,6 +3235,59 @@ mod tests {
             text: "帮我看看这段代码为什么慢".to_string(),
             ..Default::default()
         }));
+    }
+
+    // 胶囊上点出的升/降档：需求整体挪一格，两端夹住，并在判定理由里留下痕迹。
+    #[test]
+    fn tier_nudge_shifts_demand_one_rung_and_clamps_at_edges() {
+        fn one_up(tier: TaskTier) -> TaskTier {
+            match tier {
+                TaskTier::Simple => TaskTier::Standard,
+                TaskTier::Standard => TaskTier::Complex,
+                TaskTier::Complex | TaskTier::Frontier => TaskTier::Frontier,
+            }
+        }
+        fn one_down(tier: TaskTier) -> TaskTier {
+            match tier {
+                TaskTier::Frontier => TaskTier::Complex,
+                TaskTier::Complex => TaskTier::Standard,
+                TaskTier::Standard | TaskTier::Simple => TaskTier::Simple,
+            }
+        }
+        let text = "帮我整理一下这段会议纪要".to_string();
+        let base = evaluate_task(&TaskEvalInput {
+            text: text.clone(),
+            ..Default::default()
+        });
+        let up = evaluate_task(&TaskEvalInput {
+            text: text.clone(),
+            tier_nudge: Some(TierNudge::Up),
+            ..Default::default()
+        });
+        let down = evaluate_task(&TaskEvalInput {
+            text,
+            tier_nudge: Some(TierNudge::Down),
+            ..Default::default()
+        });
+        assert_eq!(up.tier, one_up(base.tier));
+        assert_eq!(down.tier, one_down(base.tier));
+        assert!(up.required_score >= base.required_score);
+        assert!(down.required_score <= base.required_score);
+        if up.tier != base.tier {
+            assert!(up
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("升档")));
+        }
+        if down.tier != base.tier {
+            assert!(down
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("降档")));
+        }
+        assert_eq!(TierNudge::parse(Some(" UP ")), Some(TierNudge::Up));
+        assert_eq!(TierNudge::parse(Some("down")), Some(TierNudge::Down));
+        assert_eq!(TierNudge::parse(None), None);
     }
 
     #[test]

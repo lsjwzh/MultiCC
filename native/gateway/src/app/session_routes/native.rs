@@ -320,10 +320,11 @@ fn apply_profile(root: &Path, home: &Path, record: &mut Value, body: &Value) -> 
             provider = Value::Null;
         }
         if provider != record["provider"] {
-            record
-                .as_object_mut()
-                .expect("session")
-                .remove("autoProviderLastRoute");
+            let map = record.as_object_mut().expect("session");
+            map.remove("autoProviderLastRoute");
+            // 换了线路就不再是「下一轮在旧池子里重判」了；留着只会让新配置
+            // 的第一轮平白被挪一档。
+            map.remove("smartTierNudge");
         }
         record["provider"] = provider;
         if body.get("providerSelection").is_none() {
@@ -349,10 +350,9 @@ fn apply_profile(root: &Path, home: &Path, record: &mut Value, body: &Value) -> 
             return Err(fail(400, reason));
         }
         if record["providerSelection"] != next {
-            record
-                .as_object_mut()
-                .expect("session")
-                .remove("autoProviderLastRoute");
+            let map = record.as_object_mut().expect("session");
+            map.remove("autoProviderLastRoute");
+            map.remove("smartTierNudge");
         }
         record["providerSelection"] = next;
     }
@@ -478,6 +478,31 @@ fn apply_preferences(home: &Path, record: &mut Value, body: &Value) -> Result<()
                 .remove("cliAccounts");
         } else {
             record["cliAccounts"] = Value::Object(existing);
+        }
+    }
+    // 一次性升/降档提示：「up」/「down」/null（或空串）取消。它不是配置字段，
+    // 不进 pendingConfiguration —— 用户要的是下一轮立刻重判一次。
+    if let Some(value) = body.get("smartTierNudge") {
+        let dir = match value {
+            Value::Null => None,
+            Value::String(text) if text.trim().is_empty() => None,
+            Value::String(text) => {
+                let dir = text.trim().to_ascii_lowercase();
+                if !matches!(dir.as_str(), "up" | "down") {
+                    return Err(fail(400, "invalid smart tier nudge"));
+                }
+                Some(dir)
+            }
+            _ => return Err(fail(400, "invalid smart tier nudge")),
+        };
+        match dir {
+            Some(dir) => record["smartTierNudge"] = Value::String(dir),
+            None => {
+                record
+                    .as_object_mut()
+                    .expect("session")
+                    .remove("smartTierNudge");
+            }
         }
     }
     Ok(())
