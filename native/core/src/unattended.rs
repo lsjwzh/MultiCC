@@ -968,7 +968,9 @@ fn none_envelope(reason: &str) -> String {
 ///
 /// `lastSettleAt` is the wall clock of that handled turn end. [`select_queued`]
 /// reads it to age an orphaned fault into the ordinary FIFO after
-/// [`FAULT_FIFO_GRACE_MS`], and a missing value fails closed (keeps waiting).
+/// [`FAULT_FIFO_GRACE_MS`]; a missing value falls back to the state's
+/// `updatedAt` (the fault's birth time), and only a state with neither
+/// timestamp fails closed (keeps waiting).
 /// It is therefore stamped on *every* handled turn end, including one whose
 /// `turnId` is empty and so cannot carry a dedupe key: without the stamp an E
 /// that never arms `retryAt` would wait forever and wedge its queue.
@@ -1268,7 +1270,14 @@ pub fn select_queued(input: &str) -> Result<String, String> {
     // would produce D is gone, so staging the FIFO would wedge it forever.
     // W keeps waiting on its human question; a dead P/C letter (admitted by the
     // gate above) has no live turn to wait for and pushes immediately.
-    let settled_at = int_value(field(&state, "lastSettleAt")).unwrap_or(0);
+    // Legacy E states settled before `lastSettleAt` existed still carry the
+    // fault's birth time in `updatedAt` (every state rebuild stamps it), so a
+    // queue wedged by the old build unwedges on the first boot of this build
+    // instead of failing closed forever. Only a state with neither timestamp
+    // keeps waiting.
+    let settled_at = int_value(field(&state, "lastSettleAt"))
+        .or_else(|| int_value(field(&state, "updatedAt")))
+        .unwrap_or(0);
     // A durable retry owns recovery through backoff and asynchronous admission.
     // Only a fault without that owner can age into the ordinary FIFO.
     let pending_retry = int_value(field(&state, "retryAt")).unwrap_or(0) > 0;
@@ -2596,9 +2605,17 @@ mod tests {
         // The settle outlived the grace window: adopt the FIFO head itself.
         input["now"] = json!(100_000 + FAULT_FIFO_GRACE_MS);
         assert_eq!(select(&input)["entryId"], json!("fifo"));
-        // A legacy state without a recorded settle stays fail-closed.
+        // A legacy state settled before `lastSettleAt` existed ages from its
+        // `updatedAt` — the fault's birth time stamped by every state rebuild.
         input["state"]["lastSettleAt"] = Value::Null;
+        input["state"]["updatedAt"] = json!(100_000 + FAULT_FIFO_GRACE_MS - 1);
         assert_eq!(select(&input), json!({ "handled": true, "entryId": null }));
+        input["state"]["updatedAt"] = json!(100_000);
+        assert_eq!(select(&input)["entryId"], json!("fifo"));
+        // A state with no usable timestamp at all stays fail-closed.
+        input["state"]["updatedAt"] = Value::Null;
+        assert_eq!(select(&input), json!({ "handled": true, "entryId": null }));
+        input["state"]["updatedAt"] = json!(100);
         // An outstanding question keeps waiting even past the grace window…
         input["state"]["lastSettleAt"] = json!(100_000);
         input["pendingRequestId"] = json!("q1");
