@@ -8,7 +8,7 @@ use indexmap::IndexMap;
 use std::{
     fmt, fs, io,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
 mod migration;
@@ -19,8 +19,16 @@ pub use task_state::TaskStateChange;
 
 /// Ordered rows keyed by their persisted `id`. Replacing a row keeps its
 /// position, matching the on-disk order of the original session Map.
+/// Snapshots share the index until the first edit, then only edited rows
+/// detach. This also keeps rejected transactions isolated from live readers.
 #[derive(Clone, Debug, Default)]
-pub struct RecordTable(IndexMap<JsString, V>);
+pub struct RecordTable(Arc<Rows>);
+
+#[derive(Clone, Debug, Default)]
+struct Rows {
+    map: IndexMap<JsString, Arc<V>>,
+    automation: OnceLock<Vec<usize>>,
+}
 
 impl RecordTable {
     fn from_payload(payload: Option<V>) -> Result<Self, String> {
@@ -37,39 +45,75 @@ impl RecordTable {
     }
 
     pub fn get(&self, id: &JsString) -> Option<&V> {
-        self.0.get(id)
+        self.0.map.get(id).map(Arc::as_ref)
+    }
+
+    // Every mutation, including in-place edits, invalidates the row positions
+    // on this branch only. Snapshots keep their own immutable index.
+    fn edit(&mut self) -> &mut IndexMap<JsString, Arc<V>> {
+        let rows = Arc::make_mut(&mut self.0);
+        rows.automation.take();
+        &mut rows.map
     }
 
     pub fn get_mut(&mut self, id: &JsString) -> Option<&mut V> {
-        self.0.get_mut(id)
+        self.edit().get_mut(id).map(Arc::make_mut)
     }
 
     pub fn insert(&mut self, row: V) -> Result<Option<V>, String> {
-        Ok(self.0.insert(record_id(&row)?, row))
+        let id = record_id(&row)?;
+        Ok(self
+            .edit()
+            .insert(id, Arc::new(row))
+            .map(Arc::unwrap_or_clone))
     }
 
     pub fn remove(&mut self, id: &JsString) -> Option<V> {
-        self.0.shift_remove(id)
+        self.edit().shift_remove(id).map(Arc::unwrap_or_clone)
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.0.map.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.0.map.is_empty()
     }
 
     pub fn values(&self) -> impl Iterator<Item = &V> {
-        self.0.values()
+        self.0.map.values().map(Arc::as_ref)
+    }
+
+    /// Candidate sessions for the supervision and trigger timers. The polls
+    /// share one scan per table revision and retain positions, not row copies.
+    pub fn automation_candidates(&self) -> impl Iterator<Item = &V> {
+        let positions = self.0.automation.get_or_init(|| {
+            self.values().enumerate().filter_map(|(i, row)| {
+                let triggers = matches!(row.get("triggers"), Some(V::Array(items)) if !items.is_empty());
+                let supervised = matches!(row.get("unattended").and_then(|state| state.get("status")),
+                    Some(V::String(status)) if status == "active");
+                (triggers || supervised).then_some(i)
+            }).collect()
+        });
+        positions.iter().map(|&i| self.0.map[i].as_ref())
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.edit().values_mut().map(Arc::make_mut)
     }
 
     fn same_ordered_rows(&self, other: &Self) -> bool {
-        self.0.iter().eq(other.0.iter())
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.len() == other.len()
+                && self.0.map.iter().zip(other.0.map.iter()).all(
+                    |((key, row), (other_key, other_row))| {
+                        key == other_key && (Arc::ptr_eq(row, other_row) || row == other_row)
+                    },
+                ))
     }
 
     fn validate_ids(&self) -> Result<(), String> {
-        for (id, row) in &self.0 {
+        for (id, row) in self.0.map.iter() {
             if id != &record_id(row)? {
                 return Err("STATE_WRITE_FAILED: record id changed in place".into());
             }
@@ -78,14 +122,13 @@ impl RecordTable {
     }
 
     fn prepare(&self) -> Result<(String, Self), String> {
-        let payload = V::Array(self.values().cloned().collect());
-        let compact = js::json_stringify(&payload).expect("array has a JSON representation");
+        let compact = js::json::stringify_array(self.values());
         let parsed =
             js::json_parse(&compact).map_err(|_| "STATE_WRITE_FAILED: invalid record payload")?;
         let canonical = Self::from_payload(Some(parsed))?;
         // Callers may edit records in place. A change to the id must update
         // membership explicitly, including its insertion position.
-        if self.0.keys().ne(canonical.0.keys()) {
+        if self.0.map.keys().ne(canonical.0.map.keys()) {
             return Err("STATE_WRITE_FAILED: record id changed in place".into());
         }
         Ok((compact, canonical))

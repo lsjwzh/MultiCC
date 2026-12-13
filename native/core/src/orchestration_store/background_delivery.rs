@@ -595,6 +595,9 @@ fn inspect_wait(db: &Connection, input: &Value) -> Result<Value> {
     Ok(json!({"ok":true,"wait":wait}))
 }
 
+pub(super) const DETACHED_ACTIVE_SQL: &str = "SELECT id FROM orchestration_operations
+            WHERE kind='detached' AND status IN ('admitted','running') AND id>?1 ORDER BY id LIMIT 64";
+
 pub(super) fn command(store: &mut Store, action: &str, input: &Value) -> Result<Value> {
     if store.active || store.pending {
         return Err(err("background delivery requires an idle owner connection"));
@@ -603,9 +606,13 @@ pub(super) fn command(store: &mut Store, action: &str, input: &Value) -> Result<
     let db = store.connection.as_mut().ok_or("database closed")?;
     match action {
         "backgroundWaitList" => {
-            let waits = rows(db, "waits", "SELECT id FROM orchestration_waits
+            let waits = rows(
+                db,
+                "waits",
+                "SELECT id FROM orchestration_waits
                 WHERE session_id=?1 AND status='pending' ORDER BY updated_at DESC,id",
-                [field(input, "session")?])?;
+                [field(input, "session")?],
+            )?;
             let count = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0)).map_err(err);
             return Ok(json!({"waits":waits,"stats":{
                 "backend":"sqlite","legacyWaits":0,
@@ -616,14 +623,28 @@ pub(super) fn command(store: &mut Store, action: &str, input: &Value) -> Result<
             }}));
         }
         "backgroundWaitGet" => return inspect_wait(db, input),
-        "backgroundDetachedList" => return rows(db, "operations", "SELECT id FROM orchestration_operations
+        "backgroundDetachedList" => {
+            return rows(
+                db,
+                "operations",
+                "SELECT id FROM orchestration_operations
             WHERE kind='detached' AND (?1 IS NULL OR owner_session_id=?1)
             AND (?2 IS NULL OR json_extract(data_json,'$.externalId')=?2)
-            ORDER BY updated_at DESC,id", params![input["session"].as_str(), input["externalId"].as_str()]),
-        "backgroundDetachedActive" => return rows(db, "operations", "SELECT id FROM orchestration_operations
-            WHERE kind='detached' AND status IN ('admitted','running') AND id>?1 ORDER BY id LIMIT 64",
-            [input["after"].as_str().unwrap_or_default()]),
-        "backgroundDetachedResult" if input["version"].is_null() => return detached_result(db, input, at),
+            ORDER BY updated_at DESC,id",
+                params![input["session"].as_str(), input["externalId"].as_str()],
+            )
+        }
+        "backgroundDetachedActive" => {
+            return rows(
+                db,
+                "operations",
+                DETACHED_ACTIVE_SQL,
+                [input["after"].as_str().unwrap_or_default()],
+            )
+        }
+        "backgroundDetachedResult" if input["version"].is_null() => {
+            return detached_result(db, input, at)
+        }
         _ => {}
     }
     let transaction = db

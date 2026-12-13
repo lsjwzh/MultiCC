@@ -739,6 +739,9 @@ impl Store {
         validate(&connection)?;
         let upgraded = receipts::upgrade(&connection)?;
         session_work_state::initialize(&connection)?;
+        connection
+            .execute_batch(schema::POLL_INDEXES)
+            .map_err(err)?;
         private_files(&file)?;
         let mut metrics = Map::new();
         for key in [

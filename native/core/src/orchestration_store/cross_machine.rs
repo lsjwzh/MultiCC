@@ -20,6 +20,17 @@ fn settle(op: &Value) -> u64 {
     op["resultSettles"].as_u64().filter(|n| *n > 0).unwrap_or(1)
 }
 
+pub(super) const OUTGOING_SQL: &str =
+    "SELECT id FROM orchestration_operations WHERE kind='dispatch'
+             AND ?1='' AND id>?2
+             AND json_type(data_json,'$.spec.remoteMachineId')='text'
+             AND (status NOT IN ('completed','failed','cancelled','interrupted')
+                  OR json_extract(data_json,'$.result.source')
+                       IN ('missing_dispatch_slave','turn_failed')
+                  OR COALESCE(json_extract(data_json,'$.crossMachineReceivedSettle'),0)
+                       > COALESCE(json_extract(data_json,'$.crossMachineSentAck'),0))
+             ORDER BY id LIMIT 100";
+
 fn list(db: &Connection, action: &str, input: &Value) -> Result<Value> {
     let after = input["after"].as_str().unwrap_or_default();
     let (sql, scope) = if action == "crossMachinePendingReceipts" {
@@ -36,20 +47,9 @@ fn list(db: &Connection, action: &str, input: &Value) -> Result<Value> {
             ),
         )
     } else {
-        (
-            "SELECT id FROM orchestration_operations WHERE kind='dispatch'
-             AND ?1='' AND id>?2
-             AND json_type(data_json,'$.spec.remoteMachineId')='text'
-             AND (status NOT IN ('completed','failed','cancelled','interrupted')
-                  OR json_extract(data_json,'$.result.source')
-                       IN ('missing_dispatch_slave','turn_failed')
-                  OR COALESCE(json_extract(data_json,'$.crossMachineReceivedSettle'),0)
-                       > COALESCE(json_extract(data_json,'$.crossMachineSentAck'),0))
-             ORDER BY id LIMIT 100",
-            String::new(),
-        )
+        (OUTGOING_SQL, String::new())
     };
-    let mut statement = db.prepare(sql).map_err(err)?;
+    let mut statement = db.prepare_cached(sql).map_err(err)?;
     let ids = statement
         .query_map(params![scope, after], |row| row.get::<_, String>(0))
         .map_err(err)?

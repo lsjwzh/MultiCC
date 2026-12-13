@@ -41,6 +41,10 @@ impl JsString {
         &self.units
     }
 
+    pub(crate) fn allocation_bytes(&self) -> usize {
+        self.units.capacity() * std::mem::size_of::<u16>()
+    }
+
     pub fn into_units(self) -> Vec<u16> {
         self.units
     }
@@ -244,8 +248,14 @@ impl From<Vec<u16>> for JsString {
 
 impl PartialEq<str> for JsString {
     fn eq(&self, other: &str) -> bool {
-        self.units.len() == other.encode_utf16().count()
-            && self.units.iter().copied().eq(other.encode_utf16())
+        // Property names are usually ASCII. Reject length mismatches without
+        // counting UTF-16 units on every key examined in an object lookup.
+        if other.is_ascii() {
+            self.units.len() == other.len()
+                && self.units.iter().copied().eq(other.bytes().map(u16::from))
+        } else {
+            self.units.iter().copied().eq(other.encode_utf16())
+        }
     }
 }
 

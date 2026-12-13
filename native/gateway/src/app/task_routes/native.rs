@@ -66,32 +66,18 @@ pub(crate) fn reconcile_records_with_orchestration(root: &Path, records: &mut [V
 }
 
 pub(crate) async fn busy_sessions(app: &App) -> Result<HashSet<String>, String> {
-    use crate::ws_chat_native::lifecycle;
-    use futures_util::{stream, StreamExt};
+    // Only loaded sessions can have a running turn or a shell worker. Keep
+    // the previous restriction to IDs still present in the record table.
     let owner = app.session_records()?;
-    let ids: Vec<String> = tokio::task::spawn_blocking(move || {
+    let mut active = app.native_chat.active_session_ids().await;
+    tokio::task::spawn_blocking(move || {
         owner.read(|tables| {
-            tables
-                .sessions
-                .values()
-                .filter_map(|record| match record.get("id") {
-                    Some(js::JsValue::String(id)) => Some(id.to_string_lossy()),
-                    _ => None,
-                })
-                .collect()
+            active.retain(|id| tables.sessions.get(&js::JsString::from(id)).is_some());
+            active
         })
     })
     .await
-    .map_err(|err| err.to_string())??;
-    Ok(stream::iter(ids)
-        .map(|id| async move {
-            let state = lifecycle::live(app, &id).await;
-            (state["streaming"] == true || state["working"] == true).then_some(id)
-        })
-        .buffer_unordered(32)
-        .filter_map(std::future::ready)
-        .collect()
-        .await)
+    .map_err(|err| err.to_string())?
 }
 
 pub(crate) fn store_file(root: &Path) -> PathBuf {

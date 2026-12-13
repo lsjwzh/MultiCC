@@ -26,6 +26,61 @@ fn row(id: &str, directory: &str) -> V {
 }
 
 #[test]
+fn snapshots_share_untouched_rows_and_isolate_edits_and_order() {
+    let mut original = RecordTable::default();
+    original.insert(row("a", "old")).unwrap();
+    original.insert(row("b", "old")).unwrap();
+    let a = JsString::from("a");
+    let b = JsString::from("b");
+    let mut draft = original.clone();
+    assert!(Arc::ptr_eq(&original.0, &draft.0));
+    *draft.get_mut(&a).unwrap() = row("a", "new");
+    assert_eq!(original.get(&a), Some(&row("a", "old")));
+    assert!(std::ptr::eq(
+        original.get(&b).unwrap(),
+        draft.get(&b).unwrap()
+    ));
+    assert!(!original.same_ordered_rows(&draft));
+    assert_eq!(
+        draft.insert(row("a", "old")).unwrap(),
+        Some(row("a", "new"))
+    );
+    assert!(original.same_ordered_rows(&draft));
+    let removed = draft.remove(&a).unwrap();
+    draft.insert(removed).unwrap();
+    assert!(!original.same_ordered_rows(&draft));
+    let (serialized, restored) = draft.prepare().unwrap();
+    assert!(draft.same_ordered_rows(&restored));
+    assert_eq!(
+        serialized,
+        js::json_stringify(&V::Array(vec![row("b", "old"), row("a", "old")])).unwrap()
+    );
+}
+
+#[test]
+fn automation_positions_follow_edits_and_removals_without_changing_snapshots() {
+    let mut table = RecordTable::default();
+    let a = JsString::from("a");
+    let b = JsString::from("b");
+    table.insert(row("a", "dir")).unwrap();
+    table.insert(row("b", "dir")).unwrap();
+    assert_eq!(table.automation_candidates().count(), 0);
+    let snapshot = table.clone();
+    *table.get_mut(&b).unwrap() = js::json_parse(r#"{"id":"b","triggers":[{}]}"#).unwrap();
+    assert_eq!(snapshot.automation_candidates().count(), 0);
+    assert_eq!(table.automation_candidates().next(), table.get(&b));
+    table.remove(&a);
+    assert_eq!(table.automation_candidates().next(), table.get(&b));
+    table
+        .insert(js::json_parse(r#"{"id":"b","triggers":[]}"#).unwrap())
+        .unwrap();
+    assert_eq!(table.automation_candidates().count(), 0);
+    *table.get_mut(&b).unwrap() =
+        js::json_parse(r#"{"id":"b","unattended":{"status":"active"}}"#).unwrap();
+    assert_eq!(table.automation_candidates().next(), table.get(&b));
+}
+
+#[test]
 fn replays_torn_legacy_directory_delete_before_publishing_tables() {
     let root = Root::new();
     let paths = Paths::new(root.0.clone());

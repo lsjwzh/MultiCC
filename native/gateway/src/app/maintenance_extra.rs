@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use multicc_core::account_subscription as sub_paths;
-use multicc_core::js;
+use multicc_core::js::{self, JsValue};
 use multicc_core::network_policy::env_enabled;
 use multicc_core::official_accounts::{self, Vendor};
 use multicc_core::provider_credentials;
@@ -461,29 +461,35 @@ pub async fn run_process_watchdog_loop(app: Arc<App>) {
     }
 }
 
-fn is_record_marked_processing(record: &Value) -> bool {
-    if record.get("processing").and_then(Value::as_bool) == Some(true) {
+fn is_record_marked_processing(record: &JsValue) -> bool {
+    let running = |row: &JsValue| matches!(row.get("runState"), Some(JsValue::String(state)) if state == "running");
+    if record.get("processing") == Some(&JsValue::Bool(true)) || running(record) {
         return true;
     }
-    if record.get("runState").and_then(Value::as_str) == Some("running") {
-        return true;
-    }
-    if let Some(task) = record.get("taskState").filter(|v| v.is_object()) {
-        if task.get("runState").and_then(Value::as_str) == Some("running") {
-            return true;
-        }
-        let cancelled = task
-            .get("cancelledAt")
-            .is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
-        if !cancelled && task.get("classifyState").and_then(Value::as_str) == Some("P") {
-            return true;
-        }
-    }
-    false
+    record.get("taskState").is_some_and(|task| {
+        running(task)
+            || (matches!(task.get("classifyState"), Some(JsValue::String(state)) if state == "P")
+                && matches!(
+                    task.get("cancelledAt"),
+                    None | Some(JsValue::Null | JsValue::Undefined | JsValue::Bool(false))
+                ))
+    })
 }
 
-fn parse_timestamp_ms(value: Option<&Value>) -> Option<i64> {
-    let value = value?;
+fn processing_candidate(record: &JsValue) -> Option<(String, Option<i64>)> {
+    if record.get("taskExecutionSlot") == Some(&JsValue::Bool(true))
+        || matches!(record.get("type"), Some(JsValue::String(kind)) if kind == "aux" || kind == "gateway" || kind == "system")
+        || !is_record_marked_processing(record)
+    {
+        return None;
+    }
+    let JsValue::String(id) = record.get("id")? else {
+        return None;
+    };
+    (!id.is_empty()).then(|| (id.to_string_lossy(), record_processing_timestamp_ms(record)))
+}
+
+fn parse_timestamp_ms(value: &Value) -> Option<i64> {
     if let Some(n) = value.as_i64() {
         return (n > 0).then_some(n);
     }
@@ -503,7 +509,7 @@ fn parse_timestamp_ms(value: Option<&Value>) -> Option<i64> {
     None
 }
 
-fn record_processing_timestamp_ms(record: &Value) -> Option<i64> {
+fn record_processing_timestamp_ms(record: &JsValue) -> Option<i64> {
     let task = record.get("taskState");
     let candidates = [
         task.and_then(|t| t.get("classifyUpdatedAt")),
@@ -512,7 +518,12 @@ fn record_processing_timestamp_ms(record: &Value) -> Option<i64> {
         record.get("lastActivity"),
         record.get("updatedAt"),
     ];
-    candidates.into_iter().filter_map(parse_timestamp_ms).max()
+    candidates
+        .into_iter()
+        .flatten()
+        .map(js::to_serde)
+        .filter_map(|value| parse_timestamp_ms(&value))
+        .max()
 }
 
 fn reset_processing_fields(record: &mut Value, now: i64) -> bool {
@@ -572,8 +583,8 @@ async fn sweep_zombie_processing_sessions(
             tables
                 .sessions
                 .values()
-                .map(js::to_serde)
-                .collect::<Vec<Value>>()
+                .filter_map(processing_candidate)
+                .collect::<Vec<_>>()
         })
     })
     .await
@@ -586,26 +597,8 @@ async fn sweep_zombie_processing_sessions(
     let mut seen_suspects = HashSet::new();
     let mut any_reset = false;
 
-    for record in &sessions {
-        let Some(id) = record
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        if record.get("taskExecutionSlot").and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
-        if matches!(
-            record.get("type").and_then(Value::as_str),
-            Some("aux" | "gateway" | "system")
-        ) {
-            continue;
-        }
-        if !is_record_marked_processing(record) {
-            continue;
-        }
+    for (id, timestamp) in sessions {
+        let id = id.as_str();
         if live_active.contains(id) || app.native_chat.runtime(id).await.busy() {
             continue;
         }
@@ -621,7 +614,7 @@ async fn sweep_zombie_processing_sessions(
             }
         };
 
-        let elapsed = match record_processing_timestamp_ms(record) {
+        let elapsed = match timestamp {
             Some(ts) => now.saturating_sub(ts),
             None => now.saturating_sub(first_seen),
         };
@@ -634,7 +627,7 @@ async fn sweep_zombie_processing_sessions(
             if busy {
                 return Err("session is still active".to_owned());
             }
-            if !is_record_marked_processing(current) {
+            if !is_record_marked_processing(&js::from_serde(current)) {
                 return Err("already_idle".to_owned());
             }
             if !reset_processing_fields(current, reset_at) {
@@ -1163,13 +1156,19 @@ mod tests {
                 "cancelledAt": null
             }
         });
-        assert!(is_record_marked_processing(&record));
         assert_eq!(
-            record_processing_timestamp_ms(&record),
-            Some(1_700_000_000_000)
+            processing_candidate(&js::from_serde(&record)),
+            Some(("s1".to_owned(), Some(1_700_000_000_000)))
         );
+        for ignored in [
+            json!({"id":"s","taskExecutionSlot":true,"processing":true}),
+            json!({"id":"s","type":"aux","processing":true}),
+            json!({"id":"s","taskState":{"classifyState":"P","cancelledAt":123}}),
+        ] {
+            assert!(processing_candidate(&js::from_serde(&ignored)).is_none());
+        }
         assert!(reset_processing_fields(&mut record, 1_700_000_600_000));
-        assert!(!is_record_marked_processing(&record));
+        assert!(!is_record_marked_processing(&js::from_serde(&record)));
         assert_eq!(record["processing"], false);
         assert_eq!(record["runState"], "error");
         assert_eq!(record["taskState"]["runState"], "error");

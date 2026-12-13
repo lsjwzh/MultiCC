@@ -69,3 +69,72 @@ pub const SQL: &str = r#"
     CREATE INDEX IF NOT EXISTS idx_orchestration_schedules_state
       ON orchestration_session_schedules(state, updated_at);
 "#;
+
+// Installed when the writer opens both new and existing stores. Keep these
+// predicates aligned with the two id-paginated background polls. In particular,
+// probing for a remote dispatch must not parse every local operation's JSON.
+pub(super) const POLL_INDEXES: &str = "
+    CREATE INDEX IF NOT EXISTS idx_operations_active_detached
+        ON orchestration_operations(id)
+        WHERE kind='detached' AND status IN ('admitted','running');
+    CREATE INDEX IF NOT EXISTS idx_operations_remote_dispatch
+        ON orchestration_operations(id)
+        WHERE kind='dispatch' AND json_type(data_json,'$.spec.remoteMachineId')='text';
+";
+
+#[cfg(test)]
+mod tests {
+    use super::super::{background_delivery::DETACHED_ACTIVE_SQL, cross_machine::OUTGOING_SQL};
+    use rusqlite::{Connection, Params};
+
+    fn plan(db: &Connection, sql: &str, args: impl Params) -> String {
+        db.query_row(&format!("EXPLAIN QUERY PLAN {sql}"), args, |row| row.get(3))
+            .unwrap()
+    }
+
+    fn ids(db: &Connection, sql: &str, args: impl Params) -> Vec<String> {
+        db.prepare(sql)
+            .unwrap()
+            .query_map(args, |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn polls_use_partial_indexes_on_existing_and_updated_operations() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(super::SQL).unwrap();
+        db.execute_batch(r#"
+            INSERT INTO orchestration_operations(id,kind,status,data_json) VALUES
+                ('a','detached','admitted','{}'),
+                ('b','detached','running','{}'),
+                ('c','dispatch','running','{}'),
+                ('d','dispatch','running','{"spec":{"remoteMachineId":"m"}}'),
+                ('e','dispatch','completed','{"spec":{"remoteMachineId":"m"},"crossMachineReceivedSettle":1}');
+        "#).unwrap();
+        db.execute_batch(super::POLL_INDEXES).unwrap();
+        db.execute_batch(super::POLL_INDEXES).unwrap();
+        let detached = plan(&db, DETACHED_ACTIVE_SQL, [""]);
+        let remote = plan(&db, OUTGOING_SQL, ["", ""]);
+        assert!(
+            detached.contains("idx_operations_active_detached"),
+            "{detached}"
+        );
+        assert!(
+            remote.contains("idx_operations_remote_dispatch"),
+            "{remote}"
+        );
+        assert_eq!(ids(&db, DETACHED_ACTIVE_SQL, [""]), ["a", "b"]);
+        assert_eq!(ids(&db, DETACHED_ACTIVE_SQL, ["a"]), ["b"]);
+        assert_eq!(ids(&db, OUTGOING_SQL, ["", ""]), ["d", "e"]);
+        assert_eq!(ids(&db, OUTGOING_SQL, ["", "d"]), ["e"]);
+        db.execute_batch(
+            "UPDATE orchestration_operations SET status='completed' WHERE id IN ('a','d');
+            UPDATE orchestration_operations SET data_json='{}' WHERE id='e';",
+        )
+        .unwrap();
+        assert_eq!(ids(&db, DETACHED_ACTIVE_SQL, [""]), ["b"]);
+        assert!(ids(&db, OUTGOING_SQL, ["", ""]).is_empty());
+    }
+}

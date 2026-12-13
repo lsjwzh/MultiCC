@@ -17,7 +17,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
-use multicc_core::js::{self, serde::truthy, JsString};
+use multicc_core::js::{self, JsString, JsValue};
 use multicc_core::session_records::RecordTable;
 use regex::Regex;
 use serde_json::Value;
@@ -705,60 +705,49 @@ struct FileChangeTarget {
     debounce_ms: i64,
 }
 
-fn resolve_session_workspace(session: &Value, directories: &RecordTable) -> Option<PathBuf> {
-    let workspace_state = session
-        .get("workspaceState")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if matches!(workspace_state, "hibernating" | "hibernated" | "thawing") {
+// Polls run every few seconds. Skip unrelated rows without converting their
+// task state, history or other large fields to serde_json.
+fn enabled_triggers<'a>(row: &'a JsValue, kind: &'static str) -> impl Iterator<Item = &'a JsValue> {
+    let triggers = match row.get("triggers") {
+        Some(JsValue::Array(items)) => items.as_slice(),
+        _ => &[],
+    };
+    triggers.iter().filter(move |trigger| {
+        matches!(trigger.get("type"), Some(JsValue::String(name)) if name == kind)
+            && js::truthy_opt(trigger.get("enabled"))
+    })
+}
+
+fn resolve_session_workspace(session: &JsValue, directories: &RecordTable) -> Option<PathBuf> {
+    let text = |row: &JsValue, key| match row.get(key) {
+        Some(JsValue::String(s)) => Some(s.to_string_lossy()),
+        _ => None,
+    };
+    let state = text(session, "workspaceState");
+    if matches!(
+        state.as_deref(),
+        Some("hibernating" | "hibernated" | "thawing")
+    ) {
         return None;
     }
-    if workspace_state != "planned" {
-        if let Some(wt) = session
-            .get("worktreePath")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let path = PathBuf::from(wt);
-            if path.is_dir() {
-                return Some(path);
-            }
-        }
-    }
-    if let Some(cwd) = session
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let path = PathBuf::from(cwd);
-        if path.is_dir() {
+    let directory = |row: &JsValue, key| {
+        let path = text(row, key)?;
+        let path = Path::new(path.trim());
+        path.is_dir().then(|| path.to_owned())
+    };
+    if state.as_deref() != Some("planned") {
+        if let Some(path) = directory(session, "worktreePath") {
             return Some(path);
         }
     }
-    if let Some(dir_id) = session
-        .get("dirId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if let Some(dir_row) = directories.get(&JsString::from(dir_id)) {
-            let dir_val = js::to_serde(dir_row);
-            if let Some(dir_path) = dir_val
-                .get("path")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let path = PathBuf::from(dir_path);
-                if path.is_dir() {
-                    return Some(path);
-                }
-            }
+    directory(session, "cwd").or_else(|| {
+        let id = text(session, "dirId")?;
+        let id = id.trim();
+        if id.is_empty() {
+            return None;
         }
-    }
-    None
+        directory(directories.get(&JsString::from(id))?, "path")
+    })
 }
 
 async fn run_schedule_sweep(app: &Arc<App>, deduper: &mut ScheduleDeduper) {
@@ -768,24 +757,13 @@ async fn run_schedule_sweep(app: &Arc<App>, deduper: &mut ScheduleDeduper) {
     let targets = match tokio::task::spawn_blocking(move || {
         records.read(|tables| {
             let mut out = Vec::new();
-            for row in tables.sessions.values() {
-                let session = js::to_serde(row);
-                let Some(sid) = session
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                let Some(triggers) = session.get("triggers").and_then(Value::as_array) else {
-                    continue;
-                };
-                for trigger in triggers {
-                    if trigger.get("type").and_then(Value::as_str) != Some("schedule")
-                        || !truthy(trigger.get("enabled").unwrap_or(&Value::Null))
-                    {
+            for row in tables.sessions.automation_candidates() {
+                for trigger in enabled_triggers(row, "schedule") {
+                    let Some(JsValue::String(sid)) = row.get("id").filter(|id| js::truthy(id))
+                    else {
                         continue;
-                    }
+                    };
+                    let trigger = js::to_serde(trigger);
                     let Some(tid) = trigger
                         .get("id")
                         .and_then(Value::as_str)
@@ -813,7 +791,7 @@ async fn run_schedule_sweep(app: &Arc<App>, deduper: &mut ScheduleDeduper) {
                         .and_then(Value::as_i64);
                     out.push(ScheduleTarget {
                         key: TriggerKey {
-                            session_id: sid.to_string(),
+                            session_id: sid.to_string_lossy(),
                             trigger_id: tid.to_string(),
                         },
                         cron_expr: cron_expr.to_string(),
@@ -874,34 +852,22 @@ async fn run_file_change_sweep(app: &Arc<App>, file_watches: &mut FileWatchTrack
         return;
     };
     let scanned = match tokio::task::spawn_blocking(move || {
-        let targets = records.read(|tables| {
+        let targets = {
+            let tables = records.snapshot()?;
             let mut out = Vec::new();
-            for row in tables.sessions.values() {
-                let session = js::to_serde(row);
-                let Some(sid) = session
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                let Some(triggers) = session.get("triggers").and_then(Value::as_array) else {
-                    continue;
-                };
-                let enabled_file_triggers: Vec<&Value> = triggers
-                    .iter()
-                    .filter(|trigger| {
-                        trigger.get("type").and_then(Value::as_str) == Some("file-change")
-                            && truthy(trigger.get("enabled").unwrap_or(&Value::Null))
-                    })
-                    .collect();
-                if enabled_file_triggers.is_empty() {
+            for row in tables.sessions.automation_candidates() {
+                let mut triggers = enabled_triggers(row, "file-change").peekable();
+                if triggers.peek().is_none() {
                     continue;
                 }
-                let Some(root) = resolve_session_workspace(&session, &tables.directories) else {
+                let Some(JsValue::String(sid)) = row.get("id").filter(|id| js::truthy(id)) else {
                     continue;
                 };
-                for trigger in enabled_file_triggers {
+                let Some(root) = resolve_session_workspace(row, &tables.directories) else {
+                    continue;
+                };
+                for trigger in triggers {
+                    let trigger = js::to_serde(trigger);
                     let Some(tid) = trigger
                         .get("id")
                         .and_then(Value::as_str)
@@ -909,7 +875,7 @@ async fn run_file_change_sweep(app: &Arc<App>, file_watches: &mut FileWatchTrack
                     else {
                         continue;
                     };
-                    let patterns = extract_glob_patterns(trigger);
+                    let patterns = extract_glob_patterns(&trigger);
                     let debounce_ms = trigger
                         .get("debounceMs")
                         .and_then(Value::as_i64)
@@ -917,7 +883,7 @@ async fn run_file_change_sweep(app: &Arc<App>, file_watches: &mut FileWatchTrack
                         .clamp(MIN_DEBOUNCE_MS, MAX_DEBOUNCE_MS);
                     out.push(FileChangeTarget {
                         key: TriggerKey {
-                            session_id: sid.to_string(),
+                            session_id: sid.to_string_lossy(),
                             trigger_id: tid.to_string(),
                         },
                         root: root.clone(),
@@ -927,7 +893,7 @@ async fn run_file_change_sweep(app: &Arc<App>, file_watches: &mut FileWatchTrack
                 }
             }
             out
-        })?;
+        };
 
         if targets.is_empty() {
             return Ok::<_, String>(Vec::new());
@@ -1042,6 +1008,29 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn polls_ignore_unrelated_sessions_and_respect_workspace_state() {
+        let dir = TempDirGuard::new("trigger-targets");
+        let mut dirs = RecordTable::default();
+        dirs.insert(js::from_serde(&json!({"id":"d","path":dir.path()})))
+            .unwrap();
+        let session = js::from_serde(&json!({
+            "id":"s", "dirId":" d ", "workspaceState":"planned",
+            "worktreePath":dir.path().parent().unwrap(),
+            "triggers":[null,{"type":"schedule","enabled":false},
+                {"type":"file-change","enabled":1},{"type":"schedule","enabled":true}]
+        }));
+        assert_eq!(enabled_triggers(&session, "schedule").count(), 1);
+        assert_eq!(enabled_triggers(&session, "file-change").count(), 1);
+        assert_eq!(enabled_triggers(&JsValue::Null, "schedule").count(), 0);
+        assert_eq!(
+            resolve_session_workspace(&session, &dirs).as_deref(),
+            Some(dir.path())
+        );
+        let sleeping = js::from_serde(&json!({"workspaceState":"hibernated","cwd":dir.path()}));
+        assert!(resolve_session_workspace(&sleeping, &dirs).is_none());
     }
 
     #[test]

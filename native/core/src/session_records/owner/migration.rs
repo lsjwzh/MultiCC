@@ -84,7 +84,7 @@ pub(super) fn migrate(
     }
 
     let mut changed = false;
-    for record in sessions.0.values_mut() {
+    for record in sessions.values_mut() {
         changed |= normalize_claude(record);
         changed |= normalize_lane_aliases(record);
     }

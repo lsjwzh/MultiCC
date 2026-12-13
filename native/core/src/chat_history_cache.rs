@@ -226,6 +226,44 @@ pub struct CachedTranscript {
     pub bytes: u64,
 }
 
+// File size misses inflated tool blobs, UTF-16 buffers and spare collection
+// capacity. Count the allocations owned by each row, excluding the inline
+// JsValue itself (already counted by the parent array or object).
+fn heap_bytes(value: &JsValue) -> usize {
+    use std::mem::size_of;
+    match value {
+        JsValue::String(text) => text.allocation_bytes(),
+        JsValue::Bytes(bytes) => bytes.capacity(),
+        JsValue::Array(items) => {
+            items.capacity() * size_of::<JsValue>() + items.iter().map(heap_bytes).sum::<usize>()
+        }
+        JsValue::Object(entries) => {
+            entries.capacity() * size_of::<(JsString, JsValue)>()
+                + entries
+                    .iter()
+                    .map(|(key, item)| key.allocation_bytes() + heap_bytes(item))
+                    .sum::<usize>()
+        }
+        _ => 0,
+    }
+}
+
+enum TranscriptRead {
+    Shared(CachedTranscript),
+    Oversized(FileStamp, Vec<JsValue>, u64),
+}
+
+impl CachedTranscript {
+    fn new(stamp: FileStamp, messages: Vec<JsValue>, bytes: u64) -> Self {
+        Self {
+            stamp,
+            clean_disk: is_clean_disk_transcript(&messages),
+            messages: Arc::from(messages),
+            bytes,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaginatedMessages {
     pub messages: Vec<JsValue>,
@@ -272,28 +310,44 @@ impl TranscriptCache {
         self.budget.clear();
     }
 
-    /// Returns a cached transcript if the file on disk still matches `(len, mtime)`,
-    /// otherwise loads it from disk into pure Rust memory and evicts LRU entries.
-    pub fn get_or_load(&mut self, path: &Path) -> io::Result<CachedTranscript> {
+    fn load(&mut self, path: &Path) -> io::Result<TranscriptRead> {
         let stamp = file_stamp(path)?;
         if let Some(hit) = self.budget.get_touch(path) {
             if hit.stamp == stamp {
-                return Ok(hit.clone());
+                return Ok(TranscriptRead::Shared(hit.clone()));
             }
+            self.invalidate(path);
         }
         let messages = read_transcript(path)?;
-        let clean_disk = is_clean_disk_transcript(&messages);
-        let bytes = stamp.len.max(1);
-        let entry = CachedTranscript {
-            stamp,
-            messages: Arc::from(messages),
-            clean_disk,
-            bytes,
-        };
+        let heap = std::mem::size_of_val(messages.as_slice())
+            + messages.iter().map(heap_bytes).sum::<usize>();
+        let bytes = stamp.len.max(heap as u64).max(1);
+        if bytes > self.budget.max_bytes() {
+            return Ok(TranscriptRead::Oversized(stamp, messages, bytes));
+        }
+        let entry = CachedTranscript::new(stamp, messages, bytes);
         let key = path.to_path_buf();
         self.budget.insert(key.clone(), entry.clone(), bytes);
         self.budget.evict_excluding(&key);
-        Ok(entry)
+        Ok(TranscriptRead::Shared(entry))
+    }
+
+    pub fn get_or_load(&mut self, path: &Path) -> io::Result<CachedTranscript> {
+        match self.load(path)? {
+            TranscriptRead::Shared(entry) => Ok(entry),
+            TranscriptRead::Oversized(stamp, rows, bytes) => {
+                Ok(CachedTranscript::new(stamp, rows, bytes))
+            }
+        }
+    }
+
+    /// The caller will edit the messages. An uncached, oversized transcript
+    /// can move directly to the caller without a second full allocation.
+    pub fn read_owned(&mut self, path: &Path) -> io::Result<Vec<JsValue>> {
+        match self.load(path)? {
+            TranscriptRead::Shared(entry) => Ok(entry.messages.to_vec()),
+            TranscriptRead::Oversized(_, rows, _) => Ok(rows),
+        }
     }
 
     /// Returns cached messages only when the transcript on disk is already in
@@ -731,6 +785,26 @@ mod tests {
             contains_delivery(&file, &JsString::from_rust_str("missing")).unwrap(),
             Some(false)
         );
+    }
+
+    #[test]
+    fn cache_charges_expanded_blobs_and_skips_oversized_rows() {
+        let dir = TestDir::new("expanded-cache");
+        let file = dir.path().join("large.json");
+        let mut row = JsValue::object(vec![("tools", JsValue::from("x".repeat(8192)))]);
+        crate::chat_history_blob::prepare_row(dir.path(), &mut row);
+        fs::write(&file, crate::js::json_stringify(&row).unwrap()).unwrap();
+        assert!(file.metadata().unwrap().len() < 1024);
+        let mut cache = TranscriptCache::new(4, 8192);
+        let small = dir.path().join("small.json");
+        fs::write(&small, "{}").unwrap();
+        cache.get_or_load(&small).unwrap();
+        let used = cache.total_bytes();
+        let entry = cache.get_or_load(&file).unwrap();
+        assert!(entry.bytes >= 16384);
+        assert_eq!(cache.read_owned(&file).unwrap(), &*entry.messages);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), used);
     }
 
     #[test]

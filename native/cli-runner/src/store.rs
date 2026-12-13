@@ -52,17 +52,18 @@ fn gateway_transcript_cache() -> &'static Mutex<TranscriptCache> {
 }
 
 pub fn read_messages(path: &Path, session: &str) -> Result<Vec<V>, String> {
-    let mut messages = match gateway_transcript_cache().lock().ok().map(|mut cache| {
-        match cache.get_or_load(path) {
-            Ok(entry) => Ok(entry.messages.to_vec()),
+    let messages = match gateway_transcript_cache().lock() {
+        Ok(mut cache) => match cache.read_owned(path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(error) => Err(error),
-        }
-    }) {
-        Some(result) => result,
-        None => chat_history_file::read_transcript(path),
-    }
-    .map_err(|error| format!("cannot read chat history: {error}"))?;
+            other => other,
+        },
+        Err(_) => chat_history_file::read_transcript(path),
+    };
+    normalize_messages(messages, session)
+}
+
+fn normalize_messages(messages: std::io::Result<Vec<V>>, session: &str) -> Result<Vec<V>, String> {
+    let mut messages = messages.map_err(|error| format!("cannot read chat history: {error}"))?;
     messages.retain(|message| matches!(message, V::Object(_)));
     for (index, message) in messages.iter_mut().enumerate() {
         legacy_message_id(message, session, index);
@@ -273,7 +274,12 @@ where
     let cwd = resolve_cwd(&record, root, home, package, session)?;
     let history_root = root.join("chat_history");
     let history_path = chat_history_file::transcript_path(&history_root, session);
-    let messages = read_messages(&history_path, session)?;
+    // The live session owns its history until eviction. Do not retain a
+    // second parsed copy in the cold-read cache or hold its lock during I/O.
+    if let Ok(mut cache) = gateway_transcript_cache().lock() {
+        cache.invalidate(&history_path);
+    }
+    let messages = normalize_messages(chat_history_file::read_transcript(&history_path), session)?;
     let hidden = chat_history_file::read_hidden_ids(&chat_history_file::visibility_path(
         &history_root,
         session,

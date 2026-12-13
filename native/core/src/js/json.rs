@@ -101,6 +101,26 @@ pub fn json_stringify_or_undefined(value: &JsValue) -> String {
     json_stringify(value).unwrap_or_else(|| "undefined".to_string())
 }
 
+/// Serialize an ordered set of borrowed rows without building an owned JsValue tree.
+pub(crate) fn stringify_array<'a>(items: impl Iterator<Item = &'a JsValue>) -> String {
+    let mut out = String::new();
+    write_array(items, &mut out, false);
+    out
+}
+
+fn write_array<'a>(items: impl Iterator<Item = &'a JsValue>, out: &mut String, wire: bool) {
+    out.push('[');
+    for (index, item) in items.enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        if !write_json(item, out, wire) {
+            out.push_str("null");
+        }
+    }
+    out.push(']');
+}
+
 fn write_json(value: &JsValue, out: &mut String, wire: bool) -> bool {
     match value {
         JsValue::Undefined => return false,
@@ -136,18 +156,7 @@ fn write_json(value: &JsValue, out: &mut String, wire: bool) -> bool {
             Some(text) => out.push_str(&json_quote_str(&text)),
             None => out.push_str("null"),
         },
-        JsValue::Array(items) => {
-            out.push('[');
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                if !write_json(item, out, wire) {
-                    out.push_str("null");
-                }
-            }
-            out.push(']');
-        }
+        JsValue::Array(items) => write_array(items.iter(), out, wire),
         JsValue::Object(entries) => {
             out.push('{');
             let mut first = true;

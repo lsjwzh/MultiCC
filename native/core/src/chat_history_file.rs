@@ -59,7 +59,17 @@ pub fn read_transcript(path: &Path) -> io::Result<Vec<JsValue>> {
 }
 
 /// Validate the whole transcript while retaining only the rows the caller needs.
-pub fn visit_transcript(path: &Path, mut visit: impl FnMut(JsValue)) -> io::Result<()> {
+pub fn visit_transcript(path: &Path, visit: impl FnMut(JsValue)) -> io::Result<()> {
+    visit_transcript_fields(path, None, visit)
+}
+
+/// Use the same validation and torn-tail rules for projections as for full
+/// reads. Legacy arrays still yield their original values one at a time.
+pub(crate) fn visit_transcript_fields(
+    path: &Path,
+    fields: Option<&[&str]>,
+    mut visit: impl FnMut(JsValue),
+) -> io::Result<()> {
     use std::convert::Infallible;
     let file = match File::open(path) {
         Ok(file) => file,
@@ -81,7 +91,7 @@ pub fn visit_transcript(path: &Path, mut visit: impl FnMut(JsValue)) -> io::Resu
     } else {
         let limit = crate::chat_history_index::MAX_INDEX_RECORD_BYTES;
         scan_json_lines(&mut reader, true, Some(limit), |line| {
-            Ok::<_, Infallible>(visit_json_object(line, &mut visit))
+            Ok::<_, Infallible>(visit_object_fields(line, fields, &mut visit))
         })
         .map_err(|error| match error {
             LineError::Io(error) => error,
@@ -514,7 +524,19 @@ pub(super) fn scan_json_line_ranges<E>(
 }
 
 pub fn visit_json_object(line: &str, on_record: impl FnOnce(JsValue)) -> Row {
-    match json_parse(line) {
+    visit_object_fields(line, None, on_record)
+}
+
+fn visit_object_fields(
+    line: &str,
+    fields: Option<&[&str]>,
+    on_record: impl FnOnce(JsValue),
+) -> Row {
+    let parsed = match fields {
+        Some(keys) => json_project_object(line, keys),
+        None => json_parse(line),
+    };
+    match parsed {
         Ok(value @ JsValue::Object(_)) => {
             on_record(value);
             Row::Accepted

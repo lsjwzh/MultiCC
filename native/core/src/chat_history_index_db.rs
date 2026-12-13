@@ -13,7 +13,7 @@
 
 use crate::chat_history_file::{
     safe_stem, scan_jsonl_projected_offsets, transcript_path, visit_jsonl_tail_reverse_projected,
-    visit_transcript,
+    visit_transcript, visit_transcript_fields,
 };
 use crate::js::{json_project_object, JsValue};
 use crate::message_page::IndexedMeta;
@@ -638,16 +638,66 @@ fn query_last_ts_if_fresh(
     }
 }
 
+const TIME_FIELDS: &[&str] = &["ts", "timestamp", "createdAt"];
+
+/// One read-only ledger handle for all sessions in a task-index request.
+/// Neither path inflates tool blobs or populates the transcript cache.
+pub struct TranscriptSummaries<'a> {
+    root: &'a Path,
+    db: Option<Connection>,
+}
+
+impl<'a> TranscriptSummaries<'a> {
+    pub fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            db: open_existing(root),
+        }
+    }
+
+    pub fn count_and_last_timestamp(&self, session: &str) -> std::io::Result<(usize, Option<f64>)> {
+        let path = transcript_path(self.root, session);
+        if let Some(db) = &self.db {
+            if let Ok(revision) = path.metadata() {
+                if let Some(count) = fresh_count(db, session, &revision) {
+                    // Older ledgers only project numeric ts, so a newer row
+                    // using createdAt or timestamp can supersede the SQL value.
+                    let mut last = None;
+                    let read = visit_jsonl_tail_reverse_projected(&path, TIME_FIELDS, |row| {
+                        last = row_timestamp_ms(&row);
+                        last.is_none()
+                    });
+                    if matches!(read, Ok(true))
+                        && path.metadata().is_ok_and(|now| {
+                            stamp(&now) == stamp(&revision) && identity(&now) == identity(&revision)
+                        })
+                    {
+                        return Ok((count as usize, last));
+                    }
+                }
+            }
+        }
+        let mut count = 0;
+        let mut last = None;
+        visit_transcript_fields(&path, Some(TIME_FIELDS), |row| {
+            if matches!(row, JsValue::Object(_)) {
+                count += 1;
+                last = row_timestamp_ms(&row).or(last);
+            }
+        })?;
+        Ok((count, last))
+    }
+}
+
 fn scan_last_message_ts(path: &Path) -> Option<f64> {
     let mut found = None;
-    let tail_ok =
-        visit_jsonl_tail_reverse_projected(path, &["ts", "timestamp", "createdAt"], |row| {
-            if let Some(ts) = row_timestamp_ms(&row) {
-                found = Some(ts);
-                return false;
-            }
-            true
-        });
+    let tail_ok = visit_jsonl_tail_reverse_projected(path, TIME_FIELDS, |row| {
+        if let Some(ts) = row_timestamp_ms(&row) {
+            found = Some(ts);
+            return false;
+        }
+        true
+    });
     if matches!(tail_ok, Ok(true)) {
         return found;
     }
@@ -853,6 +903,30 @@ mod tests {
             ends.push(bytes.len() as u64);
         }
         (bytes, ends)
+    }
+
+    #[test]
+    fn task_summary_preserves_object_count_timestamp_precedence_and_corruption_rules() {
+        let root = temp_root("task-summary");
+        let file = transcript_path(&root, "s");
+        let read = || TranscriptSummaries::new(&root).count_and_last_timestamp("s");
+        assert_eq!(read().unwrap(), (0, None));
+        fs::write(&file, "[false,{\"ts\":7},null,{\"timestamp\":\"9\"}]").unwrap();
+        assert_eq!(read().unwrap(), (2, Some(9.0)));
+        let body = concat!(
+            "{\"ts\":99,\"tools\":{\"$blob\":\"missing\"}}\n",
+            "{\"ts\":0,\"createdAt\":\"1970-01-01T00:00:01Z\"}\n",
+            "{\"content\":\"no timestamp\"}\n"
+        );
+        fs::write(&file, body).unwrap();
+        assert_eq!(read().unwrap(), (3, Some(1000.0)));
+        rebuild(&root, "s", &file).unwrap();
+        assert_eq!(read().unwrap(), (3, Some(1000.0)));
+        fs::write(&file, format!("{body}{{\"timestamp\":\"123\"}}\n{{")).unwrap();
+        assert_eq!(read().unwrap(), (4, Some(123.0)));
+        fs::write(&file, "{}\n{bad}\n{}\n").unwrap();
+        assert!(read().is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

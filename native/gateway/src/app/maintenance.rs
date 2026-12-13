@@ -134,7 +134,12 @@ pub(crate) fn start(app: Arc<App>) -> Handles {
                 let data_root = app.data_root.clone();
                 let now = now_ms() as f64;
                 match tokio::task::spawn_blocking(move || {
-                    run_log_housekeeping_once(&data_root, now)
+                    let result = run_log_housekeeping_once(&data_root, now);
+                    // Reuse the post-startup and hourly maintenance worker.
+                    // Scanning allocator zones on a request path is expensive.
+                    #[cfg(target_os = "macos")]
+                    release_unused_pages();
+                    result
                 })
                 .await
                 {
@@ -154,6 +159,16 @@ pub(crate) fn start(app: Arc<App>) -> Handles {
     Handles {
         tasks: vec![artifact_task, history_task, log_task],
     }
+}
+
+#[cfg(target_os = "macos")]
+fn release_unused_pages() {
+    unsafe extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    }
+    // SAFETY: malloc/malloc.h specifies NULL for all zones and zero for all
+    // reclaimable pages. The allocator retains ownership of live allocations.
+    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
 }
 
 fn spawn_periodic<F, Fut>(boot_delay: Duration, period: Duration, mut tick_fn: F) -> JoinHandle<()>

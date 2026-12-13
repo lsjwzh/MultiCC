@@ -887,8 +887,11 @@ async fn advance(app: &Arc<App>, records: &Arc<SessionRecords>, id: &str) -> Res
 fn active_sessions(tables: &multicc_core::session_records::RecordTables) -> Vec<String> {
     tables
         .sessions
-        .values()
-        .filter(|row| fields(row).0["status"] == "active")
+        .automation_candidates()
+        .filter(|row| {
+            matches!(row.get(STATE).and_then(|state| state.get("status")),
+                Some(js::JsValue::String(status)) if status == "active")
+        })
         .filter_map(|row| match row.get("id") {
             Some(js::JsValue::String(id)) => Some(id.to_string_lossy()),
             _ => None,
@@ -972,6 +975,20 @@ pub(crate) async fn sweep(app: Arc<App>, records: Arc<SessionRecords>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sweep_only_visits_sessions_with_active_supervision() {
+        let mut tables = multicc_core::session_records::RecordTables::default();
+        for row in [
+            json!({"id":"a","unattended":{"status":"active"}}),
+            json!({"id":"b","unattended":{"status":"stopped"}}),
+            json!({"id":"c","_nativeUnattendedWork":{"status":"active"}}),
+            json!({"id":"d"}),
+        ] {
+            tables.sessions.insert(js::from_serde(&row)).unwrap();
+        }
+        assert_eq!(active_sessions(&tables), ["a"]);
+    }
 
     #[test]
     fn unattended_terminal_outcome_maps_completion_and_fallback_states() {

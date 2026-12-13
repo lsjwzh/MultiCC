@@ -1594,20 +1594,14 @@ fn shell_task_index(
     let session_set: std::collections::HashSet<&str> =
         sessions.iter().map(String::as_str).collect();
     let history_root = root.join("chat_history");
-    let mut counts: std::collections::HashMap<String, (usize, Option<Value>)> =
-        std::collections::HashMap::new();
+    let summaries = multicc_core::chat_history_index_db::TranscriptSummaries::new(&history_root);
+    let mut counts = std::collections::HashMap::new();
     for sid in &sessions {
         if check_id(sid).is_err() {
             continue;
         }
-        let path = chat_history_file::transcript_path(&history_root, sid);
-        if let Ok(rows) = store::read_messages(&path, sid) {
-            let last_ts = rows
-                .iter()
-                .rev()
-                .find_map(multicc_core::chat_history_index_db::row_timestamp_ms)
-                .map(|ts| json!(ts));
-            counts.insert(sid.clone(), (rows.len(), last_ts));
+        if let Ok(summary) = summaries.count_and_last_timestamp(sid) {
+            counts.insert(sid.as_str(), summary);
         }
     }
     let raw_tasks = tasks
@@ -1625,7 +1619,7 @@ fn shell_task_index(
         if !owned {
             continue;
         }
-        let (message_count, last_at) = counts.get(sid).cloned().unwrap_or((0, None));
+        let (message_count, last_at) = counts.get(sid).copied().unwrap_or_default();
         let is_target = target == Some(tid);
         if !include_empty && message_count == 0 && !is_target {
             continue;
