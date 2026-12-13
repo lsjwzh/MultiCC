@@ -960,29 +960,35 @@ fn none_envelope(reason: &str) -> String {
     json!({ "action": "none", "message": "", "reason": reason }).to_string()
 }
 
-/// Stamp the handled turn's identity on the next state. The identity is the
-/// per-turn dedupe key: two observers (turn finalize and the cancel writer) may
-/// report the same turn, but only the first report may act. It is persisted so
-/// boot reconciliation uses exactly the same key.
-fn with_turn_end_id(mut state: Value, turn_id: &str) -> Value {
-    if !turn_id.is_empty() {
-        if let Some(object) = state.as_object_mut() {
+/// Stamp the handled turn's identity and settle time on the next state.
+///
+/// The identity is the per-turn dedupe key: two observers (turn finalize and
+/// the cancel writer) may report the same turn, but only the first report may
+/// act. It is persisted so boot reconciliation uses exactly the same key.
+///
+/// `lastSettleAt` is the wall clock of that handled turn end. [`select_queued`]
+/// reads it to age an orphaned fault into the ordinary FIFO after
+/// [`FAULT_FIFO_GRACE_MS`], and a missing value fails closed (keeps waiting).
+/// It is therefore stamped on *every* handled turn end, including one whose
+/// `turnId` is empty and so cannot carry a dedupe key: without the stamp an E
+/// that never arms `retryAt` would wait forever and wedge its queue.
+fn with_turn_end_id(mut state: Value, turn_id: &str, now: i64) -> Value {
+    if let Some(object) = state.as_object_mut() {
+        if !turn_id.is_empty() {
             object.insert(
                 "lastTurnEndId".to_string(),
                 Value::String(turn_id.to_string()),
             );
         }
+        object.insert("lastSettleAt".to_string(), json!(now));
     }
     state
 }
 
 /// Same stamp for a decision envelope that already carries `nextState`.
-fn with_turn_end_decision(mut decision: Value, turn_id: &str) -> Value {
-    if turn_id.is_empty() {
-        return decision;
-    }
+fn with_turn_end_decision(mut decision: Value, turn_id: &str, now: i64) -> Value {
     if let Some(next_state) = decision.get_mut("nextState") {
-        let stamped = with_turn_end_id(next_state.take(), turn_id);
+        let stamped = with_turn_end_id(next_state.take(), turn_id, now);
         *next_state = stamped;
     }
     decision
@@ -994,7 +1000,7 @@ fn pause_decision(state: &Value, by: &str, reason: &str, now: i64, turn_id: &str
         "message": "",
         "pausedBy": by,
         "reason": reason,
-        "nextState": with_turn_end_id(pause_state(state, by, now), turn_id),
+        "nextState": with_turn_end_id(pause_state(state, by, now), turn_id, now),
     })
     .to_string()
 }
@@ -1112,7 +1118,7 @@ pub fn decide_turn_end(input: &str) -> Result<String, String> {
                 object.insert("updatedAt".into(), json!(now));
             }
             Ok(json!({"action": "none", "reason": "handoff_accepted",
-                "nextState": with_turn_end_id(next, &turn_id)})
+                "nextState": with_turn_end_id(next, &turn_id, now)})
             .to_string())
         }
         "settle" => {
@@ -1124,7 +1130,7 @@ pub fn decide_turn_end(input: &str) -> Result<String, String> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let (next_state, reset_faults) = settle_state(&state);
-            let next_state = with_turn_end_id(next_state, &turn_id);
+            let next_state = with_turn_end_id(next_state, &turn_id, now);
             // W 必须先解决等待；D 才让 FIFO 先执行。
             if settle == "D" && backlog {
                 return Ok(json!({
@@ -1171,6 +1177,7 @@ pub fn decide_turn_end(input: &str) -> Result<String, String> {
                 return Ok(with_turn_end_decision(
                     fault_decision(&state, now, &fault_category, retry_not_before),
                     &turn_id,
+                    now,
                 )
                 .to_string());
             }
@@ -1178,6 +1185,7 @@ pub fn decide_turn_end(input: &str) -> Result<String, String> {
                 return Ok(with_turn_end_decision(
                     fault_decision(&state, now, &fault_category, retry_not_before),
                     &turn_id,
+                    now,
                 )
                 .to_string());
             }
