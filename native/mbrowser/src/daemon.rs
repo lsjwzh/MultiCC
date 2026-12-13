@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(unix)]
@@ -29,6 +29,38 @@ const HEALTH_INTERVAL_MS: u64 = 15_000;
 const BACKOFF_MS: &[u64] = &[1000, 2000, 5000, 10_000];
 const MAX_FAILURES: usize = 5;
 const FAILURE_WINDOW_MS: u64 = 10 * 60 * 1000;
+/// Nothing in gateway/core ever stopped an mbrowser daemon: profiles were
+/// deactivated, sessions ended and `serve` restarted while every daemon stayed
+/// resident, so abandoned ones piled up for days. A daemon now retires itself
+/// after this long without a single IPC request; `ensure_daemon` transparently
+/// starts a new one on the next call, and `launch_managed` reattaches to a
+/// Chrome that is still running, so nothing a client holds is lost.
+const IDLE_TIMEOUT_MS: u64 = 45 * 60 * 1000;
+/// How often the idle watcher samples the clock.
+const IDLE_CHECK_MS: u64 = 60_000;
+
+/// True once the daemon has gone `budget_ms` without a request. A zero budget
+/// keeps the old forever-resident behaviour for anyone who needs it.
+fn idle_expired(last_activity_ms: u64, now_ms: u64, budget_ms: u64) -> bool {
+    budget_ms > 0 && now_ms.saturating_sub(last_activity_ms) >= budget_ms
+}
+
+/// Configured idle budget; `MBROWSER_DAEMON_IDLE_MS=0` disables retirement.
+fn idle_timeout_ms() -> u64 {
+    std::env::var("MBROWSER_DAEMON_IDLE_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(IDLE_TIMEOUT_MS)
+}
+
+/// Whether an idle retirement must leave Chrome running. Only a headless
+/// Chrome this daemon launched itself is reclaimed: it has no window a user
+/// could still be looking at and exists purely to serve automation. The
+/// everyday Chrome, an externally attached one, one we merely reused and any
+/// headed window are always left alone.
+fn idle_keeps_chrome(kind: &str, attach_only: bool, owned: bool, headed: bool) -> bool {
+    kind == "main" || attach_only || !owned || headed
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TargetInfo {
@@ -82,6 +114,8 @@ pub struct Daemon {
     lifecycle_lock: tokio::sync::Mutex<()>,
     shutdown_tx: tokio::sync::Notify,
     keep_chrome_on_exit: AtomicBool,
+    /// Wall-clock of the last IPC request; boot counts as activity.
+    last_activity_ms: AtomicU64,
 }
 
 fn now_ms() -> u64 {
@@ -139,6 +173,7 @@ impl Daemon {
             lifecycle_lock: tokio::sync::Mutex::new(()),
             shutdown_tx: tokio::sync::Notify::new(),
             keep_chrome_on_exit: AtomicBool::new(false),
+            last_activity_ms: AtomicU64::new(now_ms()),
         }))
     }
 
@@ -247,6 +282,8 @@ impl Daemon {
             "socket": self.socket_path.to_string_lossy(),
             "owners": owners,
             "tabs": page_count,
+            "idleMs": now_ms().saturating_sub(self.last_activity_ms.load(Ordering::SeqCst)),
+            "idleTimeoutMs": idle_timeout_ms(),
         })
     }
 
@@ -1073,6 +1110,7 @@ impl Daemon {
 
     #[cfg(unix)]
     async fn handle_request(self: &Arc<Self>, req: Value) -> MbResult<Value> {
+        self.last_activity_ms.store(now_ms(), Ordering::SeqCst);
         let cmd = req
             .get("cmd")
             .and_then(Value::as_str)
@@ -1528,6 +1566,41 @@ pub async fn run_daemon(profile: &str) -> i32 {
         }
     });
 
+    // Idle retirement loop
+    if idle_timeout_ms() > 0 {
+        let idle_daemon = daemon.clone();
+        tokio::spawn(async move {
+            let budget = idle_timeout_ms();
+            let mut interval = tokio::time::interval(Duration::from_millis(IDLE_CHECK_MS));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                if idle_daemon.shutting_down.load(Ordering::SeqCst) {
+                    break;
+                }
+                let last = idle_daemon.last_activity_ms.load(Ordering::SeqCst);
+                let now = now_ms();
+                if !idle_expired(last, now, budget) {
+                    continue;
+                }
+                let idle = now.saturating_sub(last);
+                let keep = {
+                    let g = idle_daemon.inner.lock().unwrap();
+                    idle_keeps_chrome(&g.kind, g.attach_only, g.owned, g.headed)
+                };
+                idle_daemon.log(&format!(
+                    "idle {}s with no request; retiring (keepChrome={keep})",
+                    idle / 1000
+                ));
+                idle_daemon
+                    .keep_chrome_on_exit
+                    .store(keep, Ordering::SeqCst);
+                idle_daemon.shutdown_tx.notify_waiters();
+                break;
+            }
+        });
+    }
+
     // Signal listener
     #[cfg(unix)]
     {
@@ -1610,4 +1683,73 @@ pub async fn run_daemon(profile: &str) -> i32 {
     let keep = daemon.keep_chrome_on_exit.load(Ordering::SeqCst);
     daemon.cleanup(keep).await;
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_headless_chrome_this_daemon_launched_is_reclaimed_on_idle() {
+        // (kind, attach_only, owned, headed) -> keep Chrome running?
+        assert!(
+            idle_keeps_chrome("main", false, false, true),
+            "everyday Chrome"
+        );
+        assert!(
+            idle_keeps_chrome("attach", true, false, false),
+            "external Chrome"
+        );
+        assert!(
+            idle_keeps_chrome("managed", false, false, false),
+            "reused Chrome"
+        );
+        assert!(
+            idle_keeps_chrome("managed", false, true, true),
+            "visible window"
+        );
+        assert!(
+            !idle_keeps_chrome("managed", false, true, false),
+            "a headless Chrome we launched has nothing a user can lose"
+        );
+    }
+
+    #[test]
+    fn the_idle_budget_expires_only_after_a_full_quiet_window() {
+        let budget = IDLE_TIMEOUT_MS;
+        let start = 1_700_000_000_000;
+        assert!(!idle_expired(start, start, budget));
+        assert!(!idle_expired(start, start + budget - 1, budget));
+        assert!(idle_expired(start, start + budget, budget));
+        // A request arriving late in the window pushes retirement back out.
+        let refreshed = start + budget - 1;
+        assert!(!idle_expired(refreshed, start + budget, budget));
+        assert!(idle_expired(refreshed, refreshed + budget, budget));
+        // Never retire when disabled, and never trip on a backwards clock.
+        assert!(!idle_expired(start, start + 10 * budget, 0));
+        assert!(!idle_expired(start + budget, start, budget));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_request_refreshes_the_idle_clock() {
+        let Ok(daemon) = Daemon::new("mbrowser-idle-test".to_string()) else {
+            return;
+        };
+        daemon.last_activity_ms.store(1, Ordering::SeqCst);
+        assert!(idle_expired(
+            daemon.last_activity_ms.load(Ordering::SeqCst),
+            now_ms(),
+            IDLE_TIMEOUT_MS
+        ));
+        daemon.handle_request(json!({"cmd":"ping"})).await.unwrap();
+        assert!(
+            !idle_expired(
+                daemon.last_activity_ms.load(Ordering::SeqCst),
+                now_ms(),
+                IDLE_TIMEOUT_MS
+            ),
+            "a single ping must keep the daemon alive for another full window"
+        );
+    }
 }
