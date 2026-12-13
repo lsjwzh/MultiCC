@@ -1160,6 +1160,15 @@
       ]
     },
     {
+      "path": "tests/test-air-tier-nudge.js",
+      "tier": "flow",
+      "lane": "deterministic",
+      "owner": "npm:test:security",
+      "entrypoints": [
+        "npm:test:security"
+      ]
+    },
+    {
       "path": "tests/test-air-usage.js",
       "tier": "other",
       "lane": "deterministic",

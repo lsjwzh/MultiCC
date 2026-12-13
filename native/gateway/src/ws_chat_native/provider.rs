@@ -1313,7 +1313,13 @@ pub(super) fn remembered_route(record: &V, route: &super::route::Route) -> Optio
     let same_provider = prev
         .and_then(|p| p.get("providerId"))
         .is_some_and(|p| p == &super::property(&route.scope, "providerId"));
-    let decided_at = if same_provider {
+    // 手动升/降档是一次显式重判：即便落回同一条线路、只换了模型，也从此刻
+    // 重新起算缓存保护窗口，而不是继承上一次的 decidedAt。
+    let nudged = record
+        .get("smartTierNudge")
+        .map(js::to_serde)
+        .is_some_and(|value| matches!(value.as_str(), Some("up" | "down")));
+    let decided_at = if same_provider && !nudged {
         prev.and_then(|p| p.get("decidedAt"))
             .and_then(|v| match v {
                 V::Number(n) if n.is_finite() && *n > 0.0 => Some(*n),
@@ -2266,8 +2272,15 @@ fn choose(
             .as_f64()
             .filter(|n| n.is_finite() && *n >= 0.0)
             .unwrap_or(multicc_core::auto_provider_config::DEFAULT_SMART_REEVAL_INTERVAL_MS as f64);
+        // 一次性的升/降档提示只在第一轮生效：它是个明确的「现在重新判一次」，
+        // 必须破掉缓存锁；重试轮次已经由失败信号自己升档，不再叠加。
+        let tier_nudge = if attempted.is_empty() {
+            multicc_core::smart_routing::TierNudge::parse(record["smartTierNudge"].as_str())
+        } else {
+            None
+        };
         // 缓存保留期内（默认 24 小时）：若上次智能线路仍健康且未接近耗尽，直接复用以保护 Prompt Cache
-        if attempted.is_empty() && reeval_interval > 0.0 {
+        if attempted.is_empty() && reeval_interval > 0.0 && tier_nudge.is_none() {
             if let Some(last_id) = sticky {
                 let last_active = record["autoProviderLastRoute"]["lastActiveAt"]
                     .as_f64()
@@ -2422,6 +2435,7 @@ fn choose(
                 previous_failed: !attempted.is_empty(),
                 external_verdict,
                 route_health_notes: health_notes,
+                tier_nudge,
                 ..Default::default()
             },
             candidates: smart_candidates,

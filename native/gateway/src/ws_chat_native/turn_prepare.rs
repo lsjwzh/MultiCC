@@ -717,6 +717,19 @@ async fn load_provider_for_runner(
             provider::Provider::load_vendor(&app.data_root, &app.home_dir, record).await
         }
     };
+    // 一次性升/降档提示在上一行判定里用掉了：落盘清掉，下一轮回到正常智能判定。
+    // 只清真正走智能选型且选出了线路的那一次，判断失败（池子耗尽）时留着下轮再试。
+    let nudged = record
+        .get("smartTierNudge")
+        .is_some_and(|value| !value.is_nullish());
+    if nudged
+        && provider_res
+            .as_ref()
+            .is_ok_and(|provider| provider.is_some())
+        && provider::Provider::uses_smart_routing(record)
+    {
+        consume_smart_tier_nudge(app, id).await;
+    }
     match provider_res {
         Ok(provider) => Ok(provider),
         Err(error) => {
@@ -737,6 +750,23 @@ async fn load_provider_for_runner(
             Err(("chat_provider_unavailable", error))
         }
     }
+}
+
+/// 清掉会话记录上的一次性升/降档提示。调用方已确认本轮智能判定用过了它。
+async fn consume_smart_tier_nudge(app: &Arc<App>, id: &str) {
+    let _records = app.native_chat.records.lock().await;
+    let Ok(owner) = app.session_records() else {
+        return;
+    };
+    let session_id = id.to_owned();
+    let _ = shell::blocking(move || {
+        store::update_record(&owner, &session_id, |record| {
+            if let V::Object(entries) = record {
+                entries.retain(|(key, _)| *key != "smartTierNudge");
+            }
+        })
+    })
+    .await;
 }
 
 async fn open_provider_proxy_for_runner(

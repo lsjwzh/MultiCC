@@ -146,6 +146,10 @@ pub(super) fn apply(
     if chat_history_file::safe_stem(id.encode_utf16()) != id {
         return Err("invalid CLI switch session id".into());
     }
+    // 换车道后旧池子里的一次性升/降档提示不再成立，别让它留到将来切回智能池时突然生效。
+    if let Some(map) = row.as_object_mut() {
+        map.remove("smartTierNudge");
+    }
     let now = json!(auth_runtime::now_ms());
     let mut states = row["cliStates"].as_object().cloned().unwrap_or_default();
     // Remembered state saved under an alias belongs to the live lane; the alias

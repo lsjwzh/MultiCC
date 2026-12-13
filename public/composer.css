@@ -147,6 +147,19 @@
 .mc-composer__pill--ai.is-auto { color: #6b46b8; border-color: #ddd2f4; background-image: linear-gradient(#f6f2ff, #f6f2ff); }
 .mc-composer__pill--ai.is-pending { color: #8a6d2f; border-color: #f0d69a; background: #fff8e8; }
 .mc-composer__pill--role { flex: 0 0 auto; }
+/* 智能池旁的「升档 / 降档」一次性重判按钮：一个胶囊、两半可点，只在该轮的
+   智能重判落地前保持高亮（aria-pressed）。它不是配置入口，所以不换皮，只借
+   胶囊的圆角与配色把自己挂在同一行。 */
+.mc-composer__pill--nudge { flex: 0 0 auto; padding: 0; gap: 0; color: #6b46b8; border-color: #ddd2f4; background: #f7f3ff; }
+.mc-composer__pill--nudge.is-armed { border-color: #b79ef0; }
+.mc-composer__pill--nudge button {
+  border: 0; background: none; font: inherit; font-size: 11.5px; line-height: 1.5;
+  color: inherit; padding: 5px 9px; cursor: pointer; white-space: nowrap;
+}
+.mc-composer__pill--nudge button:hover:not(:disabled) { background: #efe7ff; }
+.mc-composer__pill--nudge button[aria-pressed="true"] { background: #e3d6ff; font-weight: 600; }
+.mc-composer__pill--nudge button:disabled { opacity: .55; cursor: default; }
+.mc-composer__pill-nudge-sep { width: 1px; align-self: stretch; margin: 4px 0; background: #e2d9f7; }
 /* The computer capsule: only rendered when several computers are paired, so it
    gets its own calm green to stay distinguishable from the route and role pills. */
 .mc-composer__pill--machine { flex: 0 0 auto; color: #2f6b4f; border-color: #cfe8da; background: #eaf7f0; }

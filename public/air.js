@@ -1017,6 +1017,11 @@
   let quickRuntime = {};
   let quickRuntimeDirty = false;
   let quickRoles = [];
+  // 智能胶囊旁的「升档 / 降档」一次性重判按钮：DOM、点击、PATCH 都在独立模块里，
+  // 这里只留控制器和几处同步调用（air.js 贴着行长闸，不再长第二份实现）。
+  const tierNudge = window.MultiCCAirTierNudge?.create({
+    api, refreshEntry, rerender: () => renderQuickPills(), directoryId: () => directoryId,
+  });
 
   // 可用 CLI 以目标电脑 /api/air 的 clis 为准（选了远程时），本机清单对它无意义；
   // 胶囊与 AI 配置对话框共用 quickCli()，存的不被目标支持就回落到它的默认。
@@ -1102,6 +1107,7 @@
     ai.title = t('airQuickAiTitle');
     role.textContent = quickRoles.length ? t('airQuickRoleCount', { n: quickRoles.length }) : t('airQuickAddRole');
     role.title = t('airQuickRoleTitle');
+    tierNudge?.renderQuick(quickRuntime.providerSelection, !directoryId);
     for (const pill of [ai, role]) pill.disabled = !directoryId;
   }
 
@@ -1168,6 +1174,7 @@
     for (const key of ['provider', 'providerSelection', 'model', 'effort', 'claudeWorkflow', 'preferSubtasks']) {
       if (quickRuntime[key]) runtime[key] = quickRuntime[key];
     }
+    tierNudge?.collectQuick(runtime);
     // 子 agent 只跟着全局默认走（线路带 inherited / 对话框说没动过）就不传，由服务端按当前默认建并记成跟随全局；亲手改过的才写（null = 随主）。
     if (!quickRuntime.subagentInherited && !quickRuntime.subagent?.inherited && (quickRuntime.subagent || quickRuntimeDirty)) runtime.subagent = quickRuntime.subagent || null;
     const unattended = $('quick-task-unattended').checked ? window.MultiCCAirUnattended?.collect?.(text) || null : null;
@@ -1203,6 +1210,7 @@
       window.MultiCCAirUnattended?.reset?.();
       window.MultiCCAirEmployeePicker?.reset?.();
       quickRoles = [];
+      tierNudge?.resetQuick();
       // 刚刚创建的会话此刻就是「最近使用」，脏标记清零让下一次 refresh 的
       // lastRuntime 同步接管 —— 它带回来的正是刚刚钉进任务的这套。
       quickRuntimeDirty = false;
@@ -2471,6 +2479,10 @@
     role.disabled = !configEntry || configEntry.readOnly;
     role.textContent = roleCount ? t('airQuickRoleCount', { n: roleCount }) : t('airQuickAddRole');
     role.title = t('airTaskRoleTitle');
+    tierNudge?.renderTask({
+      doc, row, selection: shown?.providerSelection, record: configEntry?.configuration,
+      sessionId: configEntry?.sessionId, readOnly: configEntry?.readOnly,
+    });
     // 先把这条带子显出来再量宽度：隐藏时量到的 clientWidth 是 0，那样跑马灯得
     // 等到下一次轮询才启动，看上去就是「卡了一下」。
     setComposerBand(doc, row, !ai.hidden || !role.hidden);
@@ -2780,7 +2792,7 @@
   window.MultiCCAirQuickMachine?.init?.({ api, notice, pill: $('quick-machine-pill'), select: $('quick-task-dialog-directory'),
     localEntries: () => data?.directories || [], localDirectoryId: () => directoryId, dialogOpen: () => $('quick-task-dialog').open });
   // 换目标电脑就清掉路由字段，回落到那台电脑的默认（子 agent 等非路由配置保留）。
-  window.addEventListener('air:quick-machine-changed', () => { for (const k of ['cli', 'provider', 'providerName', 'model', 'cliAccounts']) delete quickRuntime[k]; quickRuntimeDirty = false; renderQuickPills(); });
+  window.addEventListener('air:quick-machine-changed', () => { for (const k of ['cli', 'provider', 'providerName', 'model', 'cliAccounts']) delete quickRuntime[k]; quickRuntimeDirty = false; tierNudge?.resetQuick(); renderQuickPills(); });
   $('quick-role-pill').onclick = openQuickRoles;
   $('quick-task-input').onkeydown = event => {
     if (!(window.MultiCCSendKey?.isSend(event) ?? (event.key === 'Enter' && !event.shiftKey && !event.isComposing))) return;
