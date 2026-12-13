@@ -24,7 +24,8 @@ use crate::auto_provider_policy::{choose_candidate, failover_safety};
 use crate::js::serde::{js_string, js_to_number, truthy, truthy_opt};
 use crate::route_health::{FaultReport, RouteHealthLedger};
 use crate::smart_routing::{
-    self, ExternalVerdict, SmartCandidateInput, SmartPreference, SmartSelectRequest, TaskEvalInput,
+    self, AuxGate, ExternalVerdict, SmartCandidateInput, SmartPreference, SmartSelectRequest,
+    TaskEvalInput, TaskTier,
 };
 
 /// Failure reasons that forbid switching the physical route inside the current
@@ -196,8 +197,23 @@ struct SmartSessionLock {
     provider_id: String,
     model: Option<String>,
     effort: Option<String>,
+    /// 上次智能判定给出的任务档位。缓存锁过期后它仍然有效：极短延续指令
+    /// （「继续」）靠它继承会话难度，而不是被当成寒暄重判成简单任务。
+    tier: Option<TaskTier>,
     decided_at_ms: f64,
     last_active_at_ms: f64,
+}
+
+/// `"complex"` -> `TaskTier::Complex`. Used to read a tier back out of a
+/// persisted routing decision or `autoProviderLastRoute` record.
+fn parse_tier_text(raw: &str) -> Option<TaskTier> {
+    match raw.trim() {
+        "simple" => Some(TaskTier::Simple),
+        "standard" => Some(TaskTier::Standard),
+        "complex" => Some(TaskTier::Complex),
+        "frontier" => Some(TaskTier::Frontier),
+        _ => None,
+    }
 }
 
 fn extract_model_options(candidate: &Value) -> Vec<String> {
@@ -294,6 +310,7 @@ fn choose_smart(
     allow_cross_cli: bool,
     background_active: bool,
     previous_failed: bool,
+    session_tier: Option<TaskTier>,
 ) -> (Option<Value>, Value, Value) {
     let attempted_ids: Vec<String> = attempted
         .iter()
@@ -368,6 +385,20 @@ fn choose_smart(
     } else {
         None
     };
+
+    // 没有外部语义判定时，先过门控：延续会话里的极短指令（「继续」）继承上次
+    // 判定的档位，而不是让本地规则按字面长度把它判成简单任务。
+    let external = external.or_else(|| {
+        let probe = TaskEvalInput {
+            text: prompt_text.to_string(),
+            previous_failed,
+            ..Default::default()
+        };
+        match smart_routing::aux_gate(&probe, session_tier) {
+            AuxGate::Inherit => session_tier.map(smart_routing::inherited_verdict),
+            _ => None,
+        }
+    });
 
     let inputs: Vec<SmartCandidateInput> = candidates
         .iter()
@@ -877,7 +908,19 @@ impl Runtime {
             turn_count: 1,
             ..Default::default()
         };
-        if smart_routing::should_short_circuit_aux(&eval_input) {
+        // Skip（免评估）和 Inherit（继承上次档位）都不需要一次 Aux 往返：
+        // 前者本地规则秒判，后者由 `choose_smart` 合成继承判定。
+        let session_tier = self
+            .smart_locks
+            .get(&session_id)
+            .and_then(|lock| lock.tier)
+            .or_else(|| {
+                field(Some(request), "lastRoute")
+                    .and_then(|last| field(Some(last), "tier"))
+                    .and_then(Value::as_str)
+                    .and_then(parse_tier_text)
+            });
+        if smart_routing::aux_gate(&eval_input, session_tier) != AuxGate::Eval {
             return false;
         }
         let interval = smart_reeval_interval_ms(selection);
@@ -938,7 +981,14 @@ impl Runtime {
         notes
     }
 
-    fn record_smart_lock(&mut self, session_id: &str, cli: &str, picked: &Value, now_ms: f64) {
+    fn record_smart_lock(
+        &mut self,
+        session_id: &str,
+        cli: &str,
+        picked: &Value,
+        decision: &Value,
+        now_ms: f64,
+    ) {
         let Some(pid) = field(Some(picked), "providerId")
             .filter(|v| truthy(v))
             .map(js_string)
@@ -958,6 +1008,9 @@ impl Runtime {
                 provider_id: pid,
                 model,
                 effort,
+                tier: field(Some(decision), "tier")
+                    .and_then(Value::as_str)
+                    .and_then(parse_tier_text),
                 decided_at_ms: now_ms,
                 last_active_at_ms: now_ms,
             },
@@ -1051,6 +1104,9 @@ impl Runtime {
                                     effort: field(Some(&last), "effort")
                                         .filter(|v| truthy(v))
                                         .map(js_string),
+                                    tier: field(Some(&last), "tier")
+                                        .and_then(Value::as_str)
+                                        .and_then(parse_tier_text),
                                     decided_at_ms: ts,
                                     last_active_at_ms: active_ts,
                                 },
@@ -1407,6 +1463,7 @@ impl Runtime {
             {
                 return envelope(Value::Null, Vec::new());
             }
+            let session_tier = self.smart_locks.get(&session_id).and_then(|l| l.tier);
             let allow_cross = cli_switch(&selection).as_deref() == Some("routing");
             if allow_cross {
                 let (picked, _, smart_decision) = choose_smart(
@@ -1422,6 +1479,7 @@ impl Runtime {
                     true,
                     false,
                     false,
+                    session_tier,
                 );
                 decision_for_plan = smart_decision;
                 picked
@@ -1440,6 +1498,7 @@ impl Runtime {
                     false,
                     false,
                     false,
+                    session_tier,
                 );
                 if home_pick.is_some() {
                     return envelope(Value::Null, Vec::new());
@@ -1458,6 +1517,7 @@ impl Runtime {
                     true,
                     false,
                     false,
+                    session_tier,
                 );
                 decision_for_plan = smart_decision;
                 other_pick
@@ -2292,6 +2352,7 @@ impl Runtime {
                 ("model", or_null(field(Some(pending), "model"))),
             ])
         });
+        let session_tier = self.smart_locks.get(&turn.session_id).and_then(|l| l.tier);
         let (picked, skipped) = if turn.smart_mode && turn.pending.is_none() {
             if turn.physical_attempt == 0 {
                 if let Some((reused, cached_decision)) = self.try_reuse_smart_lock(
@@ -2319,9 +2380,16 @@ impl Runtime {
                         false,
                         false,
                         false,
+                        session_tier,
                     );
                     if let Some(ref chosen) = picked {
-                        self.record_smart_lock(&turn.session_id, &turn.cli, chosen, turn.now_ms);
+                        self.record_smart_lock(
+                            &turn.session_id,
+                            &turn.cli,
+                            chosen,
+                            &smart_decision,
+                            turn.now_ms,
+                        );
                     }
                     turn.routing = smart_decision;
                     (picked, skipped)
@@ -2340,9 +2408,16 @@ impl Runtime {
                     false,
                     false,
                     true,
+                    session_tier,
                 );
                 if let Some(ref chosen) = picked {
-                    self.record_smart_lock(&turn.session_id, &turn.cli, chosen, turn.now_ms);
+                    self.record_smart_lock(
+                            &turn.session_id,
+                            &turn.cli,
+                            chosen,
+                            &smart_decision,
+                            turn.now_ms,
+                        );
                 }
                 turn.routing = smart_decision;
                 (picked, skipped)

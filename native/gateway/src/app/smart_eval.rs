@@ -93,10 +93,12 @@ fn put_cached(key: String, now_ms: f64, verdict: ExternalVerdict) {
 ///
 /// - 当 `evaluator == "local"` 时直接返回 `None`（纯本地规则引擎）；
 /// - 当 `evaluator == "aux"`（默认）时：
-///   1. 极短纯寒暄/空文本本地短路，返回 `None`；
-///   2. 命中进程缓存（10 分钟）直接返回；
-///   3. 否则在 `timeout_ms`（默认 2500ms）内直调 Aux 辅助模型并严格解析 JSON；
-///   4. 未配置、超时、请求失败或解析失败时返回 `aux_fallback_verdict`，让调用方无缝回退到本地规则引擎。
+///   1. 命中进程缓存（10 分钟）直接返回；
+///   2. 否则在 `timeout_ms`（默认 2500ms）内直调 Aux 辅助模型并严格解析 JSON；
+///   3. 未配置、超时、请求失败或解析失败时返回 `aux_fallback_verdict`，让调用方无缝回退到本地规则引擎。
+///
+/// 「要不要评估」的门控（免评估 / 继承上次档位 / 送评估）由调用方用
+/// `smart_routing::aux_gate` 先行判定——它需要会话档位锚点，本函数只负责评估本身。
 pub async fn evaluate_for_smart(
     root: &Path,
     home: &Path,
@@ -108,10 +110,6 @@ pub async fn evaluate_for_smart(
     if !evaluator.eq_ignore_ascii_case("aux") {
         return None;
     }
-    if smart_routing::should_short_circuit_aux(input) {
-        return None;
-    }
-
     let now_ms = auth_runtime::now_ms();
     let health_fp = multicc_core::route_health::health_fingerprint(Some(root), now_ms);
     let catalog_fp = smart_routing::aux_catalog_fingerprint(
