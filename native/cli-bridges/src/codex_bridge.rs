@@ -550,15 +550,34 @@ async fn signal() {
 async fn signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
+/// Signal the whole app-server process group, not just its leader. Codex spawns
+/// `router-mcp` underneath the app-server, and a pid-level SIGTERM left that
+/// grandchild running whenever the app-server died first or ignored the signal.
+/// The app-server is spawned as its own group leader, so `-pid` is exactly the
+/// bridge → app-server → router-mcp subtree and never the bridge's own group.
 fn terminate(child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
         unsafe {
+            if let Ok(group) = libc::pid_t::try_from(-i64::from(pid)) {
+                if libc::kill(group, libc::SIGTERM) == 0 {
+                    return;
+                }
+            }
             libc::kill(pid as i32, libc::SIGTERM);
         }
     }
     #[cfg(not(unix))]
     let _ = child.start_kill();
+}
+
+/// Last resort once the grace period expires: SIGKILL anything still left in
+/// the app-server group. Mirrors the claude turn path, which has always ended
+/// with a group-level kill (`cli_runner::stop` → `writer_group::stop_owned`).
+async fn reap_group(pid: u32) {
+    if pid > 1 {
+        multicc_core::writer_group::stop_owned(pid).await;
+    }
 }
 
 pub async fn serve(args: &[String]) -> i32 {
@@ -571,6 +590,10 @@ pub async fn serve(args: &[String]) -> i32 {
     };
     let mut command = Command::new(&options.binary);
     command.args(["app-server", "--listen", "stdio://"]);
+    // Own process group so the turn can be reaped as a tree. Without this the
+    // app-server shares the bridge's group and `-pid` would signal the bridge.
+    #[cfg(unix)]
+    command.process_group(0);
     for config in &options.configs {
         if !config.is_empty() {
             command.args(["-c", config]);
@@ -589,6 +612,7 @@ pub async fn serve(args: &[String]) -> i32 {
             return 1;
         }
     };
+    let app_server = child.id().unwrap_or_default();
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());
     let mut stderr = child.stderr.take().unwrap();
@@ -721,6 +745,7 @@ pub async fn serve(args: &[String]) -> i32 {
                 if stopping.is_some() {
                     let _ = child.start_kill();
                     let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+                    reap_group(app_server).await;
                     break;
                 }
                 if let Err(error) = actor.expired() {
@@ -734,6 +759,9 @@ pub async fn serve(args: &[String]) -> i32 {
     }
 
     runner.abort();
+    // The app-server may have exited on its own while `router-mcp` kept running
+    // under it; a plain `kill_on_drop` would never see that grandchild.
+    reap_group(app_server).await;
     for (_, pending) in actor.pending {
         let _ = pending
             .reply
@@ -782,6 +810,60 @@ mod tests {
         );
         assert!(actor.pending.is_empty());
         actor.expired().unwrap();
+    }
+
+    #[cfg(unix)]
+    fn pid_alive(pid: i32) -> bool {
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// Stand-in for the real tree: the app-server is a shell that starts a
+    /// `router-mcp` which ignores SIGTERM, exactly the case a pid-level kill
+    /// used to leave behind.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reaping_the_app_server_group_takes_the_whole_subtree() {
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(r#"perl -e '$|=1; $SIG{TERM}=q(IGNORE); print qq(ready\n); sleep 600' & echo $!; wait"#)
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn().expect("spawn app-server stand-in");
+        let leader = child.id().expect("app-server pid") as i32;
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).await.expect("grandchild pid");
+        let grandchild: i32 = line.trim().parse().expect("grandchild pid");
+        // Wait for the handler to be installed; otherwise a loaded machine can
+        // deliver the group SIGTERM before perl has ignored it.
+        line.clear();
+        reader.read_line(&mut line).await.expect("grandchild ready");
+        assert_eq!(line.trim(), "ready");
+
+        assert_eq!(
+            unsafe { libc::getpgid(grandchild) },
+            leader,
+            "router-mcp must inherit the app-server process group"
+        );
+
+        terminate(&mut child);
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+        assert!(
+            pid_alive(grandchild),
+            "a SIGTERM-ignoring grandchild is precisely what pid-level cleanup missed"
+        );
+
+        reap_group(leader as u32).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pid_alive(grandchild) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !pid_alive(grandchild),
+            "group-level reaping must clear the whole turn subtree"
+        );
     }
 
     #[test]
