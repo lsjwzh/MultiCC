@@ -17,6 +17,10 @@
 //!    Claude official accounts (global CLI login + isolated accounts) and
 //!    records 5h/7d utilization snapshots into `provider-limit-cache.db` and
 //!    `app.provider_limit_history`.
+//! 5. `relay_probe::run_relay_probe_loop`: every 30 seconds (boot +20s),
+//!    dials every configured borrowed-CLI relay host and appends the outcome
+//!    to the relay log, so tunnel reachability is a continuous series rather
+//!    than something only a failed turn reveals.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -61,14 +65,15 @@ const CLAUDE_USAGE_BOOT_DELAY: Duration = Duration::from_secs(30);
 const CLAUDE_USAGE_DEFAULT_INTERVAL_SECS: u64 = 600;
 const MINUTE_MS: i64 = 60_000;
 
-/// Start all 4 extra periodic maintenance/watchdog loops for a `--no-node`
+/// Start all 5 extra periodic maintenance/watchdog loops for a `--no-node`
 /// standalone daemon.
 pub fn start_extra_workers(app: Arc<App>) -> Vec<JoinHandle<()>> {
     vec![
         tokio::spawn(run_hibernation_loop(Arc::clone(&app))),
         tokio::spawn(run_runtime_homes_janitor_loop(Arc::clone(&app))),
         tokio::spawn(run_process_watchdog_loop(Arc::clone(&app))),
-        tokio::spawn(run_claude_usage_loop(app)),
+        tokio::spawn(run_claude_usage_loop(Arc::clone(&app))),
+        tokio::spawn(super::relay_probe::run_relay_probe_loop(app)),
     ]
 }
 

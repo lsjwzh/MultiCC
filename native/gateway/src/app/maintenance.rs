@@ -19,7 +19,7 @@ use std::{
 
 use multicc_core::{
     artifact_cleanup, artifact_reference::is_artifact_id, artifact_retention,
-    chat_history_maintenance, log_housekeeping,
+    chat_history_maintenance, log_housekeeping, relay_observability,
 };
 use serde_json::Value;
 use tokio::task::JoinHandle;
@@ -266,7 +266,25 @@ pub(crate) fn run_log_housekeeping_once(data_root: &Path, now_ms: f64) -> Value 
     let (retain, tail) = log_housekeeping::options(retain_env, tail_env);
     let logs_dir = data_root.join("logs");
     let active: Vec<String> = ACTIVE_LOG_FILES.iter().map(|s| (*s).to_owned()).collect();
-    log_housekeeping::sweep(&logs_dir.to_string_lossy(), retain, tail, now_ms, &active)
+    let mut result =
+        log_housekeeping::sweep(&logs_dir.to_string_lossy(), retain, tail, now_ms, &active);
+    let relay_removed = relay_observability::prune_old_daily_files(
+        &logs_dir,
+        now_ms,
+        relay_observability::DEFAULT_RETAIN_DAYS,
+    );
+    if !relay_removed.is_empty() {
+        if let Some(deleted) = result
+            .get_mut("info")
+            .and_then(|info| info.get_mut("deleted"))
+            .and_then(Value::as_array_mut)
+        {
+            for item in relay_removed {
+                deleted.push(Value::String(item));
+            }
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -419,6 +437,34 @@ mod tests {
         assert!(!logs.join("stale.log").exists());
         assert!(!restart_dir.exists());
         assert!(logs.join("multicc.log").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn log_housekeeping_prunes_expired_daily_relay_logs_after_seven_days() {
+        let root = temp_root("relay-logs");
+        let logs = root.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let expired = relay_observability::daily_path(&logs, "2026-12-01");
+        let fresh = relay_observability::daily_path(&logs, "2026-12-10");
+        let audit = logs.join("secret-audit.jsonl");
+        fs::write(&expired, "{\"ts\":\"2026-12-01T00:00:00.000Z\"}\n").unwrap();
+        fs::write(&fresh, "{\"ts\":\"2026-12-10T00:00:00.000Z\"}\n").unwrap();
+        fs::write(&audit, "{\"ts\":\"2026-12-01T00:00:00.000Z\"}\n").unwrap();
+
+        let ref_ms = chrono::DateTime::parse_from_rfc3339("2026-12-13T12:00:00Z")
+            .unwrap()
+            .timestamp_millis() as f64;
+        let out = run_log_housekeeping_once(&root, ref_ms);
+        assert!(out.get("error").is_none());
+        assert!(!expired.exists());
+        assert!(fresh.is_file());
+        assert!(audit.is_file());
+        let deleted = out["info"]["deleted"].as_array().unwrap();
+        assert!(deleted.iter().any(|v| v
+            .as_str()
+            .is_some_and(|s| s.starts_with("relay-2026-12-01.jsonl(12d,"))));
 
         let _ = fs::remove_dir_all(&root);
     }

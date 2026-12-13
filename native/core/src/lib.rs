@@ -129,6 +129,7 @@ pub mod quota_rejection;
 pub mod qwen_audio_installer;
 pub mod redaction;
 pub mod relay_model_catalog;
+pub mod relay_observability;
 pub mod release_history_routes;
 pub mod request_watch;
 pub mod responses_history;
