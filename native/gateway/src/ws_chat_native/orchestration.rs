@@ -194,7 +194,7 @@ fn resolve_provider_selection(
         .get(crate::app::run_config_presets::OFFICIAL_OVERRIDE_KEY)
         .filter(|value| value.is_object())
         .cloned();
-    let preset = if request.eq_ignore_ascii_case("smart")
+    let mut preset = if request.eq_ignore_ascii_case("smart")
         || request == run_config_presets::OFFICIAL_GLOBAL_SMART_ID
     {
         run_config_presets::official_preset_with_override(official_override.as_ref())
@@ -204,6 +204,17 @@ fn resolve_provider_selection(
             .find(|preset| preset["id"].as_str() == Some(request))
             .ok_or_else(|| "provider_selection_not_found".to_string())?
     };
+    // Explicit native rows bypass the managed provider inventory.
+    if let Some(rows) = preset["candidates"].as_array_mut() {
+        let logins = multicc_core::provider_catalog::LocalLogins::read(root)?;
+        if logins.agy_unavailable(home, None) {
+            rows.retain(|row| {
+                !row["providerId"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("agy-native:"))
+            });
+        }
+    }
     let providers = provider_catalog_for(root, home, cli);
     Ok(run_config_presets::build_selection_from_preset(
         &preset, &providers, cli,

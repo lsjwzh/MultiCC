@@ -2412,12 +2412,12 @@ impl Runtime {
                 );
                 if let Some(ref chosen) = picked {
                     self.record_smart_lock(
-                            &turn.session_id,
-                            &turn.cli,
-                            chosen,
-                            &smart_decision,
-                            turn.now_ms,
-                        );
+                        &turn.session_id,
+                        &turn.cli,
+                        chosen,
+                        &smart_decision,
+                        turn.now_ms,
+                    );
                 }
                 turn.routing = smart_decision;
                 (picked, skipped)

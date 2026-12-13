@@ -922,6 +922,7 @@ async fn resolve_failover_provider<'a>(
             while let Some((target_cli, _target_pid, target_model)) =
                 provider::next_cross_cli_candidate(
                     &app.data_root,
+                    &app.home_dir,
                     active_record,
                     attempted_provider_ids,
                     attempted_clis,

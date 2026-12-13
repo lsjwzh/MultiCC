@@ -751,7 +751,8 @@ class _AirTasksViewState extends State<AirTasksView>
           clientMsgId: '${attempt.createId}-roles',
         );
       }
-      if (cli == 'agy' && runtime.agyAccountId.isNotEmpty) {
+      if (runtime.agyAccountId.isNotEmpty &&
+          (cli == 'agy' || runtime.providerSelection?.candidates.any((row) => row.cli == 'agy') == true)) {
         final sessionId = created.startsWith('tsk_')
             ? 'task-${created.substring(4)}'
             : created;

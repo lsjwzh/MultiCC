@@ -142,6 +142,28 @@ test('catalog grouping, lookup and model options are deterministic', () => {
   assert.equal(catalog.formatUsageWindow({ inputTokens: 1200, outputTokens: 4 }), '入(含缓存):1.2K/出:4');
 });
 
+test('disabled machine logins are management-only and never hide numbered accounts', () => {
+  const terminal = { id: 'claude-official', appType: 'claude', authToken: 'secret' };
+  const independent = { id: 'claude-official-0123456789abcdef', appType: 'claude' };
+  const data = catalog.normalizeCatalog({
+    providers: [independent],
+    disabledLocalLogins: { claude: true, agy: true },
+    disabledProviders: [terminal, independent],
+    agyRequiresAccount: true,
+  });
+  assert.deepEqual(catalog.providersForCli(data, 'claude').map(p => p.id), [independent.id]);
+  assert.deepEqual(data.disabledProviders.map(p => p.id), [terminal.id]);
+  assert.equal(data.disabledProviders[0].authToken, undefined);
+  assert.equal(catalog.localLoginBlocked(data, 'claude-exp', ''), true);
+  assert.equal(catalog.localLoginBlocked(data, 'opencode', terminal.id), true);
+  assert.equal(catalog.localLoginBlocked(data, 'claude', independent.id), false);
+  assert.equal(catalog.localLoginBlocked(data, 'codex', ''), false);
+  assert.equal(catalog.localLoginBlocked(data, 'agy', 'agy-native:agy'), true);
+  assert.equal(catalog.localLoginBlocked(data, 'agy', '', '0123456789abcdef'), false);
+  assert.equal(catalog.localLoginBlocked({ ...data, agyRequiresAccount: false }, 'agy', ''), false);
+  assert.equal(catalog.localLoginBlocked(catalog.normalizeCatalog({}), 'claude', ''), false);
+});
+
 test('normalizeDefaults carries sanitized sub-agent defaults per family', () => {
   // 缺省整段 = 两个家族都没有默认；不是「undefined」，界面靠 null 说「随主线路」。
   assert.deepEqual(catalog.normalizeDefaults(undefined), { claude: null, codex: null, subagent: { claude: null, codex: null } });

@@ -174,6 +174,69 @@ fn read_selection(data_root: &Path) -> Result<Value, ()> {
         .map_err(|_| ())
 }
 
+/// These are machine login slots, never the numbered accounts (even if they
+/// happen to use the same email). Keep the switches alongside the active IDs.
+#[derive(Default)]
+pub struct LocalLogins {
+    pub claude_disabled: bool,
+    pub codex_disabled: bool,
+    pub agy_disabled: bool,
+}
+
+impl LocalLogins {
+    fn from_selection(selection: &Value) -> Self {
+        Self {
+            claude_disabled: selection["claudeLocalDisabled"] == true,
+            codex_disabled: selection["codexLocalDisabled"] == true,
+            agy_disabled: selection["agyLocalDisabled"] == true,
+        }
+    }
+
+    pub fn read(root: &Path) -> Result<Self, &'static str> {
+        read_selection(root)
+            .map(|selection| Self::from_selection(&selection))
+            .map_err(|_| "official provider selection unavailable")
+    }
+
+    pub fn set_disabled(root: &Path, cli: &str, id: &str, disabled: bool) -> Result<(), String> {
+        let key = match (cli, id) {
+            ("claude", "claude-official") => "claudeLocalDisabled",
+            ("codex", "codex-official") => "codexLocalDisabled",
+            ("agy", "agy-native:agy") => "agyLocalDisabled",
+            _ => return Err("invalid local login".into()),
+        };
+        crate::official_accounts::credential(
+            &root.join("official-provider-selection.json"),
+            "patchJson",
+            Some(json!({(key):disabled})),
+            false,
+            None,
+        )?;
+        Ok(())
+    }
+
+    pub fn terminal_disabled(&self, id: &str) -> bool {
+        match id {
+            "claude-official" => self.claude_disabled,
+            "codex-official" => self.codex_disabled,
+            _ => false,
+        }
+    }
+
+    /// agy shares one native line across isolated, remote and machine logins.
+    pub fn agy_unavailable(&self, home: &Path, account: Option<&str>) -> bool {
+        if !self.agy_disabled {
+            return false;
+        }
+        let id = account
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| crate::agy_accounts::active_id(home));
+        !id.is_some_and(|id| crate::agy_accounts::has_account(home, &id))
+    }
+}
+
 /// `officialCatalog.active(type)`.
 fn active(selection: &Value, kind: &str) -> Result<String, ()> {
     let selected = selection.get(kind);
@@ -251,7 +314,10 @@ fn list_official(
     let accounts = accounts_of(home, kind);
     let default = default_account(selection, kind, &accounts)?;
     let alias = official_id(kind);
-    let mut rows = vec![official_record(kind, &alias, None, Some(&default), stored)];
+    let mut rows = Vec::new();
+    if !LocalLogins::from_selection(selection).terminal_disabled(&alias) {
+        rows.push(official_record(kind, &alias, None, Some(&default), stored));
+    }
     for account in accounts.iter().filter(|a| a.logged_in) {
         let id = format!("{alias}-{}", account.id);
         rows.push(official_record(
@@ -482,6 +548,22 @@ pub fn normalize_default(
     kind: &str,
     id: &Value,
 ) -> Result<Value, &'static str> {
+    let normalized = normalize_id(root, home, kind, id)?;
+    // A missing account also normalizes to the terminal alias. Never silently
+    // switch to a different billed account when the alias has been disabled.
+    let alias = official_id(kind);
+    if normalized == alias && LocalLogins::read(root)?.terminal_disabled(&alias) {
+        return Ok(Value::Null);
+    }
+    Ok(normalized)
+}
+
+pub fn normalize_id(
+    root: &Path,
+    home: &Path,
+    kind: &str,
+    id: &Value,
+) -> Result<Value, &'static str> {
     let alias = official_id(kind);
     if !truthy(id) || id == "_default_" || id == &alias {
         return Ok(alias.into());
@@ -566,6 +648,50 @@ mod tests {
 
     fn record(id: Value, app_type: Value) -> Value {
         json!({"id": id, "appType": app_type, "settingsConfig": {"env": {"ANTHROPIC_BASE_URL": "https://relay"}}})
+    }
+
+    #[test]
+    fn local_login_switches_preserve_selection_and_numbered_accounts() {
+        let dir = temp("local-switches");
+        let home = dir.join("home");
+        let accounts = accounts_root(&home).join("claude");
+        std::fs::create_dir_all(&accounts).unwrap();
+        let id = "0123456789abcdef";
+        std::fs::write(
+            accounts.join(format!("{id}.json")),
+            r#"{"access_token":"live"}"#,
+        )
+        .unwrap();
+        crate::official_accounts::select(&dir, crate::official_accounts::Vendor::Claude, id)
+            .unwrap();
+        LocalLogins::set_disabled(&dir, "claude", "claude-official", true).unwrap();
+        LocalLogins::set_disabled(&dir, "agy", "agy-native:agy", true).unwrap();
+        assert!(LocalLogins::read(&dir)
+            .unwrap()
+            .agy_unavailable(&home, None));
+        let rows = list(&dir, &home, "").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["id"], format!("claude-official-{id}"));
+        assert_eq!(rows[1]["id"], "codex-official");
+        assert_eq!(read_selection(&dir).unwrap()["claude"], id);
+        for raw in [
+            Value::Null,
+            json!("_default_"),
+            json!("claude-official"),
+            json!("claude-official-aaaaaaaaaaaaaaaa"),
+        ] {
+            assert!(normalize_default(&dir, &home, "claude", &raw)
+                .unwrap()
+                .is_null());
+        }
+        assert!(LocalLogins::set_disabled(&dir, "codex", "claude-official", false).is_err());
+        LocalLogins::set_disabled(&dir, "claude", "claude-official", false).unwrap();
+        assert_eq!(
+            list(&dir, &home, "claude").unwrap()[0]["id"],
+            "claude-official"
+        );
+        assert!(LocalLogins::read(&dir).unwrap().agy_disabled);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

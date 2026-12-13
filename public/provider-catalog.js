@@ -903,6 +903,18 @@
     });
   }
 
+  // Agy resolves an explicit session account before the global account. Only
+  // an unbound line can reach the machine login when neither is configured.
+  function localLoginBlocked(catalog, cli, providerId, agyAccountId) {
+    if (!catalog) return false;
+    if (cli === 'agy' || String(providerId || '').startsWith('agy-native:')) {
+      return catalog.agyRequiresAccount === true && !agyAccountId;
+    }
+    const id = providerId || `${String(cli).replace(/-exp$/, '')}-official`;
+    const match = /^(claude|codex)-official$/.exec(id);
+    return !!match && catalog.disabledLocalLogins?.[match[1]] === true;
+  }
+
   function normalizeCatalog(value) {
     const source = value && typeof value === 'object' ? value : {};
     const providers = (Array.isArray(source.providers) ? source.providers : [])
@@ -921,6 +933,14 @@
       ccSwitchAvailable,
       ccSwitchStatus: normalizeCcSwitchStatus(source.ccSwitchStatus, ccSwitchAvailable),
       providers: Object.freeze(providers),
+      disabledProviders: Object.freeze((Array.isArray(source.disabledProviders) ? source.disabledProviders : [])
+        .map(normalizeProvider).filter(provider => provider && provider.id === `${provider.appType}-official`)),
+      disabledLocalLogins: Object.freeze({
+        claude: source.disabledLocalLogins?.claude === true,
+        codex: source.disabledLocalLogins?.codex === true,
+        agy: source.disabledLocalLogins?.agy === true,
+      }),
+      agyRequiresAccount: source.agyRequiresAccount === true,
       defaults: normalizeDefaults(source.defaults),
       stats: Object.freeze(stats),
       limitCacheStaleMs: source.limitCacheStaleMs == null ? null : number(source.limitCacheStaleMs),
@@ -1448,6 +1468,7 @@
     CLI_DEFAULT_KINDS,
     officialProviderKind,
     normalizeCatalog,
+    localLoginBlocked,
     normalizeDefaults,
     normalizeModelOptions,
     formatCompactTokens,

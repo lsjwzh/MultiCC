@@ -60,6 +60,8 @@ class _ProviderScreenState extends State<ProviderScreen> {
   );
 
   List<Map<String, dynamic>> _providers = [];
+  List<Map<String, dynamic>> _disabledProviders = [];
+  final _changingLogins = <String>{};
   Map<String, dynamic> _defaults = {'claude': null, 'codex': null};
   Map<String, dynamic> _ccSwitchStatus = const {};
   bool _ccSwitchAvailable = false;
@@ -98,6 +100,10 @@ class _ProviderScreenState extends State<ProviderScreen> {
         'reason': d['ccSwitchAvailable'] == true ? null : 'database-not-found',
       };
       setState(() {
+        _disabledProviders = (d['disabledProviders'] as List? ?? [])
+            .map((e) => (e as Map).cast<String, dynamic>())
+            .where(_isTerminalProvider)
+            .toList();
         _providers = (d['providers'] as List? ?? [])
             .map((e) => (e as Map).cast<String, dynamic>())
             .toList();
@@ -130,6 +136,26 @@ class _ProviderScreenState extends State<ProviderScreen> {
     if (done == null || !mounted) return;
     _snack(done);
     await _refresh();
+  }
+
+  Widget _loginToggle(String cli, bool disabled) {
+    return TextButton(
+      key: ValueKey('provider-local-login-$cli'),
+      onPressed: _changingLogins.contains(cli) ? null : () async {
+        setState(() => _changingLogins.add(cli));
+        try {
+          await _manage.setLocalLoginDisabled(cli, !disabled);
+          if (!mounted) return;
+          await _refresh();
+          if (mounted) _snack(t(disabled ? 'airProviderLoginEnabled' : 'airProviderLoginDisabled'));
+        } catch (error) {
+          if (mounted) _snack(error.toString());
+        } finally {
+          if (mounted) setState(() => _changingLogins.remove(cli));
+        }
+      },
+      child: Text(t(disabled ? 'airProviderEnableLogin' : 'airProviderDisableLogin')),
+    );
   }
 
   Future<void> _activateAgyAccount(String id) async {
@@ -815,7 +841,12 @@ class _ProviderScreenState extends State<ProviderScreen> {
                         _agyAccountsCard(_agySnapshot!),
                       ],
                       const SizedBox(height: 16),
-                      if (_providers.isEmpty)
+                      for (final p in _disabledProviders)
+                        ListTile(
+                          title: Text("${p['name']} · ${t('airProviderDisabled')}"),
+                          trailing: _loginToggle(p['appType'] as String, true),
+                        ),
+                      if (_providers.isEmpty && _disabledProviders.isEmpty)
                         const Padding(
                           padding: EdgeInsets.symmetric(vertical: 24),
                           child: Text('还没有 AI 线路。可以导入以前的线路，或点右下角「新建」。',
@@ -853,6 +884,9 @@ class _ProviderScreenState extends State<ProviderScreen> {
               padding: const EdgeInsets.only(bottom: 10),
               child: _ProviderCard(
                 p: p,
+                loginToggle: _isTerminalProvider(p)
+                    ? _loginToggle(p['appType'] as String, false)
+                    : null,
                 manage: _manage,
                 onEdit: () => _openEditor(provider: p),
                 onDelete: () => _delete(p),
@@ -1091,7 +1125,6 @@ class _ProviderScreenState extends State<ProviderScreen> {
   Widget _defaultRow(String cli, String label) {
     final list = _byType(cli);
     final cur = _defaults[cli] as String? ?? '$cli-official';
-    // Guard: the fixed terminal route is always present on current servers.
     final value = list.any((p) => p['id'] == cur)
         ? cur
         : (list.any((p) => p['id'] == '$cli-official') ? '$cli-official' : null);
@@ -1109,6 +1142,7 @@ class _ProviderScreenState extends State<ProviderScreen> {
             child: DropdownButtonHideUnderline(
               child: DropdownButton<String?>(
                 value: value,
+                hint: Text(list.isEmpty ? '没有可用线路' : t('airProviderSelectDefault')),
                 isExpanded: true,
                 dropdownColor: AppColors.panel2,
                 style: const TextStyle(color: AppColors.text, fontSize: 13.5),
@@ -1169,7 +1203,7 @@ class _ProviderScreenState extends State<ProviderScreen> {
                   ),
                 ),
               ),
-              if (activeId != null && activeId.isNotEmpty)
+              if (!snap.localDisabled && activeId != null && activeId.isNotEmpty)
                 TextButton(
                   key: const ValueKey('provider-agy-deactivate'),
                   onPressed: busy ? null : _deactivateAgyAccount,
@@ -1183,11 +1217,18 @@ class _ProviderScreenState extends State<ProviderScreen> {
           ),
           const SizedBox(height: 4),
           Text(
-            '当前默认：${snap.defaultOptionLabel}。每个任务也可在「运行配置」中单独指定本机或远程共享账号。',
+            snap.requiresAccount
+                ? '本机登录已禁用，请选择独立或远程共享账号。'
+                : '当前默认：${snap.defaultOptionLabel}。每个任务也可在「运行配置」中单独指定账号。',
             style: const TextStyle(color: AppColors.faint, fontSize: 12, height: 1.45),
           ),
           const SizedBox(height: 10),
-          // 顶部收敛为三个核心入口：登录/添加账号、分享给其他设备、导入分享码（自动识别 Remote MCP / Mutagen）。
+          Row(
+            children: [
+              Expanded(child: Text(snap.localDisabled ? '${t('airOfficialAcctAgyLocal')} · ${t('airProviderDisabled')}' : t('airOfficialAcctAgyLocal'))),
+              _loginToggle('agy', snap.localDisabled),
+            ],
+          ),
           Wrap(
             spacing: 8,
             runSpacing: 6,
@@ -1372,6 +1413,7 @@ class _ProviderCard extends StatefulWidget {
   final VoidCallback onEdit;
   final VoidCallback onDelete;
   final VoidCallback onReassign;
+  final Widget? loginToggle;
   final VoidCallback onShare;
   final VoidCallback onCopyImportCode;
   final VoidCallback onRefresh;
@@ -1381,6 +1423,7 @@ class _ProviderCard extends StatefulWidget {
     required this.onEdit,
     required this.onDelete,
     required this.onReassign,
+    this.loginToggle,
     required this.onShare,
     required this.onCopyImportCode,
     required this.onRefresh,
@@ -1653,6 +1696,7 @@ class _ProviderCardState extends State<_ProviderCard> {
                   icon: const Icon(Icons.edit_outlined, size: 17, color: AppColors.blue),
                   label: const Text('编辑', style: TextStyle(color: AppColors.blue, fontSize: 13)),
                 ),
+              if (widget.loginToggle != null) widget.loginToggle!,
               if (!terminal)
                 IconButton(
                   onPressed: widget.onDelete,

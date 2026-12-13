@@ -8,6 +8,7 @@ use axum::{
     Router,
 };
 use futures_util::stream;
+use multicc_core::provider_catalog::LocalLogins;
 use multicc_core::{
     auth_runtime,
     auth_security::timing_safe_equal_text,
@@ -150,7 +151,7 @@ impl Provider {
         }
         let root = &app.data_root;
         let home = &app.home_dir;
-        let Some(sel) = selection(record)? else {
+        let Some(mut sel) = selection(record)? else {
             if !attempted.is_empty() {
                 return Err("AUTO_PROVIDER_POOL_EXHAUSTED".into());
             }
@@ -160,6 +161,10 @@ impl Provider {
             }
             return Ok(loaded);
         };
+        // Saved selections (including sticky smart routes) can predate the switch.
+        // Disable in place so candidate indices still match the original selection.
+        let logins = local_logins(root).await?;
+        filter_terminal_candidates(&mut sel, &logins)?;
         refresh_expired_claude_candidates(app, &sel, attempted).await;
         let mut record_json = js::to_serde(record);
         let external_verdict = if attempted.is_empty() {
@@ -360,6 +365,10 @@ impl Provider {
         let is_attempted = |id: &str| attempted.iter().any(|seen| seen == id);
         let record_model =
             super::optional_text(record, "model").filter(|model| !model.trim().is_empty());
+        let logins = LocalLogins::read(root)?;
+        if lane == "agy" && agy_unavailable(&logins, home, record) {
+            return Err("本机 agy 登录已禁用，请选择其他账号".into());
+        }
         let record_json = js::to_serde(record);
         let selection = record_json
             .get("providerSelection")
@@ -368,6 +377,9 @@ impl Provider {
             .filter(|id| !id.is_empty() && id != "_default_");
         if selection.is_none() {
             if let Some(id) = fixed {
+                if logins.terminal_disabled(&id) {
+                    return Err("同终端登录已禁用，请选择其他 Provider".into());
+                }
                 if is_attempted(&id) {
                     return Err("AUTO_PROVIDER_POOL_EXHAUSTED".into());
                 }
@@ -432,6 +444,10 @@ impl Provider {
                 return Err("AUTO_PROVIDER_POOL_EXHAUSTED".into());
             }
             return Ok(None);
+        }
+        lane_candidates.retain(|(_, _, id, _)| !logins.terminal_disabled(id));
+        if lane_candidates.is_empty() {
+            return Err("AUTO_PROVIDER_POOL_EXHAUSTED".into());
         }
         lane_candidates.sort_by(|a, b| {
             a.0.partial_cmp(&b.0)
@@ -608,8 +624,13 @@ impl Provider {
     }
 
     pub async fn load_fixed(root: &Path, home: &Path, record: &V) -> Result<Option<Self>, String> {
-        let Some(id) = super::optional_text(record, "provider").filter(|id| id != "_default_")
-        else {
+        let id = super::optional_text(record, "provider").filter(|id| id != "_default_");
+        if id.as_deref().is_none_or(|id| id == "claude-official")
+            && local_logins(root).await?.claude_disabled
+        {
+            return Err("同 Claude 终端登录已禁用，请选择其他 Provider".into());
+        }
+        let Some(id) = id else {
             return Ok(None);
         };
         let root = root.to_owned();
@@ -836,7 +857,9 @@ impl Provider {
         record: &V,
         attempted: &[String],
     ) -> Result<Option<Self>, String> {
-        let fixed_id = super::optional_text(record, "provider").filter(|id| id != "_default_");
+        let logins = local_logins(root).await?;
+        let fixed_id = super::optional_text(record, "provider")
+            .filter(|id| id != "_default_" && !logins.terminal_disabled(id));
         let auto_candidates: Vec<(String, Option<String>)> = record
             .get("providerSelection")
             .filter(|raw| js::truthy(raw))
@@ -853,11 +876,14 @@ impl Provider {
             })
             .filter_map(|row| {
                 let id = row["providerId"].as_str()?.trim();
-                (!id.is_empty())
+                (!id.is_empty() && !logins.terminal_disabled(id))
                     .then(|| (id.to_owned(), row["model"].as_str().map(ToOwned::to_owned)))
             })
             .collect();
         if fixed_id.is_none() && auto_candidates.is_empty() {
+            if logins.codex_disabled {
+                return Err("同 Codex 终端登录已禁用，请选择其他 Provider".into());
+            }
             if !attempted.is_empty() {
                 return Err("AUTO_PROVIDER_POOL_EXHAUSTED".into());
             }
@@ -1410,12 +1436,45 @@ struct PoolCandidate {
     model: Option<String>,
 }
 
-fn enabled_auto_candidates(record: &V, default_lane: &str) -> Option<(Value, Vec<PoolCandidate>)> {
+async fn local_logins(root: &Path) -> Result<LocalLogins, String> {
+    let root = root.to_owned();
+    super::shell::blocking(move || LocalLogins::read(&root).map_err(str::to_owned)).await
+}
+
+fn filter_terminal_candidates(selection: &mut Value, logins: &LocalLogins) -> Result<(), String> {
+    let rows = selection["candidates"]
+        .as_array_mut()
+        .ok_or("INVALID_AUTO_PROVIDER_CONFIG")?;
+    for row in rows.iter_mut() {
+        if logins.terminal_disabled(row["providerId"].as_str().unwrap_or_default()) {
+            row["enabled"] = json!(false);
+        }
+    }
+    if !rows.iter().any(|row| row["enabled"] != false) {
+        return Err("AUTO_PROVIDER_POOL_EXHAUSTED".into());
+    }
+    Ok(())
+}
+
+fn agy_unavailable(logins: &LocalLogins, home: &Path, record: &V) -> bool {
+    let account = record
+        .get("cliAccounts")
+        .and_then(|accounts| super::optional_text(accounts, "agy"));
+    logins.agy_unavailable(home, account.as_deref())
+}
+
+fn enabled_auto_candidates(
+    root: &Path,
+    home: &Path,
+    record: &V,
+    default_lane: &str,
+) -> Option<(Value, Vec<PoolCandidate>)> {
     let raw = js::to_serde(record.get("providerSelection")?);
     if raw.get("mode").and_then(Value::as_str) != Some("auto") {
         return None;
     }
     let rows = raw.get("candidates")?.as_array()?;
+    let logins = LocalLogins::read(root).ok()?;
     let mut out: Vec<PoolCandidate> = rows
         .iter()
         .enumerate()
@@ -1432,6 +1491,11 @@ fn enabled_auto_candidates(record: &V, default_lane: &str) -> Option<(Value, Vec
                 .filter(|s| !s.is_empty())
                 .unwrap_or(default_lane);
             let lane = multicc_core::cli_capability::name_of(lane_raw);
+            if logins.terminal_disabled(id)
+                || (lane == "agy" && agy_unavailable(&logins, home, record))
+            {
+                return None;
+            }
             let priority = row
                 .get("priority")
                 .and_then(Value::as_f64)
@@ -1465,12 +1529,13 @@ fn enabled_auto_candidates(record: &V, default_lane: &str) -> Option<(Value, Vec
 /// exhausted and `providerSelection.cliSwitch` is enabled.
 pub(super) fn next_cross_cli_candidate(
     root: &Path,
+    home: &Path,
     record: &V,
     attempted_providers: &[String],
     attempted_clis: &[String],
 ) -> Option<(String, String, Option<String>)> {
     let current_lane = multicc_core::cli_capability::name_of(&super::store::cli(record));
-    let (selection, candidates) = enabled_auto_candidates(record, &current_lane)?;
+    let (selection, candidates) = enabled_auto_candidates(root, home, record, &current_lane)?;
     if !cli_switch_enabled(&selection) {
         return None;
     }
@@ -1524,9 +1589,9 @@ pub(super) fn next_cross_cli_candidate(
 /// exhausted or cooling down while `cliSwitch` is enabled and another CLI has
 /// a healthy candidate, return that target CLI so `prepare_turn` can hand off
 /// cleanly before launching a doomed attempt.
-pub(super) fn should_preempt_cross_cli(root: &Path, record: &V) -> Option<String> {
+pub(super) fn should_preempt_cross_cli(root: &Path, home: &Path, record: &V) -> Option<String> {
     let current_lane = multicc_core::cli_capability::name_of(&super::store::cli(record));
-    let (selection, candidates) = enabled_auto_candidates(record, &current_lane)?;
+    let (selection, candidates) = enabled_auto_candidates(root, home, record, &current_lane)?;
     if !cli_switch_enabled(&selection) {
         return None;
     }
@@ -3948,6 +4013,7 @@ mod tests {
         // ...and cross-CLI selector picks claude-backup.
         let cross = next_cross_cli_candidate(
             &dir,
+            &dir,
             &record,
             &[
                 "opencode-native:opencode-go".to_string(),
@@ -3979,6 +4045,7 @@ mod tests {
         }));
         assert!(next_cross_cli_candidate(
             &dir,
+            &dir,
             &no_switch,
             &["opencode-native:opencode-go".to_string()],
             &["opencode".to_string()],
@@ -3986,7 +4053,7 @@ mod tests {
         .is_none());
 
         // Turn-start preemption stays on OpenCode while at least one OpenCode line is healthy...
-        assert!(should_preempt_cross_cli(&dir, &record).is_none());
+        assert!(should_preempt_cross_cli(&dir, &dir, &record).is_none());
 
         // ...and preempts to Claude once all OpenCode candidates are in route_health cooldown.
         let now = auth_runtime::now_ms();
@@ -4008,11 +4075,70 @@ mod tests {
             );
         }
         assert_eq!(
-            should_preempt_cross_cli(&dir, &record).as_deref(),
+            should_preempt_cross_cli(&dir, &dir, &record).as_deref(),
             Some("claude")
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn disabled_local_logins_skip_saved_routes_and_keep_agy_pins() {
+        let dir = std::env::temp_dir().join(random_id::prefixed_id("disabled-logins").unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        for (vendor, id) in [
+            ("claude", "claude-official"),
+            ("codex", "codex-official"),
+            ("agy", "agy-native:agy"),
+        ] {
+            LocalLogins::set_disabled(&dir, vendor, id, true).unwrap();
+        }
+        let mut raw = json!({"cli":"codex","provider":"codex-official","providerSelection":{
+        "mode":"auto","cliSwitch":"failover","candidates":[
+            {"cli":"codex","providerId":"codex-official"},
+            {"cli":"agy","providerId":"agy-native:agy"},
+            {"cli":"claude","providerId":"claude-official"},
+            {"cli":"claude","providerId":"other"}
+        ]}});
+        let record = js::from_serde(&raw);
+        let mut selected = selection(&record).unwrap().unwrap();
+        let logins = LocalLogins::read(&dir).unwrap();
+        filter_terminal_candidates(&mut selected, &logins).unwrap();
+        assert_eq!(selected["candidates"][0]["enabled"], false);
+        assert_eq!(selected["candidates"][1]["enabled"], true);
+        selected["candidates"].as_array_mut().unwrap().truncate(1);
+        assert!(filter_terminal_candidates(&mut selected, &logins).is_err());
+        assert!(Provider::load_codex(&dir, &dir, &record).await.is_err());
+        assert_eq!(
+            should_preempt_cross_cli(&dir, &dir, &record).as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            next_cross_cli_candidate(&dir, &dir, &record, &[], &[])
+                .unwrap()
+                .1,
+            "other"
+        );
+        let empty = js::from_serde(&json!({"cli":"claude"}));
+        assert!(Provider::load_fixed(&dir, &dir, &empty).await.is_err());
+        raw["cli"] = json!("agy");
+        let unpinned = js::from_serde(&raw);
+        assert!(Provider::load_vendor(&dir, &dir, &unpinned).await.is_err());
+        let id = "0123456789abcdef";
+        use multicc_core::agy_accounts;
+        std::fs::create_dir_all(agy_accounts::account_home(&dir, id).unwrap()).unwrap();
+        std::fs::write(agy_accounts::meta_file(&dir, id).unwrap(), "{}").unwrap();
+        raw["cliAccounts"] = json!({"agy":id});
+        assert!(Provider::load_vendor(&dir, &dir, &js::from_serde(&raw))
+            .await
+            .unwrap()
+            .is_some());
+        agy_accounts::set_active(&dir, Some(id)).unwrap();
+        assert!(Provider::load_vendor(&dir, &dir, &unpinned)
+            .await
+            .unwrap()
+            .is_some());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

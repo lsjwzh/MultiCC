@@ -266,7 +266,13 @@ fn share_id_in(path: &str) -> Option<String> {
     None
 }
 
-async fn state_with_mutagen(home: &Path) -> Value {
+async fn state_with_mutagen(app: &App, home: &Path) -> Value {
+    let mut local = store::local_status(home);
+    if multicc_core::provider_catalog::LocalLogins::read(&app.data_root)
+        .is_ok_and(|logins| logins.agy_disabled)
+    {
+        local["disabled"] = json!(true);
+    }
     let mut accounts = store::list_accounts(home);
     for acct in &mut accounts {
         if acct.get("kind").and_then(Value::as_str) == Some(store::KIND_REMOTE) {
@@ -281,7 +287,7 @@ async fn state_with_mutagen(home: &Path) -> Value {
     json!({
         "accounts": accounts,
         "active": store::active_id(home).map_or(Value::Null, |id| json!(id)),
-        "local": store::local_status(home),
+        "local": local,
         "isolationMode": store::isolation_mode(),
         "mutagen": crate::agy_remote_bridge::mutagen_status_for(Some(home)).await,
         "cli": super::agy_catalog::local_cli_status(),
@@ -407,7 +413,7 @@ pub async fn handle(app: &App, ctx: &RequestCtx, route: Route, body: &Value) -> 
             express::json(
                 ctx,
                 200,
-                &state_with_mutagen(&home).await,
+                &state_with_mutagen(app, &home).await,
                 &[("Cache-Control", "no-store")],
             )
         }
@@ -420,7 +426,7 @@ pub async fn handle(app: &App, ctx: &RequestCtx, route: Route, body: &Value) -> 
         Route::MutagenInstallPost => {
             match crate::agy_remote_bridge::install_managed_mutagen().await {
                 Ok(mutagen) => {
-                    let mut out = state_with_mutagen(&home).await;
+                    let mut out = state_with_mutagen(app, &home).await;
                     if let Some(obj) = out.as_object_mut() {
                         obj.insert("mutagen".to_string(), mutagen);
                     }
@@ -440,7 +446,7 @@ pub async fn handle(app: &App, ctx: &RequestCtx, route: Route, body: &Value) -> 
             match result {
                 Ok(created) => {
                     invalidate_spawn_caches().await;
-                    let mut out = state_with_mutagen(&home).await;
+                    let mut out = state_with_mutagen(app, &home).await;
                     if let Some(obj) = out.as_object_mut() {
                         obj.insert("created".to_string(), created);
                     }
@@ -456,7 +462,7 @@ pub async fn handle(app: &App, ctx: &RequestCtx, route: Route, body: &Value) -> 
             match store::create_remote_account(&home, &label(), raw_remote) {
                 Ok(created) => {
                     invalidate_spawn_caches().await;
-                    let mut out = state_with_mutagen(&home).await;
+                    let mut out = state_with_mutagen(app, &home).await;
                     if let Some(obj) = out.as_object_mut() {
                         obj.insert("created".to_string(), created);
                     }
@@ -489,7 +495,7 @@ pub async fn handle(app: &App, ctx: &RequestCtx, route: Route, body: &Value) -> 
             express::json(
                 ctx,
                 200,
-                &state_with_mutagen(&home).await,
+                &state_with_mutagen(app, &home).await,
                 &[("Cache-Control", "no-store")],
             )
         }
@@ -724,7 +730,7 @@ pub async fn handle(app: &App, ctx: &RequestCtx, route: Route, body: &Value) -> 
             Ok(created) => {
                 invalidate_spawn_caches().await;
                 // 与 create / create_remote 保持一致，回传 `created`，前端「导入并分享」要靠它拿到新账号 id。
-                let mut out = state_with_mutagen(&home).await;
+                let mut out = state_with_mutagen(app, &home).await;
                 if let Some(obj) = out.as_object_mut() {
                     obj.insert("created".to_string(), created);
                 }
@@ -743,12 +749,21 @@ pub async fn handle(app: &App, ctx: &RequestCtx, route: Route, body: &Value) -> 
                     express::json(
                         ctx,
                         200,
-                        &state_with_mutagen(&home).await,
+                        &state_with_mutagen(app, &home).await,
                         &[("Cache-Control", "no-store")],
                     )
                 }
                 Err(error) => failure(400, error),
             }
+        }
+        Route::DeactivatePost
+            if multicc_core::provider_catalog::LocalLogins::read(&app.data_root)
+                .is_ok_and(|logins| logins.agy_disabled) =>
+        {
+            failure(
+                409,
+                "本机 agy 登录已禁用，请先在 Provider 管理中启用".into(),
+            )
         }
         Route::DeactivatePost => match store::set_active(&home, None) {
             Ok(()) => {
@@ -757,7 +772,7 @@ pub async fn handle(app: &App, ctx: &RequestCtx, route: Route, body: &Value) -> 
                 express::json(
                     ctx,
                     200,
-                    &state_with_mutagen(&home).await,
+                    &state_with_mutagen(app, &home).await,
                     &[("Cache-Control", "no-store")],
                 )
             }
@@ -820,7 +835,7 @@ pub async fn handle(app: &App, ctx: &RequestCtx, route: Route, body: &Value) -> 
                     express::json(
                         ctx,
                         200,
-                        &state_with_mutagen(&home).await,
+                        &state_with_mutagen(app, &home).await,
                         &[("Cache-Control", "no-store")],
                     )
                 }

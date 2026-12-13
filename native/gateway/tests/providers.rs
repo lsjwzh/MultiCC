@@ -119,6 +119,109 @@ impl Drop for Gateway {
 }
 
 #[tokio::test]
+async fn local_login_switches_gate_picker_defaults_and_agy_without_deleting_accounts() {
+    let gateway = Gateway::start(|_, data| {
+        fs::write(
+            data.join("provider-defaults.json"),
+            r#"{"codex":"codex-official"}"#,
+        )
+        .unwrap();
+    })
+    .await;
+    for (path, body) in [
+        (
+            "/api/providers/claude/claude-official-0123456789abcdef",
+            json!({"disabled":true}),
+        ),
+        (
+            "/api/providers/codex/claude-official",
+            json!({"disabled":true}),
+        ),
+        (
+            "/api/providers/claude/claude-official",
+            json!({"disabled":"true"}),
+        ),
+        (
+            "/api/providers/claude/claude-official",
+            json!({"disabled":true,"name":"oops"}),
+        ),
+    ] {
+        assert_eq!(
+            gateway.send_json(Method::PATCH, path, &body).await.status(),
+            400
+        );
+    }
+    let terminal = "/api/providers/codex/codex-official";
+    let agy = "/api/providers/agy/agy-native%3Aagy";
+    for disabled in [true, false] {
+        for path in [terminal, agy] {
+            let response = gateway
+                .send_json(Method::PATCH, path, &json!({"disabled":disabled}))
+                .await;
+            assert_eq!(
+                response.status(),
+                200,
+                "{path}: {}",
+                response.text().await.unwrap()
+            );
+        }
+        for path in ["/api/providers", "/api/providers?cli=codex"] {
+            let catalog: Value = gateway.send(Method::GET, path).await.json().await.unwrap();
+            assert_eq!(
+                catalog["providers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["id"] == "codex-official"),
+                !disabled,
+                "{catalog}"
+            );
+            assert_eq!(catalog["defaults"]["codex"].is_null(), disabled);
+            assert_eq!(catalog["agyRequiresAccount"] == true, disabled);
+            if path == "/api/providers" && disabled {
+                assert_eq!(catalog["disabledProviders"][0]["id"], "codex-official");
+                assert_eq!(catalog["defaults"]["claude"], "claude-official");
+            }
+        }
+        let saved: Value = gateway
+            .send(Method::GET, "/api/provider-defaults")
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(saved["codex"].is_null(), disabled);
+        let defaults = gateway
+            .send_json(
+                Method::PUT,
+                "/api/provider-defaults",
+                &json!({"codex":"codex-official"}),
+            )
+            .await;
+        assert_eq!(defaults.status(), if disabled { 400 } else { 200 });
+        let accounts: Value = gateway
+            .send(Method::GET, "/api/agy/accounts")
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            accounts["local"]["disabled"] == true,
+            disabled,
+            "{accounts}"
+        );
+        if disabled {
+            assert_eq!(
+                gateway
+                    .send_json(Method::POST, "/api/agy/accounts/deactivate", &json!({}))
+                    .await
+                    .status(),
+                409
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn providers_crud_v1_stats_defaults_and_relay_shares() {
     let gateway = Gateway::start(|_, _| {}).await;
 

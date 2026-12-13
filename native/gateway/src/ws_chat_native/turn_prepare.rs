@@ -189,7 +189,7 @@ pub(super) async fn prepare_turn(
         validate_pending_question_answer(answer, &snapshot.pending, &snapshot.category)?;
     }
     if let Some(target_cli) =
-        provider::should_preempt_cross_cli(&app.data_root, &state.stored.record)
+        provider::should_preempt_cross_cli(&app.data_root, &app.home_dir, &state.stored.record)
     {
         if let Ok(Some(updated)) =
             apply_auto_cross_cli_switch_record(app, id, &target_cli, None).await

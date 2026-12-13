@@ -639,6 +639,24 @@
     return host;
   }
 
+  function localLoginButton(cli, disabled) {
+    const control = button(t(disabled ? 'airProviderEnableLogin' : 'airProviderDisableLogin'), async () => {
+      control.disabled = true;
+      const id = cli === 'agy' ? 'agy-native:agy' : `${cli}-official`;
+      try {
+        await context.api(`/api/providers/${cli}/${encodeURIComponent(id)}`, { disabled: !disabled }, 'PATCH');
+        if (cli === 'agy') await loadAgyAccounts();
+        else await load();
+        context.notice(t(disabled ? 'airProviderLoginEnabled' : 'airProviderLoginDisabled'));
+      } catch (error) {
+        context.notice(error.message);
+      } finally { control.disabled = false; }
+    }, disabled ? 'primary' : '');
+    control.title = t('airProviderLoginToggleHint');
+    control.dataset.localLogin = cli;
+    return control;
+  }
+
   function renderProviderCard(provider) {
     const terminal = provider.id === `${provider.appType}-official` && !provider.officialAccountId;
     const account = !!provider.officialAccountId;
@@ -651,6 +669,8 @@
     title.append(copy);
     const tags = make('div', null, 'air-provider-tags');
     if (data.defaults[provider.appType] === provider.id) tags.append(make('span', t('airProviderGlobalDefault'), 'default'));
+    const disabled = terminal && data.disabledLocalLogins[provider.appType];
+    if (disabled) tags.append(make('span', t('airProviderDisabled')));
     if (terminal) tags.append(make('span', t('airProviderTerminalTag')));
     else if (account) tags.append(make('span', t('airProviderAccountTag')));
     if (provider.hasToken) tags.append(make('span', t('airProviderKeyConfigured')));
@@ -712,6 +732,12 @@
       : null;
     if (trendBlock) card.append(trendBlock);
     const actions = make('div', null, 'air-provider-card-actions');
+    if (terminal) actions.append(localLoginButton(provider.appType, disabled));
+    if (disabled) {
+      actions.append(button(t('airProviderReassignAction'), () => openReassign(provider)));
+      card.append(actions);
+      return card;
+    }
     if (account || terminal) {
       const subscription = make('div', null, 'air-provider-subscription');
       card.append(subscription, renderResetCards(provider));
@@ -828,11 +854,19 @@
       const label = make('label');
       label.append(make('span', t('airProviderDefaultRoute', { cli: cliName(cli) })));
       const select = make('select'); select.dataset.cli = cli;
-      for (const provider of data.providers.filter(item => item.appType === cli)) {
+      const available = data.providers.filter(item => item.appType === cli);
+      if (data.disabledLocalLogins[cli] && !data.defaults[cli]) {
+        const placeholder = make('option', t(available.length ? 'airProviderSelectDefault' : 'runConfigNoLines'));
+        placeholder.value = '';
+        placeholder.disabled = true;
+        select.append(placeholder);
+      }
+      select.disabled = !available.length;
+      for (const provider of available) {
         const option = make('option', `${displayName(provider)} · ${protocolName(provider.apiFormat)}${provider.model ? ` · ${provider.model}` : ''}`);
         option.value = provider.id; select.append(option);
       }
-      select.value = data.defaults[cli] || `${cli}-official`;
+      select.value = data.defaults[cli] || (data.disabledLocalLogins[cli] ? '' : `${cli}-official`);
       label.append(select); panel.append(label);
     }
     panel.append(button(t('airProviderSaveDefaults'), saveDefaults, 'primary'));
@@ -860,7 +894,8 @@
     });
     syncProtocolVisibility();
     if (activeProtocol === 'agy') return;
-    const rows = activeProtocol === 'all' ? data.providers : data.providers.filter(item => item.apiFormat === activeProtocol);
+    const cards = [...data.providers, ...data.disabledProviders];
+    const rows = activeProtocol === 'all' ? cards : cards.filter(item => item.apiFormat === activeProtocol);
     grid.replaceChildren(...rows.map(renderProviderCard));
     if (!rows.length) grid.append(make('p', t('airProviderEmptyProtocol'), 'admin-empty'));
   }
@@ -874,12 +909,13 @@
 
   async function saveDefaults() {
     const body = {};
-    document.querySelectorAll('#air-provider-defaults select').forEach(select => { body[select.dataset.cli] = select.value; });
+    document.querySelectorAll('#air-provider-defaults select').forEach(select => {
+      if (select.value) body[select.dataset.cli] = select.value;
+    });
     try {
-      const result = await context.api('/api/provider-defaults', body, 'PUT');
-      data = Object.freeze({ ...data, defaults: catalogApi.normalizeDefaults(result.defaults) });
+      await context.api('/api/provider-defaults', body, 'PUT');
+      await load();
       context.notice(t('airProviderDefaultsSaved'));
-      renderDefaults(); renderCards();
     } catch (error) { context.notice(error.message); }
   }
 
@@ -1452,7 +1488,7 @@
       rows.push(buildAgyCliMissingBanner());
     }
     const local = agyState.local || { loggedIn: false };
-    const localInUse = !agyState.active;
+    const localInUse = !agyState.active && !local.disabled;
     const localRow = make('div');
     localRow.dataset.agyAccount = 'local';
     localRow.style.cssText = 'border:1px dashed var(--line, #d8e5f2);border-radius:10px;padding:10px 12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap';
@@ -1460,10 +1496,12 @@
     localRow.append(make('span', local.loggedIn
       ? (local.email ? `${t('airOfficialAcctSignedIn')} · ${local.email}` : t('airOfficialAcctSignedIn'))
       : `${t('airOfficialAcctSignedOut')} · ${t('airOfficialAcctAgyNoLocal')}`));
-    if (localInUse) localRow.append(make('span', t('airOfficialAcctAgyLocalActive'), 'default'));
+    if (local.disabled) localRow.append(make('span', t('airProviderDisabled')));
+    else if (localInUse) localRow.append(make('span', t('airOfficialAcctAgyLocalActive'), 'default'));
     const localOps = make('div', null, 'air-provider-card-actions');
     localOps.style.marginLeft = 'auto';
-    if (!localInUse) localOps.append(button(t('airOfficialAcctAgyUseLocal'), () => void deactivateAgyAccount()));
+    localOps.append(localLoginButton('agy', local.disabled === true));
+    if (!localInUse && !local.disabled) localOps.append(button(t('airOfficialAcctAgyUseLocal'), () => void deactivateAgyAccount()));
     if (localOps.childElementCount) localRow.append(localOps);
     rows.push(localRow);
     if (!agyState.accounts.length) {

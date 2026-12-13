@@ -774,6 +774,9 @@
     const configuredRouting = config.providerSelection?.routing;
     let loading = false;
     let epoch = 0;
+    let loginPolicy;
+    const loginBlocked = (cli, id) => catalogApi.localLoginBlocked(loginPolicy, cli, id, accounts.draftPicks()?.agy);
+    const vendorNativeProvidersFor = cli => cli === 'agy' && loginBlocked(cli) ? [] : aiApi.vendorNativeProvidersFor?.(cli) || [];
     const catalogLoader = controls.createCatalogLoader({
       request: cli => request(`/api/providers?cli=${encodeURIComponent(cli)}`, undefined, 'GET'),
       normalize: catalogApi.normalizeCatalog, onLoaded: absorbCatalogDefaults,
@@ -901,8 +904,7 @@
         return found ? found.label.replace(/^OpenCode 原生 · /, '') : id;
       }
       if (cli) {
-        const list = aiApi.vendorNativeProvidersFor ? aiApi.vendorNativeProvidersFor(cli) : [];
-        const found = list.find(item => item.value === value);
+        const found = vendorNativeProvidersFor(cli).find(item => item.value === value);
         return found ? found.label : (cliName(cli) || cli);
       }
       return id;
@@ -914,11 +916,7 @@
       if (cli === 'opencode') {
         return aiApi.openCodeNativeLineAvailable(value);
       }
-      if (cli) {
-        const list = aiApi.vendorNativeProvidersFor ? aiApi.vendorNativeProvidersFor(cli) : [];
-        return list.some(item => item.value === value);
-      }
-      return false;
+      return !!cli && vendorNativeProvidersFor(cli).some(item => item.value === value);
     }
 
     // OpenCode 原生线路 id 会在配置改写时变（手写的 `opencodego` ↔ 内置
@@ -1364,7 +1362,7 @@
       const items = [];
       const list = providersOf(currentCli);
       const official = officialFor(currentCli);
-      if (providerless(currentCli) || !official) {
+      if ((providerless(currentCli) || !official) && !loginBlocked(currentCli, '')) {
         const label = providerless(currentCli)
           ? tt('runConfigNativeOwnAccount', '{name} 自己的账号', { name: cliLabel(currentCli) })
           : tt('runConfigNativeDefault', '默认登录 / 官方账号');
@@ -1376,8 +1374,7 @@
         }
       }
       if (VENDOR_NATIVE_SET.has(currentCli)) {
-        const nativeItems = aiApi.vendorNativeProvidersFor ? aiApi.vendorNativeProvidersFor(currentCli) : [];
-        for (const nativeItem of nativeItems) items.push({ value: nativeItem.value, label: nativeItem.label });
+        for (const { value, label } of vendorNativeProvidersFor(currentCli)) items.push({ value, label });
       }
       for (const provider of list) items.push({ value: provider.id, label: providerName(provider) });
       return items;
@@ -1522,7 +1519,7 @@
         availableClis: availableClis(),
         nativePickerItems,
         vendorNativeSet: VENDOR_NATIVE_SET,
-        vendorNativeProvidersFor: aiApi.vendorNativeProvidersFor,
+        vendorNativeProvidersFor,
         providersOf,
         cliChoiceLabel,
       });
@@ -1566,6 +1563,8 @@
     // 一条家族默认 = 服务端的 {providerId, model}。目录里带回来的默认是「当前值」，
     // 同步成功后响应里的那一份更新 —— 两者都收进 subDefaults，界面只读这里。
     function absorbCatalogDefaults(catalog) {
+      loginPolicy = catalog;
+      rows = rows.filter(row => !loginBlocked(row.cli, row.providerId));
       if (subDefaultsSynced) return;
       const defaults = catalog && catalog.defaults;
       const routes = defaults && defaults.subagent;
@@ -2294,8 +2293,8 @@
       return Promise.all(wanted.map(cli => {
         if (cli === 'opencode') return { cli, native: true, error: false, items: nativePickerItems() };
         const native = VENDOR_NATIVE_SET.has(cli);
-        const natives = native && aiApi.vendorNativeProvidersFor
-          ? aiApi.vendorNativeProvidersFor(cli).map(item => ({ providerId: item.value, cli, model: '', label: item.label })) : [];
+        const natives = native
+          ? vendorNativeProvidersFor(cli).map(item => ({ providerId: item.value, cli, model: '', label: item.label })) : [];
         if (VENDOR_ONLY_CLIS.has(cli)) return { cli, native, error: false, items: natives };
         // dsh/grok 同时提供托管和原生线路；任一目录失败只影响其自身分组。
         return loadCatalog(cli).then(catalog => ({
@@ -2548,6 +2547,9 @@
       // 上一次提交已经把任务/草稿保存好了，只剩同步失败：这一次只重试同步。
       if (savedPending) { await finishSubagentSync(); return; }
       if (mode === MODE_FIXED) {
+        if (loginBlocked(currentCli, providerValue)) {
+          throw new Error(tt('airProviderLoginUnavailable', '本机登录已禁用，请选择其他账号或线路。'));
+        }
         const patch = buildFixedPatch({ cli: currentCli, providerId: providerValue,
           model: currentModelValue(), effort: effortValue });
         if (!patch.ok) throw new Error(patch.error);
@@ -2594,10 +2596,12 @@
         persistOfficialOverride();
       }
       const primary = selection.candidates[0];
+      const agy = selection.candidates.some(row => row.cli === 'agy') && accounts.draftPicks()?.agy;
+      const binding = agy ? { cliAccounts: { agy } } : {};
       // 子任务的高级设置和固定一条共用：留空 = 跟随主线路（resolveSubagent 会给 null）。
       const subagent = collectSubagent();
       if (draft) {
-        await onSaved({ cli: primary.cli, provider: primary.providerId, providerSelection: selection,
+        await onSaved({ ...binding, cli: primary.cli, provider: primary.providerId, providerSelection: selection,
           model: primary.model || null, effort: null, ...preferences.fields(false), subagent,
           ...(subagentFollowsGlobal(subagent) ? { subagentInherited: true } : {}) });
         await finishSubagentSync();
@@ -2609,7 +2613,7 @@
       if (canonicalChoiceCli(primary.cli) !== canonicalChoiceCli(config.cli)) {
         await request(`${base}/switch-cli`, { cli: primary.cli });
       }
-      await request(base, { provider: primary.providerId, providerSelection: selection, model: primary.model || null, ...preferences.fields(false), subagent,
+      await request(base, { ...binding, provider: primary.providerId, providerSelection: selection, model: primary.model || null, ...preferences.fields(false), subagent,
         ...(subagentFollowsGlobal(subagent) ? { subagentInherited: true } : {}) }, 'PATCH');
       await onSaved();
       await finishSubagentSync();

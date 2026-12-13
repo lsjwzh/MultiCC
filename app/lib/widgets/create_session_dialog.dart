@@ -120,6 +120,10 @@ class CreateSessionDialogState extends State<CreateSessionDialog> {
   /// 池子正在路上（`selfLoad` 那条路才会真亮起来）：Provider 那一格要说一句
   /// 「正在读取」，别只摆一个「默认登录」让人以为没有线路可选。
   bool _loadingProviders = false;
+  bool _terminalDisabled = false;
+  bool get _needsAccount => _pickedCli == SessionCli.agy &&
+      _agyAccounts?.requiresAccount == true && _pickedAgyAccountId.isEmpty;
+  bool get _needsProvider => _terminalDisabled && (_pickedProvider ?? '').isEmpty;
 
   /// 整机一条能跑的车道都没有。这句提示原来在调用点、等安装情况回来才判；判定
   /// 搬进来之后弹窗先出、随后自己换成这句话和一颗关闭（见 [build]）。
@@ -378,7 +382,7 @@ class CreateSessionDialogState extends State<CreateSessionDialog> {
       final snap = await AgyAccountsService(
         settings: widget.settings,
         httpClient: widget.httpClient,
-      ).load();
+      ).load(force: true);
       if (!mounted) return;
       setState(() {
         _agyAccounts = snap;
@@ -696,6 +700,7 @@ class CreateSessionDialogState extends State<CreateSessionDialog> {
       _providers = const [];
       _defaultProviderId = null;
       _loadingProviders = cli.supportsProvider;
+      _terminalDisabled = false;
     });
     if (!cli.supportsProvider) {
       // Qoder owns its account/BYOK; no provider pool to fetch. Seed the model
@@ -732,7 +737,7 @@ class CreateSessionDialogState extends State<CreateSessionDialog> {
         settings: widget.settings,
         httpClient: widget.httpClient,
       ).fetchProvidersForCli(cli.name);
-      if (!mounted) return;
+      if (!mounted || cli != _pickedCli) return;
       var providers = (d['providers'] as List? ?? [])
           .map((e) => (e as Map).cast<String, dynamic>())
           .toList();
@@ -750,6 +755,8 @@ class CreateSessionDialogState extends State<CreateSessionDialog> {
       setState(() {
         _providers = providers;
         _defaultProviderId = defaultProviderId;
+        _terminalDisabled = (cli.isClaudeFamily || cli.isCodexFamily) &&
+            ManageService.disabledLoginIds(d).contains('${cli.poolKey}-official');
         _loadingProviders = false;
         if (defaultProviderId != null &&
             defaultProviderId.isNotEmpty &&
@@ -1011,7 +1018,8 @@ class CreateSessionDialogState extends State<CreateSessionDialog> {
                   const SizedBox(height: 4),
                 ],
                 DropdownButtonFormField<String>(
-                  value: _pickedProvider ?? '',
+                  value: _needsProvider ? null : (_pickedProvider ?? ''),
+                  hint: Text(_providers.isEmpty ? '没有可用线路' : '请选择线路'),
                   isExpanded: true,
                   dropdownColor: const Color(0xFFffffff),
                   style: const TextStyle(
@@ -1020,7 +1028,7 @@ class CreateSessionDialogState extends State<CreateSessionDialog> {
                   ),
                   decoration: sheetInputDecoration(),
                   items: [
-                    if (!_hasConcreteDefaultProvider)
+                    if (!_hasConcreteDefaultProvider && !_terminalDisabled)
                       DropdownMenuItem(
                         value: '',
                         child: Text(
@@ -1045,7 +1053,7 @@ class CreateSessionDialogState extends State<CreateSessionDialog> {
                   // ProviderOption（内含 LayoutBuilder）留在 AlertDialog 的内在尺寸
                   // 测量路径上。
                   selectedItemBuilder: (context) => [
-                    if (!_hasConcreteDefaultProvider)
+                    if (!_hasConcreteDefaultProvider && !_terminalDisabled)
                       Text(
                         _pickedCli == SessionCli.opencode
                             ? 'OpenCode 原生配置（全部模型）'
@@ -1073,7 +1081,8 @@ class CreateSessionDialogState extends State<CreateSessionDialog> {
                 const SizedBox(height: 4),
                 DropdownButtonFormField<String>(
                   key: const ValueKey('create-session-agy-account-picker'),
-                  value: _pickedAgyAccountId,
+                  value: _needsAccount ? null : _pickedAgyAccountId,
+                  hint: const Text('本机登录已禁用，请选择账号'),
                   isExpanded: true,
                   dropdownColor: const Color(0xFFffffff),
                   style: const TextStyle(
@@ -1082,16 +1091,17 @@ class CreateSessionDialogState extends State<CreateSessionDialog> {
                   ),
                   decoration: sheetInputDecoration(),
                   items: [
-                    DropdownMenuItem<String>(
-                      value: '',
-                      child: Text(
-                        (_agyAccounts ?? const AgyAccountsSnapshot())
-                            .defaultOptionLabel,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(color: Color(0xFF233249)),
+                    if (_agyAccounts?.requiresAccount != true)
+                      DropdownMenuItem<String>(
+                        value: '',
+                        child: Text(
+                          (_agyAccounts ?? const AgyAccountsSnapshot())
+                              .defaultOptionLabel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: Color(0xFF233249)),
+                        ),
                       ),
-                    ),
                     for (final account
                         in _agyAccounts?.accounts ?? const <AgyAccount>[])
                       DropdownMenuItem<String>(
@@ -1312,7 +1322,7 @@ class CreateSessionDialogState extends State<CreateSessionDialog> {
             backgroundColor: const Color(0xFF0965cf),
             foregroundColor: Colors.white,
           ),
-          onPressed: _submit,
+          onPressed: _needsAccount || _needsProvider ? null : _submit,
           child: Text(t('create')),
         ),
       ],

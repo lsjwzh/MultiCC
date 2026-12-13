@@ -73,7 +73,9 @@ mixin RunConfigAutoSection on RunConfigSheetBase {
     }
     // 智能切换的排除模式要带上目录里的全部原始线路，不只是面板里 seed 出来的
     // 那几条 —— 否则「排除模式 = 全部原始线路 − 已排除」会越存越窄。
-    final rows = _order == RunPickOrder.smart ? _autoSmartRows() : _rows;
+    final rows = _order == RunPickOrder.smart
+        ? _autoSmartRows()
+        : _rows.where((row) => !_pool.blocked(row.providerId)).toList();
     return buildAutoSelection(
       AutoWireInput(
         sessionLane: widget.cli.name,
@@ -599,6 +601,10 @@ mixin RunConfigAutoSection on RunConfigSheetBase {
         }
         // 旧会话仍可能用 claude/codex 车道；它们不在“新建线路”的现代车道菜单里，
         // 但协议兼容时可以继续套用既有预设。
+        if (_pool.blocked(row.providerId)) {
+          addIssue('${row.lane} 本机登录已禁用');
+          continue;
+        }
         if (isVendorNativeProvider(row.providerId)) continue;
         if (missing.any(
           (line) => line.lane == row.lane && line.providerId == row.providerId,
@@ -1075,10 +1081,13 @@ mixin RunConfigAutoSection on RunConfigSheetBase {
   /// 当前线路池：排除模式 = 已 seed 的池子并入目录里的全部原始线路（官方预设
   /// 的空候选靠它展开）；手动指定 = 只用池子里现有的行。
   List<RunPoolRow> _autoSmartRows() {
-    if (_smartPoolMode == 'include') return List<RunPoolRow>.from(_rows);
+    if (_smartPoolMode == 'include') {
+      return _rows.where((row) => !_pool.blocked(row.providerId)).toList();
+    }
     final out = <RunPoolRow>[];
     final seen = <String>{};
     void add(RunPoolRow row) {
+      if (_pool.blocked(row.providerId)) return;
       if (seen.add('${row.lane}:${row.providerId}')) out.add(row);
     }
 

@@ -637,7 +637,12 @@
         accountTouched.add(cli);
         accountVanished = cli;
       }
-      const items = [option(doc, '', defaultOptionLabel(cli, known))];
+      const requiresAccount = cli === 'agy' && agyMeta?.local?.disabled === true
+        && !known.some(account => account.id === agyMeta.active);
+      const first = option(doc, '', requiresAccount
+        ? tt('airProviderPickAccount', '请选择账号') : defaultOptionLabel(cli, known));
+      first.disabled = requiresAccount;
+      const items = [first];
       for (const account of known) items.push(option(doc, account.id, title(account, cli)));
       if (accountPicks[cli] && !Array.isArray(list)) items.push(option(doc, accountPicks[cli], tt('runConfigAccountLoading', '加载中…')));
       items.push(option(doc, ACCOUNT_ADD_VALUE, tt('runConfigAccountAdd', '＋ 添加账户…')));
@@ -683,7 +688,9 @@
           || 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
         // 终端登录已移除；agy 的登录统一走 Provider 面板的网页授权。
         show(loginBtn, false);
-        if (agyCliMissing && (!account || account.kind !== 'remote')) {
+        if (requiresAccount && !account) {
+          loginStatus.textContent = tt('airProviderLoginUnavailable', '本机登录已禁用，请选择其他账号或线路。');
+        } else if (agyCliMissing && (!account || account.kind !== 'remote')) {
           loginStatus.textContent = tt(
             'airOfficialAcctAgyCliMissingRunConfig',
             '本机尚未安装 Antigravity CLI（agy），请先运行 {command} 安装（或在 Provider 面板一键安装）。',
@@ -737,7 +744,9 @@
 
       note.textContent = list instanceof Error
         ? tt('runConfigAccountLoadFailed', '账户列表加载失败')
-        : accountVanished === cli
+        : requiresAccount
+          ? tt('airProviderLoginUnavailable', '本机登录已禁用，请选择其他账号或线路。')
+          : accountVanished === cli
           ? tt('runConfigAccountVanished', '之前选的账户已不存在，保存后改用本机 CLI 登录。')
           : cli === 'agy'
             ? '每个反重力账号使用独立 HOME（~/.gemini）隔离；此处选择仅作用于当前会话，留空则跟随全局默认。'

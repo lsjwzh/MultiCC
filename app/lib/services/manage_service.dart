@@ -269,6 +269,26 @@ class ManageService {
     return catalog;
   }
 
+  static Set<String> disabledLoginIds(Map<String, dynamic> catalog) {
+    final flags = catalog['disabledLocalLogins'];
+    return {
+      for (final cli in ['claude', 'codex'])
+        if (flags is Map && flags[cli] == true) '$cli-official',
+      if (catalog['agyRequiresAccount'] == true) 'agy-native:agy',
+    };
+  }
+
+  Future<void> setLocalLoginDisabled(String cli, bool disabled) async {
+    final id = cli == 'agy' ? 'agy-native:agy' : '$cli-official';
+    final uri = Uri.parse(_url('/api/providers/$cli/$id'));
+    final body = jsonEncode({'disabled': disabled});
+    final res = await (httpClient == null
+        ? http.patch(uri, headers: _headers, body: body)
+        : httpClient!.patch(uri, headers: _headers, body: body))
+        .timeout(const Duration(seconds: 15));
+    if (res.statusCode >= 400) _throw(res);
+  }
+
   /// Provider catalog filtered by the server's CLI compatibility matrix.
   /// This is the endpoint shape used by Web. It matters for OpenCode and ZCode,
   /// which can consume compatible providers from both managed pools.

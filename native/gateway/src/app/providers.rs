@@ -454,6 +454,20 @@ async fn update(app: &Arc<App>, ctx: &RequestCtx, body: &Value) -> Response<Body
     let Some((app_type, id)) = provider_params(&ctx.path) else {
         return bad_param(ctx);
     };
+    if let Some(disabled) = body.get("disabled") {
+        if !disabled.is_boolean() || !body_map(body).is_some_and(|map| map.len() == 1) {
+            return express::error(ctx, 400, "expected only a boolean disabled flag");
+        }
+        let answer = records::call(
+            app,
+            json!({"op":"localLogin","appType":app_type,"id":id,"disabled":disabled}),
+        )
+        .await;
+        if !succeeded(&answer) {
+            return express::error(ctx, 400, "cannot update local login");
+        }
+        return express::json(ctx, 200, &json!({"ok":true,"disabled":disabled}), &[]);
+    }
     let patch = match update_payload(body_map(body)) {
         Ok(patch) => patch,
         Err(message) => {
@@ -963,6 +977,9 @@ async fn defaults_put(app: &Arc<App>, ctx: &RequestCtx, body: &Value) -> Respons
             records::call(app, json!({ "op": "normalizeId", "cli": cli, "id": raw })).await;
         if !succeeded(&normalized) {
             return express::error(ctx, 500, "provider defaults unavailable");
+        }
+        if normalized["disabled"] == true {
+            return express::json(ctx, 400, &invalid_defaults_error(&cli), &[]);
         }
         let id = match normalized.get("id") {
             None | Some(Value::Null) => None,

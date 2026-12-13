@@ -96,6 +96,7 @@ class AgyAccountsSnapshot {
     this.activeId,
     this.createdId,
     this.localLoggedIn = false,
+    this.localDisabled = false,
     this.localEmail,
     this.localCredential,
     this.cliInstalled = true,
@@ -122,6 +123,7 @@ class AgyAccountsSnapshot {
       activeId: _nonEmpty(json['active']),
       createdId: _nonEmpty(created?['id']),
       localLoggedIn: local?['loggedIn'] == true,
+      localDisabled: local?['disabled'] == true,
       localEmail: _nonEmpty(local?['email']),
       localCredential: _nonEmpty(local?['credential']),
       cliInstalled: cli?['installed'] != false,
@@ -136,6 +138,8 @@ class AgyAccountsSnapshot {
   /// 本次写操作（create / import）新建账号的 id；读取时为空。
   final String? createdId;
   final bool localLoggedIn;
+  final bool localDisabled;
+  bool get requiresAccount => localDisabled && findById(activeId) == null;
   final String? localEmail;
 
   /// `oauth_creds` / `verified` / `keychain`；`keychain` 只在本机可用，不能跨设备分享。
@@ -153,6 +157,7 @@ class AgyAccountsSnapshot {
 
   /// 默认选项文案（对齐 Web `run-config-controls.js` 的 `defaultOptionLabel`）。
   String get defaultOptionLabel {
+    if (requiresAccount) return '本机登录已禁用，请选择其他账号';
     if (activeId != null && activeId!.isNotEmpty) {
       final activeAccount = findById(activeId);
       final name = activeAccount?.displayName ??

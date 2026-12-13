@@ -159,7 +159,33 @@ fn read(app: &App, filter: Option<(&str, &str)>) -> Result<Value, &'static str> 
         .into_iter()
         .filter(|p| !matches!(kind, "claude" | "codex") || p["appType"] == kind)
         .collect();
-    Ok(catalog_view::project(&facts, cli))
+    let mut result = catalog_view::project(&facts, cli);
+    let logins = multicc_core::provider_catalog::LocalLogins::read(root)?;
+    if logins.claude_disabled || logins.codex_disabled || logins.agy_disabled {
+        result["disabledLocalLogins"] = json!({
+            "claude": logins.claude_disabled, "codex": logins.codex_disabled,
+            "agy": logins.agy_disabled,
+        });
+        result["agyRequiresAccount"] = json!(logins.agy_unavailable(home, None));
+        // Keep management cards out of all candidate arrays, including the
+        // unfiltered catalog consumed by virtual providers and older clients.
+        if cli.is_empty() {
+            let mut disabled = Vec::new();
+            for vendor in ["claude", "codex"] {
+                let id = format!("{vendor}-official");
+                if logins.terminal_disabled(&id) && (kind.is_empty() || kind == vendor) {
+                    if let Some(row) =
+                        multicc_core::provider_catalog::lookup(root, home, vendor, &id)
+                            .map_err(|_| "provider catalog unavailable")?
+                    {
+                        disabled.push(provider_catalog_snapshot::summarize(home, &row)?);
+                    }
+                }
+            }
+            result["disabledProviders"] = Value::Array(disabled);
+        }
+    }
+    Ok(result)
 }
 
 pub(super) async fn handle(

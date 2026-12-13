@@ -33,7 +33,7 @@ import '../../services/subagent_defaults_service.dart';
 import '../../theme.dart';
 import '../../utils/cli_display.dart';
 import '../../utils/session_status_helpers.dart';
-import '../ai_config_sheet.dart' show prepareAIConfigInputs;
+import '../ai_config_sheet.dart' show prepareAIConfigInputs, RunProviderCatalog;
 import '../import_share_code_sheet.dart';
 import '../model_menu.dart';
 import '../provider_option.dart';
@@ -57,11 +57,13 @@ class RunConfigInputs {
   const RunConfigInputs({
     required this.cli,
     required this.providers,
+    this.disabledLoginIds = const {},
     required this.cliAvailability,
   });
 
   final SessionCli cli;
   final List<Map<String, dynamic>> providers;
+  final Set<String> disabledLoginIds;
   final Map<SessionCli, bool> cliAvailability;
 }
 
@@ -70,6 +72,7 @@ class RunConfigSheet extends StatefulWidget {
     super.key,
     required this.cli,
     required this.providers,
+    this.disabledLoginIds = const {},
     required this.provider,
     required this.model,
     required this.effort,
@@ -92,6 +95,7 @@ class RunConfigSheet extends StatefulWidget {
 
   final SessionCli cli;
   final List<Map<String, dynamic>> providers;
+  final Set<String> disabledLoginIds;
   final String provider;
   final String model;
   final String effort;
@@ -281,6 +285,8 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
     super.initState();
     _pool = RunPoolService(
       settings: widget.settings,
+      agyAccountId: widget.agyAccountId,
+      disabledLoginIds: widget.disabledLoginIds,
       httpClient: widget.httpClient,
     );
     _cli = widget.cli;
@@ -304,6 +310,7 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
     }
     _agentCtrl = TextEditingController(text: widget.agent ?? '');
     _seedAuto();
+    _rows.removeWhere((row) => _pool.blocked(row.providerId));
     if (widget.providerSelection != null) _mode = RunConfigMode.auto;
     // 先用进程内缓存认一次（名字立刻能显示），预设表取回来后再认一次。
     _seedActivePreset();
@@ -787,7 +794,8 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
   // ── 播种 ──────────────────────────────────────────────────────────────
 
   void _seedFixed() {
-    _provider = widget.cli.supportsProvider ? widget.provider : '';
+    _provider = widget.cli.supportsProvider && !_pool.blocked(widget.provider)
+        ? widget.provider : '';
     if (widget.cli == SessionCli.opencode && _provider.isEmpty) {
       _provider = openCodeNativeProviderForModel(widget.model, _providers);
     }
@@ -1254,6 +1262,10 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
         modelLabel: result.firstModel.isEmpty ? '默认' : result.firstModel,
         effortLabel: effortShortNameForCli(widget.cli, widget.effort),
         providerSelection: selection,
+        cliAccounts: _effectiveAgyAccountId != null &&
+                selection?.candidates.any((row) => row.cli == 'agy') == true
+            ? {'agy': _effectiveAgyAccountId}
+            : null,
         subagent: subagent,
         switchToCli: result.switchToCli,
         subagentCli: subCli?.name,
@@ -1421,9 +1433,21 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
     );
   }
 
-  bool get _canSubmit =>
-      _mode == RunConfigMode.fixed ||
-      _rows.where((row) => row.sendable).length >= 2;
+  bool get _terminalDisabled => (_cli.isClaudeFamily || _cli.isCodexFamily) &&
+      _pool.blocked('${_cli.poolKey}-official');
+
+  bool get _canSubmit {
+    if (_mode != RunConfigMode.fixed) {
+      if (_order == RunPickOrder.smart && _smartPoolMode == 'exclude') {
+        return _autoSelectionResult().ok;
+      }
+      return _rows.where((row) => row.sendable && !_pool.blocked(row.providerId)).length >= 2;
+    }
+    if (_cli == SessionCli.agy) {
+      return _agyAccounts?.requiresAccount != true || _agyAccountId.isNotEmpty;
+    }
+    return !_pool.blocked(_provider) && (!_terminalDisabled || _provider.isNotEmpty);
+  }
 
   Widget _modeToggle() {
     return Row(
@@ -1677,7 +1701,7 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
 
   Widget _linePicker() {
     final ids = _providers.map((p) => p['id']?.toString() ?? '').toSet();
-    final includeCurrent = _provider.isNotEmpty && !ids.contains(_provider);
+    final includeCurrent = _provider.isNotEmpty && !ids.contains(_provider) && !_pool.blocked(_provider);
     // 没有官方那条线路时，空串也要有自己的一行：OpenCode 是「原生配置」，
     // 其余车道就是「官方 Provider」。少了这行，_provider 为空时下拉的
     // value 找不到任何 item，DropdownButton 直接断言失败。
@@ -1692,7 +1716,8 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
         ),
         const SizedBox(height: 5),
         DropdownButtonFormField<String>(
-          value: _provider,
+          value: _pool.blocked(_provider) || (_terminalDisabled && _provider.isEmpty) ? null : _provider,
+          hint: Text(_providers.isEmpty ? '没有可用线路' : '请选择线路'),
           isExpanded: true,
           dropdownColor: AppColors.panel,
           decoration: runConfigInputDecoration(),
@@ -1700,7 +1725,7 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
             context,
           ).textTheme.bodyMedium?.copyWith(color: AppColors.text, fontSize: 13),
           items: [
-            if (!hasOfficial)
+            if (!hasOfficial && !_terminalDisabled)
               DropdownMenuItem(
                 value: '',
                 child: Text(
@@ -2632,7 +2657,7 @@ Future<_RunConfigInputBundle> _loadRunConfigInputs(
       : prepareAIConfigInputs(settings, cliHint, httpClient: httpClient);
   final runtime = await runtimeFuture;
   final cli = runtime.pending?.cli ?? runtime.cli;
-  final providers = hinted != null && cliHint == cli
+  final catalog = hinted != null && cliHint == cli
       ? await hinted
       : await prepareAIConfigInputs(
           settings,
@@ -2644,7 +2669,8 @@ Future<_RunConfigInputBundle> _loadRunConfigInputs(
     runtime,
     RunConfigInputs(
       cli: cli,
-      providers: providers,
+      providers: catalog.providers,
+      disabledLoginIds: catalog.disabledLoginIds,
       cliAvailability: runtime.cliAvailability,
     ),
   );
@@ -2711,6 +2737,7 @@ class _RunConfigSheetLoader extends StatelessWidget {
         return RunConfigSheet(
           cli: cli,
           providers: bundle.inputs.providers,
+          disabledLoginIds: bundle.inputs.disabledLoginIds,
           agyAccountId: runtime.agyAccountId,
           cliAvailability: bundle.inputs.cliAvailability,
           provider: (pending == null ? runtime.provider : pending.provider) ?? '',
@@ -2743,16 +2770,16 @@ class RunConfigSheetDeferred extends StatelessWidget {
     required this.builder,
   });
 
-  final Future<List<Map<String, dynamic>>> providers;
+  final Future<RunProviderCatalog> providers;
   final Widget Function(
     BuildContext context,
-    List<Map<String, dynamic>> providers,
+    RunProviderCatalog catalog,
   )
   builder;
 
   @override
   Widget build(BuildContext context) =>
-      FutureBuilder<List<Map<String, dynamic>>>(
+      FutureBuilder<RunProviderCatalog>(
         future: providers,
         builder: (context, snapshot) {
           final providers = snapshot.data;

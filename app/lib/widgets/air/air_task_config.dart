@@ -223,9 +223,10 @@ Future<AirTaskRuntime?> showAirTaskRuntimeEditor(
     ),
     builder: (_) => RunConfigSheetDeferred(
       providers: providersFuture,
-      builder: (context, providers) => RunConfigSheet(
+      builder: (context, catalog) => RunConfigSheet(
         cli: cli,
-        providers: providers,
+        providers: catalog.providers,
+        disabledLoginIds: catalog.disabledLoginIds,
         provider: initial.provider,
         agyAccountId: initialAgyAccountId,
         providerSelection: initial.providerSelection,
@@ -257,7 +258,7 @@ Future<AirTaskRuntime?> showAirTaskRuntimeEditor(
   // 自己吞掉了所有网络错误，兜一下只是为了不至于在这条收尾路径上抛出去。
   List<Map<String, dynamic>> providers;
   try {
-    providers = await providersFuture;
+    providers = (await providersFuture).providers;
   } catch (_) {
     providers = const [];
   }
@@ -266,8 +267,7 @@ Future<AirTaskRuntime?> showAirTaskRuntimeEditor(
   // 出来了（见 RunConfigSheetBase._submit），任务记录里也存这一条 —— 否则药丸
   // 会显示「Auto」，而任务实际上跑在别的 Provider 上。
   final nextCli = picked.switchToCli ?? initial.cli;
-  final nextAgyAccountId =
-      nextCli == 'agy' ? (picked.cliAccounts?['agy'] ?? '') : '';
+  final nextAgyAccountId = picked.cliAccounts?['agy'] ?? '';
   return AirTaskRuntime(
     // 面板上换了 CLI（固定一条换了车道，或池子第一条在别的车道上）就按它建任务。
     cli: nextCli,

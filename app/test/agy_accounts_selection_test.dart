@@ -10,6 +10,8 @@ import 'package:multicc_app/screens/provider_screen.dart';
 import 'package:multicc_app/services/agy_accounts_service.dart';
 import 'package:multicc_app/services/agy_models_service.dart';
 import 'package:multicc_app/services/air_service.dart';
+import 'package:multicc_app/services/manage_service.dart';
+import 'package:multicc_app/services/run_pool_service.dart';
 import 'package:multicc_app/services/session_service.dart';
 import 'package:multicc_app/services/settings_service.dart';
 import 'package:multicc_app/widgets/air/air_task_config.dart';
@@ -47,6 +49,31 @@ void main() {
   });
 
   Future<SettingsService> buildSettings() => SettingsService.getInstance();
+
+  test('禁用本机登录不影响同厂商独立账号、agy 会话绑定和远程全局默认', () {
+    final json = <String, dynamic>{
+      'local': {'disabled': true, 'loggedIn': true},
+      'accounts': [
+        {'id': sshRemoteId, 'kind': 'remote', 'label': 'Remote'},
+      ],
+    };
+    expect(AgyAccountsSnapshot.fromJson(json).requiresAccount, isTrue);
+    json['active'] = sshRemoteId;
+    expect(AgyAccountsSnapshot.fromJson(json).requiresAccount, isFalse);
+    final ids = ManageService.disabledLoginIds({
+      'disabledLocalLogins': {'claude': true, 'agy': true},
+      'agyRequiresAccount': true,
+    });
+    final pool = RunPoolService(settings: null, disabledLoginIds: ids);
+    expect(pool.blocked('claude-official'), isTrue);
+    expect(pool.blocked('claude-official-$localId'), isFalse);
+    expect(pool.blocked('codex-official'), isFalse);
+    expect(pool.blocked('agy-native:agy'), isTrue);
+    final pinned = RunPoolService(
+      settings: null, disabledLoginIds: ids, agyAccountId: sshRemoteId,
+    );
+    expect(pinned.blocked('agy-native:agy'), isFalse);
+  });
 
   test('AgyAccountsSnapshot 过滤非法 id 并按本地/SSH/借道共享格式化选项文案', () {
     final snap = AgyAccountsSnapshot.fromJson({
@@ -316,6 +343,28 @@ void main() {
     expect(cleared!.cliAccounts, {'agy': null});
   });
 
+  testWidgets('禁用的同终端线路不会被旧会话或默认登录选项补回', (tester) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: RunConfigSheet(
+            cli: SessionCli.claude,
+            providers: [],
+            provider: 'claude-official',
+            disabledLoginIds: {'claude-official'},
+            model: '',
+            effort: '',
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('claude-official'), findsNothing);
+    expect(find.text('官方 Provider'), findsNothing);
+    final save = find.widgetWithText(ElevatedButton, '保存');
+    expect(tester.widget<ElevatedButton>(save).onPressed, isNull);
+  });
+
   testWidgets('RunConfigSheet 遇到已删除的 agyAccountId 时自动回退默认并给出提示', (
     tester,
   ) async {
@@ -454,10 +503,11 @@ void main() {
   ) async {
     final s = await buildSettings();
     String? activeId;
+    var disabled = false;
     final calls = <String>[];
     Map<String, dynamic> statePayload() => {
       'cli': {'installed': true},
-      'local': {'loggedIn': true, 'email': 'local@example.com'},
+      'local': {'loggedIn': true, 'email': 'local@example.com', 'disabled': disabled},
       'active': activeId,
       'accounts': [
         {
@@ -473,6 +523,10 @@ void main() {
     };
     final client = MockClient((req) async {
       calls.add('${req.method} ${req.url.path}');
+      if (req.method == 'PATCH' && req.url.path == '/api/providers/agy/agy-native:agy') {
+        disabled = jsonDecode(req.body)['disabled'] == true;
+        return _json(200, {'ok': true});
+      }
       if (req.method == 'GET' && req.url.path == '/api/providers') {
         return _json(200, {
           'providers': const [],
@@ -528,6 +582,16 @@ void main() {
     final deactivateBtn = find.byKey(
       const ValueKey('provider-agy-deactivate'),
     );
+    final toggle = find.byKey(const ValueKey('provider-local-login-agy'));
+    await tester.ensureVisible(toggle);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(disabled, isTrue);
+    expect(deactivateBtn, findsNothing);
+    await tester.ensureVisible(toggle);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(disabled, isFalse);
     await tester.ensureVisible(deactivateBtn);
     await tester.tap(deactivateBtn);
     await tester.pumpAndSettle();

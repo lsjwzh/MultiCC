@@ -46,7 +46,7 @@ Future<void> _warmModelCatalog(
   } else if (cli == SessionCli.agy) {
     try {
       await Future.wait([
-        AgyAccountsService(settings: settings, httpClient: httpClient).load(),
+        AgyAccountsService(settings: settings, httpClient: httpClient).load(force: true),
         AgyModelsService(
           settings: settings,
           httpClient: httpClient,
@@ -77,7 +77,12 @@ Future<void> _warmModelCatalog(
   }
 }
 
-Future<List<Map<String, dynamic>>> prepareAIConfigInputs(
+typedef RunProviderCatalog = ({
+  List<Map<String, dynamic>> providers,
+  Set<String> disabledLoginIds,
+});
+
+Future<RunProviderCatalog> prepareAIConfigInputs(
   SettingsService settings,
   SessionCli cli, {
   http.Client? httpClient,
@@ -100,13 +105,22 @@ Future<List<Map<String, dynamic>>> prepareAIConfigInputs(
       final managed = (d['providers'] as List? ?? [])
           .map((e) => (e as Map).cast<String, dynamic>())
           .toList();
-      return cli == SessionCli.opencode
-          ? mergeOpenCodeNativeProviders(managed, OpenCodeModelsService.cached)
-          : managed;
+      return (
+        providers: cli == SessionCli.opencode
+            ? mergeOpenCodeNativeProviders(managed, OpenCodeModelsService.cached)
+            : managed,
+        disabledLoginIds: ManageService.disabledLoginIds(d),
+      );
     }
   } catch (_) {}
   await warmModels;
-  return const [];
+  return (
+    providers: const <Map<String, dynamic>>[],
+    disabledLoginIds: <String>{
+      if (AgyAccountsService.cachedFor(settings)?.requiresAccount == true)
+        'agy-native:agy',
+    },
+  );
 }
 
 

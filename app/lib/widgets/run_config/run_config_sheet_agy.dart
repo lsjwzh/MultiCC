@@ -24,6 +24,7 @@ mixin RunConfigAgySection on RunConfigSheetBase {
           _agyAccountId = '';
           _agyAccountVanished = true;
         }
+        _pool.setAgyBinding(_effectiveAgyAccountId, requiresAccount: snapshot.requiresAccount);
       });
     } catch (_) {
       if (!mounted) return;
@@ -39,6 +40,7 @@ mixin RunConfigAgySection on RunConfigSheetBase {
     if (id == _agyAccountId) return;
     setState(() {
       _agyAccountId = id;
+      _pool.setAgyBinding(_effectiveAgyAccountId, requiresAccount: _agyAccounts?.requiresAccount == true);
       _agyAccountVanished = false;
       _clearUnavailableEffort();
     });
@@ -94,6 +96,9 @@ mixin RunConfigAgySection on RunConfigSheetBase {
     if (_agyAccountsError.isNotEmpty) {
       statusText = _agyAccountsError;
       statusColor = AppColors.danger;
+    } else if (snapshot?.requiresAccount == true && selected == null) {
+      statusText = '本机 agy 登录已禁用，请选择其他账号。';
+      statusColor = AppColors.warning;
     } else if (_agyAccountVanished) {
       statusText = '之前选的账户已不存在，保存后将改回默认账号。';
       statusColor = AppColors.warning;
@@ -160,7 +165,9 @@ mixin RunConfigAgySection on RunConfigSheetBase {
         const SizedBox(height: 5),
         DropdownButtonFormField<String>(
           key: const ValueKey('run-agy-account-picker'),
-          value: _agyAccountId,
+          value: snapshot?.requiresAccount == true && _agyAccountId.isEmpty
+              ? null : _agyAccountId,
+          hint: Text(t('airProviderPickAccount')),
           isExpanded: true,
           dropdownColor: AppColors.panel,
           decoration: runConfigInputDecoration(),
@@ -168,15 +175,16 @@ mixin RunConfigAgySection on RunConfigSheetBase {
             context,
           ).textTheme.bodyMedium?.copyWith(color: AppColors.text, fontSize: 13),
           items: [
-            DropdownMenuItem<String>(
-              value: '',
-              child: Text(
-                defaultLabel,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(color: AppColors.text, fontSize: 13),
+            if (snapshot?.requiresAccount != true)
+              DropdownMenuItem<String>(
+                value: '',
+                child: Text(
+                  defaultLabel,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: AppColors.text, fontSize: 13),
+                ),
               ),
-            ),
             for (final account in accounts)
               DropdownMenuItem<String>(
                 value: account.id,

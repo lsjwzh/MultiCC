@@ -45,7 +45,7 @@ fn write_provider(app: &App, op: &str, request: &Value) -> Result<Value, String>
     let empty = serde_json::Map::new();
     let input = request["body"].as_object().unwrap_or(&empty);
     let normalized = if writes::APP_TYPES.contains(&kind) {
-        provider_catalog::normalize_default(&app.data_root, &app.home_dir, kind, &json!(id))?
+        provider_catalog::normalize_id(&app.data_root, &app.home_dir, kind, &json!(id))?
     } else {
         json!(id)
     };
@@ -166,6 +166,18 @@ fn relay_facts(app: &App, kind: &str, id: &str, import: bool) -> Result<Value, S
     Ok(answer)
 }
 
+// Keep the saved default for re-enabling, but never offer a disabled terminal
+// as the effective default (including when the other CLI's default is edited).
+fn visible_defaults(app: &App, mut values: Value) -> Result<Value, String> {
+    let logins = provider_catalog::LocalLogins::read(&app.data_root)?;
+    for kind in writes::APP_TYPES {
+        if logins.terminal_disabled(text(&values, kind)) {
+            values[kind] = Value::Null;
+        }
+    }
+    Ok(json!({"ok":true, "defaults":values}))
+}
+
 fn operation(app: &App, request: Value) -> Result<Value, String> {
     let op = text(&request, "op");
     let kind = text(&request, "appType");
@@ -174,6 +186,13 @@ fn operation(app: &App, request: Value) -> Result<Value, String> {
     match op {
         "create" | "update" | "delete" => {
             Ok(json!({"ok":true,"result":write_provider(app, op, &request)?}))
+        }
+        "localLogin" => {
+            let disabled = request["disabled"]
+                .as_bool()
+                .ok_or("invalid disabled flag")?;
+            provider_catalog::LocalLogins::set_disabled(&app.data_root, kind, id, disabled)?;
+            Ok(json!({"ok":true}))
         }
         "import" => import(app),
         "usageStats" | "v1Providers" => {
@@ -191,16 +210,14 @@ fn operation(app: &App, request: Value) -> Result<Value, String> {
                 Ok(json!({"ok":true,"providers":rows}))
             }
         }
-        "defaultsGet" => {
-            Ok(json!({"ok":true,"defaults":js::to_serde(&defaults(&file)?.snapshot())}))
-        }
+        "defaultsGet" => visible_defaults(app, js::to_serde(&defaults(&file)?.snapshot())),
         "defaultsPersist" => {
             let _lock = provider_store::lock(&file)?;
             let mut store = defaults(&file)?;
             store.patch(js::from_serde(&request["next"]));
             let next = store.snapshot();
             store.commit(next.clone())?;
-            Ok(json!({"ok":true,"defaults":js::to_serde(&next)}))
+            visible_defaults(app, js::to_serde(&next))
         }
         "normalizeId" => {
             let cli = text(&request, "cli");
@@ -210,7 +227,8 @@ fn operation(app: &App, request: Value) -> Result<Value, String> {
             } else {
                 id.clone()
             };
-            Ok(json!({"ok":true,"id":normalized}))
+            let disabled = normalized.is_null() && writes::APP_TYPES.contains(&cli);
+            Ok(json!({"ok":true,"id":normalized,"disabled":disabled}))
         }
         "providerSummary" => Ok(json!({"ok":true,"summary":summary(app, kind, id)?})),
         "relayShareFacts" | "relayImportFacts" => {

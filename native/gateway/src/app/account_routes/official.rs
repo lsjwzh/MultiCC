@@ -82,6 +82,12 @@ pub(super) async fn handle(
         ClaudeAccountActivate | CodexAccountActivate => {
             let home = app.home_dir.clone();
             blocking(move || {
+                if id == "global"
+                    && multicc_core::provider_catalog::LocalLogins::read(&data)?
+                        .terminal_disabled(&vendor.provider_id("global"))
+                {
+                    return Ok(error(409, "本机登录已禁用，请先在 Provider 管理中启用"));
+                }
                 if id != "global" {
                     if !vendor.exists(&root, &id) {
                         return Ok(error(404, "账号不存在"));
@@ -209,7 +215,7 @@ async fn login_reply(app: &Arc<App>, vendor: Vendor, id: &str, create: bool) -> 
 async fn list(app: &Arc<App>, vendor: Vendor) -> Result<Reply, String> {
     let data = app.data_root.clone();
     let home = app.home_dir.clone();
-    let (active, mut rows) = blocking(move || {
+    let (active, disabled, mut rows) = blocking(move || {
         let root = paths::official_root(&home);
         let active = store::selected(&data, vendor)?;
         let provider_names = multicc_core::provider_catalog_snapshot::read(&data, &home)
@@ -243,7 +249,9 @@ async fn list(app: &Arc<App>, vendor: Vendor) -> Result<Reply, String> {
                 .unwrap_or(0.0)
                 .total_cmp(&b["createdAt"].as_f64().unwrap_or(0.0))
         });
-        Ok((active, rows))
+        let disabled = multicc_core::provider_catalog::LocalLogins::read(&data)?
+            .terminal_disabled(&vendor.provider_id("global"));
+        Ok((active, disabled, rows))
     })
     .await?;
     let cli = cli_identity(app, vendor, &rows).await;
@@ -256,10 +264,11 @@ async fn list(app: &Arc<App>, vendor: Vendor) -> Result<Reply, String> {
             row["refresh"] = super::refresh::status(app, vendor, &id);
         }
     }
-    rows.insert(
-        0,
-        json!({"id":"global","label":"本机 CLI 登录账号","global":true,"active":active=="global"}),
-    );
+    let mut global = json!({"id":"global","label":"本机 CLI 登录账号","global":true,"active":active=="global" && !disabled});
+    if disabled {
+        global["disabled"] = json!(true);
+    }
+    rows.insert(0, global);
     Ok((
         200,
         json!({"ok":true,"activeAccountId":active,"cliLogin":cli,"accounts":rows}),

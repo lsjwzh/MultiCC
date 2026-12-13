@@ -15,13 +15,31 @@ import 'opencode_models_service.dart';
 import 'settings_service.dart';
 
 class RunPoolService {
-  RunPoolService({required this.settings, this.httpClient});
+  RunPoolService({
+    required this.settings,
+    this.httpClient,
+    this.agyAccountId,
+    this.disabledLoginIds = const {},
+  });
+
+  String? agyAccountId;
+  Set<String> disabledLoginIds;
+
+  bool blocked(String id) => disabledLoginIds.contains(id) &&
+      (id != 'agy-native:agy' || (agyAccountId ?? '').isEmpty);
 
   final SettingsService? settings;
   final http.Client? httpClient;
 
   final Map<String, List<Map<String, dynamic>>> _cache = {};
   final Map<String, Future<List<Map<String, dynamic>>?>> _inflight = {};
+
+  void setAgyBinding(String? id, {required bool requiresAccount}) {
+    agyAccountId = id;
+    disabledLoginIds = {...disabledLoginIds}..remove('agy-native:agy');
+    if (requiresAccount) disabledLoginIds.add('agy-native:agy');
+    _cache.remove('agy');
+  }
 
   /// 已经取回来的池；没取过返回 null（空列表 = 取回来了但一条线路都没有）。
   List<Map<String, dynamic>>? cached(String lane) => _cache[lane];
@@ -63,6 +81,7 @@ class RunPoolService {
               settings: settings,
               httpClient: httpClient,
             ).fetchProvidersForCli(lane);
+            disabledLoginIds = ManageService.disabledLoginIds(d);
             var providers = (d['providers'] as List? ?? [])
                 .map((e) => (e as Map).cast<String, dynamic>())
                 .toList();
@@ -71,7 +90,7 @@ class RunPoolService {
                 providers,
                 OpenCodeModelsService.cached,
               );
-            } else if (vendorNativeClis.contains(lane)) {
+            } else if (vendorNativeClis.contains(lane) && !blocked(vendorNativeProviderId(lane))) {
               providers = mergeVendorNativeProviders(lane, providers);
             }
             _cache[lane] = providers;
