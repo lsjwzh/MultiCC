@@ -1187,6 +1187,15 @@
       ]
     },
     {
+      "path": "tests/test-chat-auto-route-detail.js",
+      "tier": "other",
+      "lane": "deterministic",
+      "owner": "npm:test:security",
+      "entrypoints": [
+        "npm:test:security"
+      ]
+    },
+    {
       "path": "tests/test-chat-bg-activity.js",
       "tier": "core",
       "lane": "deterministic",

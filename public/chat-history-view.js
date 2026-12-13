@@ -1261,6 +1261,9 @@
       node.textContent = source.autoRoute ? autoRouteText(source) : source.content || '';
       // An Auto route note says nothing for some verdicts; keep its slot, draw nothing.
       if (source.autoRoute && !node.textContent) node.hidden = true;
+      else if (source.autoRoute) {
+        globalThis.MultiCCChatAutoRouteDetail?.decorateNote?.(node, source.autoRoute, { translate: translate || undefined });
+      }
       if (source.id) node.dataset.msgId = source.id;
       // The live note carries the same key, so a replay adopts it (no second line).
       if (source.clientMsgId) node.dataset.clientMsgId = source.clientMsgId;

@@ -358,6 +358,7 @@ fn choose_smart(
             evaluator_model: field(Some(routing_decision), "evaluatorModel")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            trace: None,
         })
     } else if dec_source == Some("jev") {
         Some(smart_routing::jev_external_verdict(

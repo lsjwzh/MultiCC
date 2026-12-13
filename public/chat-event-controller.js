@@ -736,6 +736,9 @@
           if (pendingNote) pendingNote.textContent = note;
           // Same key as the persisted history record, so a replay adopts this line.
           if (noteEl?.dataset && message.noteClientMsgId) noteEl.dataset.clientMsgId = message.noteClientMsgId;
+          if (noteEl) {
+            global.MultiCCChatAutoRouteDetail?.decorateNote?.(noteEl, message, { translate: host.translate });
+          }
           break;
         }
         case 'system':

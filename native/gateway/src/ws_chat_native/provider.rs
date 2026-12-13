@@ -2329,6 +2329,62 @@ fn choose(
                                                 reused.model = Some(m.to_string());
                                             }
                                         }
+                                        let cached_model = reused.model.clone();
+                                        let cached_name = reused.name.clone();
+                                        let cached_id = reused.id.clone();
+                                        let cached_trace = json!({
+                                            "version": 1,
+                                            "request": {
+                                                "homeCli": "claude",
+                                                "preference": selection["routing"]["preference"].as_str().unwrap_or("balanced"),
+                                                "sticky": selection["sticky"] == true,
+                                                "stickyProviderId": last_id,
+                                                "lockedModel": cached_model,
+                                                "reevalIntervalMs": reeval_interval,
+                                                "idleMs": idle.max(0.0).round(),
+                                                "promptText": multicc_core::smart_routing::clip_trace_text(prompt_text, 2400),
+                                                "candidateCount": candidates.len(),
+                                            },
+                                            "evaluator": {
+                                                "ok": true,
+                                                "evaluator": "cache",
+                                                "model": Value::Null,
+                                                "cacheHit": true,
+                                            },
+                                            "response": {
+                                                "decisionMode": "cache_locked",
+                                                "aiDirectPicked": false,
+                                                "demand": {
+                                                    "tier": demand.tier.as_str(),
+                                                    "tierLabel": demand.tier.zh_label(),
+                                                    "domain": demand.domain,
+                                                    "complexity": demand.complexity,
+                                                    "requiredScore": demand.required_score,
+                                                    "confidence": demand.confidence,
+                                                    "source": "cache",
+                                                    "reason": "缓存保护期内直接复用上次线路以保留 Prompt Cache",
+                                                    "effortHint": demand.effort_hint,
+                                                    "escalatedByRetry": demand.escalated_by_retry,
+                                                },
+                                                "chosen": {
+                                                    "candidateIndex": pos,
+                                                    "cli": "claude",
+                                                    "providerId": cached_id,
+                                                    "providerName": cached_name,
+                                                    "model": cached_model,
+                                                    "reason": "缓存保护期内直接复用上次线路",
+                                                },
+                                                "alternatives": [],
+                                                "skipped": [],
+                                                "healthNotes": [],
+                                                "reasonSummary": format!(
+                                                    "缓存锁复用 · 距上次活跃 {:.0}s（保护窗 {:.0}s）→ {}",
+                                                    idle.max(0.0) / 1000.0,
+                                                    reeval_interval / 1000.0,
+                                                    cached_name
+                                                ),
+                                            },
+                                        });
                                         reused.smart_route = Some(SmartRouteMeta {
                                             tier: None,
                                             preferred_tier: None,
@@ -2344,6 +2400,7 @@ fn choose(
                                                 "prevProviderName": null,
                                                 "latencyMs": null,
                                                 "cacheLocked": true,
+                                                "trace": cached_trace,
                                             }),
                                         });
                                     }
@@ -2455,6 +2512,11 @@ fn choose(
             cross_cli_penalty: multicc_core::smart_routing::DEFAULT_CROSS_CLI_PENALTY,
         };
         let result = multicc_core::smart_routing::select_best(&req);
+        let trace = multicc_core::smart_routing::build_routing_trace(
+            &req,
+            &result,
+            selection["routing"]["customRules"].as_str(),
+        );
         let picked = result.chosen.ok_or("AUTO_PROVIDER_POOL_EXHAUSTED")?;
         let mut provider = providers
             .into_iter()
@@ -2484,6 +2546,7 @@ fn choose(
                 "latencyMs": result.demand.latency_ms,
                 "cacheLocked": false,
                 "reasonSummary": result.reason_summary,
+                "trace": trace,
             });
             if let Some((tier_index, tier_count, code)) = jev_meta {
                 if let Some(obj) = routing.as_object_mut() {

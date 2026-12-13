@@ -875,8 +875,9 @@ const REVIEWED_EXEMPTIONS = Object.freeze({
     // +35 双语键（App 智能切换区：偏好/判断来源/重评间隔/自定义规则/排除线路），
     // 重跑实测 11440/747959。
     // +4 双语键（airTierNudge*）：智能胶囊旁的一次性升/降档按钮，重跑实测 11448/748432。
-    maxLines: 11448,
-    maxBytes: 748432,
+    // +19 双语键（autoRouteDetail*）：Web 聊天页智能路由判定详情按钮与弹窗，重跑实测 11486/750551。
+    maxLines: 11486,
+    maxBytes: 750551,
     reason: 'generated bilingual dictionary (scripts/generate-i18n.js) — data, not hand-written source',
   }),
 });
