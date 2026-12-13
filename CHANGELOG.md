@@ -2,6 +2,13 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.13 - Dispatch recovery backoff, dispatch-row retention, and process reclaim (2026-12-13)
+
+- Back off **per operation** in cross-machine dispatch recovery: an unreachable peer is re-probed on a 2s → 8s → 30s → 120s ladder instead of every 2 seconds, and the recovery loop now sleeps until the earliest due retry, so a dead peer no longer turns `recover_remote` into a CPU hot loop (the mechanism behind a serve process spinning at 159% CPU for 26+ hours while a paired machine was down).
+- Bring `orchestration_operations` into retention: terminal dispatch rows are pruned 7 days after both sides settled their receipts, with a 30-day hard TTL for terminal rows whose receipt is never acknowledged — unacked rows are never deleted inside the TTL, so receipt catch-up keeps working. Tune via `MULTICC_ORCHESTRATION_RETENTION_OPERATION_DAYS` and `MULTICC_ORCHESTRATION_RETENTION_UNACKED_OPERATION_DAYS`; the offline maintenance tool gained `--operation-days` / `--unacked-operation-days` and richer report counters.
+- Reap the Codex turn subtree as a **process group**: the codex app-server now leads its own process group (its router-mcp child inherits it), and termination upgrades from single-pid SIGTERM to group-wide SIGTERM/SIGKILL, aligning the Codex path with the Claude path so bridge / app-server / router-mcp leftovers no longer survive a finished turn.
+- Retire an idle `mbrowser-daemon` after 45 minutes without any IPC request instead of staying resident forever (override with `MBROWSER_DAEMON_IDLE_MS`, `0` restores the old behavior). Only headless Chrome instances the daemon launched itself are recycled — the daily browser, external attaches, and any headed window are always kept — and the next call transparently re-spawns and re-attaches via the profile SingletonLock.
+
 ## v2.27.12 - Smart-switch provider routing, native crate split, and Codex capacity notices (2026-12-13)
 
 - Add a **Smart switch** auto-provider routing mode to the run-config sheet: pick a model and reasoning effort per turn from task difficulty, model capability, and available quota, with a policy preference (Quality first / Balanced / Save quota), a choice of difficulty assessor (the AI Assistant model, the JEV assessment service, or on-device local rules), optional custom routing rules, and an official "Global Smart" preset that carries your saved rules and exclusions. Soft preferences never override hard limits such as exhausted quota or unhealthy lines.
