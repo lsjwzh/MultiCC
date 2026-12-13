@@ -137,6 +137,15 @@ function handleUser(message) {
     return;
   }
   if (scenario === 'hang') return;
+  if (scenario === 'duplicate-uuid-skip') {
+    emit({
+      type: 'command_lifecycle',
+      command_uuid: message.uuid,
+      state: 'completed',
+      session_id: sessionId,
+    });
+    return;
+  }
   if (scenario === 'missing-history-after-output' && args.some(value => value.startsWith('--resume='))) {
     // The dead target is reported only after this turn already produced
     // output: replaying it would duplicate what the host has seen.

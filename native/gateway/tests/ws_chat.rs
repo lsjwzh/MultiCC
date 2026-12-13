@@ -229,6 +229,27 @@ ask_user() {
 }
 while IFS= read -r line; do
     case "$line" in
+        *'"type":"user"'*)
+            msg_uuid=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+            if [ -n "$msg_uuid" ]; then
+                seen_dup=no
+                if [ -f "$HOME/claude-seen-uuids" ]; then
+                    while IFS= read -r seen_u; do
+                        if [ "$seen_u" = "$msg_uuid" ]; then
+                            seen_dup=yes
+                            break
+                        fi
+                    done < "$HOME/claude-seen-uuids"
+                fi
+                if [ "$seen_dup" = yes ]; then
+                    printf '{"type":"command_lifecycle","command_uuid":"%s","state":"completed"}\n' "$msg_uuid"
+                    continue
+                fi
+                printf '%s\n' "$msg_uuid" >> "$HOME/claude-seen-uuids"
+            fi
+            ;;
+    esac
+    case "$line" in
         *'"subtype":"initialize"'*|*'"subtype":"interrupt"'*)
             case "$line" in *'"subtype":"interrupt"'*) printf 'cancelled\n' >> "$HOME/interrupted" ;; esac
             id=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
@@ -3132,6 +3153,20 @@ async fn claude_auto_provider_failover_recovers_in_turn_and_clears_stale_classif
         serde_json::from_str(&fs::read_to_string(gateway.state.join("task_board.json")).unwrap())
             .unwrap();
     assert_eq!(board["tasks"]["tsk_bound"]["runState"], "succeeded");
+
+    let seen_uuids: Vec<String> = fs::read_to_string(gateway.state.join("claude-seen-uuids"))
+        .unwrap()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(
+        seen_uuids.len(),
+        2,
+        "expected two failover attempts to send distinct user UUIDs, got {seen_uuids:?}"
+    );
+    assert_ne!(seen_uuids[0], seen_uuids[1]);
 }
 
 #[cfg(unix)]

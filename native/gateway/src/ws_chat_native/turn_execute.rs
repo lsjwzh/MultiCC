@@ -23,7 +23,7 @@ use std::sync::{
 use multicc_core::{
     api_contract, auth_runtime, chat_turn_host,
     js::{self, JsString, JsValue as V},
-    quota_guard,
+    quota_guard, random_id,
 };
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, Mutex};
@@ -61,6 +61,23 @@ struct AttemptFailure {
     detail: String,
     code: Option<String>,
     explicit_errors: Option<String>,
+}
+
+/// Allocates the Claude `user` message UUID for one execution attempt.
+///
+/// Attempt 1 consumes the initial UUID from `turn_prepare`. Every subsequent
+/// retry/failover attempt inside the same turn MUST receive a fresh UUID v4:
+/// attempt 1 may have already persisted its `user` entry into the native
+/// `.jsonl` transcript before the upstream API failed, and Claude Code's
+/// `--resume` stream-json handler silently deduplicates a repeated `uuid`
+/// (emitting only `command_lifecycle: completed` and never calling the API).
+fn next_attempt_prompt_uuid(initial: &mut Option<String>) -> Result<String, String> {
+    if let Some(uuid) = initial.take() {
+        Ok(uuid)
+    } else {
+        random_id::random_uuid_v4()
+            .map_err(|error| format!("failed to allocate prompt uuid: {error}"))
+    }
 }
 
 fn inspect_attempt_failure(
@@ -200,8 +217,10 @@ pub(super) async fn run_turn(
         let mut current_proxy = launched.provider_proxy.take();
         let mut current_contract = launched.claude_contract.clone();
         let mut current_cancelled = launched.cancelled;
+        let mut initial_prompt_uuid = Some(launched.prompt_uuid.clone());
 
         loop {
+            let attempt_prompt_uuid = next_attempt_prompt_uuid(&mut initial_prompt_uuid)?;
             let attempt_id = launched.attempt_id.clone();
             let is_claude_runner = matches!(&current_runner, TurnRunner::Claude(_));
             let was_claude_fresh =
@@ -375,7 +394,7 @@ pub(super) async fn run_turn(
                             turn_id_ref,
                             current_contract.clone().unwrap_or_default(),
                             &provider_prompt,
-                            &launched.prompt_uuid,
+                            &attempt_prompt_uuid,
                             current_cancelled,
                             router.as_ref(),
                             |event| observe(host, id, session, turn_id_ref, event),
@@ -1341,5 +1360,20 @@ mod tests {
         let empty_prev = build_switch_routing_metadata(None, "provider_failover", "");
         assert_eq!(empty_prev["prevProviderName"], Value::Null);
         assert_eq!(empty_prev["evaluatorModel"], Value::Null);
+    }
+
+    #[test]
+    fn next_attempt_prompt_uuid_uses_initial_once_then_allocates_fresh_uuids() {
+        let mut initial = Some("initial-attempt-uuid".to_owned());
+        let first = next_attempt_prompt_uuid(&mut initial).unwrap();
+        let second = next_attempt_prompt_uuid(&mut initial).unwrap();
+        let third = next_attempt_prompt_uuid(&mut initial).unwrap();
+        assert_eq!(first, "initial-attempt-uuid");
+        assert!(initial.is_none());
+        assert!(!second.is_empty());
+        assert!(!third.is_empty());
+        assert_ne!(second, first);
+        assert_ne!(third, first);
+        assert_ne!(third, second);
     }
 }
