@@ -1037,6 +1037,26 @@ test('Auto Provider promotes only the current attempt assistant model over its r
     'a later physical audit event cannot downgrade an attempt-resolved real model');
 });
 
+test('Auto init takes the model from the running route, never from the last turn', () => {
+  // 切线后、本轮 result 落地前刷新：providerRoute 是本轮真跑的线路，autoProvider 还停在上一轮
+  // 定稿的旧线路+旧模型。两者必须同源，`||` 短路会拼出混血归属（Claude 账号 + glm-5.4）；
+  // 路由没带模型就少显示一段，不许借上一轮的来补。
+  const scope = { providerRouteScope: 'attempt', runtimeEpoch: 'epoch-mix', turnId: 'turn-mix',
+    decisionId: 'decision-mix', routeAttemptId: 'attempt-mix', routeGeneration: 2, attemptNo: 2,
+    providerId: 'claude-relay', providerRevision: 'revision-relay' };
+  for (const [providerRoute, expected] of [[{ ...scope, model: 'claude-opus-5[1m]' },
+    'claude-opus-5[1m]'], [scope, ''], [null, 'glm-5.4']]) {
+    const fixture = controllerFixture();
+    fixture.controller.handleEvent({
+      type: 'system', subtype: 'init', session_id: 'auto-mix', is_streaming: true,
+      providerRouteProtocolVersion: 1, providerRoute, providerId: 'claude-relay',
+      providerSelection: { version: 1, mode: 'auto', protocol: 'anthropic', candidates: [] },
+      autoProvider: { providerId: 'zhipu', providerName: 'Zhipu GLM', model: 'glm-5.4' },
+    }, fixture.controller.beginGeneration());
+    assert.equal(fixture.state.activeProviderModel, expected);
+  }
+});
+
 test('only server init synchronizes streaming state and pending cancel ownership', () => {
   const fixture = controllerFixture();
   const generation = fixture.controller.beginGeneration();
