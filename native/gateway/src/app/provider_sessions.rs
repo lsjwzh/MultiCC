@@ -230,10 +230,11 @@ async fn apply_detach(app: &App, row: &Value, kind: &str, id: &str) -> Result<Va
 async fn detach_saved_cli(app: &App, reference: &Value, id: &str) -> Result<(), String> {
     let cli = text(reference, "cli").to_owned();
     let id = id.to_owned();
-    lifecycle::change_record(app, text(reference, "sessionId"), move |row, busy| {
-        if busy {
-            return Err("session configuration is active or pending".into());
-        }
+    // Saved lanes always belong to a non-active CLI (the active CLI surfaces
+    // as a role reference instead), so clearing one while the session is
+    // mid-turn on another CLI is safe; the edit serializes with turn state
+    // writes through the session lock.
+    lifecycle::change_record(app, text(reference, "sessionId"), move |row, _busy| {
         if row["cli"].as_str().unwrap_or("claude") == cli
             || matches!(row["type"].as_str(), Some("aux" | "gateway"))
         {
@@ -305,13 +306,15 @@ pub(super) async fn delete(
     let sessions = lifecycle::read_records(app).await?;
     let rows = sessions.as_array().ok_or("invalid session records")?;
     let found = references(app, rows, kind, id).await?;
+    // Force delete auto-clears presets and saved lanes; it stays unavailable
+    // only where nothing can be rewritten automatically: virtual pool
+    // members, and system (aux/gateway) sessions. Task execution slots are
+    // regular chat records — a lane held there detaches like any other.
     let forceable = !found.iter().any(|r| {
         r["kind"] == "virtual_member"
             || r["sessionId"].as_str().is_some_and(|id| {
                 rows.iter().any(|row| {
-                    row["id"] == id
-                        && (row["taskExecutionSlot"] == true
-                            || matches!(row["type"].as_str(), Some("aux" | "gateway")))
+                    row["id"] == id && matches!(row["type"].as_str(), Some("aux" | "gateway"))
                 })
             })
     });

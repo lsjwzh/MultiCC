@@ -312,6 +312,52 @@ async fn no_node_force_delete_detaches_active_and_saved_cli_routes() {
 }
 
 #[tokio::test]
+async fn no_node_force_delete_clears_task_slot_saved_and_active_lanes() {
+    let gateway = Gateway::start(|root| {
+        fs::write(
+            root.join("data/providers.json"),
+            json!([
+                {"appType":"claude","id":"slot-lane","name":"Slot saved lane"},
+                {"appType":"claude","id":"slot-active","name":"Slot active lane"}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(root.join("data/sessions.json"), json!([
+            {"id":"slot-saved","kind":"chat","cli":"codex","provider":"codex-official","model":"m",
+             "taskExecutionSlot":true,
+             "cliStates":{"claude":{"provider":"slot-lane","model":"m2"}}},
+            {"id":"slot-active","kind":"chat","cli":"claude","provider":"slot-active","model":"m3",
+             "taskExecutionSlot":true}
+        ]).to_string()).unwrap();
+    })
+    .await;
+
+    for (provider, session) in [("slot-lane", "slot-saved"), ("slot-active", "slot-active")] {
+        let path = format!("/api/providers/claude/{provider}");
+        let conflict = gateway.admin_json(Method::DELETE, &path, 409).await;
+        assert_eq!(
+            conflict["forceable"], true,
+            "task slots must not block force delete: {provider}"
+        );
+        let deleted = gateway
+            .admin_json(Method::DELETE, &format!("{path}?force=1"), 200)
+            .await;
+        assert_eq!(deleted["ok"], true, "force delete failed: {provider}");
+        let stored: Value =
+            serde_json::from_slice(&fs::read(gateway.root.join("data/sessions.json")).unwrap())
+                .unwrap();
+        let rows = stored.get("data").unwrap_or(&stored).as_array().unwrap();
+        let row = rows.iter().find(|r| r["id"] == session).unwrap();
+        if provider == "slot-lane" {
+            assert_eq!(row["cliStates"]["claude"]["provider"], Value::Null);
+        } else {
+            assert_eq!(row["provider"], Value::Null);
+        }
+    }
+}
+
+#[tokio::test]
 async fn no_node_force_delete_blocks_virtual_and_detaches_idle_pending_references() {
     let gateway = Gateway::start(|root| {
         let routes = json!([
