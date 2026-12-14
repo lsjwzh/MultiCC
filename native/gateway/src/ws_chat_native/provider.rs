@@ -59,6 +59,15 @@ pub(super) struct SmartRouteMeta {
     pub routing: Value,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct SmartCrossCliPlan {
+    pub cli: String,
+    pub provider_id: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub smart_route: SmartRouteMeta,
+}
+
 #[derive(Clone)]
 pub(super) struct Provider {
     pub id: String,
@@ -167,10 +176,14 @@ impl Provider {
         filter_terminal_candidates(&mut sel, &logins)?;
         refresh_expired_claude_candidates(app, &sel, attempted).await;
         let mut record_json = js::to_serde(record);
-        let external_verdict = if attempted.is_empty() {
+        let has_custom_rules = sel["routing"]["customRules"]
+            .as_str()
+            .and_then(multicc_core::smart_routing::clean_custom_rules)
+            .is_some();
+        let external_verdict = if attempted.is_empty() || has_custom_rules {
             if let Some(prompt) = prompt {
                 record_json["lastPromptText"] = json!(prompt);
-                prepare_smart_verdict(app, &record_json, &sel).await
+                prepare_smart_verdict(app, &record_json, &sel, attempted).await
             } else {
                 None
             }
@@ -201,15 +214,471 @@ impl Provider {
         Ok(loaded)
     }
 
+    pub(super) fn effort(&self) -> Option<&str> {
+        self.effort.as_deref()
+    }
+
     pub(super) fn uses_smart_routing(record: &V) -> bool {
-        if !super::store::is_claude(record) {
-            return false;
+        raw_smart_selection(record).is_some()
+    }
+
+    pub(super) fn uses_cross_cli_smart_routing(record: &V) -> bool {
+        raw_smart_selection(record)
+            .is_some_and(|sel| sel["cliSwitch"].as_str() == Some("routing"))
+    }
+
+    pub(super) fn has_custom_routing_rules(record: &V) -> bool {
+        raw_smart_selection(record).is_some_and(|sel| {
+            sel["routing"]["customRules"]
+                .as_str()
+                .and_then(multicc_core::smart_routing::clean_custom_rules)
+                .is_some()
+        })
+    }
+
+    /// 跨 CLI 智能路由（`cliSwitch == "routing"`）：将池中所有受支持 CLI（claude / codex / agy 等）
+    /// 的可用线路与前沿模型目录一并提交给 Aux/智能路由器决策。
+    /// 若当前处于 24h 缓存保护锁内（首轮且未触发升/降档、冷却或破锁词），返回 `Ok(None)` 以保持原线路缓存复用。
+    pub(super) async fn plan_smart_cross_cli_route(
+        app: &Arc<crate::app::App>,
+        record: &V,
+        prompt: &str,
+        attempted_providers: &[String],
+        attempted_clis: &[String],
+    ) -> Result<Option<SmartCrossCliPlan>, String> {
+        let Some(sel) = raw_smart_selection(record) else {
+            return Ok(None);
+        };
+        if sel["cliSwitch"].as_str() != Some("routing") {
+            return Ok(None);
         }
-        if let Ok(Some(sel)) = selection(record) {
-            return sel["routing"]["provider"] == "smart"
-                || sel["routing"]["tiering"] == "intelligence";
+        let home_cli = multicc_core::cli_capability::name_of(&super::store::cli(record));
+        let mut record_json = js::to_serde(record);
+        record_json["lastPromptText"] = json!(prompt);
+        let root = &app.data_root;
+        let home = &app.home_dir;
+        let now = auth_runtime::now_ms();
+        let (context_tokens, turn_count) = session_eval_meta(&record_json);
+        let tier_nudge = if attempted_providers.is_empty() && attempted_clis.is_empty() {
+            multicc_core::smart_routing::TierNudge::parse(record_json["smartTierNudge"].as_str())
+        } else {
+            None
+        };
+        let routing = &sel["routing"];
+        let reeval_interval = routing["reevalIntervalMs"]
+            .as_f64()
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .unwrap_or(multicc_core::auto_provider_config::DEFAULT_SMART_REEVAL_INTERVAL_MS as f64);
+
+        // 首轮在 24h 缓存保护窗口内且原 CLI 线路健康时直接返回 None，沿用原线路保护缓存
+        if attempted_providers.is_empty()
+            && attempted_clis.is_empty()
+            && reeval_interval > 0.0
+            && tier_nudge.is_none()
+            && sel["sticky"] != false
+        {
+            let key_matches = record_json["autoProviderLastRoute"]["selectionKey"]
+                == multicc_core::auto_provider_selection_key::key_of(
+                    &record_json["providerSelection"],
+                );
+            let locked_cli = record_json["autoProviderLastRoute"]["cli"]
+                .as_str()
+                .map(multicc_core::cli_capability::name_of);
+            let locked_pid = record_json["autoProviderLastRoute"]["providerId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if key_matches && locked_cli.as_deref() == Some(home_cli.as_str()) {
+                if let (Some(pid), Some(ts)) = (
+                    locked_pid,
+                    record_json["autoProviderLastRoute"]["lastActiveAt"]
+                        .as_f64()
+                        .or_else(|| record_json["autoProviderLastRoute"]["decidedAt"].as_f64())
+                        .filter(|n| n.is_finite() && *n > 0.0),
+                ) {
+                    let idle = now - ts;
+                    if idle >= -600_000.0 && idle < reeval_interval {
+                        let locked_model = record_json["autoProviderLastRoute"]["model"].as_str();
+                        let lock_cooling = multicc_core::route_health::evaluate_route(
+                            Some(root),
+                            &home_cli,
+                            pid,
+                            locked_model,
+                            now,
+                        )
+                        .state
+                            == "cooling_down";
+                        let limit_entries = load_limit_entries(root);
+                        let lock_exhausted = is_candidate_exhausted(
+                            &limit_entries,
+                            &home_cli,
+                            pid,
+                            locked_model,
+                            now,
+                        );
+                        if !lock_exhausted
+                            && !multicc_core::smart_routing::should_break_cache_lock(
+                                prompt,
+                                turn_count.max(1),
+                                tier_nudge,
+                                lock_cooling,
+                            )
+                        {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
         }
-        false
+
+        let logins = local_logins(root).await?;
+        let root_owned = root.to_owned();
+        let home_owned = home.to_owned();
+        let record_for_cands = record_json.clone();
+        let sel_for_cands = sel.clone();
+        let home_cli_for_cands = home_cli.clone();
+        let attempted_p_owned = attempted_providers.to_vec();
+        let attempted_c_owned = attempted_clis.to_vec();
+        let (health_notes, smart_candidates) = tokio::task::spawn_blocking(move || {
+            build_smart_candidates_for_pool(
+                &root_owned,
+                &home_owned,
+                &record_for_cands,
+                &sel_for_cands,
+                &logins,
+                &home_cli_for_cands,
+                true,
+                &attempted_p_owned,
+                &attempted_c_owned,
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+
+        if smart_candidates.is_empty() {
+            return Ok(None);
+        }
+
+        let allow_auto_effort = routing["allowAutoEffort"] != false;
+        let preference =
+            multicc_core::smart_routing::SmartPreference::parse(routing["preference"].as_str());
+        let custom_rules = routing["customRules"]
+            .as_str()
+            .and_then(multicc_core::smart_routing::clean_custom_rules);
+        let session_tier = last_route_tier(&record_json);
+        let previous_model = last_route_model(&record_json);
+        let previous_failed = !attempted_providers.is_empty() || !attempted_clis.is_empty();
+        let evaluator = routing["evaluator"].as_str().unwrap_or_else(|| {
+            if routing["gateway"].is_string() || routing["endpoint"].is_string() {
+                "jev"
+            } else {
+                "aux"
+            }
+        });
+        let timeout_ms = routing["auxTimeoutMs"]
+            .as_u64()
+            .unwrap_or(multicc_core::smart_routing::DEFAULT_AUX_EVAL_TIMEOUT_MS);
+
+        let gate_probe = multicc_core::smart_routing::TaskEvalInput {
+            text: prompt.to_string(),
+            context_tokens,
+            turn_count,
+            previous_failed,
+            tier_nudge,
+            custom_rules: custom_rules.clone(),
+            ..Default::default()
+        };
+        let external_verdict = match multicc_core::smart_routing::aux_gate(&gate_probe, session_tier)
+        {
+            multicc_core::smart_routing::AuxGate::Skip => None,
+            multicc_core::smart_routing::AuxGate::Inherit => {
+                session_tier.map(multicc_core::smart_routing::inherited_verdict)
+            }
+            multicc_core::smart_routing::AuxGate::Eval => {
+                let session_id = record_json["id"].as_str();
+                if evaluator == "jev" {
+                    Some(
+                        crate::app::auto_provider_routing::evaluate(
+                            app, routing, prompt, session_id,
+                        )
+                        .await,
+                    )
+                } else if evaluator.eq_ignore_ascii_case("aux") {
+                    let catalog = multicc_core::smart_routing::build_aux_candidate_specs(
+                        &smart_candidates,
+                        now,
+                        5.0 * 60_000.0,
+                        allow_auto_effort,
+                    );
+                    let eval_input = multicc_core::smart_routing::TaskEvalInput {
+                        text: prompt.to_string(),
+                        context_tokens,
+                        turn_count,
+                        previous_failed,
+                        route_health_notes: health_notes.clone(),
+                        candidate_catalog: catalog,
+                        preference: Some(preference),
+                        custom_rules: custom_rules.clone(),
+                        tier_nudge,
+                        previous_model: previous_model.clone(),
+                        previous_tier: session_tier,
+                        ..Default::default()
+                    };
+                    crate::app::smart_eval::evaluate_for_smart(
+                        root,
+                        home,
+                        session_id,
+                        &eval_input,
+                        evaluator,
+                        timeout_ms,
+                    )
+                    .await
+                } else {
+                    None
+                }
+            }
+        };
+
+        let evaluator_model = external_verdict
+            .as_ref()
+            .and_then(|v| v.evaluator_model.clone());
+        let jev_meta = external_verdict
+            .as_ref()
+            .filter(|v| v.source.as_deref() == Some("jev") && v.ok)
+            .map(|v| (v.tier_index, v.tier_count, v.code.clone()));
+        let sticky_pid = (sel["sticky"] != false
+            && record_json["autoProviderLastRoute"]["selectionKey"]
+                == multicc_core::auto_provider_selection_key::key_of(
+                    &record_json["providerSelection"],
+                ))
+        .then(|| {
+            record_json["autoProviderLastRoute"]["providerId"]
+                .as_str()
+                .map(ToOwned::to_owned)
+        })
+        .flatten();
+        let req = multicc_core::smart_routing::SmartSelectRequest {
+            home_cli: home_cli.clone(),
+            now_ms: now,
+            stale_after_ms: 5.0 * 60_000.0,
+            task: multicc_core::smart_routing::TaskEvalInput {
+                text: prompt.to_string(),
+                context_tokens,
+                turn_count,
+                previous_failed,
+                external_verdict,
+                route_health_notes: health_notes,
+                tier_nudge,
+                previous_model,
+                previous_tier: session_tier,
+                ..Default::default()
+            },
+            candidates: smart_candidates,
+            attempted_provider_ids: attempted_providers.to_vec(),
+            sticky_cli: Some(home_cli),
+            sticky_provider_id: sticky_pid,
+            sticky: sel["sticky"] != false,
+            prefer_max_quota: sel["preferMaxQuota"] != false,
+            allow_auto_effort,
+            allow_cross_cli: true,
+            allow_cross_trust: sel["allowCrossTrust"] == true,
+            background_active: false,
+            preference,
+            sticky_hysteresis: multicc_core::smart_routing::DEFAULT_STICKY_HYSTERESIS,
+            cross_cli_penalty: multicc_core::smart_routing::DEFAULT_CROSS_CLI_PENALTY,
+        };
+        let result = multicc_core::smart_routing::select_best(&req);
+        let trace = multicc_core::smart_routing::build_routing_trace(
+            &req,
+            &result,
+            routing["customRules"].as_str(),
+        );
+        let Some(picked) = result.chosen else {
+            return Ok(None);
+        };
+        let tier_str = result.demand.tier.as_str().to_owned();
+        let effective_eval_model = matches!(result.demand.source.as_str(), "aux" | "hybrid")
+            .then_some(evaluator_model)
+            .flatten();
+        let mut routing_meta = json!({
+            "source": "smart",
+            "evaluatorSource": result.demand.source,
+            "evaluatorModel": effective_eval_model,
+            "tier": tier_str,
+            "tierLabel": result.demand.tier.zh_label(),
+            "evalReason": result.demand.reason,
+            "fallbackReason": result.demand.fallback_reason,
+            "reasonCode": null,
+            "prevProviderName": null,
+            "latencyMs": result.demand.latency_ms,
+            "cacheLocked": false,
+            "reasonSummary": result.reason_summary,
+            "trace": trace,
+        });
+        if let Some((tier_index, tier_count, code)) = jev_meta {
+            if let Some(obj) = routing_meta.as_object_mut() {
+                if let Some(idx) = tier_index {
+                    obj.insert("tierIndex".into(), json!(idx));
+                }
+                if let Some(cnt) = tier_count {
+                    obj.insert("tierCount".into(), json!(cnt));
+                }
+                if let Some(code) = code {
+                    obj.insert("reasonCode".into(), json!(code));
+                }
+            }
+        }
+        let target_cli = multicc_core::cli_capability::name_of(&picked.cli);
+        Ok(Some(SmartCrossCliPlan {
+            cli: target_cli,
+            provider_id: picked.provider_id,
+            model: picked.model,
+            effort: picked.effort,
+            smart_route: SmartRouteMeta {
+                tier: Some(tier_str),
+                preferred_tier: None,
+                routing: routing_meta,
+            },
+        }))
+    }
+
+    /// 按 `plan_smart_cross_cli_route` 产出的精确 `(cli, provider_id, model, effort)` 加载 Provider，
+    /// 并附带完整的 `SmartRouteMeta`（确保 claude / codex / agy 均展示一致的判定详情）。
+    pub(super) async fn load_planned(
+        app: &Arc<crate::app::App>,
+        record: &V,
+        plan: &SmartCrossCliPlan,
+    ) -> Result<Option<Self>, String> {
+        let root = app.data_root.clone();
+        let home = app.home_dir.clone();
+        let plan_owned = plan.clone();
+        let record_owned = record.clone();
+        let mut loaded = match plan.cli.as_str() {
+            "claude" => {
+                let mut loaded = tokio::task::spawn_blocking(move || {
+                    let list = stored_catalog(&root)?.unwrap_or_default();
+                    let Some(config) =
+                        lookup_claude_provider(&root, &home, &list, &plan_owned.provider_id)?
+                    else {
+                        return Err("provider_not_found".to_string());
+                    };
+                    let mut p = Self::configured_claude(
+                        config,
+                        plan_owned.provider_id.clone(),
+                        plan_owned.model.clone(),
+                        &home,
+                        &root,
+                    )?;
+                    if let Some(provider) = p.as_mut() {
+                        if let Some(model) = plan_owned.model.clone() {
+                            provider.model = Some(model);
+                        }
+                        if let Some(effort) = plan_owned.effort.clone() {
+                            provider.effort = Some(effort);
+                        }
+                    }
+                    Ok(p)
+                })
+                .await
+                .map_err(|error| error.to_string())??;
+                if let Some(provider) = loaded.as_mut() {
+                    provider.subagent =
+                        Self::load_claude_subagent(&app.data_root, &app.home_dir, record).await;
+                }
+                loaded
+            }
+            "codex" => {
+                if plan.provider_id == "codex-official" {
+                    None
+                } else {
+                    tokio::task::spawn_blocking(move || {
+                        let list = stored_catalog(&root)?.unwrap_or_default();
+                        let Some(config) =
+                            lookup_codex_provider(&root, &home, &list, &plan_owned.provider_id)?
+                        else {
+                            return Err("provider_not_found".to_string());
+                        };
+                        let mut p = Self::configured_codex(
+                            config,
+                            plan_owned.provider_id.clone(),
+                            plan_owned.model.clone(),
+                            &home,
+                            &root,
+                        )?;
+                        if let Some(model) = plan_owned.model.clone() {
+                            p.model = Some(model);
+                        }
+                        if let Some(effort) = plan_owned.effort.clone() {
+                            p.effort = Some(effort);
+                        }
+                        Ok(Some(p))
+                    })
+                    .await
+                    .map_err(|error| error.to_string())??
+                }
+            }
+            lane => {
+                let lane_owned = lane.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    if multicc_core::provider_registry::NativeProviderLine::parse(
+                        &plan_owned.provider_id,
+                    )
+                    .is_some_and(|line| line.cli() == lane_owned)
+                    {
+                    let mut p = Self::make_native_line(
+                        &root,
+                        &lane_owned,
+                        plan_owned.provider_id.clone(),
+                        plan_owned.model.clone(),
+                    );
+                    if lane_owned == "agy" {
+                        let record_json = js::to_serde(&record_owned);
+                        let (agy_name, _, _) = collect_agy_provider_info(&home, &record_json);
+                        if !agy_name.is_empty() {
+                            p.name = agy_name;
+                        }
+                    }
+                    if let Some(effort) = plan_owned.effort.clone() {
+                        p.effort = Some(effort);
+                    }
+                    return Ok::<Option<Self>, String>(Some(p));
+                    }
+                    if multicc_core::provider_catalog::is_official_provider_id(
+                        &lane_owned,
+                        Some(&json!(plan_owned.provider_id)),
+                    ) {
+                        return Ok(None);
+                    }
+                    if !super::cli_runner::env::supports_vendor_provider(&lane_owned) {
+                        return Ok(None);
+                    }
+                    let mut p = super::cli_runner::env::prepare_vendor_provider_for_candidate(
+                        &root,
+                        &home,
+                        &lane_owned,
+                        &record_owned,
+                        &plan_owned.provider_id,
+                        plan_owned.model.as_deref(),
+                    )?
+                    .map(|vendor_plan| Self::from_vendor_plan(&root, vendor_plan));
+                    if let Some(provider) = p.as_mut() {
+                        if let Some(model) = plan_owned.model.clone() {
+                            provider.model = Some(model);
+                        }
+                        if let Some(effort) = plan_owned.effort.clone() {
+                            provider.effort = Some(effort);
+                        }
+                    }
+                    Ok(p)
+                })
+                .await
+                .map_err(|error| error.to_string())??
+            }
+        };
+        if let Some(provider) = loaded.as_mut() {
+            provider.smart_route = Some(plan.smart_route.clone());
+        }
+        Ok(loaded)
     }
 
     pub(super) fn auto_route_payload(
@@ -1362,8 +1831,23 @@ fn resolve_claude_subagent_model(env: &Value, model: &str) -> String {
         .to_owned()
 }
 
+fn raw_auto_selection(record: &V) -> Option<Value> {
+    let raw = js::to_serde(record.get("providerSelection")?);
+    (raw.get("mode").and_then(Value::as_str) == Some("auto")
+        && raw.get("candidates").and_then(Value::as_array).is_some())
+    .then_some(raw)
+}
+
+fn raw_smart_selection(record: &V) -> Option<Value> {
+    let raw = raw_auto_selection(record)?;
+    let routing = raw.get("routing")?;
+    (routing["provider"].as_str() == Some("smart")
+        || routing["tiering"].as_str() == Some("intelligence"))
+    .then_some(raw)
+}
+
 pub(super) fn remembered_route(record: &V, route: &super::route::Route) -> Option<V> {
-    selection(record).ok().flatten()?;
+    raw_auto_selection(record)?;
     let selection_key = multicc_core::auto_provider_selection_key::key_of(&js::to_serde(
         record.get("providerSelection")?,
     ));
@@ -2121,10 +2605,253 @@ fn last_route_model(record: &Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+fn collect_codex_provider_models(config: &Value, home: &Path, is_official: bool) -> Vec<String> {
+    let mut models = Vec::new();
+    push_catalog_models(&mut models, config["modelOptions"].as_array());
+    push_catalog_models(
+        &mut models,
+        config["settingsConfig"]["modelCatalog"]["models"].as_array(),
+    );
+    push_catalog_models(&mut models, config["relayModelCatalog"]["models"].as_array());
+    if models.is_empty() && is_official {
+        if let Ok(raw) = multicc_core::codex_models::load(&home.to_string_lossy()) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                push_catalog_models(&mut models, parsed["models"].as_array());
+            }
+        }
+    }
+    models
+}
+
+fn collect_agy_provider_info(home: &Path, record_json: &Value) -> (String, Vec<String>, bool) {
+    let explicit_id = record_json["cliAccounts"]["agy"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let active = explicit_id.or_else(|| multicc_core::agy_accounts::active_id(home));
+    let (provider_name, is_official) = match active.as_deref() {
+        Some(acct_id) => {
+            if let Some((label, _)) = multicc_core::agy_accounts::get_remote_account(home, acct_id)
+            {
+                let trimmed = label.trim();
+                let decorated = if trimmed.is_empty() {
+                    "Antigravity · 远程共享".to_string()
+                } else if trimmed.contains("借用")
+                    || trimmed.contains("借道")
+                    || trimmed.contains("共享")
+                {
+                    format!("Antigravity · {trimmed}")
+                } else {
+                    format!("Antigravity · {trimmed} · 远程共享")
+                };
+                (decorated, false)
+            } else if let Some(label) =
+                multicc_core::agy_accounts::get_local_account_label(home, acct_id)
+            {
+                let trimmed = label.trim();
+                let name = if trimmed.is_empty() {
+                    "Antigravity".to_string()
+                } else {
+                    format!("Antigravity · {trimmed}")
+                };
+                (name, true)
+            } else {
+                ("Antigravity".to_string(), true)
+            }
+        }
+        None => ("Antigravity".to_string(), true),
+    };
+    let key = active.unwrap_or_else(|| "__default__".to_string());
+    let cache_path = multicc_core::agy_accounts::account_root(home)
+        .join("model-cache")
+        .join(format!("{key}.json"));
+    let mut models = Vec::new();
+    if let Ok(raw) = std::fs::read_to_string(&cache_path) {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+            if let Some(map) = parsed["models"].as_object() {
+                for model_id in map.keys() {
+                    push_unique_model(&mut models, model_id);
+                }
+            }
+        }
+    }
+    (provider_name, models, is_official)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_smart_candidates_for_pool(
+    root: &Path,
+    home: &Path,
+    record_json: &Value,
+    selection: &Value,
+    logins: &LocalLogins,
+    home_cli: &str,
+    allow_cross_cli: bool,
+    attempted_providers: &[String],
+    attempted_clis: &[String],
+) -> (Vec<String>, Vec<multicc_core::smart_routing::SmartCandidateInput>) {
+    let now = auth_runtime::now_ms();
+    let limits_file = root.join("provider-limit-cache.db");
+    let snap_json = provider_limit_store::Store::open_existing(&limits_file)
+        .ok()
+        .and_then(|store| store.snapshot().ok())
+        .map(|snap| js::to_serde(&snap))
+        .unwrap_or(Value::Null);
+    if let Some(map) = snap_json.get("entries").and_then(Value::as_object) {
+        for (k, entry) in map {
+            if let Some((cli, pid)) = k.split_once(':') {
+                multicc_core::route_health::sync_limit_entry(Some(root), cli, pid, entry, now);
+            }
+        }
+    }
+    let notes = multicc_core::route_health::active_context_notes(Some(root), now);
+    let mut smart_cands = Vec::new();
+    let list = stored_catalog(root).ok().flatten().unwrap_or_default();
+    let record_v = js::from_serde(record_json);
+    let Some(rows) = selection["candidates"].as_array() else {
+        return (notes, smart_cands);
+    };
+    for (idx, row) in rows.iter().enumerate() {
+        if row["enabled"] == false {
+            continue;
+        }
+        let Some(id) = row["providerId"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if logins.terminal_disabled(id)
+            || attempted_providers.iter().any(|seen| seen == id)
+        {
+            continue;
+        }
+        let lane_raw = row["cli"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(home_cli);
+        let lane = multicc_core::cli_capability::name_of(lane_raw);
+        if attempted_clis.iter().any(|seen| seen == &lane) {
+            continue;
+        }
+        if !allow_cross_cli && lane != home_cli {
+            continue;
+        }
+        if allow_cross_cli
+            && lane != home_cli
+            && !multicc_core::cli_switch::SUPPORTED_CHAT_CLIS.contains(&lane.as_str())
+        {
+            continue;
+        }
+        let row_model = row["model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(ToOwned::to_owned);
+        let (provider_name, model, model_options, is_official) = match lane.as_str() {
+            "claude" => {
+                let Ok(Some(config)) = lookup_claude_provider(root, home, &list, id) else {
+                    continue;
+                };
+                match Provider::configured_claude(
+                    config.clone(),
+                    id.to_owned(),
+                    row_model.clone(),
+                    home,
+                    root,
+                ) {
+                    Ok(Some(provider)) => (
+                        provider.name.clone(),
+                        provider.model.clone(),
+                        collect_provider_models(&provider),
+                        provider.provider["isOfficial"] == true
+                            || provider.provider["builtinOfficial"] == true,
+                    ),
+                    Ok(None) => (
+                        config["name"].as_str().unwrap_or(id).to_owned(),
+                        row_model,
+                        read_official_claude_models(root),
+                        true,
+                    ),
+                    Err(_) => continue,
+                }
+            }
+            "codex" => {
+                if id == "codex-official" {
+                    let models = collect_codex_provider_models(&Value::Null, home, true);
+                    ("Codex Official".to_string(), row_model, models, true)
+                } else {
+                    let Ok(Some(config)) = lookup_codex_provider(root, home, &list, id) else {
+                        continue;
+                    };
+                    let official = config["isOfficial"] == true
+                        || config["builtinOfficial"] == true
+                        || provider_catalog::is_official_provider_id("codex", Some(&json!(id)));
+                    let name = config["name"].as_str().unwrap_or(id).to_owned();
+                    let models = collect_codex_provider_models(&config, home, official);
+                    (name, row_model, models, official)
+                }
+            }
+            "agy" => {
+                if agy_unavailable(logins, home, &record_v) {
+                    continue;
+                }
+                let (name, models, official) = collect_agy_provider_info(home, record_json);
+                (name, row_model, models, official)
+            }
+            other_lane => {
+                let native_name = multicc_core::provider_registry::NativeProviderLine::parse(id)
+                    .filter(|line| line.cli() == other_lane)
+                    .map(|line| line.name().to_owned());
+                let name = native_name.unwrap_or_else(|| {
+                    list.iter()
+                        .find(|p| p["id"].as_str() == Some(id))
+                        .and_then(|p| p["name"].as_str())
+                        .unwrap_or(id)
+                        .to_owned()
+                });
+                let official = multicc_core::provider_registry::NativeProviderLine::parse(id)
+                    .is_some()
+                    || provider_catalog::is_official_provider_id(other_lane, Some(&json!(id)));
+                (name, row_model, Vec::new(), official)
+            }
+        };
+        let key = format!("{lane}:{id}");
+        let entry = snap_json.get("entries").and_then(|m| m.get(&key)).cloned();
+        let route_health_sig =
+            multicc_core::route_health::evaluate_route(Some(root), &lane, id, None, now);
+        let mut pool_models: Vec<String> = model.iter().cloned().collect();
+        pool_models.extend(model_options.iter().cloned());
+        let blocked_models =
+            multicc_core::route_health::blocked_models(Some(root), &lane, id, &pool_models, now);
+        smart_cands.push(multicc_core::smart_routing::SmartCandidateInput {
+            index: idx,
+            cli: lane,
+            provider_id: id.to_string(),
+            provider_name,
+            enabled: true,
+            model,
+            model_options,
+            auto_model: row["autoModel"] == true,
+            effort: row["effort"].as_str().map(ToOwned::to_owned),
+            priority: row["priority"].as_i64().unwrap_or(idx as i64 + 1),
+            is_official,
+            cli_available: true,
+            limit_entry: entry,
+            guard_blocked_reason: None,
+            in_flight_turns: 0,
+            claude_workflow: row["claudeWorkflow"].as_bool(),
+            route_health: Some(route_health_sig),
+            blocked_models,
+        });
+    }
+    (notes, smart_cands)
+}
+
 async fn prepare_smart_verdict(
     app: &crate::app::App,
     record: &Value,
     selection: &Value,
+    attempted: &[String],
 ) -> Option<multicc_core::smart_routing::ExternalVerdict> {
     let routing = selection.get("routing")?;
     let smart = routing["provider"].as_str() == Some("smart")
@@ -2152,17 +2879,22 @@ async fn prepare_smart_verdict(
     }
     let (context_tokens, turn_count) = session_eval_meta(record);
     let session_tier = last_route_tier(record);
-    let tier_nudge =
-        multicc_core::smart_routing::TierNudge::parse(record["smartTierNudge"].as_str());
+    let tier_nudge = if attempted.is_empty() {
+        multicc_core::smart_routing::TierNudge::parse(record["smartTierNudge"].as_str())
+    } else {
+        None
+    };
     let custom_rules = routing["customRules"]
         .as_str()
         .and_then(multicc_core::smart_routing::clean_custom_rules);
+    let previous_failed = !attempted.is_empty();
     // 门控：免评估 / 继承上次档位 / 送 Aux。判定单元是「会话状态 × 当前消息」，
     // 同时透传 tier_nudge（升/降档必重评）与 custom_rules（首轮有规则不被寒暄词表截断）。
     let gate_probe = multicc_core::smart_routing::TaskEvalInput {
         text: prompt_text.to_string(),
         context_tokens,
         turn_count,
+        previous_failed,
         tier_nudge,
         custom_rules: custom_rules.clone(),
         ..Default::default()
@@ -2175,12 +2907,12 @@ async fn prepare_smart_verdict(
         multicc_core::smart_routing::AuxGate::Eval => {}
     }
 
-    // 若在 24h 缓存保护窗口内且未触发升/降档、线路冷却或显式高强度/纠错升级，跳过 Aux 调用保护缓存与延迟
+    // 若在 24h 缓存保护窗口内且未触发升/降档、重试、线路冷却或显式高强度/纠错升级，跳过 Aux 调用保护缓存与延迟
     let reeval_interval = routing["reevalIntervalMs"]
         .as_f64()
         .filter(|n| n.is_finite() && *n >= 0.0)
         .unwrap_or(multicc_core::auto_provider_config::DEFAULT_SMART_REEVAL_INTERVAL_MS as f64);
-    if reeval_interval > 0.0 && tier_nudge.is_none() {
+    if attempted.is_empty() && reeval_interval > 0.0 && tier_nudge.is_none() {
         if let Some(ts) = record["autoProviderLastRoute"]["lastActiveAt"]
             .as_f64()
             .or_else(|| record["autoProviderLastRoute"]["decidedAt"].as_f64())
@@ -2230,111 +2962,22 @@ async fn prepare_smart_verdict(
     let root_for_health = root.to_path_buf();
     let home_for_health = app.home_dir.clone();
     let selection_for_aux = selection.clone();
+    let record_for_aux = record.clone();
+    let attempted_owned = attempted.to_vec();
+    let logins = local_logins(root).await.ok()?;
     let (health_notes, candidate_catalog) = tokio::task::spawn_blocking(move || {
         let now = auth_runtime::now_ms();
-        let limits_file = root_for_health.join("provider-limit-cache.db");
-        let snap_json = provider_limit_store::Store::open_existing(&limits_file)
-            .ok()
-            .and_then(|store| store.snapshot().ok())
-            .map(|snap| js::to_serde(&snap))
-            .unwrap_or(Value::Null);
-        if let Some(map) = snap_json.get("entries").and_then(Value::as_object) {
-            for (k, entry) in map {
-                if let Some((cli, pid)) = k.split_once(':') {
-                    multicc_core::route_health::sync_limit_entry(
-                        Some(&root_for_health),
-                        cli,
-                        pid,
-                        entry,
-                        now,
-                    );
-                }
-            }
-        }
-        let notes = multicc_core::route_health::active_context_notes(Some(&root_for_health), now);
-        let mut smart_cands = Vec::new();
-        let list = stored_catalog(&root_for_health)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        if let Some(rows) = selection_for_aux["candidates"].as_array() {
-            for (idx, row) in rows.iter().enumerate() {
-                if row["enabled"] == false {
-                    continue;
-                }
-                let Some(id) = row["providerId"].as_str() else {
-                    continue;
-                };
-                let Ok(Some(config)) =
-                    lookup_claude_provider(&root_for_health, &home_for_health, &list, id)
-                else {
-                    continue;
-                };
-                let configured = Provider::configured_claude(
-                    config.clone(),
-                    id.to_owned(),
-                    row["model"].as_str().map(ToOwned::to_owned),
-                    &home_for_health,
-                    &root_for_health,
-                );
-                let (provider_name, model, model_options, is_official) = match configured {
-                    Ok(Some(provider)) => (
-                        provider.name.clone(),
-                        provider.model.clone(),
-                        collect_provider_models(&provider),
-                        provider.provider["isOfficial"] == true
-                            || provider.provider["builtinOfficial"] == true,
-                    ),
-                    Ok(None) => (
-                        config["name"].as_str().unwrap_or(id).to_owned(),
-                        row["model"].as_str().map(ToOwned::to_owned),
-                        Vec::new(),
-                        true,
-                    ),
-                    Err(_) => continue,
-                };
-                let key = format!("claude:{id}");
-                let entry = snap_json.get("entries").and_then(|m| m.get(&key)).cloned();
-                // 线路级信号只看 provider/CLI 层（model=None）；型号级阻断单独落到
-                // blocked_models，避免默认型号坏掉时整条线路被误排除。
-                let route_health_sig = multicc_core::route_health::evaluate_route(
-                    Some(&root_for_health),
-                    "claude",
-                    id,
-                    None,
-                    now,
-                );
-                let mut pool_models: Vec<String> = model.iter().cloned().collect();
-                pool_models.extend(model_options.iter().cloned());
-                let blocked_models = multicc_core::route_health::blocked_models(
-                    Some(&root_for_health),
-                    "claude",
-                    id,
-                    &pool_models,
-                    now,
-                );
-                smart_cands.push(multicc_core::smart_routing::SmartCandidateInput {
-                    index: idx,
-                    cli: "claude".to_string(),
-                    provider_id: id.to_string(),
-                    provider_name,
-                    enabled: true,
-                    model,
-                    model_options,
-                    auto_model: row["autoModel"] == true,
-                    effort: row["effort"].as_str().map(ToOwned::to_owned),
-                    priority: row["priority"].as_i64().unwrap_or(idx as i64 + 1),
-                    is_official,
-                    cli_available: true,
-                    limit_entry: entry,
-                    guard_blocked_reason: None,
-                    in_flight_turns: 0,
-                    claude_workflow: row["claudeWorkflow"].as_bool(),
-                    route_health: Some(route_health_sig),
-                    blocked_models,
-                });
-            }
-        }
+        let (notes, smart_cands) = build_smart_candidates_for_pool(
+            &root_for_health,
+            &home_for_health,
+            &record_for_aux,
+            &selection_for_aux,
+            &logins,
+            "claude",
+            false,
+            &attempted_owned,
+            &[],
+        );
         let specs = multicc_core::smart_routing::build_aux_candidate_specs(
             &smart_cands,
             now,
@@ -2349,6 +2992,7 @@ async fn prepare_smart_verdict(
         text: prompt_text.to_string(),
         context_tokens,
         turn_count,
+        previous_failed,
         route_health_notes: health_notes,
         candidate_catalog,
         preference: Some(preference),
@@ -4601,5 +5245,138 @@ mod tests {
         assert!(collected.contains(&"claude-sonnet-5-5".to_string()));
         assert!(collected.contains(&"claude-fable-5-2".to_string()));
         assert!(collected.contains(&"claude-haiku-5-5".to_string()));
+    }
+
+    #[test]
+    fn cross_cli_pool_builder_exposes_claude_codex_and_agy_with_models_and_skips_attempted() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-provider-cross-cli-{}",
+            random_id::random_uuid_v4().unwrap()
+        ));
+        let root = dir.join("data");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&root).unwrap();
+        let agy_root = multicc_core::agy_accounts::account_root(&home);
+        std::fs::create_dir_all(agy_root.join("model-cache")).unwrap();
+        std::fs::write(
+            agy_root.join("active.json"),
+            r#"{"id":"008c8b7ced2cdeb9"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            agy_root.join("008c8b7ced2cdeb9.json"),
+            serde_json::to_string(&json!({
+                "id": "008c8b7ced2cdeb9",
+                "kind": "remote",
+                "label": "panwenye007 · SSH 借用",
+                "remote": {
+                    "transport": "ssh",
+                    "sshTarget": "pan@example.com",
+                    "sshPort": 22
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            agy_root.join("model-cache/008c8b7ced2cdeb9.json"),
+            serde_json::to_string(&json!({
+                "fetched": 1797235136,
+                "models": {
+                    "gemini-4-neon-high": "Gemini 4 Neon (High)",
+                    "claude-opus-5-5-high": "Claude Opus 5.5 (High)"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("providers.json"),
+            serde_json::to_string(&json!([
+                {
+                    "id": "claude-borrow-1",
+                    "appType": "claude",
+                    "apiFormat": "anthropic",
+                    "name": "Claude 账号 · demo · 远程共享",
+                    "settingsConfig": {
+                        "env": {
+                            "ANTHROPIC_BASE_URL": "https://relay.example.com/v1",
+                            "ANTHROPIC_API_KEY": "sk-test",
+                            "ANTHROPIC_MODEL": "claude-opus-5[1m]"
+                        },
+                        "modelCatalog": {
+                            "models": [{"model": "claude-opus-5-5"}, {"model": "claude-sonnet-5-5"}]
+                        }
+                    }
+                },
+                {
+                    "id": "codex-borrow-1",
+                    "appType": "codex",
+                    "apiFormat": "openai_responses",
+                    "name": "Codex 账号 · panwenye007 · 远程共享",
+                    "settingsConfig": {
+                        "modelCatalog": {
+                            "models": [{"model": "gpt-6.3-astra"}, {"model": "gpt-6.2-astra"}]
+                        }
+                    }
+                }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let selection = json!({
+            "mode": "auto",
+            "cliSwitch": "routing",
+            "routing": {
+                "provider": "smart",
+                "tiering": "intelligence",
+                "customRules": "优先使用claude借道账号的opus5.5，其次使用agy的借道 neon，最后codex借道的6.3astra"
+            },
+            "candidates": [
+                {"providerId": "claude-borrow-1", "cli": "claude", "enabled": true, "autoModel": true, "priority": 1},
+                {"providerId": "agy-native:agy", "cli": "agy", "enabled": true, "autoModel": true, "priority": 2},
+                {"providerId": "codex-borrow-1", "cli": "codex", "enabled": true, "autoModel": true, "priority": 3}
+            ]
+        });
+        let record_json = json!({"id": "s1", "cli": "claude", "providerSelection": selection});
+        let logins = LocalLogins::read(&root).unwrap();
+        let (_, all_cands) = build_smart_candidates_for_pool(
+            &root,
+            &home,
+            &record_json,
+            &selection,
+            &logins,
+            "claude",
+            true,
+            &[],
+            &[],
+        );
+        assert_eq!(all_cands.len(), 3);
+        let agy = all_cands.iter().find(|c| c.cli == "agy").expect("agy candidate");
+        assert!(agy.provider_name.contains("SSH 借用"));
+        assert!(agy.model_options.iter().any(|m| m == "gemini-4-neon-high"));
+        let codex = all_cands
+            .iter()
+            .find(|c| c.cli == "codex")
+            .expect("codex candidate");
+        assert!(codex.model_options.iter().any(|m| m == "gpt-6.3-astra"));
+
+        // failover 时剔除已失败的 claude-borrow-1，仍保留 agy 与 codex 供 Aux 按次优先级选择
+        let (_, after_fail) = build_smart_candidates_for_pool(
+            &root,
+            &home,
+            &record_json,
+            &selection,
+            &logins,
+            "claude",
+            true,
+            &["claude-borrow-1".to_string()],
+            &[],
+        );
+        assert_eq!(after_fail.len(), 2);
+        assert!(after_fail.iter().all(|c| c.provider_id != "claude-borrow-1"));
+        assert!(after_fail.iter().any(|c| c.cli == "agy"));
+        assert!(after_fail.iter().any(|c| c.cli == "codex"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

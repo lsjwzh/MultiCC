@@ -293,6 +293,7 @@ pub(super) fn apply_auto_switch(
     row: &mut Value,
     target: &str,
     target_model: Option<&str>,
+    target_effort: Option<&str>,
 ) -> Result<(), String> {
     let shared_selection = row["providerSelection"].clone();
     apply(root, home, id, row, target, false)?;
@@ -300,6 +301,9 @@ pub(super) fn apply_auto_switch(
     row["provider"] = Value::Null;
     if let Some(model) = target_model.map(str::trim).filter(|m| !m.is_empty()) {
         row["model"] = json!(model);
+    }
+    if let Some(effort) = target_effort.map(str::trim).filter(|e| !e.is_empty()) {
+        row["effort"] = json!(effort);
     }
     Ok(())
 }

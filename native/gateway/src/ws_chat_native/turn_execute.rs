@@ -906,6 +906,58 @@ async fn resolve_failover_provider<'a>(
     attempted_provider_ids: &[String],
     attempted_clis: &mut Vec<String>,
 ) -> Option<Option<provider::Provider>> {
+    if provider::Provider::uses_cross_cli_smart_routing(active_record)
+        && provider::Provider::has_custom_routing_rules(active_record)
+    {
+        if let Ok(Some(plan)) = provider::Provider::plan_smart_cross_cli_route(
+            app,
+            active_record,
+            prompt,
+            attempted_provider_ids,
+            attempted_clis,
+        )
+        .await
+        {
+            if plan.cli != active_cli_canonical {
+                if let Ok(Some(updated_record)) = apply_auto_cross_cli_switch_record(
+                    app,
+                    id,
+                    &plan.cli,
+                    plan.model.as_deref(),
+                    plan.effort.as_deref(),
+                )
+                .await
+                {
+                    {
+                        let mut state = session.lock().await;
+                        lifecycle::refresh_live(&mut state, updated_record.clone(), None).await;
+                    }
+                    if let Some(handoff) = history::pending_checkpoint(&updated_record) {
+                        if let Ok(checkpoint) =
+                            multicc_core::cli_switch::render_handoff_prompt(Some(handoff))
+                        {
+                            *provider_prompt = Cow::Owned(format!(
+                                "{}{}",
+                                checkpoint.as_str_lossy(),
+                                base_provider_prompt
+                            ));
+                        }
+                    }
+                    *active_record = updated_record.clone();
+                    *launched_record = updated_record;
+                    if let Ok(provider) =
+                        provider::Provider::load_planned(app, active_record, &plan).await
+                    {
+                        return Some(provider);
+                    }
+                }
+            } else if let Ok(provider) =
+                provider::Provider::load_planned(app, active_record, &plan).await
+            {
+                return Some(provider);
+            }
+        }
+    }
     match provider::Provider::load_with_attempted(
         app,
         active_record,
@@ -933,6 +985,7 @@ async fn resolve_failover_provider<'a>(
                     id,
                     &target_cli,
                     target_model.as_deref(),
+                    None,
                 )
                 .await
                 else {

@@ -102,6 +102,7 @@ pub(super) async fn apply_auto_cross_cli_switch_record(
     id: &str,
     target_cli: &str,
     target_model: Option<&str>,
+    target_effort: Option<&str>,
 ) -> Result<Option<V>, String> {
     let (_, availability) = launch::init_facts(
         app,
@@ -117,6 +118,7 @@ pub(super) async fn apply_auto_cross_cli_switch_record(
     let session_id = id.to_owned();
     let target = target_cli.to_owned();
     let model = target_model.map(ToOwned::to_owned);
+    let effort = target_effort.map(ToOwned::to_owned);
     let _records = app.native_chat.records.lock().await;
     let owner = app.session_records()?;
     let updated = shell::blocking(move || {
@@ -129,6 +131,7 @@ pub(super) async fn apply_auto_cross_cli_switch_record(
                 &mut row,
                 &target,
                 model.as_deref(),
+                effort.as_deref(),
             )
             .is_ok()
             {
@@ -188,21 +191,6 @@ pub(super) async fn prepare_turn(
     if let Some(answer) = answer {
         validate_pending_question_answer(answer, &snapshot.pending, &snapshot.category)?;
     }
-    if let Some(target_cli) =
-        provider::should_preempt_cross_cli(&app.data_root, &app.home_dir, &state.stored.record)
-    {
-        if let Ok(Some(updated)) =
-            apply_auto_cross_cli_switch_record(app, id, &target_cli, None).await
-        {
-            lifecycle::refresh_live(state, updated, None).await;
-        }
-    }
-    if let Err(error) = history::auto_rotate_idle_if_needed(app, id, state, answer.is_some()).await
-    {
-        eprintln!("[multicc-gateway] auto idle context rollover skipped ({id}): {error}");
-    }
-    let is_system_session = prompt_assembly::is_system_session(&state.stored.record);
-    let has_pending_checkpoint = history::pending_checkpoint(&state.stored.record).is_some();
     let (turn_id, message_id, prompt_uuid) = (
         previous
             .as_ref()
@@ -211,6 +199,66 @@ pub(super) async fn prepare_turn(
         new_id("m")?,
         random_id::random_uuid_v4().map_err(|error| ("internal_error", error.to_string()))?,
     );
+    let mut preplanned_smart: Option<provider::SmartCrossCliPlan> = None;
+    let mut smart_waiting_emitted = false;
+    if provider::Provider::uses_cross_cli_smart_routing(&state.stored.record) {
+        smart_waiting_emitted = true;
+        app.native_chat.publish(
+            id,
+            value(json!({
+                "type": "message_admission_progress",
+                "stage": "auto_provider_routing",
+                "state": "waiting",
+                "turnId": turn_id,
+            })),
+            false,
+        );
+        if let Ok(Some(plan)) = provider::Provider::plan_smart_cross_cli_route(
+            app,
+            &state.stored.record,
+            prompt,
+            &[],
+            &[],
+        )
+        .await
+        {
+            let current_cli =
+                multicc_core::cli_capability::name_of(&store::cli(&state.stored.record));
+            if plan.cli != current_cli {
+                if let Ok(Some(updated)) = apply_auto_cross_cli_switch_record(
+                    app,
+                    id,
+                    &plan.cli,
+                    plan.model.as_deref(),
+                    plan.effort.as_deref(),
+                )
+                .await
+                {
+                    lifecycle::refresh_live(state, updated, None).await;
+                    preplanned_smart = Some(plan);
+                }
+            } else {
+                preplanned_smart = Some(plan);
+            }
+        }
+    }
+    if preplanned_smart.is_none() {
+        if let Some(target_cli) =
+            provider::should_preempt_cross_cli(&app.data_root, &app.home_dir, &state.stored.record)
+        {
+            if let Ok(Some(updated)) =
+                apply_auto_cross_cli_switch_record(app, id, &target_cli, None, None).await
+            {
+                lifecycle::refresh_live(state, updated, None).await;
+            }
+        }
+    }
+    if let Err(error) = history::auto_rotate_idle_if_needed(app, id, state, answer.is_some()).await
+    {
+        eprintln!("[multicc-gateway] auto idle context rollover skipped ({id}): {error}");
+    }
+    let is_system_session = prompt_assembly::is_system_session(&state.stored.record);
+    let has_pending_checkpoint = history::pending_checkpoint(&state.stored.record).is_some();
 
     let (mut runner, mut reference_seed) = build_initial_runner(
         app,
@@ -247,8 +295,17 @@ pub(super) async fn prepare_turn(
         &curated_lines,
     );
 
-    let provider =
-        load_provider_for_runner(app, id, &state.stored.record, &runner, &turn_id, prompt).await?;
+    let provider = load_provider_for_runner(
+        app,
+        id,
+        &state.stored.record,
+        &runner,
+        &turn_id,
+        prompt,
+        preplanned_smart,
+        smart_waiting_emitted,
+    )
+    .await?;
     let claude_contract = match &runner {
         TurnRunner::Claude(options) => Some(launch::resident_contract(options, provider.as_ref())),
         _ => None,
@@ -702,6 +759,7 @@ async fn load_curated_memory_lines(
     .unwrap_or_default()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn load_provider_for_runner(
     app: &Arc<App>,
     id: &str,
@@ -709,10 +767,13 @@ async fn load_provider_for_runner(
     runner: &TurnRunner,
     turn_id: &str,
     prompt: &str,
+    preplanned: Option<provider::SmartCrossCliPlan>,
+    waiting_emitted: bool,
 ) -> Result<Option<provider::Provider>, (&'static str, String)> {
-    let smart_waiting =
-        matches!(runner, TurnRunner::Claude(_)) && provider::Provider::uses_smart_routing(record);
-    if smart_waiting {
+    let smart_waiting = waiting_emitted
+        || (matches!(runner, TurnRunner::Claude(_))
+            && provider::Provider::uses_smart_routing(record));
+    if smart_waiting && !waiting_emitted {
         app.native_chat.publish(
             id,
             value(json!({
@@ -724,11 +785,25 @@ async fn load_provider_for_runner(
             false,
         );
     }
-    let provider_res = match runner {
-        TurnRunner::Claude(_) => provider::Provider::load(app, record, Some(prompt)).await,
-        TurnRunner::Codex(_) => provider::Provider::load(app, record, None).await,
-        TurnRunner::Cli(_) => {
-            provider::Provider::load_vendor(&app.data_root, &app.home_dir, record).await
+    let active_cli = multicc_core::cli_capability::name_of(&store::cli(record));
+    let provider_res = if let Some(plan) = preplanned.filter(|p| p.cli == active_cli) {
+        match provider::Provider::load_planned(app, record, &plan).await {
+            Ok(loaded) => Ok(loaded),
+            Err(_) => match runner {
+                TurnRunner::Claude(_) => provider::Provider::load(app, record, Some(prompt)).await,
+                TurnRunner::Codex(_) => provider::Provider::load(app, record, None).await,
+                TurnRunner::Cli(_) => {
+                    provider::Provider::load_vendor(&app.data_root, &app.home_dir, record).await
+                }
+            },
+        }
+    } else {
+        match runner {
+            TurnRunner::Claude(_) => provider::Provider::load(app, record, Some(prompt)).await,
+            TurnRunner::Codex(_) => provider::Provider::load(app, record, None).await,
+            TurnRunner::Cli(_) => {
+                provider::Provider::load_vendor(&app.data_root, &app.home_dir, record).await
+            }
         }
     };
     match provider_res {
@@ -785,6 +860,9 @@ async fn open_provider_proxy_for_runner(
         }
         (Some(provider), TurnRunner::Codex(options)) if relay.is_some() => {
             options.model = provider.model.clone();
+            if let Some(effort) = provider.effort() {
+                options.effort = Some(effort.to_owned());
+            }
             None
         }
         (Some(provider), TurnRunner::Claude(options)) => Some(
@@ -824,6 +902,9 @@ async fn open_provider_proxy_for_runner(
                 .map_err(|error| ("chat_provider_unavailable", error))?;
             }
             options.model = provider.model.clone();
+            if let Some(effort) = provider.effort() {
+                options.effort = Some(effort.to_owned());
+            }
             let subagent_model = provider.subagent.as_deref().map(|sub| sub.model.clone());
             let (proxy, endpoint, token) = provider
                 .start_proxy(id)
@@ -855,6 +936,9 @@ async fn open_provider_proxy_for_runner(
             None
         }
         (Some(provider), TurnRunner::Cli(options)) => {
+            if let Some(effort) = provider.effort() {
+                options.effort = Some(effort.to_owned());
+            }
             if let Some(model) = provider.model {
                 options.model = Some(model);
             }

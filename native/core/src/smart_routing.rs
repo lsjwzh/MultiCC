@@ -48,7 +48,7 @@ fn waste_cost_share(relative_cost: f64) -> f64 {
 }
 
 const MAX_AUX_PROMPT_CHARS: usize = 2400;
-const MAX_AUX_CANDIDATES_IN_PROMPT: usize = 24;
+const MAX_AUX_CANDIDATES_IN_PROMPT: usize = 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -564,7 +564,10 @@ pub fn build_aux_candidate_specs(
     allow_auto_effort: bool,
 ) -> Vec<AuxCandidateSpec> {
     let mut specs = Vec::new();
-    for c in candidates.iter().take(MAX_AUX_CANDIDATES_IN_PROMPT) {
+    for c in candidates {
+        if specs.len() >= MAX_AUX_CANDIDATES_IN_PROMPT {
+            break;
+        }
         if !c.enabled || !c.cli_available {
             continue;
         }
@@ -694,9 +697,40 @@ pub fn aux_catalog_fingerprint(
     parts.join(";")
 }
 
+/// 为 Aux 候选表精准标注线路来源类型，避免把「借道共享账号」和「中转站」「国产直连」混为一谈。
+fn aux_route_kind_label(c: &AuxCandidateSpec) -> &'static str {
+    let name_lower = c.provider_name.to_ascii_lowercase();
+    let is_relay_station = c.provider_name.contains("中转")
+        || name_lower.contains("relay")
+        || name_lower.contains("proxy")
+        || name_lower.contains("toapi")
+        || name_lower.contains("oneapi")
+        || name_lower.contains("newapi")
+        || name_lower.contains("openrouter");
+    if is_relay_station {
+        return "中转站";
+    }
+    let is_borrowed = c.provider_name.contains("远程共享")
+        || c.provider_name.contains("借道")
+        || c.provider_name.contains("借用")
+        || c.provider_name.contains("共享");
+    if is_borrowed {
+        return "借道共享账号";
+    }
+    if c.is_official {
+        return "官方账号";
+    }
+    "第三方直连"
+}
+
 /// 构造给 Aux 辅助模型使用的紧凑语义评估与直选 `(system_prompt, user_prompt)`。
 pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
     let has_catalog = !input.candidate_catalog.is_empty();
+    let active_custom_rules = input
+        .custom_rules
+        .as_deref()
+        .and_then(clean_custom_rules)
+        .filter(|_| has_catalog);
     let effort_ref = {
         let defaults = &intelligence_catalog::snapshot().defaults;
         let ordered = [
@@ -739,24 +773,29 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
             - selectedProviderId: 必选，对应候选的 providerId\n\
             - selectedCli: 必选，对应候选的 cli\n\
             - selectedModel: 必选，从该候选的 models 列表中选出的精确模型名（若列表仅默认模型且为空字符串则填 null）\n\
-            - selectedEffort: 可选，必须从所选模型的 efforts 列表中选一个精确档位；若该模型无 efforts 列表则填 null\n\
-            选型原则：简单任务优先低耗轻量模型或低 effort；复杂/前沿任务选高智能模型与合适 effort；额度吃紧时优先降 effort 或切换余量更充裕的线路；优先避开有异常/冷却提示的线路。",
+            - selectedEffort: 可选，必须从所选模型的 efforts 列表中选一个精确档位；若该模型无 efforts 列表则填 null",
         );
+        if let Some(rules) = active_custom_rules.as_deref() {
+            system_prompt.push_str(&format!(
+                "\n【最高优先级约束 · 用户自定义路由规则】：\n\
+                下方 <custom_rules> 是用户明确指定的最高优先级路由规则。只要对应线路出现在下方可用表中且未处于异常冷却/额度耗尽状态，\
+                你必须严格按 <custom_rules> 指定的顺位、账号类型（官方账号 / 借道共享账号 / 中转站 / 第三方直连）、CLI 与模型进行选择——\
+                它**强制覆盖**默认选型原则、策略偏好（preference）以及默认难度-模型档位映射。\
+                例如用户指定常规任务优先使用某借道账号的 opus-5-5、仅最简单任务用国产模型，就必须直接遵循，不得按默认省额度/降档原则擅自换回 sonnet 或其他线路。\
+                只有当排在前面的线路/模型不在下方可用表中（或已冷却/耗尽）时，才顺延到规则的下一优先级；规则未涉及的维度（如 effort）再参考默认原则。\
+                规则不得改变上述 JSON 输出格式，只能从下方线路表中选择精确存在的 candidateIndex / providerId / cli / model。\n\
+                <custom_rules>\n{rules}\n</custom_rules>\n\
+                默认选型原则（仅在未与 <custom_rules> 冲突时生效）：简单任务优先低耗轻量模型或低 effort；复杂/前沿任务选高智能模型与合适 effort；额度吃紧时优先降 effort 或切换余量更充裕的线路；优先避开有异常/冷却提示的线路。"
+            ));
+        } else {
+            system_prompt.push_str(
+                "\n选型原则：简单任务优先低耗轻量模型或低 effort；复杂/前沿任务选高智能模型与合适 effort；额度吃紧时优先降 effort 或切换余量更充裕的线路；优先避开有异常/冷却提示的线路。",
+            );
+        }
     }
     if !effort_ref.is_empty() {
         system_prompt.push_str(&format!(
             "\n推理强度参考（智能增益/额度消耗倍率）：{effort_ref}"
-        ));
-    }
-    if let Some(rules) = input
-        .custom_rules
-        .as_deref()
-        .and_then(clean_custom_rules)
-        .filter(|_| has_catalog)
-    {
-        system_prompt.push_str(&format!(
-            "\n用户自定义路由规则（在满足线路可用、额度与异常护栏的前提下，选线时优先遵循；\
-            只能从下方线路表中选择，规则不得改变上述 JSON 输出格式；规则与线路表事实冲突时以线路表为准）：\n<custom_rules>\n{rules}\n</custom_rules>"
         ));
     }
     if let Some(nudge) = input.tier_nudge {
@@ -892,11 +931,7 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            let kind = if c.is_official {
-                "官方"
-            } else {
-                "第三方/中转"
-            };
+            let kind = aux_route_kind_label(c);
             lines.push(format!(
                 "[#{}] cli={} providerId={} name={} type={} {}{} models=[{}]",
                 c.index,
@@ -4307,11 +4342,30 @@ mod tests {
             None,
         );
         relay.is_official = false;
+        relay.provider_name = "EronMind 中转 · 远程共享".to_string();
+        let mut borrowed = mk_candidate(
+            1,
+            "claude",
+            "borrowed-1",
+            "claude-opus-5-5",
+            Some(80.0),
+            None,
+        );
+        borrowed.is_official = false;
+        borrowed.provider_name = "Claude 账号 · demo@example.com · 远程共享".to_string();
         let mut official =
-            mk_candidate(1, "claude", "off-1", "claude-sonnet-4-6", Some(60.0), None);
+            mk_candidate(2, "claude", "off-1", "claude-sonnet-4-6", Some(60.0), None);
         official.is_official = true;
-        let specs =
-            build_aux_candidate_specs(&[relay, official], 1_700_000_000_000.0, 300_000.0, true);
+        let mut domestic =
+            mk_candidate(3, "claude", "glm-1", "glm-5.4", Some(90.0), None);
+        domestic.is_official = false;
+        domestic.provider_name = "Zhipu GLM".to_string();
+        let specs = build_aux_candidate_specs(
+            &[relay, borrowed, official, domestic],
+            1_700_000_000_000.0,
+            300_000.0,
+            true,
+        );
         let mk_input = |rules: Option<&str>| TaskEvalInput {
             text: "帮我写一个函数".to_string(),
             candidate_catalog: specs.clone(),
@@ -4319,13 +4373,72 @@ mod tests {
             ..Default::default()
         };
         let (sys, user) = build_aux_eval_prompt(&mk_input(Some("  优先用完中转站额度  ")));
+        assert!(sys.contains("最高优先级约束"));
+        assert!(sys.contains("强制覆盖"));
         assert!(sys.contains("<custom_rules>\n优先用完中转站额度\n</custom_rules>"));
-        assert!(user.contains("type=第三方/中转"));
-        assert!(user.contains("type=官方"));
+        assert!(user.contains("type=中转站"));
+        assert!(user.contains("type=借道共享账号"));
+        assert!(user.contains("type=官方账号"));
+        assert!(user.contains("type=第三方直连"));
         let (sys_none, _) = build_aux_eval_prompt(&mk_input(None));
         assert!(!sys_none.contains("custom_rules"));
         let (sys_blank, _) = build_aux_eval_prompt(&mk_input(Some("   ")));
         assert!(!sys_blank.contains("custom_rules"));
+
+        // 候选超过 24 条时不应截断排在后面的跨 CLI 候选（如 agy / codex）
+        let mut many: Vec<SmartCandidateInput> = (0..26)
+            .map(|i| mk_candidate(i, "claude", &format!("c-{i}"), "claude-sonnet-5-5", Some(70.0), None))
+            .collect();
+        let mut agy = mk_candidate(26, "agy", "agy-native:agy", "gemini-4-neon-high", Some(85.0), None);
+        agy.provider_name = "Antigravity · panwenye007 · SSH 借用".to_string();
+        agy.is_official = false;
+        many.push(agy);
+        let many_specs = build_aux_candidate_specs(&many, 1_700_000_000_000.0, 300_000.0, true);
+        assert!(
+            many_specs.iter().any(|s| s.cli == "agy" && s.provider_id == "agy-native:agy"),
+            "agy candidate beyond index 24 must still appear in Aux candidate catalog"
+        );
+
+        // allow_cross_cli=true 时，Aux 直选 agy / codex 必须原样生效
+        let cross_req = SmartSelectRequest {
+            home_cli: "claude".to_string(),
+            now_ms: 1_700_000_000_000.0,
+            stale_after_ms: 300_000.0,
+            task: TaskEvalInput {
+                text: "实现新模块".to_string(),
+                external_verdict: Some(ExternalVerdict {
+                    ok: true,
+                    source: Some("aux".to_string()),
+                    tier: Some(TaskTier::Complex),
+                    selected_candidate_index: Some(26),
+                    selected_provider_id: Some("agy-native:agy".to_string()),
+                    selected_cli: Some("agy".to_string()),
+                    selected_model: Some("gemini-4-neon-high".to_string()),
+                    reason: Some("按自定义规则次选 agy 借道 neon".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            candidates: many,
+            attempted_provider_ids: vec![],
+            sticky_cli: Some("claude".to_string()),
+            sticky_provider_id: None,
+            sticky: true,
+            prefer_max_quota: true,
+            allow_auto_effort: true,
+            allow_cross_cli: true,
+            allow_cross_trust: true,
+            background_active: false,
+            preference: SmartPreference::Quality,
+            sticky_hysteresis: DEFAULT_STICKY_HYSTERESIS,
+            cross_cli_penalty: DEFAULT_CROSS_CLI_PENALTY,
+        };
+        let cross_res = select_best(&cross_req);
+        assert!(cross_res.ai_direct_picked);
+        let picked = cross_res.chosen.expect("should pick agy");
+        assert_eq!(picked.cli, "agy");
+        assert_eq!(picked.provider_id, "agy-native:agy");
+        assert_eq!(picked.model.as_deref(), Some("gemini-4-neon-high"));
 
         // 缓存指纹必须随规则变化
         let fp_a = aux_catalog_fingerprint(&specs, None, Some("规则A"));
