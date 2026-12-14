@@ -2590,6 +2590,32 @@ fn ends_with_sentence_punct(text: &JsString) -> bool {
         .is_some_and(|unit| matches!(*unit, 0x3002 | 0x002E | 0x0021 | 0x003F | 0xFF01 | 0xFF1F))
 }
 
+/// 宿主自己给「CLI 进程没有交付本轮结果」加的包装文案，由 `claude_process.rs`、
+/// `chat_turn_host.rs` 和 codex 桥产生，上游 API 不可能产出这些串。分类层给不出
+/// 类别时（`unknown`），下面的通用文案会把本地启动/进程故障说成上游 API 故障，
+/// 并声称发生过重试——而车道的 `maxAttempts` 恒为 1，一次重试都没跑过。
+const LANE_PROCESS_FAILURE_MARKERS: [&str; 11] = [
+    "claude code process exited",
+    "claude process exited before the result",
+    "claude process exited while idle",
+    "claude code did not answer initialize",
+    "claude code rejected initialize",
+    "claude code stdout read failed",
+    "claude code output did not close after process exit",
+    "claude lane is not running",
+    "claude lane stdin is closed",
+    "claude lane protocol failed",
+    "bridge exited before completing the turn",
+];
+
+/// 只做展示层判定：不参与 `category` 归类，因此不影响换线、线路健康与无人值守。
+fn is_lane_process_failure(cause: &JsString) -> bool {
+    let text = cause.to_string_lossy().to_lowercase();
+    LANE_PROCESS_FAILURE_MARKERS
+        .iter()
+        .any(|marker| text.contains(marker))
+}
+
 pub fn retry_notice(decision: &JsValue) -> JsString {
     if !truthy_value(decision) || !get(decision, "error").is_some_and(|value| truthy_value(&value))
     {
@@ -2665,6 +2691,16 @@ pub fn retry_notice(decision: &JsValue) -> JsString {
     if strict_string(&diagnosis_reason, "context_overflow") {
         return cat(&[
             jstr("\u{4e0a}\u{4e0b}\u{6587}\u{8d85}\u{9650}\u{ff0c}\u{672a}\u{81ea}\u{52a8}\u{91cd}\u{8bd5}\u{3002}"),
+            cause_notice,
+            user_action,
+        ]);
+    }
+    // 进程没交付结果，而分类层没能给出类别：说明根因在本地 CLI 侧。继续往下走会
+    // 拼出「上游 API 请求仍然失败，自动重试次数已用尽」，两句都不成立。这里只改
+    // 文案，`category` 保持 `unknown`，下游行为不变。
+    if strict_string(&Some(category.clone()), "unknown") && is_lane_process_failure(&cause) {
+        return cat(&[
+            jstr("CLI 未返回本轮结果（进程退出或握手失败），未自动重试。"),
             cause_notice,
             user_action,
         ]);
@@ -3063,6 +3099,85 @@ mod tests {
                 "failed to load configuration: Cannot change this thread's model provider from `openai` to `multicc_native` on resume."
             )),
             "adapter_configuration"
+        );
+    }
+
+    /// 车道把启动失败包成「Claude Code process exited + stderr」，分类层对文字里
+    /// 没有已知关键词的那些给不出类别。此前这些会被播报成上游 API 故障且声称重试
+    /// 已用尽；两句都不成立（故障在本地，且车道 maxAttempts 恒为 1）。
+    ///
+    /// 这里同时钉住安全前提：只有文案变，`category` 仍是 `unknown`，所以换线闸门、
+    /// 线路健康分档和无人值守的判定都不受影响。
+    #[test]
+    fn lane_process_failures_are_not_reported_as_upstream_api_faults() {
+        let context = js_object(vec![
+            ("phase", js("before_first_token")),
+            ("attempt", JsValue::Number(1.0)),
+            ("maxAttempts", JsValue::Number(1.0)),
+        ]);
+        let deps = NormalizeDeps {
+            source: "claude_result".into(),
+            provider: "claude".into(),
+            upstream: JsValue::Null,
+            failure: JsValue::Null,
+            rejection: JsValue::Null,
+            now: 0.0,
+            known: false,
+        };
+        // 真机 2.1.346 抓到的两种启动失败，文字里没有任何兜底正则的关键词。
+        for message in [
+            "Claude Code process exited\nThe current directory no longer exists (it was deleted or moved). Start Claude Code from an existing directory.",
+            "Claude Code process exited\nInvalid proxy URL in HTTPS_PROXY: [REDACTED] cannot be parsed as a URL.",
+        ] {
+            let raw = js_object(vec![("message", js(message))]);
+            let decision = decide(&raw, &context, &deps, &no_date, &mut || 0.0);
+            let error = get(&decision, "error").unwrap();
+            // 安全前提：归类没变，下游读的就是这个字段。
+            assert_eq!(get(&error, "category"), Some(js("unknown")), "{message}");
+            let notice = retry_notice(&decision).to_string_lossy();
+            assert!(
+                notice.starts_with("CLI 未返回本轮结果（进程退出或握手失败），未自动重试。"),
+                "{notice}"
+            );
+            assert!(!notice.contains("上游 API"), "{notice}");
+            assert!(!notice.contains("重试次数已用尽"), "{notice}");
+            // 根因仍要带出来，排障信息不能被吞掉。
+            assert!(notice.contains("根因："), "{notice}");
+        }
+
+        // 握手失败（进程还活着但不应答）同样适用。
+        let raw = js_object(vec![(
+            "message",
+            js("Claude Code did not answer initialize"),
+        )]);
+        let decision = decide(&raw, &context, &deps, &no_date, &mut || 0.0);
+        let notice = retry_notice(&decision).to_string_lossy();
+        assert!(notice.starts_with("CLI 未返回本轮结果"), "{notice}");
+
+        // 真正的上游故障不受影响：仍按原文案播报。
+        let upstream = js_object(vec![(
+            "message",
+            js("API Error: Connection refused - a firewall or proxy may be blocking it (ECONNREFUSED)"),
+        )]);
+        let decision = decide(&upstream, &context, &deps, &no_date, &mut || 0.0);
+        let error = get(&decision, "error").unwrap();
+        assert_eq!(get(&error, "category"), Some(js("network")));
+        let notice = retry_notice(&decision).to_string_lossy();
+        assert!(notice.contains("上游 API"), "{notice}");
+        assert!(!notice.contains("CLI 未返回本轮结果"), "{notice}");
+
+        // 已能归类的启动失败（文字命中兜底正则）保持原有的配置错误文案。
+        let known = js_object(vec![(
+            "message",
+            js("Claude Code process exited\nNo conversation found with session ID: abc"),
+        )]);
+        let decision = decide(&known, &context, &deps, &no_date, &mut || 0.0);
+        let error = get(&decision, "error").unwrap();
+        assert_eq!(get(&error, "category"), Some(js("adapter_configuration")));
+        let notice = retry_notice(&decision).to_string_lossy();
+        assert!(
+            notice.starts_with("CLI 或适配器配置错误，未自动重试。"),
+            "{notice}"
         );
     }
 }
