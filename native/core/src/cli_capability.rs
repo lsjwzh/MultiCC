@@ -147,22 +147,62 @@ impl EffortSpec {
 
 pub use crate::effort_catalog::snapshot as effort_catalog;
 
+/// Claude CLI's `--effort` flag controls Anthropic's adaptive-thinking budget
+/// and only applies to real Claude models (or an unset model, which defaults
+/// to Claude). Third-party models proxied over the Anthropic protocol under
+/// `cli=claude` (e.g. `deepseek-flash`, `glm-5.4`, `kimi-k3.1-pro`, `qwen4-max`)
+/// do not gain reasoning effort from `--effort` and must not receive synthetic
+/// effort levels or score bonuses.
+pub fn is_claude_effort_capable_model(model: &str) -> bool {
+    let base = model
+        .split('[')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if base.is_empty() {
+        return true;
+    }
+    if base.starts_with("claude") || base.contains("/claude-") || base.contains(".claude-") {
+        return true;
+    }
+    matches!(
+        base.as_str(),
+        "opus" | "sonnet" | "haiku" | "fable" | "mythos" | "opusplan" | "default" | "best"
+    )
+}
+
 pub fn effort_of(cli: &str) -> Option<EffortSpec> {
     effort_catalog().efforts.get(&name_of(cli)).cloned()
 }
 
-pub fn supports_effort(cli: &str, model: &str, level: &str) -> bool {
+pub fn effort_levels_for_model(cli: &str, model: &str) -> Vec<String> {
+    let canonical = name_of(cli);
+    if canonical == "claude" && !is_claude_effort_capable_model(model) {
+        return Vec::new();
+    }
     effort_catalog()
         .efforts
-        .get(&name_of(cli))
+        .get(&canonical)
+        .map(|spec| spec.levels_for_model(model).to_vec())
+        .unwrap_or_default()
+}
+
+pub fn supports_effort(cli: &str, model: &str, level: &str) -> bool {
+    let canonical = name_of(cli);
+    if canonical == "claude" && !is_claude_effort_capable_model(model) {
+        return false;
+    }
+    effort_catalog()
+        .efforts
+        .get(&canonical)
         .is_some_and(|spec| spec.levels_for_model(model).iter().any(|v| v == level))
 }
 
 /// The legacy Claude shortcut requested xhigh. Clamp it to the nearest level
 /// at or below xhigh so an old preset can still use a 4.6 route.
 pub fn legacy_claude_effort(model: &str) -> Option<&'static str> {
-    let spec = effort_of("claude")?;
-    let levels = spec.levels_for_model(model);
+    let levels = effort_levels_for_model("claude", model);
     ["xhigh", "high", "medium", "low"]
         .into_iter()
         .find(|level| levels.iter().any(|v| v == level))
@@ -1176,5 +1216,49 @@ mod tests {
             ..FAMILY
         }];
         assert!(build(MARKS).unwrap_err().contains("shortMark of one"));
+    }
+
+    #[test]
+    fn non_claude_models_on_claude_cli_receive_no_claude_effort_levels() {
+        for model in [
+            "deepseek-flash",
+            "deepseek-v4.1-flash",
+            "deepseek-v4-pro",
+            "glm-5.4",
+            "glm-5.3-flash",
+            "kimi-k3.1-pro",
+            "qwen4-max",
+            "minimax-m4",
+            "ark-code-latest",
+        ] {
+            assert!(
+                effort_levels_for_model("claude", model).is_empty(),
+                "expected no Claude effort levels for {model}"
+            );
+            assert!(
+                !supports_effort("claude", model, "high"),
+                "expected supports_effort=false for {model}"
+            );
+            assert_eq!(legacy_claude_effort(model), None);
+        }
+        // Genuine Claude models, prefixed Claude IDs, short aliases, and unset
+        // default keep their Claude effort levels.
+        for model in [
+            "",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5[1m]",
+            "anthropic/claude-opus-5-5",
+            "us.anthropic.claude-sonnet-4-6",
+            "opus",
+            "sonnet",
+            "fable",
+        ] {
+            assert!(
+                supports_effort("claude", model, "high"),
+                "expected supports_effort=true for {model}"
+            );
+        }
+        // Explicitly effort-disabled Claude Haiku 4.5 remains empty.
+        assert!(!supports_effort("claude", "claude-haiku-4-5", "high"));
     }
 }

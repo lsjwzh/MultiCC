@@ -127,7 +127,13 @@ pub(crate) async fn create_dispatch_target(
                 // A literal selection is only reachable over the paired-machine
                 // HTTP body, so it goes through the same normalizer as the
                 // session configuration route instead of being stored verbatim.
-                Value::Object(_) => normalize_selection(&raw),
+                Value::Object(_) => {
+                    let enriched =
+                        crate::app::run_config_presets::enrich_official_global_smart_selection(
+                            &root, &home, &raw,
+                        );
+                    normalize_selection(&enriched)
+                }
                 _ => None,
             };
             match resolved {
@@ -194,9 +200,9 @@ fn resolve_provider_selection(
         .get(crate::app::run_config_presets::OFFICIAL_OVERRIDE_KEY)
         .filter(|value| value.is_object())
         .cloned();
-    let mut preset = if request.eq_ignore_ascii_case("smart")
-        || request == run_config_presets::OFFICIAL_GLOBAL_SMART_ID
-    {
+    let is_official = request.eq_ignore_ascii_case("smart")
+        || request == run_config_presets::OFFICIAL_GLOBAL_SMART_ID;
+    let mut preset = if is_official {
         run_config_presets::official_preset_with_override(official_override.as_ref())
     } else {
         presets
@@ -215,7 +221,11 @@ fn resolve_provider_selection(
             });
         }
     }
-    let providers = provider_catalog_for(root, home, cli);
+    let providers = if is_official {
+        multicc_core::provider_catalog::list(root, home, "").unwrap_or_default()
+    } else {
+        provider_catalog_for(root, home, cli)
+    };
     Ok(run_config_presets::build_selection_from_preset(
         &preset, &providers, cli,
     ))

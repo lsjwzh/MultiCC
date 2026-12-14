@@ -192,6 +192,35 @@ fn persist_and_answer(file: &Path, presets: Value, override_value: Option<Value>
     )
 }
 
+/// Reads the stored `officialOverride` object from `<data_root>/run-config-presets.json`.
+pub(crate) fn read_official_override(data_root: &Path) -> Option<Value> {
+    let (_, override_value) = read_file(&data_root.join(FILE_NAME));
+    override_value
+}
+
+/// Server-authoritative enrichment for `official:global-smart` selections:
+/// merges stored `officialOverride` (`customRules`, `smartPreference`,
+/// `excludedProviders`, `evaluator`, etc.) and backfills any missing current
+/// primary providers (`claude` / `codex`) so stale mobile clients or transient
+/// frontend catalog timeouts never drop rules or primary lines.
+pub(crate) fn enrich_official_global_smart_selection(
+    data_root: &Path,
+    home_dir: &Path,
+    selection: &Value,
+) -> Value {
+    if !run_config_presets::is_official_global_smart_selection(selection) {
+        return selection.clone();
+    }
+    let official_override = read_official_override(data_root);
+    let primary_providers =
+        multicc_core::provider_catalog::list(data_root, home_dir, "").unwrap_or_default();
+    run_config_presets::merge_official_global_smart_selection(
+        selection,
+        official_override.as_ref(),
+        &primary_providers,
+    )
+}
+
 /// `GET /api/run-config/presets`.
 pub fn get(data_root: &Path) -> (u16, Value) {
     let (stored, override_value) = read_file(&data_root.join(FILE_NAME));

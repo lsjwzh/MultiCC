@@ -2277,14 +2277,10 @@ fn candidate_efforts(
         return vec![None];
     }
 
-    let Some(spec) = cli_capability::effort_of(&c.cli) else {
-        return vec![None];
-    };
-    let levels = spec.levels_for_model(model.unwrap_or(""));
+    let levels = cli_capability::effort_levels_for_model(&c.cli, model.unwrap_or(""));
     let non_empty: Vec<String> = levels
-        .iter()
+        .into_iter()
         .filter(|l| !l.trim().is_empty())
-        .cloned()
         .collect();
     if non_empty.is_empty() {
         return vec![None];
@@ -4797,6 +4793,55 @@ mod tests {
             baseline_up.tier >= TaskTier::Complex,
             "expected at least Complex when nudging up from Standard, got {:?}",
             baseline_up.tier
+        );
+    }
+
+    #[test]
+    fn non_claude_models_under_claude_cli_get_no_fake_effort_and_do_not_steal_complex_tasks() {
+        let mut ds = mk_candidate(0, "claude", "p-ds", "deepseek-flash", Some(10.0), None);
+        ds.effort = Some("auto".to_string());
+        let mut claude = mk_candidate(1, "claude", "p-claude", "claude-opus-5-5", Some(65.0), None);
+        claude.auto_model = true;
+        claude.model = None;
+        claude.model_options = vec![
+            "claude-opus-5-5".to_string(),
+            "claude-sonnet-5-5".to_string(),
+        ];
+        claude.effort = Some("auto".to_string());
+
+        // 1. Aux catalog must NOT advertise Claude effort levels on deepseek-flash.
+        let specs = build_aux_candidate_specs(&[ds.clone(), claude.clone()], 1_700_000_000_000.0, 300_000.0, true);
+        let ds_spec = specs.iter().find(|s| s.provider_id == "p-ds").expect("ds spec");
+        assert_eq!(ds_spec.models.len(), 1);
+        assert!(
+            ds_spec.models[0].efforts.is_empty(),
+            "deepseek-flash must not get Claude effort levels: {:?}",
+            ds_spec.models[0].efforts
+        );
+        assert!(
+            ds_spec.models[0].base_score < 85.0,
+            "calibrated deepseek-flash baseScore should stay below Sonnet 5.5 (87): {}",
+            ds_spec.models[0].base_score
+        );
+        let claude_spec = specs.iter().find(|s| s.provider_id == "p-claude").expect("claude spec");
+        assert!(
+            claude_spec.models.iter().all(|m| !m.efforts.is_empty()),
+            "Claude 5.5 models should still expose effort levels"
+        );
+
+        // 2. For a complex task without customRules, balanced mode must pick Claude instead of DeepSeek Flash.
+        let mut req = base_req(
+            "重构多服务分布式状态机并定位偶发的并发竞态死锁，给出完整的迁移与回滚架构设计",
+            vec![ds, claude],
+        );
+        req.allow_auto_effort = true;
+        req.preference = SmartPreference::Balanced;
+        let out = select_best(&req);
+        let chosen = out.chosen.expect("chosen");
+        assert_eq!(
+            chosen.provider_id, "p-claude",
+            "complex task must not be stolen by deepseek-flash, got {:?}",
+            chosen
         );
     }
 }

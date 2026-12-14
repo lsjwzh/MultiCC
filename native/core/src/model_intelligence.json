@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "revision": 6,
-  "updatedAt": "2026-12-12T00:00:00Z",
+  "revision": 7,
+  "updatedAt": "2026-12-14T00:00:00Z",
   "defaults": {
     "unknownModelScore": 66.0,
     "effortDelta": {
@@ -631,8 +631,8 @@
     },
     "deepseek-v4-pro": {
       "family": "deepseek",
-      "baseScore": 83.5,
-      "domains": { "coding": 85.0, "reasoning": 84.0, "architecture": 82.0, "debug": 84.0, "quick": 82.0, "writing": 83.0 },
+      "baseScore": 79.5,
+      "domains": { "coding": 81.0, "reasoning": 80.0, "architecture": 78.0, "debug": 80.5, "quick": 82.0, "writing": 79.5 },
       "contextWindow": 1000000,
       "capabilities": ["tools", "prompt_cache"],
       "relativeCost": 0.7
@@ -655,8 +655,8 @@
     },
     "deepseek-flash": {
       "family": "deepseek",
-      "baseScore": 87.0,
-      "domains": { "coding": 89.0, "reasoning": 87.0, "architecture": 86.0, "debug": 88.0, "quick": 91.0, "writing": 87.0 },
+      "baseScore": 81.5,
+      "domains": { "coding": 82.5, "reasoning": 81.5, "architecture": 79.5, "debug": 82.0, "quick": 91.0, "writing": 81.5 },
       "contextWindow": 1000000,
       "capabilities": ["tools", "vision", "prompt_cache"],
       "relativeCost": 0.2

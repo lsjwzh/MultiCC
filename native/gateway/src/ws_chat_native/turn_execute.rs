@@ -907,7 +907,7 @@ async fn resolve_failover_provider<'a>(
     attempted_clis: &mut Vec<String>,
 ) -> Option<Option<provider::Provider>> {
     if provider::Provider::uses_cross_cli_smart_routing(active_record)
-        && provider::Provider::has_custom_routing_rules(active_record)
+        && provider::Provider::has_custom_routing_rules_for(app, active_record)
     {
         if let Ok(Some(plan)) = provider::Provider::plan_smart_cross_cli_route(
             app,

@@ -934,7 +934,14 @@ async fn persist_task_state_and_board(
     let cancel_reason = cancel_reason_for_source(turn.cancel_source);
     let persisted_error = api_error.clone();
     let auto_route = (phase == "succeeded")
-        .then(|| provider::remembered_route(&state.stored.record, &turn.route))
+        .then(|| {
+            provider::remembered_route(
+                &app.data_root,
+                &app.home_dir,
+                &state.stored.record,
+                &turn.route,
+            )
+        })
         .flatten();
     let now_end = auth_runtime::now_ms();
     let (classify_state, run_state) =

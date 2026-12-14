@@ -335,6 +335,16 @@ pub(super) fn create(
             runtime = bundle["runtime"].clone();
         }
         validate_runtime(&mut runtime)?;
+        if let Some(selection) = runtime.get("providerSelection").cloned() {
+            if multicc_core::run_config_presets::is_official_global_smart_selection(&selection) {
+                runtime["providerSelection"] =
+                    crate::app::run_config_presets::enrich_official_global_smart_selection(
+                        &app.data_root,
+                        &app.home_dir,
+                        &selection,
+                    );
+            }
+        }
         let digest = hash(&json!(key));
         let id = format!("tsk_{}", &digest[..32]);
         let sid = format!("task-{}", &digest[..32]);
