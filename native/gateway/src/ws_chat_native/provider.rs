@@ -2152,7 +2152,8 @@ async fn prepare_smart_verdict(
     }
     let (context_tokens, turn_count) = session_eval_meta(record);
     let session_tier = last_route_tier(record);
-    let tier_nudge = multicc_core::smart_routing::TierNudge::parse(record["smartTierNudge"].as_str());
+    let tier_nudge =
+        multicc_core::smart_routing::TierNudge::parse(record["smartTierNudge"].as_str());
     let custom_rules = routing["customRules"]
         .as_str()
         .and_then(multicc_core::smart_routing::clean_custom_rules);
@@ -2518,9 +2519,9 @@ fn choose(
                             if let Some(pos) = candidates.iter().position(|c| {
                                 c["providerId"].as_str() == Some(last_id)
                                     && c["limitState"] != "exhausted"
-                                    && c["usedPercent"]
-                                        .as_f64()
-                                        .is_none_or(|u| u < auto_provider_policy::NEAR_LIMIT_PERCENT)
+                                    && c["usedPercent"].as_f64().is_none_or(|u| {
+                                        u < auto_provider_policy::NEAR_LIMIT_PERCENT
+                                    })
                             }) {
                                 let mut reused = providers
                                     .into_iter()

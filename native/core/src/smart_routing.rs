@@ -520,16 +520,20 @@ pub fn should_break_cache_lock(
             active_sets.push(set);
         }
     }
-    let explicit_high = active_sets
-        .iter()
-        .any(|set| set.explicit_high.iter().any(|needle| lower.contains(needle.as_str())));
+    let explicit_high = active_sets.iter().any(|set| {
+        set.explicit_high
+            .iter()
+            .any(|needle| lower.contains(needle.as_str()))
+    });
     if explicit_high {
         return true;
     }
     if turn_count > 0 {
-        let retry_phrase = active_sets
-            .iter()
-            .any(|set| set.retry_phrases.iter().any(|needle| lower.contains(needle.as_str())));
+        let retry_phrase = active_sets.iter().any(|set| {
+            set.retry_phrases
+                .iter()
+                .any(|needle| lower.contains(needle.as_str()))
+        });
         if retry_phrase {
             return true;
         }
@@ -770,7 +774,11 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
             baseline_parts.push(format!("model={prev_model}"));
         }
         if let Some(prev_tier) = input.previous_tier {
-            baseline_parts.push(format!("tier={}({})", prev_tier.as_str(), prev_tier.zh_label()));
+            baseline_parts.push(format!(
+                "tier={}({})",
+                prev_tier.as_str(),
+                prev_tier.zh_label()
+            ));
         }
         let baseline_note = if baseline_parts.is_empty() {
             String::new()
@@ -2475,7 +2483,8 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                     sc_effort,
                     Some(&demand.domain),
                 );
-                let general_score = intelligence_catalog::effective_score(model_str, sc_effort, None);
+                let general_score =
+                    intelligence_catalog::effective_score(model_str, sc_effort, None);
                 let cost_mult = intelligence_catalog::effort_cost_multiplier(model_str, sc_effort);
                 authorized_slots.push(AuthorizedSlot {
                     candidate: c,
@@ -2611,19 +2620,19 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                 .collect();
             if !model_slots.is_empty() {
                 if let Some(hint) = demand.effort_hint.as_deref() {
-                    if let Some(slot) = model_slots
-                        .iter()
-                        .copied()
-                        .find(|s| s.effort.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(hint)))
-                    {
+                    if let Some(slot) = model_slots.iter().copied().find(|s| {
+                        s.effort
+                            .as_deref()
+                            .is_some_and(|e| e.eq_ignore_ascii_case(hint))
+                    }) {
                         return Some(slot);
                     }
                 }
-                if let Some(slot) = model_slots
-                    .iter()
-                    .copied()
-                    .find(|s| s.effort.as_deref().is_some_and(|e| e.eq_ignore_ascii_case("medium")))
-                {
+                if let Some(slot) = model_slots.iter().copied().find(|s| {
+                    s.effort
+                        .as_deref()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("medium"))
+                }) {
                     return Some(slot);
                 }
                 return model_slots.first().copied();
@@ -4501,7 +4510,8 @@ mod tests {
         .map(String::from)
         .collect();
 
-        let specs = build_aux_candidate_specs(&[relay.clone()], 1_700_000_000_000.0, 300_000.0, true);
+        let specs =
+            build_aux_candidate_specs(&[relay.clone()], 1_700_000_000_000.0, 300_000.0, true);
         assert_eq!(specs.len(), 1);
         let exposed: Vec<&str> = specs[0].models.iter().map(|m| m.model.as_str()).collect();
         assert_eq!(
@@ -4526,10 +4536,19 @@ mod tests {
         let res = select_best(&req);
         assert!(!res.ai_direct_picked);
         assert!(res.ai_direct_rejected_reason.is_some());
-        let chosen_model = res.chosen.as_ref().and_then(|p| p.model.as_deref()).unwrap();
+        let chosen_model = res
+            .chosen
+            .as_ref()
+            .and_then(|p| p.model.as_deref())
+            .unwrap();
         assert!(
-            ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-haiku-5-5"]
-                .contains(&chosen_model),
+            [
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+                "claude-fable-5-2",
+                "claude-haiku-5-5"
+            ]
+            .contains(&chosen_model),
             "fallback pick must also be a frontier model, got {chosen_model}"
         );
 
@@ -4628,7 +4647,12 @@ mod tests {
         assert!(usr.contains("tierNudge=up"));
         assert!(usr.contains("previousModel=claude-sonnet-5-5"));
         assert!(usr.contains("previousTier=standard"));
-        assert!(should_break_cache_lock("改个按钮样式", 1, Some(TierNudge::Up), false));
+        assert!(should_break_cache_lock(
+            "改个按钮样式",
+            1,
+            Some(TierNudge::Up),
+            false
+        ));
         assert!(should_break_cache_lock("改个按钮样式", 1, None, true));
         assert!(!should_break_cache_lock("改个按钮样式", 1, None, false));
 

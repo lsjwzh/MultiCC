@@ -961,12 +961,7 @@ impl Runtime {
                 == "cooling_down"
         });
         // 在 24h 锁内，仅当用户显式升/降档、线路冷却或显式要求深度思考/纠错重试时破锁重评
-        smart_routing::should_break_cache_lock(
-            prompt_text,
-            1,
-            eval_input.tier_nudge,
-            lock_cooling,
-        )
+        smart_routing::should_break_cache_lock(prompt_text, 1, eval_input.tier_nudge, lock_cooling)
     }
 
     /// 返回当前活跃的线路异常/恢复摘要，供 Aux 评估上下文构建与缓存指纹使用。
