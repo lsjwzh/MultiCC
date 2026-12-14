@@ -450,6 +450,20 @@ pub(super) async fn prepare_turn(
         initial_provider.as_ref(),
     )
     .await;
+    // 一次性升/降档提示只有在本轮通过 resident_recycle_required 校验、代理开启与
+    // 入队提交并真正进入执行后才落盘消费；若此前因换模型触发常驻 Claude 进程回收
+    // 重试，必须保留在磁盘上，避免二次 prepare_turn 时丢失提示重新命中 24h 缓存锁。
+    let nudged = state
+        .stored
+        .record
+        .get("smartTierNudge")
+        .is_some_and(|value| !value.is_nullish());
+    if nudged
+        && initial_provider.is_some()
+        && provider::Provider::uses_smart_routing(&state.stored.record)
+    {
+        consume_smart_tier_nudge(app, id).await;
+    }
 
     Ok(RunningTurn {
         runner,
@@ -717,19 +731,6 @@ async fn load_provider_for_runner(
             provider::Provider::load_vendor(&app.data_root, &app.home_dir, record).await
         }
     };
-    // 一次性升/降档提示在上一行判定里用掉了：落盘清掉，下一轮回到正常智能判定。
-    // 只清真正走智能选型且选出了线路的那一次，判断失败（池子耗尽）时留着下轮再试。
-    let nudged = record
-        .get("smartTierNudge")
-        .is_some_and(|value| !value.is_nullish());
-    if nudged
-        && provider_res
-            .as_ref()
-            .is_ok_and(|provider| provider.is_some())
-        && provider::Provider::uses_smart_routing(record)
-    {
-        consume_smart_tier_nudge(app, id).await;
-    }
     match provider_res {
         Ok(provider) => Ok(provider),
         Err(error) => {

@@ -311,6 +311,8 @@ fn choose_smart(
     background_active: bool,
     previous_failed: bool,
     session_tier: Option<TaskTier>,
+    previous_model: Option<String>,
+    tier_nudge: Option<smart_routing::TierNudge>,
 ) -> (Option<Value>, Value, Value) {
     let attempted_ids: Vec<String> = attempted
         .iter()
@@ -507,6 +509,9 @@ fn choose_smart(
             previous_failed,
             external_verdict: external,
             route_health_notes: health_notes,
+            tier_nudge,
+            previous_model,
+            previous_tier: session_tier,
             ..Default::default()
         },
         candidates: inputs,
@@ -763,6 +768,7 @@ struct Turn {
     price_tiered: bool,
     smart_mode: bool,
     prompt_text: String,
+    tier_nudge: Option<smart_routing::TierNudge>,
     now_ms: f64,
     attempted: Vec<Value>,
     pending: Option<Value>,
@@ -800,9 +806,10 @@ impl Runtime {
         prompt_text: &str,
         now_ms: f64,
         attempted: &[Value],
+        tier_nudge: Option<smart_routing::TierNudge>,
     ) -> Option<(Value, Value)> {
         let interval = smart_reeval_interval_ms(selection);
-        if interval <= 0.0 {
+        if interval <= 0.0 || tier_nudge.is_some() {
             return None;
         }
         let lock = self.smart_locks.get(session_id)?.clone();
@@ -819,8 +826,8 @@ impl Runtime {
         if !idle_ms.is_finite() || idle_ms >= interval || idle_ms < -600_000.0 {
             return None;
         }
-        // 本轮若包含显式高强度提示或纠错/重试信号，允许提前破锁重评（轻量检测，不跑完整本地打分）
-        if smart_routing::should_break_cache_lock(prompt_text, 1, None, false) {
+        // 本轮若包含显式升/降档、高强度提示或纠错/重试信号，允许提前破锁重评（轻量检测，不跑完整本地打分）
+        if smart_routing::should_break_cache_lock(prompt_text, 1, tier_nudge, false) {
             return None;
         }
         let candidate = candidates.iter().find(|c| {
@@ -1445,6 +1452,9 @@ impl Runtime {
             .map(js_to_number)
             .filter(|n| n.is_finite() && *n > 0.0)
             .unwrap_or_else(crate::auth_runtime::now_ms);
+        let tier_nudge = smart_routing::TierNudge::parse(
+            field(Some(request), "tierNudge").and_then(Value::as_str),
+        );
         let mut decision_for_plan = decision.clone();
         let picked = if smart_mode {
             // 缓存保护期内当前 CLI 线路健康，直接留在原 CLI 保护 Prompt Cache，不触发跨 CLI 切换
@@ -1457,12 +1467,17 @@ impl Runtime {
                     &prompt_text,
                     now_ms,
                     &[],
+                    tier_nudge,
                 )
                 .is_some()
             {
                 return envelope(Value::Null, Vec::new());
             }
             let session_tier = self.smart_locks.get(&session_id).and_then(|l| l.tier);
+            let previous_model = self
+                .smart_locks
+                .get(&session_id)
+                .and_then(|l| l.model.clone());
             let allow_cross = cli_switch(&selection).as_deref() == Some("routing");
             if allow_cross {
                 let (picked, _, smart_decision) = choose_smart(
@@ -1479,6 +1494,8 @@ impl Runtime {
                     false,
                     false,
                     session_tier,
+                    previous_model,
+                    tier_nudge,
                 );
                 decision_for_plan = smart_decision;
                 picked
@@ -1498,6 +1515,8 @@ impl Runtime {
                     false,
                     false,
                     session_tier,
+                    previous_model.clone(),
+                    tier_nudge,
                 );
                 if home_pick.is_some() {
                     return envelope(Value::Null, Vec::new());
@@ -1517,6 +1536,8 @@ impl Runtime {
                     false,
                     false,
                     session_tier,
+                    previous_model,
+                    tier_nudge,
                 );
                 decision_for_plan = smart_decision;
                 other_pick
@@ -1750,6 +1771,9 @@ impl Runtime {
             .filter(|v| truthy(v))
             .map(js_string)
             .unwrap_or_default();
+        let tier_nudge = smart_routing::TierNudge::parse(
+            field(Some(request), "tierNudge").and_then(Value::as_str),
+        );
         let now_ms = field(Some(request), "now")
             .map(js_to_number)
             .filter(|n| n.is_finite() && *n > 0.0)
@@ -1800,6 +1824,7 @@ impl Runtime {
             price_tiered,
             smart_mode,
             prompt_text,
+            tier_nudge,
             now_ms,
             attempted,
             pending,
@@ -2352,6 +2377,10 @@ impl Runtime {
             ])
         });
         let session_tier = self.smart_locks.get(&turn.session_id).and_then(|l| l.tier);
+        let previous_model = self
+            .smart_locks
+            .get(&turn.session_id)
+            .and_then(|l| l.model.clone());
         let (picked, skipped) = if turn.smart_mode && turn.pending.is_none() {
             if turn.physical_attempt == 0 {
                 if let Some((reused, cached_decision)) = self.try_reuse_smart_lock(
@@ -2362,6 +2391,7 @@ impl Runtime {
                     &turn.prompt_text,
                     turn.now_ms,
                     &turn.attempted,
+                    turn.tier_nudge,
                 ) {
                     turn.routing = cached_decision;
                     (Some(reused), Value::Array(Vec::new()))
@@ -2380,6 +2410,8 @@ impl Runtime {
                         false,
                         false,
                         session_tier,
+                        previous_model,
+                        turn.tier_nudge,
                     );
                     if let Some(ref chosen) = picked {
                         self.record_smart_lock(
@@ -2408,6 +2440,8 @@ impl Runtime {
                     false,
                     true,
                     session_tier,
+                    previous_model,
+                    None,
                 );
                 if let Some(ref chosen) = picked {
                     self.record_smart_lock(
@@ -3563,6 +3597,37 @@ mod tests {
         assert_eq!(
             runtime.turn_initial(h5)["value"]["providerId"],
             json!("p-opus")
+        );
+        assert_eq!(
+            runtime.snapshot("s-cache")["routing"]["source"],
+            json!("smart")
+        );
+
+        // 5) 缓存期内用户显式点「↑ 升档」→ 即使是一句极短普通追问，也必须破锁重评且切到更高档位
+        let t4 = t3 + 25.0 * 3_600_000.0;
+        let h6 = runtime.begin_turn(&json!({
+            "sessionId": "s-cache", "turnId": "t6", "cli": "claude",
+            "selection": selection, "candidates": candidates,
+            "promptText": "帮我翻译一下 hello", "now": t4
+        }))["value"]["handle"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            runtime.turn_initial(h6)["value"]["providerId"],
+            json!("p-haiku")
+        );
+
+        let h7 = runtime.begin_turn(&json!({
+            "sessionId": "s-cache", "turnId": "t7", "cli": "claude",
+            "selection": selection, "candidates": candidates,
+            "promptText": "可以，试试吧", "tierNudge": "up", "now": t4 + 30_000.0
+        }))["value"]["handle"]
+            .as_u64()
+            .unwrap();
+        assert_ne!(
+            runtime.turn_initial(h7)["value"]["providerId"],
+            json!("p-haiku"),
+            "explicit tierNudge=up must break 24h cache lock and escalate beyond haiku"
         );
         assert_eq!(
             runtime.snapshot("s-cache")["routing"]["source"],

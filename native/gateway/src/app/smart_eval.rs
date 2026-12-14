@@ -118,7 +118,12 @@ pub async fn evaluate_for_smart(
         input.custom_rules.as_deref(),
     );
     if let Some(nudge) = input.tier_nudge {
-        catalog_fp.push_str(&format!(";nudge={}", nudge.as_str()));
+        catalog_fp.push_str(&format!(
+            ";nudge={};pm={};pt={}",
+            nudge.as_str(),
+            input.previous_model.as_deref().unwrap_or(""),
+            input.previous_tier.map(|t| t.as_str()).unwrap_or("")
+        ));
     }
     let key = cache_key(root, session_id, &input.text, &health_fp, &catalog_fp);
     if let Some(mut hit) = get_cached(&key, now_ms) {
