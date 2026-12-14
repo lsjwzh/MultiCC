@@ -782,7 +782,10 @@ pub(super) async fn detach_provider_session(
         kind.to_owned(),
         provider_id.to_owned(),
     );
-    let record = owner::change_record(app, id, move |record, busy| {
+    // Idle task-execution slots detach like any session (force delete must
+    // clear their lanes); busy ones — a running turn on this provider — are
+    // refused below like any busy session.
+    let record = owner::change_internal_slot_record(app, id, move |record, busy| {
         if matches!(record["type"].as_str(), Some("aux" | "gateway")) {
             return Err(fail(400, "system session cannot be renamed"));
         }

@@ -37,6 +37,10 @@ mod oauth;
 mod official;
 mod refresh;
 
+/// Provider-lane delete erases an official account through the same path as
+/// `DELETE /api/:vendor/accounts/:id`.
+pub(in crate::app) use official::delete_account;
+
 pub use key_accounts::read_cli_key;
 pub(super) use oauth::LoginFlows;
 pub(crate) use official::record_windows;

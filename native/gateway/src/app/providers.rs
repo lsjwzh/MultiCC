@@ -510,15 +510,15 @@ async fn delete(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
     if !provider_registry::is_valid_app_type(&app_type) {
         return express::json(ctx, 400, &json!({"error":"invalid app type"}), &[]);
     }
-    if multicc_core::provider_catalog::is_official_provider_id(&app_type, Some(&json!(id))) {
-        let message = if id == format!("{app_type}-official") {
-            if app_type == "claude" {
-                "“同 Claude 终端”为内置线路，不能删除"
-            } else {
-                "“同 Codex 终端”为内置线路，不能删除"
-            }
+    // The built-in terminal lane is the machine's own CLI login, not a route
+    // this list owns. Official *account* lanes are deleted right here, like
+    // any API-key route: the shared delete detaches references first, then
+    // erases the account itself (`provider_sessions::delete`).
+    if id == format!("{app_type}-official") {
+        let message = if app_type == "claude" {
+            "“同 Claude 终端”为内置线路，不能删除"
         } else {
-            "请通过官方账号入口删除该线路"
+            "“同 Codex 终端”为内置线路，不能删除"
         };
         return express::json(ctx, 400, &json!({"error":message}), &[]);
     }

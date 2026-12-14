@@ -233,8 +233,9 @@ async fn detach_saved_cli(app: &App, reference: &Value, id: &str) -> Result<(), 
     // Saved lanes always belong to a non-active CLI (the active CLI surfaces
     // as a role reference instead), so clearing one while the session is
     // mid-turn on another CLI is safe; the edit serializes with turn state
-    // writes through the session lock.
-    lifecycle::change_record(app, text(reference, "sessionId"), move |row, _busy| {
+    // writes through the session lock. Task execution slots hold lanes the
+    // same way, so detach goes through the internal-slot variant.
+    lifecycle::change_internal_slot_record(app, text(reference, "sessionId"), move |row, _busy| {
         if row["cli"].as_str().unwrap_or("claude") == cli
             || matches!(row["type"].as_str(), Some("aux" | "gateway"))
         {
@@ -413,18 +414,47 @@ pub(super) async fn delete(
         json!({"appType":kind,"providerId":id}),
     )
     .await?;
-    let answer = records::call(app, json!({"op":"delete","appType":kind,"id":id})).await;
-    if answer["ok"] != true {
-        return Err(text(&answer["error"], "message").to_string());
-    }
+    // An official-account lane has no row in providers.json: the catalog
+    // synthesises it from the account store, so deleting the lane means
+    // deleting the account. Everything before this point — references,
+    // force detach, share revocation — is the same as for an API-key route.
+    let removed = if let Some(vendor) = official_account_vendor(kind, id) {
+        let account = id
+            .strip_prefix(&format!("{kind}-official-"))
+            .unwrap_or_default()
+            .to_owned();
+        crate::app::account_routes::delete_account(app, vendor, &account).await?;
+        true
+    } else {
+        let answer = records::call(app, json!({"op":"delete","appType":kind,"id":id})).await;
+        if answer["ok"] != true {
+            return Err(text(&answer["error"], "message").to_string());
+        }
+        answer["result"] == true
+    };
     Ok((
         200,
-        rules::delete_response(
-            answer["result"] == true,
-            plan == rules::DeletePlan::Detach,
-            &json!(detached),
-        ),
+        rules::delete_response(removed, plan == rules::DeletePlan::Detach, &json!(detached)),
     ))
+}
+
+/// The vendor whose account store owns this lane, for official-account lanes
+/// only (`<kind>-official-<account id>`). The built-in terminal lane
+/// (`<kind>-official`) never reaches delete; routes keep `None`.
+fn official_account_vendor(
+    kind: &str,
+    id: &str,
+) -> Option<multicc_core::official_accounts::Vendor> {
+    use multicc_core::official_accounts::Vendor;
+    let account = id.strip_prefix(&format!("{kind}-official-"))?;
+    if !multicc_core::official_accounts::valid_id(account) {
+        return None;
+    }
+    match kind {
+        "claude" => Some(Vendor::Claude),
+        "codex" => Some(Vendor::Codex),
+        _ => None,
+    }
 }
 
 fn skip(row: &Value, target: Option<&Value>) -> Option<&'static str> {

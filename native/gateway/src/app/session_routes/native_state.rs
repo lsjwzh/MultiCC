@@ -455,7 +455,21 @@ pub(crate) async fn change_record(
     id: &str,
     edit: impl FnOnce(&mut Value, bool) -> Result<(), String> + Send + 'static,
 ) -> Result<Value, String> {
-    change_record_with(app, id, None, false, edit)
+    change_record_with(app, id, None, false, false, edit)
+        .await
+        .map(|(record, ())| record)
+}
+
+/// Like [`change_record`], but may also edit task-execution-slot records.
+/// Only provider detach uses this: a slot's lane is ordinary saved config,
+/// and force delete must be able to clear it while the slot is idle. The
+/// closure still receives the busy flag and refuses active slots itself.
+pub(crate) async fn change_internal_slot_record(
+    app: &App,
+    id: &str,
+    edit: impl FnOnce(&mut Value, bool) -> Result<(), String> + Send + 'static,
+) -> Result<Value, String> {
+    change_record_with(app, id, None, false, true, edit)
         .await
         .map(|(record, ())| record)
 }
@@ -466,7 +480,7 @@ pub(crate) async fn change_restored_workspace(
     pause: &PausedSession,
     edit: impl FnOnce(&RecordTables, &mut Value, bool) -> Result<(), String> + Send + 'static,
 ) -> Result<Value, String> {
-    change_record_in_tables(app, id, Some(pause.clone()), true, edit)
+    change_record_in_tables(app, id, Some(pause.clone()), true, false, edit)
         .await
         .map(|(record, ())| record)
 }
@@ -477,7 +491,7 @@ pub(crate) async fn change_paused(
     pause: &PausedSession,
     edit: impl FnOnce(&mut Value, bool) -> Result<(), String> + Send + 'static,
 ) -> Result<Value, String> {
-    change_record_with(app, id, Some(pause.clone()), false, edit)
+    change_record_with(app, id, Some(pause.clone()), false, false, edit)
         .await
         .map(|(record, ())| record)
 }
@@ -487,11 +501,17 @@ async fn change_record_with<T: Send + 'static>(
     id: &str,
     pause: Option<PausedSession>,
     restored_workspace: bool,
+    allow_internal_slot: bool,
     edit: impl FnOnce(&mut Value, bool) -> Result<T, String> + Send + 'static,
 ) -> Result<(Value, T), String> {
-    change_record_in_tables(app, id, pause, restored_workspace, move |_, row, busy| {
-        edit(row, busy)
-    })
+    change_record_in_tables(
+        app,
+        id,
+        pause,
+        restored_workspace,
+        allow_internal_slot,
+        move |_, row, busy| edit(row, busy),
+    )
     .await
 }
 
@@ -500,7 +520,7 @@ pub(crate) async fn change_task_link(
     id: &str,
     edit: impl FnOnce(&RecordTables, &mut Value) -> Result<bool, String> + Send + 'static,
 ) -> Result<bool, String> {
-    change_record_in_tables(app, id, None, false, move |tables, row, busy| {
+    change_record_in_tables(app, id, None, false, false, move |tables, row, busy| {
         let changed = edit(tables, row)?;
         if changed && busy {
             return Err("session is still active".into());
@@ -516,6 +536,7 @@ async fn change_record_in_tables<T: Send + 'static>(
     id: &str,
     pause: Option<PausedSession>,
     restored_workspace: bool,
+    allow_internal_slot: bool,
     edit: impl FnOnce(&RecordTables, &mut Value, bool) -> Result<T, String> + Send + 'static,
 ) -> Result<(Value, T), String> {
     let records = app.session_records()?;
@@ -545,7 +566,7 @@ async fn change_record_in_tables<T: Send + 'static>(
         let session = id.clone();
         let (previous, updated, cwd, result) = shell::blocking(move || {
             transact_session(&records, "http.session-profile", &session, |tables| {
-                let original = js::to_serde(editable(tables, &session)?);
+                let original = js::to_serde(editable_row(tables, &session, allow_internal_slot)?);
                 let mut changed = original.clone();
                 let result = edit(tables, &mut changed, busy)?;
                 let move_workspace = restored_workspace
@@ -559,7 +580,7 @@ async fn change_record_in_tables<T: Send + 'static>(
                         return Err("directory not found".into());
                     }
                 }
-                let row = editable(tables, &session)?;
+                let row = editable_row(tables, &session, allow_internal_slot)?;
                 merge_changes(row, &original, &changed)?;
                 let cwd = if move_workspace {
                     Some(store::resolve_cwd(row, &root, &home, &package, &session)?)
@@ -596,11 +617,22 @@ async fn change_record_in_tables<T: Send + 'static>(
 }
 
 fn editable<'a>(tables: &'a mut RecordTables, id: &str) -> Result<&'a mut V, String> {
+    editable_row(tables, id, false)
+}
+
+/// Task-execution slots are internal records hidden from the profile-edit
+/// path; provider detach passes `allow_internal_slot` to clear a slot's lane
+/// while it is idle (the closure refuses busy slots itself).
+fn editable_row<'a>(
+    tables: &'a mut RecordTables,
+    id: &str,
+    allow_internal_slot: bool,
+) -> Result<&'a mut V, String> {
     let row = tables
         .sessions
         .get_mut(&JsString::from(id))
         .ok_or("session not found")?;
-    if row.get("taskExecutionSlot") == Some(&V::Bool(true)) {
+    if !allow_internal_slot && row.get("taskExecutionSlot") == Some(&V::Bool(true)) {
         return Err("session not found".into());
     }
     Ok(row)
@@ -1200,8 +1232,13 @@ pub(crate) async fn restart_chat(app: &App, id: &str) -> Result<Value, String> {
         };
         if let Some(codex_home) = codex_home {
             let original_provider = record["provider"].clone();
-            let (_, result) =
-                change_record_with(app, id, Some(pause.clone()), false, move |record, busy| {
+            let (_, result) = change_record_with(
+                app,
+                id,
+                Some(pause.clone()),
+                false,
+                false,
+                move |record, busy| {
                     if busy || record["provider"] != original_provider {
                         return Err("session is still active".into());
                     }
@@ -1231,8 +1268,9 @@ pub(crate) async fn restart_chat(app: &App, id: &str) -> Result<Value, String> {
                         Some("blocked" | "error") => Err("Codex rollout archive failed".into()),
                         _ => Ok(Value::Null),
                     }
-                })
-                .await?;
+                },
+            )
+            .await?;
             archived = result;
         }
     }

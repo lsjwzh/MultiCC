@@ -31,6 +31,37 @@ pub(super) fn vendor(route: Route) -> Option<Vendor> {
     }
 }
 
+/// Erase one official account: its credentials, the isolated Claude home, the
+/// stored row, the active-selection fallback and the cached login/refresh
+/// state. Shared by `DELETE /api/:vendor/accounts/:id` and the provider-lane
+/// delete, which treats an official-account lane like any other route.
+pub(in crate::app) async fn delete_account(
+    app: &Arc<App>,
+    vendor: Vendor,
+    id: &str,
+) -> Result<(), String> {
+    let root = paths::official_root(&app.home_dir);
+    let data = app.data_root.clone();
+    let _credential = super::refresh::credential_write(app, vendor, id).await;
+    if vendor == Vendor::Claude {
+        super::refresh::clear_isolated_claude(&app.home_dir, id).await?;
+    }
+    let account = id.to_owned();
+    let result = blocking(move || {
+        if store::selected(&data, vendor)? == account {
+            store::select(&data, vendor, "global")?;
+        }
+        store::delete(&root, &account, vendor == Vendor::Claude).map_err(|e| e.message)?;
+        Ok(())
+    })
+    .await;
+    if result.is_ok() {
+        app.account_subscription.logins.cancel(vendor, id).await;
+        super::refresh::forget(app, vendor, id);
+    }
+    result
+}
+
 pub(super) async fn handle(
     app: &Arc<App>,
     route: Route,
@@ -129,24 +160,7 @@ pub(super) async fn handle(
             if !store::valid_id(&id) {
                 return Ok(error(400, "invalid official account id"));
             }
-            let _credential = super::refresh::credential_write(app, vendor, &id).await;
-            if vendor == Vendor::Claude {
-                super::refresh::clear_isolated_claude(&app.home_dir, &id).await?;
-            }
-            let account = id.clone();
-            let result = blocking(move || {
-                if store::selected(&data, vendor)? == account {
-                    store::select(&data, vendor, "global")?;
-                }
-                store::delete(&root, &account, vendor == Vendor::Claude).map_err(|e| e.message)?;
-                Ok(())
-            })
-            .await;
-            if result.is_ok() {
-                logins.cancel(vendor, &id).await;
-                super::refresh::forget(app, vendor, &id);
-            }
-            result?;
+            delete_account(app, vendor, &id).await?;
             Ok((200, json!({"ok":true,"deletedProviderId":null})))
         }
         ClaudeAccountLoginStatus
