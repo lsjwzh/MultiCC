@@ -1,4 +1,4 @@
-# Claude 车道 stdio 协议规范（@anthropic-ai/claude-agent-sdk 0.3.332）
+# Claude 车道 stdio 协议规范（@anthropic-ai/claude-agent-sdk 0.3.346）
 
 本文是「用 Rust 取代 JS SDK、驱动原生 `claude` 二进制」的协议规范，范围只覆盖
 MultiCC 实际使用的功能。所有 CLI→SDK 方向的形状来自三处：`sdk.mjs` 源码、
@@ -11,7 +11,7 @@ MultiCC 实际使用的功能。所有 CLI→SDK 方向的形状来自三处：`
 ## 0. 取证方式与产物
 
 - SDK 源码：`.../multicc/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs`
-  （0.3.332；`.d.ts` 落后于 `.mjs` 时以 `.mjs` 为准）。
+  （0.3.346；`.d.ts` 落后于 `.mjs` 时以 `.mjs` 为准）。
 - 实测：`createSdkStream`（真实 MultiCC 驱动）+ `processOptions`（真实选项物化）
   跑在主仓 node_modules 上，`spawnClaudeCodeProcess` 被替换成启动
   `/tmp/claude-lane-capture/scripts/fake-claude.mjs`。假 CLI 只读写 stdin/stdout，
@@ -32,16 +32,22 @@ MultiCC 实际使用的功能。所有 CLI→SDK 方向的形状来自三处：`
 
 | 项 | 值 |
 |---|---|
-| SDK 包 | `@anthropic-ai/claude-agent-sdk` **0.3.332** |
-| 原生包 | `@anthropic-ai/claude-agent-sdk-darwin-arm64` **0.3.332** |
+| SDK 包 | `@anthropic-ai/claude-agent-sdk` **0.3.346** |
+| 原生包 | `@anthropic-ai/claude-agent-sdk-darwin-arm64` **0.3.346** |
 | 二进制 | `/Users/Zhuanz/Downloads/gapasea-all-in-one/code/claudecode/multicc/node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64/claude` |
-| 大小 | 383,795,280 bytes |
-| sha256 | `5b8214f8f082f3187420b27b4063b9b4f4d9412cd66ea436d6d1966ad582700f` |
-| 其它平台 | 可选依赖 `claude-agent-sdk-{linux-x64,linux-arm64,linux-x64-musl,linux-arm64-musl,darwin-x64,win32-x64,win32-arm64}` 同版本 0.3.332 |
+| 大小 | 319,535,184 bytes |
+| sha256 | `65f4f3b6c732e4207d2aec33a56242f7d56174de531c76ac7ac5af402dc62136` |
+| 其它平台 | 可选依赖 `claude-agent-sdk-{linux-x64,linux-arm64,linux-x64-musl,linux-arm64-musl,darwin-x64,win32-x64,win32-arm64}` 同版本 0.3.346 |
 
 `system/init.claude_code_version` 是运行期才能知道的 CLI 版本，本文不写死；
-2026-11-30 升级轮已运行真实二进制：`--version` = **2.1.332**（sha256 与上表一致），
-兼容性复测记录见附录 T（上一轮 0.3.325 见附录 S）。上一钉版 0.3.317 的抓包结论保留在附录 R（历史记录，未改）。
+2026-12-14 升级轮已运行真实二进制：`--version` = **2.1.346**（大小与 sha256 同上表，
+并与主包 `manifest.json` 的 darwin-arm64 条目一致），兼容性复测记录见附录 U
+（上一轮 0.3.332 见附录 T，0.3.325 见附录 S）。上一钉版 0.3.317 的抓包结论保留在附录 R（历史记录，未改）。
+
+注意聊天车道**不执行** npm 包里的二进制：常驻网关用 `cli_bin.rs` 的
+`resolve_claude_bin`（`MULTICC_CLAUDE_BIN` / `CLAUDE_CMD` > `~/.local/bin` 等用户目录 >
+PATH）找用户自己装的 `claude`；npm 包里的二进制只给模型目录扫描和 relay 桥用。
+`SUPPORTED_CLI_VERSION` 是 CLI 面板的基线：装了更新的 CLI 会显示「超前」并提供对齐按钮。
 
 ---
 
@@ -177,14 +183,14 @@ MultiCC 不设置；它的语义是「插件经 initialize 下发」，与用户
 
 ### 4.1 SDK 自身强设（子进程 env）
 
-`sdk.mjs` 在 `query()` 里先改 `process.env.CLAUDE_AGENT_SDK_VERSION="0.3.332"`，
+`sdk.mjs` 在 `query()` 里先改 `process.env.CLAUDE_AGENT_SDK_VERSION="0.3.346"`，
 再按以下规则生成子进程 env（**注意：`options.env` 一旦提供，就完全不继承
 `process.env`**，只有不提供时才 `{...process.env}`）：
 
 | 变量 | 值 | 条件 |
 |---|---|---|
 | `CLAUDE_CODE_ENTRYPOINT` | `sdk-ts` | 未设置时 |
-| `CLAUDE_AGENT_SDK_VERSION` | `0.3.332` | 未设置时 |
+| `CLAUDE_AGENT_SDK_VERSION` | `0.3.346` | 未设置时 |
 | `CLAUDE_CODE_SDK_READS_SESSION_STATE` | `1` | 键不存在时（大小写不敏感判断）→ **总是** |
 | `CLAUDE_CODE_SDK_READS_STARTUP_MARKS` | `1` | 仅 readsStartupMarks 场景 |
 | `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING` | `true` | 仅 `enableFileCheckpointing` |
@@ -392,7 +398,7 @@ run 结束**（result / session_state idle）再关 stdin；没有 hooks 时直�
     因此 Rust 实现**至少**要回一个 `subtype:"success"`、`response` 为对象即可；
     但为了未来兼容，建议原样带上上述字段。
 - error：`{"type":"control_response","response":{"subtype":"error","request_id":"<id>","error":"<msg>","error_code?":"<snake_case>"}}`
-  - `error_code` 只有匹配 `/^[a-z][a-z0-9_]{0,63}$/` 才会被 SDK 记成 `Error.code`；
+  - `error_code` 只有匹配 `/^[a-z][a-z0-9_]{0,63}$/` 才会被 SDK 记成 `Error.errorCode`；
     否则只是 `Error(message)`。
   - 影响：`getTaskOutput`/`stopTask` 的 error 在 MultiCC 侧被吞成 `null`/`false`；
     `set_model` 的 error 会让该回合失败（pump 的 catch → stop + settle）。
@@ -433,16 +439,19 @@ SDK 的处理：按 `callback_id` 找到注册的 hook，`await hook(input, tool
 {"type":"control_response","response":{"subtype":"success","request_id":"fake_493czeq5","response":{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"ctx"}}}}
 ```
 
-CLI 侧应支持的其它 control_request subtype（SDK 处理规则，供 Rust 侧对等判断）：
+CLI 侧应支持的其它 control_request subtype（SDK 处理规则，供 Rust 侧对等判断；
+Rust 车道 `claude_process.rs` 的实际应答见第三列，规则在 `claude_lane.rs` 的
+`control_request_answer`）：
 
-| subtype | SDK 无对应能力时的行为 |
-|---|---|
-| `can_use_tool` | 抛 `canUseTool callback is not provided.` → error response |
-| `request_user_dialog` | 无 `onUserDialog` → 拒绝（不回 success） |
-| `elicitation` | 无 `onElicitation` → `{"action":"decline"}` |
-| `mcp_message` | 无对应 SDK MCP server → error response |
-| `remote_tool_call` / `remote_plumbing_call` / `remote_tools_probe` / `remote_tools_reannounce` | **故意不回**（留给会话工具服务方） |
-| 未知 subtype | error response `Unsupported control request subtype: <x>` |
+| subtype | SDK 无对应能力时的行为 | Rust 车道 |
+|---|---|---|
+| `can_use_tool` | 抛 `canUseTool callback is not provided.` → error response | error（`unsupported_request`） |
+| `request_user_dialog` | 无 `onUserDialog` → **静默不答**，等有能力的客户端或 worker 的 park 期限 | error：车道没有能答的客户端，回 error 比让回合停在没人答的对话框上稳妥 |
+| `elicitation` | 无 `onElicitation` → success `{"action":"decline"}` | 同 SDK |
+| `mcp_message` | 无对应 SDK MCP server → error response | error（`unsupported_request`） |
+| `remote_tool_call` / `remote_plumbing_call` / `remote_tools_probe` / `remote_tools_reannounce` | **故意不回**（留给会话工具服务方） | 同 SDK，不回 |
+| `remote_control_work_secret` 等其余 `remote_*` | 抛 `… callback is not provided.` → error response | error（`unsupported_request`）；不要按 `remote_` 前缀一律不回 |
+| 未知 subtype | error response `Unsupported control request subtype: <x>`，带 `error_code: "unsupported_request"` | 同 SDK |
 
 #### c) control_cancel_request（CLI → SDK，取消正在跑的 hook）
 
@@ -678,6 +687,8 @@ TL;DR：Rust 版「SDK」需要
 2. 写一行 initialize（hooks + appendSystemPrompt 视配置），随后写 user 行；
 3. 读 stdout 逐行解析：吞 `control_response`（配对自己的请求）、
    `control_cancel_request`、`keep_alive`、`transcript_mirror`；把其余消息原样交给上层；
+   非 JSON 的行**跳过**（SDK 的 transport 也是记日志后 `continue`，流只在进程退出时
+   结束），该行文本留在诊断尾部；
 4. 对 `hook_callback` 控制请求调用宿主 hook，回 success(response=返回值)/error；
 5. 提供 `interrupt({cancelQueued})`、`setModel`、`getTaskOutput`、`stopTask`
    四个控制请求 + 应答配对/超时；
@@ -726,9 +737,12 @@ TL;DR：Rust 版「SDK」需要
    起 `{"state":"running","sdk_host_only":true}`、`result` 后
    `{"state":"idle","sdk_host_only":true}`；被 block 的通知也走 running→idle。
    观测到的取值只有 `running`/`idle`。
-5. **interrupt 后终局 result** — **已解决（R.4）**：ack 后 36 ms 内必达终局
-   `error_during_execution`（`is_error:true`、`terminal_reason:"aborted_tools"`、
-   无 `result` 字段），同一 PID 可立即复用。
+5. **interrupt 后终局 result** — **已解决（R.4、附录 U）**：ack 后数十毫秒内必达终局
+   `error_during_execution`（`is_error:true`、无 `result` 字段），同一 PID 可立即复用。
+   终局原因看当时在做什么：工具执行中被中断是 `aborted_tools`（R.4，CLI 2.1.317），
+   模型流式输出中被中断是 `aborted_streaming`（附录 U，CLI 2.1.346）。Rust 把
+   `cancelled` / `aborted` / `interrupted` / `aborted_streaming` / `aborted_tools`
+   都按取消处理，不进失败和换线路径。
 6. **`get_task_output` 的真实截断** — **已解决（R.5）**：`truncated:true` 时
    `output` 是**最后 8192 字节**（按字节切，会切在数字/行中间）；
    响应键只有 `{output,total_bytes,truncated}`。
@@ -744,8 +758,10 @@ TL;DR：Rust 版「SDK」需要
     `capabilities`、`memory_paths`、`original_cwd`、`user_message_uuids` 等），
     且实测**每条 command 都重发一次 `system/init`**，不是只发首回合。
 11. **`--verbose` 是否必需** — **未解决**：本轮全部带 `--verbose`，没有做去掉的对照。
-12. **stdout 非 JSON 污染** — **部分（R.3）**：8 个场景、真实模型、真实二进制下
-    stdout 全是合法 JSONL；但没有主动制造污染。Rust 侧仍按 SDK 语义判故障。
+12. **stdout 非 JSON 污染** — **部分（R.3、附录 U）**：8 个场景、真实模型、真实二进制下
+    stdout 全是合法 JSONL；但没有主动制造污染。两版 SDK 的 transport 都是
+    `catch { debug("Non-JSON stdout: …"); continue }`，非 JSON 行只记日志不终止流；
+    Rust 车道 2026-12-14 起同样跳过（此前当致命协议错误），文本留在诊断尾部。
 
 ---
 
@@ -1229,3 +1245,81 @@ argv: --output-format stream-json --verbose --input-format stream-json
   - src/、native/、public/、tests/ 均无对以上新增键和新 flag 的引用。
 - 版本钉同步点：`package.json` / `package-lock.json`（主包 + 8 平台包）、
   `native/core/src/claude_lane.rs` 的 `SDK_VERSION`、本文第 1 节与第 4.1 节。
+
+## 附录 U：0.3.346 兼容性复测（2026-12-14）
+
+升级 `@anthropic-ai/claude-agent-sdk` 0.3.332 → 0.3.346（对应 CLI 2.1.332 → 2.1.346；
+版本号跨 14 个，实际发布 10 个）时做的接入面回归。结论：**车道发射的线协议不用改，
+同步版本钉即可**；另按 SDK 行为修了 Rust 车道的三处偏差（见下）。本轮先做静态对比和
+真实二进制探针，再派另一个模型独立复审，其结论逐条回到源码或探针核实。
+
+- **静态面对比**（两版 `sdk.mjs` / `sdk.d.ts`）：
+  - 子进程 env 规则逐条相同（`CLAUDE_CODE_ENTRYPOINT`、`CLAUDE_AGENT_SDK_VERSION`、
+    `CLAUDE_CODE_SDK_READS_SESSION_STATE`、删 `NODE_OPTIONS`、`DEBUG`、
+    `BUN_ENABLE_CRASH_REPORTING`）。argv 的「值以 `-` 开头才并成一个 token」规则不变，
+    车道发射的 flag 在 346 里都还在。
+  - 车道用到的控制请求（`initialize`、`interrupt`、`set_model`、`mcp_set_servers`、
+    `get_task_output`、`stop_task`）构造不变；`Query` 方法集合无增减。
+  - 新增 `--args-from-env`（选项 `argsInEnvironment`，默认关闭）。`--resume` 在 SDK 的
+    argv 里排得更靠前，车道靠后，只是顺序差异。
+  - 公开 `Options` 70 → 72：新增 `settingsDelivery`、`askWhenAutoModeCannotCheck`。
+    `mcpServersDelivery` 默认值由 `'argv'` 改为 `'initialize'`（需 CLI ≥ 2.1.326：
+    `--await-initialize` + initialize 请求带 `mcpServers`；应答的 `mcp_servers_applied`
+    不是布尔值时 SDK 结束会话）。车道继续走 `--mcp-config`，旧路径仍被支持。
+  - 读取循环：错误结果在 `errors` 未定义时改用 `result`；带 `op` 的 `ui_*` system 帧
+    被吞掉不再下发。
+  - 新增枚举值：hook 事件 `Interrupt`；启动失败原因 `resume_target_not_found`、
+    `consumer_terms_review_in_terminal`、`consumer_terms_accept_on_web`、
+    `org_signin_ended`（SDK 共 29 项）；终局原因 `five_hour_line_reached`；任务通知原因
+    `unfinished_at_resume`；额度状态 `utilization_precise`。
+- **动态面探针**（真实 darwin-arm64 二进制，sha256 见第 1 节；车道同款完整 argv +
+  initialize（`hooks.UserPromptSubmit` + `appendSystemPrompt`）+ user 消息，临时 HOME，
+  `ANTHROPIC_BASE_URL` 指向 127.0.0.1:9 使 API 必败，只观察到重试耗尽为止）：
+  - 2.1.317、2.1.332、2.1.346 三个版本的帧序列逐帧一致（23 帧）：
+    `control_response/success` → `session_state_changed` → `command_lifecycle`×2 →
+    `control_request/hook_callback` → `system/init` → `system/status` →
+    `system/api_retry`×10 → `assistant` → `result` → `command_lifecycle` →
+    `session_state_changed`。
+  - 键集合只增不减：`system`、`command_lifecycle`、`result` 等帧新增 `written_at`
+    （`control_response` 和 `assistant` 没有）；initialize 应答新增 `work_in_flight`；
+    `system/init.capabilities` 增 5 项、减 1 项（`silent_resend_files_v1`）；内置插件多
+    `cc-plugin-verbs`；命令条目多 `hostLineRunsOwn` / `menuDescription` /
+    `descriptionEnding`。仓库里没有代码读这些。
+  - stdin 投递在 2.1.332 和 2.1.346 上都跑通：MCP 配置走 initialize
+    （`mcp_servers_applied: true`），settings 走 `--initialize-fields=settings`
+    （`settings_applied: true`），帧序列与 argv 投递相同。
+  - 2.1.346 补测：`interrupt` 在 `system/status` 后发出，约 23 ms 收到应答
+    `{still_queued:[],cancelled:[]}`，终局 `result/error_during_execution`、
+    `terminal_reason: "aborted_streaming"`。`--resume` 指向不存在的会话时只发一帧
+    `result/error_during_execution`（`num_turns: 0`、
+    `startup_failure_reason: "resume_target_not_found"`）后以退出码 1 结束，没有
+    initialize 应答；2.1.317 的同一帧没有 `startup_failure_reason`。
+  - 限制：探针只覆盖「启动 → API 失败」路径，成功路径没有专门测（不用真实凭据）；
+    本机近 3 天的会话记录里有 3469 条 2.1.346 产生的 assistant 消息作为旁证。
+- **本轮按 SDK 行为修改的 Rust 车道**：
+  1. 非 JSON 的 stdout 行由致命协议错误改为跳过，文本留在诊断尾部
+     （`claude_process.rs`）。
+  2. 没有回调的控制请求应答与 SDK 对齐（`claude_lane.rs` 的
+     `control_request_answer`）：`elicitation` 回 success `{"action":"decline"}`；
+     只有四个 `remote_*` 类型不回；其余回 error 并带
+     `error_code: "unsupported_request"`。`request_user_dialog` 保留回 error
+     （SDK 是静默），理由见第 5.3 节。
+  3. `aborted_streaming` / `aborted_tools` 终局按取消处理（`chat_turn_host.rs`、
+     `background_hold.rs`）。
+- **查到但本轮未改**（会牵涉错误分类或启动协议，需要单独评估）：
+  - result 帧的机器可读字段（`startup_failure_reason`、`terminal_reason`、`api_error`、
+    `api_error_status`）没有传到错误分类，只传文本和 `subtype`；
+    `api_error_policy.rs` 的 `SDK_STARTUP_FAILURE_LABELS` 因此够不到。
+  - 首轮 `--mcp-config` 在 argv 里带着 `multicc_questions` 的 Bearer 令牌
+    （`question.rs`）。改走 stdin 需先确认 CLI ≥ 2.1.326。
+  - `launch.rs` 的 env 白名单不透传 `ENABLE_PROMPT_CACHING_1H` /
+    `FORCE_PROMPT_CACHING_5M` / `DISABLE_PROMPT_CACHING`，1 小时缓存默认值关不掉。
+  - 常驻网关的 settings 覆盖文件是 data root 下的固定路径，由清扫任务按 TTL 回收，
+    与第 4.3 节「退出即删」不同。
+  - Claude 车道成功回合发布两份带 `usage` 的 result，Web 与 Flutter 的会话 token
+    计数各累加一次（按代码阅读，未运行验证）。
+  - 后台任务跟踪不看 `background_tasks_changed` 全量快照；后台任务活跃时
+    `Hold::tick` 没有硬上限（未运行验证）。
+- 版本钉同步点：`package.json` / `package-lock.json`（主包 + 8 平台包）、
+  `native/core/src/claude_lane.rs` 的 `SDK_VERSION` 与 `SUPPORTED_CLI_VERSION`、
+  本文第 1 节与第 4.1 节。

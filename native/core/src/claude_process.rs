@@ -232,6 +232,19 @@ impl Inner {
             .map_err(|_| error("Claude lane stdin is closed"))
     }
 
+    /// A skipped non-JSON stdout line goes into the diagnostic tail, so a CLI
+    /// that dies right after it still leaves a readable failure.
+    fn note_non_json(&self, line: &str) {
+        let text: String = line.chars().take(500).collect();
+        let mut tail = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
+        tail.push_str("\n[non-JSON stdout] ");
+        tail.push_str(&text);
+        let count = tail.chars().count();
+        if count > 4000 {
+            *tail = tail.chars().skip(count - 4000).collect();
+        }
+    }
+
     fn fail_pending(&self, reason: &str) {
         let pending = {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -344,8 +357,10 @@ impl Inner {
         }
         let (classified, parsed) = match claude_lane::classify_line_parsed(line) {
             Ok(classified) => classified,
-            Err(message) => {
-                self.fail_protocol(&message);
+            Err(_) => {
+                // The SDK's transport logs and skips a non-JSON stdout line
+                // (`Non-JSON stdout: …`); only the process exit ends the stream.
+                self.note_non_json(line);
                 return;
             }
         };
@@ -395,12 +410,11 @@ impl Inner {
                 request_id,
                 subtype,
             } => {
-                // `remote_tool_*` control requests are intentionally answered by
-                // the session tool service, not by the SDK lane.
-                if !subtype.starts_with("remote_") {
-                    let message = format!("Unsupported control request subtype: {subtype}");
-                    let line =
-                        claude_lane::control_response_error_line(&request_id, &message, None);
+                // Answer exactly like the SDK without the matching callback:
+                // the four `remote_*` requests stay unanswered because the
+                // session tool service owns them.
+                if let Some(line) = claude_lane::control_request_answer_line(&request_id, &subtype)
+                {
                     let _ = self.write(line);
                 }
             }
@@ -1112,6 +1126,137 @@ done
                     ..
                 })
             ));
+            assert!(!lane.alive());
+        })
+        .await
+        .expect("shell fixture did not finish");
+    }
+
+    fn fixture_input(script: &str) -> String {
+        json!({
+            "binary": "/bin/sh",
+            "binaryArgs": ["-c", script, "multicc-claude-fixture"],
+            "sessionId": "fixture",
+            "env": {"PATH": ""},
+        })
+        .to_string()
+    }
+
+    /// The SDK's transport skips a non-JSON stdout line instead of ending the
+    /// stream. A stray banner, even a last one without a newline, must not
+    /// fail an otherwise healthy lane; it stays readable in the tail.
+    #[tokio::test]
+    async fn non_json_stdout_lines_are_skipped_and_kept_in_the_diagnostic_tail() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let script = r#"
+while IFS= read -r line; do
+    case "$line" in
+        *'"subtype":"initialize"'*)
+            id=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+            printf 'a banner that is not JSON\n'
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$id"
+            ;;
+        *'"type":"user"'*)
+            printf '{"type":"stream_event","event":{"number":7}}\n'
+            printf 'trailing banner without newline'
+            exit 3
+            ;;
+    esac
+done
+"#;
+            let (events, mut receive) = mpsc::unbounded_channel();
+            let lane = ClaudeProcess::new(move |event| {
+                let _ = events.send(event);
+            });
+            lane.start(&fixture_input(script)).await.unwrap();
+            lane.send_user(r#"{"type":"user","message":"first"}"#.into())
+                .await
+                .unwrap();
+            assert!(matches!(
+                receive.recv().await,
+                Some(Event::Message(line)) if line == r#"{"type":"stream_event","event":{"number":7}}"#
+            ));
+            match receive.recv().await {
+                Some(Event::Exit { code, .. }) => assert_eq!(code, Some(3)),
+                other => panic!("a non-JSON line must not fail the lane: {other:?}"),
+            }
+            let tail = lane.stderr_tail();
+            assert!(
+                tail.contains("[non-JSON stdout] a banner that is not JSON"),
+                "{tail}"
+            );
+            assert!(
+                tail.contains("trailing banner without newline"),
+                "{tail}"
+            );
+            assert!(!lane.alive());
+        })
+        .await
+        .expect("shell fixture did not finish");
+    }
+
+    /// Without the matching callback the SDK declines `elicitation`, leaves the
+    /// four `remote_*` requests to the session tool service, and answers the
+    /// rest with `unsupported_request`.
+    #[tokio::test]
+    async fn control_requests_without_a_callback_are_answered_like_the_sdk() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let script = r#"
+while IFS= read -r line; do
+    case "$line" in
+        *'"subtype":"initialize"'*)
+            id=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$id"
+            ;;
+        *'"type":"user"'*)
+            for id in elicitation remote_tool_call remote_control_work_secret mystery; do
+                printf '{"type":"control_request","request_id":"%s","request":{"subtype":"%s"}}\n' "$id" "$id"
+            done
+            ;;
+        *'"type":"control_response"'*)
+            printf '{"type":"stream_event","event":{"echo":%s}}\n' "$line"
+            ;;
+    esac
+done
+"#;
+            let (events, mut receive) = mpsc::unbounded_channel();
+            let lane = ClaudeProcess::new(move |event| {
+                let _ = events.send(event);
+            });
+            lane.start(&fixture_input(script)).await.unwrap();
+            lane.send_user(r#"{"type":"user","message":"first"}"#.into())
+                .await
+                .unwrap();
+            let mut answered = serde_json::Map::new();
+            while answered.len() < 3 {
+                let line = match tokio::time::timeout(Duration::from_secs(5), receive.recv()).await
+                {
+                    Ok(Some(Event::Message(line))) => line,
+                    other => panic!("the lane must answer three requests: {other:?}"),
+                };
+                let echo = serde_json::from_str::<Value>(&line).unwrap()["event"]["echo"]
+                    .clone();
+                let id = echo["response"]["request_id"].as_str().unwrap_or_default();
+                answered.insert(id.to_string(), echo["response"].clone());
+            }
+            let decline = &answered["elicitation"];
+            assert_eq!(decline["subtype"], json!("success"));
+            assert_eq!(decline["response"], json!({"action": "decline"}));
+            for id in ["remote_control_work_secret", "mystery"] {
+                let error = &answered[id];
+                assert_eq!(error["subtype"], json!("error"), "{id}");
+                assert_eq!(
+                    error["error"],
+                    json!(format!("Unsupported control request subtype: {id}"))
+                );
+                assert_eq!(error["error_code"], json!("unsupported_request"), "{id}");
+            }
+            assert!(!answered.contains_key("remote_tool_call"));
+            lane.close_input();
+            match receive.recv().await {
+                Some(Event::Exit { code, .. }) => assert_eq!(code, Some(0)),
+                other => panic!("the fixture must exit cleanly: {other:?}"),
+            }
             assert!(!lane.alive());
         })
         .await

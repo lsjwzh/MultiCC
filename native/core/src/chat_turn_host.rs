@@ -424,10 +424,10 @@ fn is_execution_event(event: &Value) -> bool {
 }
 
 pub fn result_outcome(event: Value) -> Outcome {
-    if matches!(
-        event["terminal_reason"].as_str(),
-        Some("cancelled" | "aborted" | "interrupted")
-    ) {
+    if event["terminal_reason"]
+        .as_str()
+        .is_some_and(crate::claude_lane::is_cancel_terminal_reason)
+    {
         Outcome::Cancelled
     } else {
         Outcome::Result(event)
@@ -550,6 +550,27 @@ fn with_stderr(mut message: String, tail: &str, secrets: &Secrets) -> String {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    /// The CLI answers an `interrupt` with an error result whose reason is an
+    /// abort. That is somebody stopping the turn, not a failed request: it must
+    /// end like a cancel instead of entering the failure and failover path.
+    #[test]
+    fn an_aborted_terminal_result_is_a_cancellation_not_a_failure() {
+        for reason in ["aborted_streaming", "aborted_tools", "cancelled"] {
+            let outcome = result_outcome(json!({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": true,
+                "terminal_reason": reason,
+                "errors": ["[ede_diagnostic] result_type=user last_content_type=n/a"],
+            }));
+            assert!(matches!(outcome, Outcome::Cancelled), "{reason}");
+        }
+        assert!(matches!(
+            result_outcome(json!({"type":"result","is_error":true,"terminal_reason":"api_error"})),
+            Outcome::Result(_)
+        ));
+    }
 
     #[test]
     fn tracks_concurrent_agents_and_ignores_replayed_completions() {
