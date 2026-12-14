@@ -819,16 +819,9 @@ impl Runtime {
         if !idle_ms.is_finite() || idle_ms >= interval || idle_ms < -600_000.0 {
             return None;
         }
-        // 本轮若包含显式高强度提示或纠错/重试信号，允许提前破锁重评
-        if !prompt_text.trim().is_empty() {
-            let demand = smart_routing::evaluate_task(&TaskEvalInput {
-                text: prompt_text.to_string(),
-                turn_count: 1,
-                ..Default::default()
-            });
-            if demand.escalated_by_retry || demand.effort_hint.as_deref() == Some("high") {
-                return None;
-            }
+        // 本轮若包含显式高强度提示或纠错/重试信号，允许提前破锁重评（轻量检测，不跑完整本地打分）
+        if smart_routing::should_break_cache_lock(prompt_text, 1, None, false) {
+            return None;
         }
         let candidate = candidates.iter().find(|c| {
             lane_of(c, home_cli) == lock.cli
@@ -906,6 +899,13 @@ impl Runtime {
         let eval_input = TaskEvalInput {
             text: prompt_text.to_string(),
             turn_count: 1,
+            custom_rules: field(Some(selection), "routing")
+                .and_then(|r| field(Some(r), "customRules"))
+                .and_then(Value::as_str)
+                .and_then(smart_routing::clean_custom_rules),
+            tier_nudge: smart_routing::TierNudge::parse(
+                field(Some(request), "tierNudge").and_then(Value::as_str),
+            ),
             ..Default::default()
         };
         // Skip（免评估）和 Inherit（继承上次档位）都不需要一次 Aux 往返：
@@ -947,20 +947,19 @@ impl Runtime {
             return true;
         }
         // 若当前锁定线路正处于异常冷却期，立即破锁触发重新判定
-        if let Some(lock) = self.smart_locks.get(&session_id) {
-            let sig = self.health.evaluate_route(
-                &lock.cli,
-                &lock.provider_id,
-                lock.model.as_deref(),
-                now_ms,
-            );
-            if sig.state == "cooling_down" {
-                return true;
-            }
-        }
-        // 在 24h 锁内，仅当用户显式要求深度思考或明确纠错/重试时提前破锁重评
-        let demand = smart_routing::evaluate_task(&eval_input);
-        demand.escalated_by_retry || demand.effort_hint.as_deref() == Some("high")
+        let lock_cooling = self.smart_locks.get(&session_id).is_some_and(|lock| {
+            self.health
+                .evaluate_route(&lock.cli, &lock.provider_id, lock.model.as_deref(), now_ms)
+                .state
+                == "cooling_down"
+        });
+        // 在 24h 锁内，仅当用户显式升/降档、线路冷却或显式要求深度思考/纠错重试时破锁重评
+        smart_routing::should_break_cache_lock(
+            prompt_text,
+            1,
+            eval_input.tier_nudge,
+            lock_cooling,
+        )
     }
 
     /// 返回当前活跃的线路异常/恢复摘要，供 Aux 评估上下文构建与缓存指纹使用。
