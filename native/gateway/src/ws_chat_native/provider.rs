@@ -223,8 +223,7 @@ impl Provider {
     }
 
     pub(super) fn uses_cross_cli_smart_routing(record: &V) -> bool {
-        raw_smart_selection(record)
-            .is_some_and(|sel| sel["cliSwitch"].as_str() == Some("routing"))
+        raw_smart_selection(record).is_some_and(|sel| sel["cliSwitch"].as_str() == Some("routing"))
     }
 
     pub(super) fn has_custom_routing_rules(record: &V) -> bool {
@@ -388,56 +387,56 @@ impl Provider {
             custom_rules: custom_rules.clone(),
             ..Default::default()
         };
-        let external_verdict = match multicc_core::smart_routing::aux_gate(&gate_probe, session_tier)
-        {
-            multicc_core::smart_routing::AuxGate::Skip => None,
-            multicc_core::smart_routing::AuxGate::Inherit => {
-                session_tier.map(multicc_core::smart_routing::inherited_verdict)
-            }
-            multicc_core::smart_routing::AuxGate::Eval => {
-                let session_id = record_json["id"].as_str();
-                if evaluator == "jev" {
-                    Some(
-                        crate::app::auto_provider_routing::evaluate(
-                            app, routing, prompt, session_id,
-                        )
-                        .await,
-                    )
-                } else if evaluator.eq_ignore_ascii_case("aux") {
-                    let catalog = multicc_core::smart_routing::build_aux_candidate_specs(
-                        &smart_candidates,
-                        now,
-                        5.0 * 60_000.0,
-                        allow_auto_effort,
-                    );
-                    let eval_input = multicc_core::smart_routing::TaskEvalInput {
-                        text: prompt.to_string(),
-                        context_tokens,
-                        turn_count,
-                        previous_failed,
-                        route_health_notes: health_notes.clone(),
-                        candidate_catalog: catalog,
-                        preference: Some(preference),
-                        custom_rules: custom_rules.clone(),
-                        tier_nudge,
-                        previous_model: previous_model.clone(),
-                        previous_tier: session_tier,
-                        ..Default::default()
-                    };
-                    crate::app::smart_eval::evaluate_for_smart(
-                        root,
-                        home,
-                        session_id,
-                        &eval_input,
-                        evaluator,
-                        timeout_ms,
-                    )
-                    .await
-                } else {
-                    None
+        let external_verdict =
+            match multicc_core::smart_routing::aux_gate(&gate_probe, session_tier) {
+                multicc_core::smart_routing::AuxGate::Skip => None,
+                multicc_core::smart_routing::AuxGate::Inherit => {
+                    session_tier.map(multicc_core::smart_routing::inherited_verdict)
                 }
-            }
-        };
+                multicc_core::smart_routing::AuxGate::Eval => {
+                    let session_id = record_json["id"].as_str();
+                    if evaluator == "jev" {
+                        Some(
+                            crate::app::auto_provider_routing::evaluate(
+                                app, routing, prompt, session_id,
+                            )
+                            .await,
+                        )
+                    } else if evaluator.eq_ignore_ascii_case("aux") {
+                        let catalog = multicc_core::smart_routing::build_aux_candidate_specs(
+                            &smart_candidates,
+                            now,
+                            5.0 * 60_000.0,
+                            allow_auto_effort,
+                        );
+                        let eval_input = multicc_core::smart_routing::TaskEvalInput {
+                            text: prompt.to_string(),
+                            context_tokens,
+                            turn_count,
+                            previous_failed,
+                            route_health_notes: health_notes.clone(),
+                            candidate_catalog: catalog,
+                            preference: Some(preference),
+                            custom_rules: custom_rules.clone(),
+                            tier_nudge,
+                            previous_model: previous_model.clone(),
+                            previous_tier: session_tier,
+                            ..Default::default()
+                        };
+                        crate::app::smart_eval::evaluate_for_smart(
+                            root,
+                            home,
+                            session_id,
+                            &eval_input,
+                            evaluator,
+                            timeout_ms,
+                        )
+                        .await
+                    } else {
+                        None
+                    }
+                }
+            };
 
         let evaluator_model = external_verdict
             .as_ref()
@@ -625,23 +624,23 @@ impl Provider {
                     )
                     .is_some_and(|line| line.cli() == lane_owned)
                     {
-                    let mut p = Self::make_native_line(
-                        &root,
-                        &lane_owned,
-                        plan_owned.provider_id.clone(),
-                        plan_owned.model.clone(),
-                    );
-                    if lane_owned == "agy" {
-                        let record_json = js::to_serde(&record_owned);
-                        let (agy_name, _, _) = collect_agy_provider_info(&home, &record_json);
-                        if !agy_name.is_empty() {
-                            p.name = agy_name;
+                        let mut p = Self::make_native_line(
+                            &root,
+                            &lane_owned,
+                            plan_owned.provider_id.clone(),
+                            plan_owned.model.clone(),
+                        );
+                        if lane_owned == "agy" {
+                            let record_json = js::to_serde(&record_owned);
+                            let (agy_name, _, _) = collect_agy_provider_info(&home, &record_json);
+                            if !agy_name.is_empty() {
+                                p.name = agy_name;
+                            }
                         }
-                    }
-                    if let Some(effort) = plan_owned.effort.clone() {
-                        p.effort = Some(effort);
-                    }
-                    return Ok::<Option<Self>, String>(Some(p));
+                        if let Some(effort) = plan_owned.effort.clone() {
+                            p.effort = Some(effort);
+                        }
+                        return Ok::<Option<Self>, String>(Some(p));
                     }
                     if multicc_core::provider_catalog::is_official_provider_id(
                         &lane_owned,
@@ -2612,7 +2611,10 @@ fn collect_codex_provider_models(config: &Value, home: &Path, is_official: bool)
         &mut models,
         config["settingsConfig"]["modelCatalog"]["models"].as_array(),
     );
-    push_catalog_models(&mut models, config["relayModelCatalog"]["models"].as_array());
+    push_catalog_models(
+        &mut models,
+        config["relayModelCatalog"]["models"].as_array(),
+    );
     if models.is_empty() && is_official {
         if let Ok(raw) = multicc_core::codex_models::load(&home.to_string_lossy()) {
             if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
@@ -2690,7 +2692,10 @@ fn build_smart_candidates_for_pool(
     allow_cross_cli: bool,
     attempted_providers: &[String],
     attempted_clis: &[String],
-) -> (Vec<String>, Vec<multicc_core::smart_routing::SmartCandidateInput>) {
+) -> (
+    Vec<String>,
+    Vec<multicc_core::smart_routing::SmartCandidateInput>,
+) {
     let now = auth_runtime::now_ms();
     let limits_file = root.join("provider-limit-cache.db");
     let snap_json = provider_limit_store::Store::open_existing(&limits_file)
@@ -2716,12 +2721,14 @@ fn build_smart_candidates_for_pool(
         if row["enabled"] == false {
             continue;
         }
-        let Some(id) = row["providerId"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        let Some(id) = row["providerId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
-        if logins.terminal_disabled(id)
-            || attempted_providers.iter().any(|seen| seen == id)
-        {
+        if logins.terminal_disabled(id) || attempted_providers.iter().any(|seen| seen == id) {
             continue;
         }
         let lane_raw = row["cli"]
@@ -5258,11 +5265,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let agy_root = multicc_core::agy_accounts::account_root(&home);
         std::fs::create_dir_all(agy_root.join("model-cache")).unwrap();
-        std::fs::write(
-            agy_root.join("active.json"),
-            r#"{"id":"008c8b7ced2cdeb9"}"#,
-        )
-        .unwrap();
+        std::fs::write(agy_root.join("active.json"), r#"{"id":"008c8b7ced2cdeb9"}"#).unwrap();
         std::fs::write(
             agy_root.join("008c8b7ced2cdeb9.json"),
             serde_json::to_string(&json!({
@@ -5352,7 +5355,10 @@ mod tests {
             &[],
         );
         assert_eq!(all_cands.len(), 3);
-        let agy = all_cands.iter().find(|c| c.cli == "agy").expect("agy candidate");
+        let agy = all_cands
+            .iter()
+            .find(|c| c.cli == "agy")
+            .expect("agy candidate");
         assert!(agy.provider_name.contains("SSH 借用"));
         assert!(agy.model_options.iter().any(|m| m == "gemini-4-neon-high"));
         let codex = all_cands
@@ -5374,7 +5380,9 @@ mod tests {
             &[],
         );
         assert_eq!(after_fail.len(), 2);
-        assert!(after_fail.iter().all(|c| c.provider_id != "claude-borrow-1"));
+        assert!(after_fail
+            .iter()
+            .all(|c| c.provider_id != "claude-borrow-1"));
         assert!(after_fail.iter().any(|c| c.cli == "agy"));
         assert!(after_fail.iter().any(|c| c.cli == "codex"));
         let _ = std::fs::remove_dir_all(&dir);

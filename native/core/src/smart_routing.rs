@@ -4356,8 +4356,7 @@ mod tests {
         let mut official =
             mk_candidate(2, "claude", "off-1", "claude-sonnet-4-6", Some(60.0), None);
         official.is_official = true;
-        let mut domestic =
-            mk_candidate(3, "claude", "glm-1", "glm-5.4", Some(90.0), None);
+        let mut domestic = mk_candidate(3, "claude", "glm-1", "glm-5.4", Some(90.0), None);
         domestic.is_official = false;
         domestic.provider_name = "Zhipu GLM".to_string();
         let specs = build_aux_candidate_specs(
@@ -4387,15 +4386,33 @@ mod tests {
 
         // 候选超过 24 条时不应截断排在后面的跨 CLI 候选（如 agy / codex）
         let mut many: Vec<SmartCandidateInput> = (0..26)
-            .map(|i| mk_candidate(i, "claude", &format!("c-{i}"), "claude-sonnet-5-5", Some(70.0), None))
+            .map(|i| {
+                mk_candidate(
+                    i,
+                    "claude",
+                    &format!("c-{i}"),
+                    "claude-sonnet-5-5",
+                    Some(70.0),
+                    None,
+                )
+            })
             .collect();
-        let mut agy = mk_candidate(26, "agy", "agy-native:agy", "gemini-4-neon-high", Some(85.0), None);
+        let mut agy = mk_candidate(
+            26,
+            "agy",
+            "agy-native:agy",
+            "gemini-4-neon-high",
+            Some(85.0),
+            None,
+        );
         agy.provider_name = "Antigravity · panwenye007 · SSH 借用".to_string();
         agy.is_official = false;
         many.push(agy);
         let many_specs = build_aux_candidate_specs(&many, 1_700_000_000_000.0, 300_000.0, true);
         assert!(
-            many_specs.iter().any(|s| s.cli == "agy" && s.provider_id == "agy-native:agy"),
+            many_specs
+                .iter()
+                .any(|s| s.cli == "agy" && s.provider_id == "agy-native:agy"),
             "agy candidate beyond index 24 must still appear in Aux candidate catalog"
         );
 
