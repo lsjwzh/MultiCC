@@ -2,6 +2,17 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.15 - Smart-routing detail inspector and borrowed-CLI relay observability (2026-12-14)
+
+- Add a **Smart Routing Details** inspector to web chat: auto-routed messages gain a "Details" button that opens a panel (Overview / Request / Response / Raw JSON tabs) showing the request data, response data, and scoring behind each routing decision, with one-click copy-JSON. Decisions are labeled by mode (AI Direct, Rule Scored, Cache Locked, Failover Switch, Jev Judge, Fallback); records created before detailed traces were enabled fall back to a summary-only view.
+- Add an **Air provider local-login toggle**: each account can be Enabled or Disabled for local login. Disabling removes that login from manual and smart selection (sessions pinned to it must pick a new route) while the underlying terminal stays signed in, plus new "select a default route" / "select an account" affordances in the provider sheet.
+- Introduce **borrowed-CLI (借道) relay observability**: a dedicated append-only JSONL log (`<data_root>/logs/relay-YYYY-MM-DD.jsonl`, one file per UTC day) records relay turns, their dial timings, and tunnel reachability, separate from the copy-truncated 5 MB `multicc.log` tail, so "which hop failed at 07:12 three days ago" stays answerable. Retention folds into the existing log housekeeping.
+- Add a continuous **relay reachability probe**: every configured relay host is dialled on a fixed interval and logged as `tunnel_probe`, stopping at the TCP/TLS handshake so it never sends the share token, opens a turn, or consumes remote CLI quota.
+- Self-heal the **Sakura tunnel**: resolve SakuraLauncher 3.x's NatfrpService endpoint over the user-local socket and uniquely match the monitor address to a local tunnel before restarting it, skipping ambiguous or unmatched cases instead of restarting the wrong tunnel.
+- Rework relay transport (`cli_relay_client`) and smart-routing scoring, and improve chat-history caching/indexing (`chat_history_cache`, `chat_history_index_db`, `chat_replay_buffer`), session-record ownership, turn classification, the provider catalog, and the trigger scheduler.
+- Add `scripts/benchmark-gateway-residency.py`, a macOS A/B residency probe that compares two gateway binaries over idle, a fixed 720-request load schedule, and a 16-client burst.
+- Upgrade Android and iOS to **2.50.21 (build 225)**.
+
 ## v2.27.14 - One-shot smart tier nudge for Air auto-routing (2026-12-13)
 
 - Add a one-shot **tier nudge** to the Air smart pool: an ↑ Up / ↓ Down button pair appears next to the capsule whenever routing is smart (Global Smart or Smart switch), and clicking it shifts the next smart re-evaluation exactly one demand rung (Simple ↔ Standard ↔ Complex ↔ Frontier, clamped at both edges) while skipping the 24-hour routing cache lock. The nudge is consumed on the next turn — `turn_prepare` reads `smartTierNudge`, applies it, drops a "已按用户要求升/降档重判" note into the decision, and clears the key so it never repeats.
