@@ -78,7 +78,7 @@ fn effort(record: &Value, cli: &str, home: &Path, effective: &Value) -> Value {
     let Some(spec) = cli_capability::effort_of(cli) else {
         return Value::Null;
     };
-    let levels = spec.levels_for_model(effective.as_str().unwrap_or(""));
+    let levels = cli_capability::effort_levels_for_model(cli, effective.as_str().unwrap_or(""));
     if levels.is_empty() {
         return Value::Null;
     }

@@ -160,7 +160,11 @@ impl Provider {
         }
         let root = &app.data_root;
         let home = &app.home_dir;
-        let Some(mut sel) = selection(record)? else {
+        let effective_raw = effective_provider_selection(root, home, record);
+        let Some(mut sel) = (match effective_raw.as_ref() {
+            Some(raw) => selection_from_value(raw)?,
+            None => None,
+        }) else {
             if !attempted.is_empty() {
                 return Err("AUTO_PROVIDER_POOL_EXHAUSTED".into());
             }
@@ -176,6 +180,9 @@ impl Provider {
         filter_terminal_candidates(&mut sel, &logins)?;
         refresh_expired_claude_candidates(app, &sel, attempted).await;
         let mut record_json = js::to_serde(record);
+        if let Some(raw) = effective_raw {
+            record_json["providerSelection"] = raw;
+        }
         let has_custom_rules = sel["routing"]["customRules"]
             .as_str()
             .and_then(multicc_core::smart_routing::clean_custom_rules)
@@ -223,11 +230,14 @@ impl Provider {
     }
 
     pub(super) fn uses_cross_cli_smart_routing(record: &V) -> bool {
-        raw_smart_selection(record).is_some_and(|sel| sel["cliSwitch"].as_str() == Some("routing"))
+        raw_smart_selection(record).is_some_and(|sel| {
+            sel["cliSwitch"].as_str() == Some("routing")
+                || multicc_core::run_config_presets::is_official_global_smart_selection(&sel)
+        })
     }
 
-    pub(super) fn has_custom_routing_rules(record: &V) -> bool {
-        raw_smart_selection(record).is_some_and(|sel| {
+    pub(super) fn has_custom_routing_rules_for(app: &crate::app::App, record: &V) -> bool {
+        effective_smart_selection(&app.data_root, &app.home_dir, record).is_some_and(|sel| {
             sel["routing"]["customRules"]
                 .as_str()
                 .and_then(multicc_core::smart_routing::clean_custom_rules)
@@ -245,7 +255,9 @@ impl Provider {
         attempted_providers: &[String],
         attempted_clis: &[String],
     ) -> Result<Option<SmartCrossCliPlan>, String> {
-        let Some(sel) = raw_smart_selection(record) else {
+        let root = &app.data_root;
+        let home = &app.home_dir;
+        let Some(sel) = effective_smart_selection(root, home, record) else {
             return Ok(None);
         };
         if sel["cliSwitch"].as_str() != Some("routing") {
@@ -253,9 +265,8 @@ impl Provider {
         }
         let home_cli = multicc_core::cli_capability::name_of(&super::store::cli(record));
         let mut record_json = js::to_serde(record);
+        record_json["providerSelection"] = sel.clone();
         record_json["lastPromptText"] = json!(prompt);
-        let root = &app.data_root;
-        let home = &app.home_dir;
         let now = auth_runtime::now_ms();
         let (context_tokens, turn_count) = session_eval_meta(&record_json);
         let tier_nudge = if attempted_providers.is_empty() && attempted_clis.is_empty() {
@@ -1839,17 +1850,54 @@ fn raw_auto_selection(record: &V) -> Option<Value> {
 
 fn raw_smart_selection(record: &V) -> Option<Value> {
     let raw = raw_auto_selection(record)?;
+    if multicc_core::run_config_presets::is_official_global_smart_selection(&raw) {
+        return Some(raw);
+    }
     let routing = raw.get("routing")?;
     (routing["provider"].as_str() == Some("smart")
         || routing["tiering"].as_str() == Some("intelligence"))
     .then_some(raw)
 }
 
-pub(super) fn remembered_route(record: &V, route: &super::route::Route) -> Option<V> {
-    raw_auto_selection(record)?;
-    let selection_key = multicc_core::auto_provider_selection_key::key_of(&js::to_serde(
-        record.get("providerSelection")?,
-    ));
+fn effective_provider_selection(root: &Path, home: &Path, record: &V) -> Option<Value> {
+    let raw = record
+        .get("providerSelection")
+        .filter(|raw| js::truthy(raw))?;
+    let raw = js::to_serde(raw);
+    Some(
+        crate::app::run_config_presets::enrich_official_global_smart_selection(root, home, &raw),
+    )
+}
+
+fn effective_smart_selection(root: &Path, home: &Path, record: &V) -> Option<Value> {
+    let raw = effective_provider_selection(root, home, record)?;
+    if raw.get("mode").and_then(Value::as_str) != Some("auto")
+        || raw.get("candidates").and_then(Value::as_array).is_none()
+    {
+        return None;
+    }
+    let routing = raw.get("routing")?;
+    (routing["provider"].as_str() == Some("smart")
+        || routing["tiering"].as_str() == Some("intelligence"))
+    .then_some(raw)
+}
+
+pub(super) fn remembered_route(
+    root: &Path,
+    home: &Path,
+    record: &V,
+    route: &super::route::Route,
+) -> Option<V> {
+    let effective = effective_provider_selection(root, home, record)?;
+    if effective.get("mode").and_then(Value::as_str) != Some("auto")
+        || effective
+            .get("candidates")
+            .and_then(Value::as_array)
+            .is_none()
+    {
+        return None;
+    }
+    let selection_key = multicc_core::auto_provider_selection_key::key_of(&effective);
     let now = auth_runtime::now_ms() as f64;
     let prev = record.get("autoProviderLastRoute");
     let same_provider = prev
@@ -1985,7 +2033,7 @@ fn enabled_auto_candidates(
     record: &V,
     default_lane: &str,
 ) -> Option<(Value, Vec<PoolCandidate>)> {
-    let raw = js::to_serde(record.get("providerSelection")?);
+    let raw = effective_provider_selection(root, home, record)?;
     if raw.get("mode").and_then(Value::as_str) != Some("auto") {
         return None;
     }
@@ -2445,6 +2493,13 @@ pub(super) fn selection(record: &V) -> Result<Option<Value>, String> {
         return Ok(None);
     };
     let raw = js::to_serde(raw);
+    selection_from_value(&raw)
+}
+
+fn selection_from_value(raw: &Value) -> Result<Option<Value>, String> {
+    if !js::serde::truthy(raw) {
+        return Ok(None);
+    }
     let list = raw["candidates"]
         .as_array()
         .filter(|rows| (1..=64).contains(&rows.len()))
@@ -5385,6 +5440,127 @@ mod tests {
             .all(|c| c.provider_id != "claude-borrow-1"));
         assert!(after_fail.iter().any(|c| c.cli == "agy"));
         assert!(after_fail.iter().any(|c| c.cli == "codex"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn official_global_smart_merges_server_override_and_codex_for_stale_mobile_record() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-official-merge-{}",
+            std::process::id()
+        ));
+        let root = dir.join("data");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        std::fs::write(
+            root.join("run-config-presets.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "presets": [],
+                "officialOverride": {
+                    "customRules": "优先使用claude借道账号的opus5.5，其次使用agy的借道 neon，最后codex借道的6.3astra",
+                    "smartPreference": "quota_saver",
+                    "excludedProviders": ["claude:p-excluded"],
+                    "savedAt": 1797232886707i64
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("providers.json"),
+            serde_json::to_vec(&json!([
+                {
+                    "id": "p-claude-borrow",
+                    "appType": "claude",
+                    "name": "Claude 账号 · test · 远程共享",
+                    "settingsConfig": {
+                        "env": { "ANTHROPIC_MODEL": "claude-opus-5[1m]" },
+                        "modelCatalog": { "models": ["claude-opus-5-5", "claude-sonnet-5-5"] }
+                    }
+                },
+                {
+                    "id": "p-excluded",
+                    "appType": "claude",
+                    "name": "Excluded Claude",
+                    "settingsConfig": { "env": { "ANTHROPIC_MODEL": "claude-sonnet-5-5" } }
+                },
+                {
+                    "id": "p-codex-borrow",
+                    "appType": "codex",
+                    "name": "Codex 账号 · lsjwzh · 远程共享",
+                    "settingsConfig": {
+                        "modelCatalog": { "models": ["gpt-6.3-astra", "gpt-6.2-sol"] }
+                    }
+                }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Stale mobile-created record: missing customRules, preference, cliSwitch, and codex lines.
+        let record_v = js::from_serde(&json!({
+            "id": "task-mobile-1",
+            "cli": "claude",
+            "providerSelection": {
+                "version": 1,
+                "mode": "auto",
+                "presetId": "official:global-smart",
+                "candidates": [
+                    { "providerId": "p-claude-borrow", "cli": "claude", "priority": 1, "enabled": true, "autoModel": true, "model": null },
+                    { "providerId": "p-excluded", "cli": "claude", "priority": 2, "enabled": true, "autoModel": true, "model": null }
+                ],
+                "routing": {
+                    "version": 1,
+                    "provider": "smart",
+                    "apiKeyName": "vercel-api-key",
+                    "onUnknown": "strong",
+                    "tiering": "intelligence",
+                    "tiers": [],
+                    "escalation": {}
+                }
+            }
+        }));
+
+        assert!(Provider::uses_cross_cli_smart_routing(&record_v));
+        let effective = effective_smart_selection(&root, &home, &record_v)
+            .expect("effective official:global-smart selection");
+        assert_eq!(effective["cliSwitch"], "routing");
+        assert_eq!(
+            effective["routing"]["customRules"],
+            "优先使用claude借道账号的opus5.5，其次使用agy的借道 neon，最后codex借道的6.3astra"
+        );
+        assert_eq!(effective["routing"]["preference"], "quota_saver");
+        assert!(effective["routing"].get("apiKeyName").is_none());
+
+        let logins = LocalLogins::read(&root).unwrap();
+        let mut record_json = js::to_serde(&record_v);
+        record_json["providerSelection"] = effective.clone();
+        let (_, smart_cands) = build_smart_candidates_for_pool(
+            &root,
+            &home,
+            &record_json,
+            &effective,
+            &logins,
+            "claude",
+            true,
+            &[],
+            &[],
+        );
+        assert!(
+            smart_cands
+                .iter()
+                .all(|c| c.provider_id != "p-excluded"),
+            "excluded provider must be filtered out"
+        );
+        let codex = smart_cands
+            .iter()
+            .find(|c| c.cli == "codex" && c.provider_id == "p-codex-borrow")
+            .expect("missing codex provider must be backfilled from server catalog");
+        assert!(codex.model_options.iter().any(|m| m == "gpt-6.3-astra"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

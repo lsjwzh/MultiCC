@@ -331,6 +331,283 @@ pub fn build_selection_from_preset(
     Some(selection)
 }
 
+/// Whether `selection` is an auto selection originating from the built-in
+/// official 「全局智能」 preset (`presetId == "official:global-smart"`).
+pub fn is_official_global_smart_selection(selection: &Value) -> bool {
+    selection.get("mode").and_then(Value::as_str) == Some("auto")
+        && trimmed(selection.get("presetId")).as_deref() == Some(OFFICIAL_GLOBAL_SMART_ID)
+}
+
+/// Maximum number of candidates kept when expanding `official:global-smart` on
+/// the server; matches `ws_chat_native::provider::selection`'s 64-entry ceiling.
+const OFFICIAL_SMART_MAX_CANDIDATES: usize = 64;
+
+fn is_excluded_candidate(excluded: &HashSet<&str>, cli: &str, pid: &str) -> bool {
+    if excluded.contains(pid) {
+        return true;
+    }
+    let canonical = crate::cli_capability::name_of(cli);
+    let composite = format!("{canonical}:{pid}");
+    if excluded.contains(composite.as_str()) {
+        return true;
+    }
+    if canonical == "codex" {
+        let alias = format!("codex-exp:{pid}");
+        if excluded.contains(alias.as_str()) {
+            return true;
+        }
+    } else if canonical == "claude" {
+        let alias = format!("claude-exp:{pid}");
+        if excluded.contains(alias.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Merges the authoritative server-side `official:global-smart` preset
+/// (`official_global_smart_preset()` + stored `officialOverride`) and current
+/// primary providers (`claude` / `codex` catalog) into a `providerSelection`.
+///
+/// Older clients (such as an older mobile App build) can strip newer routing
+/// fields (`customRules`, `preference`, `evaluator`, `poolMode`,
+/// `allowAutoEffort`, `reevalIntervalMs`) or persist a candidate pool that
+/// missed `codex` during a cold catalog timeout. Merging on the server at both
+/// session creation and turn-time routing guarantees every `official:global-smart`
+/// session honors the authoritative rules and complete primary line pool.
+///
+/// Returns `selection.clone()` untouched when `selection` is not an
+/// `official:global-smart` auto selection.
+pub fn merge_official_global_smart_selection(
+    selection: &Value,
+    official_override: Option<&Value>,
+    primary_providers: &[Value],
+) -> Value {
+    if !is_official_global_smart_selection(selection) {
+        return selection.clone();
+    }
+    let preset = official_preset_with_override(official_override);
+    let excluded: HashSet<&str> = preset
+        .get("excludedProviders")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let preference = preset
+        .get("smartPreference")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .filter(|value| ALLOWED_SMART_PREFERENCES.contains(&value.as_str()))
+        .unwrap_or_else(|| "balanced".to_string());
+    let raw_evaluator = preset
+        .get("evaluator")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase);
+    let client_has_jev = selection["routing"]
+        .get("gateway")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+        || selection["routing"]
+            .get("endpoint")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+    let evaluator = match raw_evaluator.as_deref() {
+        Some("jev") if client_has_jev => "jev".to_string(),
+        Some(v) if ALLOWED_SMART_EVALUATORS.contains(&v) => v.to_string(),
+        _ => "aux".to_string(),
+    };
+    let allow_auto_effort = preset
+        .get("allowAutoEffort")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let prefer_max_quota = preset
+        .get("preferMaxQuota")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let sticky = preset
+        .get("sticky")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let reeval_interval_ms = preset
+        .get("reevalIntervalMs")
+        .and_then(Value::as_u64)
+        .filter(|&ms| ms <= MAX_REEVAL_INTERVAL_MS)
+        .unwrap_or(DEFAULT_REEVAL_INTERVAL_MS as u64);
+    let custom_rules = preset
+        .get("customRules")
+        .and_then(Value::as_str)
+        .and_then(crate::smart_routing::clean_custom_rules);
+
+    let mut out = selection.clone();
+    let Some(obj) = out.as_object_mut() else {
+        return selection.clone();
+    };
+    obj.insert("sticky".into(), Value::Bool(sticky));
+    obj.insert("preferMaxQuota".into(), Value::Bool(prefer_max_quota));
+    if obj
+        .get("cliSwitch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        obj.insert("cliSwitch".into(), Value::String("routing".into()));
+    }
+
+    // Fold authoritative routing policy from officialOverride.
+    let mut routing = obj
+        .get("routing")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    routing.insert("version".into(), json!(1));
+    routing.insert("provider".into(), json!("smart"));
+    routing.insert("tiering".into(), json!("intelligence"));
+    routing.insert("evaluator".into(), json!(evaluator));
+    routing.insert("preference".into(), json!(preference));
+    routing.insert("allowAutoEffort".into(), json!(allow_auto_effort));
+    routing.insert("reevalIntervalMs".into(), json!(reeval_interval_ms));
+    routing.insert("poolMode".into(), json!("exclude"));
+    if routing
+        .get("onUnknown")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .is_none()
+    {
+        routing.insert("onUnknown".into(), json!("strong"));
+    }
+    if routing.get("auxTimeoutMs").is_none() {
+        routing.insert("auxTimeoutMs".into(), json!(DEFAULT_AUX_TIMEOUT_MS));
+    }
+    if evaluator != "jev" && !client_has_jev {
+        // Drop legacy default `apiKeyName: "vercel-api-key"` sent by older App builds.
+        routing.shift_remove("apiKeyName");
+    }
+    if let Some(rules) = custom_rules {
+        routing.insert("customRules".into(), json!(rules));
+    } else {
+        routing.shift_remove("customRules");
+    }
+    if let Some(excl_arr) = preset
+        .get("excludedProviders")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+    {
+        routing.insert("excludedProviders".into(), Value::Array(excl_arr.clone()));
+    } else {
+        routing.shift_remove("excludedProviders");
+    }
+    obj.insert("routing".into(), Value::Object(routing));
+
+    // Reconcile candidates: apply authoritative excludedProviders and backfill
+    // any missing primary lines (e.g. `codex` missed during a cold catalog fetch).
+    let mut merged_candidates: Vec<Value> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    if let Some(existing) = obj.get("candidates").and_then(Value::as_array) {
+        for row in existing {
+            let Some(pid) = row
+                .get("providerId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let cli_raw = row
+                .get("cli")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("claude");
+            let canonical_cli = crate::cli_capability::name_of(cli_raw);
+            if BORROWED_ONLY_CLIS.contains(&canonical_cli.as_str()) {
+                continue;
+            }
+            if is_excluded_candidate(&excluded, &canonical_cli, pid) {
+                continue;
+            }
+            if !seen.insert((canonical_cli.clone(), pid.to_string())) {
+                continue;
+            }
+            if merged_candidates.len() >= OFFICIAL_SMART_MAX_CANDIDATES {
+                break;
+            }
+            let mut item = row.clone();
+            if let Some(item_obj) = item.as_object_mut() {
+                item_obj.insert("cli".into(), Value::String(canonical_cli));
+                item_obj.insert(
+                    "priority".into(),
+                    json!((merged_candidates.len() as i64) + 1),
+                );
+                if allow_auto_effort
+                    && item_obj
+                        .get("effort")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_none()
+                {
+                    item_obj.insert("effort".into(), json!("auto"));
+                }
+            }
+            merged_candidates.push(item);
+        }
+    }
+
+    for p in primary_providers {
+        if merged_candidates.len() >= OFFICIAL_SMART_MAX_CANDIDATES {
+            break;
+        }
+        let Some(pid) = p
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let canonical_cli = crate::cli_capability::name_of(&provider_cli(p));
+        if BORROWED_ONLY_CLIS.contains(&canonical_cli.as_str()) {
+            continue;
+        }
+        if is_excluded_candidate(&excluded, &canonical_cli, pid) {
+            continue;
+        }
+        if !seen.insert((canonical_cli.clone(), pid.to_string())) {
+            continue;
+        }
+        let mut item = json!({
+            "providerId": pid,
+            "cli": canonical_cli,
+            "priority": (merged_candidates.len() as i64) + 1,
+            "enabled": true,
+            "autoModel": true,
+            "model": Value::Null,
+        });
+        if allow_auto_effort {
+            item["effort"] = json!("auto");
+        }
+        merged_candidates.push(item);
+    }
+
+    // Only replace candidates if merging leaves a usable pool; never wipe a
+    // session down to 0 candidates if every line was excluded.
+    if !merged_candidates.is_empty() {
+        let len = merged_candidates.len();
+        obj.insert("candidates".into(), Value::Array(merged_candidates));
+        obj.insert("maxAttempts".into(), json!(len));
+    }
+    out
+}
+
 fn invalid(reason: &str) -> String {
     format!("{INVALID}: {reason}")
 }
@@ -1369,5 +1646,95 @@ mod tests {
             ]
         });
         assert!(build_selection_from_preset(&too_small, &providers, "claude").is_none());
+    }
+
+    #[test]
+    fn merge_official_global_smart_restores_stripped_fields_and_backfills_codex() {
+        // Simulate a selection sent by an older mobile App build:
+        // - `customRules`, `preference`, `evaluator`, `poolMode`, `cliSwitch` were stripped
+        // - stale `apiKeyName: "vercel-api-key"` was injected
+        // - `codex` providers were missing due to a cold catalog timeout
+        let mobile_sel = json!({
+            "version": 1,
+            "mode": "auto",
+            "presetId": OFFICIAL_GLOBAL_SMART_ID,
+            "candidates": [
+                { "providerId": "p-claude-1", "cli": "claude", "priority": 1, "enabled": true, "autoModel": true, "model": null },
+                { "providerId": "p-excluded", "cli": "claude", "priority": 2, "enabled": true, "autoModel": true, "model": null },
+                { "providerId": "agy-native:agy", "cli": "agy", "priority": 3, "enabled": true, "autoModel": true, "model": null }
+            ],
+            "routing": {
+                "version": 1,
+                "provider": "smart",
+                "apiKeyName": "vercel-api-key",
+                "onUnknown": "strong",
+                "tiering": "intelligence",
+                "tiers": [],
+                "escalation": {}
+            }
+        });
+        let official_override = json!({
+            "customRules": "优先使用claude借道账号的opus5.5，其次agy neon，最后codex 6.3astra",
+            "smartPreference": "quota_saver",
+            "excludedProviders": ["claude:p-excluded", "codex-exp:p-codex-excl"]
+        });
+        let primary_providers = vec![
+            json!({ "id": "p-claude-1", "appType": "claude" }),
+            json!({ "id": "p-excluded", "appType": "claude" }),
+            json!({ "id": "p-codex-1", "appType": "codex" }),
+            json!({ "id": "p-codex-excl", "appType": "codex" }),
+            json!({ "id": "p-kimi", "appType": "kimi" }),
+        ];
+
+        let merged = merge_official_global_smart_selection(
+            &mobile_sel,
+            Some(&official_override),
+            &primary_providers,
+        );
+        assert_eq!(merged["cliSwitch"], "routing");
+        assert_eq!(
+            merged["routing"]["customRules"],
+            "优先使用claude借道账号的opus5.5，其次agy neon，最后codex 6.3astra"
+        );
+        assert_eq!(merged["routing"]["preference"], "quota_saver");
+        assert_eq!(merged["routing"]["evaluator"], "aux");
+        assert_eq!(merged["routing"]["poolMode"], "exclude");
+        assert!(merged["routing"].get("apiKeyName").is_none());
+
+        let cands = merged["candidates"].as_array().unwrap();
+        let keys: Vec<(&str, &str)> = cands
+            .iter()
+            .map(|c| (c["cli"].as_str().unwrap(), c["providerId"].as_str().unwrap()))
+            .collect();
+        // Kept existing non-excluded claude + native agy, dropped excluded claude/codex,
+        // skipped borrowed-only kimi, and backfilled missing primary codex line without duplicates.
+        assert_eq!(
+            keys,
+            vec![
+                ("claude", "p-claude-1"),
+                ("agy", "agy-native:agy"),
+                ("codex", "p-codex-1"),
+            ]
+        );
+        assert_eq!(merged["maxAttempts"], 3);
+
+        // Non-official selections are returned untouched.
+        let custom_sel = json!({
+            "version": 1,
+            "mode": "auto",
+            "presetId": "user-preset-1",
+            "candidates": [
+                { "providerId": "p-claude-1", "cli": "claude", "priority": 1, "enabled": true }
+            ],
+            "routing": { "provider": "smart", "tiering": "intelligence" }
+        });
+        assert_eq!(
+            merge_official_global_smart_selection(
+                &custom_sel,
+                Some(&official_override),
+                &primary_providers
+            ),
+            custom_sel
+        );
     }
 }
