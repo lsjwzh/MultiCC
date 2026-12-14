@@ -312,6 +312,68 @@ async fn no_node_force_delete_detaches_active_and_saved_cli_routes() {
 }
 
 #[tokio::test]
+async fn no_node_deletes_official_account_lane_like_any_other_route() {
+    const ACCOUNT: &str = "0123456789abcdef";
+    let gateway = Gateway::start(|root| {
+        let codex = root
+            .join("home/.multicc/official-accounts/codex")
+            .join(ACCOUNT);
+        fs::create_dir_all(&codex).unwrap();
+        fs::write(codex.join("account.json"), r#"{"label":"main"}"#).unwrap();
+        fs::write(
+            codex.join("auth.json"),
+            r#"{"tokens":{"access_token":"fixture-codex-oauth","account_id":"fixture-acct"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("data/sessions.json"),
+            json!([
+                {"id":"bound","kind":"chat","cli":"codex",
+                 "provider":format!("codex-official-{ACCOUNT}"),"model":"m"}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+    })
+    .await;
+
+    // The built-in terminal lane stays undeletable; it is the machine login.
+    let builtin = gateway
+        .admin_json(Method::DELETE, "/api/providers/codex/codex-official", 400)
+        .await;
+    assert!(builtin["error"].as_str().unwrap().contains("内置线路"));
+
+    // The account lane answers the ordinary in-use conflict, not a redirect
+    // to some separate official-account entry.
+    let path = format!("/api/providers/codex/codex-official-{ACCOUNT}");
+    let conflict = gateway.admin_json(Method::DELETE, &path, 409).await;
+    assert_eq!(conflict["code"], "PROVIDER_IN_USE");
+    assert_eq!(conflict["forceable"], true);
+    assert_eq!(conflict["references"][0]["sessionId"], "bound");
+
+    let deleted = gateway
+        .admin_json(Method::DELETE, &format!("{path}?force=1"), 200)
+        .await;
+    assert_eq!(
+        deleted["ok"], true,
+        "official lane delete failed: {deleted}"
+    );
+    assert_eq!(deleted["forced"], true);
+    // The account itself is gone, and the session no longer points at it.
+    assert!(!gateway
+        .root
+        .join("home/.multicc/official-accounts/codex")
+        .join(ACCOUNT)
+        .exists());
+    let stored: Value =
+        serde_json::from_slice(&fs::read(gateway.root.join("data/sessions.json")).unwrap())
+            .unwrap();
+    let rows = stored.get("data").unwrap_or(&stored).as_array().unwrap();
+    let row = rows.iter().find(|r| r["id"] == "bound").unwrap();
+    assert_eq!(row["provider"], Value::Null);
+}
+
+#[tokio::test]
 async fn no_node_force_delete_clears_task_slot_saved_and_active_lanes() {
     let gateway = Gateway::start(|root| {
         fs::write(
@@ -343,7 +405,10 @@ async fn no_node_force_delete_clears_task_slot_saved_and_active_lanes() {
         let deleted = gateway
             .admin_json(Method::DELETE, &format!("{path}?force=1"), 200)
             .await;
-        assert_eq!(deleted["ok"], true, "force delete failed: {provider}");
+        assert_eq!(
+            deleted["ok"], true,
+            "force delete failed: {provider}: {deleted}"
+        );
         let stored: Value =
             serde_json::from_slice(&fs::read(gateway.root.join("data/sessions.json")).unwrap())
                 .unwrap();
