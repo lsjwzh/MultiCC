@@ -2112,6 +2112,15 @@ fn last_route_tier(record: &Value) -> Option<multicc_core::smart_routing::TaskTi
     }
 }
 
+/// 上次智能判定实际使用的模型 ID（用于升/降档重判时作为相对基准）。
+fn last_route_model(record: &Value) -> Option<String> {
+    record["autoProviderLastRoute"]["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 async fn prepare_smart_verdict(
     app: &crate::app::App,
     record: &Value,
@@ -2344,6 +2353,8 @@ async fn prepare_smart_verdict(
         preference: Some(preference),
         custom_rules,
         tier_nudge,
+        previous_model: last_route_model(record),
+        previous_tier: session_tier,
         ..Default::default()
     };
     crate::app::smart_eval::evaluate_for_smart(
@@ -2689,6 +2700,8 @@ fn choose(
                 external_verdict,
                 route_health_notes: health_notes,
                 tier_nudge,
+                previous_model: last_route_model(record),
+                previous_tier: last_route_tier(record),
                 ..Default::default()
             },
             candidates: smart_candidates,

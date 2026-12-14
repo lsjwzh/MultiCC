@@ -50,7 +50,7 @@ fn waste_cost_share(relative_cost: f64) -> f64 {
 const MAX_AUX_PROMPT_CHARS: usize = 2400;
 const MAX_AUX_CANDIDATES_IN_PROMPT: usize = 24;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskTier {
     Simple,
@@ -128,6 +128,18 @@ impl TierNudge {
                 TaskTier::Standard | TaskTier::Simple => TaskTier::Simple,
             },
         }
+    }
+
+    /// 结合会话上一轮的档位锚点做相对升/降档：
+    /// 升档时取 `max(当前评估档位, 上一轮档位)` 再升一格，避免短追问下原地踏步；
+    /// 降档时取 `min(当前评估档位, 上一轮档位)` 再降一格。
+    fn apply_with_baseline(self, tier: TaskTier, previous_tier: Option<TaskTier>) -> TaskTier {
+        let base = match (self, previous_tier) {
+            (Self::Up, Some(prev)) => tier.max(prev),
+            (Self::Down, Some(prev)) => tier.min(prev),
+            (_, None) => tier,
+        };
+        self.apply(base)
     }
 
     fn zh_label(self) -> &'static str {
@@ -343,6 +355,12 @@ pub struct TaskEvalInput {
     /// 胶囊按钮落下的一次性档位提示：下一次判定把需求整体升/降一档。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier_nudge: Option<TierNudge>,
+    /// 会话上一轮实际使用的模型 ID（用于升/降档重判时作为相对基准，避免 Aux 不知道当前模型而原地踏步）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_model: Option<String>,
+    /// 会话上一轮智能判定的档位锚点（用于升/降档重判时作为相对基准）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_tier: Option<TaskTier>,
 }
 
 /// 自定义路由规则的最大字符数。
@@ -742,8 +760,33 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
             TierNudge::Up => "升一档（选用更高档位 tier 及更强模型/更高 effort）",
             TierNudge::Down => "降一档（选用更低档位 tier 及更轻量模型/更低 effort）",
         };
+        let mut baseline_parts: Vec<String> = Vec::new();
+        if let Some(prev_model) = input
+            .previous_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            baseline_parts.push(format!("model={prev_model}"));
+        }
+        if let Some(prev_tier) = input.previous_tier {
+            baseline_parts.push(format!("tier={}({})", prev_tier.as_str(), prev_tier.zh_label()));
+        }
+        let baseline_note = if baseline_parts.is_empty() {
+            String::new()
+        } else {
+            let joined = baseline_parts.join(", ");
+            match nudge {
+                TierNudge::Up => format!(
+                    "；当前会话上一轮使用「{joined}」，请以此为下限基线，务必选出严格高于该档位/更强的模型或更高 effort（不要因本轮消息较短而原地踏步继续沿用同一模型）"
+                ),
+                TierNudge::Down => format!(
+                    "；当前会话上一轮使用「{joined}」，请以此为上限基线，选出更低档位或更轻量的模型/更低 effort"
+                ),
+            }
+        };
         system_prompt.push_str(&format!(
-            "\n用户显式重判指令：用户本次明确要求「{direction}」，请在正常难度评估的基础上将最终 tier 以及选出的模型/推理强度按该方向调整一档，并在 reason 中简短注明。"
+            "\n用户显式重判指令：用户本次明确要求「{direction}」，请在正常难度评估的基础上将最终 tier 以及选出的模型/推理强度按该方向调整一档{baseline_note}，并在 reason 中简短注明。"
         ));
     }
 
@@ -785,6 +828,17 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
             nudge.as_str(),
             nudge.zh_label()
         ));
+        if let Some(prev_model) = input
+            .previous_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            meta_parts.push(format!("previousModel={prev_model}"));
+        }
+        if let Some(prev_tier) = input.previous_tier {
+            meta_parts.push(format!("previousTier={}", prev_tier.as_str()));
+        }
     }
 
     let mut sections: Vec<String> = Vec::new();
@@ -1240,7 +1294,7 @@ fn evaluate_task_inherited(input: &TaskEvalInput, ext: &ExternalVerdict) -> Task
     }
     let mut final_reason = ext.reason.clone();
     if let Some(nudge) = input.tier_nudge {
-        let shifted = nudge.apply(tier);
+        let shifted = nudge.apply_with_baseline(tier, input.previous_tier);
         if shifted != tier {
             tier = shifted;
             let note = format!("已按用户要求{}重判", nudge.zh_label());
@@ -1505,9 +1559,9 @@ fn evaluate_task_local(input: &TaskEvalInput) -> TaskDemand {
     } else {
         TaskTier::Simple
     };
-    // 用户手动升/降一档：本地/Jev 模式下挪一格并换算需求分
+    // 用户手动升/降一档：本地/Jev 模式下结合上次档位基准挪一格并换算需求分
     if let Some(nudge) = input.tier_nudge {
-        let shifted = nudge.apply(tier);
+        let shifted = nudge.apply_with_baseline(tier, input.previous_tier);
         if shifted != tier {
             tier = shifted;
             let note = format!("已按用户要求{}重判", nudge.zh_label());
@@ -2953,6 +3007,8 @@ pub fn build_routing_trace(
             "previousFailed": req.task.previous_failed,
             "attemptedProviderIds": req.attempted_provider_ids,
             "tierNudge": req.task.tier_nudge.map(|n| n.as_str()),
+            "previousModel": req.task.previous_model,
+            "previousTier": req.task.previous_tier.map(|t| t.as_str()),
             "customRules": custom_rules.and_then(clean_custom_rules),
             "promptText": clip_trace_text(&req.task.text, 2400),
             "candidateCount": req.candidates.len(),
@@ -4558,16 +4614,35 @@ mod tests {
             AuxGate::Eval
         );
 
-        // 4. tier_nudge 注入 Aux prompt 且强制破 24h 锁
+        // 4. tier_nudge 注入 Aux prompt 且强制破 24h 锁，并透传上一轮模型/档位基线防止原地踏步
         let (sys, usr) = build_aux_eval_prompt(&TaskEvalInput {
             text: "改个按钮样式".to_string(),
             tier_nudge: Some(TierNudge::Up),
+            previous_model: Some("claude-sonnet-5-5".to_string()),
+            previous_tier: Some(TaskTier::Standard),
             ..Default::default()
         });
         assert!(sys.contains("升一档"));
+        assert!(sys.contains("claude-sonnet-5-5"));
+        assert!(sys.contains("下限基线"));
         assert!(usr.contains("tierNudge=up"));
+        assert!(usr.contains("previousModel=claude-sonnet-5-5"));
+        assert!(usr.contains("previousTier=standard"));
         assert!(should_break_cache_lock("改个按钮样式", 1, Some(TierNudge::Up), false));
         assert!(should_break_cache_lock("改个按钮样式", 1, None, true));
         assert!(!should_break_cache_lock("改个按钮样式", 1, None, false));
+
+        // 5. 本地回退升档时以 max(当前评估档位, previous_tier) 为基线升一格
+        let baseline_up = evaluate_task(&TaskEvalInput {
+            text: "可以，你先拿一个以前上过的品试试".to_string(),
+            tier_nudge: Some(TierNudge::Up),
+            previous_tier: Some(TaskTier::Standard),
+            ..Default::default()
+        });
+        assert!(
+            baseline_up.tier >= TaskTier::Complex,
+            "expected at least Complex when nudging up from Standard, got {:?}",
+            baseline_up.tier
+        );
     }
 }
