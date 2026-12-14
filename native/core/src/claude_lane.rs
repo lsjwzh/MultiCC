@@ -1,7 +1,7 @@
 //! Claude lane protocol kernel.
 //!
 //! This is the pure half of MultiCC's native replacement for
-//! `@anthropic-ai/claude-agent-sdk` 0.3.332. It turns the option set MultiCC
+//! `@anthropic-ai/claude-agent-sdk` 0.3.346. It turns the option set MultiCC
 //! already materializes into the exact argv/env/settings the SDK produced,
 //! frames and classifies the CLI's JSONL output, and keeps the control-request
 //! bookkeeping. No process, socket or filesystem access lives here; the addon
@@ -12,9 +12,9 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
 /// SDK version whose observable behaviour this kernel reproduces.
-pub const SDK_VERSION: &str = "0.3.332";
+pub const SDK_VERSION: &str = "0.3.346";
 /// Claude Code CLI version verified against [`SDK_VERSION`] (see `docs/claude-lane-protocol.md`).
-pub const SUPPORTED_CLI_VERSION: &str = "2.1.332";
+pub const SUPPORTED_CLI_VERSION: &str = "2.1.346";
 /// `CLAUDE_AGENT_SDK_CLIENT_APP` is set by `src/chat/claude-sdk-config.js` today.
 pub const CLIENT_APP: &str = "multicc-claude-exp/1.0";
 /// Matcher callback id MultiCC registers for `UserPromptSubmit`.
@@ -490,8 +490,10 @@ fn as_str(value: Option<&Value>) -> Option<&str> {
     value.and_then(Value::as_str)
 }
 
-/// Classify one CLI output line. A line that is not JSON is a fatal protocol
-/// error (the SDK's reader also terminates on it).
+/// Classify one CLI output line. A line that is not JSON is reported as an
+/// error; the host then skips it, because the SDK's transport does the same
+/// (`Non-JSON stdout: …` is logged and the line dropped) and only the process
+/// exit ends the stream.
 pub fn classify_line(line: &str) -> Result<Classified, String> {
     classify_line_parsed(line).map(|(classified, _)| classified)
 }
@@ -704,7 +706,7 @@ pub fn control_response_error_line(
     json!({ "type": "control_response", "response": response }).to_string()
 }
 
-/// The SDK only turns `error_code` into `Error.code` when it matches this.
+/// The SDK only turns `error_code` into `Error.errorCode` when it matches this.
 fn valid_error_code(code: &str) -> bool {
     let bytes = code.as_bytes();
     if bytes.is_empty() || bytes.len() > 64 {
@@ -716,6 +718,81 @@ fn valid_error_code(code: &str) -> bool {
     bytes
         .iter()
         .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'_')
+}
+
+// ── control requests without a host callback ─────────────────────────────────
+
+/// Control requests the SDK deliberately leaves unanswered: another party
+/// (MultiCC's session tool service) answers them, so a reply from the lane
+/// would pre-empt the real answer.
+pub const UNANSWERED_CONTROL_REQUESTS: [&str; 4] = [
+    "remote_tool_call",
+    "remote_plumbing_call",
+    "remote_tools_probe",
+    "remote_tools_reannounce",
+];
+
+/// What the SDK writes back when the CLI asks for something the host has no
+/// callback for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlAnswer {
+    /// Write nothing.
+    Unanswered,
+    /// `{"action":"decline"}`: the SDK's answer to `elicitation` without
+    /// `onElicitation`.
+    Decline,
+    /// `Unsupported control request subtype: <subtype>` with
+    /// `error_code: "unsupported_request"`.
+    Unsupported,
+    /// The SDK stays silent here so a capable client answers. MultiCC has
+    /// none, so the lane refuses instead of parking the turn on a dialog
+    /// nobody will answer.
+    Refused,
+}
+
+pub fn control_request_answer(subtype: &str) -> ControlAnswer {
+    if UNANSWERED_CONTROL_REQUESTS.contains(&subtype) {
+        ControlAnswer::Unanswered
+    } else {
+        match subtype {
+            "elicitation" => ControlAnswer::Decline,
+            "request_user_dialog" => ControlAnswer::Refused,
+            _ => ControlAnswer::Unsupported,
+        }
+    }
+}
+
+/// The line to write for a control request the host does not implement, or
+/// `None` when it must stay unanswered.
+pub fn control_request_answer_line(request_id: &str, subtype: &str) -> Option<String> {
+    match control_request_answer(subtype) {
+        ControlAnswer::Unanswered => None,
+        ControlAnswer::Decline => Some(control_response_line(
+            request_id,
+            &json!({ "action": "decline" }),
+        )),
+        ControlAnswer::Unsupported => Some(control_response_error_line(
+            request_id,
+            &format!("Unsupported control request subtype: {subtype}"),
+            Some("unsupported_request"),
+        )),
+        ControlAnswer::Refused => Some(control_response_error_line(
+            request_id,
+            &format!("Unsupported control request subtype: {subtype}"),
+            None,
+        )),
+    }
+}
+
+/// Terminal reasons that mean somebody stopped the turn rather than the
+/// request failing. `aborted_streaming` is what the CLI writes after an
+/// `interrupt` while the model is streaming (measured on 2.1.346);
+/// `aborted_tools` when its tools were cut short.
+pub fn is_cancel_terminal_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "cancelled" | "aborted" | "interrupted" | "aborted_streaming" | "aborted_tools"
+    )
 }
 
 pub fn sdk_config_hash(serialized: &str) -> String {
@@ -1084,7 +1161,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_json_is_fatal() {
+    fn invalid_json_is_reported_so_the_host_can_skip_it() {
         assert!(classify_line("{not json").is_err());
     }
 
@@ -1190,6 +1267,70 @@ mod tests {
             serde_json::from_str(&control_response_error_line("h3", "boom", Some("bad_code")))
                 .unwrap();
         assert_eq!(coded["response"]["error_code"], json!("bad_code"));
+    }
+
+    #[test]
+    fn control_requests_without_a_callback_are_answered_like_the_sdk() {
+        let as_json = |request_id: &str, subtype: &str| {
+            control_request_answer_line(request_id, subtype)
+                .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+        };
+        let decline = as_json("e1", "elicitation").unwrap();
+        assert_eq!(decline["response"]["subtype"], json!("success"));
+        assert_eq!(decline["response"]["request_id"], json!("e1"));
+        assert_eq!(
+            decline["response"]["response"],
+            json!({ "action": "decline" })
+        );
+
+        for subtype in [
+            "can_use_tool",
+            "mcp_message",
+            "oauth_token_refresh",
+            "remote_control_work_secret",
+            "ui_view",
+            "",
+        ] {
+            let error = as_json("r2", subtype).unwrap();
+            assert_eq!(error["response"]["subtype"], json!("error"), "{subtype}");
+            assert_eq!(
+                error["response"]["error"],
+                json!(format!("Unsupported control request subtype: {subtype}"))
+            );
+            assert_eq!(
+                error["response"]["error_code"],
+                json!("unsupported_request"),
+                "{subtype}"
+            );
+        }
+
+        let dialog = as_json("d1", "request_user_dialog").unwrap();
+        assert_eq!(dialog["response"]["subtype"], json!("error"));
+        assert!(dialog["response"].get("error_code").is_none());
+
+        for subtype in UNANSWERED_CONTROL_REQUESTS {
+            assert_eq!(
+                control_request_answer_line("r1", subtype),
+                None,
+                "{subtype}"
+            );
+        }
+    }
+
+    #[test]
+    fn abort_terminal_reasons_are_cancellations() {
+        for reason in [
+            "cancelled",
+            "aborted",
+            "interrupted",
+            "aborted_streaming",
+            "aborted_tools",
+        ] {
+            assert!(is_cancel_terminal_reason(reason), "{reason}");
+        }
+        for reason in ["api_error", "completed", "max_turns", ""] {
+            assert!(!is_cancel_terminal_reason(reason), "{reason}");
+        }
     }
 
     #[test]

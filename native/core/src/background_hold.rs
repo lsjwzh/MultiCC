@@ -97,10 +97,7 @@ fn failed(event: &Value) -> bool {
 }
 
 fn cancelled(event: &Value) -> bool {
-    matches!(
-        text_field(event, "terminal_reason"),
-        Some("cancelled") | Some("aborted") | Some("interrupted")
-    )
+    text_field(event, "terminal_reason").is_some_and(crate::claude_lane::is_cancel_terminal_reason)
 }
 
 fn is_continuation(event: &Value) -> bool {
@@ -1074,6 +1071,22 @@ mod tests {
             keep.finish().expect("released").event["result"],
             json!("kept")
         );
+
+        // A wake someone interrupted carries an error result with an abort
+        // reason; it is not a failed request and must not release as one.
+        let mut aborted = Hold::new(10.0, DEFAULT_MAX_MS);
+        assert!(aborted.start(&main_result(), true, true));
+        assert!(aborted.observe(&wake("kept")));
+        for reason in ["aborted_streaming", "aborted_tools"] {
+            assert!(aborted.observe(&json!({
+                "type":"result","subtype":"error_during_execution","is_error":true,
+                "terminal_reason":reason,"errors":["[ede_diagnostic] result_type=user"]
+            })));
+        }
+        let released = aborted.finish().expect("released");
+        assert_eq!(released.event["result"], json!("kept"));
+        assert_eq!(released.event["is_error"], json!(false));
+        assert!(released.event.get("background_wake_failed").is_none());
     }
 
     #[test]
