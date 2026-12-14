@@ -144,7 +144,7 @@
     const cancel = node('button', t('airTaskSettingsCancel')), submit = node('button', t('airTaskSettingsSave'));
     cancel.type = 'button'; submit.className = 'primary';
     cancel.onclick = () => d.close(); form.append(node('h2', title));
-    const save = build(form); form.append(error, fixBox, cancel, submit);
+    const save = build(form, d); form.append(error, fixBox, cancel, submit);
     form.onsubmit = async event => {
       event.preventDefault(); submit.disabled = true; error.textContent = ''; fixBox.replaceChildren();
       try { await save(); d.close(); }
@@ -164,8 +164,9 @@
     label.append(input); form.append(label); return input;
   }
 
-  async function request(url, body, method = 'POST') {
+  async function request(url, body, method = 'POST', signal) {
     const options = { method, headers: { Accept: 'application/json' } };
+    if (signal) options.signal = signal;
     if (body !== undefined) {
       options.headers['Content-Type'] = 'application/json';
       options.body = JSON.stringify(body);
@@ -186,10 +187,34 @@
     return result;
   }
 
+  // A pending request can also mean a slow disk or link. Only name a refusal
+  // when the host actually reported one. Opening the screen always takes a click.
+  const FOLDER_HELP_DELAY = 3000;
+  const accessDenied = error => error.fix === 'open-disk-access'
+    || /EACCES|EPERM|permission denied|operation not permitted|access is denied|拒绝访问|没有权限|权限不足/i.test(error.message);
+
+  function folderHelp(path, denied = false) {
+    const help = node('div', null, 'air-folder-help');
+    const computer = window.MultiCCMachineScope?.name || t('airTaskSettingsFolderHost');
+    const message = node('p', t(denied ? 'airTaskSettingsFolderDenied' : 'airTaskSettingsFolderWait',
+      { computer, path: path || '~' }));
+    const screen = node('button', t('airTaskSettingsFolderControl'), 'primary');
+    screen.type = 'button';
+    screen.onclick = () => {
+      if (!window.MultiCCRemoteScreen?.openMode || !window.MultiCCRemoteInput) {
+        message.textContent = t('airTaskSettingsFolderScreenFailed', { computer });
+        return;
+      }
+      window.MultiCCRemoteScreen.openMode('control');
+    };
+    help.append(message, screen);
+    return help;
+  }
+
   // Browses directories on the machine running MultiCC. A browser-native
   // directory picker would browse the phone/laptop viewing this page instead,
   // which is the wrong filesystem whenever Air is opened remotely.
-  function attachFolderPicker(pathInput, nameInput) {
+  function attachFolderPicker(pathInput, nameInput, dialog) {
     const label = pathInput.closest('label');
     const row = node('div', null, 'air-path-row');
     const choose = node('button', t('airTaskSettingsBrowseFolders'));
@@ -209,22 +234,41 @@
     const bar = node('div', null, 'air-folder-bar');
     bar.append(location, actions);
     const list = node('div', null, 'air-folder-list');
+    list.setAttribute('aria-live', 'polite');
     panel.append(bar, list);
     label.after(panel);
 
-    let generation = 0;
+    let pending = null;
     let currentBase = '';
     let currentParent = null;
     const close = () => {
+      pending?.abort();
+      pending = null;
       panel.hidden = true;
       choose.setAttribute('aria-expanded', 'false');
     };
+    dialog.addEventListener('close', close);
+    pathInput.addEventListener('input', close);
+    pathInput.form.addEventListener('submit', close);
     const browse = async (target, syncInput) => {
-      const mine = ++generation;
+      pending?.abort();
+      const controller = pending = new AbortController();
+      const reload = node('button', t('airTaskSettingsRetry'));
+      reload.type = 'button';
+      reload.onclick = () => browse(target, syncInput);
+      up.disabled = use.disabled = true;
+      location.textContent = location.title = target || '~';
       list.replaceChildren(node('p', t('airTaskSettingsFoldersLoading'), 'air-folder-empty'));
+      const slow = setTimeout(() => {
+        if (controller !== pending) return;
+        const help = folderHelp(target);
+        help.append(reload);
+        list.replaceChildren(help);
+      }, FOLDER_HELP_DELAY);
+      const deadline = setTimeout(() => controller.abort(), 90000);
       try {
-        const result = await request(`/api/fs/list?path=${encodeURIComponent(target || '')}`, undefined, 'GET');
-        if (mine !== generation) return;
+        const result = await request(`/api/fs/list?path=${encodeURIComponent(target || '')}`, undefined, 'GET', controller.signal);
+        if (controller !== pending) return;
         currentBase = result.base || '';
         currentParent = result.parent || null;
         location.textContent = currentBase;
@@ -245,11 +289,21 @@
           list.append(node('p', t('airTaskSettingsNoSubfolders'), 'air-folder-empty'));
         }
       } catch (error) {
-        if (mine !== generation) return;
+        if (controller !== pending) return;
         currentBase = ''; currentParent = null;
-        location.textContent = '';
-        up.disabled = use.disabled = true;
-        list.replaceChildren(node('p', t('airTaskSettingsFolderLoadFailed', { message: error.message }), 'air-folder-error'));
+        const timedOut = controller.signal.aborted;
+        const reason = timedOut ? t('airTaskSettingsFolderTimeout') : t('airTaskSettingsFolderLoadFailed', { message: error.message });
+        list.replaceChildren(node('p', reason, 'air-folder-error'));
+        const denied = accessDenied(error);
+        if (timedOut || denied) {
+          const help = folderHelp(target, denied);
+          help.append(reload);
+          list.append(help);
+        } else list.append(reload);
+      } finally {
+        clearTimeout(slow);
+        clearTimeout(deadline);
+        if (pending === controller) pending = null;
       }
     };
 
@@ -274,10 +328,10 @@
 
   window.MultiCCAirSettings = {
     directory(onSaved, { example = false } = {}) {
-      dialog(t('airTaskSettingsAddDirectory'), form => {
+      dialog(t('airTaskSettingsAddDirectory'), (form, modal) => {
         const name = field(form, t('airTaskSettingsName')), path = field(form, t('airTaskSettingsAbsolutePath')); name.required = path.required = true;
         name.maxLength = 100; path.placeholder = '/Users/you/projects/example';
-        attachFolderPicker(path, name);
+        attachFolderPicker(path, name, modal);
         if (example) {
           name.value = t('airExampleProject');
           void request('/api/fs/list', undefined, 'GET').then(result => {
@@ -288,15 +342,32 @@
         const createLabel = node('label', t('airTaskSettingsCreateIfMissing')); createLabel.prepend(create);
         form.append(createLabel);
         form.append(node('p', t('airTaskSettingsAddDirectoryNote')));
+        const progress = node('div');
+        progress.setAttribute('role', 'status');
+        form.append(progress);
+        let wait;
+        modal.addEventListener('close', () => {
+          clearTimeout(wait);
+          window.MultiCCRemoteScreen?.close();
+        });
         return async () => {
           let result;
-          try { result = await request('/api/directories', { name: name.value, path: path.value, create: create.checked }); }
+          const target = path.value.trim();
+          progress.replaceChildren();
+          wait = setTimeout(() => progress.replaceChildren(folderHelp(target)), FOLDER_HELP_DELAY);
+          try { result = await request('/api/directories', { name: name.value, path: target, create: create.checked }); }
           catch (e) {
+            progress.replaceChildren();
+            if (accessDenied(e)) progress.append(folderHelp(target, true));
             // Only a refusal the server explained is worth diagnosing; a lost
             // connection has no failure text to reason about.
-            if (e.status) e.diagnose = { error: e.message, path: path.value.trim(), fix: e.fix || '' };
+            if (e.status) e.diagnose = { error: e.message, path: target, fix: e.fix || '' };
             throw e;
-          }
+          } finally { clearTimeout(wait); }
+          progress.replaceChildren();
+          // Release control before onSaved can switch views or take the tab
+          // into the background, where the dialog's close event may be delayed.
+          if (modal.open) window.MultiCCRemoteScreen?.close();
           await onSaved(result);
         };
       });

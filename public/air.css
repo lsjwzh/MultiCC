@@ -1675,6 +1675,11 @@ dialog input, dialog select, dialog textarea { margin-top: 6px; }
 .air-folder-icon { flex: none; }
 .air-folder-empty, .air-folder-error { margin: 0; padding: 13px 10px; color: var(--muted); font-size: 12px; text-align: center; }
 .air-folder-error { color: #b34128; }
+.air-folder-help { margin: 6px; padding: 12px; border-radius: 10px; background: #eef5ff; color: #314f70; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+.air-folder-help p { margin: 0 0 8px; }
+.air-folder-help button { margin: 4px 8px 0 0; padding: 6px 10px; font-size: 12px; }
+dialog.rs-overlay { width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; padding: 0 0 env(safe-area-inset-bottom); overflow: hidden; border: 0; border-radius: 0; }
+dialog.rs-overlay input { margin: 0; }
 dialog fieldset { margin: 14px 0; padding: 14px; border: 1px solid var(--line); border-radius: 12px; }
 dialog fieldset button { margin-top: 9px; color: #a04936; }
 dialog summary { cursor: pointer; padding: 10px 0; color: #526d88; font-size: 12px; }

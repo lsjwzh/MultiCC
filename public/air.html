@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="status-badge.css">
   <link rel="stylesheet" href="air.css">
   <link rel="stylesheet" href="air-more.css">
+  <link rel="stylesheet" href="chat-remote-screen.css">
   <!-- Voice HUD / refine panel / mic toast for the quick-task composer. Same
        markup and styles as the Chat page (public/voice-composer.css mirrors
        chat.html's inline rules); the shared module public/voice-composer.js
@@ -737,6 +738,10 @@
   <!-- chat-ai-config.js 的 OpenCode 原生线路（Zen / Go）靠 loadOpenCodeModels 拉模型表。 -->
   <script src="shared/models.js"></script>
   <script src="chat-ai-config.js"></script>
+  <!-- 目录授权求助复用聊天页的远程屏幕，只在用户点击时连接当前目标电脑。 -->
+  <script defer src="chat-remote-screen-h264.js"></script>
+  <script defer src="chat-remote-input.js"></script>
+  <script defer data-embedded src="chat-remote-screen.js"></script>
   <script src="air-task-settings.js"></script>
   <!-- 目录初始化失败时的修复终端：air-task-settings.js 的 FIX_ACTIONS 经
        window.MultiCCAirOps.open() 打开（调用发生在用户点击时，故顺序无依赖）。 -->

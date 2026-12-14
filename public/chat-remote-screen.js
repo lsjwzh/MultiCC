@@ -5,6 +5,8 @@
 (function (global) {
   'use strict';
   if (typeof document === 'undefined') return;
+  // Air opens the screen over a modal project form, exclusively by a user action.
+  const embedded = document.currentScript?.hasAttribute('data-embedded');
 
   const tr = (key, fallback, params) => {
     const out = typeof global.t === 'function' ? global.t(key, params) : '';
@@ -1080,11 +1082,11 @@
     group(view, tr('rsViewNavigate', '查看位置'), s.panBtn, s.boxBtn);
     group(tools, tr('rsSessionTools', '连接与画面'), s.streamBtn, s.pauseBtn, s.wakeBtn);
     group(tools, tr('rsInputTools', '远端操作'), s.rightBtn, releaseBtn);
-    group(tools, tr('rsAssistTools', '协作'),
+    if (global.MultiCCChatAnnotator) group(tools, tr('rsAssistTools', '协作'),
       btn('✎ ' + tr('rsAnnotate', '标注'), tr('rsAnnotateTitle', '冻结画面后标注'), annotate, 'rs-annotate'));
     tools.appendChild(s.hint);
     s.fullscreenBtn = btn(tr('rsFullscreen', '全屏'), '', () => { void toggleFullscreen(); }, 'rs-fullscreen');
-    s.fullscreenBtn.hidden = !ov.requestFullscreen;
+    s.fullscreenBtn.hidden = embedded || !ov.requestFullscreen;
     s.onFullscreen = () => {
       if (!s) return;
       s.input?.releaseAll();
@@ -1183,9 +1185,9 @@
 
   async function open() {
     if (ov) return;
-    ov = el('div', 'rs-overlay');
+    ov = el(embedded ? 'dialog' : 'div', 'rs-overlay');
     const head = el('div', 'rs-head');
-    const title = el('span', 'rs-title', '🖥 ' + tr('rsTitle', '本机屏幕'));
+    const title = el('span', 'rs-title', '🖥 ' + (global.MultiCCMachineScope?.name || tr('rsTitle', '本机屏幕')));
     const statusEl = el('span', 'rs-status');
     s = { control: false, paused: false, closed: false, boxSelOn: false, region: null, viewRegion: null, regionEpoch: 0, regionLoading: false, screenW: 0, screenH: 0, status: statusEl, errAt: 0, haltTimer: 0, permTimer: 0, kind: 'http', chips: [], cursorPt: null };
     s.modeBtn = btn('', tr('rsModeTitle', '切换只看 / 可操作'), () => setControl(!s.control));
@@ -1312,10 +1314,17 @@
     const current = s;
     s.wakeTimer = setInterval(() => { void refreshWake(current); }, 5000);
     document.body.appendChild(ov);
+    if (embedded) {
+      ov.setAttribute('aria-label', title.textContent);
+      ov.oncancel = event => { event.preventDefault(); close(); };
+      ov.onclose = () => { if (s === current) close(); };
+      ov.showModal();
+    }
     setControl(false);
     // 深链接（#rs=control）可能跑在 installButton 之前，这里再确认一次能力：本机 agent
     // 还做不了就摆明说，不去连一连不上的 agent、也不去问唤醒状态。
     await loadCaps();
+    if (s !== current || current.closed) return;
     if (unsupported()) {
       s.wakeBtn.hidden = true;
       s.keybar.hidden = true;
@@ -1324,7 +1333,7 @@
     }
     statusEl.textContent = tr('rsConnecting', '正在取第一帧…');
     // 先过权限门（缺授权时引导，齐了或查不到再开始出帧）。
-    await permissionGate(() => { void startRfb().then(ok => { if (!ok) loop(); }); });
+    await permissionGate(() => { void startRfb().then(ok => { if (!ok && s === current) loop(); }); });
   }
 
   function close() {
@@ -1346,6 +1355,7 @@
     }
     if (document.fullscreenElement === ov) void document.exitFullscreen().catch(() => {});
     s = null;
+    if (embedded && ov.open) ov.close();
     ov.remove();
     ov = null;
     // 关掉浮层即交还租约，不让 agent 再等 120 秒。
@@ -1371,6 +1381,7 @@
   }
 
   global.MultiCCRemoteScreen = Object.freeze({ open, close, openMode });
+  if (embedded) return; // No chat toolbar or #rs= URL handlers in the Air shell.
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', installButton);
   else installButton();
 

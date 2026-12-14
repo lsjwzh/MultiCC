@@ -1088,6 +1088,11 @@
       ]
     },
     {
+      "path": "tests/test-air-folder-assist.js",
+      "tier": "flow",
+      "lane": "deterministic"
+    },
+    {
       "path": "tests/test-air-git-log.js",
       "tier": "flow",
       "lane": "deterministic",
