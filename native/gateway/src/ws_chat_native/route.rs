@@ -17,6 +17,28 @@ pub(super) struct Route {
 }
 
 impl Route {
+    /// 线上帧里的模型字段：codex 的「没显式选模型」用 `_default_` 哨兵占位，两端
+    /// 都按哨兵丢弃（Web 的 visibleProviderModel / App 的 ModelAttribution）。
+    fn wire_model(&self) -> V {
+        if self.protocol == "openai_responses" && self.model.is_nullish() {
+            V::from("_default_")
+        } else {
+            self.model.clone()
+        }
+    }
+
+    /// init 帧里的 `providerRoute` 快照。身份字段（`scope`）之外**必须**带上本轮
+    /// 真正在跑的线路名与模型：两端读的都是这一份，缺了就各自回落到别处 ——
+    /// Web 回落到 `autoProvider.model`（上一轮定稿的模型），App 回落到拿
+    /// providerId 当线路名显示。切线后刷新/重连就会拼出「新线路 + 旧模型」这种
+    /// 从未存在过的组合（2026-12-14：Claude 账号 + glm-5.4）。
+    pub fn init_snapshot(&self) -> V {
+        let mut snapshot = self.scope.clone();
+        quota_guard::set(&mut snapshot, "providerName", self.provider_name.clone());
+        quota_guard::set(&mut snapshot, "model", self.wire_model());
+        snapshot
+    }
+
     pub fn model_attribution(&self) -> V {
         let model = if self.protocol == "openai_responses" && self.model.is_nullish() {
             V::Undefined
@@ -111,11 +133,7 @@ impl Route {
 
     pub fn event(&self, session: &str, phase: &str, fence: &str) -> V {
         let field = |name| property(&self.scope, name);
-        let model = if self.protocol == "openai_responses" && self.model.is_nullish() {
-            V::from("_default_")
-        } else {
-            self.model.clone()
-        };
+        let model = self.wire_model();
         V::object(vec![
             ("type", V::from("provider_route_event")),
             ("version", V::Number(1.0)),

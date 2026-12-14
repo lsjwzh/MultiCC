@@ -146,7 +146,7 @@ pub(super) async fn initial_frames(
     let route = session
         .active
         .as_ref()
-        .map(|active| js::to_serde(&active.route.scope));
+        .map(|active| js::to_serde(&active.route.init_snapshot()));
     let active_route = session.active.as_ref().map(|active| &active.route);
     let provider_selection = provider::selection(record).ok().flatten();
     let last_route = provider_selection

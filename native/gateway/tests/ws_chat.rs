@@ -1404,6 +1404,10 @@ async fn production_no_node_chat_runs_replays_and_cancels_real_provider_processe
         init["providerRoute"]["routeAttemptId"],
         route["routeAttemptId"]
     );
+    // 重连快照必须和路由事件说出同一条线路的名字与模型：少一个字段，两端就会各自
+    // 回落到上一轮定稿的归属，切线后拼出「新线路 + 旧模型」。
+    assert_eq!(init["providerRoute"]["providerName"], route["providerName"]);
+    assert_eq!(init["providerRoute"]["model"], route["model"]);
     let page = native_frame(&mut socket, "chat_history").await;
     assert_eq!(page["messages"][5]["content"], "等待取消");
     assert_eq!(page["messages"][5]["streaming"], true);

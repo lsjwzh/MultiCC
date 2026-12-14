@@ -476,7 +476,14 @@
           state.sessionProviderBaseUrl = message.providerBaseUrl || '';
         }
       }
-      if (autoMode) state.activeProviderModel = visibleProviderModel(message.providerRoute?.model || message.autoProvider?.model);
+      // 线路 id / 名 / 模型三件套必须同源（上面两处同样的三元）：本轮有在跑的
+      // 路由就整份读它，没有才回落到上一轮定稿的 autoProvider。写成 `||` 短路会
+      // 在「本轮路由没带 model」时混血 —— 新线路名配上一轮的模型，拼出从未存在
+      // 过的组合（Claude 账号 + glm-5.4）。
+      if (autoMode) {
+        state.activeProviderModel = visibleProviderModel(message.providerRoute
+          ? message.providerRoute.model : message.autoProvider?.model);
+      }
       if (message.cliStates) state.sessionCliStates = message.cliStates;
       if (message.cliAvailability) state.cliAvailability = message.cliAvailability;
       if (message.agent !== undefined) state.sessionAgent = message.agent || '';
