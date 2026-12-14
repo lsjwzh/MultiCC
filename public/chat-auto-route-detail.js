@@ -255,7 +255,8 @@
       panel.appendChild(sec);
     }
 
-    // Scoring table: chosen + alternatives
+    // Scoring / selection table: chosen (+ local rule alternatives when rule_scored)
+    const isAiDirect = resp.decisionMode === 'ai_direct' || resp.aiDirectPicked === true;
     const scoredList = [];
     if (resp.chosen) scoredList.push({ ...resp.chosen, _chosen: true });
     if (Array.isArray(resp.alternatives)) {
@@ -263,26 +264,33 @@
     }
     if (scoredList.length) {
       const sec = el(doc, 'div', 'auto-route-section');
-      sec.appendChild(el(doc, 'h4', 'auto-route-section__title', `候选打分与选型结果（${scoredList.length} 条）`));
+      const secTitle = isAiDirect
+        ? 'AI 直选结果（仅硬护栏校验，未运行本地规则打分）'
+        : `本地规则打分与选型结果（${scoredList.length} 条）`;
+      sec.appendChild(el(doc, 'h4', 'auto-route-section__title', secTitle));
       const rows = scoredList.map((item, idx) => {
         const badge = el(doc, 'span', item._chosen ? 'auto-route-pill auto-route-pill--ok' : 'auto-route-pill',
           item._chosen ? '✓ 选中' : `#${idx + 1}`);
         const modelStr = [item.model || '(默认)', item.effort ? `effort:${item.effort}` : ''].filter(Boolean).join(' · ');
         const quotaStr = item.remainingPercent != null ? `${Math.round(Number(item.remainingPercent))}%` : '未知';
+        const rawScore = item.utility != null ? item.utility : item.totalScore;
+        const scoreCell = isAiDirect
+          ? 'AI 直选'
+          : (rawScore != null ? formatNumber(rawScore, 1) : '—');
         return {
           chosen: item._chosen,
           cells: [
             badge,
             item.providerName || item.providerId || '—',
             modelStr,
-            item.totalScore != null ? formatNumber(item.totalScore, 1) : '—',
+            scoreCell,
             item.effectiveIntelligence != null ? `${formatNumber(item.effectiveIntelligence, 0)} 分` : '—',
             quotaStr,
-            item.reason || '—',
+            item.reason || item.healthNote || '—',
           ],
         };
       });
-      sec.appendChild(buildTable(doc, ['状态', '线路', '模型 / 强度', '综合分', '智能分', '余量', '说明'], rows,
+      sec.appendChild(buildTable(doc, ['状态', '线路', '模型 / 强度', isAiDirect ? '决策来源' : '综合分', '智能分', '余量', '说明'], rows,
         r => (r.chosen ? 'is-chosen' : '')));
       panel.appendChild(sec);
     }

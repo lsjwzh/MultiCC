@@ -12,7 +12,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const DEFAULT_STICKY_HYSTERESIS: f64 = 7.0;
 pub const DEFAULT_CROSS_CLI_PENALTY: f64 = 14.0;
@@ -406,7 +406,9 @@ pub fn aux_gate(input: &TaskEvalInput, last_tier: Option<TaskTier>) -> AuxGate {
     if trimmed.is_empty() {
         return AuxGate::Skip;
     }
-    if input.has_images
+    // 用户明确要求升/降档重判时，绝不跳过或仅继承旧档位，必须进入 Aux 重评。
+    if input.tier_nudge.is_some()
+        || input.has_images
         || input.attachment_count > 0
         || input.previous_failed
         || trimmed.contains("```")
@@ -422,12 +424,19 @@ pub fn aux_gate(input: &TaskEvalInput, last_tier: Option<TaskTier>) -> AuxGate {
     if last_tier.is_some() {
         return AuxGate::Inherit;
     }
-    // 无锚点但会话已有深度：送 Aux（提示词带 turn/contextTokens 元信息），
-    // 让辅助模型按会话复杂度判，而不是本地按 2 个字符判。
-    if input.context_tokens >= 4000 || input.turn_count >= 2 {
+    // 无锚点但会话已有深度，或用户配置了自然语言自定义路由规则（本地规则引擎不解析
+    // custom_rules，首轮短消息若被寒暄词表短路会导致 custom_rules 失效）：必须送 Aux。
+    if input.context_tokens >= 4000
+        || input.turn_count >= 2
+        || input
+            .custom_rules
+            .as_deref()
+            .and_then(clean_custom_rules)
+            .is_some()
+    {
         return AuxGate::Eval;
     }
-    // 只有首轮新会话的纯寒暄才值得省下这次 Aux 调用。
+    // 只有首轮新会话、无自定义规则的纯寒暄才值得省下这次 Aux 调用。
     let lower = trimmed.to_lowercase();
     let trivial = [
         "hi",
@@ -464,6 +473,50 @@ pub fn aux_gate(input: &TaskEvalInput, last_tier: Option<TaskTier>) -> AuxGate {
         return AuxGate::Skip;
     }
     AuxGate::Eval
+}
+
+/// 24h Prompt Cache 保护锁的轻量破锁判定（独立于本地难度打分引擎）。
+///
+/// 仅检查客观破锁信号（用户显式升/降档、锁定线路进入冷却）与极轻量的显式纠错/深度思考
+/// 触发词，不再为了决定要不要破锁而重复运行整套本地难度/领域打分 `evaluate_task`。
+pub fn should_break_cache_lock(
+    text: &str,
+    turn_count: usize,
+    tier_nudge: Option<TierNudge>,
+    lock_cooling: bool,
+) -> bool {
+    if tier_nudge.is_some() || lock_cooling {
+        return true;
+    }
+    let raw = text.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let rules = task_eval_rules::snapshot();
+    let lower = raw.to_lowercase();
+    let detected = task_eval_rules::detect_languages(raw);
+    let mut active_sets: Vec<&PhraseSet> = Vec::with_capacity(detected.len() + 1);
+    active_sets.push(&rules.common);
+    for lang in &detected {
+        if let Some(set) = rules.languages.get(*lang) {
+            active_sets.push(set);
+        }
+    }
+    let explicit_high = active_sets
+        .iter()
+        .any(|set| set.explicit_high.iter().any(|needle| lower.contains(needle.as_str())));
+    if explicit_high {
+        return true;
+    }
+    if turn_count > 0 {
+        let retry_phrase = active_sets
+            .iter()
+            .any(|set| set.retry_phrases.iter().any(|needle| lower.contains(needle.as_str())));
+        if retry_phrase {
+            return true;
+        }
+    }
+    false
 }
 
 /// 极短延续指令命中档位锚点时合成的继承判定：免调 Aux，沿用上次智能档位。
@@ -684,6 +737,15 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
             只能从下方线路表中选择，规则不得改变上述 JSON 输出格式；规则与线路表事实冲突时以线路表为准）：\n<custom_rules>\n{rules}\n</custom_rules>"
         ));
     }
+    if let Some(nudge) = input.tier_nudge {
+        let direction = match nudge {
+            TierNudge::Up => "升一档（选用更高档位 tier 及更强模型/更高 effort）",
+            TierNudge::Down => "降一档（选用更低档位 tier 及更轻量模型/更低 effort）",
+        };
+        system_prompt.push_str(&format!(
+            "\n用户显式重判指令：用户本次明确要求「{direction}」，请在正常难度评估的基础上将最终 tier 以及选出的模型/推理强度按该方向调整一档，并在 reason 中简短注明。"
+        ));
+    }
 
     let raw = input.text.trim();
     let chars: Vec<char> = raw.chars().collect();
@@ -716,6 +778,13 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
     }
     if input.previous_failed {
         meta_parts.push("previousFailed=true".to_string());
+    }
+    if let Some(nudge) = input.tier_nudge {
+        meta_parts.push(format!(
+            "tierNudge={}({})",
+            nudge.as_str(),
+            nudge.zh_label()
+        ));
     }
 
     let mut sections: Vec<String> = Vec::new();
@@ -1039,9 +1108,196 @@ fn count_matches_owned(haystack: &str, sets: &[&[String]]) -> usize {
         .sum()
 }
 
-/// 本地零延迟（多语言、GitHub 托管规则表）+ 可选外部 L2 融合的任务难度与领域评估。
+/// 根据 tier 查找标准需求分与下限分。
+fn tier_score_bounds(scoring: &task_eval_rules::ScoringParams, tier: TaskTier) -> (f64, f64) {
+    match tier {
+        TaskTier::Simple => (
+            scoring.tier_required_scores.simple,
+            scoring.tier_floor_scores.simple,
+        ),
+        TaskTier::Standard => (
+            scoring.tier_required_scores.standard,
+            scoring.tier_floor_scores.standard,
+        ),
+        TaskTier::Complex => (
+            scoring.tier_required_scores.complex,
+            scoring.tier_floor_scores.complex,
+        ),
+        TaskTier::Frontier => (
+            scoring.tier_required_scores.frontier,
+            scoring.tier_floor_scores.frontier,
+        ),
+    }
+}
+
+/// 纯 Aux 决策引擎任务需求构造：完全不运行本地多语言词表与本地打分，
+/// 仅保留客观硬护栏（如真实上一轮执行失败 `previous_failed`）。
+fn evaluate_task_from_aux(input: &TaskEvalInput, ext: &ExternalVerdict) -> TaskDemand {
+    let rules = task_eval_rules::snapshot();
+    let scoring = &rules.scoring;
+    let char_count = input.text.trim().chars().count();
+
+    let mut tier = ext.tier.unwrap_or_else(|| {
+        let c = ext
+            .complexity_score
+            .filter(|s| s.is_finite())
+            .unwrap_or(scoring.base_score)
+            .clamp(0.0, 100.0);
+        if c >= scoring.tier_thresholds.frontier {
+            TaskTier::Frontier
+        } else if c >= scoring.tier_thresholds.complex {
+            TaskTier::Complex
+        } else if c >= scoring.tier_thresholds.standard {
+            TaskTier::Standard
+        } else {
+            TaskTier::Simple
+        }
+    });
+    let mut score = ext
+        .complexity_score
+        .filter(|s| s.is_finite())
+        .map(|s| s.clamp(0.0, 100.0))
+        .unwrap_or_else(|| default_complexity_for_tier(tier));
+
+    // 仅采纳 Aux 自身判断或真实执行失败信号（不混入本地 retry_phrases 词表）
+    let escalated_by_retry = input.previous_failed || ext.escalated_by_retry == Some(true);
+    let mut effort_hint = ext.effort_hint.clone().filter(|s| !s.is_empty());
+    if escalated_by_retry {
+        score = score.max(scoring.retry_escalation_min_score);
+        if tier == TaskTier::Simple {
+            tier = TaskTier::Standard;
+        }
+        if effort_hint.as_deref() == Some("low") {
+            effort_hint = None;
+        }
+    }
+
+    // tier_nudge 已直接注入 Aux 提示词，由 Aux 自主给出调整后的 tier 与直选模型，
+    // 不再用本地规则二次篡改 Aux 的档位；仅在 reason 未提及时补一句简短标注。
+    let mut final_reason = ext.reason.clone();
+    if let Some(nudge) = input.tier_nudge {
+        let label = nudge.zh_label();
+        let already_noted = final_reason
+            .as_deref()
+            .is_some_and(|r| r.contains(label) || r.contains("重判"));
+        if !already_noted {
+            let note = format!("已按用户要求{label}重判");
+            final_reason = Some(match final_reason.take() {
+                Some(reason) if !reason.trim().is_empty() => format!("{reason}；{note}"),
+                _ => note,
+            });
+        }
+    }
+
+    let (required_score, floor_score) = tier_score_bounds(scoring, tier);
+    let min_context_tokens = input.context_tokens.saturating_add((char_count as u64) / 2);
+
+    TaskDemand {
+        tier,
+        complexity: score.clamp(0.0, 100.0),
+        required_score,
+        floor_score,
+        domain: ext
+            .domain
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "general".to_string()),
+        needs_vision: input.has_images,
+        min_context_tokens,
+        escalated_by_retry,
+        effort_hint,
+        confidence: ext
+            .confidence
+            .filter(|c| c.is_finite())
+            .map(|c| c.clamp(0.0, 1.0))
+            .unwrap_or(0.85),
+        source: "aux".to_string(),
+        detected_languages: Vec::new(),
+        rules_revision: rules.revision,
+        reason: final_reason,
+        fallback_reason: None,
+        latency_ms: ext.latency_ms,
+    }
+}
+
+/// 会话极短延续指令继承上次档位锚点（无需调用 Aux，也无需跑本地词表打分）。
+fn evaluate_task_inherited(input: &TaskEvalInput, ext: &ExternalVerdict) -> TaskDemand {
+    let rules = task_eval_rules::snapshot();
+    let scoring = &rules.scoring;
+    let char_count = input.text.trim().chars().count();
+    let mut tier = ext.tier.unwrap_or(TaskTier::Standard);
+    let mut score = ext
+        .complexity_score
+        .filter(|s| s.is_finite())
+        .map(|s| s.clamp(0.0, 100.0))
+        .unwrap_or_else(|| default_complexity_for_tier(tier));
+    let escalated_by_retry = input.previous_failed || ext.escalated_by_retry == Some(true);
+    if escalated_by_retry {
+        score = score.max(scoring.retry_escalation_min_score);
+        if tier == TaskTier::Simple {
+            tier = TaskTier::Standard;
+        }
+    }
+    let mut final_reason = ext.reason.clone();
+    if let Some(nudge) = input.tier_nudge {
+        let shifted = nudge.apply(tier);
+        if shifted != tier {
+            tier = shifted;
+            let note = format!("已按用户要求{}重判", nudge.zh_label());
+            final_reason = Some(match final_reason.take() {
+                Some(reason) if !reason.trim().is_empty() => format!("{reason}；{note}"),
+                _ => note,
+            });
+        }
+    }
+    let (required_score, floor_score) = tier_score_bounds(scoring, tier);
+    TaskDemand {
+        tier,
+        complexity: score.clamp(0.0, 100.0),
+        required_score,
+        floor_score,
+        domain: ext
+            .domain
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "general".to_string()),
+        needs_vision: input.has_images,
+        min_context_tokens: input.context_tokens.saturating_add((char_count as u64) / 2),
+        escalated_by_retry,
+        effort_hint: ext.effort_hint.clone().filter(|s| !s.is_empty()),
+        confidence: ext
+            .confidence
+            .filter(|c| c.is_finite())
+            .map(|c| c.clamp(0.0, 1.0))
+            .unwrap_or(0.7),
+        source: "inherited".to_string(),
+        detected_languages: Vec::new(),
+        rules_revision: rules.revision,
+        reason: final_reason,
+        fallback_reason: None,
+        latency_ms: ext.latency_ms,
+    }
+}
+
+/// 任务难度与领域评估总入口：严格按策略引擎分支，Aux 成功时完全跳过本地词表规则；
+/// 仅在本地模式、Jev 融合或 Aux 降级兜底时才运行本地多语言规则引擎。
 #[allow(clippy::unnecessary_lazy_evaluations)]
 pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
+    if let Some(ext) = input.external_verdict.as_ref() {
+        if ext.ok {
+            match ext.source.as_deref() {
+                Some("aux") => return evaluate_task_from_aux(input, ext),
+                Some("inherited") => return evaluate_task_inherited(input, ext),
+                _ => {}
+            }
+        }
+    }
+    evaluate_task_local(input)
+}
+
+/// 纯本地零延迟（多语言、GitHub 托管规则表）任务评估，兼支持 Jev L2 融合与 Aux 失败降级兜底。
+#[allow(clippy::unnecessary_lazy_evaluations)]
+fn evaluate_task_local(input: &TaskEvalInput) -> TaskDemand {
     let rules = task_eval_rules::snapshot();
     let scoring = &rules.scoring;
     let raw = input.text.trim();
@@ -1174,138 +1430,82 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
             0.68
         };
     let mut source = "local".to_string();
-    let mut final_domain = domain.to_string();
-    let mut final_escalated = escalated_by_retry;
+    let final_domain = domain.to_string();
+    let final_escalated = escalated_by_retry;
     let mut final_reason: Option<String> = None;
     let mut fallback_reason: Option<String> = None;
     let mut latency_ms: Option<f64> = None;
-    let mut aux_tier_override: Option<TaskTier> = None;
 
-    // 外部语义判定融合：优先 Aux 主导（失败无缝回退本地），兼容 Jev L2 融合
+    // 仅处理 Aux 降级标记与 Jev L2 融合（Aux 成功与 Inherited 已在入口直接分流）
     if let Some(ext) = input.external_verdict.as_ref() {
         latency_ms = ext.latency_ms;
-        // 「继承上次档位」与 Aux 判定走同一条融合路径（都是语义层给出的档位，
-        // 只是来源不同）：只有来源标签与置信度不同，护栏逻辑完全一致。
-        let verdict_source = ext.source.as_deref();
-        let is_aux = matches!(verdict_source, Some("aux") | Some("inherited"));
-        if is_aux {
-            if ext.ok {
-                let mut aux_tier = ext.tier.unwrap_or_else(|| {
-                    let c = ext.complexity_score.unwrap_or(score).clamp(0.0, 100.0);
-                    if c >= scoring.tier_thresholds.frontier {
-                        TaskTier::Frontier
-                    } else if c >= scoring.tier_thresholds.complex {
-                        TaskTier::Complex
-                    } else if c >= scoring.tier_thresholds.standard {
-                        TaskTier::Standard
-                    } else {
-                        TaskTier::Simple
-                    }
-                });
-                let mut aux_score = ext
-                    .complexity_score
-                    .filter(|s| s.is_finite())
-                    .map(|s| s.clamp(0.0, 100.0))
-                    .unwrap_or_else(|| default_complexity_for_tier(aux_tier));
-                if ext.escalated_by_retry == Some(true) {
-                    final_escalated = true;
-                }
-                // 只升不降安全护栏：明确重试/纠错时至少 Standard
-                if final_escalated {
-                    aux_score = aux_score.max(scoring.retry_escalation_min_score);
-                    if aux_tier == TaskTier::Simple {
-                        aux_tier = TaskTier::Standard;
-                    }
-                }
-                score = aux_score;
-                aux_tier_override = Some(aux_tier);
-                if let Some(d) = ext.domain.as_ref().filter(|s| !s.is_empty()) {
-                    final_domain = d.clone();
-                }
-                if let Some(hint) = ext.effort_hint.as_ref().filter(|s| !s.is_empty()) {
-                    effort_hint = Some(hint.clone());
-                }
-                if final_escalated && effort_hint.as_deref() == Some("low") {
-                    effort_hint = None;
-                }
-                confidence = ext
-                    .confidence
-                    .filter(|c| c.is_finite())
-                    .map(|c| c.clamp(0.0, 1.0))
-                    .unwrap_or(0.85);
-                final_reason = ext.reason.clone();
-                source = if verdict_source == Some("inherited") {
-                    "inherited".to_string()
-                } else {
-                    "aux".to_string()
-                };
-            } else {
-                // Aux 不可用/超时/解析失败：无缝回退本地多语言规则结果，并记录降级原因
+        match ext.source.as_deref() {
+            Some("aux") if !ext.ok => {
                 source = "local_fallback".to_string();
                 fallback_reason = ext
                     .code
                     .clone()
                     .or_else(|| Some("aux_unavailable".to_string()));
             }
-        } else if ext.ok {
-            let ext_score = if let Some(raw_score) = ext.complexity_score.filter(|s| s.is_finite())
-            {
-                if raw_score <= 1.0 {
-                    raw_score * 100.0
-                } else if raw_score <= 5.0 {
-                    (raw_score / 5.0) * 100.0
-                } else {
-                    raw_score.clamp(0.0, 100.0)
-                }
-            } else if let (Some(idx), Some(count)) = (ext.tier_index, ext.tier_count) {
-                if count > 1 {
-                    ((idx as f64) / ((count - 1) as f64)) * 90.0 + 5.0
-                } else {
-                    50.0
-                }
-            } else {
-                score
-            };
-            let ext_conf = ext
-                .confidence
-                .filter(|c| c.is_finite())
-                .unwrap_or(0.5)
-                .clamp(0.0, 1.0);
-            if ext_conf < 0.5 {
-                score = score.max(ext_score) + 6.0;
-            } else {
-                let blended = score * 0.4 + ext_score * 0.6;
-                score = if frontier_signal || complex_signal || escalated_by_retry {
-                    score.max(blended)
-                } else {
-                    blended
-                };
-                confidence = confidence.max(ext_conf);
+            Some("jev") if !ext.ok => {
+                source = "local_fallback".to_string();
+                fallback_reason = ext
+                    .code
+                    .clone()
+                    .or_else(|| Some("jev_unavailable".to_string()));
             }
-            source = "hybrid".to_string();
-        } else if ext.source.as_deref() == Some("jev") {
-            source = "local_fallback".to_string();
-            fallback_reason = ext
-                .code
-                .clone()
-                .or_else(|| Some("jev_unavailable".to_string()));
+            _ if ext.ok => {
+                let ext_score =
+                    if let Some(raw_score) = ext.complexity_score.filter(|s| s.is_finite()) {
+                        if raw_score <= 1.0 {
+                            raw_score * 100.0
+                        } else if raw_score <= 5.0 {
+                            (raw_score / 5.0) * 100.0
+                        } else {
+                            raw_score.clamp(0.0, 100.0)
+                        }
+                    } else if let (Some(idx), Some(count)) = (ext.tier_index, ext.tier_count) {
+                        if count > 1 {
+                            ((idx as f64) / ((count - 1) as f64)) * 90.0 + 5.0
+                        } else {
+                            50.0
+                        }
+                    } else {
+                        score
+                    };
+                let ext_conf = ext
+                    .confidence
+                    .filter(|c| c.is_finite())
+                    .unwrap_or(0.5)
+                    .clamp(0.0, 1.0);
+                if ext_conf < 0.5 {
+                    score = score.max(ext_score) + 6.0;
+                } else {
+                    let blended = score * 0.4 + ext_score * 0.6;
+                    score = if frontier_signal || complex_signal || escalated_by_retry {
+                        score.max(blended)
+                    } else {
+                        blended
+                    };
+                    confidence = confidence.max(ext_conf);
+                }
+                source = "hybrid".to_string();
+            }
+            _ => {}
         }
     }
 
     let complexity = score.clamp(0.0, 100.0);
-    let mut tier = aux_tier_override.unwrap_or_else(|| {
-        if complexity >= scoring.tier_thresholds.frontier {
-            TaskTier::Frontier
-        } else if complexity >= scoring.tier_thresholds.complex {
-            TaskTier::Complex
-        } else if complexity >= scoring.tier_thresholds.standard {
-            TaskTier::Standard
-        } else {
-            TaskTier::Simple
-        }
-    });
-    // 用户手动升/降一档：在本地规则与 Aux 判定之后、换算需求分之前挪一格，
-    // 让 required/floor 与档位保持一致（需求分才是选型真正读的那份）。
+    let mut tier = if complexity >= scoring.tier_thresholds.frontier {
+        TaskTier::Frontier
+    } else if complexity >= scoring.tier_thresholds.complex {
+        TaskTier::Complex
+    } else if complexity >= scoring.tier_thresholds.standard {
+        TaskTier::Standard
+    } else {
+        TaskTier::Simple
+    };
+    // 用户手动升/降一档：本地/Jev 模式下挪一格并换算需求分
     if let Some(nudge) = input.tier_nudge {
         let shifted = nudge.apply(tier);
         if shifted != tier {
@@ -1317,24 +1517,7 @@ pub fn evaluate_task(input: &TaskEvalInput) -> TaskDemand {
             });
         }
     }
-    let (required_score, floor_score) = match tier {
-        TaskTier::Simple => (
-            scoring.tier_required_scores.simple,
-            scoring.tier_floor_scores.simple,
-        ),
-        TaskTier::Standard => (
-            scoring.tier_required_scores.standard,
-            scoring.tier_floor_scores.standard,
-        ),
-        TaskTier::Complex => (
-            scoring.tier_required_scores.complex,
-            scoring.tier_floor_scores.complex,
-        ),
-        TaskTier::Frontier => (
-            scoring.tier_required_scores.frontier,
-            scoring.tier_floor_scores.frontier,
-        ),
-    };
+    let (required_score, floor_score) = tier_score_bounds(scoring, tier);
 
     let min_context_tokens = input.context_tokens.saturating_add((char_count as u64) / 2);
 
@@ -1890,6 +2073,52 @@ fn model_is_hard_blocked(c: &SmartCandidateInput, model: &str) -> bool {
             .any(|blocked| blocked.trim().eq_ignore_ascii_case(model))
 }
 
+/// 同档位只保留最新前沿代：若同一条线路同时提供某档位的新代（如 `claude-opus-5-5`）
+/// 与旧代（如 `claude-opus-5[1m]`、`claude-opus-5`、`claude-opus-4-8`），且新代未被
+/// 硬阻断，则在候选展开阶段直接淘汰旧代——这样 Aux 提示词、抽样名额与本地兜底池都
+/// 只看到前沿模型；只有当新代不存在或全部被硬阻断时，次优旧代才会留作保底。
+fn filter_superseded_models(c: &SmartCandidateInput, unique: Vec<String>) -> Vec<String> {
+    let mut best_unblocked_by_group: HashMap<String, f64> = HashMap::new();
+    for m in &unique {
+        if model_is_hard_blocked(c, m) {
+            continue;
+        }
+        let Some((group, _)) = intelligence_catalog::tier_standing(m) else {
+            continue;
+        };
+        let score = intelligence_catalog::resolve_model(m).profile.base_score;
+        best_unblocked_by_group
+            .entry(group)
+            .and_modify(|best| {
+                if score > *best {
+                    *best = score;
+                }
+            })
+            .or_insert(score);
+    }
+    if best_unblocked_by_group.is_empty() {
+        return unique;
+    }
+    unique
+        .into_iter()
+        .filter(|m| {
+            // 被硬阻断的型号先原样保留，由上游继续统计 `blocked_count == expanded_models`
+            // 以准确上报 `route_blocked`（Aux 侧会在 `build_aux_candidate_specs` 中跳过）。
+            if model_is_hard_blocked(c, m) {
+                return true;
+            }
+            let Some((group, _)) = intelligence_catalog::tier_standing(m) else {
+                return true;
+            };
+            let Some(&best) = best_unblocked_by_group.get(&group) else {
+                return true;
+            };
+            let score = intelligence_catalog::resolve_model(m).profile.base_score;
+            score + 1e-9 >= best
+        })
+        .collect()
+}
+
 fn candidate_models(c: &SmartCandidateInput) -> Vec<Option<String>> {
     if !c.auto_model {
         return vec![c.model.clone().filter(|m| !m.trim().is_empty())];
@@ -1905,6 +2134,8 @@ fn candidate_models(c: &SmartCandidateInput) -> Vec<Option<String>> {
     if unique.is_empty() {
         return vec![None];
     }
+    // 在抽样前先淘汰同档位已被最新代替代的旧代模型，保证 Aux 与本地兜底只算前沿模型
+    let mut unique = filter_superseded_models(c, unique);
     if unique.len() <= MAX_EXPANDED_MODELS_PER_PROVIDER {
         return unique.into_iter().map(Some).collect();
     }
@@ -2118,42 +2349,43 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
         eligible.push((c, health));
     }
 
-    let any_healthy_subscription = eligible
-        .iter()
-        .any(|(_, h)| h.is_subscription && h.measured && h.pressure < 0.60);
-    let pool_avg_pressure = if eligible.is_empty() {
-        0.0
-    } else {
-        eligible.iter().map(|(_, h)| h.pressure).sum::<f64>() / (eligible.len() as f64)
-    };
+    // =========================================================================
+    // Layer 1: 硬护栏与合法候选槽位展开（Aux 直选与本地打分严格共用，零打分公式）
+    // =========================================================================
+    struct AuthorizedSlot<'a> {
+        candidate: &'a SmartCandidateInput,
+        model: Option<String>,
+        effort: Option<String>,
+        health: QuotaHealth,
+        resolved: intelligence_catalog::ResolvedModel,
+        superseded: bool,
+        eff_score: f64,
+        general_score: f64,
+        cost_mult: f64,
+        rhealth: RouteHealthSignal,
+    }
 
-    let (waste_weight, base_quota_weight, sub_bonus) = preference_weights(req.preference);
-    let quota_weight = if req.prefer_max_quota {
-        base_quota_weight
-    } else {
-        base_quota_weight * 0.35
-    };
-
-    let mut scored: Vec<(SmartPick, i64)> = Vec::new();
+    let mut authorized_slots: Vec<AuthorizedSlot<'_>> = Vec::new();
     for (c, base_health) in &eligible {
         let models = candidate_models(c);
         let mut expanded_models = 0usize;
         let mut blocked_count = 0usize;
-        // Tier groups whose newest generation this line actually offers. An
-        // older generation of the same tier is then only a fallback: a newer
-        // model does the same job in fewer tokens, so defaulting to the older
-        // one costs more for less. Groups whose newest member is absent stay
-        // unpenalized — the old model is all this line has.
         let tiers_with_newest: HashSet<String> = models
             .iter()
+            .filter(|m| !m.as_deref().is_some_and(|s| model_is_hard_blocked(c, s)))
             .filter_map(|model| intelligence_catalog::tier_standing(model.as_deref()?))
             .filter_map(|(group, is_newest)| is_newest.then_some(group))
             .collect();
+        let rhealth = c
+            .route_health
+            .clone()
+            .unwrap_or_else(RouteHealthSignal::healthy);
+
         for model_opt in models {
             expanded_models += 1;
             let model_str = model_opt.as_deref().unwrap_or("");
             if model_is_hard_blocked(c, model_str) {
-                // 型号级硬阻断只排除这个型号；线路的其他型号仍参与打分。
+                // 型号级硬阻断只排除这个型号；线路的其他型号仍进入合法池。
                 blocked_count += 1;
                 continue;
             }
@@ -2181,138 +2413,28 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                 base_health.clone()
             };
 
-            // 能力软/硬惩罚（vision 与上下文窗口）
-            let mut capability_penalty = 0.0;
-            if demand.needs_vision
-                && intelligence_catalog::supports_capability(model_str, "vision") == Some(false)
-            {
-                capability_penalty += 40.0;
-            }
-            if let Some(ctx_win) = resolved.profile.context_window {
-                if demand.min_context_tokens > ctx_win {
-                    capability_penalty += 35.0;
-                }
-            }
-
             let efforts = candidate_efforts(c, model_opt.as_deref(), req.allow_auto_effort);
             for effort_opt in efforts {
-                let scoring_effort = scoring_effort(&c.cli, model_str, effort_opt.as_deref());
+                let sc_effort = scoring_effort(&c.cli, model_str, effort_opt.as_deref());
                 let eff_score = intelligence_catalog::effective_score(
                     model_str,
-                    scoring_effort,
+                    sc_effort,
                     Some(&demand.domain),
                 );
-                // 通用能力级别（用于判断是否“杀鸡用牛刀”，避免把轻量模型在 quick 领域的专长分误判为过配）
-                let general_score =
-                    intelligence_catalog::effective_score(model_str, scoring_effort, None);
-                let cost_mult =
-                    intelligence_catalog::effort_cost_multiplier(model_str, scoring_effort);
-                let rel_cost = resolved.profile.relative_cost.unwrap_or(1.5);
-                let total_cost_factor =
-                    (cost_mult * (0.65 + rel_cost.ln_1p() * 0.45)).clamp(0.4, 6.0);
-
-                // 1) 智能匹配分
-                let mut utility = 100.0 - capability_penalty;
-                if eff_score < demand.required_score {
-                    let deficit = demand.required_score - eff_score;
-                    utility -= deficit * 2.2;
-                    if eff_score < demand.floor_score {
-                        utility -= 24.0 + (demand.floor_score - eff_score) * 3.0;
-                    }
-                } else {
-                    // 高于需求 6 分以上的通用过配部分，随额度紧张程度、模型成本与强度倍率扣分
-                    let overshoot = (general_score - demand.required_score - 6.0).max(0.0);
-                    let pressure_amp = 1.0 + pool_avg_pressure * 0.9 + health.pressure * 0.8;
-                    utility -= overshoot
-                        * waste_weight
-                        * pressure_amp
-                        * (0.5 + total_cost_factor * 0.4)
-                        * waste_cost_share(rel_cost);
-                }
-
-                // 显式强度提示微调（agy 的提示对应型号名里的那一档）
-                if let Some(hint) = demand.effort_hint.as_deref() {
-                    if scoring_effort == Some(hint) {
-                        utility += 3.0;
-                    }
-                }
-
-                // 2) 额度健康度分：高压线路 + 高强度倍率产生最大惩罚，自然引导“先降强度再换线路再降模型”
-                utility -= health.pressure * quota_weight * (0.55 + cost_mult * 0.45);
-                // 按量/无读数线路在有健康订阅线路时轻微让位，避免订阅额度闲置
-                if !health.is_subscription && !health.measured && any_healthy_subscription {
-                    utility -= sub_bonus;
-                }
-                // 快过期订阅窗口鼓励消耗
-                if health.use_it_or_lose_it_bonus > 0.0 && eff_score >= demand.floor_score {
-                    utility += health.use_it_or_lose_it_bonus;
-                }
-                // 成本微偏置（省额度模式下更明显）
-                if req.preference == SmartPreference::QuotaSaver {
-                    utility -= total_cost_factor * 2.2;
-                } else if req.preference == SmartPreference::Balanced {
-                    utility -= total_cost_factor * 0.8;
-                }
-
-                // 3) 粘性防抖、线路动态异常软降权 & 跨 CLI 切换成本
-                let rhealth = c
-                    .route_health
-                    .clone()
-                    .unwrap_or_else(RouteHealthSignal::healthy);
-                let is_sticky_provider = req.sticky
-                    && req.sticky_provider_id.as_deref() == Some(c.provider_id.as_str())
-                    && req
-                        .sticky_cli
-                        .as_deref()
-                        .is_none_or(|sc| sc == c.cli.as_str());
-                // 若线路正处于异常冷却期，取消粘性加分并施加动态软降权（绝不永久判死刑）
-                if is_sticky_provider && health.pressure < 0.72 && rhealth.state != "cooling_down" {
-                    utility += req.sticky_hysteresis;
-                }
-                if rhealth.penalty > 0.0 {
-                    utility -= rhealth.penalty;
-                } else if rhealth.recovered_by_refresh {
-                    utility += 1.0;
-                }
-                if c.cli != req.home_cli {
-                    utility -= req.cross_cli_penalty;
-                }
-
-                // 4) 同档位旧代让位：扣掉足以压过「过配惩罚」的分，这样额度紧张时
-                // 也不会为了省分去挑同档位的上一代（它更费 token，总成本更高）。
-                // 不是判死刑：最新代被额度/能力过滤掉后旧代仍会被选中。
-                if superseded {
-                    utility -= SUPERSEDED_TIER_PENALTY;
-                }
-
-                // 5) 用户原始优先级微弱平局打破
-                utility -= (c.priority.clamp(0, 100) as f64) * 0.05;
-
-                scored.push((
-                    SmartPick {
-                        candidate_index: c.index,
-                        cli: c.cli.clone(),
-                        provider_id: c.provider_id.clone(),
-                        provider_name: if c.provider_name.is_empty() {
-                            c.provider_id.clone()
-                        } else {
-                            c.provider_name.clone()
-                        },
-                        model: model_opt.clone(),
-                        effort: effort_opt,
-                        claude_workflow: c.claude_workflow,
-                        effective_intelligence: (eff_score * 10.0).round() / 10.0,
-                        effort_cost_multiplier: (cost_mult * 100.0).round() / 100.0,
-                        utility: (utility * 100.0).round() / 100.0,
-                        quota_pressure: (health.pressure * 100.0).round() / 100.0,
-                        remaining_percent: health.effective_remaining_pct.map(|v| v.round()),
-                        matched_model_key: resolved.matched_key.clone(),
-                        match_kind: resolved.match_kind.to_string(),
-                        health_state: rhealth.state,
-                        health_note: rhealth.context_note,
-                    },
-                    c.priority,
-                ));
+                let general_score = intelligence_catalog::effective_score(model_str, sc_effort, None);
+                let cost_mult = intelligence_catalog::effort_cost_multiplier(model_str, sc_effort);
+                authorized_slots.push(AuthorizedSlot {
+                    candidate: c,
+                    model: model_opt.clone(),
+                    effort: effort_opt,
+                    health: health.clone(),
+                    resolved: resolved.clone(),
+                    superseded,
+                    eff_score,
+                    general_score,
+                    cost_mult,
+                    rhealth: rhealth.clone(),
+                });
             }
         }
         if expanded_models > 0 && blocked_count == expanded_models {
@@ -2326,16 +2448,35 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
         }
     }
 
-    scored.sort_by(|(a, pa), (b, pb)| {
-        b.utility
-            .partial_cmp(&a.utility)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| pa.cmp(pb))
-            .then_with(|| a.candidate_index.cmp(&b.candidate_index))
-    });
+    let slot_to_pick = |slot: &AuthorizedSlot<'_>, utility: f64| -> SmartPick {
+        let c = slot.candidate;
+        SmartPick {
+            candidate_index: c.index,
+            cli: c.cli.clone(),
+            provider_id: c.provider_id.clone(),
+            provider_name: if c.provider_name.is_empty() {
+                c.provider_id.clone()
+            } else {
+                c.provider_name.clone()
+            },
+            model: slot.model.clone(),
+            effort: slot.effort.clone(),
+            claude_workflow: c.claude_workflow,
+            effective_intelligence: (slot.eff_score * 10.0).round() / 10.0,
+            effort_cost_multiplier: (slot.cost_mult * 100.0).round() / 100.0,
+            utility: (utility * 100.0).round() / 100.0,
+            quota_pressure: (slot.health.pressure * 100.0).round() / 100.0,
+            remaining_percent: slot.health.effective_remaining_pct.map(|v| v.round()),
+            matched_model_key: slot.resolved.matched_key.clone(),
+            match_kind: slot.resolved.match_kind.to_string(),
+            health_state: slot.rhealth.state.clone(),
+            health_note: slot.rhealth.context_note.clone(),
+        }
+    };
 
-    // 若 Aux AI 已结合「模型智能表 + effort 表 + 额度」直接给出了合法且可用的选型，优先尊重 AI 决策；
-    // 否则无缝回退到本地综合打分最高项。所有硬性护栏（额度耗尽/跨信任/跨CLI/重试排除）已由 eligible/scored 保障。
+    // =========================================================================
+    // Layer 2A: Aux AI 直选决策引擎（纯合法槽位校验，完全不跑本地效用打分公式）
+    // =========================================================================
     let mut ai_direct_picked = false;
     let mut ai_direct_rejected_reason: Option<String> = None;
     let aux_proposed_pick = req
@@ -2349,7 +2490,8 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                 || ext.selected_model.is_some()
                 || ext.selected_effort.is_some()
         });
-    let chosen_pos = aux_proposed_pick.and_then(|ext| {
+
+    let aux_matched_slot: Option<&AuthorizedSlot<'_>> = aux_proposed_pick.and_then(|ext| {
         let wants_cand =
             ext.selected_candidate_index.is_some() || ext.selected_provider_id.is_some();
         let wants_model = ext.selected_model.is_some();
@@ -2362,68 +2504,103 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
             let b = wanted_cli.strip_suffix("-exp").unwrap_or(wanted_cli);
             a.eq_ignore_ascii_case(b)
         };
-        let matches_cand = |pick: &SmartPick| -> bool {
+        let matches_cand = |slot: &AuthorizedSlot<'_>| -> bool {
             if let Some(pid) = ext.selected_provider_id.as_deref() {
-                if !pick.provider_id.eq_ignore_ascii_case(pid) {
+                if !slot.candidate.provider_id.eq_ignore_ascii_case(pid) {
                     return false;
                 }
                 if let Some(cli) = ext.selected_cli.as_deref() {
-                    if !same_cli(&pick.cli, cli) {
+                    if !same_cli(&slot.candidate.cli, cli) {
                         return false;
                     }
                 }
                 return true;
             }
             if let Some(idx) = ext.selected_candidate_index {
-                return pick.candidate_index == idx;
+                return slot.candidate.index == idx;
             }
             true
         };
-        let matches_model = |pick: &SmartPick| -> bool {
+        let matches_model = |slot: &AuthorizedSlot<'_>| -> bool {
             let Some(wanted) = ext.selected_model.as_deref() else {
                 return true;
             };
-            let Some(actual) = pick.model.as_deref() else {
+            let Some(actual) = slot.model.as_deref() else {
                 return false;
             };
             actual.eq_ignore_ascii_case(wanted)
                 || intelligence_catalog::normalize_model_id(actual)
                     == intelligence_catalog::normalize_model_id(wanted)
         };
-        let matches_effort = |pick: &SmartPick| -> bool {
+        let matches_effort = |slot: &AuthorizedSlot<'_>| -> bool {
             let Some(wanted) = ext.selected_effort.as_deref() else {
                 return true;
             };
-            pick.effort
+            slot.effort
                 .as_deref()
                 .is_some_and(|e| e.eq_ignore_ascii_case(wanted))
         };
+
         // 1. 精确命中 (线路 + 模型 + effort)
-        if let Some(pos) = scored
+        if let Some(slot) = authorized_slots
             .iter()
-            .position(|(p, _)| matches_cand(p) && matches_model(p) && matches_effort(p))
+            .find(|s| matches_cand(s) && matches_model(s) && matches_effort(s))
         {
-            return Some(pos);
+            return Some(slot);
         }
-        // 2. 命中 (线路 + 模型)，若 AI 给的 effort 不在该模型支持列表里则取该模型最优 effort
+        // 2. 命中 (线路 + 模型)，若 AI 漏填或给的 effort 不在该模型支持列表里，
+        //    按确定性优先级选 effort（demand.effort_hint → medium → 首个支持档位），不走本地打分
         if wants_model {
-            if let Some(pos) = scored
+            let model_slots: Vec<&AuthorizedSlot<'_>> = authorized_slots
                 .iter()
-                .position(|(p, _)| matches_cand(p) && matches_model(p))
-            {
-                return Some(pos);
+                .filter(|s| matches_cand(s) && matches_model(s))
+                .collect();
+            if !model_slots.is_empty() {
+                if let Some(hint) = demand.effort_hint.as_deref() {
+                    if let Some(slot) = model_slots
+                        .iter()
+                        .copied()
+                        .find(|s| s.effort.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(hint)))
+                    {
+                        return Some(slot);
+                    }
+                }
+                if let Some(slot) = model_slots
+                    .iter()
+                    .copied()
+                    .find(|s| s.effort.as_deref().is_some_and(|e| e.eq_ignore_ascii_case("medium")))
+                {
+                    return Some(slot);
+                }
+                return model_slots.first().copied();
             }
         }
-        // 3. 仅指定线路（未指定模型）时取该线路下最优组合
+        // 3. 仅指定线路（未指定模型）时，选该线路上最贴合任务需求分的前沿槽位
         if wants_cand && !wants_model {
-            if let Some(pos) = scored.iter().position(|(p, _)| matches_cand(p)) {
-                return Some(pos);
-            }
+            let mut cand_slots: Vec<&AuthorizedSlot<'_>> = authorized_slots
+                .iter()
+                .filter(|s| matches_cand(s))
+                .collect();
+            cand_slots.sort_by(|a, b| {
+                let a_meets = a.eff_score >= demand.required_score;
+                let b_meets = b.eff_score >= demand.required_score;
+                b_meets.cmp(&a_meets).then_with(|| {
+                    (a.eff_score - demand.required_score)
+                        .abs()
+                        .partial_cmp(&(b.eff_score - demand.required_score).abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            });
+            return cand_slots.first().copied();
         }
         None
     });
 
-    if chosen_pos.is_none() {
+    let (chosen, alternatives) = if let Some(slot) = aux_matched_slot {
+        // Aux 直选命中合法池：直接落地，完全跳过本地效用打分，也不生成本地公式 Top4 混淆视角
+        ai_direct_picked = true;
+        (Some(slot_to_pick(slot, 0.0)), Vec::new())
+    } else {
         if let Some(ext) = aux_proposed_pick {
             let skipped_hit = ext.selected_provider_id.as_deref().and_then(|pid| {
                 skipped
@@ -2436,26 +2613,139 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                     s.provider_id, s.reason
                 ),
                 None => format!(
-                    "AI 直选的组合（providerId={}, model={}）不在当前可用候选/模型范围内，回退到本地打分选线",
+                    "AI 直选的组合（providerId={}, model={}）不在当前可用前沿候选/模型范围内，回退到本地打分选线",
                     ext.selected_provider_id.as_deref().unwrap_or("-"),
                     ext.selected_model.as_deref().unwrap_or("-")
                 ),
             });
         }
-    }
 
-    let (chosen, alternatives) = if let Some(pos) = chosen_pos {
-        ai_direct_picked = true;
-        let pick = scored[pos].0.clone();
-        let alts: Vec<SmartPick> = scored
-            .into_iter()
-            .enumerate()
-            .filter(|(i, _)| *i != pos)
-            .take(4)
-            .map(|(_, (p, _))| p)
-            .collect();
-        (Some(pick), alts)
-    } else {
+        // =====================================================================
+        // Layer 2B: 本地规则效用打分引擎（仅本地模式 / 继承 / Jev / Aux 失败或被拒兜底执行）
+        // =====================================================================
+        let any_healthy_subscription = eligible
+            .iter()
+            .any(|(_, h)| h.is_subscription && h.measured && h.pressure < 0.60);
+        let pool_avg_pressure = if eligible.is_empty() {
+            0.0
+        } else {
+            eligible.iter().map(|(_, h)| h.pressure).sum::<f64>() / (eligible.len() as f64)
+        };
+
+        let (waste_weight, base_quota_weight, sub_bonus) = preference_weights(req.preference);
+        let quota_weight = if req.prefer_max_quota {
+            base_quota_weight
+        } else {
+            base_quota_weight * 0.35
+        };
+
+        let mut scored: Vec<(SmartPick, i64)> = Vec::with_capacity(authorized_slots.len());
+        for slot in &authorized_slots {
+            let c = slot.candidate;
+            let model_str = slot.model.as_deref().unwrap_or("");
+            let sc_effort = scoring_effort(&c.cli, model_str, slot.effort.as_deref());
+
+            // 能力软/硬惩罚（vision 与上下文窗口）
+            let mut capability_penalty = 0.0;
+            if demand.needs_vision
+                && intelligence_catalog::supports_capability(model_str, "vision") == Some(false)
+            {
+                capability_penalty += 40.0;
+            }
+            if let Some(ctx_win) = slot.resolved.profile.context_window {
+                if demand.min_context_tokens > ctx_win {
+                    capability_penalty += 35.0;
+                }
+            }
+
+            let rel_cost = slot.resolved.profile.relative_cost.unwrap_or(1.5);
+            let total_cost_factor =
+                (slot.cost_mult * (0.65 + rel_cost.ln_1p() * 0.45)).clamp(0.4, 6.0);
+
+            // 1) 智能匹配分
+            let mut utility = 100.0 - capability_penalty;
+            if slot.eff_score < demand.required_score {
+                let deficit = demand.required_score - slot.eff_score;
+                utility -= deficit * 2.2;
+                if slot.eff_score < demand.floor_score {
+                    utility -= 24.0 + (demand.floor_score - slot.eff_score) * 3.0;
+                }
+            } else {
+                // 高于需求 6 分以上的通用过配部分，随额度紧张程度、模型成本与强度倍率扣分
+                let overshoot = (slot.general_score - demand.required_score - 6.0).max(0.0);
+                let pressure_amp = 1.0 + pool_avg_pressure * 0.9 + slot.health.pressure * 0.8;
+                utility -= overshoot
+                    * waste_weight
+                    * pressure_amp
+                    * (0.5 + total_cost_factor * 0.4)
+                    * waste_cost_share(rel_cost);
+            }
+
+            // 显式强度提示微调（agy 的提示对应型号名里的那一档）
+            if let Some(hint) = demand.effort_hint.as_deref() {
+                if sc_effort == Some(hint) {
+                    utility += 3.0;
+                }
+            }
+
+            // 2) 额度健康度分：高压线路 + 高强度倍率产生最大惩罚，自然引导“先降强度再换线路再降模型”
+            utility -= slot.health.pressure * quota_weight * (0.55 + slot.cost_mult * 0.45);
+            // 按量/无读数线路在有健康订阅线路时轻微让位，避免订阅额度闲置
+            if !slot.health.is_subscription && !slot.health.measured && any_healthy_subscription {
+                utility -= sub_bonus;
+            }
+            // 快过期订阅窗口鼓励消耗
+            if slot.health.use_it_or_lose_it_bonus > 0.0 && slot.eff_score >= demand.floor_score {
+                utility += slot.health.use_it_or_lose_it_bonus;
+            }
+            // 成本微偏置（省额度模式下更明显）
+            if req.preference == SmartPreference::QuotaSaver {
+                utility -= total_cost_factor * 2.2;
+            } else if req.preference == SmartPreference::Balanced {
+                utility -= total_cost_factor * 0.8;
+            }
+
+            // 3) 粘性防抖、线路动态异常软降权 & 跨 CLI 切换成本
+            let is_sticky_provider = req.sticky
+                && req.sticky_provider_id.as_deref() == Some(c.provider_id.as_str())
+                && req
+                    .sticky_cli
+                    .as_deref()
+                    .is_none_or(|sc| sc == c.cli.as_str());
+            if is_sticky_provider
+                && slot.health.pressure < 0.72
+                && slot.rhealth.state != "cooling_down"
+            {
+                utility += req.sticky_hysteresis;
+            }
+            if slot.rhealth.penalty > 0.0 {
+                utility -= slot.rhealth.penalty;
+            } else if slot.rhealth.recovered_by_refresh {
+                utility += 1.0;
+            }
+            if c.cli != req.home_cli {
+                utility -= req.cross_cli_penalty;
+            }
+
+            // 4) 同档位旧代让位（双保险：auto_model 已在候选层淘汰旧代，此处保底非 auto_model 场景）
+            if slot.superseded {
+                utility -= SUPERSEDED_TIER_PENALTY;
+            }
+
+            // 5) 用户原始优先级微弱平局打破
+            utility -= (c.priority.clamp(0, 100) as f64) * 0.05;
+
+            scored.push((slot_to_pick(slot, utility), c.priority));
+        }
+
+        scored.sort_by(|(a, pa), (b, pb)| {
+            b.utility
+                .partial_cmp(&a.utility)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| pa.cmp(pb))
+                .then_with(|| a.candidate_index.cmp(&b.candidate_index))
+        });
+
         let pick = scored.first().map(|(p, _)| p.clone());
         let alts: Vec<SmartPick> = scored.into_iter().skip(1).take(4).map(|(p, _)| p).collect();
         (pick, alts)
@@ -4122,5 +4412,162 @@ mod tests {
             Some(1)
         );
         assert_eq!(trace["response"]["skipped"][0]["providerId"], "p-blocked");
+    }
+
+    #[test]
+    fn aux_candidate_specs_only_expose_frontier_models_and_fall_back_when_blocked() {
+        let mut relay = mk_candidate(
+            0,
+            "claude",
+            "relay-claude",
+            "claude-opus-5[1m]",
+            Some(20.0),
+            None,
+        );
+        relay.auto_model = true;
+        relay.model_options = vec![
+            "claude-opus-5[1m]",
+            "claude-opus-5-5",
+            "claude-opus-5",
+            "claude-opus-4-8[1m]",
+            "claude-opus-4-8",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5",
+            "claude-sonnet-4-6[1m]",
+            "claude-sonnet-4-6",
+            "claude-fable-5-2",
+            "claude-fable-5-1",
+            "claude-fable-5",
+            "claude-haiku-5-5",
+            "claude-haiku-4-5",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let specs = build_aux_candidate_specs(&[relay.clone()], 1_700_000_000_000.0, 300_000.0, true);
+        assert_eq!(specs.len(), 1);
+        let exposed: Vec<&str> = specs[0].models.iter().map(|m| m.model.as_str()).collect();
+        assert_eq!(
+            exposed,
+            vec![
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+                "claude-fable-5-2",
+                "claude-haiku-5-5"
+            ],
+            "only frontier generation per tier should reach Aux: {exposed:?}"
+        );
+
+        // 若 Aux 仍误报已淘汰的 claude-opus-5[1m]，硬护栏候选池不包含它，应拒绝直选并改落前沿模型
+        let stale_verdict = parse_aux_eval_response(
+            r#"{"tier":"complex","domain":"coding","complexity":75,"confidence":0.9,"selectedCandidateIndex":0,"selectedProviderId":"relay-claude","selectedCli":"claude","selectedModel":"claude-opus-5[1m]","selectedEffort":"medium","reason":"旧代测试"}"#,
+            Some(120.0),
+        )
+        .unwrap();
+        let mut req = base_req("重构前端路由状态机", vec![relay.clone()]);
+        req.task.external_verdict = Some(stale_verdict);
+        let res = select_best(&req);
+        assert!(!res.ai_direct_picked);
+        assert!(res.ai_direct_rejected_reason.is_some());
+        let chosen_model = res.chosen.as_ref().and_then(|p| p.model.as_deref()).unwrap();
+        assert!(
+            ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-haiku-5-5"]
+                .contains(&chosen_model),
+            "fallback pick must also be a frontier model, got {chosen_model}"
+        );
+
+        // 当 claude-opus-5-5 被硬阻断时，claude-opus-5[1m] / claude-opus-5 自动补位为该档兜底
+        let mut blocked_relay = relay;
+        blocked_relay.blocked_models = vec!["claude-opus-5-5".to_string()];
+        let fallback_specs =
+            build_aux_candidate_specs(&[blocked_relay], 1_700_000_000_000.0, 300_000.0, true);
+        let fallback_exposed: Vec<&str> = fallback_specs[0]
+            .models
+            .iter()
+            .map(|m| m.model.as_str())
+            .collect();
+        assert!(!fallback_exposed.contains(&"claude-opus-5-5"));
+        assert!(
+            fallback_exposed.contains(&"claude-opus-5[1m]")
+                || fallback_exposed.contains(&"claude-opus-5")
+        );
+        assert!(fallback_exposed.contains(&"claude-sonnet-5-5"));
+        assert!(fallback_exposed.contains(&"claude-haiku-5-5"));
+    }
+
+    #[test]
+    fn aux_engine_is_decoupled_from_local_keywords_and_local_utility_scoring() {
+        // 1. Aux 成功时完全跳过本地词表检测，不被本地 retry_phrases 暗改 tier/effortHint
+        let aux_simple = parse_aux_eval_response(
+            r#"{"tier":"simple","domain":"quick","complexity":25,"confidence":0.91,"effortHint":"low","escalatedByRetry":false,"selectedCandidateIndex":0,"selectedProviderId":"p-cn","selectedCli":"claude","selectedModel":"deepseek-flash","selectedEffort":null,"reason":"简单问答按规则走国产模型"}"#,
+            Some(180.0),
+        )
+        .unwrap();
+        let demand = evaluate_task(&TaskEvalInput {
+            text: "刚才不对，帮我翻译一下这句话".to_string(),
+            turn_count: 2,
+            previous_failed: false,
+            external_verdict: Some(aux_simple.clone()),
+            ..Default::default()
+        });
+        assert_eq!(demand.source, "aux");
+        assert_eq!(demand.tier, TaskTier::Simple);
+        assert_eq!(demand.effort_hint.as_deref(), Some("low"));
+        assert!(!demand.escalated_by_retry);
+        assert!(
+            demand.detected_languages.is_empty(),
+            "Aux branch must not run local language/keyword detection"
+        );
+
+        // 2. Aux 直选命中合法池时，不运行本地效用公式（不生成本地 alternatives，不造假 utility 分）
+        let c_cn = mk_candidate(0, "claude", "p-cn", "deepseek-flash", Some(10.0), None);
+        let c_opus = mk_candidate(1, "claude", "p-opus", "claude-opus-5-5", Some(10.0), None);
+        let mut req = base_req("翻译 Hello", vec![c_cn, c_opus]);
+        req.task.external_verdict = Some(aux_simple);
+        let res = select_best(&req);
+        assert!(res.ai_direct_picked);
+        assert!(
+            res.alternatives.is_empty(),
+            "ai_direct pick must not attach local-formula alternatives"
+        );
+        assert_eq!(res.chosen.as_ref().unwrap().provider_id, "p-cn");
+        assert_eq!(res.chosen.as_ref().unwrap().utility, 0.0);
+
+        // 3. 配了 custom_rules 的首轮短消息（你好/继续）以及带 tier_nudge 的消息都必须走 Aux
+        assert_eq!(
+            aux_gate(
+                &TaskEvalInput {
+                    text: "你好".to_string(),
+                    custom_rules: Some("最简单任务优先用国产模型".to_string()),
+                    ..Default::default()
+                },
+                None
+            ),
+            AuxGate::Eval
+        );
+        assert_eq!(
+            aux_gate(
+                &TaskEvalInput {
+                    text: "继续".to_string(),
+                    tier_nudge: Some(TierNudge::Up),
+                    ..Default::default()
+                },
+                Some(TaskTier::Standard)
+            ),
+            AuxGate::Eval
+        );
+
+        // 4. tier_nudge 注入 Aux prompt 且强制破 24h 锁
+        let (sys, usr) = build_aux_eval_prompt(&TaskEvalInput {
+            text: "改个按钮样式".to_string(),
+            tier_nudge: Some(TierNudge::Up),
+            ..Default::default()
+        });
+        assert!(sys.contains("升一档"));
+        assert!(usr.contains("tierNudge=up"));
+        assert!(should_break_cache_lock("改个按钮样式", 1, Some(TierNudge::Up), false));
+        assert!(should_break_cache_lock("改个按钮样式", 1, None, true));
+        assert!(!should_break_cache_lock("改个按钮样式", 1, None, false));
     }
 }

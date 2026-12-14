@@ -729,13 +729,46 @@ impl Provider {
         if keys(&env).next().is_none() {
             return Err("provider_credential_unavailable".into());
         }
-        let models: Vec<_> = MODEL_KEYS
+        let mut models: Vec<_> = MODEL_KEYS
             .iter()
             .filter_map(|key| env[*key].as_str())
             .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned)
             .collect();
         let default_model = models.first().cloned();
+        // 同时把 settingsConfig.modelCatalog 与 relayModelCatalog 中的合法模型纳入校验，
+        // 避免远程共享/中转线路显式指定 claude-opus-5-5 等目录内模型时被误退回默认模型。
+        if let Some(catalog_models) = config["modelCatalog"]["models"].as_array() {
+            for item in catalog_models {
+                if let Some(v) = item
+                    .as_str()
+                    .or_else(|| item["model"].as_str())
+                    .or_else(|| item["id"].as_str())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    let owned = v.to_owned();
+                    if !models.contains(&owned) {
+                        models.push(owned);
+                    }
+                }
+            }
+        }
+        if let Some(relay_models) = provider["relayModelCatalog"]["models"].as_array() {
+            for item in relay_models {
+                if let Some(v) = item
+                    .as_str()
+                    .or_else(|| item["model"].as_str())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    let owned = v.to_owned();
+                    if !models.contains(&owned) {
+                        models.push(owned);
+                    }
+                }
+            }
+        }
         if env["ANTHROPIC_MODEL"].as_str().is_none_or(str::is_empty) {
             if let Some(default_model) = default_model.as_ref() {
                 env["ANTHROPIC_MODEL"] = json!(default_model);
@@ -1984,28 +2017,71 @@ pub(super) fn selection(record: &V) -> Result<Option<Value>, String> {
     Ok(Some(normalized))
 }
 
-fn collect_provider_models(provider: &Provider) -> Vec<String> {
-    let mut models = Vec::new();
-    for key in MODEL_KEYS {
-        if let Some(v) = provider.env[key]
+fn push_unique_model(models: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && !models.iter().any(|existing| existing == trimmed) {
+        models.push(trimmed.to_string());
+    }
+}
+
+fn push_catalog_models(models: &mut Vec<String>, items: Option<&Vec<Value>>) {
+    let Some(items) = items else {
+        return;
+    };
+    for item in items {
+        if let Some(v) = item
             .as_str()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
+            .or_else(|| item["model"].as_str())
+            .or_else(|| item["id"].as_str())
         {
-            let owned = v.to_string();
-            if !models.contains(&owned) {
-                models.push(owned);
+            push_unique_model(models, v);
+        }
+    }
+}
+
+fn read_official_claude_models(data_root: &Path) -> Vec<String> {
+    let cache_path = data_root.join(multicc_core::claude_models::CACHE_FILE_NAME);
+    if let Ok(raw) = std::fs::read_to_string(&cache_path) {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+            let mut from_cache = Vec::new();
+            push_catalog_models(&mut from_cache, parsed["models"].as_array());
+            if !from_cache.is_empty() {
+                return from_cache;
             }
         }
     }
-    if let Some(opts) = provider.provider["modelOptions"].as_array() {
-        for item in opts {
-            if let Some(v) = item.as_str().map(str::trim).filter(|v| !v.is_empty()) {
-                let owned = v.to_string();
-                if !models.contains(&owned) {
-                    models.push(owned);
-                }
-            }
+    multicc_core::claude_models::fallback_models()
+        .into_iter()
+        .map(|m| m.model)
+        .collect()
+}
+
+fn collect_provider_models(provider: &Provider) -> Vec<String> {
+    let mut models = Vec::new();
+    for key in MODEL_KEYS {
+        if let Some(v) = provider.env[key].as_str() {
+            push_unique_model(&mut models, v);
+        }
+    }
+    push_catalog_models(&mut models, provider.provider["modelOptions"].as_array());
+    // 原始 providers.json 记录不含 API 层的 modelOptions，完整模型表在
+    // settingsConfig.modelCatalog.models 与 relayModelCatalog.models 中。
+    push_catalog_models(
+        &mut models,
+        provider.provider["settingsConfig"]["modelCatalog"]["models"].as_array(),
+    );
+    push_catalog_models(
+        &mut models,
+        provider.provider["relayModelCatalog"]["models"].as_array(),
+    );
+    // 官方 Claude 账号 env 为空，从本机 claude-models 缓存 / 内置表补齐前沿可选模型。
+    let is_official_claude = provider.protocol == "claude"
+        && (provider.claude_official_token.is_some()
+            || provider.provider["builtinOfficial"] == true
+            || provider.provider["isOfficial"] == true);
+    if models.is_empty() && is_official_claude {
+        for m in read_official_claude_models(&provider.data_root) {
+            push_unique_model(&mut models, &m);
         }
     }
     models
@@ -2067,12 +2143,18 @@ async fn prepare_smart_verdict(
     }
     let (context_tokens, turn_count) = session_eval_meta(record);
     let session_tier = last_route_tier(record);
+    let tier_nudge = multicc_core::smart_routing::TierNudge::parse(record["smartTierNudge"].as_str());
+    let custom_rules = routing["customRules"]
+        .as_str()
+        .and_then(multicc_core::smart_routing::clean_custom_rules);
     // 门控：免评估 / 继承上次档位 / 送 Aux。判定单元是「会话状态 × 当前消息」，
-    // 所以 turn 与 contextTokens 必须在这里就填实（旧实现只看消息文本）。
+    // 同时透传 tier_nudge（升/降档必重评）与 custom_rules（首轮有规则不被寒暄词表截断）。
     let gate_probe = multicc_core::smart_routing::TaskEvalInput {
         text: prompt_text.to_string(),
         context_tokens,
         turn_count,
+        tier_nudge,
+        custom_rules: custom_rules.clone(),
         ..Default::default()
     };
     match multicc_core::smart_routing::aux_gate(&gate_probe, session_tier) {
@@ -2083,12 +2165,12 @@ async fn prepare_smart_verdict(
         multicc_core::smart_routing::AuxGate::Eval => {}
     }
 
-    // 若在 24h 缓存保护窗口内且未触发显式高强度/纠错升级，跳过 Aux 调用保护缓存与延迟
+    // 若在 24h 缓存保护窗口内且未触发升/降档、线路冷却或显式高强度/纠错升级，跳过 Aux 调用保护缓存与延迟
     let reeval_interval = routing["reevalIntervalMs"]
         .as_f64()
         .filter(|n| n.is_finite() && *n >= 0.0)
         .unwrap_or(multicc_core::auto_provider_config::DEFAULT_SMART_REEVAL_INTERVAL_MS as f64);
-    if reeval_interval > 0.0 {
+    if reeval_interval > 0.0 && tier_nudge.is_none() {
         if let Some(ts) = record["autoProviderLastRoute"]["lastActiveAt"]
             .as_f64()
             .or_else(|| record["autoProviderLastRoute"]["decidedAt"].as_f64())
@@ -2111,18 +2193,12 @@ async fn prepare_smart_verdict(
                     )
                     .state
                         == "cooling_down";
-                let quick_check = multicc_core::smart_routing::evaluate_task(
-                    &multicc_core::smart_routing::TaskEvalInput {
-                        text: prompt_text.to_string(),
-                        context_tokens,
-                        turn_count: turn_count.max(1),
-                        ..Default::default()
-                    },
-                );
-                let escalate = lock_cooling
-                    || quick_check.escalated_by_retry
-                    || quick_check.effort_hint.as_deref() == Some("high");
-                if !escalate {
+                if !multicc_core::smart_routing::should_break_cache_lock(
+                    prompt_text,
+                    turn_count.max(1),
+                    tier_nudge,
+                    lock_cooling,
+                ) {
                     return None;
                 }
             }
@@ -2266,9 +2342,8 @@ async fn prepare_smart_verdict(
         route_health_notes: health_notes,
         candidate_catalog,
         preference: Some(preference),
-        custom_rules: routing["customRules"]
-            .as_str()
-            .and_then(multicc_core::smart_routing::clean_custom_rules),
+        custom_rules,
+        tier_nudge,
         ..Default::default()
     };
     crate::app::smart_eval::evaluate_for_smart(
@@ -2412,124 +2487,119 @@ fn choose(
                 if let Some(ts) = last_active {
                     let idle = now - ts;
                     if idle >= -600_000.0 && idle < reeval_interval {
-                        let demand = multicc_core::smart_routing::evaluate_task(
-                            &multicc_core::smart_routing::TaskEvalInput {
-                                text: prompt_text.to_string(),
-                                context_tokens,
-                                turn_count: turn_count.max(1),
-                                ..Default::default()
-                            },
+                        let locked_model = record["autoProviderLastRoute"]["model"].as_str();
+                        let lock_cooling = multicc_core::route_health::evaluate_route(
+                            Some(root),
+                            "claude",
+                            last_id,
+                            locked_model,
+                            now,
+                        )
+                        .state
+                            == "cooling_down";
+                        let break_lock = multicc_core::smart_routing::should_break_cache_lock(
+                            prompt_text,
+                            turn_count.max(1),
+                            tier_nudge,
+                            lock_cooling,
                         );
-                        let escalate = demand.escalated_by_retry
-                            || demand.effort_hint.as_deref() == Some("high");
-                        if !escalate {
-                            let locked_model = record["autoProviderLastRoute"]["model"].as_str();
-                            let lock_healthy = multicc_core::route_health::evaluate_route(
-                                Some(root),
-                                "claude",
-                                last_id,
-                                locked_model,
-                                now,
-                            )
-                            .state
-                                != "cooling_down";
-                            if lock_healthy {
-                                if let Some(pos) = candidates.iter().position(|c| {
-                                    c["providerId"].as_str() == Some(last_id)
-                                        && c["limitState"] != "exhausted"
-                                        && c["usedPercent"].as_f64().is_none_or(|u| {
-                                            u < auto_provider_policy::NEAR_LIMIT_PERCENT
-                                        })
-                                }) {
-                                    let mut reused = providers
-                                        .into_iter()
-                                        .nth(pos)
-                                        .ok_or_else(|| "provider_selection_failed".to_string())?;
-                                    if let Some(reused) = reused.as_mut() {
-                                        if let Some(m) =
-                                            record["autoProviderLastRoute"]["model"].as_str()
-                                        {
-                                            if !m.is_empty() {
-                                                reused.model = Some(m.to_string());
-                                            }
+                        if !break_lock {
+                            if let Some(pos) = candidates.iter().position(|c| {
+                                c["providerId"].as_str() == Some(last_id)
+                                    && c["limitState"] != "exhausted"
+                                    && c["usedPercent"]
+                                        .as_f64()
+                                        .is_none_or(|u| u < auto_provider_policy::NEAR_LIMIT_PERCENT)
+                            }) {
+                                let mut reused = providers
+                                    .into_iter()
+                                    .nth(pos)
+                                    .ok_or_else(|| "provider_selection_failed".to_string())?;
+                                if let Some(reused) = reused.as_mut() {
+                                    if let Some(m) =
+                                        record["autoProviderLastRoute"]["model"].as_str()
+                                    {
+                                        if !m.is_empty() {
+                                            reused.model = Some(m.to_string());
                                         }
-                                        let cached_model = reused.model.clone();
-                                        let cached_name = reused.name.clone();
-                                        let cached_id = reused.id.clone();
-                                        let cached_trace = json!({
-                                            "version": 1,
-                                            "request": {
-                                                "homeCli": "claude",
-                                                "preference": selection["routing"]["preference"].as_str().unwrap_or("balanced"),
-                                                "sticky": selection["sticky"] == true,
-                                                "stickyProviderId": last_id,
-                                                "lockedModel": cached_model,
-                                                "reevalIntervalMs": reeval_interval,
-                                                "idleMs": idle.max(0.0).round(),
-                                                "promptText": multicc_core::smart_routing::clip_trace_text(prompt_text, 2400),
-                                                "candidateCount": candidates.len(),
-                                            },
-                                            "evaluator": {
-                                                "ok": true,
-                                                "evaluator": "cache",
-                                                "model": Value::Null,
-                                                "cacheHit": true,
-                                            },
-                                            "response": {
-                                                "decisionMode": "cache_locked",
-                                                "aiDirectPicked": false,
-                                                "demand": {
-                                                    "tier": demand.tier.as_str(),
-                                                    "tierLabel": demand.tier.zh_label(),
-                                                    "domain": demand.domain,
-                                                    "complexity": demand.complexity,
-                                                    "requiredScore": demand.required_score,
-                                                    "confidence": demand.confidence,
-                                                    "source": "cache",
-                                                    "reason": "缓存保护期内直接复用上次线路以保留 Prompt Cache",
-                                                    "effortHint": demand.effort_hint,
-                                                    "escalatedByRetry": demand.escalated_by_retry,
-                                                },
-                                                "chosen": {
-                                                    "candidateIndex": pos,
-                                                    "cli": "claude",
-                                                    "providerId": cached_id,
-                                                    "providerName": cached_name,
-                                                    "model": cached_model,
-                                                    "reason": "缓存保护期内直接复用上次线路",
-                                                },
-                                                "alternatives": [],
-                                                "skipped": [],
-                                                "healthNotes": [],
-                                                "reasonSummary": format!(
-                                                    "缓存锁复用 · 距上次活跃 {:.0}s（保护窗 {:.0}s）→ {}",
-                                                    idle.max(0.0) / 1000.0,
-                                                    reeval_interval / 1000.0,
-                                                    cached_name
-                                                ),
-                                            },
-                                        });
-                                        reused.smart_route = Some(SmartRouteMeta {
-                                            tier: None,
-                                            preferred_tier: None,
-                                            routing: json!({
-                                                "source": "smart_cached",
-                                                "evaluatorSource": "cache",
-                                                "evaluatorModel": null,
-                                                "tier": null,
-                                                "tierLabel": null,
-                                                "evalReason": null,
-                                                "fallbackReason": null,
-                                                "reasonCode": null,
-                                                "prevProviderName": null,
-                                                "latencyMs": null,
-                                                "cacheLocked": true,
-                                                "trace": cached_trace,
-                                            }),
-                                        });
                                     }
-                                    return Ok(reused);
+                                    let cached_model = reused.model.clone();
+                                    let cached_name = reused.name.clone();
+                                    let cached_id = reused.id.clone();
+                                    let locked_tier = last_route_tier(record);
+                                    let cached_trace = json!({
+                                        "version": 1,
+                                        "request": {
+                                            "homeCli": "claude",
+                                            "preference": selection["routing"]["preference"].as_str().unwrap_or("balanced"),
+                                            "sticky": selection["sticky"] == true,
+                                            "stickyProviderId": last_id,
+                                            "lockedModel": cached_model,
+                                            "reevalIntervalMs": reeval_interval,
+                                            "idleMs": idle.max(0.0).round(),
+                                            "promptText": multicc_core::smart_routing::clip_trace_text(prompt_text, 2400),
+                                            "candidateCount": candidates.len(),
+                                        },
+                                        "evaluator": {
+                                            "ok": true,
+                                            "evaluator": "cache",
+                                            "model": Value::Null,
+                                            "cacheHit": true,
+                                        },
+                                        "response": {
+                                            "decisionMode": "cache_locked",
+                                            "aiDirectPicked": false,
+                                            "demand": {
+                                                "tier": locked_tier.map(|t| t.as_str()),
+                                                "tierLabel": locked_tier.map(|t| t.zh_label()),
+                                                "domain": Value::Null,
+                                                "complexity": Value::Null,
+                                                "requiredScore": locked_tier.map(|t| t.required_score()),
+                                                "confidence": Value::Null,
+                                                "source": "cache",
+                                                "reason": "缓存保护期内直接复用上次线路以保留 Prompt Cache",
+                                                "effortHint": Value::Null,
+                                                "escalatedByRetry": false,
+                                            },
+                                            "chosen": {
+                                                "candidateIndex": pos,
+                                                "cli": "claude",
+                                                "providerId": cached_id,
+                                                "providerName": cached_name,
+                                                "model": cached_model,
+                                                "reason": "缓存保护期内直接复用上次线路",
+                                            },
+                                            "alternatives": [],
+                                            "skipped": [],
+                                            "healthNotes": [],
+                                            "reasonSummary": format!(
+                                                "缓存锁复用 · 距上次活跃 {:.0}s（保护窗 {:.0}s）→ {}",
+                                                idle.max(0.0) / 1000.0,
+                                                reeval_interval / 1000.0,
+                                                cached_name
+                                            ),
+                                        },
+                                    });
+                                    reused.smart_route = Some(SmartRouteMeta {
+                                        tier: None,
+                                        preferred_tier: None,
+                                        routing: json!({
+                                            "source": "smart_cached",
+                                            "evaluatorSource": "cache",
+                                            "evaluatorModel": null,
+                                            "tier": null,
+                                            "tierLabel": null,
+                                            "evalReason": null,
+                                            "fallbackReason": null,
+                                            "reasonCode": null,
+                                            "prevProviderName": null,
+                                            "latencyMs": null,
+                                            "cacheLocked": true,
+                                            "trace": cached_trace,
+                                        }),
+                                    });
                                 }
+                                return Ok(reused);
                             }
                         }
                     }
@@ -4467,5 +4537,55 @@ mod tests {
         assert_eq!(calls[2].3["model"], "claude-opus-4-6");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_provider_models_reads_relay_and_settings_model_catalogs() {
+        let raw = json!({
+            "id": "relay-claude-1",
+            "appType": "claude",
+            "apiFormat": "anthropic",
+            "name": "Claude 借道共享",
+            "settingsConfig": {
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://relay.example.com/v1",
+                    "ANTHROPIC_API_KEY": "sk-test",
+                    "ANTHROPIC_MODEL": "claude-opus-5[1m]"
+                },
+                "modelCatalog": {
+                    "models": [
+                        {"model": "claude-opus-5[1m]"},
+                        {"model": "claude-opus-5-5"},
+                        {"model": "claude-sonnet-5-5"},
+                        {"model": "claude-haiku-5-5"}
+                    ]
+                }
+            },
+            "relayModelCatalog": {
+                "version": 1,
+                "preferredModel": "claude-opus-5[1m]",
+                "models": [
+                    "claude-opus-5[1m]",
+                    "claude-opus-5-5",
+                    "claude-sonnet-5-5",
+                    "claude-fable-5-2",
+                    "claude-haiku-5-5"
+                ]
+            }
+        });
+        let provider = Provider::configured(
+            raw,
+            "relay-claude-1".to_string(),
+            Some("claude-opus-5-5".to_string()),
+            Path::new("/tmp"),
+        )
+        .expect("configured relay provider");
+        // 显式指定目录内的 claude-opus-5-5 不应被静默打回成 ANTHROPIC_MODEL (claude-opus-5[1m])
+        assert_eq!(provider.model.as_deref(), Some("claude-opus-5-5"));
+        let collected = collect_provider_models(&provider);
+        assert!(collected.contains(&"claude-opus-5-5".to_string()));
+        assert!(collected.contains(&"claude-sonnet-5-5".to_string()));
+        assert!(collected.contains(&"claude-fable-5-2".to_string()));
+        assert!(collected.contains(&"claude-haiku-5-5".to_string()));
     }
 }
