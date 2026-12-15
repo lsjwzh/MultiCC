@@ -37,10 +37,10 @@
 #     rebuilds. MULTICC_AGENT_SIGN_IDENTITY=- forces ad-hoc.
 #   - rebuild ONLY when the Swift source changes (tracked by a stamp), and
 #     re-sign without rebuilding when only the chosen identity changed.
-#   - never fall back to ad-hoc on its own when the installed Agent carries a
-#     real signature: the identity may only be unusable for now (a clock that
-#     starts at 1970 after boot makes the certificate "not yet valid"). Exit 75
-#     and keep the installed Agent; MULTICC_AGENT_SIGN_IDENTITY=- overrides.
+#   - keep using the installed real signing identity, even if another identity
+#     is now preferred. If it is unavailable (e.g. a wrong system clock), exit
+#     75 and keep the Agent instead of silently invalidating its grants.
+#     MULTICC_AGENT_SIGN_IDENTITY explicitly overrides this protection.
 #
 # Every install writes ~/.multicc/agent/install.json (build, source hash, and
 # which MultiCC copy installed it). Several copies on one Mac share this Agent;
@@ -122,6 +122,14 @@ BIN="$APP/Contents/MacOS/MultiCCAgent"
 signing_identity() {
   if [ -n "${MULTICC_AGENT_SIGN_IDENTITY:-}" ]; then echo "$MULTICC_AGENT_SIGN_IDENTITY"; return; fi
   ids="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  if [ -n "$INSTALLED_SIGNER" ] && [ "$INSTALLED_SIGNER" != - ]; then
+    if printf '%s\n' "$ids" | awk -v signer="$INSTALLED_SIGNER" '$2 == signer || index($0, "\"" signer "\"") { found = 1 } END { exit !found }'; then
+      echo "$INSTALLED_SIGNER"
+      return
+    fi
+    echo "multicc-agent: installed signing identity $INSTALLED_SIGNER is not usable right now; keeping the installed Agent and its grants. Set MULTICC_AGENT_SIGN_IDENTITY explicitly to change it." >&2
+    return 75
+  fi
   for kind in "Developer ID Application" "Apple Development"; do
     hash="$(printf '%s\n' "$ids" | awk -v k="\"$kind:" 'index($0, k) { print $2; exit }')"
     [ -n "$hash" ] && { echo "$hash"; return; }
@@ -137,12 +145,8 @@ SUM="$(cat "$SRC" "$HERE/macos-agent/LidBrightnessBridge.h" "$HERE/macos-agent/L
 case "$SUM" in *[!0-9a-f]*) die "invalid Agent source hash" ;; esac
 STAMP="$APP/Contents/Resources/source.sha256"
 SIGNER_STAMP="$APP/Contents/Resources/signer"
-SIGNER="$(signing_identity)"
 INSTALLED_SIGNER="$(cat "$SIGNER_STAMP" 2>/dev/null || true)"
-if [ "$SIGNER" = - ] && [ -z "${MULTICC_AGENT_SIGN_IDENTITY:-}" ] && [ -n "$INSTALLED_SIGNER" ] && [ "$INSTALLED_SIGNER" != - ]; then
-  echo "multicc-agent: signing identity $INSTALLED_SIGNER is not usable right now (system clock or keychain); keeping the installed Agent and its grants. Set MULTICC_AGENT_SIGN_IDENTITY=- to re-sign ad-hoc on purpose." >&2
-  exit 75
-fi
+SIGNER="$(signing_identity)" || exit $?
 BUILD="$(sed -n 's/.*"build"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$HERE/macos-agent/agent-build.json" 2>/dev/null | head -n 1)"
 [ -n "$BUILD" ] || BUILD=0
 REBUILT=""
