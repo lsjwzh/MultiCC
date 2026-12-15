@@ -1413,7 +1413,9 @@ fn totp_rfc6238_vectors_otpauth_parsing_and_error_redaction() {
     let uri_8 = "otpauth://totp/Example:alice@example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&period=30";
     assert!(is_otpauth_totp_uri(uri_8));
     assert!(!is_otpauth_totp_uri(rfc_seed));
-    assert!(!is_otpauth_totp_uri("otpauth://hotp/Example?secret=GEZDGNBV"));
+    assert!(!is_otpauth_totp_uri(
+        "otpauth://hotp/Example?secret=GEZDGNBV"
+    ));
 
     let otp_59_8 = generate_totp_at(uri_8, 59).unwrap();
     assert_eq!(otp_59_8.as_str(), "94287082");
@@ -1452,10 +1454,16 @@ fn totp_rfc6238_vectors_otpauth_parsing_and_error_redaction() {
     assert!(!err_hotp.message.contains("GEZDGNBV"));
 
     let bad_digits = "otpauth://totp/Acme?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=9";
-    assert_eq!(generate_totp_at(bad_digits, 59).unwrap_err().code, "totp_error");
+    assert_eq!(
+        generate_totp_at(bad_digits, 59).unwrap_err().code,
+        "totp_error"
+    );
 
     let bad_period = "otpauth://totp/Acme?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&period=0";
-    assert_eq!(generate_totp_at(bad_period, 59).unwrap_err().code, "totp_error");
+    assert_eq!(
+        generate_totp_at(bad_period, 59).unwrap_err().code,
+        "totp_error"
+    );
 
     // CLI parsing & USAGE & recipe step normalization for --totp
     assert!(USAGE.contains("fill-secret REF SECRET_NAME [--clear] [--totp]"));
@@ -1512,7 +1520,9 @@ async fn mock_cdp_fill_secret_totp_security_and_policy_ordering() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
-    let current_url = Arc::new(Mutex::new("https://auth.trusted.example.com/2fa".to_string()));
+    let current_url = Arc::new(Mutex::new(
+        "https://auth.trusted.example.com/2fa".to_string(),
+    ));
     let fail_insert = Arc::new(Mutex::new(false));
     let inserted_texts = Arc::new(Mutex::new(Vec::<String>::new()));
 
@@ -1608,9 +1618,7 @@ async fn mock_cdp_fill_secret_totp_security_and_policy_ordering() {
     let policy_file = tmp_dir.join("browser-policy.json");
 
     let seed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
-    let uri = format!(
-        "otpauth://totp/Example:alice@example.com?secret={seed}&digits=6&period=30"
-    );
+    let uri = format!("otpauth://totp/Example:alice@example.com?secret={seed}&digits=6&period=30");
     let bad_seed = "INVALID!BASE32!CANARY99";
 
     fs::write(
@@ -1937,7 +1945,11 @@ async fn test_p0_1_seller_order_export_replay_and_benchmark() {
                 (row % 3) + 1,
                 29.99 * ((row % 4) + 1) as f64
             );
-            let status_txt = if row % 2 == 0 { "Shipped" } else { "Processing" };
+            let status_txt = if row % 2 == 0 {
+                "Shipped"
+            } else {
+                "Processing"
+            };
             for (role, label) in [
                 ("link", order_id),
                 ("cell", buyer),
@@ -2030,7 +2042,10 @@ async fn test_p0_1_seller_order_export_replay_and_benchmark() {
                     })
                 }
                 "DOM.resolveNode" => {
-                    let bid = params.get("backendNodeId").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let bid = params
+                        .get("backendNodeId")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
                     if (1000..=2999).contains(&bid) {
                         json!({
                             "id": id,
@@ -2044,7 +2059,10 @@ async fn test_p0_1_seller_order_export_replay_and_benchmark() {
                     }
                 }
                 "DOM.getContentQuads" => {
-                    let bid = params.get("backendNodeId").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let bid = params
+                        .get("backendNodeId")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
                     let (cx, cy) = match bid {
                         2003 => (300.0, 120.0), // Apply Filters
                         2004 => (500.0, 120.0), // Export Orders CSV
