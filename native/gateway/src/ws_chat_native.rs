@@ -13,6 +13,7 @@ mod im;
 mod launch;
 #[path = "app/session_routes/native_state.rs"]
 pub(crate) mod lifecycle;
+mod mention;
 pub(crate) mod orchestration;
 pub(crate) mod provider;
 mod question;

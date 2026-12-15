@@ -285,6 +285,11 @@
       "lane": "flutter"
     },
     {
+      "path": "app/test/chat_employee_mentions_test.dart",
+      "tier": "flow",
+      "lane": "flutter"
+    },
+    {
       "path": "app/test/chat_handoff_test.dart",
       "tier": "flow",
       "lane": "flutter"
@@ -1261,6 +1266,15 @@
       "owner": "npm:test:core",
       "entrypoints": [
         "npm:test:core"
+      ]
+    },
+    {
+      "path": "tests/test-chat-employee-mention.js",
+      "tier": "flow",
+      "lane": "deterministic",
+      "owner": "npm:test:security",
+      "entrypoints": [
+        "npm:test:security"
       ]
     },
     {

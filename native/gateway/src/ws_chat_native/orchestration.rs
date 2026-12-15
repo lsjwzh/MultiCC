@@ -78,6 +78,30 @@ pub(crate) async fn create_dispatch_target(
         {
             return Err("target_directory_not_found".into());
         }
+        let mut spec = spec;
+        let employee_id = match spec.get("assigneeEmployeeId") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) if multicc_core::employee_store::is_valid_employee_id(id) => Some(id.as_str()),
+            Some(_) => return Err("invalid_employee_id".into()),
+        };
+        let employee = if let Some(id) = employee_id {
+            let employees = multicc_core::employee_store::EmployeeStore::open(
+                &multicc_core::employee_store::db_path_for(&root),
+            ).map_err(|e| e.message())?;
+            let row = employees.get(id).map_err(|e| e.message())?
+                .ok_or("employee_not_found")?;
+            let bundle = multicc_core::employee_store::task_policy::task_defaults(&row, &spec)
+                .map_err(|e| if row.archived_at.is_some() { "employee_archived".to_owned() } else { e.message() })?;
+            if let Some(defaults) = bundle["runtime"].as_object() {
+                let target = spec.as_object_mut().ok_or("invalid task spec")?;
+                for (key, value) in defaults {
+                    target.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+            }
+            Some(json!({"id":row.id,"snapshot":bundle["snapshot"],"employeeRoleBinding":bundle["employeeRoleBinding"]}))
+        } else {
+            None
+        };
         let title = spec["title"].as_str().ok_or("title required")?;
         let selected_cli = spec
             .get("cli")
@@ -156,13 +180,21 @@ pub(crate) async fn create_dispatch_target(
                 runtime.insert("provider".into(), default);
             }
         }
+        if employee.is_some() {
+            for key in ["claudeWorkflow", "preferSubtasks", "subagent", "rolePrompt", "rolePresetId"] {
+                if let Some(value) = spec.get(key) {
+                    runtime.insert(key.into(), value.clone());
+                }
+            }
+        }
         let runtime = Value::Object(runtime);
         if !shell::supported_cli(&js::from_serde(&runtime)) {
             return Err("target_execution_unavailable".into());
         }
         let mut tasks = shell::task_store(&root)?;
-        let (key, task) =
-            tasks.reserve_standalone_task(&directory["id"], &client, title, runtime)?;
+        let (key, task) = tasks.reserve_standalone_employee_task(
+            &directory["id"], &client, title, runtime, employee,
+        )?;
         shell_http::execution(&root, &records, &task)?;
         let execution = task["sessionId"].as_str().ok_or("target_not_found")?;
         let readback = store::records(&records)?;
@@ -173,6 +205,22 @@ pub(crate) async fn create_dispatch_target(
             board = normalize::empty();
         }
         super::first_tasks::index(&path, &mut board, &task)?;
+        if task["assigneeEmployeeId"].is_string() {
+            let id = task["id"].as_str().ok_or("target_task_not_found")?;
+            let card = &mut board["tasks"][id];
+            let mut changed = false;
+            for field in ["assigneeEmployeeId", "assigneeSnapshot", "employeeRoleBinding"] {
+                if card[field] != task[field] {
+                    card[field] = task[field].clone();
+                    changed = true;
+                }
+            }
+            if changed {
+                let revision = board["revision"].as_u64().ok_or("invalid task board revision")?;
+                board["revision"] = json!(revision.checked_add(1).ok_or("invalid task board revision")?);
+                repository::save_board(&path, &mut board, Some(&json!(revision)), false)?;
+            }
+        }
         tasks.complete_schedule_task(&key, &js::to_serde(record), &directory)?;
         Ok(json!({"chatId":execution,"taskId":task["id"],"label":title}))
     })

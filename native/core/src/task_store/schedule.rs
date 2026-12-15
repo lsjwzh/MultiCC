@@ -25,8 +25,24 @@ impl TaskStore {
         title: &str,
         runtime: Value,
     ) -> Result<(String, Value)> {
+        self.reserve_standalone_employee_task(directory, client, title, runtime, None)
+    }
+
+    /// Atomically reserve the employee snapshot with the task identity.
+    pub fn reserve_standalone_employee_task(
+        &mut self,
+        directory: &Value,
+        client: &str,
+        title: &str,
+        runtime: Value,
+        employee: Option<Value>,
+    ) -> Result<(String, Value)> {
         let key = format!("create_{}", &hash(&json!([directory, client]))[..40]);
-        let fingerprint = hash(&json!([title, runtime]));
+        let fingerprint = if let Some(ref employee) = employee {
+            hash(&json!([title, runtime, employee["id"]]))
+        } else {
+            hash(&json!([title, runtime]))
+        };
         self.atomic(|store| {
             let receipt = store.get("task-create", &key)?;
             if !receipt.is_null() {
@@ -49,10 +65,15 @@ impl TaskStore {
             if !store.get("task", &id)?.is_null() || !store.get("shell", &shell)?.is_null() {
                 return Err("execution_identity_conflict".into());
             }
-            let task = json!({
+            let mut task = json!({
                 "id": id, "dirId": directory, "title": title, "sessionId": session, "ownerShellId": shell,
                 "taskFirst": true, "snapshotIds": [], "ready": false, "createdAt": now(), "runtime": runtime
             });
+            if let Some(employee) = &employee {
+                task["assigneeEmployeeId"] = employee["id"].clone();
+                task["assigneeSnapshot"] = employee["snapshot"].clone();
+                task["employeeRoleBinding"] = employee["employeeRoleBinding"].clone();
+            }
             let shell_record = json!({
                 "id": shell, "sourceSessionId": session, "dirId": directory, "standalone": true,
                 "currentTaskId": id, "defaultTaskId": id, "cursorVersion": 0, "createdAt": task["createdAt"]
@@ -148,6 +169,45 @@ impl TaskStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn employee_dispatch_reservation_persists_identity_and_rejects_conflicting_retry() {
+        let mut store = TaskStore::open(":memory:").unwrap();
+        let employee = json!({"id":"emp_1234567890123456", "snapshot":{"name":"程序员"},
+            "employeeRoleBinding":{"employeeId":"emp_1234567890123456", "prompt":"Help"}});
+        let runtime = json!({"cli":"codex"});
+        let (_, task) = store
+            .reserve_standalone_employee_task(
+                &json!("dir"),
+                "request",
+                "咨询",
+                runtime.clone(),
+                Some(employee.clone()),
+            )
+            .unwrap();
+        assert_eq!(task["assigneeEmployeeId"], employee["id"]);
+        assert_eq!(task["assigneeSnapshot"], employee["snapshot"]);
+        assert_eq!(task["employeeRoleBinding"], employee["employeeRoleBinding"]);
+        let (_, retry) = store
+            .reserve_standalone_employee_task(
+                &json!("dir"),
+                "request",
+                "咨询",
+                runtime.clone(),
+                Some(employee),
+            )
+            .unwrap();
+        assert_eq!(retry["id"], task["id"]);
+        assert!(store
+            .reserve_standalone_employee_task(
+                &json!("dir"),
+                "request",
+                "咨询",
+                runtime,
+                Some(json!({"id":"emp_other"}))
+            )
+            .is_err());
+    }
 
     #[test]
     fn schedule_summary_reports_the_pinned_tasks_last_run_state() {
