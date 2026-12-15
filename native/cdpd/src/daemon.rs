@@ -63,6 +63,12 @@ impl Daemon {
     }
 
     pub fn ping_body(&self) -> Value {
+        let mut capabilities = Vec::new();
+        if cfg!(unix) {
+            capabilities.push("browser-control-pipe-v1");
+        }
+        capabilities.push("chrome-auto-discover-v1");
+        capabilities.push("extension-bridge-v1");
         json!({
             "ok": true,
             "pong": true,
@@ -71,7 +77,8 @@ impl Daemon {
             "pid": std::process::id(),
             "startedAt": crate::log::format_utc(self.started_ms / 1000),
             "busy": self.busy(),
-            "capabilities": if cfg!(unix) { vec!["browser-control-pipe-v1"] } else { vec![] },
+            "bridgeConnected": self.pool.bridge_connected(),
+            "capabilities": capabilities,
         })
     }
 
@@ -88,10 +95,33 @@ impl Daemon {
         }
         let mut body = self.ping_body();
         body["upstreams"] = Value::Array(upstreams);
+        body["bridgeConnected"] = json!(self.pool.bridge_connected());
+        body["bridgeClientInfo"] = self
+            .pool
+            .bridge_client_info()
+            .map(|info| info.to_json())
+            .unwrap_or(Value::Null);
         if let Some(front) = self.front.get() {
             body["endpoint"] = json!(front.base());
+            body["bridgeEndpoint"] = json!(front.bridge_base());
+            body["port"] = json!(front.port);
+            body["token"] = json!(front.token);
         }
         body
+    }
+
+    pub async fn discover(&self) -> Value {
+        let bridge_connected = self.pool.bridge_connected();
+        let bridge_info = self.pool.bridge_client_info().map(|info| info.to_json());
+        let front_json = self.front.get().map(|front| {
+            json!({
+                "port": front.port,
+                "token": front.token,
+                "cdpEndpoint": front.base(),
+                "bridgeEndpoint": front.bridge_base(),
+            })
+        });
+        build_discover_report(bridge_connected, bridge_info, front_json).await
     }
 
     pub async fn release(&self, url: &str, lane: &str) -> bool {
@@ -320,12 +350,72 @@ async fn watch_idle(daemon: Arc<Daemon>, limit: Duration) {
     }
 }
 
+pub async fn build_discover_report(
+    bridge_connected: bool,
+    bridge_client_info: Option<Value>,
+    front: Option<Value>,
+) -> Value {
+    let candidates = crate::paths::chrome_channel_candidates();
+    let discovered = crate::paths::discover_channels(&candidates).await;
+    let reachable_channel = discovered.iter().find(|c| c.reachable);
+    let recommended = if let Some(ch) = reachable_channel {
+        json!({
+            "activePort": ch.channel,
+            "wsUrl": ch.ws_url,
+            "source": "native-devtools-active-port",
+        })
+    } else if bridge_connected {
+        json!({
+            "activePort": "extension",
+            "wsUrl": crate::paths::EXTENSION_BRIDGE_URL,
+            "source": "extension-bridge",
+        })
+    } else {
+        Value::Null
+    };
+    let mut diagnostics = Vec::new();
+    if recommended.is_null() {
+        let stale_channels: Vec<&str> = discovered
+            .iter()
+            .filter(|c| c.stale)
+            .map(|c| c.channel.as_str())
+            .collect();
+        if !stale_channels.is_empty() {
+            diagnostics.push(format!(
+                "Found stale/unreachable DevToolsActivePort for: {}. Chrome may be closed or remote debugging disabled.",
+                stale_channels.join(", ")
+            ));
+        }
+        diagnostics.push(
+            "Chrome 136+ ignores --remote-debugging-port on the default profile directory.".into(),
+        );
+        diagnostics.push(
+            "Option 1 (Chrome 144/146+ native auto-connect): open chrome://inspect/#remote-debugging and enable remote debugging.".into(),
+        );
+        diagnostics.push(
+            "Option 2 (MV3 extension bridge): load extensions/multicc-cdp-bridge in chrome://extensions and connect it to multicc-cdpd's /bridge/<token> endpoint.".into(),
+        );
+    }
+    json!({
+        "ok": true,
+        "platform": crate::paths::current_os(),
+        "candidates": discovered.iter().map(|c| c.to_json()).collect::<Vec<_>>(),
+        "bridgeConnected": bridge_connected,
+        "bridgeClientInfo": bridge_client_info.unwrap_or(Value::Null),
+        "recommended": recommended,
+        "front": front.unwrap_or(Value::Null),
+        "diagnostics": diagnostics,
+    })
+}
+
 fn write_endpoint(paths: &Paths, info: &FrontInfo) {
     let body = json!({
         "protocol": PROTOCOL_VERSION,
         "pid": std::process::id(),
         "url": info.base(),
+        "bridgeUrl": info.bridge_base(),
         "port": info.port,
+        "token": info.token,
     });
     let temporary = paths.endpoint.with_extension("json.tmp");
     if std::fs::write(&temporary, body.to_string()).is_ok() {

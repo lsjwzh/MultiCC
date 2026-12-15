@@ -270,6 +270,9 @@ pub fn unwrap_response(resp: Value) -> MbResult<Value> {
         .and_then(|e| e.get("message"))
         .and_then(Value::as_str)
         .unwrap_or("daemon request failed");
+    if let Some(details) = err.and_then(|e| e.get("details")).cloned() {
+        return Err(MbError::with_details(code, message, details));
+    }
     Err(MbError::new(code, message))
 }
 

@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MultiCC CDP Bridge</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    body {
+      margin: 0;
+      padding: 14px;
+      width: 310px;
+      font-size: 13px;
+      line-height: 1.4;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    .title {
+      font-weight: 600;
+      font-size: 14px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid rgba(128, 128, 128, 0.3);
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #9ca3af;
+    }
+    .badge.connected {
+      color: #16a34a;
+      border-color: rgba(22, 163, 74, 0.4);
+    }
+    .badge.connected .dot {
+      background: #16a34a;
+    }
+    .badge.connecting {
+      color: #d97706;
+      border-color: rgba(217, 119, 6, 0.4);
+    }
+    .badge.connecting .dot {
+      background: #d97706;
+    }
+    .meta {
+      font-size: 12px;
+      opacity: 0.8;
+      margin-bottom: 10px;
+    }
+    .field {
+      margin-bottom: 10px;
+    }
+    label {
+      display: block;
+      font-size: 11px;
+      font-weight: 600;
+      margin-bottom: 4px;
+      opacity: 0.85;
+    }
+    input {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid rgba(128, 128, 128, 0.35);
+      background: transparent;
+      color: inherit;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+    }
+    .actions {
+      display: flex;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    button {
+      flex: 1;
+      padding: 7px 10px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    #connectBtn {
+      background: #2563eb;
+      color: #ffffff;
+    }
+    #disconnectBtn {
+      background: transparent;
+      color: inherit;
+      border-color: rgba(128, 128, 128, 0.4);
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+    .error {
+      margin-top: 10px;
+      padding: 7px 8px;
+      border-radius: 6px;
+      background: rgba(220, 38, 38, 0.12);
+      color: #ef4444;
+      font-size: 11px;
+      word-break: break-word;
+      display: none;
+    }
+    .hint {
+      margin-top: 10px;
+      font-size: 11px;
+      opacity: 0.7;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <span class="title">MultiCC CDP Bridge</span>
+    <span id="statusBadge" class="badge">
+      <span class="dot"></span>
+      <span id="statusText">Disconnected</span>
+    </span>
+  </div>
+
+  <div class="meta">
+    Attached tabs: <strong id="attachedCount">0</strong>
+  </div>
+
+  <form id="bridgeForm">
+    <div class="field">
+      <label for="portInput">Local Port (from multicc-cdpd status)</label>
+      <input id="portInput" type="text" inputmode="numeric" placeholder="e.g. 54321" autocomplete="off" />
+    </div>
+
+    <div class="field">
+      <label for="tokenInput">Token (or paste full ws://.../bridge/&lt;token&gt; URL)</label>
+      <input id="tokenInput" type="text" placeholder="48-char hex token or bridge URL" autocomplete="off" />
+    </div>
+
+    <div class="actions">
+      <button id="connectBtn" type="submit">Connect</button>
+      <button id="disconnectBtn" type="button">Disconnect</button>
+    </div>
+  </form>
+
+  <div id="errorBox" class="error"></div>
+
+  <div class="hint">
+    Run <code>multicc-cdpd status</code> or inspect <code>~/.multicc/cdpd/endpoint.json</code> for port &amp; token.
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

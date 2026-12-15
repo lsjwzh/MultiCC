@@ -118,6 +118,34 @@ $MCU snap-hires /absolute/assist/detail.png 400 240 100 80
 
 ---
 
+## 进阶能力（批处理 / 人机共驾 / 零上下文填密 / 虚拟屏 / 验收 Gate）
+
+```bash
+# 单次往返执行多步动作（内置物理鼠标移动检测，用户一动鼠标自动让权返回 user-takeover）
+$MCU batch '[{"op":"click","x":420,"y":300,"overlay":true},{"op":"wait","ms":200},{"op":"type","text":"hello"}]'
+$MCU batch --file /tmp/steps.json
+
+# 屏幕轻量透明叠加层（不抢焦点、点击穿透，高亮目标框并显示意图提示）
+$MCU overlay 400 260 120 40 "点击发送" 900
+
+# 零上下文从 MultiCC 保险箱直接输入密钥（值不进入 LLM 上下文、不回显）
+$MCU type-secret MY_APP_PASSWORD
+$MCU set-secret elem_7 MY_APP_PASSWORD
+
+# 确定性环境态验收 Gate（退出码 0 仅当全部检查通过）
+$MCU verify --front-app Feishu --title "工作台" --element "发送" --file /tmp/export.csv
+
+# 离屏虚拟显示器（macOS，动态加载 CGVirtualDisplay；配合 snap 的 displayId 定向截屏）
+$MCU vdisplay-create 1440 900 "MultiCC Virtual"
+$MCU vdisplay-list
+$MCU vdisplay-destroy [DISPLAY_ID]
+```
+
+- **物理鼠标让权（`user-takeover`）**：Agent 持租约连续执行期间若检测到用户真实移动鼠标超过 24pt，会立即停手并置位 `user-takeover`（无需输入监控权限）；收到 `user-takeover` 时与 `user-stopped` 同等对待，停手询问用户确认后再 `$MCU resume`。
+- **外部策略文件（`~/.multicc/desktop-policy.json` 或 `MULTICC_DESKTOP_POLICY_PATH`）**：支持 `allowedApps`、`blockedApps`、`blockedOps`、`yieldOnMouseMove`、`autoOverlay`，在 Agent 侧于 LLM 外部强制执行，命中的操作返回 `policy-blocked`。
+
+---
+
 ## 按键（legacy）
 
 agent 下用 `$MCU press cmd+shift+g` / `$MCU press return`，下面是没有 agent 时的 cliclick 写法。

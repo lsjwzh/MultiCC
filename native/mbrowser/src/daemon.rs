@@ -392,7 +392,7 @@ impl Daemon {
         None
     }
 
-    fn current_tab(&self, owner: &str) -> Option<String> {
+    pub(crate) fn current_tab(&self, owner: &str) -> Option<String> {
         let g = self.inner.lock().unwrap();
         let cur = g.owners.get(owner)?.current.as_ref()?;
         if g.targets
@@ -620,7 +620,7 @@ impl Daemon {
     }
 
     #[cfg(unix)]
-    fn get_or_create_page_session(&self, target_id: &str) -> MbResult<Arc<PageSession>> {
+    pub(crate) fn get_or_create_page_session(&self, target_id: &str) -> MbResult<Arc<PageSession>> {
         let mut g = self.inner.lock().unwrap();
         let cdp = g
             .cdp
@@ -1651,6 +1651,9 @@ pub async fn run_daemon(profile: &str) -> i32 {
                                                     let mut err_obj = Map::new();
                                                     err_obj.insert("code".into(), json!(err.code));
                                                     err_obj.insert("message".into(), json!(err.message));
+                                                    if let Some(details) = err.details {
+                                                        err_obj.insert("details".into(), details);
+                                                    }
                                                     json!({ "id": id, "ok": false, "error": Value::Object(err_obj) })
                                                 }
                                             }

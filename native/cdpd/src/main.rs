@@ -96,7 +96,10 @@ impl Args {
             (Some(ws), _) => body["wsUrl"] = json!(ws),
             (None, Some(file)) => body["activePort"] = json!(file),
             (None, None) => {
-                return Err("pass --ws ws://… or --active-port <file|dir|default>".into())
+                return Err(
+                    "pass --ws ws://… or --active-port <file|dir|auto|default|chrome-beta|chrome-canary|chromium|edge|extension>"
+                        .into(),
+                )
             }
         }
         if let Some(lane) = self.value("--lane") {
@@ -140,6 +143,7 @@ async fn run(raw: Vec<String>) -> i32 {
         }
         "ping" => control(&paths, json!({ "op": "ping" })).await,
         "status" => control(&paths, json!({ "op": "status" })).await,
+        "discover" => discover(&paths).await,
         "shutdown" => {
             control(
                 &paths,
@@ -183,6 +187,24 @@ async fn control(paths: &Paths, body: Value) -> i32 {
         }
         Err(error) => fail("unreachable", &error),
     }
+}
+
+async fn discover(paths: &Paths) -> i32 {
+    if let Ok(reply) = ipc::request(
+        &paths.socket,
+        &json!({ "op": "discover" }),
+        Duration::from_secs(3),
+    )
+    .await
+    {
+        if reply["ok"] == true {
+            println!("{reply}");
+            return 0;
+        }
+    }
+    let report = multicc_cdpd::daemon::build_discover_report(false, None, None).await;
+    println!("{report}");
+    0
 }
 
 async fn ping(paths: &Paths) -> bool {
@@ -432,16 +454,17 @@ async fn one_shot(paths: &Paths, args: &Args) -> i32 {
 fn usage() {
     println!(
         "usage:
-  multicc-cdpd cdp '<json frame>' (--ws URL | --active-port FILE|DIR|default) [--lane NAME] [--ttl SECS] [--timeout SECS] [--force]
-  multicc-cdpd endpoint (--ws URL | --active-port FILE|DIR|default) [--lane NAME] [--ttl SECS]
+  multicc-cdpd cdp '<json frame>' (--ws URL | --active-port FILE|DIR|auto|default|chrome-beta|chrome-canary|chromium|edge|extension) [--lane NAME] [--ttl SECS] [--timeout SECS] [--force]
+  multicc-cdpd endpoint (--ws URL | --active-port FILE|DIR|auto|default|chrome-beta|chrome-canary|chromium|edge|extension) [--lane NAME] [--ttl SECS]
+  multicc-cdpd discover
   multicc-cdpd status | ping | paths | --version
   multicc-cdpd release --lane NAME (--ws URL | --active-port …)
   multicc-cdpd shutdown [--force]
   multicc-cdpd serve
 
-Chrome 144+ asks \"Allow remote debugging?\" once per WebSocket connection. The gateway keeps one
-approved connection per Chrome and multiplexes every caller over it, so each browser session is
-approved once. Each caller gets its own browser session (state and events isolated, cleaned up on
-disconnect); a tab opened or attached by one caller cannot be attached or closed by another."
+Chrome 144/146+ supports native remote debugging via chrome://inspect/#remote-debugging (DevToolsActivePort)
+and asks \"Allow remote debugging?\" once per WebSocket connection. The gateway keeps one approved connection
+per Chrome and multiplexes every caller over it. Alternatively, load extensions/multicc-cdp-bridge in Chrome
+and connect via --active-port extension (or --active-port auto)."
     );
 }

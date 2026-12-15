@@ -238,6 +238,31 @@ impl HeldInput {
         self.release();
         Ok(())
     }
+    pub fn type_secret(
+        &mut self,
+        secret: &str,
+        check: &dyn Fn() -> Result<(), &'static str>,
+        sent: &mut usize,
+    ) -> Result<(), &'static str> {
+        check()?;
+        if self.pointer.is_some() {
+            return Err("busy");
+        }
+        for ch in secret.chars() {
+            check()?;
+            if super::credential_prompt_focus() {
+                return Err("protected-app");
+            }
+            for unit in ch.encode_utf16(&mut [0; 2]).iter().copied() {
+                keyboard(0, unit, KEYEVENTF_UNICODE)?;
+                *sent += 1;
+                keyboard(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)?;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.release();
+        Ok(())
+    }
 }
 impl Drop for HeldInput {
     fn drop(&mut self) {

@@ -22,7 +22,8 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::daemon::{self, Attached, Daemon};
-use crate::pool::{resolve_url, validate, Refusal};
+use crate::log::now_ms;
+use crate::pool::{resolve_url_with_bridge, validate, BridgeClientInfo, Refusal};
 use crate::router::JoinOptions;
 use crate::upstream::{ws_config, Cmd, ConnMsg};
 
@@ -34,6 +35,10 @@ pub struct FrontInfo {
 impl FrontInfo {
     pub fn base(&self) -> String {
         format!("ws://127.0.0.1:{}/cdp/{}", self.port, self.token)
+    }
+
+    pub fn bridge_base(&self) -> String {
+        format!("ws://127.0.0.1:{}/bridge/{}", self.port, self.token)
     }
 }
 
@@ -70,39 +75,97 @@ struct Target {
     options: JoinOptions,
 }
 
+enum Route {
+    Cdp(Target),
+    Bridge(BridgeClientInfo),
+}
+
 // ErrorResponse 的大小由 tungstenite 的回调签名决定，不是我们能挑的。
 #[allow(clippy::result_large_err)]
 async fn handle(stream: TcpStream, daemon: Arc<Daemon>) {
     let Some(front) = daemon.front.get() else {
         return;
     };
-    let expected = format!("/cdp/{}", front.token);
-    let parsed: Arc<Mutex<Option<Target>>> = Arc::new(Mutex::new(None));
+    let expected_cdp = format!("/cdp/{}", front.token);
+    let expected_bridge = format!("/bridge/{}", front.token);
+    let parsed: Arc<Mutex<Option<Route>>> = Arc::new(Mutex::new(None));
     let slot = parsed.clone();
     let allow_remote = daemon.pool.allow_remote();
+    let bridge_connected = daemon.pool.bridge_connected();
     let callback = move |request: &Request,
                          response: Response|
           -> Result<Response, ErrorResponse> {
-        if request.headers().contains_key(http::header::ORIGIN) {
-            return Err(reject(403, "requests with an Origin header are refused: multicc-cdpd only serves local programs"));
-        }
-        if !constant_time_eq(request.uri().path().as_bytes(), expected.as_bytes()) {
-            return Err(reject(404, "not found"));
-        }
-        let target = parse_query(request.uri().query().unwrap_or(""), allow_remote)
+        let req_path = request.uri().path().as_bytes();
+        if constant_time_eq(req_path, expected_cdp.as_bytes()) {
+            if request.headers().contains_key(http::header::ORIGIN) {
+                return Err(reject(
+                    403,
+                    "requests with an Origin header are refused: multicc-cdpd only serves local programs",
+                ));
+            }
+            let target = parse_query_with_bridge(
+                request.uri().query().unwrap_or(""),
+                allow_remote,
+                bridge_connected,
+            )
             .map_err(|refusal| reject(400, &refusal.detail))?;
-        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(target);
-        Ok(response)
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Route::Cdp(target));
+            Ok(response)
+        } else if constant_time_eq(req_path, expected_bridge.as_bytes()) {
+            let origin = request
+                .headers()
+                .get(http::header::ORIGIN)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            if let Some(ref origin_str) = origin {
+                if !is_allowed_bridge_origin(origin_str) {
+                    return Err(reject(
+                        403,
+                        "requests from web origins are refused on /bridge: only local or chrome-extension:// clients are allowed",
+                    ));
+                }
+            }
+            let user_agent = request
+                .headers()
+                .get(http::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let info = parse_bridge_info(
+                request.uri().query().unwrap_or(""),
+                origin,
+                user_agent,
+            );
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Route::Bridge(info));
+            Ok(response)
+        } else {
+            Err(reject(404, "not found"))
+        }
     };
     let Ok(socket) =
         tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(ws_config())).await
     else {
         return;
     };
-    let Some(target) = parsed.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+    let Some(route) = parsed.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
     };
     let (mut sink, mut stream) = socket.split();
+
+    let target = match route {
+        Route::Bridge(info) => {
+            crate::log!(
+                "[extension://bridge] connected (client={:?} version={:?} ext={:?})",
+                info.client,
+                info.version,
+                info.extension_id
+            );
+            daemon
+                .pool
+                .register_bridge(Box::pin(sink), Box::pin(stream), info);
+            return;
+        }
+        Route::Cdp(target) => target,
+    };
 
     let Attached {
         actor,
@@ -161,7 +224,16 @@ async fn handle(stream: TcpStream, daemon: Arc<Daemon>) {
     writer_task.abort();
 }
 
+#[cfg(test)]
 fn parse_query(query: &str, allow_remote: bool) -> Result<Target, Refusal> {
+    parse_query_with_bridge(query, allow_remote, false)
+}
+
+fn parse_query_with_bridge(
+    query: &str,
+    allow_remote: bool,
+    bridge_connected: bool,
+) -> Result<Target, Refusal> {
     let mut ws = None;
     let mut active_port = None;
     let mut lane = None;
@@ -181,7 +253,7 @@ fn parse_query(query: &str, allow_remote: bool) -> Result<Target, Refusal> {
             _ => {}
         }
     }
-    let url = resolve_url(ws.as_deref(), active_port.as_deref())?;
+    let url = resolve_url_with_bridge(ws.as_deref(), active_port.as_deref(), bridge_connected)?;
     // 握手阶段就拒掉，而不是先升级成 WebSocket 再关。
     validate(&url, allow_remote)?;
     let options = daemon::join_options(lane.as_deref(), ttl_ms, allow_close, false)?;
@@ -190,6 +262,61 @@ fn parse_query(query: &str, allow_remote: bool) -> Result<Target, Refusal> {
         force,
         options,
     })
+}
+
+fn is_allowed_bridge_origin(origin: &str) -> bool {
+    let lower = origin.trim().to_ascii_lowercase();
+    lower.starts_with("chrome-extension://")
+        || lower.starts_with("edge-extension://")
+        || lower.starts_with("extension://")
+}
+
+fn parse_bridge_info(
+    query: &str,
+    origin: Option<String>,
+    user_agent: Option<String>,
+) -> BridgeClientInfo {
+    let mut client = None;
+    let mut version = None;
+    let mut browser = None;
+    let mut extension_id = None;
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let value = percent_decode(value);
+        if value.trim().is_empty() {
+            continue;
+        }
+        match key {
+            "client" | "name" => client = Some(value),
+            "version" => version = Some(value),
+            "browser" => browser = Some(value),
+            "extensionId" | "extId" => extension_id = Some(value),
+            _ => {}
+        }
+    }
+    if extension_id.is_none() {
+        if let Some(ref orig) = origin {
+            if let Some(rest) = orig
+                .strip_prefix("chrome-extension://")
+                .or_else(|| orig.strip_prefix("edge-extension://"))
+                .or_else(|| orig.strip_prefix("extension://"))
+            {
+                let id = rest.trim_end_matches('/');
+                if !id.is_empty() {
+                    extension_id = Some(id.to_string());
+                }
+            }
+        }
+    }
+    BridgeClientInfo {
+        client: client.or_else(|| Some("multicc-cdp-bridge".into())),
+        version,
+        browser,
+        extension_id,
+        origin,
+        user_agent,
+        connected_at: now_ms(),
+    }
 }
 
 fn percent_decode(raw: &str) -> String {
@@ -287,5 +414,376 @@ mod tests {
         let frame = close_frame(Some(long));
         assert!(frame.reason.len() <= 123);
         assert!(frame.reason.starts_with("chrome_rejected: "));
+    }
+
+    #[test]
+    fn bridge_origin_policy_allows_extensions_and_blocks_web_origins() {
+        assert!(is_allowed_bridge_origin("chrome-extension://abcdefghijklmnop"));
+        assert!(is_allowed_bridge_origin("edge-extension://1234"));
+        assert!(is_allowed_bridge_origin("extension://custom"));
+        assert!(!is_allowed_bridge_origin("https://evil.example"));
+        assert!(!is_allowed_bridge_origin("http://127.0.0.1:8080"));
+        assert!(!is_allowed_bridge_origin("null"));
+    }
+
+    #[tokio::test]
+    async fn extension_bridge_end_to_end_cdp_multiplexing_and_cleanup() {
+        use serde_json::{json, Value};
+        use tokio::time::{timeout, Duration};
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-cdpd-bridge-e2e-{}",
+            std::process::id()
+        ));
+        let paths = crate::paths::Paths {
+            socket: dir.join("cdp.sock"),
+            lock: dir.join("cdpd.lock"),
+            log: dir.join("cdpd.log"),
+            endpoint: dir.join("endpoint.json"),
+            dir,
+        };
+        let daemon = Daemon::new(paths);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "testbridgetoken0123456789abcdef".to_string();
+        let _ = daemon.front.set(FrontInfo {
+            port,
+            token: token.clone(),
+        });
+        let server_task = tokio::spawn(serve(listener, daemon.clone()));
+
+        // 1. Web origin on /bridge/<token> must be rejected with 403.
+        let mut bad_origin_req = format!("ws://127.0.0.1:{port}/bridge/{token}")
+            .into_client_request()
+            .unwrap();
+        bad_origin_req
+            .headers_mut()
+            .insert("Origin", "https://evil.example".parse().unwrap());
+        let err = tokio_tungstenite::connect_async(bad_origin_req)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, tokio_tungstenite::tungstenite::Error::Http(resp) if resp.status().as_u16() == 403),
+            "web origin must be refused with 403"
+        );
+
+        // 2. Connect mock MV3 extension with chrome-extension:// Origin.
+        let mut bridge_req = format!(
+            "ws://127.0.0.1:{port}/bridge/{token}?client=multicc-cdp-bridge&version=0.1.0&browser=Chrome"
+        )
+        .into_client_request()
+        .unwrap();
+        bridge_req.headers_mut().insert(
+            "Origin",
+            "chrome-extension://abcdefghijklmnop".parse().unwrap(),
+        );
+        let (bridge_ws, _) = tokio_tungstenite::connect_async(bridge_req).await.unwrap();
+        let (mut ext_sink, mut ext_stream) = bridge_ws.split();
+
+        let (detach_tx, mut detach_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (stop_ext_tx, mut stop_ext_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let mock_ext = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_ext_rx => {
+                        let _ = ext_sink.close().await;
+                        break;
+                    }
+                    msg = ext_stream.next() => {
+                        let Some(Ok(Message::Text(text))) = msg else { break };
+                        let req: Value = serde_json::from_str(&text).unwrap();
+                        let id = req["id"].as_i64().unwrap();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let session_id = req["sessionId"].as_str();
+                        let params = &req["params"];
+
+                        let reply = match (session_id, method) {
+                            (None, "Target.setDiscoverTargets") => {
+                                json!({ "id": id, "result": {} })
+                            }
+                            (None, "Target.attachToBrowserTarget") => {
+                                json!({
+                                    "id": id,
+                                    "error": { "code": -32601, "message": "not supported by extension bridge" }
+                                })
+                            }
+                            (None, "Target.getTargets") => {
+                                json!({
+                                    "id": id,
+                                    "result": {
+                                        "targetInfos": [{
+                                            "targetId": "tab-42",
+                                            "type": "page",
+                                            "title": "Example",
+                                            "url": "https://example.com"
+                                        }]
+                                    }
+                                })
+                            }
+                            (None, "Target.attachToTarget") => {
+                                assert_eq!(params["targetId"], "tab-42");
+                                json!({ "id": id, "result": { "sessionId": "ext-42-1" } })
+                            }
+                            (None, "Target.detachFromTarget") => {
+                                if let Some(sid) = params["sessionId"].as_str() {
+                                    let _ = detach_tx.send(sid.to_string());
+                                }
+                                json!({ "id": id, "result": {} })
+                            }
+                            (Some("ext-42-1"), "Page.navigate") => {
+                                assert_eq!(params["url"], "https://multicc.dev");
+                                let nav_reply = json!({
+                                    "id": id,
+                                    "sessionId": "ext-42-1",
+                                    "result": { "frameId": "frame-1" }
+                                });
+                                ext_sink.send(Message::Text(nav_reply.to_string().into())).await.unwrap();
+                                // Also push a session-scoped CDP event
+                                let evt = json!({
+                                    "sessionId": "ext-42-1",
+                                    "method": "Page.loadEventFired",
+                                    "params": { "timestamp": 123.45 }
+                                });
+                                ext_sink.send(Message::Text(evt.to_string().into())).await.unwrap();
+                                continue;
+                            }
+                            _ => json!({ "id": id, "result": {} }),
+                        };
+                        ext_sink.send(Message::Text(reply.to_string().into())).await.unwrap();
+                    }
+                }
+            }
+        });
+
+        // Wait briefly for server to register bridge
+        for _ in 0..40 {
+            if daemon.pool.bridge_connected() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let status = daemon.status().await;
+        assert_eq!(status["bridgeConnected"], true);
+        assert_eq!(status["bridgeClientInfo"]["extensionId"], "abcdefghijklmnop");
+        assert_eq!(status["bridgeClientInfo"]["version"], "0.1.0");
+        assert_eq!(
+            status["bridgeEndpoint"],
+            format!("ws://127.0.0.1:{port}/bridge/{token}")
+        );
+
+        // 3. Connect CDP client to /cdp/<token>?activePort=extension&lane=test&ttl=0
+        let cdp_url = format!("ws://127.0.0.1:{port}/cdp/{token}?activePort=extension&lane=test&ttl=0");
+        let (mut client_ws, _) = tokio_tungstenite::connect_async(&cdp_url).await.unwrap();
+
+        // Target.getTargets
+        client_ws
+            .send(Message::Text(
+                json!({ "id": 10, "method": "Target.getTargets", "params": {} })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let msg = timeout(Duration::from_secs(3), client_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let resp: Value = serde_json::from_str(&msg.into_text().unwrap()).unwrap();
+        assert_eq!(resp["id"], 10);
+        assert_eq!(resp["result"]["targetInfos"][0]["targetId"], "tab-42");
+
+        // Target.attachToTarget
+        client_ws
+            .send(Message::Text(
+                json!({
+                    "id": 11,
+                    "method": "Target.attachToTarget",
+                    "params": { "targetId": "tab-42", "flatten": true }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let msg = timeout(Duration::from_secs(3), client_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let resp: Value = serde_json::from_str(&msg.into_text().unwrap()).unwrap();
+        assert_eq!(resp["id"], 11);
+        assert_eq!(resp["result"]["sessionId"], "ext-42-1");
+
+        // Page.navigate (session-scoped) -> response + pushed Page.loadEventFired event
+        client_ws
+            .send(Message::Text(
+                json!({
+                    "id": 12,
+                    "sessionId": "ext-42-1",
+                    "method": "Page.navigate",
+                    "params": { "url": "https://multicc.dev" }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let msg1 = timeout(Duration::from_secs(3), client_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let nav_resp: Value = serde_json::from_str(&msg1.into_text().unwrap()).unwrap();
+        assert_eq!(nav_resp["id"], 12);
+        assert_eq!(nav_resp["result"]["frameId"], "frame-1");
+
+        let msg2 = timeout(Duration::from_secs(3), client_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let evt: Value = serde_json::from_str(&msg2.into_text().unwrap()).unwrap();
+        assert_eq!(evt["sessionId"], "ext-42-1");
+        assert_eq!(evt["method"], "Page.loadEventFired");
+        assert_eq!(evt["params"]["timestamp"], 123.45);
+
+        // 4. Disconnect CDP client -> lane (ttl=0) closes and detaches ext-42-1 cleanly!
+        client_ws.close(None).await.unwrap();
+        let detached = timeout(Duration::from_secs(3), detach_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detached, "ext-42-1");
+
+        // 5. Disconnect mock extension -> bridgeConnected becomes false, zero leaked upstreams!
+        let _ = stop_ext_tx.send(());
+        let _ = mock_ext.await;
+        for _ in 0..40 {
+            if !daemon.pool.bridge_connected() && daemon.pool.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let status_after = daemon.status().await;
+        assert_eq!(status_after["bridgeConnected"], false);
+        assert!(status_after["bridgeClientInfo"].is_null());
+        assert!(daemon.pool.is_empty());
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn extension_bridge_replacement_closes_old_and_keeps_new_live() {
+        use serde_json::{json, Value};
+        use tokio::time::{timeout, Duration};
+
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-cdpd-bridge-replace-{}",
+            std::process::id()
+        ));
+        let paths = crate::paths::Paths {
+            socket: dir.join("cdp.sock"),
+            lock: dir.join("cdpd.lock"),
+            log: dir.join("cdpd.log"),
+            endpoint: dir.join("endpoint.json"),
+            dir,
+        };
+        let daemon = Daemon::new(paths);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "replacebridgetoken0123456789abcd".to_string();
+        let _ = daemon.front.set(FrontInfo {
+            port,
+            token: token.clone(),
+        });
+        let server_task = tokio::spawn(serve(listener, daemon.clone()));
+
+        // First extension connects
+        let url1 = format!("ws://127.0.0.1:{port}/bridge/{token}?version=1.0.0");
+        let (ws1, _) = tokio_tungstenite::connect_async(&url1).await.unwrap();
+        for _ in 0..40 {
+            if daemon.pool.bridge_connected() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            daemon.pool.bridge_client_info().unwrap().version.as_deref(),
+            Some("1.0.0")
+        );
+
+        // Second extension connects before first closes -> replaces atomically
+        let url2 = format!("ws://127.0.0.1:{port}/bridge/{token}?version=2.0.0");
+        let (ws2, _) = tokio_tungstenite::connect_async(&url2).await.unwrap();
+        let (mut ext2_sink, mut ext2_stream) = ws2.split();
+        let ext2_task = tokio::spawn(async move {
+            while let Some(Ok(Message::Text(text))) = ext2_stream.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_i64().unwrap();
+                let method = req["method"].as_str().unwrap_or("");
+                let reply = match method {
+                    "Target.attachToBrowserTarget" => {
+                        json!({ "id": id, "error": { "code": -32601, "message": "unsupported" } })
+                    }
+                    "Browser.getVersion" => {
+                        json!({ "id": id, "result": { "product": "Chrome/146-ext-v2" } })
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                if ext2_sink
+                    .send(Message::Text(reply.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        for _ in 0..40 {
+            if daemon
+                .pool
+                .bridge_client_info()
+                .and_then(|i| i.version)
+                .as_deref()
+                == Some("2.0.0")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Drop first socket after replacement; generation guard ensures second stays registered!
+        drop(ws1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(daemon.pool.bridge_connected());
+        assert_eq!(
+            daemon.pool.bridge_client_info().unwrap().version.as_deref(),
+            Some("2.0.0")
+        );
+
+        // CDP client routes to second extension
+        let cdp_url = format!("ws://127.0.0.1:{port}/cdp/{token}?activePort=extension");
+        let (mut client_ws, _) = tokio_tungstenite::connect_async(&cdp_url).await.unwrap();
+        client_ws
+            .send(Message::Text(
+                json!({ "id": 1, "method": "Browser.getVersion" })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let msg = timeout(Duration::from_secs(3), client_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let resp: Value = serde_json::from_str(&msg.into_text().unwrap()).unwrap();
+        assert_eq!(resp["result"]["product"], "Chrome/146-ext-v2");
+
+        ext2_task.abort();
+        server_task.abort();
     }
 }

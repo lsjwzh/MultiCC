@@ -19,7 +19,10 @@ SRC="$HERE/MultiCCAgent.swift"
 SRC_H264="$HERE/MultiCCAgentH264.swift"
 SRC_REMOTE="$HERE/MultiCCAgentRemoteInput.swift"
 SRC_PERMISSIONS="$HERE/AgentPermissions.swift"
+SRC_OVERLAY="$HERE/MultiCCAgentOverlay.swift"
+SRC_POLICY="$HERE/MultiCCAgentPolicy.swift"
 BRIDGE="$HERE/LidBrightnessBridge.m"
+VDisplay_BRIDGE="$HERE/VirtualDisplayBridge.m"
 HEADER="$HERE/LidBrightnessBridge.h"
 OUT="${1:?usage: build.sh OUT [ARCH...]}"
 shift
@@ -44,9 +47,11 @@ SLICES=""
 for arch in "$@"; do
   case "$arch" in arm64|x86_64) ;; *) echo "build.sh: unsupported arch $arch" >&2; exit 2 ;; esac
   xcrun clang -O2 -fobjc-arc -target "$arch-apple-macos11.0" -c "$BRIDGE" -o "$WORK/$arch-bridge.o"
+  xcrun clang -O2 -fobjc-arc -target "$arch-apple-macos11.0" -c "$VDisplay_BRIDGE" -o "$WORK/$arch-vdisplay.o"
   # shellcheck disable=SC2086
   xcrun swiftc -O -target "$arch-apple-macos11.0" -import-objc-header "$HEADER" $WEAK \
-    -o "$WORK/$arch" "$WORK/main.swift" "$SRC_H264" "$SRC_REMOTE" "$SRC_PERMISSIONS" "$WORK/$arch-bridge.o"
+    -o "$WORK/$arch" "$WORK/main.swift" "$SRC_H264" "$SRC_REMOTE" "$SRC_PERMISSIONS" "$SRC_OVERLAY" "$SRC_POLICY" \
+    "$WORK/$arch-bridge.o" "$WORK/$arch-vdisplay.o"
   SLICES="$SLICES $WORK/$arch"
 done
 # shellcheck disable=SC2086
