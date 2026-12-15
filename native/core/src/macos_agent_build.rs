@@ -42,3 +42,12 @@ pub fn hash_sources<B: AsRef<[u8]>, E>(
 pub fn shipped_hash(directory: &Path) -> io::Result<String> {
     hash_sources(|file| fs::read(directory.join(file)))
 }
+
+/// Before signer stamps were introduced all installed Agent bundles were
+/// ad-hoc signed. Other I/O errors are not evidence of a legacy install.
+pub fn installed_is_adhoc(app: &Path) -> bool {
+    match fs::read_to_string(app.join("Contents/Resources/signer")) {
+        Ok(value) => value.trim() == "-",
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    }
+}

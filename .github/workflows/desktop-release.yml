@@ -6,11 +6,9 @@ name: desktop-release
 #
 # workflow_dispatch runs the build/validation half only — no release, no tag.
 #
-# Signing: builds are unsigned by default. Providing the MAC_* secrets below
-# signs + notarizes the macOS dmg; absence is reported as an explicit unsigned
-# status in the build log and in the SIGNING-STATUS-*.txt assets — never
-# silently skipped and never claimed as signed. Windows/Linux artifacts are
-# always unsigned and pinned by SHA-256.
+# Tagged macOS releases require a Developer ID for the complete Agent.app.
+# Manual non-release builds can remain unsigned. Windows/Linux artifacts are
+# unsigned and pinned by SHA-256.
 
 on:
   push:
@@ -138,6 +136,15 @@ jobs:
       # belongs to one arch only. Staging once on the arm64 runner is exactly
       # how the x64 dmg once ended up carrying an arm64 binary — it installs
       # fine, and only the first require() on an Intel Mac fails.
+      - name: Import macOS Agent release signing identity
+        if: matrix.platform == 'macos'
+        shell: bash
+        env:
+          MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          MULTICC_AGENT_SIGNING_REQUIRED: ${{ github.event_name == 'push' && '1' || '0' }}
+        run: bash scripts/macos-agent/setup-release-signing.sh
+
       - name: Stage and package per arch
         shell: bash
         working-directory: desktop
@@ -273,6 +280,29 @@ jobs:
               codesign --verify --strict --verbose=2 "$app_resources/multicc-standalone"
               codesign --verify --deep --strict --verbose=2 "$app_bundle"
             fi
+            if [ "${{ matrix.platform }}" = macos ] && [ -n "${MULTICC_AGENT_RELEASE_IDENTITY:-}" ]; then
+              rel="app-server/scripts/macos-agent/prebuilt/MultiCC Agent.app"
+              staged_agent=".staging/resources/$rel"
+              shipped_agent="$app_resources/$rel"
+              [ -f "$app_resources/app-server/scripts/macos-agent/prebuilt/release-signature-required" ]
+              bash ../scripts/macos-agent/verify-release-agent.sh "$shipped_agent"
+              # The outer signer must not change any part of the sealed Agent.
+              cmp "$staged_agent/Contents/_CodeSignature/CodeResources" "$shipped_agent/Contents/_CodeSignature/CodeResources"
+              staged_hash="$(codesign -dv --verbose=4 "$staged_agent" 2>&1 | sed -n 's/^CDHash=//p')"
+              shipped_hash="$(codesign -dv --verbose=4 "$shipped_agent" 2>&1 | sed -n 's/^CDHash=//p')"
+              [ -n "$staged_hash" ] && [ "$staged_hash" = "$shipped_hash" ]
+              mount="$RUNNER_TEMP/multicc-dmg-$arch"
+              mkdir -p "$mount"
+              hdiutil attach -readonly -nobrowse -mountpoint "$mount" "dist/multicc-desktop-$(node -p 'require("./package.json").version')-macos-$arch.dmg" >/dev/null
+              dmg_agent="$mount/MultiCC.app/Contents/Resources/$rel"
+              if ! [ -f "$mount/MultiCC.app/Contents/Resources/app-server/scripts/macos-agent/prebuilt/release-signature-required" ] || ! bash ../scripts/macos-agent/verify-release-agent.sh "$dmg_agent" || ! cmp "$staged_agent/Contents/_CodeSignature/CodeResources" "$dmg_agent/Contents/_CodeSignature/CodeResources"; then
+                hdiutil detach "$mount" >/dev/null || true
+                exit 1
+              fi
+              dmg_hash="$(codesign -dv --verbose=4 "$dmg_agent" 2>&1 | sed -n 's/^CDHash=//p')"
+              hdiutil detach "$mount" >/dev/null
+              [ -n "$dmg_hash" ] && [ "$staged_hash" = "$dmg_hash" ]
+            fi
             echo "$app_resources carries the standalone tree"
             dependency_verify_flags=()
             if [ "$host_arch" != "$arch" ]; then
@@ -312,6 +342,11 @@ jobs:
             desktop/dist/SIGNING-STATUS-*.txt
           if-no-files-found: error
           retention-days: 14
+
+      - name: Remove macOS Agent signing keychain
+        if: always() && matrix.platform == 'macos'
+        shell: bash
+        run: security delete-keychain "$RUNNER_TEMP/multicc-agent-release.keychain-db" 2>/dev/null || true
 
   service:
     name: Rust production service (${{ matrix.platform }}-${{ matrix.arch }})
@@ -472,7 +507,18 @@ jobs:
           fi
           node scripts/build-plugin-binaries.js --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}"
 
+      - name: Import macOS Agent release signing identity
+        if: matrix.platform == 'darwin'
+        shell: bash
+        env:
+          MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          MULTICC_AGENT_SIGNING_REQUIRED: ${{ github.event_name == 'push' && '1' || '0' }}
+        run: bash scripts/macos-agent/setup-release-signing.sh
+
       - name: Build standalone package
+        # The same release certificate signs the standalone Agent as the desktop Agent.
+        # The keychain is created in the previous step and removed after artifact upload.
         shell: bash
         run: |
           set -euo pipefail
@@ -495,6 +541,21 @@ jobs:
             --platform "${{ matrix.platform }}" \
             --arch "${{ matrix.arch }}" \
             --out dist-standalone $extra_flags
+
+      - name: Verify signed Agent in standalone archive
+        if: matrix.platform == 'darwin' && env.MULTICC_AGENT_RELEASE_IDENTITY != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(node -p 'require("./package.json").version')"
+          name="multicc-standalone-$version-darwin-${{ matrix.arch }}"
+          rel="$name/MultiCC.app/Contents/Resources/app-server/scripts/macos-agent/prebuilt"
+          target="$RUNNER_TEMP/multicc-agent-archive-check"
+          mkdir -p "$target"
+          tar -xzf "dist-standalone/$name.tar.gz" -C "$target" "$rel/MultiCC Agent.app" "$rel/release-signature-required"
+          bash scripts/macos-agent/verify-release-agent.sh "$target/$rel/MultiCC Agent.app"
+          [ -f "$target/$rel/release-signature-required" ]
+          rm -rf "$target"
 
       # 远控二进制、CDP 网关和 Rust 前门必须真的进了 tar/zip：tar 会保留权限位，
       # zip 不需要，但都必须在解包后还能执行、还能说出协议版本。这里直接看产物目录
@@ -673,6 +734,11 @@ jobs:
             dist-standalone/*.zip.sha256
           if-no-files-found: error
           retention-days: 14
+
+      - name: Remove macOS Agent signing keychain
+        if: always() && matrix.platform == 'darwin'
+        shell: bash
+        run: security delete-keychain "$RUNNER_TEMP/multicc-agent-release.keychain-db" 2>/dev/null || true
 
   release:
     name: 发布桌面与 standalone 资产

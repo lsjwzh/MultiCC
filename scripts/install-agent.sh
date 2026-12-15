@@ -15,10 +15,9 @@
 # "uninstall" turns that off (marker file auto-install-disabled); a manual
 # "install" turns it back on.
 #
-# Binary: the release package ships a prebuilt universal one
-# (macos-agent/prebuilt/, with the SHA-256 of the source it was built from);
-# it is used when it matches the source. Otherwise build it here, which needs
-# the Xcode command line tools.
+# Release packages may carry a complete Developer ID signed Agent.app. Verify
+# its publisher and source stamp, then install it without changing its sealed
+# contents. Source checkouts instead compile/sign locally as described below.
 #
 # Layout:
 #   /Applications/MultiCC Agent.app        the ONE program that holds the
@@ -52,6 +51,8 @@ LABEL=com.multicc.agent
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$HERE/macos-agent/MultiCCAgent.swift"
 PREBUILT="${MULTICC_AGENT_PREBUILT:-$HERE/macos-agent/prebuilt}"
+PREBUILT_APP="$PREBUILT/MultiCC Agent.app"
+RELEASE_REQUIREMENT='=identifier "com.multicc.agent" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "ZLU7927WFP"'
 APP="${MULTICC_AGENT_APP:-/Applications/MultiCC Agent.app}"
 LEGACY_APP="${MULTICC_AGENT_LEGACY_APP:-$HOME/Applications/MultiCC Agent.app}"
 # A custom installation is isolated unless its legacy path is explicit too.
@@ -146,9 +147,35 @@ case "$SUM" in *[!0-9a-f]*) die "invalid Agent source hash" ;; esac
 STAMP="$APP/Contents/Resources/source.sha256"
 SIGNER_STAMP="$APP/Contents/Resources/signer"
 INSTALLED_SIGNER="$(cat "$SIGNER_STAMP" 2>/dev/null || true)"
-SIGNER="$(signing_identity)" || exit $?
 BUILD="$(sed -n 's/.*"build"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$HERE/macos-agent/agent-build.json" 2>/dev/null | head -n 1)"
 [ -n "$BUILD" ] || BUILD=0
+RELEASE_APP=""
+if [ -e "$PREBUILT/release-signature-required" ] && [ ! -e "$PREBUILT_APP" ] && [ -z "${MULTICC_AGENT_SIGN_IDENTITY:-}" ]; then
+  die "this package requires a pre-signed Agent, but the bundle is missing"
+fi
+if [ -e "$PREBUILT_APP" ] && [ -z "${MULTICC_AGENT_SIGN_IDENTITY:-}" ]; then
+  [ -d "$PREBUILT_APP" ] && [ ! -L "$PREBUILT_APP" ] || die "invalid pre-signed Agent bundle"
+  codesign --verify --strict -R "$RELEASE_REQUIREMENT" "$PREBUILT_APP" 2>/dev/null \
+    || die "pre-signed Agent failed publisher or integrity verification"
+  [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PREBUILT_APP/Contents/Info.plist" 2>/dev/null || true)" = "$LABEL" ] \
+    || die "pre-signed Agent has the wrong bundle identifier"
+  [ "$(cat "$PREBUILT_APP/Contents/Resources/source.sha256" 2>/dev/null || true)" = "$SUM" ] \
+    || die "pre-signed Agent source does not match this package"
+  [ -x "$PREBUILT_APP/Contents/MacOS/MultiCCAgent" ] || die "pre-signed Agent is not executable"
+  SIGNER="$(cat "$PREBUILT_APP/Contents/Resources/signer" 2>/dev/null || true)"
+  [ -n "$SIGNER" ] && [ "$SIGNER" != - ] || die "pre-signed Agent has no signer stamp"
+  rm -rf "$APP"
+  /usr/bin/ditto "$PREBUILT_APP" "$APP"
+  codesign --verify --strict -R "$RELEASE_REQUIREMENT" "$APP" 2>/dev/null \
+    || die "staged pre-signed Agent failed verification"
+  [ "$(cat "$APP/Contents/Resources/source.sha256" 2>/dev/null || true)" = "$SUM" ] \
+    || die "staged pre-signed Agent source does not match this package"
+  [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist" 2>/dev/null || true)" = "$LABEL" ] \
+    || die "staged pre-signed Agent has the wrong bundle identifier"
+  RELEASE_APP=1
+  echo "multicc-agent: using verified pre-signed Agent"
+else
+SIGNER="$(signing_identity)" || exit $?
 REBUILT=""
 RESOURCES_CHANGED=""
 if [ -x "$BIN" ] && [ "$(cat "$STAMP" 2>/dev/null)" = "$SUM" ]; then
@@ -227,6 +254,7 @@ if [ -n "$REBUILT" ] || [ -n "$RESOURCES_CHANGED" ] || [ "$(cat "$SIGNER_STAMP" 
     echo "multicc-agent: signing identity changed — remove and re-add MultiCC Agent in System Settings once; later rebuilds keep the grants"
   fi
 fi
+fi
 echo "multicc-agent: requirement $(codesign -dr - "$APP" 2>/dev/null | sed -n 's/^#* *designated => //p')"
 
 # Only this fixed file-copy operation can elevate. Cancellation leaves the old
@@ -234,7 +262,90 @@ echo "multicc-agent: requirement $(codesign -dr - "$APP" 2>/dev/null | sed -n 's
 [ ! -L "$TARGET_APP" ] || die "refusing to replace an App symlink: $TARGET_APP"
 if [ ! -d "$TARGET_APP" ] || ! /usr/bin/diff -qr "$APP" "$TARGET_APP" >/dev/null 2>&1; then
   codesign --verify --strict "$APP" 2>/dev/null || die "staged signature does not verify"
-  if ! /usr/bin/ditto "$APP" "$TARGET_APP" 2>/dev/null; then
+  if [ -n "$RELEASE_APP" ]; then
+    # ditto merges directories: old sealed files would remain in the new App.
+    # Stage alongside the destination, verify, then swap with a rollback copy.
+    REPLACE_SCRIPT="$WORK/replace-app.sh"
+    cat > "$REPLACE_SCRIPT" <<'REPLACE'
+#!/bin/sh
+set -eu
+source_app="$1"
+target_app="$2"
+requirement="$3"
+expected_source="$4"
+parent="$(dirname "$target_app")"
+work="$(mktemp -d "$parent/.multicc-agent-replace.XXXXXX")"
+old_moved=""
+new_moved=""
+cleanup() {
+  if [ -n "$new_moved" ]; then rm -rf "$target_app"; fi
+  if [ -n "$old_moved" ]; then
+    /bin/mv "$work/previous.app" "$target_app" || { echo "multicc-agent: restore previous Agent from $work/previous.app" >&2; return; }
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+[ ! -L "$target_app" ] || exit 1
+/usr/bin/ditto "$source_app" "$work/new.app"
+codesign --verify --strict -R "$requirement" "$work/new.app" >/dev/null 2>&1
+[ "$(cat "$work/new.app/Contents/Resources/source.sha256" 2>/dev/null || true)" = "$expected_source" ]
+if [ -e "$target_app" ]; then
+  /bin/mv "$target_app" "$work/previous.app"
+  old_moved=1
+fi
+/bin/mv "$work/new.app" "$target_app"
+new_moved=1
+codesign --verify --strict -R "$requirement" "$target_app" >/dev/null 2>&1
+old_moved=""
+new_moved=""
+REPLACE
+    if [ -w "$(dirname "$TARGET_APP")" ]; then
+      /bin/sh "$REPLACE_SCRIPT" "$APP" "$TARGET_APP" "$RELEASE_REQUIREMENT" "$SUM" \
+        || die "cannot safely replace $TARGET_APP; previous Agent preserved"
+    else
+      [ -z "$NO_LAUNCHCTL" ] || die "cannot replace $TARGET_APP"
+      /usr/bin/osascript - "$APP" "$TARGET_APP" "$RELEASE_REQUIREMENT" "$SUM" <<'APPLESCRIPT' \
+        || die "installation in Applications was not authorized; the previous Agent remains configured"
+on run argv
+  -- This program is literal, not a user-writable temporary script. All four
+  -- arguments are shell-quoted; verify the copied bundle again after elevation.
+  set copyCommand to "set -eu
+source_app=" & quoted form of (item 1 of argv) & "
+target_app=" & quoted form of (item 2 of argv) & "
+requirement=" & quoted form of (item 3 of argv) & "
+expected_source=" & quoted form of (item 4 of argv) & "
+parent=\"$(/usr/bin/dirname \"$target_app\")\"
+work=\"$(/usr/bin/mktemp -d \"$parent/.multicc-agent-replace.XXXXXX\")\"
+old_moved=
+new_moved=
+cleanup() {
+  if [ -n \"$new_moved\" ]; then /bin/rm -rf \"$target_app\"; fi
+  if [ -n \"$old_moved\" ]; then
+    /bin/mv \"$work/previous.app\" \"$target_app\" || { echo \"multicc-agent: restore previous Agent from $work/previous.app\" >&2; return; }
+  fi
+  /bin/rm -rf \"$work\"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+[ ! -L \"$target_app\" ] || exit 1
+/usr/bin/ditto \"$source_app\" \"$work/new.app\"
+/usr/bin/codesign --verify --strict -R \"$requirement\" \"$work/new.app\" >/dev/null 2>&1
+[ \"$(/bin/cat \"$work/new.app/Contents/Resources/source.sha256\" 2>/dev/null || true)\" = \"$expected_source\" ]
+if [ -e \"$target_app\" ]; then
+  /bin/mv \"$target_app\" \"$work/previous.app\"
+  old_moved=1
+fi
+/bin/mv \"$work/new.app\" \"$target_app\"
+new_moved=1
+/usr/bin/codesign --verify --strict -R \"$requirement\" \"$target_app\" >/dev/null 2>&1
+old_moved=
+new_moved="
+  do shell script "/bin/sh -c " & quoted form of copyCommand with prompt "MultiCC 需要将桌面助手安装到全局「应用程序」目录。" with administrator privileges
+end run
+APPLESCRIPT
+    fi
+  elif ! /usr/bin/ditto "$APP" "$TARGET_APP" 2>/dev/null; then
     [ -z "$NO_LAUNCHCTL" ] || die "cannot write $TARGET_APP"
     /usr/bin/osascript - "$APP" "$TARGET_APP" <<'APPLESCRIPT' \
       || die "installation in Applications was not authorized; the previous Agent remains configured"
@@ -247,7 +358,11 @@ APPLESCRIPT
 fi
 APP="$TARGET_APP"
 BIN="$APP/Contents/MacOS/MultiCCAgent"
-codesign --verify --strict "$APP" 2>/dev/null || die "installed signature does not verify"
+if [ -n "$RELEASE_APP" ]; then
+  codesign --verify --strict -R "$RELEASE_REQUIREMENT" "$APP" 2>/dev/null || die "installed signature does not verify"
+else
+  codesign --verify --strict "$APP" 2>/dev/null || die "installed signature does not verify"
+fi
 
 # Register the finished, signed bundle so System Settings can resolve its
 # display name and icon. This registers an app, never grants TCC permissions.
