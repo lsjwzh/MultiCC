@@ -882,6 +882,15 @@ const REVIEWED_EXEMPTIONS = Object.freeze({
     maxBytes: 753457,
     reason: 'generated bilingual dictionary (scripts/generate-i18n.js) — data, not hand-written source',
   }),
+  // 第一方文件，不是 vendored/生成物：macOS Agent 原生桥（desktop-agent / cdp-bridge
+  // 功能）正由并发会话高速开发，行数越过默认 3000 行预算。2026-12-15 发版时经用户明确
+  // 授权「不用管行数限制」放行 v2.27.15，登记为已复核豁免，天花板压在 5000 行绝对上限。
+  // 这是临时签核：功能稳定后应由作者把原生桥按职责拆分回 3000 行以内，再删除本条豁免。
+  'scripts/macos-agent/MultiCCAgent.swift': Object.freeze({
+    maxLines: ABSOLUTE_EXCEPTION_MAX_LINES,
+    maxBytes: DEFAULT_MAX_BYTES,
+    reason: 'first-party macOS Agent native bridge under active desktop-agent development — user-authorized temporary exemption (2026-12-15), split pending',
+  }),
 });
 
 function countLines(text) {
