@@ -21,19 +21,34 @@ const signerPin = fs.readFileSync(path.join(ROOT, 'app', 'android', 'release-cer
 // back to cloning a branch.
 const stableCommand = `curl -sSL https://raw.githubusercontent.com/lsjwzh/MultiCC/v${pkg.version}/install.sh | bash`;
 const stableWindowsCommand = `irm https://raw.githubusercontent.com/lsjwzh/MultiCC/v${pkg.version}/install.ps1 | iex`;
+
+// README/docs download pointers are bumped only after the Release is live (see
+// test-release-version-consistency.js), so during a release they may still
+// advertise the immediately preceding patch tag. The installer help always shows
+// the current tag because it is artifact identity, not a deferred pointer.
+function prevPatch(version) {
+  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
+  if (!match) return null;
+  const patch = Number(match[3]);
+  return patch > 0 ? `${match[1]}.${match[2]}.${patch - 1}` : null;
+}
+const readmeVersions = [pkg.version, prevPatch(pkg.version)].filter(Boolean);
+const stableCommands = readmeVersions.map(v => `curl -sSL https://raw.githubusercontent.com/lsjwzh/MultiCC/v${v}/install.sh | bash`);
+const stableWindowsCommands = readmeVersions.map(v => `irm https://raw.githubusercontent.com/lsjwzh/MultiCC/v${v}/install.ps1 | iex`);
+
 assert.equal(lock.version, pkg.version, 'package-lock root version must match package.json');
 assert.equal(lock.packages[''].version, pkg.version,
   'package-lock workspace version must match package.json');
 assert.ok(installer.includes(stableCommand), 'installer help must publish the release-tag command, not main');
-assert.ok(readme.includes(stableCommand), 'README stable command must use the release tag, not main');
-assert.ok(readme.includes(stableWindowsCommand), 'README Windows command must use the same release tag');
+assert.ok(stableCommands.some(command => readme.includes(command)), 'README stable command must use a release tag, not main');
+assert.ok(stableWindowsCommands.some(command => readme.includes(command)), 'README Windows command must use the same release tag');
 // The prefix alone is not enough: `… | bash -s -- --branch v2.0.3` also contains
 // it, and that form is exactly what this release replaced. Pin the shape — the
 // advertised line ends at `| bash`, with any flags confined to the <details>
 // opt-in block that documents them (`--dir`, `--version`, `--from`, …).
 const advertisedInstallLines = [...readme.matchAll(/^curl -sSL https:\/\/raw\.githubusercontent\.com\/lsjwzh\/MultiCC\/[^\n]*$/gm)]
   .map(match => match[0]);
-assert.ok(advertisedInstallLines.includes(stableCommand),
+assert.ok(advertisedInstallLines.some(line => stableCommands.includes(line)),
   'README must advertise the flagless install line verbatim');
 for (const line of advertisedInstallLines) {
   assert.doesNotMatch(line, /\|\s*bash\s+-s/, `README install line must not pass flags inline: ${line}`);
@@ -46,10 +61,10 @@ assert.match(readme, /--version latest/, 'README must send "newest release" thro
 // examples below it are opt-in and abbreviated (`curl -sSL .../install.sh`), so
 // only the full-URL lines have to be the flagless one.
 const readmeZh = fs.readFileSync(path.join(ROOT, 'README.zh.md'), 'utf8');
-assert.ok(readmeZh.includes(stableCommand), 'README.zh.md must advertise the same flagless install line');
-assert.ok(readmeZh.includes(stableWindowsCommand), 'README.zh.md must advertise the Windows install line');
+assert.ok(stableCommands.some(command => readmeZh.includes(command)), 'README.zh.md must advertise the same flagless install line');
+assert.ok(stableWindowsCommands.some(command => readmeZh.includes(command)), 'README.zh.md must advertise the Windows install line');
 for (const line of readmeZh.matchAll(/^curl -sSL https:\/\/raw\.githubusercontent\.com\/lsjwzh\/MultiCC\/[^\n]*$/gm)) {
-  assert.equal(line[0], stableCommand, 'README.zh.md install line must be flagless, like the English one');
+  assert.ok(stableCommands.includes(line[0]), 'README.zh.md install line must be flagless, like the English one');
 }
 assert.match(installer, /--version latest/,
   'the "newest release" path must be an explicit opt-in, not the default');

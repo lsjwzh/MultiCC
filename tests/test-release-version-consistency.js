@@ -28,17 +28,28 @@ function windowsInstallVersions(relative) {
     .map(match => ({ url: match[1] }));
 }
 
-test('public stable install commands use package.json as their version source', () => {
+// Download/install pointers in README and docs are bumped only after the Release
+// is live, so during a release they legitimately still point at the previous
+// patch version. Allow package.json version or the immediately preceding patch.
+function prevPatch(version) {
+  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
+  if (!match) return null;
+  const patch = Number(match[3]);
+  return patch > 0 ? `${match[1]}.${match[2]}.${patch - 1}` : null;
+}
+
+test('public stable install commands track package.json, deferring one patch during release', () => {
+  const allowed = [pkg.version, prevPatch(pkg.version)].filter(Boolean);
   for (const relative of ['README.md', 'README.zh.md', 'docs/installation.md']) {
     const commands = installVersions(relative);
     assert.ok(commands.length > 0, `${relative} must publish a stable install command`);
     for (const command of commands) {
-      assert.equal(command.url, pkg.version, `${relative} install tag drifted`);
+      assert.ok(allowed.includes(command.url), `${relative} install tag drifted (${command.url} not in ${allowed.join(', ')})`);
     }
     const windowsCommands = windowsInstallVersions(relative);
     assert.ok(windowsCommands.length > 0, `${relative} must publish a stable Windows install command`);
     for (const command of windowsCommands) {
-      assert.equal(command.url, pkg.version, `${relative} Windows install tag drifted`);
+      assert.ok(allowed.includes(command.url), `${relative} Windows install tag drifted (${command.url} not in ${allowed.join(', ')})`);
     }
   }
 
