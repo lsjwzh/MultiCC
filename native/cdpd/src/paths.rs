@@ -339,9 +339,8 @@ pub fn chrome_channel_path(alias: &str) -> Option<PathBuf> {
 
 /// 用户日常 Chrome（默认 profile）的 DevToolsActivePort。
 pub fn default_active_port_file() -> PathBuf {
-    chrome_channel_path("default").unwrap_or_else(|| {
-        current_profile_base().join("DevToolsActivePort")
-    })
+    chrome_channel_path("default")
+        .unwrap_or_else(|| current_profile_base().join("DevToolsActivePort"))
 }
 
 /// 解析 DevToolsActivePort，兼容：
@@ -555,7 +554,11 @@ pub async fn discover_channels(candidates: &[ChromeChannelCandidate]) -> Vec<Dis
 }
 
 /// 当默认/指定渠道 DevToolsActivePort 缺失时给出清晰、可执行的诊断提示。
-pub fn missing_active_port_diagnostic(spec: &str, path: &Path, io_error: &std::io::Error) -> String {
+pub fn missing_active_port_diagnostic(
+    spec: &str,
+    path: &Path,
+    io_error: &std::io::Error,
+) -> String {
     let channel_hint = if canonical_channel_alias(spec).is_some() || is_auto_alias(spec) {
         "Note: Chrome 136+ blocks --remote-debugging-port on the default user data directory. \
          Enable native remote debugging in Chrome 144/146+ at chrome://inspect/#remote-debugging \
@@ -605,15 +608,21 @@ mod tests {
         assert_eq!(mac.len(), 5);
         assert_eq!(
             mac[0].path,
-            PathBuf::from("/Users/alice/Library/Application Support/Google/Chrome/DevToolsActivePort")
+            PathBuf::from(
+                "/Users/alice/Library/Application Support/Google/Chrome/DevToolsActivePort"
+            )
         );
         assert_eq!(
             chrome_channel_path_for("macos", Path::new("/Users/alice"), "chrome-beta").unwrap(),
-            PathBuf::from("/Users/alice/Library/Application Support/Google/Chrome Beta/DevToolsActivePort")
+            PathBuf::from(
+                "/Users/alice/Library/Application Support/Google/Chrome Beta/DevToolsActivePort"
+            )
         );
         assert_eq!(
             chrome_channel_path_for("macos", Path::new("/Users/alice"), "chrome-canary").unwrap(),
-            PathBuf::from("/Users/alice/Library/Application Support/Google/Chrome Canary/DevToolsActivePort")
+            PathBuf::from(
+                "/Users/alice/Library/Application Support/Google/Chrome Canary/DevToolsActivePort"
+            )
         );
         assert_eq!(
             chrome_channel_path_for("macos", Path::new("/Users/alice"), "chromium").unwrap(),
@@ -621,7 +630,9 @@ mod tests {
         );
         assert_eq!(
             chrome_channel_path_for("macos", Path::new("/Users/alice"), "edge").unwrap(),
-            PathBuf::from("/Users/alice/Library/Application Support/Microsoft Edge/DevToolsActivePort")
+            PathBuf::from(
+                "/Users/alice/Library/Application Support/Microsoft Edge/DevToolsActivePort"
+            )
         );
 
         let linux = chrome_channel_candidates_for("linux", Path::new("/home/alice"));
@@ -634,7 +645,8 @@ mod tests {
             PathBuf::from("/home/alice/.config/chromium/DevToolsActivePort")
         );
 
-        let win = chrome_channel_candidates_for("windows", Path::new("C:\\Users\\alice\\AppData\\Local"));
+        let win =
+            chrome_channel_candidates_for("windows", Path::new("C:\\Users\\alice\\AppData\\Local"));
         assert!(win[0]
             .path
             .to_string_lossy()
@@ -655,7 +667,10 @@ mod tests {
         assert_eq!(std_ep.host, "127.0.0.1");
         assert_eq!(std_ep.port, 58142);
         assert_eq!(std_ep.path, "/devtools/browser/abc-123");
-        assert_eq!(std_ep.ws_url, "ws://127.0.0.1:58142/devtools/browser/abc-123");
+        assert_eq!(
+            std_ep.ws_url,
+            "ws://127.0.0.1:58142/devtools/browser/abc-123"
+        );
 
         let host_ep =
             parse_active_port_endpoint("localhost:9222\r\n/devtools/browser/def\r\n").unwrap();
@@ -672,7 +687,10 @@ mod tests {
             parse_active_port_endpoint("ws://127.0.0.1:9444/devtools/browser/full-url").unwrap();
         assert_eq!(ws_ep.port, 9444);
         assert_eq!(ws_ep.path, "/devtools/browser/full-url");
-        assert_eq!(ws_ep.ws_url, "ws://127.0.0.1:9444/devtools/browser/full-url");
+        assert_eq!(
+            ws_ep.ws_url,
+            "ws://127.0.0.1:9444/devtools/browser/full-url"
+        );
 
         // Invalid formats must still be rejected.
         assert!(parse_active_port_endpoint("0\n/devtools/browser/abc").is_none());
@@ -684,7 +702,8 @@ mod tests {
     #[test]
     fn missing_default_diagnostic_mentions_chrome_146_and_extension_bridge() {
         let err = std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory");
-        let msg = missing_active_port_diagnostic("default", Path::new("/tmp/DevToolsActivePort"), &err);
+        let msg =
+            missing_active_port_diagnostic("default", Path::new("/tmp/DevToolsActivePort"), &err);
         assert!(msg.contains("Chrome 136+"));
         assert!(msg.contains("chrome://inspect/#remote-debugging"));
         assert!(msg.contains("extensions/multicc-cdp-bridge"));
@@ -692,24 +711,34 @@ mod tests {
 
     #[tokio::test]
     async fn discover_channels_detects_live_and_stale_active_port_files() {
-        let dir = std::env::temp_dir().join(format!(
-            "multicc-cdpd-discover-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("multicc-cdpd-discover-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
         let live_port = listener.local_addr().unwrap().port();
         let live_file = dir.join("live-DevToolsActivePort");
-        std::fs::write(&live_file, format!("{live_port}\n/devtools/browser/live-id\n")).unwrap();
+        std::fs::write(
+            &live_file,
+            format!("{live_port}\n/devtools/browser/live-id\n"),
+        )
+        .unwrap();
 
         // Bind then drop to obtain an unused closed port.
-        let closed_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let closed_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
         let dead_port = closed_listener.local_addr().unwrap().port();
         drop(closed_listener);
         let stale_file = dir.join("stale-DevToolsActivePort");
-        std::fs::write(&stale_file, format!("{dead_port}\n/devtools/browser/dead-id\n")).unwrap();
+        std::fs::write(
+            &stale_file,
+            format!("{dead_port}\n/devtools/browser/dead-id\n"),
+        )
+        .unwrap();
 
         let missing_file = dir.join("missing-DevToolsActivePort");
 

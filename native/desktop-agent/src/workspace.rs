@@ -27,7 +27,13 @@ fn is_truthy(v: Option<&str>) -> bool {
     matches!(
         v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
         Some("1" | "true" | "yes" | "on" | "enabled")
-    ) || v.is_some_and(|s| !s.trim().is_empty() && !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+    ) || v.is_some_and(|s| {
+        !s.trim().is_empty()
+            && !matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+    })
 }
 
 pub fn detect_workspace_from_env(

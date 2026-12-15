@@ -130,11 +130,7 @@ async fn handle(stream: TcpStream, daemon: Arc<Daemon>) {
                 .get(http::header::USER_AGENT)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
-            let info = parse_bridge_info(
-                request.uri().query().unwrap_or(""),
-                origin,
-                user_agent,
-            );
+            let info = parse_bridge_info(request.uri().query().unwrap_or(""), origin, user_agent);
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Route::Bridge(info));
             Ok(response)
         } else {
@@ -418,7 +414,9 @@ mod tests {
 
     #[test]
     fn bridge_origin_policy_allows_extensions_and_blocks_web_origins() {
-        assert!(is_allowed_bridge_origin("chrome-extension://abcdefghijklmnop"));
+        assert!(is_allowed_bridge_origin(
+            "chrome-extension://abcdefghijklmnop"
+        ));
         assert!(is_allowed_bridge_origin("edge-extension://1234"));
         assert!(is_allowed_bridge_origin("extension://custom"));
         assert!(!is_allowed_bridge_origin("https://evil.example"));
@@ -432,10 +430,8 @@ mod tests {
         use tokio::time::{timeout, Duration};
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-        let dir = std::env::temp_dir().join(format!(
-            "multicc-cdpd-bridge-e2e-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("multicc-cdpd-bridge-e2e-{}", std::process::id()));
         let paths = crate::paths::Paths {
             socket: dir.join("cdp.sock"),
             lock: dir.join("cdpd.lock"),
@@ -566,7 +562,10 @@ mod tests {
         }
         let status = daemon.status().await;
         assert_eq!(status["bridgeConnected"], true);
-        assert_eq!(status["bridgeClientInfo"]["extensionId"], "abcdefghijklmnop");
+        assert_eq!(
+            status["bridgeClientInfo"]["extensionId"],
+            "abcdefghijklmnop"
+        );
         assert_eq!(status["bridgeClientInfo"]["version"], "0.1.0");
         assert_eq!(
             status["bridgeEndpoint"],
@@ -574,7 +573,8 @@ mod tests {
         );
 
         // 3. Connect CDP client to /cdp/<token>?activePort=extension&lane=test&ttl=0
-        let cdp_url = format!("ws://127.0.0.1:{port}/cdp/{token}?activePort=extension&lane=test&ttl=0");
+        let cdp_url =
+            format!("ws://127.0.0.1:{port}/cdp/{token}?activePort=extension&lane=test&ttl=0");
         let (mut client_ws, _) = tokio_tungstenite::connect_async(&cdp_url).await.unwrap();
 
         // Target.getTargets

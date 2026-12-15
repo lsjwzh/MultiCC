@@ -6,8 +6,7 @@ use std::time::Duration;
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 pub const DEFAULT_MAX_BYTES: usize = 262_144;
-pub const ACCEPT_MARKDOWN_HEADER: &str =
-    "text/markdown, text/plain;q=0.9, text/html;q=0.5";
+pub const ACCEPT_MARKDOWN_HEADER: &str = "text/markdown, text/plain;q=0.9, text/html;q=0.5";
 
 pub fn is_markdown_content_type(content_type: &str) -> bool {
     let media_type = content_type

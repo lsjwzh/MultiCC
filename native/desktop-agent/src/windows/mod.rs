@@ -416,10 +416,7 @@ impl State {
                     obj.insert("allowSystem".into(), req["allowSystem"].clone());
                 }
                 if !obj.contains_key("yieldOnMouseMove") {
-                    obj.insert(
-                        "yieldOnMouseMove".into(),
-                        json!(spec.yield_on_mouse_move),
-                    );
+                    obj.insert("yieldOnMouseMove".into(), json!(spec.yield_on_mouse_move));
                 }
             }
             let res = self.dispatch(step_req, cancel.clone());
@@ -657,10 +654,11 @@ impl State {
             Ok(()) => {
                 if let Some((ex, ey)) = end_point {
                     let pos = cursor_pos().unwrap_or((ex, ey));
-                    self.control
-                        .lock()
-                        .unwrap()
-                        .record_injected_cursor(pos.0, pos.1, Instant::now());
+                    self.control.lock().unwrap().record_injected_cursor(
+                        pos.0,
+                        pos.1,
+                        Instant::now(),
+                    );
                 }
                 json!({"ok":true,"op":op})
             }

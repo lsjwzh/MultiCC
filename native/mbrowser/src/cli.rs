@@ -413,7 +413,15 @@ fn merge_page_flags(base: Value, parsed: &ParsedArgs) -> Value {
     if parsed.flag_bool("idle") {
         obj.insert("idle".into(), json!(true));
     }
-    for key in ["ms", "maxChars", "timeout", "px", "direction", "quietMs", "delayMs"] {
+    for key in [
+        "ms",
+        "maxChars",
+        "timeout",
+        "px",
+        "direction",
+        "quietMs",
+        "delayMs",
+    ] {
         if let Some(v) = parsed.flags.get(key) {
             obj.insert(key.to_string(), v.clone());
         }
@@ -544,8 +552,9 @@ fn load_steps_from_cli(parsed: &ParsedArgs, stdin_pos_idx: usize) -> MbResult<Ve
     let raw = if let Some(inline) = parsed.flag_str("steps") {
         inline.to_string()
     } else if let Some(file_path) = parsed.flag_str("file") {
-        std::fs::read_to_string(file_path)
-            .map_err(|e| MbError::new("io", format!("failed to read steps file {file_path}: {e}")))?
+        std::fs::read_to_string(file_path).map_err(|e| {
+            MbError::new("io", format!("failed to read steps file {file_path}: {e}"))
+        })?
     } else if parsed.positional.get(stdin_pos_idx).map(String::as_str) == Some("-") {
         let mut buf = String::new();
         std::io::stdin()
@@ -643,7 +652,9 @@ async fn dispatch_recipe_command(parsed: &ParsedArgs) -> MbResult<Value> {
         .positional
         .get(1)
         .map(String::as_str)
-        .ok_or_else(|| MbError::usage("recipe needs a subcommand: save | list | show | delete | run"))?;
+        .ok_or_else(|| {
+            MbError::usage("recipe needs a subcommand: save | list | show | delete | run")
+        })?;
     let dir = recipe::recipes_dir();
     match sub {
         "save" => {

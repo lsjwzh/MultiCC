@@ -102,9 +102,9 @@ impl Input {
 
     pub fn end_point(&self) -> Option<(i32, i32)> {
         match *self {
-            Input::Move(x, y)
-            | Input::Click(x, y, _, _)
-            | Input::Scroll(x, y, _, _) => Some((x, y)),
+            Input::Move(x, y) | Input::Click(x, y, _, _) | Input::Scroll(x, y, _, _) => {
+                Some((x, y))
+            }
             Input::Drag(_, _, x2, y2, _) => Some((x2, y2)),
             _ => None,
         }
@@ -310,8 +310,8 @@ pub fn evaluate_verify(req: &Value, fg_title: Option<&str>, fg_process: Option<&
             .to_ascii_lowercase()
             .trim_end_matches(".exe")
             .to_string();
-        let passed = !act_norm.is_empty()
-            && (act_norm == exp_norm || actual.eq_ignore_ascii_case(expected));
+        let passed =
+            !act_norm.is_empty() && (act_norm == exp_norm || actual.eq_ignore_ascii_case(expected));
         if !passed {
             all_passed = false;
         }

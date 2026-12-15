@@ -389,9 +389,8 @@ pub async fn dispatch(
         }
         "batch" => {
             pol.check_command("batch")?;
-            let session = session.ok_or_else(|| {
-                MbError::new("no_tab", "command batch requires an active tab")
-            })?;
+            let session = session
+                .ok_or_else(|| MbError::new("no_tab", "command batch requires an active tab"))?;
             run_batch(daemon, session, owner, args, &pol).await
         }
         "recipe-run" => {
@@ -1557,7 +1556,11 @@ async fn dispatch_page(
 
             if !secret.as_str().is_empty() {
                 session
-                    .send("Input.insertText", json!({ "text": secret.as_str() }), 15_000)
+                    .send(
+                        "Input.insertText",
+                        json!({ "text": secret.as_str() }),
+                        15_000,
+                    )
                     .await
                     .map_err(|e| {
                         // Never echo secret value in any error path

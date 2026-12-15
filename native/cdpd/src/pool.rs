@@ -15,9 +15,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
-use crate::paths::{
-    self, ChromeChannelCandidate, EXTENSION_BRIDGE_URL, LOOPBACK_PROBE_TIMEOUT,
-};
+use crate::paths::{self, ChromeChannelCandidate, EXTENSION_BRIDGE_URL, LOOPBACK_PROBE_TIMEOUT};
 use crate::upstream::{self, BrowserSink, BrowserStream, Cmd};
 
 pub enum Outcome {
@@ -590,7 +588,8 @@ mod tests {
 
     #[test]
     fn auto_resolution_prefers_live_chrome_then_falls_back_to_extension_bridge() {
-        let dir = std::env::temp_dir().join(format!("multicc-cdpd-auto-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("multicc-cdpd-auto-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
