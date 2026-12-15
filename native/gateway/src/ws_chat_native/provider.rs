@@ -1864,9 +1864,7 @@ fn effective_provider_selection(root: &Path, home: &Path, record: &V) -> Option<
         .get("providerSelection")
         .filter(|raw| js::truthy(raw))?;
     let raw = js::to_serde(raw);
-    Some(
-        crate::app::run_config_presets::enrich_official_global_smart_selection(root, home, &raw),
-    )
+    Some(crate::app::run_config_presets::enrich_official_global_smart_selection(root, home, &raw))
 }
 
 fn effective_smart_selection(root: &Path, home: &Path, record: &V) -> Option<Value> {
@@ -5445,10 +5443,8 @@ mod tests {
 
     #[test]
     fn official_global_smart_merges_server_override_and_codex_for_stale_mobile_record() {
-        let dir = std::env::temp_dir().join(format!(
-            "multicc-official-merge-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("multicc-official-merge-{}", std::process::id()));
         let root = dir.join("data");
         let home = dir.join("home");
         std::fs::create_dir_all(&root).unwrap();
@@ -5550,9 +5546,7 @@ mod tests {
             &[],
         );
         assert!(
-            smart_cands
-                .iter()
-                .all(|c| c.provider_id != "p-excluded"),
+            smart_cands.iter().all(|c| c.provider_id != "p-excluded"),
             "excluded provider must be filtered out"
         );
         let codex = smart_cands

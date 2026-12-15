@@ -1704,7 +1704,12 @@ mod tests {
         let cands = merged["candidates"].as_array().unwrap();
         let keys: Vec<(&str, &str)> = cands
             .iter()
-            .map(|c| (c["cli"].as_str().unwrap(), c["providerId"].as_str().unwrap()))
+            .map(|c| {
+                (
+                    c["cli"].as_str().unwrap(),
+                    c["providerId"].as_str().unwrap(),
+                )
+            })
             .collect();
         // Kept existing non-excluded claude + native agy, dropped excluded claude/codex,
         // skipped borrowed-only kimi, and backfilled missing primary codex line without duplicates.

@@ -4810,8 +4810,16 @@ mod tests {
         claude.effort = Some("auto".to_string());
 
         // 1. Aux catalog must NOT advertise Claude effort levels on deepseek-flash.
-        let specs = build_aux_candidate_specs(&[ds.clone(), claude.clone()], 1_700_000_000_000.0, 300_000.0, true);
-        let ds_spec = specs.iter().find(|s| s.provider_id == "p-ds").expect("ds spec");
+        let specs = build_aux_candidate_specs(
+            &[ds.clone(), claude.clone()],
+            1_700_000_000_000.0,
+            300_000.0,
+            true,
+        );
+        let ds_spec = specs
+            .iter()
+            .find(|s| s.provider_id == "p-ds")
+            .expect("ds spec");
         assert_eq!(ds_spec.models.len(), 1);
         assert!(
             ds_spec.models[0].efforts.is_empty(),
@@ -4823,7 +4831,10 @@ mod tests {
             "calibrated deepseek-flash baseScore should stay below Sonnet 5.5 (87): {}",
             ds_spec.models[0].base_score
         );
-        let claude_spec = specs.iter().find(|s| s.provider_id == "p-claude").expect("claude spec");
+        let claude_spec = specs
+            .iter()
+            .find(|s| s.provider_id == "p-claude")
+            .expect("claude spec");
         assert!(
             claude_spec.models.iter().all(|m| !m.efforts.is_empty()),
             "Claude 5.5 models should still expose effort levels"

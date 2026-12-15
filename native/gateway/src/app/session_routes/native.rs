@@ -332,10 +332,9 @@ fn apply_profile(root: &Path, home: &Path, record: &mut Value, body: &Value) -> 
         }
     }
     if let Some(value) = body.get("providerSelection") {
-        let enriched =
-            crate::app::run_config_presets::enrich_official_global_smart_selection(
-                root, home, value,
-            );
+        let enriched = crate::app::run_config_presets::enrich_official_global_smart_selection(
+            root, home, value,
+        );
         let detail =
             multicc_core::auto_provider_config::normalize_stored_provider_selection_detail(
                 &json!({"input":enriched,"facts":multicc_core::provider_misc::routing_facts()})
