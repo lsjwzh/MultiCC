@@ -612,7 +612,7 @@ mod tests {
 
         assert_eq!(
             secrets::load_secret_from(&vault, "API_KEY.prod-1"),
-            Ok("super-secret-value".into())
+            Ok(secrets::SecretString::new("super-secret-value"))
         );
         assert_eq!(
             secrets::load_secret_from(&vault, "UNKNOWN"),

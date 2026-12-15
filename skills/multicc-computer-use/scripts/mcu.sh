@@ -24,7 +24,7 @@
 #   mcu.sh type TEXT                       Unicode text into the focused field
 #   mcu.sh batch JSON | --file PATH        run a sequence of steps with lease & takeover yield (agent only)
 #   mcu.sh overlay X Y [W H] [LABEL] [MS]  show non-activating click-through intent overlay (agent only)
-#   mcu.sh type-secret NAME | set-secret ID NAME  inject secret from MultiCC vault without echoing (agent only)
+#   mcu.sh type-secret NAME [--totp] | set-secret ID NAME [--totp]  inject secret or TOTP from MultiCC vault without echoing (agent only)
 #   mcu.sh verify [--front-app APP] [--title TEXT] [--element QUERY] [--file PATH]  verify finish state (agent only)
 #   mcu.sh vdisplay-create [W H NAME] | vdisplay-list | vdisplay-destroy [ID]       manage virtual display (agent only)
 #   mcu.sh unlock                          auto-unlock a locked screen from the keychain password

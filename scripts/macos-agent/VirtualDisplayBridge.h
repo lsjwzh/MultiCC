@@ -13,6 +13,7 @@ typedef struct {
 
 // Returns 1 when CGVirtualDisplay runtime classes are present on this macOS, 0 otherwise.
 int MCVirtualDisplaySupported(void);
+int vd_is_supported(void);
 
 // Creates and retains an off-screen virtual display.
 // Returns 0 on success, -1 if unsupported, -2 if creation or mode apply failed.

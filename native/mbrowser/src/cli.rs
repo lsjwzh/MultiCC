@@ -45,6 +45,7 @@ const BOOLEAN_FLAGS: &[&str] = &[
     "verbose",
     "continueOnError",
     "strict",
+    "totp",
 ];
 
 const VALUE_FLAGS: &[&str] = &[
@@ -90,7 +91,7 @@ Page commands:
   snapshot [--interactive] [--max-chars N]
   click REF | --xy X Y [--double] [--right]
   type REF TEXT [--clear] [--submit]
-  fill-secret REF SECRET_NAME [--clear]
+  fill-secret REF SECRET_NAME [--clear] [--totp]
   press KEY
   select REF VALUE
   hover REF
@@ -390,6 +391,7 @@ fn merge_page_flags(base: Value, parsed: &ParsedArgs) -> Value {
         "interactive",
         "full",
         "hard",
+        "totp",
     ] {
         obj.insert(key.to_string(), Value::Bool(parsed.flag_bool(key)));
     }
@@ -540,7 +542,10 @@ pub async fn run_cli(argv: &[String]) -> i32 {
     }
 }
 
-fn load_steps_from_cli(parsed: &ParsedArgs, stdin_pos_idx: usize) -> MbResult<Vec<Value>> {
+fn load_recipe_payload_from_cli(
+    parsed: &ParsedArgs,
+    stdin_pos_idx: usize,
+) -> MbResult<(Vec<Value>, Option<String>, Option<String>)> {
     let raw = if let Some(inline) = parsed.flag_str("steps") {
         inline.to_string()
     } else if let Some(file_path) = parsed.flag_str("file") {
@@ -554,16 +559,41 @@ fn load_steps_from_cli(parsed: &ParsedArgs, stdin_pos_idx: usize) -> MbResult<Ve
         buf
     } else {
         return Err(MbError::usage(
-            "expected --steps '<json>', --file <path>, or - (read JSON array from stdin)",
+            "expected --steps '<json>', --file <path>, or - (read JSON array or recipe object from stdin)",
         ));
     };
 
     let parsed_val: Value = serde_json::from_str(&raw)
         .map_err(|e| MbError::usage(format!("invalid steps JSON: {e}")))?;
-    parsed_val
-        .as_array()
-        .cloned()
-        .ok_or_else(|| MbError::usage("steps JSON must be an array of step objects"))
+    if let Some(arr) = parsed_val.as_array() {
+        return Ok((arr.clone(), None, None));
+    }
+    if let Some(obj) = parsed_val.as_object() {
+        let steps = obj
+            .get("steps")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| {
+                MbError::usage("recipe JSON object must contain a `steps` array of step objects")
+            })?;
+        let description = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let url_pattern = obj
+            .get("urlPattern")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        return Ok((steps, description, url_pattern));
+    }
+    Err(MbError::usage(
+        "steps JSON must be an array of step objects or a recipe object with `steps`",
+    ))
+}
+
+fn load_steps_from_cli(parsed: &ParsedArgs, stdin_pos_idx: usize) -> MbResult<Vec<Value>> {
+    let (steps, _, _) = load_recipe_payload_from_cli(parsed, stdin_pos_idx)?;
+    Ok(steps)
 }
 
 async fn call_page_daemon(
@@ -652,9 +682,15 @@ async fn dispatch_recipe_command(parsed: &ParsedArgs) -> MbResult<Value> {
                 .get(2)
                 .map(String::as_str)
                 .ok_or_else(|| MbError::usage("recipe save needs a NAME"))?;
-            let steps = load_steps_from_cli(parsed, 3)?;
-            let description = parsed.flag_str("description").map(str::to_string);
-            let url_pattern = parsed.flag_str("urlPattern").map(str::to_string);
+            let (steps, file_desc, file_url_pattern) = load_recipe_payload_from_cli(parsed, 3)?;
+            let description = parsed
+                .flag_str("description")
+                .map(str::to_string)
+                .or(file_desc);
+            let url_pattern = parsed
+                .flag_str("urlPattern")
+                .map(str::to_string)
+                .or(file_url_pattern);
             recipe::save_recipe_in(&dir, name, steps, description, url_pattern)
         }
         "list" => recipe::list_recipes_in(&dir),

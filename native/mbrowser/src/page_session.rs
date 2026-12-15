@@ -422,7 +422,11 @@ impl PageSession {
         ref_id.strip_prefix('@').unwrap_or(ref_id)
     }
 
-    pub fn register_temp_ref(&self, entry: RefEntry) -> String {
+    /// Register a healed element entry in the active ref registry. When
+    /// `preferred_ref` is provided (e.g. a recipe step's saved `@e3`), the
+    /// healed node is cached under that ref key so subsequent runs can achieve
+    /// deterministic `cacheHit` resolution on the same page.
+    pub fn register_healed_ref(&self, preferred_ref: Option<&str>, entry: RefEntry) -> String {
         let mut guard = self.state.lock().unwrap();
         let cur_loader = guard.loader_id.clone();
         let reg = guard.registry.get_or_insert_with(|| RefRegistry {
@@ -430,17 +434,25 @@ impl PageSession {
             loader_id: cur_loader.clone(),
             stale: false,
         });
+        reg.stale = false;
+        reg.loader_id = cur_loader;
+        if let Some(pref) = preferred_ref.map(Self::normalize_ref).filter(|s| !s.is_empty()) {
+            reg.refs.insert(pref.to_string(), entry);
+            return pref.to_string();
+        }
         let mut idx = reg.refs.len() + 1;
         loop {
             let candidate = format!("h{idx}");
             if !reg.refs.contains_key(&candidate) {
                 reg.refs.insert(candidate.clone(), entry);
-                reg.stale = false;
-                reg.loader_id = cur_loader;
                 return candidate;
             }
             idx += 1;
         }
+    }
+
+    pub fn register_temp_ref(&self, entry: RefEntry) -> String {
+        self.register_healed_ref(None, entry)
     }
 
     /// Resolve a cached ref strictly without triggering AX re-resolution.

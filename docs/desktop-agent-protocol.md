@@ -148,16 +148,16 @@ Windows 首版已具备构建与验证入口；真实桌面验收仍须按下文
 | `set` / `click-el` / `press`（元素版） | `elementTree` | 按元素 id 操作 |
 | `batch` | `batch` | 单次往返顺序执行多步动作（每步前复核租约、`halted`、外部策略与物理鼠标让权） |
 | `overlay` | `overlay` | 非激活、点击穿透的屏幕高亮框/十字脉冲与意图标签（macOS AppKit `NSWindow`） |
-| `type-secret` / `set-secret` | `secrets` | 从本地 `secrets.json`（拒符号链接）直写目标输入框，值不经 LLM 且零回显 |
+| `type-secret` / `set-secret` | `secrets`, `totp` | 从本地 `secrets.json`（拒符号链接）直写目标输入框，支持 `totp: true` 或 `otpauth://totp/...` 自动生成 RFC 6238 动态码，种子/明文/验证码均不经 LLM 且零回显 |
 | `verify` | `verify` | 确定性环境态验收 Gate（前台 App/窗口标题/AX 元素/文件存在） |
-| `virtual-display-create` / `list` / `destroy` | `virtualDisplay` | macOS 运行时反射 `CGVirtualDisplay` 离屏虚拟屏管理；`snap` 支持 `displayId` 定向截屏 |
+| `virtual-display-create` / `list` / `destroy` | `virtualDisplay` | macOS 运行时反射 `CGVirtualDisplay` 离屏虚拟屏管理；`snap` 支持 `displayId` 定向截屏（ADR/Go-No-Go 见 `docs/design/background-desktop-isolation-adr.md`） |
 | `ping` | — | 存活探测 |
 | `request-permissions` | — | 弹系统授权引导（macOS 专属语义） |
 
 - **物理鼠标接管让权（`user-takeover`）**：无需输入监控权限，Agent 记录上次注入指针坐标，后续步进检测到真实指针偏离 >24pt（macOS）/ >24px（Windows）即自动停手并返回 `user-takeover`（`status.control.haltReason = "user-takeover"`），待用户确认后 `resume`。
 - **外部策略文件（`desktop-policy.json`）**：可选配置于 `MULTICC_DESKTOP_POLICY_PATH` 或 `~/.multicc/desktop-policy.json`，支持 `allowedApps`、`blockedApps`、`blockedOps`、`yieldOnMouseMove`、`autoOverlay`，命中返回 `policy-blocked`。
-- **Windows Agent Workspace / MXC**：Windows 端 `status` 新增 `workspace` 字段（`sessionId`、`desktopName`、`isolatedDesktop`、`mxcManaged`、`principal`），CLI 支持 `--print-mxc-policy` 导出 MXC 声明式隔离策略清单。
-- **`multicc-cdpd` 扩展桥与多通道探测**：新增 `op:"discover"` / `multicc-cdpd discover`（扫描 Chrome/Beta/Canary/Chromium/Edge `DevToolsActivePort` 并输出 Chrome 136+ 诊断），以及同端口本机 `/bridge/<token>` WebSocket 路由，接受 `extensions/multicc-cdp-bridge` MV3 扩展反向连接并注册为 `activePort=extension`（`activePort=auto` 在无原生端口时自动回退到扩展桥）。
+- **Windows Agent Workspace / MXC**：Windows 端 `status` 新增 `workspace` 字段（`sessionId`、`desktopName`、`isolatedDesktop`、`mxcManaged`、`principal`），CLI 支持 `--print-mxc-policy` 导出 MXC 声明式隔离策略清单（详见 `docs/design/background-desktop-isolation-adr.md`）。
+- **`multicc-cdpd` 扩展桥与多通道探测**：新增 `op:"discover"` / `multicc-cdpd discover`（扫描 Chrome/Beta/Canary/Chromium/Edge `DevToolsActivePort` 并输出 Chrome 136+ 诊断），以及同端口本机 `/bridge/<token>` WebSocket 路由，接受 `extensions/multicc-cdp-bridge` MV3 扩展反向连接并注册为 `activePort=extension`（`activePort=auto` 在无原生端口时自动回退到扩展桥；完整兼容矩阵见 `docs/design/cdp-connectivity-matrix.md`）。
 
 > 注：`see` / `click-el` / `set` 目前只被 `multicc-computer-use` 技能经 **CLI** 调用，
 > 不参与「🖥 屏幕」。新平台可以先不做，`features.elementTree = false` 即可。

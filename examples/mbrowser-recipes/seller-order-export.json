@@ -1,0 +1,63 @@
+{
+  "name": "seller-order-export",
+  "description": "High-frequency seller backend workflow: open shop orders page, filter by date range and status, trigger CSV export, confirm dialog, and assert export queued.",
+  "urlPattern": "https://seller.example.com/orders*",
+  "createdAt": "2026-04-01T00:00:00Z",
+  "updatedAt": "2026-04-01T00:00:00Z",
+  "steps": [
+    {
+      "cmd": "open",
+      "url": "https://seller.example.com/orders?shop={{shop_id}}"
+    },
+    {
+      "cmd": "type",
+      "target": "@e1",
+      "anchor": {
+        "role": "textbox",
+        "name": "Order Date Range"
+      },
+      "text": "{{date_range}}",
+      "clear": true
+    },
+    {
+      "cmd": "select",
+      "target": "@e2",
+      "anchor": {
+        "role": "combobox",
+        "name": "Order Status"
+      },
+      "value": "{{status}}"
+    },
+    {
+      "cmd": "click",
+      "target": "@e3",
+      "anchor": {
+        "role": "button",
+        "name": "Apply Filters"
+      }
+    },
+    {
+      "cmd": "click",
+      "target": "@e4",
+      "anchor": {
+        "role": "button",
+        "name": "Export Orders CSV"
+      }
+    },
+    {
+      "cmd": "click",
+      "target": "@e5",
+      "anchor": {
+        "role": "button",
+        "name": "Confirm Export"
+      }
+    },
+    {
+      "cmd": "assert",
+      "urlContains": "/orders",
+      "textContains": "Export queued",
+      "role": "status",
+      "name": "Export queued"
+    }
+  ]
+}

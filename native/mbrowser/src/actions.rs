@@ -1547,9 +1547,18 @@ async fn dispatch_page(
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| MbError::usage("fill-secret needs REF and SECRET_NAME"))?;
             let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
+            let explicit_totp = args.get("totp").and_then(Value::as_bool).unwrap_or(false);
 
-            // Load secret directly from local vault (policy was already checked above)
-            let secret = secrets::load_secret(secret_name)?;
+            // Load secret directly from local vault (policy was already checked above).
+            // Generate an RFC 6238 TOTP code when `--totp` / `totp: true` is set, OR
+            // when the vault entry value is an `otpauth://totp/...` URI.
+            let raw_secret = secrets::load_secret(secret_name)?;
+            let is_totp = explicit_totp || secrets::is_otpauth_totp_uri(raw_secret.as_str());
+            let secret = if is_totp {
+                secrets::generate_totp_now(raw_secret.as_str())?
+            } else {
+                raw_secret
+            };
             let char_len = secret.char_len();
 
             let entry = session.resolve_ref(ref_id).await?;
@@ -1560,7 +1569,7 @@ async fn dispatch_page(
                     .send("Input.insertText", json!({ "text": secret.as_str() }), 15_000)
                     .await
                     .map_err(|e| {
-                        // Never echo secret value in any error path
+                        // Never echo secret value or generated OTP code in any error path
                         MbError::new(e.code, "failed to inject secret text into element")
                     })?;
             }
@@ -1570,6 +1579,7 @@ async fn dispatch_page(
                 "ref": ref_id,
                 "secret": secret_name,
                 "filled": true,
+                "totp": is_totp,
                 "length": char_len,
             }))
         }
@@ -2080,7 +2090,7 @@ async fn run_recipe(
                     }
                     Err(stale_err) => {
                         if let Some(ref anchor) = norm.anchor {
-                            match heal_step_anchor(&active_session, anchor).await {
+                            match heal_step_anchor(&active_session, anchor, Some(rid.as_str())).await {
                                 Ok(healed_ref) => {
                                     if let Some(obj) = norm.args.as_object_mut() {
                                         obj.insert("ref".into(), json!(healed_ref));
@@ -2149,7 +2159,7 @@ async fn run_recipe(
                     }
                 }
             } else if let Some(ref anchor) = norm.anchor {
-                match heal_step_anchor(&active_session, anchor).await {
+                match heal_step_anchor(&active_session, anchor, None).await {
                     Ok(healed_ref) => {
                         if let Some(obj) = norm.args.as_object_mut() {
                             obj.insert("ref".into(), json!(healed_ref));
@@ -2288,7 +2298,11 @@ async fn run_recipe(
     Ok(Value::Object(out))
 }
 
-async fn heal_step_anchor(session: &PageSession, anchor: &SemanticAnchor) -> MbResult<String> {
+async fn heal_step_anchor(
+    session: &PageSession,
+    anchor: &SemanticAnchor,
+    preferred_ref: Option<&str>,
+) -> MbResult<String> {
     let (main_nodes, frames) = session.collect_frames().await?;
     let Some(matched) = recipe::match_anchor_across_frames(&main_nodes, &frames, anchor) else {
         return Err(MbError::new(
@@ -2299,13 +2313,16 @@ async fn heal_step_anchor(session: &PageSession, anchor: &SemanticAnchor) -> MbR
             ),
         ));
     };
-    let ref_id = session.register_temp_ref(RefEntry {
-        backend_dom_node_id: matched.backend_dom_node_id,
-        frame_id: matched.frame_id,
-        role: matched.role,
-        name: matched.name,
-        nth: anchor.nth,
-    });
+    let ref_id = session.register_healed_ref(
+        preferred_ref,
+        RefEntry {
+            backend_dom_node_id: matched.backend_dom_node_id,
+            frame_id: matched.frame_id,
+            role: matched.role,
+            name: matched.name,
+            nth: anchor.nth,
+        },
+    );
     Ok(ref_id)
 }
 
