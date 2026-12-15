@@ -1037,6 +1037,11 @@ test('desktop packaging config: pinned versions, stable names, user-scope instal
   }
   assert.ok(pkg.homepage, 'electron-builder aborts the deb target without a project homepage');
   assert.equal(b.mac.identity, null, 'unsigned by default; CI overrides with secrets');
+  const ignoreAgent = b.mac.signIgnore.map(pattern => new RegExp(pattern));
+  const agentPath = '/MultiCC.app/Contents/Resources/app-server/scripts/macos-agent/prebuilt/MultiCC Agent.app';
+  assert.ok(ignoreAgent.some(pattern => pattern.test(agentPath)));
+  assert.ok(ignoreAgent.some(pattern => pattern.test(`${agentPath}/Contents/MacOS/MultiCCAgent`)),
+    'the outer signer must preserve the pre-signed app and its executable');
   assert.equal(b.nsis.oneClick, true);
   assert.equal(b.nsis.perMachine, false, 'per-user install needs no admin rights');
   assert.ok(b.publish === null || b.publish === undefined, 'no auto-update publisher');
@@ -1053,6 +1058,31 @@ test('desktop packaging config: pinned versions, stable names, user-scope instal
   assert.deepEqual(b.linux.target.map(t => t.target).sort(), ['AppImage', 'deb']);
   assert.deepEqual(b.mac.target.flatMap(t => t.arch).sort(), ['arm64', 'x64']);
   assert.deepEqual(b.win.target.flatMap(t => t.arch), ['x64']);
+});
+
+test('macOS Agent release staging refuses missing identities and stale signed bundles', () => {
+  const { prebuildMacosAgent } = require('../scripts/standalone-bundle');
+  const dir = tmpdir('multicc-release-signing-');
+  const out = path.join(dir, 'scripts', 'macos-agent', 'prebuilt');
+  fs.mkdirSync(path.join(out, 'MultiCC Agent.app'), { recursive: true });
+  fs.writeFileSync(path.join(out, 'release-signature-required'), '1');
+  const oldIdentity = process.env.MULTICC_AGENT_RELEASE_IDENTITY;
+  const oldRequired = process.env.MULTICC_AGENT_REQUIRE_RELEASE_SIGNATURE;
+  try {
+    delete process.env.MULTICC_AGENT_RELEASE_IDENTITY;
+    process.env.MULTICC_AGENT_REQUIRE_RELEASE_SIGNATURE = '1';
+    assert.throws(() => prebuildMacosAgent({ serverDir: dir, hostPlatform: 'darwin' }), /identity is required/);
+    assert.equal(fs.existsSync(path.join(out, 'MultiCC Agent.app')), false);
+    assert.equal(fs.existsSync(path.join(out, 'release-signature-required')), false);
+    process.env.MULTICC_AGENT_RELEASE_IDENTITY = 'not-a-fingerprint';
+    assert.throws(() => prebuildMacosAgent({ serverDir: dir, hostPlatform: 'darwin' }), /invalid Agent signing identity/);
+  } finally {
+    if (oldIdentity === undefined) delete process.env.MULTICC_AGENT_RELEASE_IDENTITY;
+    else process.env.MULTICC_AGENT_RELEASE_IDENTITY = oldIdentity;
+    if (oldRequired === undefined) delete process.env.MULTICC_AGENT_REQUIRE_RELEASE_SIGNATURE;
+    else process.env.MULTICC_AGENT_REQUIRE_RELEASE_SIGNATURE = oldRequired;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('desktop-release workflow: three native runners, publishes before Android, secrets only as env', () => {
@@ -1086,6 +1116,16 @@ test('desktop-release workflow: three native runners, publishes before Android, 
   }
   assert.match(wf, /desktop-release-assets\.js/);
   assert.match(wf, /SIGNING-STATUS/, 'unsigned state must be explicit');
+  const desktopJob = wf.split('\n  build:')[1].split('\n  service:')[0];
+  const standaloneJob = wf.split('\n  standalone:')[1].split('\n  release:')[0];
+  for (const job of [desktopJob, standaloneJob]) {
+    assert.match(job, /MULTICC_AGENT_SIGNING_REQUIRED: \$\{\{ github\.event_name == 'push' && '1' \|\| '0' \}\}/);
+    assert.match(job, /setup-release-signing\.sh/);
+    assert.match(job, /verify-release-agent\.sh/);
+    assert.match(job, /always\(\).*matrix\.platform/);
+  }
+  assert.match(desktopJob, /hdiutil attach[\s\S]*?verify-release-agent\.sh "\$dmg_agent"/);
+  assert.match(standaloneJob, /tar -xzf[\s\S]*?verify-release-agent\.sh/);
   // One staged app-server tree belongs to one arch: the x64 dmg once shipped an
   // arm64 native ASR binary because a single tree (staged on the arm64 runner)
   // served both mac dmgs. Staging/packaging per arch plus the arch gate is what

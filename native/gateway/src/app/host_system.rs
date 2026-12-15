@@ -440,6 +440,18 @@ impl AgentInstall {
         if *digest != source_stamp(&self.app) {
             return choose("update", "source-changed");
         }
+        // A previously installed ad-hoc build can have the same sources as
+        // the release. Still migrate it to the shipped stable identity; the
+        // installer verifies the complete bundle before replacing anything.
+        if std::env::var_os("MULTICC_AGENT_SIGN_IDENTITY").is_none_or(|value| value.is_empty())
+            && self
+                .root
+                .join("scripts/macos-agent/prebuilt/MultiCC Agent.app/Contents/MacOS/MultiCCAgent")
+                .is_file()
+            && macos_agent_build::installed_is_adhoc(&self.app)
+        {
+            return choose("update", "stable-signature-available");
+        }
         let icon_matches = fs::read(icon)
             .ok()
             .zip(fs::read(self.app.join("Contents/Resources/AgentIcon.icns")).ok())
@@ -600,4 +612,94 @@ pub(super) async fn handle(
         _ => return None,
     };
     Some(express::json(ctx, status, &reply, headers))
+}
+
+#[cfg(all(test, unix))]
+mod stable_signature_tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn stable_signature_migration_respects_existing_install_protections() {
+        if std::env::var_os("MULTICC_TEST_CLEAR_SIGNING_OVERRIDE").is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("MULTICC_TEST_CLEAR_SIGNING_OVERRIDE", "1")
+                .env_remove("MULTICC_AGENT_SIGN_IDENTITY")
+                .env_remove("MULTICC_AGENT_AUTO_INSTALL")
+                .status()
+                .unwrap();
+            assert!(child.success());
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("multicc-host-signature-{}", std::process::id()));
+        let sources = root.join("scripts/macos-agent");
+        let app = root.join("installed.app");
+        let bin = app.join("Contents/MacOS/MultiCCAgent");
+        let resources = app.join("Contents/Resources");
+        let shipped = sources.join("prebuilt/MultiCC Agent.app/Contents/MacOS/MultiCCAgent");
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::create_dir_all(&resources).unwrap();
+        fs::create_dir_all(shipped.parent().unwrap()).unwrap();
+        fs::write(&bin, "agent").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&shipped, "candidate").unwrap();
+        fs::write(resources.join("source.sha256"), "same").unwrap();
+        fs::write(resources.join("signer"), "-\n").unwrap();
+        fs::write(resources.join("AgentIcon.icns"), "icon").unwrap();
+        fs::write(sources.join("AgentIcon.icns"), "icon").unwrap();
+        let link = root.join("agent-link");
+        symlink(&bin, &link).unwrap();
+        let script = root.join("scripts/install-agent.sh");
+        fs::write(&script, "installer").unwrap();
+        let plist = root.join("agent.plist");
+        fs::write(&plist, "plist").unwrap();
+        let install = AgentInstall {
+            root: root.clone(),
+            home: root.clone(),
+            app: app.clone(),
+            system_desktop: root.join("desktop.app"),
+            user_dir: root.join("state"),
+            link,
+            plist,
+            script,
+        };
+        let mut seen = json!({"shipped":{"build":2,"sourceSha256":"same"},
+            "installed":{"build":2,"sourceSha256":"same","owner":null,"mine":false}});
+        if std::env::var_os("MULTICC_TEST_SIGNING_OVERRIDE").is_some() {
+            assert_eq!(install.plan(&seen, false)["reason"], "up-to-date");
+            fs::remove_dir_all(root).unwrap();
+            return;
+        }
+        assert_eq!(
+            install.plan(&seen, false)["reason"],
+            "stable-signature-available"
+        );
+        fs::remove_file(resources.join("signer")).unwrap();
+        assert_eq!(
+            install.plan(&seen, false)["reason"],
+            "stable-signature-available"
+        );
+        fs::write(resources.join("signer"), "-\n").unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("MULTICC_TEST_SIGNING_OVERRIDE", "1")
+            .env("MULTICC_AGENT_SIGN_IDENTITY", "-")
+            .status()
+            .unwrap();
+        assert!(child.success());
+        seen["installed"]["build"] = json!(3);
+        assert_eq!(install.plan(&seen, false)["reason"], "installed-newer");
+        seen["installed"] =
+            json!({"build":2,"sourceSha256":"other","owner":{"root":"elsewhere"},"mine":false});
+        assert_eq!(install.plan(&seen, false)["reason"], "other-owner");
+        seen["installed"] = json!({"build":2,"sourceSha256":"same","owner":null,"mine":false});
+        fs::write(resources.join("signer"), "real-signature").unwrap();
+        assert_eq!(install.plan(&seen, false)["reason"], "up-to-date");
+        fs::write(resources.join("signer"), "-").unwrap();
+        fs::remove_file(shipped).unwrap();
+        assert_eq!(install.plan(&seen, false)["reason"], "up-to-date");
+        fs::remove_dir_all(root).unwrap();
+    }
 }

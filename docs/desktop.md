@@ -137,11 +137,13 @@ npm run test:desktop    # 桌面壳全部单元/静态测试（node:test）
 
 | Secret | 作用 | 缺失时行为 |
 |--------|------|-----------|
-| `MAC_CSC_LINK` | macOS 开发者证书（base64 .p12） | 构建**显式 unsigned**（`identity=null`），并输出 `::warning::` |
-| `MAC_CSC_KEY_PASSWORD` | 上述 p12 的密码 | 同上 |
+| `MAC_CSC_LINK` | macOS 开发者证书（base64 .p12） | 正式 tag 发布失败；手动验证构建可不签名 |
+| `MAC_CSC_KEY_PASSWORD` | 上述 p12 的密码 | 无法导入证书时构建失败 |
 | `APPLE_ID` / `APPLE_APP_SPECIFIC_PASSWORD` / `APPLE_TEAM_ID` | 公证（notarize）三件套，需与证书同时配置 | 不公证 |
 
-三件齐备时 CI 自动切到 `Developer ID Application` 签名并公证。签名状态永远如实写进 `SIGNING-STATUS-<platform>.txt`（`signed+notarized` / `signed` / `unsigned`），不伪装已签名；产物与日志中不落任何密钥内容。Windows/Linux 目前均为 unsigned，状态文件同样明示。
+证书与公证三件套齐备时 CI 自动使用 `Developer ID Application` 签名并公证。签名状态永远如实写进 `SIGNING-STATUS-<platform>.txt`（`signed+notarized` / `signed` / `unsigned`），不伪装已签名；产物与日志中不落任何密钥内容。Windows/Linux 目前均为 unsigned，状态文件同样明示。
+
+macOS Agent 是独立持有辅助功能、屏幕录制和钥匙串授权的 App：桌面外壳签名不能代替 Agent 的签名。正式发行时在构建机使用同一 Developer ID 构造并签署完整 `MultiCC Agent.app`，将其随桌面版和 standalone 分发。安装器验证签名、开发者团队 `ZLU7927WFP`、应用标识 `com.multicc.agent` 和源码摘要后原样安装，不要求用户的 Mac 持有签名私钥。安装前如果旧 Agent 使用临时签名或不同团队签名，首次切换身份仍可能需要在系统设置和钥匙串里重新授权；之后同团队同标识的更新应保留授权，实际行为仍需在目标 macOS 上验证。源码开发安装没有预签名 App 时继续使用本机证书，且不会静默换掉已安装的真实签名身份。
 
 > 包内嵌套的 `Resources/runtime/bin/node` 是一个独立的可执行文件，也在签名范围内：公证会拒绝任何未签名或签名不完整的嵌套二进制。首次配置 `MAC_*` 出包时请用
 > `codesign -dv --verbose=4 <app>/Contents/Resources/runtime/bin/node` 核对它确实被签上（electron-builder 的签名步骤会遍历整个 bundle，但这条依赖值得实测一次）。

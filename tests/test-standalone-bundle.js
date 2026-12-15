@@ -56,7 +56,8 @@ test('macOS Agent upgrades retain their existing signing identity', { skip: proc
   const script = fs.readFileSync(path.join(ROOT, 'scripts', 'install-agent.sh'), 'utf8');
   const match = script.match(/signing_identity\(\) \{[\s\S]*?\n\}\n/);
   assert.ok(match, 'installer must define signing_identity');
-  assert.match(script, /INSTALLED_SIGNER="\$\(cat "\$SIGNER_STAMP"[^\n]*\nSIGNER="\$\(signing_identity\)" \|\| exit \$\?/);
+  assert.match(script, /INSTALLED_SIGNER="\$\(cat "\$SIGNER_STAMP"/);
+  assert.match(script, /SIGNER="\$\(signing_identity\)" \|\| exit \$\?/);
   const dir = tmpdir('multicc-signing-');
   try {
     fs.writeFileSync(path.join(dir, 'security'), '#!/bin/sh\nprintf "%s\\n" "$TEST_IDENTITIES"\n', { mode: 0o755 });
@@ -77,6 +78,125 @@ test('macOS Agent upgrades retain their existing signing identity', { skip: proc
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('macOS Agent installs verified release bundles without resigning and rolls back failures',
+  { skip: process.platform !== 'darwin' }, () => {
+    const crypto = require('crypto');
+    const dir = tmpdir('multicc-release-agent-');
+    try {
+      // Compile the literal privileged program without running it or requesting
+      // elevation. It must not execute the unprivileged temporary helper.
+      const installer = fs.readFileSync(path.join(ROOT, 'scripts', 'install-agent.sh'), 'utf8');
+      const privilegedStart = installer.indexOf('on run argv\n  -- This program is literal');
+      const privilegedEnd = installer.indexOf('\nAPPLESCRIPT', privilegedStart);
+      assert.ok(privilegedStart >= 0 && privilegedEnd > privilegedStart);
+      const privilegedSource = installer.slice(privilegedStart, privilegedEnd);
+      assert.doesNotMatch(privilegedSource, /REPLACE_SCRIPT|replace-app\.sh/);
+      const applescript = path.join(dir, 'replace.applescript');
+      fs.writeFileSync(applescript, privilegedSource);
+      const compiled = spawnSync('/usr/bin/osacompile', ['-o', path.join(dir, 'replace.scpt'), applescript], { encoding: 'utf8' });
+      assert.equal(compiled.status, 0, compiled.stderr);
+      const prebuilt = path.join(dir, 'prebuilt');
+      const app = path.join(prebuilt, 'MultiCC Agent.app');
+      const contents = path.join(app, 'Contents');
+      const resources = path.join(contents, 'Resources');
+      const binaryDir = path.join(contents, 'MacOS');
+      const fakeBin = path.join(dir, 'bin');
+      fs.mkdirSync(resources, { recursive: true });
+      fs.mkdirSync(binaryDir, { recursive: true });
+      fs.mkdirSync(fakeBin);
+      fs.writeFileSync(path.join(contents, 'Info.plist'), '<?xml version="1.0" encoding="UTF-8"?>\n' +
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n' +
+        '<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.multicc.agent</string></dict></plist>');
+      fs.writeFileSync(path.join(binaryDir, 'MultiCCAgent'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      const hash = crypto.createHash('sha256');
+      for (const file of ['MultiCCAgent.swift', 'LidBrightnessBridge.h', 'LidBrightnessBridge.m', 'MultiCCAgentH264.swift', 'AgentPermissions.swift', 'MultiCCAgentRemoteInput.swift']) {
+        hash.update(fs.readFileSync(path.join(ROOT, 'scripts', 'macos-agent', file)));
+      }
+      const sum = hash.digest('hex');
+      fs.writeFileSync(path.join(resources, 'source.sha256'), `${sum}\n`);
+      fs.writeFileSync(path.join(resources, 'signer'), `${'A'.repeat(40)}\n`);
+      const log = path.join(dir, 'codesign.log');
+      fs.writeFileSync(path.join(fakeBin, 'codesign'), `#!/bin/sh
+printf '%s\\n' "$*" >> "$TEST_CODESIGN_LOG"
+for last do :; done
+if [ "\${TEST_FAIL_TARGET:-}" = "$last" ]; then exit 1; fi
+if [ "\${TEST_REJECT_SOURCE:-}" = "$last" ]; then exit 1; fi
+case "$*" in *--sign*) exit 91;; esac
+exit 0
+`, { mode: 0o755 });
+      const target = path.join(dir, 'installed', 'MultiCC Agent.app');
+      fs.mkdirSync(path.join(target, 'Contents', 'Resources'), { recursive: true });
+      fs.writeFileSync(path.join(target, 'Contents', 'Resources', 'source.sha256'), `${sum}\n`);
+      fs.writeFileSync(path.join(target, 'Contents', 'Resources', 'signer'), '-\n');
+      fs.writeFileSync(path.join(target, 'old-only'), 'old app');
+      const env = { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`,
+        MULTICC_AGENT_PREBUILT: prebuilt, MULTICC_AGENT_APP: target,
+        MULTICC_AGENT_DIR: path.join(dir, 'state'), MULTICC_AGENT_LINK: path.join(dir, 'link', 'agent'),
+        MULTICC_AGENT_PLIST: path.join(dir, 'launch', 'agent.plist'), MULTICC_AGENT_NO_LAUNCHCTL: '1',
+        MULTICC_AGENT_SIGN_IDENTITY: '', TEST_CODESIGN_LOG: log };
+      const install = (overrides = {}) => spawnSync('/bin/sh', [path.join(ROOT, 'scripts', 'install-agent.sh'), 'install'],
+        { encoding: 'utf8', env: { ...env, ...overrides } });
+
+      // Exercise Apple's actual verifier too: an intact ad-hoc bundle has no
+      // Developer ID team, and modifying it after signing breaks its seal.
+      const untrustedDir = path.join(dir, 'untrusted');
+      const untrustedApp = path.join(untrustedDir, 'MultiCC Agent.app');
+      fs.mkdirSync(untrustedDir);
+      assert.equal(spawnSync('/usr/bin/ditto', [app, untrustedApp]).status, 0);
+      fs.copyFileSync('/usr/bin/true', path.join(untrustedApp, 'Contents', 'MacOS', 'MultiCCAgent'));
+      const signBinary = spawnSync('/usr/bin/codesign', ['--force', '--sign', '-', path.join(untrustedApp, 'Contents', 'MacOS', 'MultiCCAgent')], { encoding: 'utf8' });
+      assert.equal(signBinary.status, 0, signBinary.stderr);
+      const adhoc = spawnSync('/usr/bin/codesign', ['--force', '--sign', '-', untrustedApp], { encoding: 'utf8' });
+      assert.equal(adhoc.status, 0, adhoc.stderr);
+      const rejectUntrusted = () => install({ MULTICC_AGENT_PREBUILT: untrustedDir,
+        PATH: '/usr/bin:/bin:/usr/sbin:/sbin' });
+      const wrongIdentity = rejectUntrusted();
+      assert.notEqual(wrongIdentity.status, 0);
+      assert.match(wrongIdentity.stderr, /publisher or integrity verification/);
+      fs.writeFileSync(path.join(untrustedApp, 'Contents', 'Resources', 'source.sha256'), 'tampered\n');
+      const tampered = rejectUntrusted();
+      assert.notEqual(tampered.status, 0);
+      assert.match(tampered.stderr, /publisher or integrity verification/);
+      assert.equal(fs.readFileSync(path.join(target, 'old-only'), 'utf8'), 'old app');
+
+      // A failed publisher/integrity verification (wrong team or tampered app)
+      // must fail closed, before replacing even an old ad-hoc signed copy.
+      const rejected = install({ TEST_REJECT_SOURCE: app });
+      assert.notEqual(rejected.status, 0);
+      assert.match(rejected.stderr, /publisher or integrity verification/);
+      assert.equal(fs.readFileSync(path.join(target, 'old-only'), 'utf8'), 'old app');
+
+      fs.writeFileSync(path.join(resources, 'source.sha256'), 'wrong\n');
+      const mismatch = install();
+      assert.notEqual(mismatch.status, 0);
+      assert.match(mismatch.stderr, /source does not match/);
+      assert.equal(fs.readFileSync(path.join(target, 'old-only'), 'utf8'), 'old app');
+      fs.writeFileSync(path.join(resources, 'source.sha256'), `${sum}\n`);
+
+      const failedSwap = install({ TEST_FAIL_TARGET: target });
+      assert.notEqual(failedSwap.status, 0);
+      assert.equal(fs.readFileSync(path.join(target, 'old-only'), 'utf8'), 'old app', 'failed verification restores old App');
+      const success = install();
+      assert.equal(success.status, 0, `${success.stdout}\n${success.stderr}`);
+      assert.equal(fs.existsSync(path.join(target, 'old-only')), false, 'old sealed files must not survive replacement');
+      assert.equal(fs.readFileSync(path.join(target, 'Contents', 'Resources', 'source.sha256'), 'utf8'), `${sum}\n`);
+      assert.equal(fs.readFileSync(path.join(target, 'Contents', 'Resources', 'signer'), 'utf8'), `${'A'.repeat(40)}\n`,
+        'a release bundle replaces the same-source ad-hoc App');
+      const calls = fs.readFileSync(log, 'utf8');
+      assert.match(calls, /--verify --strict -R =identifier "com\.multicc\.agent".*ZLU7927WFP/);
+      assert.doesNotMatch(calls, /--sign/);
+
+      fs.writeFileSync(path.join(prebuilt, 'release-signature-required'), '1\n');
+      fs.rmSync(app, { recursive: true });
+      const missing = install();
+      assert.notEqual(missing.status, 0);
+      assert.match(missing.stderr, /pre-signed Agent, but the bundle is missing/);
+      assert.equal(fs.readFileSync(path.join(target, 'Contents', 'Resources', 'signer'), 'utf8'), `${'A'.repeat(40)}\n`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
 test('macOS shell: app layout, plist floor and wrapper indirection', () => {
   const plist = bundleScript.macosInfoPlist({ version: '2.0.2', resourcesName: 'Resources' });
