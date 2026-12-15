@@ -1788,6 +1788,7 @@ async fn mock_cdp_fill_secret_totp_security_and_policy_ordering() {
     server.abort();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_p0_1_seller_order_export_replay_and_benchmark() {
     use crate::actions;
