@@ -619,7 +619,6 @@ impl Daemon {
         }))
     }
 
-    #[cfg(unix)]
     pub(crate) fn get_or_create_page_session(&self, target_id: &str) -> MbResult<Arc<PageSession>> {
         let mut g = self.inner.lock().unwrap();
         let cdp = g
