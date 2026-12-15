@@ -1415,7 +1415,7 @@ mod tests {
             // with Pongs — mirroring a remote CLI thinking quietly on an
             // unmodified lender host.
             let mut pings_seen = 0usize;
-            let quiet_until = tokio::time::Instant::now() + Duration::from_millis(240);
+            let quiet_until = tokio::time::Instant::now() + Duration::from_millis(700);
             while tokio::time::Instant::now() < quiet_until {
                 match tokio::time::timeout(Duration::from_millis(40), ws.next()).await {
                     Ok(Some(Ok(Message::Ping(_)))) => pings_seen += 1,
@@ -1464,8 +1464,12 @@ mod tests {
                 router: None,
                 writer_turn: None,
                 heartbeat: HeartbeatTiming {
-                    interval: Duration::from_millis(35),
-                    silence: Duration::from_millis(120),
+                    // Wide margins: the silence window must tolerate many
+                    // missed heartbeats, so coarse OS timers (Windows ~15.6ms
+                    // granularity) under runner load cannot spuriously abort a
+                    // turn that the heartbeat is in fact keeping alive.
+                    interval: Duration::from_millis(20),
+                    silence: Duration::from_millis(300),
                 },
             },
             std::future::pending::<()>(),
