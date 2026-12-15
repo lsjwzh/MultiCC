@@ -52,6 +52,32 @@ function resolveStandaloneBinary() {
   return null;
 }
 
+test('macOS Agent upgrades retain their existing signing identity', { skip: process.platform === 'win32' }, () => {
+  const script = fs.readFileSync(path.join(ROOT, 'scripts', 'install-agent.sh'), 'utf8');
+  const match = script.match(/signing_identity\(\) \{[\s\S]*?\n\}\n/);
+  assert.ok(match, 'installer must define signing_identity');
+  assert.match(script, /INSTALLED_SIGNER="\$\(cat "\$SIGNER_STAMP"[^\n]*\nSIGNER="\$\(signing_identity\)" \|\| exit \$\?/);
+  const dir = tmpdir('multicc-signing-');
+  try {
+    fs.writeFileSync(path.join(dir, 'security'), '#!/bin/sh\nprintf "%s\\n" "$TEST_IDENTITIES"\n', { mode: 0o755 });
+    const identities = '  1) NEW "Developer ID Application: New (NEWTEAM)"\n  2) OLD "Apple Development: Old (OLDTEAM)"';
+    const choose = (installed, available, explicit = '') => spawnSync('/bin/sh', ['-c', `${match[0]}\nsigning_identity`], {
+      encoding: 'utf8', env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, TEST_IDENTITIES: available,
+        INSTALLED_SIGNER: installed, MULTICC_AGENT_SIGN_IDENTITY: explicit },
+    });
+    assert.equal(choose('OLD', identities).stdout.trim(), 'OLD');
+    assert.equal(choose('Apple Development: Old (OLDTEAM)', identities).stdout.trim(), 'Apple Development: Old (OLDTEAM)');
+    const missing = choose('OLD', '  1) NEW "Developer ID Application: New (NEWTEAM)"');
+    assert.equal(missing.status, 75);
+    assert.match(missing.stderr, /keeping the installed Agent/);
+    assert.equal(choose('OLD', '', '-').stdout.trim(), '-');
+    assert.equal(choose('-', identities).stdout.trim(), 'NEW');
+    assert.equal(choose('', '').stdout.trim(), '-');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('macOS shell: app layout, plist floor and wrapper indirection', () => {
   const plist = bundleScript.macosInfoPlist({ version: '2.0.2', resourcesName: 'Resources' });
   assert.match(plist, /<key>CFBundleExecutable<\/key>\s*<string>MultiCC<\/string>/);
