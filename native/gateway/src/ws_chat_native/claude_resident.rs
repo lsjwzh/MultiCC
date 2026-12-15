@@ -37,8 +37,7 @@ where
         // proxy, whose complete provider/config digest matched before reuse.
         // Transfer the new turn's failover context onto the live proxy so
         // mid-turn 429 failover stays bound to the current turn.
-        if let (Some(live_proxy), Some(incoming_proxy)) =
-            (resident.proxy.as_ref(), proxy.as_ref())
+        if let (Some(live_proxy), Some(incoming_proxy)) = (resident.proxy.as_ref(), proxy.as_ref())
         {
             live_proxy
                 .transfer_failover_context_from(incoming_proxy)

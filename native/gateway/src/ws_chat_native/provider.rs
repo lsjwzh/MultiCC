@@ -1956,16 +1956,14 @@ pub(super) fn remembered_route_on_failure(
     let prev = record.get("autoProviderLastRoute");
     let tier = match route.smart_tier.as_deref() {
         Some(tier) if !tier.trim().is_empty() => tier.trim().to_owned(),
-        _ => prev
-            .and_then(|p| p.get("tier"))
-            .and_then(|t| match t {
-                V::String(s) => {
-                    let text = s.to_string_lossy();
-                    let trimmed = text.trim();
-                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-                }
-                _ => None,
-            })?,
+        _ => prev.and_then(|p| p.get("tier")).and_then(|t| match t {
+            V::String(s) => {
+                let text = s.to_string_lossy();
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            _ => None,
+        })?,
     };
     let selection_key = multicc_core::auto_provider_selection_key::key_of(&effective);
     Some(V::object(vec![
@@ -3624,18 +3622,18 @@ fn resolved_proxy_claude_model(provider: &Provider, fallback_model: &str) -> Str
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| {
-            MODEL_KEYS
-                .iter()
-                .find_map(|key| provider.env[*key].as_str().map(str::trim).filter(|s| !s.is_empty()))
+            MODEL_KEYS.iter().find_map(|key| {
+                provider.env[*key]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
         })
         .unwrap_or(fallback_model);
     strip_model_context_suffix(raw).to_owned()
 }
 
-fn should_proxy_failover(
-    status: StatusCode,
-    kind: multicc_core::route_health::FaultKind,
-) -> bool {
+fn should_proxy_failover(status: StatusCode, kind: multicc_core::route_health::FaultKind) -> bool {
     use multicc_core::route_health::FaultKind;
     matches!(
         kind,
@@ -3738,8 +3736,7 @@ async fn pick_next_proxy_claude_provider(
                         return None;
                     }
                     tried_ids.push(plan.provider_id.clone());
-                    if let Ok(Some(p)) =
-                        Provider::load_planned(&ctx.app, &ctx.record, &plan).await
+                    if let Ok(Some(p)) = Provider::load_planned(&ctx.app, &ctx.record, &plan).await
                     {
                         if p.protocol == "claude" && p.cli_relay(ctx.app.public_port()).is_none() {
                             return Some(p);
@@ -3823,9 +3820,12 @@ async fn publish_proxy_hot_switch(
         _ => 2,
     };
     let prev_smart_tier = active.route.smart_tier.clone();
-    let Ok(mut next_route) =
-        host.route_attempt(&ctx.turn_id, next_attempt_no, &ctx.record, Some(new_provider))
-    else {
+    let Ok(mut next_route) = host.route_attempt(
+        &ctx.turn_id,
+        next_attempt_no,
+        &ctx.record,
+        Some(new_provider),
+    ) else {
         return;
     };
     if next_route.smart_tier.is_none() {
@@ -3988,8 +3988,9 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
         .query()
         .map_or_else(String::new, |query| format!("?{query}"));
     let is_stream = body["stream"] == true;
-    let was_hot_switched =
-        !is_subagent && base_provider.protocol == "claude" && state.hot_switched.load(Ordering::Acquire);
+    let was_hot_switched = !is_subagent
+        && base_provider.protocol == "claude"
+        && state.hot_switched.load(Ordering::Acquire);
     let original_provider_id = base_provider.id.clone();
     let original_provider_name = base_provider.name.clone();
     let original_model = model.clone();
@@ -4106,8 +4107,7 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
                             pick_next_proxy_claude_provider(res, &mut tried_ids).await
                         {
                             last_fault_reason = analysis.kind.as_str().to_owned();
-                            let next_model =
-                                resolved_proxy_claude_model(&next_p, &original_model);
+                            let next_model = resolved_proxy_claude_model(&next_p, &original_model);
                             current_body = original_body.clone();
                             if let Some(obj) = current_body.as_object_mut() {
                                 obj.insert("model".into(), json!(next_model));
@@ -4246,12 +4246,10 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
                 && should_proxy_failover(status, analysis.kind)
             {
                 if let Some(res) = resolver.as_ref() {
-                    if let Some(next_p) =
-                        pick_next_proxy_claude_provider(res, &mut tried_ids).await
+                    if let Some(next_p) = pick_next_proxy_claude_provider(res, &mut tried_ids).await
                     {
                         last_fault_reason = analysis.kind.as_str().to_owned();
-                        let next_model =
-                            resolved_proxy_claude_model(&next_p, &original_model);
+                        let next_model = resolved_proxy_claude_model(&next_p, &original_model);
                         current_body = original_body.clone();
                         if let Some(obj) = current_body.as_object_mut() {
                             obj.insert("model".into(), json!(next_model));
@@ -6233,8 +6231,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxy_forward_strips_foreign_thinking_blocks_after_hotswitch_and_does_not_failover_request_side_400()
-    {
+    async fn proxy_forward_strips_foreign_thinking_blocks_after_hotswitch_and_does_not_failover_request_side_400(
+    ) {
         use std::sync::atomic::AtomicUsize;
 
         let dir = std::env::temp_dir().join(format!(
@@ -6366,7 +6364,9 @@ mod tests {
         });
         let provider_c = make_provider("p-c", addr_c, "claude-opus-5-5");
         let (proxy_c, ep_c, tok_c) = provider_c.start_proxy("sess-400").await.unwrap();
-        proxy_c.set_static_failover_candidates(vec![provider_b]).await;
+        proxy_c
+            .set_static_failover_candidates(vec![provider_b])
+            .await;
         let resp_c = client
             .post(format!("{ep_c}/{tok_c}/v1/messages"))
             .json(&json!({ "model": "claude-opus-5-5", "messages": [] }))

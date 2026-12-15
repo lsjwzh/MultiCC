@@ -358,7 +358,12 @@ fn parse_totp_config(raw: &str) -> Result<TotpConfig, &'static str> {
 }
 
 /// Computes an RFC 6238 SHA-1 TOTP code for raw key bytes at `unix_time`.
-pub fn compute_totp_sha1_bytes(key: &[u8], digits: u32, period: u64, unix_time: u64) -> Result<SecretString, &'static str> {
+pub fn compute_totp_sha1_bytes(
+    key: &[u8],
+    digits: u32,
+    period: u64,
+    unix_time: u64,
+) -> Result<SecretString, &'static str> {
     if key.is_empty() || !(6..=8).contains(&digits) || !(1..=300).contains(&period) {
         return Err("totp-invalid-params");
     }
@@ -379,7 +384,10 @@ pub fn compute_totp_sha1_bytes(key: &[u8], digits: u32, period: u64, unix_time: 
 }
 
 /// Generates an RFC 6238 TOTP code from a raw Base32 seed or `otpauth://totp/...` URI at `unix_time`.
-pub fn generate_totp_at(raw_seed_or_uri: &str, unix_time: u64) -> Result<SecretString, &'static str> {
+pub fn generate_totp_at(
+    raw_seed_or_uri: &str,
+    unix_time: u64,
+) -> Result<SecretString, &'static str> {
     let cfg = parse_totp_config(raw_seed_or_uri)?;
     compute_totp_sha1_bytes(&cfg.key, cfg.digits, cfg.period, unix_time)
 }
@@ -549,7 +557,8 @@ mod tests {
 
     #[test]
     fn secret_string_and_response_json_redaction() {
-        let uri = "otpauth://totp/Example?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&period=30";
+        let uri =
+            "otpauth://totp/Example?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&period=30";
         let secret = SecretString::new(uri);
         assert_eq!(format!("{secret:?}"), "[REDACTED]");
         assert_eq!(format!("{secret}"), "[REDACTED]");

@@ -1447,9 +1447,8 @@ mod tests {
 
     #[test]
     fn mid_turn_continuation_safety_only_allows_provider_faults() {
-        let check = |err: Value| {
-            mid_turn_continuation_safety_of(&json!({ "decision": { "error": err } }))
-        };
+        let check =
+            |err: Value| mid_turn_continuation_safety_of(&json!({ "decision": { "error": err } }));
 
         for (err, expected) in [
             (

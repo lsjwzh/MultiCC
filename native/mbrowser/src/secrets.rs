@@ -307,8 +307,7 @@ fn parse_totp_config(raw_secret_or_uri: &str) -> MbResult<TotpConfig> {
                     ));
                 }
                 period = p;
-            } else if k.eq_ignore_ascii_case("algorithm")
-                && !v.trim().eq_ignore_ascii_case("SHA1")
+            } else if k.eq_ignore_ascii_case("algorithm") && !v.trim().eq_ignore_ascii_case("SHA1")
             {
                 return Err(MbError::new(
                     "totp_error",

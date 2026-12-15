@@ -436,7 +436,10 @@ impl PageSession {
         });
         reg.stale = false;
         reg.loader_id = cur_loader;
-        if let Some(pref) = preferred_ref.map(Self::normalize_ref).filter(|s| !s.is_empty()) {
+        if let Some(pref) = preferred_ref
+            .map(Self::normalize_ref)
+            .filter(|s| !s.is_empty())
+        {
             reg.refs.insert(pref.to_string(), entry);
             return pref.to_string();
         }

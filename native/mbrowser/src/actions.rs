@@ -2093,7 +2093,9 @@ async fn run_recipe(
                     }
                     Err(stale_err) => {
                         if let Some(ref anchor) = norm.anchor {
-                            match heal_step_anchor(&active_session, anchor, Some(rid.as_str())).await {
+                            match heal_step_anchor(&active_session, anchor, Some(rid.as_str()))
+                                .await
+                            {
                                 Ok(healed_ref) => {
                                     if let Some(obj) = norm.args.as_object_mut() {
                                         obj.insert("ref".into(), json!(healed_ref));
