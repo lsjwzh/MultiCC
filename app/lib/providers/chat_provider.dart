@@ -383,6 +383,7 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
   bool _arkInstalling = false;
   bool _kimiLoading = false;
   bool _qoderLoading = false;
+  bool _qoderLoginPending = false;
   // Keyed on the host each query was issued for, for the same reason as
   // _providerLimitInFlightKey: a switch that lands mid-flight must not suppress
   // the new host's query (the old response is dropped by the requestBaseUrl
@@ -412,7 +413,7 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
   int _agyRevision = 0;
   bool _agyLoading = false;
   bool _agyInFlight = false;
-  bool _agyDisposed = false;
+  bool _disposed = false;
   int _agyErrorAt = 0;
   Map<String, dynamic>? _opencodeQuota;
   bool _opencodeLoading = false;
@@ -2075,10 +2076,10 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
     final prev = _agyAccountId;
     try {
       final acct = await _quota.fetchSessionAgyAccountId(sid);
-      if (_agyDisposed || sid != executionSessionName) return;
+      if (_disposed || sid != executionSessionName) return;
       _setAgyAccountId(acct, refreshIfChanged: false);
     } catch (_) {
-      if (_agyDisposed || sid != executionSessionName) return;
+      if (_disposed || sid != executionSessionName) return;
     }
     if (!onlyIfChanged || _agyAccountId != prev) {
       await refreshAgyQuota();
@@ -2097,7 +2098,7 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
       force: force,
       accountId: accountId.isEmpty ? null : accountId,
     );
-    if (_agyDisposed || requestRevision != _agyRevision) return;
+    if (_disposed || requestRevision != _agyRevision) return;
     _agyInFlight = false;
     _agyLoading = false;
     _agyErrorAt = data?['status'] == 'ok' ? 0 : _nowMs();
@@ -2213,7 +2214,7 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
   /// is in flight or after a recent error (vendor backoff) unless [force].
   /// Callers: connect / cli-switch hooks and the bar's tap handler.
   Future<void> refreshQoderQuota({bool force = false}) async {
-    if (_cli != SessionCli.qoder) return;
+    if (_disposed || _cli != SessionCli.qoder) return;
     if (_qoderInFlight) return;
     if (!force &&
         _qoderErrorAt != 0 &&
@@ -2226,6 +2227,7 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
     final data = await _quota.fetchQoderQuota();
     _qoderInFlight = false;
     _qoderLoading = false;
+    if (_disposed) return;
     if (data == null) {
       _qoderErrorAt = _nowMs();
     } else {
@@ -2236,25 +2238,41 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
     notifyListeners();
   }
 
-  /// Tap on the Qoder bar: action 'login' (or needs_login /
-  /// chrome_unavailable status) dispatches the login POST and re-fetches 3s
-  /// later; any other tap force-refreshes. Mirrors the web `quotaBarClick`.
-  Future<void> handleQoderQuotaTap() async {
-    final view = qoderQuotaView;
-    final status = _qoderQuota?['status']?.toString();
-    final needsLogin =
-        view?.action == 'login' ||
+  bool get _qoderNeedsLogin {
+    final status = _qoderQuota?['status'];
+    return qoderQuotaView?.action == 'login' ||
         status == 'needs_login' ||
         status == 'chrome_unavailable';
-    if (needsLogin) {
-      await _quota.openQoderLogin();
-      Future.delayed(
-        const Duration(seconds: 3),
-        () => refreshQoderQuota(force: true),
-      );
+  }
+
+  /// Refresh before opening Chrome in case the managed profile is already
+  /// signed in. Once a window opens, keep checking while the user signs in.
+  Future<void> handleQoderQuotaTap() async {
+    if (!_qoderNeedsLogin || _qoderLoginPending) {
+      await refreshQoderQuota(force: true);
       return;
     }
-    await refreshQoderQuota(force: true);
+    _qoderLoginPending = true;
+    try {
+      await refreshQoderQuota(force: true);
+      if (_disposed || _cli != SessionCli.qoder || !_qoderNeedsLogin) return;
+      if (!await _quota.openQoderLogin()) return;
+      final elapsed = Stopwatch()..start();
+      while (!_disposed &&
+          _cli == SessionCli.qoder &&
+          _qoderQuota?['status'] != 'ok' &&
+          elapsed.elapsed < const Duration(minutes: 2)) {
+        await Future<void>.delayed(const Duration(seconds: 4));
+        if (_disposed ||
+            _cli != SessionCli.qoder ||
+            _qoderQuota?['status'] == 'ok') {
+          break;
+        }
+        await refreshQoderQuota(force: true);
+      }
+    } finally {
+      _qoderLoginPending = false;
+    }
   }
 
   /// Tap on the OpenCode Go bar: action 'login' (or needs_login /
@@ -2895,7 +2913,7 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
 
   @override
   void dispose() {
-    _agyDisposed = true;
+    _disposed = true;
     _usageExpiryTimer?.cancel();
     _bgSweepTimer?.cancel();
     _dispatchQueueTimer?.cancel();

@@ -1,6 +1,7 @@
 //! Disk-backed quota bar projection and direct Codex usage observation.
 use std::{
     collections::HashSet,
+    future::Future,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -14,10 +15,12 @@ use multicc_core::{
     quota_routes::{self, BarInput, BAR_KINDS},
     usage_limit_poll,
 };
+use multicc_mbrowser::{cdp::CdpClient, chrome::read_dev_tools_active_port};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::super::{provider_balance_adapters as adapters, App};
+use crate::outbound;
 
 fn selector(kind: &str, input: &BarInput) -> String {
     if kind == "claude" {
@@ -305,6 +308,9 @@ async fn request_codex(app: &App, auth: &Value) -> Result<crate::outbound::Reply
     })
 }
 
+const QUOTA_BROWSER_PROFILE: &str = "quota-browser-profile";
+const QODER_HOST: &str = "qoder.com.cn";
+
 pub(super) async fn qoder_cookies(app: &App) -> Result<Option<Value>, String> {
     let path = app.data_root.join("qoder-cookies.json");
     tokio::task::spawn_blocking(move || {
@@ -378,73 +384,181 @@ pub(super) async fn kimi(app: &Arc<App>, preferred: &str) -> Value {
         .await
 }
 
-/// This path uses the existing saved-cookie file. The managed browser owns
-/// login and capturing a new cookie jar.
 pub(super) async fn qoder(app: &Arc<App>) -> Value {
     let task = app.clone();
-    app.account_subscription.run_with("qoder-quota".into(), || async move {
-        let saved = match qoder_cookies(&task).await {
-            Ok(Some(saved)) => saved,
-            Ok(None) => return quota_routes::fixed("needs_login", "未找到有效的已保存 Qoder 会话"),
-            Err(_) => return unavailable("qoder cookie store read failed"),
-        };
-        let mut values = Vec::new();
-        let pairs: Vec<_> = saved["cookies"].as_array().into_iter().flatten().filter_map(|cookie| {
-            let name = cookie["name"].as_str().filter(|name| !name.is_empty())?;
-            let value = cookie["value"].as_str()?;
-            if cookie["domain"].as_str().is_some_and(|domain| {
-                let domain = domain.trim_start_matches('.');
-                domain != "qoder.com.cn" && !domain.ends_with(".qoder.com.cn")
-            }) || name.bytes().any(|n| n.is_ascii_control() || n == b';' || n == b'=')
-                || value.bytes().any(|n| n.is_ascii_control() || n == b';')
-            {
-                return None;
-            }
-            values.push(multicc_core::js::JsString::from_rust_str(value));
-            Some(format!("{name}={value}"))
-        }).collect();
-        if pairs.is_empty() {
-            return quota_routes::fixed("needs_login", "没有 qoder.com.cn 的会话 cookie");
-        }
-        let cookie = pairs.join("; ");
-        let secrets = multicc_core::exact_secret::normalize_secrets(values);
-        let timeout = std::env::var("QODER_QUOTA_HTTP_TIMEOUT_MS").ok()
-            .and_then(|raw| raw.parse::<u64>().ok()).filter(|time| *time > 0).unwrap_or(8000);
-        let request = |path: &str| {
-            let url = url::Url::parse(&format!("https://qoder.com.cn{path}")).expect("static Qoder endpoint");
-            let mut request = crate::outbound::Request::get(url, std::time::Duration::from_millis(timeout));
-            request.headers = vec![
-                ("Cookie".into(), cookie.clone()),
-                ("Accept".into(), "application/json".into()),
-                ("x-requested-with".into(), "XMLHttpRequest".into()),
-            ];
-            request.max_body = Some(2 * 1024 * 1024);
-            request
-        };
-        let parse = |response: crate::outbound::Reply| {
-            let text = multicc_core::js::JsString::from_rust_str(&response.text());
-            let raw = multicc_core::exact_secret::redact_fragments(vec![text], &secrets)
-                .into_iter().next().unwrap_or_default().to_string_lossy();
-            serde_json::from_str::<Value>(&raw).unwrap_or_default()
-        };
-        let reply = match task.outbound.send(request("/api/v2/me/usages/big_model_credits")).await {
-            Ok(reply) => reply,
-            Err(error) if error.is_timeout() => return unavailable("qoder API timeout"),
-            Err(_) => return unavailable("qoder API request failed"),
-        };
-        let status = reply.status;
-        if matches!(status, 401 | 403) || (300..400).contains(&status) {
-            return quota_routes::fixed("needs_login", "qoder.com.cn 会话已失效");
-        }
-        let quota = parse(reply);
-        if status != 200 || !["total_quota","plan_quota","resource_package_quota"].into_iter()
-            .any(|key| js::serde::truthy(&quota[key])) {
-            return unavailable(&format!("用量 API 返回 HTTP {status}"));
-        }
-        let plan = task.outbound.send(request("/api/v1/me/userplan")).await
-            .ok().filter(|reply| reply.status == 200).map(parse);
-        json!({"status":"ok","fetchedAt":super::super::now_ms(),"quota":quota,"plan":plan,"source":"saved-cookies"})
-    }).await
+    app.account_subscription
+        .run_with("qoder-quota".into(), || async move {
+            let outbound = &task.outbound;
+            refresh_qoder(&task.data_root, qoder_cookies(&task).await, |request| {
+                outbound.send(request)
+            })
+            .await
+        })
+        .await
+}
+
+async fn managed_qoder_cookies(data_root: &Path) -> Option<Vec<Value>> {
+    let profile = data_root.join(QUOTA_BROWSER_PROFILE);
+    let active = tokio::task::spawn_blocking(move || read_dev_tools_active_port(&profile))
+        .await
+        .ok()??;
+    let browser_id = active.ws_path.strip_prefix("/devtools/browser/")?;
+    if browser_id.is_empty()
+        || !browser_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    let endpoint = format!(
+        "ws://127.0.0.1:{}/devtools/browser/{browser_id}",
+        active.port
+    );
+    let cdp = CdpClient::connect(&endpoint, 1_000).await.ok()?;
+    let response = cdp.send("Storage.getCookies", json!({}), None, 1_000).await;
+    cdp.close();
+    let response = response.ok()?;
+    Some(
+        response["cookies"]
+            .as_array()?
+            .iter()
+            .filter(|cookie| {
+                cookie["domain"].as_str().is_some_and(|domain| {
+                    domain
+                        .trim_start_matches('.')
+                        .eq_ignore_ascii_case(QODER_HOST)
+                }) && qoder_cookie_pair(cookie).is_some()
+            })
+            .cloned()
+            .collect(),
+    )
+}
+
+async fn refresh_qoder<F>(
+    data_root: &Path,
+    saved: Result<Option<Value>, String>,
+    send: impl Fn(outbound::Request) -> F,
+) -> Value
+where
+    F: Future<Output = Result<outbound::Reply, outbound::Error>>,
+{
+    let cached = match saved
+        .as_ref()
+        .map(|saved| saved.as_ref().and_then(|v| v["cookies"].as_array()))
+    {
+        Ok(Some(cookies)) => qoder_usage(cookies, "saved-cookies", &send).await,
+        Ok(None) => quota_routes::fixed("needs_login", "未找到有效的已保存 Qoder 会话"),
+        Err(_) => unavailable("qoder cookie store read failed"),
+    };
+    if cached["status"] == "ok" {
+        return cached;
+    }
+
+    let Some(cookies) = managed_qoder_cookies(data_root)
+        .await
+        .filter(|cookies| !cookies.is_empty())
+    else {
+        return cached;
+    };
+    let result = qoder_usage(&cookies, "managed-cookies", &send).await;
+    if result["status"] == "ok" {
+        let path = data_root.join("qoder-cookies.json");
+        let saved = json!({"savedAt":super::super::now_ms(),"cookies":cookies});
+        let _ = tokio::task::spawn_blocking(move || {
+            multicc_core::state_file::write_json_atomic(&path, &saved)
+        })
+        .await;
+    }
+    result
+}
+
+fn qoder_cookie_pair(cookie: &Value) -> Option<(&str, &str)> {
+    let name = cookie["name"].as_str().filter(|name| !name.is_empty())?;
+    let value = cookie["value"].as_str()?;
+    if cookie["domain"].as_str().is_some_and(|domain| {
+        let domain = domain.trim_start_matches('.').to_ascii_lowercase();
+        domain != QODER_HOST && !domain.ends_with(".qoder.com.cn")
+    }) || name
+        .bytes()
+        .any(|n| n.is_ascii_control() || n == b';' || n == b'=')
+        || value.bytes().any(|n| n.is_ascii_control() || n == b';')
+    {
+        return None;
+    }
+    Some((name, value))
+}
+
+async fn qoder_usage<F>(
+    cookies: &[Value],
+    source: &str,
+    send: impl Fn(outbound::Request) -> F,
+) -> Value
+where
+    F: Future<Output = Result<outbound::Reply, outbound::Error>>,
+{
+    let mut values = Vec::new();
+    let pairs: Vec<_> = cookies
+        .iter()
+        .filter_map(qoder_cookie_pair)
+        .map(|(name, value)| {
+            values.push(js::JsString::from_rust_str(value));
+            format!("{name}={value}")
+        })
+        .collect();
+    if pairs.is_empty() {
+        return quota_routes::fixed("needs_login", "没有 qoder.com.cn 的会话 cookie");
+    }
+    let cookie = pairs.join("; ");
+    let secrets = multicc_core::exact_secret::normalize_secrets(values);
+    let timeout = std::env::var("QODER_QUOTA_HTTP_TIMEOUT_MS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|time| *time > 0)
+        .unwrap_or(8000);
+    let request = |path: &str| {
+        let url =
+            url::Url::parse(&format!("https://{QODER_HOST}{path}")).expect("static Qoder endpoint");
+        let mut request = outbound::Request::get(url, std::time::Duration::from_millis(timeout));
+        request.headers = vec![
+            ("Cookie".into(), cookie.clone()),
+            ("Accept".into(), "application/json".into()),
+            ("x-requested-with".into(), "XMLHttpRequest".into()),
+        ];
+        request.max_body = Some(2 * 1024 * 1024);
+        request
+    };
+    let parse = |response: outbound::Reply| {
+        let text = js::JsString::from_rust_str(&response.text());
+        let raw = multicc_core::exact_secret::redact_fragments(vec![text], &secrets)
+            .into_iter()
+            .next()
+            .unwrap_or_default()
+            .to_string_lossy();
+        serde_json::from_str::<Value>(&raw).unwrap_or_default()
+    };
+    let reply = match send(request("/api/v2/me/usages/big_model_credits")).await {
+        Ok(reply) => reply,
+        Err(error) if error.is_timeout() => return unavailable("qoder API timeout"),
+        Err(_) => return unavailable("qoder API request failed"),
+    };
+    let status = reply.status;
+    if matches!(status, 401 | 403) || (300..400).contains(&status) {
+        return quota_routes::fixed("needs_login", "qoder.com.cn 会话已失效");
+    }
+    let quota = parse(reply);
+    if status != 200
+        || !["total_quota", "plan_quota", "resource_package_quota"]
+            .into_iter()
+            .any(|key| js::serde::truthy(&quota[key]))
+    {
+        return unavailable(&format!("用量 API 返回 HTTP {status}"));
+    }
+    let plan = send(request("/api/v1/me/userplan"))
+        .await
+        .ok()
+        .filter(|reply| reply.status == 200)
+        .map(parse);
+    json!({"status":"ok","fetchedAt":super::super::now_ms(),"quota":quota,"plan":plan,"source":source})
 }
 
 fn claude_usage_endpoint() -> String {
@@ -881,7 +995,7 @@ fn spawn_system_browser(url: &str) -> Result<Option<u32>, std::io::Error> {
 /// system browser or an actionable manual login URL payload when headless).
 pub(super) async fn open_login(app: &Arc<App>, kind: &str) -> (u16, Value) {
     let url = login_url_for_kind(kind);
-    let profile_dir = app.data_root.join("quota-browser-profile");
+    let profile_dir = app.data_root.join(QUOTA_BROWSER_PROFILE);
     let profile_for_create = profile_dir.clone();
     let chrome = tokio::task::spawn_blocking(move || {
         let _ = std::fs::create_dir_all(&profile_for_create);
@@ -942,4 +1056,94 @@ pub(super) async fn open_login(app: &Arc<App>, kind: &str) -> (u16, Value) {
             "message": format!("未检测到本地浏览器，请手动在浏览器打开 {url} 完成登录后再查询余量"),
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::SinkExt;
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    #[tokio::test]
+    async fn qoder_refresh_recovers_invalid_cache_from_managed_browser() {
+        let root = std::env::temp_dir()
+            .join(multicc_core::random_id::random_uuid_v4().expect("test data directory"));
+        let profile = root.join(QUOTA_BROWSER_PROFILE);
+        let cookie_file = root.join("qoder-cookies.json");
+        let expired = json!({"cookies":[{"name":"session","value":"expired"}]});
+        let fresh = json!({"name":"session","value":"signed-in","domain":".qoder.com.cn"});
+        std::fs::create_dir_all(&profile).unwrap();
+        provider_store::atomic_write(&cookie_file, &expired).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        std::fs::write(
+            profile.join("DevToolsActivePort"),
+            format!(
+                "{}\n/devtools/browser/test-browser\n",
+                listener.local_addr().unwrap().port()
+            ),
+        )
+        .unwrap();
+        let cdp_cookie = fresh.clone();
+        let browser = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let message = ws.next().await.unwrap().unwrap();
+            let request: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+            assert_eq!(request["method"], "Storage.getCookies");
+            ws.send(Message::Text(
+                json!({"id":request["id"],"result":{"cookies":[
+                    cdp_cookie,
+                    {"name":"session","value":"unrelated","domain":"qoder.com.cn.example.org"},
+                ]}})
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            ws.close(None).await.unwrap();
+        });
+        let result = refresh_qoder(
+            &root,
+            provider_store::read(&cookie_file),
+            |request| async move {
+                assert_eq!(request.url.host_str(), Some(QODER_HOST));
+                let cookie = request
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name == "Cookie")
+                    .unwrap();
+                let (status, body) = match (cookie.1.as_str(), request.url.path()) {
+                    ("session=expired", "/api/v2/me/usages/big_model_credits") => {
+                        (401, Value::Null)
+                    }
+                    ("session=signed-in", "/api/v2/me/usages/big_model_credits") => (
+                        200,
+                        json!({"total_quota":{"quota_summary":{"remaining_value":70}}}),
+                    ),
+                    ("session=signed-in", "/api/v1/me/userplan") => {
+                        (200, json!({"plan_tier":"PLAN_TIER_PRO"}))
+                    }
+                    _ => panic!("unexpected Qoder request"),
+                };
+                Ok(outbound::Reply {
+                    status,
+                    body: serde_json::to_vec(&body).unwrap(),
+                })
+            },
+        )
+        .await;
+        assert_eq!(result["status"], "ok");
+        assert_eq!(result["source"], "managed-cookies");
+        assert_eq!(
+            result["quota"]["total_quota"]["quota_summary"]["remaining_value"],
+            70
+        );
+        browser.await.unwrap();
+
+        let saved = provider_store::read(&cookie_file).unwrap().unwrap();
+        assert_eq!(saved["cookies"], json!([fresh]));
+        assert!(saved["savedAt"].as_i64().unwrap() > 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

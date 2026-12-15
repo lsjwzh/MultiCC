@@ -173,17 +173,19 @@ test('needs_login badge invites a click and explains the login window', () => {
   assert.match(view.title, /拉起一个 Chrome 登录窗口/);
 });
 
-test('clicking a needs_login badge opens the login window instead of refetching', async () => {
+test('clicking the Qoder badge opens login and a second click refreshes credits', async () => {
   // Uses qoder (not kimi) — the throttle map is module-level and the kimi
   // kind was already fetched by an earlier test in this process.
   const el = makeEl('p-qoder');
   const calls = [];
+  let signedIn = false;
   await withWindow([el], async () => {
     catalog.injectProviderQuotas(
       { providers: [{ id: 'p-qoder', appType: 'claude', baseUrl: 'https://www.qoder.com.cn/' }] },
       async (url, options) => {
         calls.push({ url, options });
         if (options && options.method === 'POST') return { ok: true, message: '已打开' };
+        if (signedIn) return { status: 'ok', quota: { total_quota: { quota_summary: { limit_value: 100, remaining_value: 70 } } } };
         return { status: 'needs_login', error: '没有 qoder.com.cn 登录态' };
       },
     );
@@ -193,9 +195,16 @@ test('clicking a needs_login badge opens the login window instead of refetching'
 
     el.onclick();
     await flush();
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].url, '/api/qoder/quota/login');
+    assert.equal(calls[1].options.method, 'POST');
+    assert.match(el.textContent, /已打开登录窗口/);
+
+    signedIn = true;
+    el.onclick();
+    await flush();
   });
-  assert.equal(calls.length, 2);
-  assert.equal(calls[1].url, '/api/qoder/quota/login');
-  assert.equal(calls[1].options.method, 'POST');
-  assert.match(el.textContent, /已打开登录窗口/);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].url, '/api/qoder/quota');
+  assert.match(el.textContent, /70\/100 credits/);
 });

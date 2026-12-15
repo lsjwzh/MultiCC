@@ -384,8 +384,32 @@
     getUrl: () => `/api/quota/bars/refresh${quotaBarParams({ kind: 'opencode' })}`,
     storageKey: 'multicc.opencode.quota.v1',
   });
+  let qoderLoginPending = false;
+  async function handleQoderQuotaClick(view) {
+    if (view.action !== 'login' || qoderLoginPending) {
+      await qoderSlot.refresh(true);
+      return;
+    }
+    qoderLoginPending = true;
+    try {
+      const current = await qoderSlot.refresh(true);
+      if (currentCli !== 'qoder' || current?.bar?.action !== 'login') return;
+      const response = await fetch(QUOTA_LOGIN_ROUTES.qoder, { method: 'POST', credentials: 'same-origin' });
+      if (!response.ok) return;
+      const deadline = Date.now() + 120_000;
+      while (currentCli === 'qoder' && Date.now() < deadline && qoderSlot.current?.status !== 'ok') {
+        await new Promise(resolve => global.setTimeout(resolve, 4000));
+        if (currentCli !== 'qoder' || qoderSlot.current?.status === 'ok') break;
+        await qoderSlot.refresh(true);
+      }
+    } catch (_) {
+      // The quota bar remains clickable when the launch request fails.
+    } finally {
+      qoderLoginPending = false;
+    }
+  }
   const qoderSlot = createQuotaSlot({
-    kind: 'qoder', id: 'qoder-quota-bar', loginKind: 'qoder',
+    kind: 'qoder', id: 'qoder-quota-bar', onClick: handleQoderQuotaClick,
     isVisible: () => currentCli === 'qoder',
     getUrl: () => `/api/quota/bars/refresh${quotaBarParams({ kind: 'qoder' })}`,
     storageKey: 'multicc.qoder.quota.v1',

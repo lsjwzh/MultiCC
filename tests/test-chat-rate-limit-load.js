@@ -27,7 +27,7 @@ function makeDeferred() {
   return { promise, resolve, reject };
 }
 
-function loadRateLimitHarness(fetchImpl, session = 'task-test') {
+function loadRateLimitHarness(fetchImpl, session = 'task-test', schedule = () => 0) {
   const elements = {
     'claude-rate-limit-bar': makeElement('claude-rate-limit-bar'),
     'usage-balance-bar': makeElement('usage-balance-bar'),
@@ -56,7 +56,7 @@ function loadRateLimitHarness(fetchImpl, session = 'task-test') {
     String,
     Boolean,
     Promise,
-    setTimeout: () => 0,
+    setTimeout: schedule,
     clearTimeout: () => {},
     localStorage,
     location: { search: `?session=${encodeURIComponent(session)}` },
@@ -81,6 +81,46 @@ function jsonResponse(payload) {
     json: () => Promise.resolve(payload),
   });
 }
+
+test('Qoder keeps checking after opening Chrome until the credits arrive', async () => {
+  const timers = [];
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const needsLogin = { status: 'needs_login', bar: { text: '需登录', action: 'login' } };
+  const credits = { status: 'ok', fetchedAt: Date.now(), bar: { text: '1m 70%' } };
+  let loggedIn = false;
+  let opened = 0;
+  const { api, elements, storageMap } = loadRateLimitHarness((url, options) => {
+    if (url === '/api/qoder/quota/login') {
+      assert.equal(options.method, 'POST');
+      opened += 1;
+      return jsonResponse({ ok: true });
+    }
+    const route = new URL(url, 'http://multicc.test');
+    assert.equal(route.pathname, '/api/quota/bars/refresh');
+    assert.equal(route.searchParams.get('kind'), 'qoder');
+    return jsonResponse(loggedIn ? credits : needsLogin);
+  }, 'task-test', (fn) => timers.push(fn));
+  api.setCli('qoder');
+  await api.refreshQoderQuota(true);
+  const bar = elements['qoder-quota-bar'];
+  const login = bar.onclick();
+  await flush();
+  assert.equal(opened, 1);
+  assert.equal(timers.length, 1);
+  timers.shift()();
+  await flush();
+  assert.equal(bar.textContent, '需登录');
+  assert.equal(timers.length, 1);
+  await bar.onclick();
+  assert.equal(opened, 1);
+
+  loggedIn = true;
+  timers.shift()();
+  await login;
+  assert.equal(timers.length, 0);
+  assert.equal(bar.textContent, '1m 70%');
+  assert.equal(JSON.parse(storageMap.get('multicc.qoder.quota.v1')).status, 'ok');
+});
 
 test('load-time baseUrl hydration does not deadlock or wipe relay balance bar', async () => {
   const cachedDeferred = makeDeferred();
