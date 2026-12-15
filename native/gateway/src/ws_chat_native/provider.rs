@@ -1681,14 +1681,17 @@ impl Provider {
         let (stop, stopped) = watch::channel(false);
         let mut shutdown = stopped.clone();
         let fault_recorded = Arc::new(AtomicBool::new(false));
+        let failover_resolver = Arc::new(tokio::sync::RwLock::new(None));
         let app = Router::new()
             .fallback(forward)
             .with_state(Arc::new(ProxyState {
-                provider: self,
+                active_provider: tokio::sync::RwLock::new(self),
                 token: token.clone(),
                 stopped,
                 session: session.into(),
                 fault_recorded: Arc::clone(&fault_recorded),
+                hot_switched: AtomicBool::new(false),
+                failover_resolver: Arc::clone(&failover_resolver),
             }));
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app)
@@ -1702,6 +1705,7 @@ impl Provider {
                 stop,
                 server,
                 fault_recorded,
+                failover_resolver,
             },
             endpoint,
             token,
@@ -1936,6 +1940,43 @@ pub(super) fn remembered_route(
         ("selectionKey", V::from(selection_key)),
         ("decidedAt", V::Number(decided_at)),
         ("lastActiveAt", V::Number(now)),
+    ]))
+}
+
+/// 失败轮次不锁定故障线路（清空 `providerId` / 缓存锁时间戳），但保留本轮智能判定出的
+/// `tier` 锚点（若本轮未重判则保留既有锚点），避免用户紧接着发「继续」时错误退回到更早
+/// 轮次的简单档位。
+pub(super) fn remembered_route_on_failure(
+    root: &Path,
+    home: &Path,
+    record: &V,
+    route: &super::route::Route,
+) -> Option<V> {
+    let effective = effective_smart_selection(root, home, record)?;
+    let prev = record.get("autoProviderLastRoute");
+    let tier = match route.smart_tier.as_deref() {
+        Some(tier) if !tier.trim().is_empty() => tier.trim().to_owned(),
+        _ => prev
+            .and_then(|p| p.get("tier"))
+            .and_then(|t| match t {
+                V::String(s) => {
+                    let text = s.to_string_lossy();
+                    let trimmed = text.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                }
+                _ => None,
+            })?,
+    };
+    let selection_key = multicc_core::auto_provider_selection_key::key_of(&effective);
+    Some(V::object(vec![
+        ("cli", V::Null),
+        ("providerId", V::Null),
+        ("providerName", V::Null),
+        ("model", V::Null),
+        ("tier", V::from(tier)),
+        ("selectionKey", V::from(selection_key)),
+        ("decidedAt", V::Null),
+        ("lastActiveAt", V::Null),
     ]))
 }
 
@@ -3497,15 +3538,55 @@ fn choose(
         .ok_or_else(|| "provider_selection_failed".into())
 }
 
+#[derive(Clone)]
+pub(super) struct ProxySwitchOutcome {
+    pub prev_provider_id: String,
+}
+
+#[derive(Clone)]
+pub(super) struct ProxyFailoverContext {
+    pub app: Arc<crate::app::App>,
+    pub session_id: String,
+    pub turn_id: String,
+    pub record: V,
+    pub prompt: String,
+    pub session: Arc<tokio::sync::Mutex<super::Session>>,
+    pub switch_outcome: Arc<tokio::sync::Mutex<Option<ProxySwitchOutcome>>>,
+    pub switch_seq: Arc<std::sync::atomic::AtomicU32>,
+}
+
+#[derive(Clone)]
+pub(super) enum ProxyFailoverResolver {
+    Live(ProxyFailoverContext),
+    #[cfg(test)]
+    Static(Arc<Vec<Provider>>),
+}
+
 pub(super) struct Proxy {
     stop: watch::Sender<bool>,
     server: JoinHandle<()>,
     fault_recorded: Arc<AtomicBool>,
+    failover_resolver: Arc<tokio::sync::RwLock<Option<ProxyFailoverResolver>>>,
 }
 
 impl Proxy {
     pub(super) fn fault_recorded_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.fault_recorded)
+    }
+
+    pub(super) async fn set_failover_context(&self, ctx: Option<ProxyFailoverContext>) {
+        *self.failover_resolver.write().await = ctx.map(ProxyFailoverResolver::Live);
+    }
+
+    pub(super) async fn transfer_failover_context_from(&self, other: &Proxy) {
+        let incoming = other.failover_resolver.read().await.clone();
+        *self.failover_resolver.write().await = incoming;
+    }
+
+    #[cfg(test)]
+    async fn set_static_failover_candidates(&self, candidates: Vec<Provider>) {
+        *self.failover_resolver.write().await =
+            Some(ProxyFailoverResolver::Static(Arc::new(candidates)));
     }
 }
 
@@ -3517,11 +3598,273 @@ impl Drop for Proxy {
 }
 
 struct ProxyState {
-    provider: Provider,
+    active_provider: tokio::sync::RwLock<Provider>,
     token: String,
     stopped: watch::Receiver<bool>,
     session: String,
     fault_recorded: Arc<AtomicBool>,
+    hot_switched: AtomicBool,
+    failover_resolver: Arc<tokio::sync::RwLock<Option<ProxyFailoverResolver>>>,
+}
+
+const MAX_PROXY_FAILOVER_HOPS: usize = 5;
+
+fn strip_model_context_suffix(model: &str) -> &str {
+    let model = model.trim();
+    model
+        .rfind('[')
+        .filter(|_| model.ends_with(']'))
+        .map_or(model, |i| model[..i].trim_end())
+}
+
+fn resolved_proxy_claude_model(provider: &Provider, fallback_model: &str) -> String {
+    let raw = provider
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            MODEL_KEYS
+                .iter()
+                .find_map(|key| provider.env[*key].as_str().map(str::trim).filter(|s| !s.is_empty()))
+        })
+        .unwrap_or(fallback_model);
+    strip_model_context_suffix(raw).to_owned()
+}
+
+fn should_proxy_failover(
+    status: StatusCode,
+    kind: multicc_core::route_health::FaultKind,
+) -> bool {
+    use multicc_core::route_health::FaultKind;
+    matches!(
+        kind,
+        FaultKind::LoadConflict
+            | FaultKind::QuotaExhausted
+            | FaultKind::AuthError
+            | FaultKind::TransientUpstream
+            | FaultKind::ModelUnsupported
+    ) || matches!(status.as_u16(), 429 | 502 | 503 | 504 | 529)
+}
+
+fn is_thinking_signature_error(snippet: Option<&str>) -> bool {
+    let Some(text) = snippet else {
+        return false;
+    };
+    let lower = text.to_lowercase();
+    (lower.contains("thinking")
+        && (lower.contains("signature")
+            || lower.contains("invalid")
+            || lower.contains("unsupported")
+            || lower.contains("modified")
+            || lower.contains("redacted")))
+        || lower.contains("invalid signature")
+}
+
+/// 当代理层在单轮中途把 Anthropic 请求切到另一条线路时，旧线路产出的带签名 `thinking` /
+/// `redacted_thinking` 块可能不被新线路认可；移除顶层 `thinking` 参数和历史消息里的思考块，
+/// 让新线路基于完整对话与工具记录无损续接。
+fn strip_anthropic_thinking_from_body(body: &mut Value) -> bool {
+    let Some(obj) = body.as_object_mut() else {
+        return false;
+    };
+    let mut changed = obj.remove("thinking").is_some();
+    if let Some(messages) = obj.get_mut("messages").and_then(Value::as_array_mut) {
+        for msg in messages.iter_mut() {
+            let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            let before = blocks.len();
+            blocks.retain(|block| {
+                !matches!(
+                    block.get("type").and_then(Value::as_str),
+                    Some("thinking" | "redacted_thinking")
+                )
+            });
+            if blocks.len() != before {
+                changed = true;
+                if blocks.is_empty() {
+                    blocks.push(json!({"type": "text", "text": " "}));
+                }
+            }
+        }
+    }
+    changed
+}
+
+async fn pick_next_proxy_claude_provider(
+    resolver: &ProxyFailoverResolver,
+    tried_ids: &mut Vec<String>,
+) -> Option<Provider> {
+    match resolver {
+        #[cfg(test)]
+        ProxyFailoverResolver::Static(candidates) => {
+            for cand in candidates.iter() {
+                if !tried_ids.iter().any(|id| id == &cand.id) {
+                    tried_ids.push(cand.id.clone());
+                    return Some(cand.clone());
+                }
+            }
+            None
+        }
+        ProxyFailoverResolver::Live(ctx) => {
+            // 仅在 auto 选线池启用代理层热切；固定单线不擅自切走。
+            let effective =
+                effective_provider_selection(&ctx.app.data_root, &ctx.app.home_dir, &ctx.record)?;
+            if effective.get("mode").and_then(Value::as_str) != Some("auto") {
+                return None;
+            }
+            let use_cross_cli_rules = Provider::uses_cross_cli_smart_routing(&ctx.record)
+                && Provider::has_custom_routing_rules_for(&ctx.app, &ctx.record);
+            for _ in 0..8 {
+                if use_cross_cli_rules {
+                    let Ok(Some(plan)) = Provider::plan_smart_cross_cli_route(
+                        &ctx.app,
+                        &ctx.record,
+                        &ctx.prompt,
+                        tried_ids,
+                        &[],
+                    )
+                    .await
+                    else {
+                        return None;
+                    };
+                    // 若用户自定义规则把其他 CLI（如 agy/codex）排在剩余 Claude 线路之前，
+                    // 代理层让渡给轮次级中途续接切线，避免越权消耗中转站额度。
+                    if plan.cli != "claude" {
+                        return None;
+                    }
+                    if tried_ids.iter().any(|id| id == &plan.provider_id) {
+                        return None;
+                    }
+                    tried_ids.push(plan.provider_id.clone());
+                    if let Ok(Some(p)) =
+                        Provider::load_planned(&ctx.app, &ctx.record, &plan).await
+                    {
+                        if p.protocol == "claude" && p.cli_relay(ctx.app.public_port()).is_none() {
+                            return Some(p);
+                        }
+                    }
+                } else {
+                    let Ok(Some(p)) = Provider::load_with_attempted(
+                        &ctx.app,
+                        &ctx.record,
+                        Some(&ctx.prompt),
+                        tried_ids,
+                    )
+                    .await
+                    else {
+                        return None;
+                    };
+                    if tried_ids.iter().any(|id| id == &p.id) {
+                        return None;
+                    }
+                    tried_ids.push(p.id.clone());
+                    if p.protocol == "claude" && p.cli_relay(ctx.app.public_port()).is_none() {
+                        return Some(p);
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+async fn publish_proxy_hot_switch(
+    ctx: &ProxyFailoverContext,
+    prev_provider_id: &str,
+    prev_provider_name: &str,
+    new_provider: &Provider,
+    reason_code: &str,
+) {
+    let seq = ctx.switch_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    let switch_reason = format!("proxy_{reason_code}");
+    {
+        let mut guard = ctx.switch_outcome.lock().await;
+        *guard = Some(ProxySwitchOutcome {
+            prev_provider_id: prev_provider_id.to_owned(),
+        });
+    }
+    let next_meta_routing = new_provider.smart_route.as_ref().map(|m| &m.routing);
+    let mut switch_routing = json!({
+        "source": "smart_switch",
+        "evaluatorSource": "proxy_failover",
+        "evaluatorModel": next_meta_routing
+            .and_then(|r| r.get("evaluatorModel"))
+            .cloned()
+            .unwrap_or(Value::Null),
+        "tier": next_meta_routing
+            .and_then(|r| r.get("tier"))
+            .cloned()
+            .unwrap_or(Value::Null),
+        "tierLabel": next_meta_routing
+            .and_then(|r| r.get("tierLabel"))
+            .cloned()
+            .unwrap_or(Value::Null),
+        "evalReason": "代理层单次请求 429/上游故障热切，本轮上下文与工具状态无损续接",
+        "fallbackReason": Value::Null,
+        "reasonCode": switch_reason,
+        "prevProviderName": (!prev_provider_name.is_empty()).then_some(prev_provider_name),
+        "latencyMs": Value::Null,
+        "cacheLocked": false,
+    });
+    if let Some(summary) = next_meta_routing.and_then(|r| r.get("reasonSummary")) {
+        switch_routing["reasonSummary"] = summary.clone();
+    }
+    let switch_auto_route = new_provider.auto_route_payload("switched", Some(switch_routing));
+
+    let host = &ctx.app.native_chat;
+    let mut state = ctx.session.lock().await;
+    let Some(active) = state.active.as_mut().filter(|a| a.id == ctx.turn_id) else {
+        return;
+    };
+    let next_attempt_no = match active.route.scope.get("attemptNo") {
+        Some(V::Number(n)) if n.is_finite() && *n >= 1.0 => (*n as u32) + 1,
+        _ => 2,
+    };
+    let prev_smart_tier = active.route.smart_tier.clone();
+    let Ok(mut next_route) =
+        host.route_attempt(&ctx.turn_id, next_attempt_no, &ctx.record, Some(new_provider))
+    else {
+        return;
+    };
+    if next_route.smart_tier.is_none() {
+        next_route.smart_tier = prev_smart_tier;
+    }
+    let mut switched = next_route.event(&ctx.session_id, "switched", "none");
+    multicc_core::quota_guard::set(&mut switched, "reasonCode", V::from(switch_reason.as_str()));
+    active.route = next_route;
+    let active_task_id = active.task.clone();
+    host.publish(&ctx.session_id, active.attribute(switched), false);
+
+    if let Some((payload, content)) = switch_auto_route {
+        let note_client_msg_id = format!("auto-route-{}-proxy-{seq}", ctx.turn_id);
+        let (note_row, auto_route_frame) = super::build_auto_route_artifacts(
+            &ctx.turn_id,
+            &note_client_msg_id,
+            active_task_id.as_deref(),
+            payload,
+            content,
+        );
+        if let Err(error) = super::save_row(&mut state.stored, note_row).await {
+            eprintln!(
+                "[multicc-gateway] unable to persist proxy hot-switch auto_route note ({}): {error}",
+                ctx.session_id
+            );
+        } else {
+            let app_refresh = ctx.app.clone();
+            tokio::spawn(async move {
+                let _ = crate::app::air_routes::native::refresh_after_write(&app_refresh).await;
+            });
+        }
+        if let Some(active) = state.active.as_ref().filter(|a| a.id == ctx.turn_id) {
+            host.publish(&ctx.session_id, active.attribute(auto_route_frame), false);
+        }
+    }
+    eprintln!(
+        "[multicc-gateway] proxy hot-switch #{seq} for {}: {} -> {} ({})",
+        ctx.session_id, prev_provider_id, new_provider.id, switch_reason
+    );
 }
 
 fn keys(env: &Value) -> impl Iterator<Item = JsString> + '_ {
@@ -3533,8 +3876,9 @@ fn keys(env: &Value) -> impl Iterator<Item = JsString> + '_ {
 }
 
 async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response {
+    let base_provider = state.active_provider.read().await.clone();
     let (head, body) = req.into_parts();
-    let (capability, path) = if state.provider.protocol == "codex" {
+    let (capability, path) = if base_provider.protocol == "codex" {
         let capability = head
             .headers
             .get("authorization")
@@ -3564,7 +3908,7 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
         return StatusCode::OK.into_response();
     }
     if !matches!(
-        (state.provider.protocol, head.method.as_str(), path),
+        (base_provider.protocol, head.method.as_str(), path),
         ("claude", "POST", "v1/messages" | "v1/messages/count_tokens")
             | ("claude", "GET", "v1/models")
             | ("codex", "POST", "responses" | "sub/responses")
@@ -3586,26 +3930,21 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     };
     let mut body: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-    let mut selected_provider = &state.provider.provider;
-    let mut selected_provider_id = state.provider.id.clone();
-    let mut selected_provider_name = state.provider.name.clone();
-    let mut selected_codex_credential = state.provider.codex_credential.as_ref();
-    let mut selected_claude_official_token = state.provider.claude_official_token.as_deref();
+    let mut is_subagent = false;
     let mut role = "main".to_owned();
     let mut agent_role = String::new();
     let mut route_name = "main".to_owned();
     let mut api_path = format!("/{path}");
     let mut model = body["model"].as_str().unwrap_or("").to_owned();
 
-    if state.provider.protocol == "claude" {
+    if base_provider.protocol == "claude" {
         if let Some(encoded) = model
             .strip_prefix("cpr:")
             .or_else(|| model.strip_prefix("ccfw:"))
         {
             if let Some((sub_id, sub_model)) = encoded.split_once(':') {
                 let (sub_id, sub_model) = (sub_id.trim(), sub_model.trim());
-                if let Some(sub) = state
-                    .provider
+                if let Some(sub) = base_provider
                     .subagent
                     .as_deref()
                     .filter(|sub| sub.id == sub_id && !sub_model.is_empty())
@@ -3616,220 +3955,372 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
                         raw = body.to_string();
                     }
                     model = wire_model;
-                    selected_provider = &sub.provider;
-                    selected_provider_id = sub.id.clone();
-                    selected_provider_name = sub.name.clone();
-                    selected_claude_official_token = sub.claude_official_token.as_deref();
+                    is_subagent = true;
                     role = "sub".to_owned();
                     agent_role = "default".to_owned();
                     route_name = "default".to_owned();
                 }
             }
         }
-    } else if state.provider.protocol == "codex" && path == "sub/responses" {
+    } else if base_provider.protocol == "codex" && path == "sub/responses" {
         api_path = "/responses".to_owned();
-        if let Some(sub) = state.provider.subagent.as_deref() {
-            selected_provider = &sub.provider;
-            selected_provider_id = sub.id.clone();
-            selected_provider_name = sub.name.clone();
-            selected_codex_credential = sub.codex_credential.as_ref();
+        if base_provider.subagent.is_some() {
+            is_subagent = true;
             role = "sub".to_owned();
             agent_role = "default".to_owned();
             route_name = "default".to_owned();
         }
     }
 
-    let route = plan::Route {
-        protocol: state.provider.protocol.into(),
-        provider_id: selected_provider_id.clone(),
-        main_provider_id: state.provider.id.clone(),
-        session_id: state.session.clone(),
-        role,
-        agent_role,
-        route_name,
-        model: model.clone(),
-        api_path,
-        query: head
-            .uri
-            .query()
-            .map_or_else(String::new, |query| format!("?{query}")),
-        is_stream: body["stream"] == true,
-    };
+    let resolver = state.failover_resolver.read().await.clone();
+    let failover_enabled = resolver.is_some()
+        && !is_subagent
+        && base_provider.protocol == "claude"
+        && head.method == Method::POST
+        && path == "v1/messages";
     let headers = head
         .headers
         .iter()
         .filter_map(|(name, value)| value.to_str().ok().map(|value| (name.as_str(), value)))
         .collect::<std::collections::BTreeMap<_, _>>();
-    let mut plan_input = json!({"route":route,"provider":selected_provider,
-        "body":raw,"headers":headers,"method":head.method.as_str(),"codexCredential":selected_codex_credential});
-    if let Some(token) = selected_claude_official_token {
-        plan_input["officialViaProxy"] = json!(true);
-        plan_input["officialProviderId"] = json!(selected_provider_id);
-        plan_input["officialToken"] = json!(token);
-        #[cfg(test)]
-        let base_override = state
-            .provider
-            .official_base_url
-            .clone()
-            .or_else(claude_official_base_url);
-        #[cfg(not(test))]
-        let base_override = claude_official_base_url();
-        if let Some(base) = base_override {
-            plan_input["officialBaseUrl"] = json!(base);
+    let query = head
+        .uri
+        .query()
+        .map_or_else(String::new, |query| format!("?{query}"));
+    let is_stream = body["stream"] == true;
+    let was_hot_switched =
+        !is_subagent && base_provider.protocol == "claude" && state.hot_switched.load(Ordering::Acquire);
+    let original_provider_id = base_provider.id.clone();
+    let original_provider_name = base_provider.name.clone();
+    let original_model = model.clone();
+    let original_body = body.clone();
+    let mut current_provider = base_provider;
+    let mut current_model = model;
+    let mut current_body = body;
+    let mut current_raw = raw;
+    if was_hot_switched && head.method == Method::POST && path == "v1/messages" {
+        let mapped_model = resolved_proxy_claude_model(&current_provider, &original_model);
+        if !mapped_model.is_empty() && mapped_model != current_model {
+            if let Some(obj) = current_body.as_object_mut() {
+                obj.insert("model".into(), json!(mapped_model));
+                current_raw = current_body.to_string();
+            }
+            current_model = mapped_model;
         }
     }
-    let planned = match plan::prepare(plan_input) {
-        Ok(plan) => plan,
-        Err(error) => return upstream_error(error),
-    };
-    let exchange = match Exchange::new(planned["plan"].to_string()) {
-        Ok(exchange) => exchange,
-        Err(error) => return upstream_error(error),
-    };
-    let opened = match tokio::select! {
-        _ = stopped.changed() => return StatusCode::GONE.into_response(),
-        result = exchange.open() => result,
-    } {
-        Ok(value) => value,
-        Err(error) => {
-            state.fault_recorded.store(true, Ordering::Release);
-            multicc_core::route_health::record_failure(
-                Some(&state.provider.data_root),
-                &multicc_core::route_health::FaultReport {
-                    cli: state.provider.protocol.to_string(),
-                    provider_id: selected_provider_id.clone(),
-                    provider_name: Some(selected_provider_name.clone()),
-                    model: (!model.is_empty())
-                        .then(|| model.clone())
-                        .or_else(|| state.provider.model.clone()),
-                    message: Some(error.clone()),
-                    ..Default::default()
-                },
-                auth_runtime::now_ms(),
-            );
-            return upstream_error(error);
+    let mut tried_ids = vec![current_provider.id.clone()];
+    let mut hop: usize = 0;
+    let mut stripped_thinking_for_hop = false;
+    let mut last_fault_reason = String::from("rate_limit");
+
+    loop {
+        let (
+            selected_provider,
+            selected_provider_id,
+            selected_provider_name,
+            selected_codex_credential,
+            selected_claude_official_token,
+        ) = if is_subagent {
+            let sub = current_provider
+                .subagent
+                .as_deref()
+                .expect("subagent checked above");
+            (
+                &sub.provider,
+                sub.id.clone(),
+                sub.name.clone(),
+                sub.codex_credential.as_ref(),
+                sub.claude_official_token.as_deref(),
+            )
+        } else {
+            (
+                &current_provider.provider,
+                current_provider.id.clone(),
+                current_provider.name.clone(),
+                current_provider.codex_credential.as_ref(),
+                current_provider.claude_official_token.as_deref(),
+            )
+        };
+
+        let route = plan::Route {
+            protocol: current_provider.protocol.into(),
+            provider_id: selected_provider_id.clone(),
+            main_provider_id: current_provider.id.clone(),
+            session_id: state.session.clone(),
+            role: role.clone(),
+            agent_role: agent_role.clone(),
+            route_name: route_name.clone(),
+            model: current_model.clone(),
+            api_path: api_path.clone(),
+            query: query.clone(),
+            is_stream,
+        };
+        let mut plan_input = json!({"route":route,"provider":selected_provider,
+            "body":current_raw,"headers":headers,"method":head.method.as_str(),"codexCredential":selected_codex_credential});
+        if let Some(token) = selected_claude_official_token {
+            plan_input["officialViaProxy"] = json!(true);
+            plan_input["officialProviderId"] = json!(selected_provider_id);
+            plan_input["officialToken"] = json!(token);
+            #[cfg(test)]
+            let base_override = current_provider
+                .official_base_url
+                .clone()
+                .or_else(claude_official_base_url);
+            #[cfg(not(test))]
+            let base_override = claude_official_base_url();
+            if let Some(base) = base_override {
+                plan_input["officialBaseUrl"] = json!(base);
+            }
         }
-    };
-    let status = opened["status"]
-        .as_u64()
-        .and_then(|n| u16::try_from(n).ok())
-        .and_then(|n| StatusCode::from_u16(n).ok())
-        .unwrap_or(StatusCode::BAD_GATEWAY);
-    if status.is_redirection() {
-        return upstream_error("UPSTREAM_REDIRECT_REFUSED".into());
-    }
-    if opened["headers"]["content-encoding"]
-        .as_str()
-        .is_some_and(|value| !value.eq_ignore_ascii_case("identity"))
-    {
-        if status.as_u16() >= 400 {
-            state.fault_recorded.store(true, Ordering::Release);
-            multicc_core::route_health::record_failure(
-                Some(&state.provider.data_root),
-                &multicc_core::route_health::FaultReport {
-                    cli: state.provider.protocol.to_string(),
-                    provider_id: selected_provider_id.clone(),
-                    provider_name: Some(selected_provider_name.clone()),
-                    model: (!model.is_empty())
-                        .then(|| model.clone())
-                        .or_else(|| state.provider.model.clone()),
-                    http_status: Some(status.as_u16()),
-                    message: Some(format!("HTTP {}", status.as_u16())),
-                    ..Default::default()
-                },
-                auth_runtime::now_ms(),
-            );
-        }
-        return upstream_error("UPSTREAM_ENCODING_UNSUPPORTED".into());
-    }
-    let secrets = normalize_secrets(state.provider.secrets());
-    let mut prefetched: Option<Vec<u8>> = None;
-    if status.as_u16() >= 400 {
-        let error_body = match tokio::select! {
+        let planned = match plan::prepare(plan_input) {
+            Ok(plan) => plan,
+            Err(error) => return upstream_error(error),
+        };
+        let exchange = match Exchange::new(planned["plan"].to_string()) {
+            Ok(exchange) => exchange,
+            Err(error) => return upstream_error(error),
+        };
+        let opened = match tokio::select! {
             _ = stopped.changed() => return StatusCode::GONE.into_response(),
-            result = exchange.error_body() => result,
+            result = exchange.open() => result,
         } {
-            Ok(body) => body,
+            Ok(value) => value,
             Err(error) => {
-                state.fault_recorded.store(true, Ordering::Release);
-                multicc_core::route_health::record_failure(
-                    Some(&state.provider.data_root),
+                let analysis = multicc_core::route_health::record_failure(
+                    Some(&current_provider.data_root),
                     &multicc_core::route_health::FaultReport {
-                        cli: state.provider.protocol.to_string(),
+                        cli: current_provider.protocol.to_string(),
                         provider_id: selected_provider_id.clone(),
                         provider_name: Some(selected_provider_name.clone()),
-                        model: (!model.is_empty())
-                            .then(|| model.clone())
-                            .or_else(|| state.provider.model.clone()),
-                        http_status: Some(status.as_u16()),
-                        message: Some(format!("HTTP {}: {error}", status.as_u16())),
+                        model: (!current_model.is_empty())
+                            .then(|| current_model.clone())
+                            .or_else(|| current_provider.model.clone()),
+                        message: Some(error.clone()),
                         ..Default::default()
                     },
                     auth_runtime::now_ms(),
                 );
+                if failover_enabled && hop < MAX_PROXY_FAILOVER_HOPS {
+                    if let Some(res) = resolver.as_ref() {
+                        if let Some(next_p) =
+                            pick_next_proxy_claude_provider(res, &mut tried_ids).await
+                        {
+                            last_fault_reason = analysis.kind.as_str().to_owned();
+                            let next_model =
+                                resolved_proxy_claude_model(&next_p, &original_model);
+                            current_body = original_body.clone();
+                            if let Some(obj) = current_body.as_object_mut() {
+                                obj.insert("model".into(), json!(next_model));
+                                current_raw = current_body.to_string();
+                            }
+                            current_model = next_model;
+                            current_provider = next_p;
+                            stripped_thinking_for_hop = false;
+                            hop += 1;
+                            continue;
+                        }
+                    }
+                }
+                state.fault_recorded.store(true, Ordering::Release);
                 return upstream_error(error);
             }
         };
-        let (err_code, err_snippet) = extract_error_snippet(&error_body.data, &secrets);
-        let message = match err_snippet {
-            Some(snippet) => format!("HTTP {}: {snippet}", status.as_u16()),
-            None => format!("HTTP {}", status.as_u16()),
-        };
-        state.fault_recorded.store(true, Ordering::Release);
-        multicc_core::route_health::record_failure(
-            Some(&state.provider.data_root),
-            &multicc_core::route_health::FaultReport {
-                cli: state.provider.protocol.to_string(),
-                provider_id: selected_provider_id.clone(),
-                provider_name: Some(selected_provider_name.clone()),
-                model: (!model.is_empty())
-                    .then(|| model.clone())
-                    .or_else(|| state.provider.model.clone()),
-                http_status: Some(status.as_u16()),
-                code: err_code,
-                message: Some(message),
-                ..Default::default()
-            },
-            auth_runtime::now_ms(),
-        );
-        if error_body.complete {
-            let mut decoder = Utf8Decoder::default();
-            let mut redactor = StreamRedactor::new(state.provider.secrets());
-            let mut text = decoder.feed(&error_body.data);
-            text.push_str(&decoder.finish());
-            let mut output = redactor.push(&JsString::from_rust_str(&text));
-            output.push(&redactor.flush());
-            let mut response = (status, Body::from(output.to_string_lossy())).into_response();
-            copy_sanitized_headers(&opened["headers"], &secrets, response.headers_mut());
-            return response;
+        let status = opened["status"]
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .and_then(|n| StatusCode::from_u16(n).ok())
+            .unwrap_or(StatusCode::BAD_GATEWAY);
+        if status.is_redirection() {
+            return upstream_error("UPSTREAM_REDIRECT_REFUSED".into());
         }
-        prefetched = Some(error_body.data);
-    } else if status.is_success() {
-        multicc_core::route_health::record_success(
-            Some(&state.provider.data_root),
-            state.provider.protocol,
-            &selected_provider_id,
-            (!model.is_empty())
-                .then_some(model.as_str())
-                .or(state.provider.model.as_deref()),
-            auth_runtime::now_ms(),
-        );
+        if opened["headers"]["content-encoding"]
+            .as_str()
+            .is_some_and(|value| !value.eq_ignore_ascii_case("identity"))
+        {
+            if status.as_u16() >= 400 {
+                state.fault_recorded.store(true, Ordering::Release);
+                multicc_core::route_health::record_failure(
+                    Some(&current_provider.data_root),
+                    &multicc_core::route_health::FaultReport {
+                        cli: current_provider.protocol.to_string(),
+                        provider_id: selected_provider_id.clone(),
+                        provider_name: Some(selected_provider_name.clone()),
+                        model: (!current_model.is_empty())
+                            .then(|| current_model.clone())
+                            .or_else(|| current_provider.model.clone()),
+                        http_status: Some(status.as_u16()),
+                        message: Some(format!("HTTP {}", status.as_u16())),
+                        ..Default::default()
+                    },
+                    auth_runtime::now_ms(),
+                );
+            }
+            return upstream_error("UPSTREAM_ENCODING_UNSUPPORTED".into());
+        }
+        let secrets = normalize_secrets(current_provider.secrets());
+        let mut prefetched: Option<Vec<u8>> = None;
+        if status.as_u16() >= 400 {
+            let error_body = match tokio::select! {
+                _ = stopped.changed() => return StatusCode::GONE.into_response(),
+                result = exchange.error_body() => result,
+            } {
+                Ok(body) => body,
+                Err(error) => {
+                    let analysis = multicc_core::route_health::record_failure(
+                        Some(&current_provider.data_root),
+                        &multicc_core::route_health::FaultReport {
+                            cli: current_provider.protocol.to_string(),
+                            provider_id: selected_provider_id.clone(),
+                            provider_name: Some(selected_provider_name.clone()),
+                            model: (!current_model.is_empty())
+                                .then(|| current_model.clone())
+                                .or_else(|| current_provider.model.clone()),
+                            http_status: Some(status.as_u16()),
+                            message: Some(format!("HTTP {}: {error}", status.as_u16())),
+                            ..Default::default()
+                        },
+                        auth_runtime::now_ms(),
+                    );
+                    if failover_enabled
+                        && hop < MAX_PROXY_FAILOVER_HOPS
+                        && should_proxy_failover(status, analysis.kind)
+                    {
+                        if let Some(res) = resolver.as_ref() {
+                            if let Some(next_p) =
+                                pick_next_proxy_claude_provider(res, &mut tried_ids).await
+                            {
+                                last_fault_reason = analysis.kind.as_str().to_owned();
+                                let next_model =
+                                    resolved_proxy_claude_model(&next_p, &original_model);
+                                current_body = original_body.clone();
+                                if let Some(obj) = current_body.as_object_mut() {
+                                    obj.insert("model".into(), json!(next_model));
+                                    current_raw = current_body.to_string();
+                                }
+                                current_model = next_model;
+                                current_provider = next_p;
+                                stripped_thinking_for_hop = false;
+                                hop += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    state.fault_recorded.store(true, Ordering::Release);
+                    return upstream_error(error);
+                }
+            };
+            let (err_code, err_snippet) = extract_error_snippet(&error_body.data, &secrets);
+            if failover_enabled
+                && (hop > 0 || was_hot_switched)
+                && status == StatusCode::BAD_REQUEST
+                && !stripped_thinking_for_hop
+                && is_thinking_signature_error(err_snippet.as_deref())
+                && strip_anthropic_thinking_from_body(&mut current_body)
+            {
+                current_raw = current_body.to_string();
+                stripped_thinking_for_hop = true;
+                continue;
+            }
+            let message = match err_snippet {
+                Some(snippet) => format!("HTTP {}: {snippet}", status.as_u16()),
+                None => format!("HTTP {}", status.as_u16()),
+            };
+            let analysis = multicc_core::route_health::record_failure(
+                Some(&current_provider.data_root),
+                &multicc_core::route_health::FaultReport {
+                    cli: current_provider.protocol.to_string(),
+                    provider_id: selected_provider_id.clone(),
+                    provider_name: Some(selected_provider_name.clone()),
+                    model: (!current_model.is_empty())
+                        .then(|| current_model.clone())
+                        .or_else(|| current_provider.model.clone()),
+                    http_status: Some(status.as_u16()),
+                    code: err_code,
+                    message: Some(message),
+                    ..Default::default()
+                },
+                auth_runtime::now_ms(),
+            );
+            if failover_enabled
+                && hop < MAX_PROXY_FAILOVER_HOPS
+                && should_proxy_failover(status, analysis.kind)
+            {
+                if let Some(res) = resolver.as_ref() {
+                    if let Some(next_p) =
+                        pick_next_proxy_claude_provider(res, &mut tried_ids).await
+                    {
+                        last_fault_reason = analysis.kind.as_str().to_owned();
+                        let next_model =
+                            resolved_proxy_claude_model(&next_p, &original_model);
+                        current_body = original_body.clone();
+                        if let Some(obj) = current_body.as_object_mut() {
+                            obj.insert("model".into(), json!(next_model));
+                            current_raw = current_body.to_string();
+                        }
+                        current_model = next_model;
+                        current_provider = next_p;
+                        stripped_thinking_for_hop = false;
+                        hop += 1;
+                        continue;
+                    }
+                }
+            }
+            state.fault_recorded.store(true, Ordering::Release);
+            if error_body.complete {
+                let mut decoder = Utf8Decoder::default();
+                let mut redactor = StreamRedactor::new(current_provider.secrets());
+                let mut text = decoder.feed(&error_body.data);
+                text.push_str(&decoder.finish());
+                let mut output = redactor.push(&JsString::from_rust_str(&text));
+                output.push(&redactor.flush());
+                let mut response = (status, Body::from(output.to_string_lossy())).into_response();
+                copy_sanitized_headers(&opened["headers"], &secrets, response.headers_mut());
+                return response;
+            }
+            prefetched = Some(error_body.data);
+        } else if status.is_success() {
+            multicc_core::route_health::record_success(
+                Some(&current_provider.data_root),
+                current_provider.protocol,
+                &selected_provider_id,
+                (!current_model.is_empty())
+                    .then_some(current_model.as_str())
+                    .or(current_provider.model.as_deref()),
+                auth_runtime::now_ms(),
+            );
+            if hop > 0 {
+                // 本轮后续请求直接走新健康线路，避免反复撞上冷却中的旧线路。
+                *state.active_provider.write().await = current_provider.clone();
+                state.hot_switched.store(true, Ordering::Release);
+                state.fault_recorded.store(false, Ordering::Release);
+                if let Some(ProxyFailoverResolver::Live(ctx)) = resolver.as_ref() {
+                    publish_proxy_hot_switch(
+                        ctx,
+                        &original_provider_id,
+                        &original_provider_name,
+                        &current_provider,
+                        &last_fault_reason,
+                    )
+                    .await;
+                }
+            }
+        }
+        let source = ProviderBody {
+            exchange,
+            stopped,
+            decoder: Utf8Decoder::default(),
+            redactor: StreamRedactor::new(current_provider.secrets()),
+            prefetched,
+            done: false,
+        };
+        let mut response = (
+            status,
+            Body::from_stream(stream::unfold(source, ProviderBody::next)),
+        )
+            .into_response();
+        copy_sanitized_headers(&opened["headers"], &secrets, response.headers_mut());
+        return response;
     }
-    let source = ProviderBody {
-        exchange,
-        stopped,
-        decoder: Utf8Decoder::default(),
-        redactor: StreamRedactor::new(state.provider.secrets()),
-        prefetched,
-        done: false,
-    };
-    let mut response = (
-        status,
-        Body::from_stream(stream::unfold(source, ProviderBody::next)),
-    )
-        .into_response();
-    copy_sanitized_headers(&opened["headers"], &secrets, response.headers_mut());
-    response
 }
 
 struct ProviderBody {
@@ -5555,6 +6046,345 @@ mod tests {
             .expect("missing codex provider must be backfilled from server catalog");
         assert!(codex.model_options.iter().any(|m| m == "gpt-6.3-astra"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remembered_route_on_failure_preserves_smart_tier_without_sticking_failed_provider() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-failed-tier-anchor-{}",
+            random_id::random_uuid_v4().unwrap()
+        ));
+        let root = dir.join("root");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let record = js::from_serde(&json!({
+            "cli": "claude",
+            "providerSelection": {
+                "version": 1,
+                "mode": "auto",
+                "protocol": "anthropic",
+                "candidates": [
+                    { "providerId": "p-a", "cli": "claude", "priority": 1, "enabled": true }
+                ],
+                "routing": { "provider": "smart", "tiering": "intelligence" }
+            },
+            "autoProviderLastRoute": {
+                "cli": "claude",
+                "providerId": "p-old-simple",
+                "providerName": "Zhipu GLM",
+                "model": "glm-5.4",
+                "tier": "simple",
+                "decidedAt": 1000.0,
+                "lastActiveAt": 1000.0
+            }
+        }));
+        let mut failed_route = super::super::route::Route::new_attempt(
+            "epoch-1",
+            "turn-1",
+            "attempt-1",
+            1,
+            1,
+            &record,
+            None,
+        );
+        failed_route.smart_tier = Some("complex".to_owned());
+        let persisted = remembered_route_on_failure(&root, &home, &record, &failed_route)
+            .expect("failed complex smart turn must preserve tier anchor");
+        let persisted_json = js::to_serde(&persisted);
+        assert_eq!(persisted_json["tier"], json!("complex"));
+        assert!(persisted_json["providerId"].is_null());
+        assert!(persisted_json["model"].is_null());
+        assert!(persisted_json["decidedAt"].is_null());
+        assert!(persisted_json["lastActiveAt"].is_null());
+        assert_eq!(
+            last_route_tier(&json!({ "autoProviderLastRoute": persisted_json })),
+            Some(multicc_core::smart_routing::TaskTier::Complex)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn proxy_forward_hot_switches_on_429_rewrites_model_and_sticks_to_healthy_line() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-proxy-429-hotswitch-{}",
+            random_id::random_uuid_v4().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let hits_a_srv = Arc::clone(&hits_a);
+        let mock_a = Router::new().fallback(move || {
+            let hits = Arc::clone(&hits_a_srv);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    axum::Json(json!({
+                        "type": "error",
+                        "error": {
+                            "type": "rate_limit_error",
+                            "message": "This request would exceed your account's rate limit."
+                        }
+                    })),
+                )
+            }
+        });
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let srv_a = tokio::spawn(async move {
+            let _ = axum::serve(listener_a, mock_a).await;
+        });
+
+        let hits_b = Arc::new(AtomicUsize::new(0));
+        let hits_b_srv = Arc::clone(&hits_b);
+        let seen_models_b = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let seen_models_b_srv = Arc::clone(&seen_models_b);
+        let mock_b = Router::new().fallback(move |req: Request| {
+            let hits = Arc::clone(&hits_b_srv);
+            let seen = Arc::clone(&seen_models_b_srv);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let bytes = to_bytes(req.into_body(), MAX_REQUEST).await.unwrap();
+                let payload: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                if let Some(m) = payload["model"].as_str() {
+                    seen.lock().await.push(m.to_owned());
+                }
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "id": "msg_b_ok",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "text", "text": "recovered on B" }]
+                    })),
+                )
+            }
+        });
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let srv_b = tokio::spawn(async move {
+            let _ = axum::serve(listener_b, mock_b).await;
+        });
+
+        let make_provider = |id: &str, name: &str, addr: std::net::SocketAddr, model: &str| {
+            Provider::configured(
+                json!({
+                    "id": id,
+                    "name": name,
+                    "appType": "claude",
+                    "apiFormat": "anthropic",
+                    "settingsConfig": {
+                        "env": {
+                            "ANTHROPIC_BASE_URL": format!("http://{addr}"),
+                            "ANTHROPIC_AUTH_TOKEN": format!("tok-{id}"),
+                            "ANTHROPIC_MODEL": model
+                        }
+                    }
+                }),
+                id.to_owned(),
+                Some(model.to_owned()),
+                &dir,
+            )
+            .unwrap()
+        };
+
+        let provider_a = make_provider("p-a", "Provider A", addr_a, "claude-opus-5-5");
+        let provider_b = make_provider("p-b", "Provider B", addr_b, "claude-opus-5[1m]");
+
+        let (proxy, endpoint, token) = provider_a.start_proxy("sess-429").await.unwrap();
+        proxy.set_static_failover_candidates(vec![provider_b]).await;
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("{endpoint}/{token}/v1/messages");
+        let req_body = json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 64,
+            "messages": [{ "role": "user", "content": "continue work" }]
+        });
+
+        // Request 1 hits A -> 429 -> seamlessly fails over to B (model suffix stripped)
+        let resp1 = client.post(&url).json(&req_body).send().await.unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let body1: Value = resp1.json().await.unwrap();
+        assert_eq!(body1["id"], json!("msg_b_ok"));
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+
+        // Request 2 in the same turn goes straight to B (also mapping model to B's model)
+        let resp2 = client.post(&url).json(&req_body).send().await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *seen_models_b.lock().await,
+            vec!["claude-opus-5".to_owned(), "claude-opus-5".to_owned()]
+        );
+
+        drop(proxy);
+        srv_a.abort();
+        srv_b.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn proxy_forward_strips_foreign_thinking_blocks_after_hotswitch_and_does_not_failover_request_side_400()
+    {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-proxy-thinking-strip-{}",
+            random_id::random_uuid_v4().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mock_a = Router::new().fallback(|| async {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                axum::Json(json!({ "error": { "message": "rate limit exceeded" } })),
+            )
+        });
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let srv_a = tokio::spawn(async move {
+            let _ = axum::serve(listener_a, mock_a).await;
+        });
+
+        let calls_b = Arc::new(AtomicUsize::new(0));
+        let calls_b_srv = Arc::clone(&calls_b);
+        let mock_b = Router::new().fallback(move |req: Request| {
+            let calls = Arc::clone(&calls_b_srv);
+            async move {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                let bytes = to_bytes(req.into_body(), MAX_REQUEST).await.unwrap();
+                let payload: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                let has_thinking = payload.get("thinking").is_some()
+                    || payload["messages"].as_array().is_some_and(|msgs| {
+                        msgs.iter().any(|m| {
+                            m["content"].as_array().is_some_and(|blocks| {
+                                blocks.iter().any(|b| b["type"] == "thinking")
+                            })
+                        })
+                    });
+                if n == 0 && has_thinking {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(json!({
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": "Invalid signature in thinking block"
+                            }
+                        })),
+                    );
+                }
+                assert!(
+                    !has_thinking,
+                    "retry after thinking-signature 400 must strip thinking blocks and top-level thinking"
+                );
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({ "id": "msg_b_no_thinking_ok" })),
+                )
+            }
+        });
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let srv_b = tokio::spawn(async move {
+            let _ = axum::serve(listener_b, mock_b).await;
+        });
+
+        let make_provider = |id: &str, addr: std::net::SocketAddr, model: &str| {
+            Provider::configured(
+                json!({
+                    "id": id,
+                    "name": id,
+                    "appType": "claude",
+                    "apiFormat": "anthropic",
+                    "settingsConfig": {
+                        "env": {
+                            "ANTHROPIC_BASE_URL": format!("http://{addr}"),
+                            "ANTHROPIC_AUTH_TOKEN": format!("tok-{id}"),
+                            "ANTHROPIC_MODEL": model
+                        }
+                    }
+                }),
+                id.to_owned(),
+                Some(model.to_owned()),
+                &dir,
+            )
+            .unwrap()
+        };
+
+        let provider_a = make_provider("p-a", addr_a, "claude-opus-5-5");
+        let provider_b = make_provider("p-b", addr_b, "claude-opus-5");
+        let (proxy, endpoint, token) = provider_a.start_proxy("sess-think").await.unwrap();
+        proxy
+            .set_static_failover_candidates(vec![provider_b.clone()])
+            .await;
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .post(format!("{endpoint}/{token}/v1/messages"))
+            .json(&json!({
+                "model": "claude-opus-5-5",
+                "thinking": { "type": "enabled", "budget_tokens": 4096 },
+                "messages": [
+                    { "role": "user", "content": "analyze" },
+                    { "role": "assistant", "content": [
+                        { "type": "thinking", "thinking": "hmm", "signature": "sig-from-a" },
+                        { "type": "text", "text": "step 1 done" }
+                    ]},
+                    { "role": "user", "content": "tool result" }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["id"], json!("msg_b_no_thinking_ok"));
+        assert_eq!(calls_b.load(Ordering::SeqCst), 2);
+
+        // Verify non-failoverable request-side 400 (prompt too long) does NOT fail over
+        let mock_c = Router::new().fallback(|| async {
+            (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({
+                    "error": { "type": "invalid_request_error", "message": "prompt is too long" }
+                })),
+            )
+        });
+        let listener_c = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_c = listener_c.local_addr().unwrap();
+        let srv_c = tokio::spawn(async move {
+            let _ = axum::serve(listener_c, mock_c).await;
+        });
+        let provider_c = make_provider("p-c", addr_c, "claude-opus-5-5");
+        let (proxy_c, ep_c, tok_c) = provider_c.start_proxy("sess-400").await.unwrap();
+        proxy_c.set_static_failover_candidates(vec![provider_b]).await;
+        let resp_c = client
+            .post(format!("{ep_c}/{tok_c}/v1/messages"))
+            .json(&json!({ "model": "claude-opus-5-5", "messages": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_c.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            calls_b.load(Ordering::SeqCst),
+            2,
+            "prompt-too-long 400 must not fail over to provider B"
+        );
+
+        drop(proxy);
+        drop(proxy_c);
+        srv_a.abort();
+        srv_b.abort();
+        srv_c.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

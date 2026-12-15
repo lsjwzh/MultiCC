@@ -38,6 +38,117 @@ use super::{
     Session, TurnEnd, TurnRunner, UnverifiedRecovery,
 };
 
+const MAX_MID_TURN_CONTINUATION_HOPS: u32 = 3;
+
+struct MidTurnContinuationContext<'a> {
+    prev_provider_name: &'a str,
+    fault_label: &'a str,
+    original_prompt: &'a str,
+    partial_content: String,
+    executed_tools: Vec<Value>,
+}
+
+fn tail_excerpt(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_owned();
+    }
+    let skip = count.saturating_sub(max_chars);
+    let tail: String = trimmed.chars().skip(skip).collect();
+    format!("…{}", tail.trim_start())
+}
+
+fn head_excerpt(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_owned();
+    }
+    let head: String = trimmed.chars().take(max_chars).collect();
+    format!("{}…", head.trim_end())
+}
+
+fn summarize_executed_tools(tools: &[Value]) -> String {
+    if tools.is_empty() {
+        return String::new();
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for tool in tools {
+        let name = tool["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("tool");
+        if let Some(entry) = counts.get_mut(name) {
+            *entry += 1;
+        } else {
+            order.push(name.to_owned());
+            counts.insert(name.to_owned(), 1);
+        }
+    }
+    order
+        .into_iter()
+        .take(16)
+        .map(|name| match counts.get(&name).copied().unwrap_or(1) {
+            1 => name,
+            n => format!("{name}×{n}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn build_mid_turn_continuation_prompt(
+    same_cli: bool,
+    ctx: &MidTurnContinuationContext<'_>,
+) -> String {
+    let tools_summary = summarize_executed_tools(&ctx.executed_tools);
+    if same_cli {
+        let mut out = format!(
+            "[系统自动切线续接] 上一条线路（{}）在执行本轮中途因上游故障（{}）中断，已自动切换至新线路继续执行。\n\
+             当前会话上下文已包含本轮此前完成的输出与工具执行结果，请勿重复已完成的副作用操作，直接核对进度并从中断处继续完成用户的原始任务。",
+            if ctx.prev_provider_name.is_empty() {
+                "原线路"
+            } else {
+                ctx.prev_provider_name
+            },
+            ctx.fault_label,
+        );
+        if !tools_summary.is_empty() {
+            out.push_str(&format!("\n中断前已调用工具：{tools_summary}"));
+        }
+        let tail = tail_excerpt(&ctx.partial_content, 400);
+        if !tail.is_empty() {
+            out.push_str(&format!("\n中断前最后输出摘录：\n{tail}"));
+        }
+        return out;
+    }
+
+    let mut out = format!(
+        "[系统自动跨线路切线续接] 上一条线路（{}）在执行本轮中途因上游故障（{}）中断，已自动切换至当前线路接力完成。\n\
+         用户本轮原始需求：{}\n",
+        if ctx.prev_provider_name.is_empty() {
+            "原线路"
+        } else {
+            ctx.prev_provider_name
+        },
+        ctx.fault_label,
+        head_excerpt(ctx.original_prompt, 800),
+    );
+    if !tools_summary.is_empty() {
+        out.push_str(&format!("中断前已执行的工具调用：{tools_summary}\n"));
+    }
+    let tail = tail_excerpt(&ctx.partial_content, 1500);
+    if !tail.is_empty() {
+        out.push_str(&format!("中断前已输出进展摘录：\n{tail}\n"));
+    }
+    out.push_str(
+        "请勿重复已完成的副作用操作（如已下载文件、已写入改动、已启动的后台任务等），先快速核对当前工作区状态，然后直接从中断处继续完成剩余任务。",
+    );
+    out
+}
+
 pub(super) fn compose_provider_prompt<'a>(
     reference_seed: &str,
     prompt: &'a str,
@@ -217,6 +328,7 @@ pub(super) async fn run_turn(
         let mut attempted_provider_ids: Vec<String> = Vec::new();
         let mut attempted_clis: Vec<String> = Vec::new();
         let mut attempt_no: u32 = 1;
+        let mut mid_turn_continuation_hops: u32 = 0;
         let mut retried_session_resume = false;
         let mut current_runner = launched.runner;
         let mut current_relay = launched.relay;
@@ -225,6 +337,7 @@ pub(super) async fn run_turn(
         let mut current_contract = launched.claude_contract.clone();
         let mut current_cancelled = launched.cancelled;
         let mut initial_prompt_uuid = Some(launched.prompt_uuid.clone());
+        let proxy_switch_seq = Arc::new(std::sync::atomic::AtomicU32::new(0));
 
         loop {
             let attempt_prompt_uuid = next_attempt_prompt_uuid(&mut initial_prompt_uuid)?;
@@ -235,6 +348,24 @@ pub(super) async fn run_turn(
             let proxy_fault_flag = current_proxy
                 .as_ref()
                 .map(provider::Proxy::fault_recorded_flag);
+            let proxy_switch_outcome: Arc<tokio::sync::Mutex<Option<provider::ProxySwitchOutcome>>> =
+                Arc::new(tokio::sync::Mutex::new(None));
+            if max_failover_attempts > 1 {
+                if let Some(proxy) = current_proxy.as_ref() {
+                    proxy
+                        .set_failover_context(Some(provider::ProxyFailoverContext {
+                            app: Arc::clone(app),
+                            session_id: id.to_owned(),
+                            turn_id: turn_id.clone(),
+                            record: active_record.clone(),
+                            prompt: prompt.to_owned(),
+                            session: Arc::clone(session),
+                            switch_outcome: Arc::clone(&proxy_switch_outcome),
+                            switch_seq: Arc::clone(&proxy_switch_seq),
+                        }))
+                        .await;
+                }
+            }
             let resumed = session.lock().await.resident_claude.is_some();
             let started_flag = Arc::clone(&writer_started_once);
             let attempt_id_for_local = attempt_id.clone();
@@ -449,6 +580,23 @@ pub(super) async fn run_turn(
             };
             drop(current_proxy.take());
 
+            // If the loopback proxy hot-switched mid-turn onto a healthy line,
+            // remember the failed line so any subsequent failover will not
+            // revisit it, and recycle the parked resident Claude process so the
+            // next turn spawns with the new provider's real model/env contract.
+            if let Some(switched) = proxy_switch_outcome.lock().await.take() {
+                if !switched.prev_provider_id.is_empty()
+                    && !attempted_provider_ids
+                        .iter()
+                        .any(|p| p == &switched.prev_provider_id)
+                {
+                    attempted_provider_ids.push(switched.prev_provider_id);
+                }
+                if let Some(mut resident) = parked_resident.take() {
+                    attempt_result.writer_stopped = resident.lane.close(false).await;
+                }
+            }
+
             // Inspect whether this failed attempt can safely recover in-turn.
             if parked_resident.is_some() || !attempt_result.writer_stopped {
                 break Ok(attempt_result);
@@ -472,8 +620,11 @@ pub(super) async fn run_turn(
                 active_provider_id,
                 active_provider_name,
                 active_model,
+                prev_smart_tier,
                 elapsed_ms,
                 discarded_echo,
+                partial_snapshot,
+                tools_snapshot,
             ) = {
                 let mut state = session.lock().await;
                 let Some(active) = state.active.as_mut().filter(|a| a.id == turn_id) else {
@@ -505,6 +656,16 @@ pub(super) async fn run_turn(
                     !active.tools.is_empty(),
                     !active.content.is_empty() || !active.delta.is_empty(),
                 );
+                let partial_snapshot = if fence != "none" {
+                    format!("{}{}", active.content, active.delta)
+                } else {
+                    String::new()
+                };
+                let tools_snapshot = if fence != "none" {
+                    active.tools.clone()
+                } else {
+                    Vec::new()
+                };
                 (
                     fence,
                     active.cancel.is_none(),
@@ -518,8 +679,11 @@ pub(super) async fn run_turn(
                         }
                         _ => None,
                     },
+                    active.route.smart_tier.clone(),
                     active.start.elapsed().as_millis() as f64,
                     discarded_echo,
+                    partial_snapshot,
+                    tools_snapshot,
                 )
             };
             if let Some(echo) = discarded_echo {
@@ -615,80 +779,119 @@ pub(super) async fn run_turn(
                     now,
                 );
             }
-            if fence != "none" {
-                break Ok(attempt_result);
+            let is_mid_turn_continuation = fence != "none";
+            if !is_mid_turn_continuation {
+                // Recovery A: Claude launched with `--session-id` when the transcript
+                // already exists on disk -> flip `native_started = true` and retry once
+                // with `--resume` on the exact same provider without penalizing route health.
+                if is_claude_runner
+                    && was_claude_fresh
+                    && !retried_session_resume
+                    && multicc_core::api_error_policy::is_session_id_in_use(&failure.detail)
+                {
+                    retried_session_resume = true;
+                    let (mut next_options, next_relay, next_contract) = {
+                        let mut state = session.lock().await;
+                        state.native_started = true;
+                        let mut options = launch::launch_options(&state);
+                        if let Some(role) = launched.role_prompt.as_ref() {
+                            options.launch.system_prompt_append =
+                                launch::compose_claude_system_prompt(
+                                    Some(role),
+                                    prompt_assembly::is_system_session(&state.stored.record),
+                                );
+                        }
+                        let next_contract = Some(launch::resident_contract(
+                            &options,
+                            current_provider.as_ref(),
+                        ));
+                        let next_relay = current_provider
+                            .as_ref()
+                            .and_then(|p| p.cli_relay(app.public_port()));
+                        let (tx, rx) = oneshot::channel();
+                        if let Some(active) = state.active.as_mut().filter(|a| a.id == turn_id) {
+                            active.error = None;
+                            active.observed_roles = usage::ObservedRoles::default();
+                            active.cancel = Some(tx);
+                        }
+                        current_cancelled = rx;
+                        (options, next_relay, next_contract)
+                    };
+                    let next_proxy = match (current_provider.clone(), &next_relay) {
+                        (Some(provider), Some(_)) => {
+                            provider.apply_claude_model(&mut next_options.launch);
+                            None
+                        }
+                        (Some(provider), None) => {
+                            match provider.open(&mut next_options.launch, id).await {
+                                Ok(proxy) => Some(proxy),
+                                Err(_) => break Ok(attempt_result),
+                            }
+                        }
+                        (None, _) => {
+                            let explicit_official =
+                                optional_text(&active_record, "provider").as_deref()
+                                    == Some("claude-official");
+                            launch::apply_claude_settings_override(
+                                &app.data_root,
+                                id,
+                                &mut next_options.launch,
+                                explicit_official,
+                            );
+                            None
+                        }
+                    };
+                    current_runner = TurnRunner::Claude(Box::new(next_options));
+                    current_relay = next_relay;
+                    current_proxy = next_proxy;
+                    current_contract = next_contract;
+                    continue;
+                }
             }
 
-            // Recovery A: Claude launched with `--session-id` when the transcript
-            // already exists on disk -> flip `native_started = true` and retry once
-            // with `--resume` on the exact same provider without penalizing route health.
-            if is_claude_runner
-                && was_claude_fresh
-                && !retried_session_resume
-                && multicc_core::api_error_policy::is_session_id_in_use(&failure.detail)
-            {
-                retried_session_resume = true;
-                let (mut next_options, next_relay, next_contract) = {
-                    let mut state = session.lock().await;
-                    state.native_started = true;
-                    let mut options = launch::launch_options(&state);
-                    if let Some(role) = launched.role_prompt.as_ref() {
-                        options.launch.system_prompt_append = launch::compose_claude_system_prompt(
-                            Some(role),
-                            prompt_assembly::is_system_session(&state.stored.record),
-                        );
-                    }
-                    let next_contract = Some(launch::resident_contract(
-                        &options,
-                        current_provider.as_ref(),
-                    ));
-                    let next_relay = current_provider
-                        .as_ref()
-                        .and_then(|p| p.cli_relay(app.public_port()));
-                    let (tx, rx) = oneshot::channel();
-                    if let Some(active) = state.active.as_mut().filter(|a| a.id == turn_id) {
-                        active.error = None;
-                        active.observed_roles = usage::ObservedRoles::default();
-                        active.cancel = Some(tx);
-                    }
-                    current_cancelled = rx;
-                    (options, next_relay, next_contract)
-                };
-                let next_proxy = match (current_provider.clone(), &next_relay) {
-                    (Some(provider), Some(_)) => {
-                        provider.apply_claude_model(&mut next_options.launch);
-                        None
-                    }
-                    (Some(provider), None) => match provider.open(&mut next_options.launch, id).await
-                    {
-                        Ok(proxy) => Some(proxy),
-                        Err(_) => break Ok(attempt_result),
-                    },
-                    (None, _) => {
-                        let explicit_official =
-                            optional_text(&active_record, "provider").as_deref()
-                                == Some("claude-official");
-                        launch::apply_claude_settings_override(
-                            &app.data_root,
-                            id,
-                            &mut next_options.launch,
-                            explicit_official,
-                        );
-                        None
-                    }
-                };
-                current_runner = TurnRunner::Claude(Box::new(next_options));
-                current_relay = next_relay;
-                current_proxy = next_proxy;
-                current_contract = next_contract;
-                continue;
-            }
-
-            // Recovery B: In-turn provider failover (same-CLI first, then cross-CLI when
-            // `providerSelection.cliSwitch` is enabled) when replay-safety gates allow.
-            if attempt_no >= max_failover_attempts || safety["ok"] != true {
-                break Ok(attempt_result);
-            }
+            // Recovery B: In-turn provider failover.
+            // - When `fence == "none"`, replay the original prompt on the next line.
+            // - When `fence != "none"` (partial output or tool side effects already
+            //   occurred), never replay the original prompt; instead perform a bounded
+            //   mid-turn continuation handoff on clear provider/upstream faults (429,
+            //   quota, auth, transient upstream, model unsupported) so the turn
+            //   finishes seamlessly on another healthy line (same-CLI or cross-CLI).
+            let effective_safety = if is_mid_turn_continuation {
+                if max_failover_attempts <= 1
+                    || attempt_no >= max_failover_attempts
+                    || mid_turn_continuation_hops >= MAX_MID_TURN_CONTINUATION_HOPS
+                {
+                    break Ok(attempt_result);
+                }
+                let cont_safety =
+                    multicc_core::auto_provider_policy::mid_turn_continuation_safety_of(&json!({
+                        "decision": js::to_serde(&decision),
+                    }));
+                if cont_safety["ok"] != true {
+                    break Ok(attempt_result);
+                }
+                cont_safety
+            } else {
+                if attempt_no >= max_failover_attempts || safety["ok"] != true {
+                    break Ok(attempt_result);
+                }
+                safety
+            };
+            let switch_reason_code = effective_safety["reason"]
+                .as_str()
+                .unwrap_or("provider_failover");
+            let fault_label = decision
+                .get("error")
+                .and_then(|e| optional_text(e, "category"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| switch_reason_code.to_owned());
+            let mid_turn_ctx = is_mid_turn_continuation.then(|| MidTurnContinuationContext {
+                prev_provider_name: &prev_provider_name,
+                fault_label: &fault_label,
+                original_prompt: prompt,
+                partial_content: partial_snapshot,
+                executed_tools: tools_snapshot,
+            });
             if !active_provider_id.is_empty()
                 && !attempted_provider_ids.iter().any(|p| p == &active_provider_id)
             {
@@ -706,6 +909,7 @@ pub(super) async fn run_turn(
                 &active_cli_canonical,
                 &attempted_provider_ids,
                 &mut attempted_clis,
+                mid_turn_ctx.as_ref(),
             )
             .await
             else {
@@ -713,7 +917,7 @@ pub(super) async fn run_turn(
             };
 
             let next_attempt_no = attempt_no + 1;
-            let next_route = match host.route_attempt(
+            let mut next_route = match host.route_attempt(
                 turn_id_ref,
                 next_attempt_no,
                 &active_record,
@@ -722,6 +926,9 @@ pub(super) async fn run_turn(
                 Ok(route) => route,
                 Err(_) => break Ok(attempt_result),
             };
+            if next_route.smart_tier.is_none() {
+                next_route.smart_tier = prev_smart_tier;
+            }
             let next_attempt_id = store::text(&next_route.scope, "routeAttemptId");
             let next_relay = next_provider
                 .as_ref()
@@ -743,8 +950,10 @@ pub(super) async fn run_turn(
             current_runner = next_runner;
             current_proxy = next_proxy;
             current_contract = next_contract;
+            if is_mid_turn_continuation {
+                mid_turn_continuation_hops += 1;
+            }
 
-            let switch_reason_code = safety["reason"].as_str().unwrap_or("provider_failover");
             let mut switched = next_route.event(id, "switched", "none");
             quota_guard::set(&mut switched, "reasonCode", V::from(switch_reason_code));
             let switch_auto_route = if next_attempt_no >= 2 {
@@ -766,6 +975,15 @@ pub(super) async fn run_turn(
                 let mut active_task_id = None;
                 let mut is_active_turn = false;
                 if let Some(active) = state.active.as_mut().filter(|a| a.id == turn_id) {
+                    if is_mid_turn_continuation {
+                        if !active.delta.is_empty() {
+                            let delta = std::mem::take(&mut active.delta);
+                            super::turn_finalization::append_text(&mut active.content, &delta);
+                        }
+                        if !active.content.is_empty() && !active.content.ends_with('\n') {
+                            super::turn_finalization::append_text(&mut active.content, "\n\n");
+                        }
+                    }
                     active.route = next_route;
                     active.error = None;
                     active.observed_roles = usage::ObservedRoles::default();
@@ -905,6 +1123,7 @@ async fn resolve_failover_provider<'a>(
     active_cli_canonical: &str,
     attempted_provider_ids: &[String],
     attempted_clis: &mut Vec<String>,
+    mid_turn: Option<&MidTurnContinuationContext<'_>>,
 ) -> Option<Option<provider::Provider>> {
     if provider::Provider::uses_cross_cli_smart_routing(active_record)
         && provider::Provider::has_custom_routing_rules_for(app, active_record)
@@ -932,16 +1151,20 @@ async fn resolve_failover_provider<'a>(
                         let mut state = session.lock().await;
                         lifecycle::refresh_live(&mut state, updated_record.clone(), None).await;
                     }
-                    if let Some(handoff) = history::pending_checkpoint(&updated_record) {
-                        if let Ok(checkpoint) =
-                            multicc_core::cli_switch::render_handoff_prompt(Some(handoff))
-                        {
-                            *provider_prompt = Cow::Owned(format!(
-                                "{}{}",
-                                checkpoint.as_str_lossy(),
-                                base_provider_prompt
-                            ));
-                        }
+                    let checkpoint_prefix = history::pending_checkpoint(&updated_record)
+                        .and_then(|handoff| {
+                            multicc_core::cli_switch::render_handoff_prompt(Some(handoff)).ok()
+                        })
+                        .map(|cp| cp.as_str_lossy().into_owned())
+                        .unwrap_or_default();
+                    if let Some(ctx) = mid_turn {
+                        *provider_prompt = Cow::Owned(format!(
+                            "{checkpoint_prefix}{}",
+                            build_mid_turn_continuation_prompt(false, ctx)
+                        ));
+                    } else if !checkpoint_prefix.is_empty() {
+                        *provider_prompt =
+                            Cow::Owned(format!("{checkpoint_prefix}{base_provider_prompt}"));
                     }
                     *active_record = updated_record.clone();
                     *launched_record = updated_record;
@@ -954,6 +1177,9 @@ async fn resolve_failover_provider<'a>(
             } else if let Ok(provider) =
                 provider::Provider::load_planned(app, active_record, &plan).await
             {
+                if let Some(ctx) = mid_turn {
+                    *provider_prompt = Cow::Owned(build_mid_turn_continuation_prompt(true, ctx));
+                }
                 return Some(provider);
             }
         }
@@ -966,7 +1192,12 @@ async fn resolve_failover_provider<'a>(
     )
     .await
     {
-        Ok(provider) => Some(provider),
+        Ok(provider) => {
+            if let Some(ctx) = mid_turn {
+                *provider_prompt = Cow::Owned(build_mid_turn_continuation_prompt(true, ctx));
+            }
+            Some(provider)
+        }
         Err(_) => {
             if !attempted_clis.iter().any(|c| c == active_cli_canonical) {
                 attempted_clis.push(active_cli_canonical.to_owned());
@@ -996,16 +1227,20 @@ async fn resolve_failover_provider<'a>(
                     let mut state = session.lock().await;
                     lifecycle::refresh_live(&mut state, updated_record.clone(), None).await;
                 }
-                if let Some(handoff) = history::pending_checkpoint(&updated_record) {
-                    if let Ok(checkpoint) =
-                        multicc_core::cli_switch::render_handoff_prompt(Some(handoff))
-                    {
-                        *provider_prompt = Cow::Owned(format!(
-                            "{}{}",
-                            checkpoint.as_str_lossy(),
-                            base_provider_prompt
-                        ));
-                    }
+                let checkpoint_prefix = history::pending_checkpoint(&updated_record)
+                    .and_then(|handoff| {
+                        multicc_core::cli_switch::render_handoff_prompt(Some(handoff)).ok()
+                    })
+                    .map(|cp| cp.as_str_lossy().into_owned())
+                    .unwrap_or_default();
+                if let Some(ctx) = mid_turn {
+                    *provider_prompt = Cow::Owned(format!(
+                        "{checkpoint_prefix}{}",
+                        build_mid_turn_continuation_prompt(false, ctx)
+                    ));
+                } else if !checkpoint_prefix.is_empty() {
+                    *provider_prompt =
+                        Cow::Owned(format!("{checkpoint_prefix}{base_provider_prompt}"));
                 }
                 *active_record = updated_record.clone();
                 *launched_record = updated_record;
@@ -1440,5 +1675,36 @@ mod tests {
         assert_ne!(second, first);
         assert_ne!(third, first);
         assert_ne!(third, second);
+    }
+
+    #[test]
+    fn mid_turn_continuation_prompt_preserves_progress_without_duplicating_side_effects() {
+        let tools = vec![
+            json!({"name": "Bash"}),
+            json!({"name": "Bash"}),
+            json!({"name": "Read"}),
+            json!({"name": "Write"}),
+        ];
+        assert_eq!(summarize_executed_tools(&tools), "Bash×2, Read, Write");
+
+        let ctx = MidTurnContinuationContext {
+            prev_provider_name: "Claude 远程共享",
+            fault_label: "rate_limit",
+            original_prompt: "换个更强的模型，重新再做一遍相同的分析",
+            partial_content: "已下载 196 个视频并完成抽帧，准备进入逐条盲标阶段。".to_owned(),
+            executed_tools: tools,
+        };
+        let same = build_mid_turn_continuation_prompt(true, &ctx);
+        assert!(same.contains("Claude 远程共享"));
+        assert!(same.contains("rate_limit"));
+        assert!(same.contains("Bash×2, Read, Write"));
+        assert!(same.contains("已下载 196 个视频"));
+        assert!(!same.contains("用户本轮原始需求"));
+
+        let cross = build_mid_turn_continuation_prompt(false, &ctx);
+        assert!(cross.contains("跨线路切线续接"));
+        assert!(cross.contains("换个更强的模型，重新再做一遍相同的分析"));
+        assert!(cross.contains("Bash×2, Read, Write"));
+        assert!(cross.contains("已下载 196 个视频"));
     }
 }

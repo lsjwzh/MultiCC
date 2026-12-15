@@ -35,6 +35,15 @@ where
     let mut resident = if let Some(mut resident) = previous {
         // The candidate proxy is unused: the live process keeps its original
         // proxy, whose complete provider/config digest matched before reuse.
+        // Transfer the new turn's failover context onto the live proxy so
+        // mid-turn 429 failover stays bound to the current turn.
+        if let (Some(live_proxy), Some(incoming_proxy)) =
+            (resident.proxy.as_ref(), proxy.as_ref())
+        {
+            live_proxy
+                .transfer_failover_context_from(incoming_proxy)
+                .await;
+        }
         drop(proxy);
         if let Err(error) = started(resident.lane.pid()).await {
             let stopped = resident.lane.close(false).await;
