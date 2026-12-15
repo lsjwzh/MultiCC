@@ -389,7 +389,8 @@ pub struct NormalizedStep {
 
 /// Normalize a batch or recipe step object into `(cmd, args_json, optional_anchor)`.
 /// Supports both canonical `{ "cmd": "click", "args": [...], "flags": {...} }`
-/// and ergonomic shorthand `{ "cmd": "click", "target": "@e1" }`, etc.
+/// and ergonomic shorthand `{ "cmd": "click", "target": "@e1" }`,
+/// `{ "cmd": "fill-secret", "target": "@e3", "secret": "MY_2FA", "totp": true, "clear": true }`, etc.
 pub fn normalize_step(step: &Value) -> MbResult<NormalizedStep> {
     let obj = step
         .as_object()
@@ -472,6 +473,13 @@ pub fn normalize_step(step: &Value) -> MbResult<NormalizedStep> {
             merged.insert("ref".to_string(), v.clone());
         } else if ck == "secretName" && cmd == "fill-secret" {
             merged.insert("secret".to_string(), v.clone());
+        } else if ck == "totp" && cmd == "fill-secret" {
+            if !v.is_boolean() {
+                return Err(MbError::usage(
+                    "fill-secret step `totp` field must be a boolean",
+                ));
+            }
+            merged.insert("totp".to_string(), v.clone());
         } else {
             merged.insert(ck, v.clone());
         }

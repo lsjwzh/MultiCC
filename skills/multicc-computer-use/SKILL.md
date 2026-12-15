@@ -128,14 +128,14 @@ $MCU batch --file /tmp/steps.json
 # 屏幕轻量透明叠加层（不抢焦点、点击穿透，高亮目标框并显示意图提示）
 $MCU overlay 400 260 120 40 "点击发送" 900
 
-# 零上下文从 MultiCC 保险箱直接输入密钥（值不进入 LLM 上下文、不回显）
-$MCU type-secret MY_APP_PASSWORD
-$MCU set-secret elem_7 MY_APP_PASSWORD
+# 零上下文从 MultiCC 保险箱直接输入密钥或 RFC 6238 TOTP 动态验证码（值/种子/验证码均不进入 LLM 上下文、不回显）
+$MCU type-secret MY_APP_PASSWORD [--totp]
+$MCU set-secret elem_7 MY_APP_PASSWORD [--totp]
 
 # 确定性环境态验收 Gate（退出码 0 仅当全部检查通过）
 $MCU verify --front-app Feishu --title "工作台" --element "发送" --file /tmp/export.csv
 
-# 离屏虚拟显示器（macOS，动态加载 CGVirtualDisplay；配合 snap 的 displayId 定向截屏）
+# 离屏虚拟显示器（macOS，动态加载 CGVirtualDisplay；配合 snap 的 displayId 定向截屏；详见 docs/design/background-desktop-isolation-adr.md）
 $MCU vdisplay-create 1440 900 "MultiCC Virtual"
 $MCU vdisplay-list
 $MCU vdisplay-destroy [DISPLAY_ID]

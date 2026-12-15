@@ -58,6 +58,10 @@ int MCVirtualDisplaySupported(void) {
   }
 }
 
+int vd_is_supported(void) {
+  return MCVirtualDisplaySupported();
+}
+
 static void mcFillInfo(MCVirtualDisplayEntry *entry, MCVirtualDisplayInfo *outInfo) {
   if (!entry || !outInfo) return;
   memset(outInfo, 0, sizeof(*outInfo));

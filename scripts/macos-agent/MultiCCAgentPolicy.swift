@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import CoreGraphics
 import ApplicationServices
+import CommonCrypto
 import Darwin
 
 // MARK: - External Policy Guard (P1-5)
@@ -100,11 +101,10 @@ enum SecretLoadResult {
   case err(String, String)
 }
 
-func loadSecretValue(named secretName: String) -> SecretLoadResult {
+func readSecretValue(named secretName: String, atPath path: String) -> SecretLoadResult {
   guard isValidSecretName(secretName) else {
     return .err("bad-arguments", "secretName must match ^[A-Za-z0-9_.-]{1,64}$")
   }
-  let path = resolveSecretsPath()
   var st = stat()
   guard lstat(path, &st) == 0 else {
     return .err("secret-not-found", "secrets store not found")
@@ -132,14 +132,246 @@ func loadSecretValue(named secretName: String) -> SecretLoadResult {
   return .err("secret-not-found", "secret '\(secretName)' not found")
 }
 
+func loadSecretValue(named secretName: String) -> SecretLoadResult {
+  return readSecretValue(named: secretName, atPath: resolveSecretsPath())
+}
+
+// MARK: - RFC 4648 Base32 & RFC 6238 TOTP
+
+enum TotpAlgorithm: String {
+  case sha1 = "SHA1"
+  case sha256 = "SHA256"
+  case sha512 = "SHA512"
+
+  var ccAlgorithm: CCHmacAlgorithm {
+    switch self {
+    case .sha1: return CCHmacAlgorithm(kCCHmacAlgSHA1)
+    case .sha256: return CCHmacAlgorithm(kCCHmacAlgSHA256)
+    case .sha512: return CCHmacAlgorithm(kCCHmacAlgSHA512)
+    }
+  }
+
+  var digestLength: Int {
+    switch self {
+    case .sha1: return Int(CC_SHA1_DIGEST_LENGTH)
+    case .sha256: return Int(CC_SHA256_DIGEST_LENGTH)
+    case .sha512: return Int(CC_SHA512_DIGEST_LENGTH)
+    }
+  }
+}
+
+struct TotpConfig {
+  let key: [UInt8]
+  let digits: Int
+  let period: UInt64
+  let algorithm: TotpAlgorithm
+}
+
+enum TotpParseResult {
+  case ok(TotpConfig)
+  case err(String, String)
+}
+
+enum SecretPayloadResult {
+  case ok(value: String, isTotp: Bool)
+  case err(String, String)
+}
+
+func decodeBase32(_ input: String) -> [UInt8]? {
+  var output: [UInt8] = []
+  var buffer: UInt32 = 0
+  var bitsLeft = 0
+  var dataChars = 0
+  var seenPadding = false
+
+  for byte in input.utf8 {
+    // Ignore spaces, tabs, newlines, and dashes.
+    if byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D || byte == 0x2D {
+      continue
+    }
+    if byte == 0x3D { // '='
+      seenPadding = true
+      continue
+    }
+    if seenPadding {
+      return nil
+    }
+    let val: UInt32
+    if byte >= 0x41 && byte <= 0x5A { // A-Z
+      val = UInt32(byte - 0x41)
+    } else if byte >= 0x61 && byte <= 0x7A { // a-z
+      val = UInt32(byte - 0x61)
+    } else if byte >= 0x32 && byte <= 0x37 { // 2-7
+      val = UInt32(byte - 0x32 + 26)
+    } else {
+      return nil
+    }
+    dataChars += 1
+    buffer = (buffer << 5) | val
+    bitsLeft += 5
+    if bitsLeft >= 8 {
+      bitsLeft -= 8
+      output.append(UInt8((buffer >> UInt32(bitsLeft)) & 0xFF))
+    }
+  }
+
+  // RFC 4648 forbids 1, 3, or 6 trailing Base32 symbols in an 8-symbol quantum.
+  let rem = dataChars % 8
+  if dataChars == 0 || rem == 1 || rem == 3 || rem == 6 || output.isEmpty {
+    return nil
+  }
+  return output
+}
+
+func isOtpauthTotpUri(_ value: String) -> Bool {
+  return value.trimmingCharacters(in: .whitespacesAndNewlines)
+    .lowercased()
+    .hasPrefix("otpauth://totp/")
+}
+
+func parseTotpConfig(_ raw: String) -> TotpParseResult {
+  let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+  if trimmed.isEmpty {
+    return .err("totp-invalid-seed", "invalid TOTP Base32 seed")
+  }
+
+  if isOtpauthTotpUri(trimmed) {
+    let withoutFrag = trimmed.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? trimmed
+    guard let qIdx = withoutFrag.firstIndex(of: "?") else {
+      return .err("totp-invalid-uri", "invalid otpauth TOTP URI")
+    }
+    let queryStr = String(withoutFrag[withoutFrag.index(after: qIdx)...])
+    if queryStr.isEmpty {
+      return .err("totp-invalid-uri", "invalid otpauth TOTP URI")
+    }
+
+    var secretParam: String?
+    var digits = 6
+    var period: UInt64 = 30
+    var algorithm: TotpAlgorithm = .sha1
+
+    for part in queryStr.split(separator: "&", omittingEmptySubsequences: true) {
+      let kv = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+      guard kv.count == 2 else { continue }
+      let key = (String(kv[0]).removingPercentEncoding ?? String(kv[0])).lowercased()
+      let val = String(kv[1]).removingPercentEncoding ?? String(kv[1])
+      switch key {
+      case "secret":
+        secretParam = val
+      case "digits":
+        guard let d = Int(val), d >= 6, d <= 8 else {
+          return .err("totp-invalid-params", "TOTP digits must be between 6 and 8")
+        }
+        digits = d
+      case "period":
+        guard let p = UInt64(val), p >= 1, p <= 300 else {
+          return .err("totp-invalid-params", "TOTP period must be between 1 and 300 seconds")
+        }
+        period = p
+      case "algorithm":
+        switch val.uppercased() {
+        case "SHA1", "SHA-1": algorithm = .sha1
+        case "SHA256", "SHA-256": algorithm = .sha256
+        case "SHA512", "SHA-512": algorithm = .sha512
+        default:
+          return .err("totp-unsupported-algorithm", "unsupported TOTP algorithm")
+        }
+      default:
+        break
+      }
+    }
+
+    guard let rawSeed = secretParam, !rawSeed.isEmpty else {
+      return .err("totp-invalid-uri", "otpauth TOTP URI missing secret parameter")
+    }
+    guard let keyBytes = decodeBase32(rawSeed) else {
+      return .err("totp-invalid-seed", "invalid TOTP Base32 seed")
+    }
+    return .ok(TotpConfig(key: keyBytes, digits: digits, period: period, algorithm: algorithm))
+  }
+
+  guard let keyBytes = decodeBase32(trimmed) else {
+    return .err("totp-invalid-seed", "invalid TOTP Base32 seed")
+  }
+  return .ok(TotpConfig(key: keyBytes, digits: 6, period: 30, algorithm: .sha1))
+}
+
+func computeTotpCode(key: [UInt8], digits: Int, period: UInt64, algorithm: TotpAlgorithm, timestamp: UInt64) -> String {
+  var counterBE = (timestamp / period).bigEndian
+  let digestLen = algorithm.digestLength
+  var digest = [UInt8](repeating: 0, count: digestLen)
+  key.withUnsafeBytes { keyPtr in
+    withUnsafeBytes(of: &counterBE) { msgPtr in
+      CCHmac(algorithm.ccAlgorithm, keyPtr.baseAddress, key.count, msgPtr.baseAddress, 8, &digest)
+    }
+  }
+  let offset = Int(digest[digestLen - 1] & 0x0F)
+  let binary: UInt32 =
+    (UInt32(digest[offset] & 0x7F) << 24) |
+    (UInt32(digest[offset + 1]) << 16) |
+    (UInt32(digest[offset + 2]) << 8) |
+    UInt32(digest[offset + 3])
+  var modulus: UInt32 = 1
+  for _ in 0..<digits { modulus *= 10 }
+  let code = binary % modulus
+  return String(format: "%0*u", digits, code)
+}
+
+func generateTotp(from raw: String, timestamp: UInt64? = nil) -> SecretLoadResult {
+  switch parseTotpConfig(raw) {
+  case .err(let code, let msg):
+    return .err(code, msg)
+  case .ok(let cfg):
+    let ts = timestamp ?? UInt64(max(0, Int64(Date().timeIntervalSince1970)))
+    let code = computeTotpCode(
+      key: cfg.key,
+      digits: cfg.digits,
+      period: cfg.period,
+      algorithm: cfg.algorithm,
+      timestamp: ts
+    )
+    return .ok(code)
+  }
+}
+
+func resolveSecretPayload(rawValue: String, forceTotp: Bool, timestamp: UInt64? = nil) -> SecretPayloadResult {
+  let useTotp = forceTotp || isOtpauthTotpUri(rawValue)
+  if !useTotp {
+    return .ok(value: rawValue, isTotp: false)
+  }
+  switch generateTotp(from: rawValue, timestamp: timestamp) {
+  case .ok(let code): return .ok(value: code, isTotp: true)
+  case .err(let code, let msg): return .err(code, msg)
+  }
+}
+
+func secretInjectionResponse(secretName: String, totp: Bool, length: Int, element: String? = nil) -> [String: Any] {
+  // Never echo or log the secret value, seed, URI, or generated OTP code.
+  var res: [String: Any] = ["ok": true, "secret": secretName, "totp": totp, "length": length]
+  if let el = element {
+    res["element"] = el
+  }
+  return res
+}
+
 func handleTypeSecret(_ req: [String: Any], session: String) -> [String: Any] {
   guard let secretName = req["secretName"] as? String else {
     return refused("bad-arguments", "secretName is required")
   }
-  let secretValue: String
+  let requestedTotp = (req["totp"] as? Bool) ?? false
+  let rawSecretValue: String
   switch loadSecretValue(named: secretName) {
-  case .ok(let v): secretValue = v
+  case .ok(let v): rawSecretValue = v
   case .err(let code, let msg): return refused(code, msg, retrySafe: false)
+  }
+  let secretValue: String
+  let isTotp: Bool
+  switch resolveSecretPayload(rawValue: rawSecretValue, forceTotp: requestedTotp) {
+  case .ok(let v, let t):
+    secretValue = v
+    isTotp = t
+  case .err(let code, let msg):
+    return refused(code, msg, retrySafe: false)
   }
   guard secretValue.count <= 4000 else {
     return refused("bad-arguments", "secret exceeds 4000 characters", retrySafe: false)
@@ -168,8 +400,7 @@ func handleTypeSecret(_ req: [String: Any], session: String) -> [String: Any] {
               "reason": control.isHalted ? (control.currentHaltReason ?? "user-stopped") : "user-active",
               "error": "secret typing interrupted or target changed"]
     }
-    // Never echo or log the secret value.
-    return ["ok": true, "secret": secretName, "length": secretValue.count]
+    return secretInjectionResponse(secretName: secretName, totp: isTotp, length: secretValue.count)
   }
 }
 
@@ -177,10 +408,20 @@ func handleSetSecret(_ req: [String: Any], session: String) -> [String: Any] {
   guard let secretName = req["secretName"] as? String else {
     return refused("bad-arguments", "secretName is required")
   }
-  let secretValue: String
+  let requestedTotp = (req["totp"] as? Bool) ?? false
+  let rawSecretValue: String
   switch loadSecretValue(named: secretName) {
-  case .ok(let v): secretValue = v
+  case .ok(let v): rawSecretValue = v
   case .err(let code, let msg): return refused(code, msg, retrySafe: false)
+  }
+  let secretValue: String
+  let isTotp: Bool
+  switch resolveSecretPayload(rawValue: rawSecretValue, forceTotp: requestedTotp) {
+  case .ok(let v, let t):
+    secretValue = v
+    isTotp = t
+  case .err(let code, let msg):
+    return refused(code, msg, retrySafe: false)
   }
   guard secretValue.count <= 20000 else {
     return refused("bad-arguments", "secret exceeds 20000 characters", retrySafe: false)
@@ -199,10 +440,179 @@ func handleSetSecret(_ req: [String: Any], session: String) -> [String: Any] {
       snap.consumed = true
       let err = AXUIElementSetAttributeValue(e, kAXValueAttribute as CFString, secretValue as CFString)
       if err != .success { return indeterminate("ax_value", "AX set-secret returned \(err.rawValue)") }
-      // Never echo or log the secret value.
-      return ["ok": true, "secret": secretName, "length": secretValue.count, "element": el.id]
+      return secretInjectionResponse(secretName: secretName, totp: isTotp, length: secretValue.count, element: el.id)
     }
   }
+}
+
+// MARK: - Deterministic TOTP & Security Self-Tests
+
+func runTotpSelfTests() -> [String: Any] {
+  var checks: [[String: Any]] = []
+  var passed = 0
+
+  func record(_ name: String, _ ok: Bool, detail: String? = nil) {
+    if ok { passed += 1 }
+    var entry: [String: Any] = ["name": name, "passed": ok]
+    if let d = detail { entry["detail"] = d }
+    checks.append(entry)
+  }
+
+  // 1. Official RFC 6238 SHA-1 test vectors (key = "12345678901234567890")
+  let sha1Key = Array("12345678901234567890".utf8)
+  let sha1Vectors: [(String, UInt64, String)] = [
+    ("rfc6238_sha1_t59", 59, "94287082"),
+    ("rfc6238_sha1_t1111111109", 1_111_111_109, "07081804"),
+    ("rfc6238_sha1_t1234567890", 1_234_567_890, "89005924"),
+  ]
+  for (name, ts, expected) in sha1Vectors {
+    let actual = computeTotpCode(key: sha1Key, digits: 8, period: 30, algorithm: .sha1, timestamp: ts)
+    record(name, actual == expected)
+  }
+
+  // 2. Official RFC 6238 SHA-256 test vector (32-byte key) at T=59 -> "46119246"
+  let sha256Key = Array("12345678901234567890123456789012".utf8)
+  let sha256Actual = computeTotpCode(key: sha256Key, digits: 8, period: 30, algorithm: .sha256, timestamp: 59)
+  record("rfc6238_sha256_t59", sha256Actual == "46119246")
+
+  // 3. Official RFC 6238 SHA-512 test vector (64-byte key) at T=59 -> "90693936"
+  let sha512Key = Array("1234567890123456789012345678901234567890123456789012345678901234".utf8)
+  let sha512Actual = computeTotpCode(key: sha512Key, digits: 8, period: 30, algorithm: .sha512, timestamp: 59)
+  record("rfc6238_sha512_t59", sha512Actual == "90693936")
+
+  // 4. Raw Base32 (case-insensitive, spaces/dashes, optional padding) + otpauth://totp/ URI parsing
+  let sha1Base32Formatted = "gezd-gnbv gy3t-qojq gezd-gnbv gy3t-qojq"
+  var rawBase32Ok = false
+  if case .ok(let code) = generateTotp(from: sha1Base32Formatted, timestamp: 59), code == "287082" {
+    rawBase32Ok = true
+  }
+  record("base32_flexible_raw_seed", rawBase32Ok)
+
+  let uriSha1 = "otpauth://totp/Example:alice@example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Example&algorithm=SHA1&digits=8&period=30"
+  let uriSha256 = "otpauth://totp/Example:bob@example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA%3D%3D%3D%3D&algorithm=SHA256&digits=8&period=30"
+  var uriOk = false
+  if case .ok(let c1, let t1) = resolveSecretPayload(rawValue: uriSha1, forceTotp: false, timestamp: 59),
+     case .ok(let c2, let t2) = resolveSecretPayload(rawValue: uriSha256, forceTotp: false, timestamp: 59),
+     t1, t2, c1 == "94287082", c2 == "46119246" {
+    uriOk = true
+  }
+  record("otpauth_uri_parsing", uriOk)
+
+  // 5. Malformed Base32 & unsupported algorithm redaction (errors must never leak seed/URI)
+  let badSeed = "BAD!SEED!9999!SENTINEL"
+  let badUri = "otpauth://totp/Test?secret=GEZDGNBVGY3TQOJQ&algorithm=MD5&issuer=SECRET_URI_SENTINEL"
+  var redactionOk = false
+  if case .err(let c1, let m1) = generateTotp(from: badSeed, timestamp: 59),
+     case .err(let c2, let m2) = generateTotp(from: badUri, timestamp: 59) {
+    let combined1 = "\(c1) \(m1)"
+    let combined2 = "\(c2) \(m2)"
+    redactionOk = !combined1.contains(badSeed) &&
+                  !combined1.contains("SENTINEL") &&
+                  !combined2.contains("GEZDGNBV") &&
+                  !combined2.contains("SECRET_URI_SENTINEL") &&
+                  !combined2.contains("otpauth://")
+  }
+  record("malformed_base32_redaction", redactionOk)
+
+  // 6. Symlink vault refusal (readSecretValue must reject symlinked secrets.json)
+  let tmpDir = NSTemporaryDirectory() + "multicc-totp-selftest-\(UUID().uuidString)"
+  var symlinkOk = false
+  do {
+    try FileManager.default.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+    let realVault = "\(tmpDir)/secrets.json"
+    let linkVault = "\(tmpDir)/secrets-link.json"
+    let payload = "[{\"name\":\"DEMO_2FA\",\"value\":\"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ\"}]"
+    try payload.write(toFile: realVault, atomically: true, encoding: .utf8)
+    try FileManager.default.createSymbolicLink(atPath: linkVault, withDestinationPath: realVault)
+
+    var regularReadOk = false
+    if case .ok(let v) = readSecretValue(named: "DEMO_2FA", atPath: realVault),
+       v == "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" {
+      regularReadOk = true
+    }
+    var symlinkRefused = false
+    if case .err(let code, _) = readSecretValue(named: "DEMO_2FA", atPath: linkVault),
+       code == "secret-symlink-refused" {
+      symlinkRefused = true
+    }
+    symlinkOk = regularReadOk && symlinkRefused
+  } catch {
+    symlinkOk = false
+  }
+  try? FileManager.default.removeItem(atPath: tmpDir)
+  record("symlink_vault_refusal", symlinkOk)
+
+  // 7. Response redaction check (JSON contains neither seed nor generated OTP code)
+  var responseRedactedOk = false
+  if case .ok(let code, let isTotp) = resolveSecretPayload(rawValue: uriSha1, forceTotp: true, timestamp: 59) {
+    let resp = secretInjectionResponse(secretName: "DEMO_2FA", totp: isTotp, length: code.count)
+    if let jsonData = try? JSONSerialization.data(withJSONObject: resp, options: [.sortedKeys]),
+       let jsonStr = String(data: jsonData, encoding: .utf8) {
+      responseRedactedOk =
+        (resp["ok"] as? Bool == true) &&
+        (resp["totp"] as? Bool == true) &&
+        (resp["length"] as? Int == 8) &&
+        !jsonStr.contains("GEZDGNBV") &&
+        !jsonStr.contains(uriSha1) &&
+        !jsonStr.contains(code)
+    }
+  }
+  record("response_redaction", responseRedactedOk)
+
+  let total = checks.count
+  return [
+    "ok": passed == total,
+    "passed": passed,
+    "total": total,
+    "checks": checks,
+  ]
+}
+
+// MARK: - Non-Destructive CGVirtualDisplay Runtime Probe
+
+func probeVirtualDisplay() -> [String: Any] {
+  let classes: [String: Bool] = [
+    "CGVirtualDisplay": NSClassFromString("CGVirtualDisplay") != nil,
+    "CGVirtualDisplayDescriptor": NSClassFromString("CGVirtualDisplayDescriptor") != nil,
+    "CGVirtualDisplaySettings": NSClassFromString("CGVirtualDisplaySettings") != nil,
+    "CGVirtualDisplayMode": NSClassFromString("CGVirtualDisplayMode") != nil,
+  ]
+  let supported = vd_is_supported() != 0
+
+  var activeIds = [CGDirectDisplayID](repeating: 0, count: 32)
+  var activeCount: UInt32 = 0
+  var displays: [[String: Any]] = []
+  let mainId = CGMainDisplayID()
+  if CGGetActiveDisplayList(32, &activeIds, &activeCount) == .success {
+    for i in 0..<Int(activeCount) {
+      let did = activeIds[i]
+      let b = CGDisplayBounds(did)
+      displays.append([
+        "displayId": Int(did),
+        "bounds": [Int(b.minX.rounded()), Int(b.minY.rounded()), Int(b.width.rounded()), Int(b.height.rounded())],
+        "isMain": did == mainId,
+      ])
+    }
+  }
+
+  #if arch(arm64)
+  let arch = "arm64"
+  #elseif arch(x86_64)
+  let arch = "x86_64"
+  #else
+  let arch = "unknown"
+  #endif
+
+  return [
+    "ok": true,
+    "supported": supported,
+    "classes": classes,
+    "activeDisplayCount": Int(activeCount),
+    "displays": displays,
+    "macOSVersion": ProcessInfo.processInfo.operatingSystemVersionString,
+    "arch": arch,
+    "nonDestructive": true,
+  ]
 }
 
 // MARK: - StateAct Finish Gate: verify op (P2-6)

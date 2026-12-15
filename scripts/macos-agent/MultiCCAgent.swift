@@ -1779,6 +1779,7 @@ func handle(_ req: [String: Any]) -> [String: Any] {
               "batch": true,
               "verify": true,
               "zeroContextSecrets": true,
+              "totp": true,
               "mouseTakeoverYield": true,
             ],
             "escMonitor": escMonitorInstalled,
@@ -3176,11 +3177,17 @@ func client(_ args: [String]) -> Never {
       req["label"] = tail.joined(separator: " ")
     }
   case "type-secret":
-    guard let secretName = rest.first else { usage("type-secret SECRET_NAME") }
+    let totp = rest.contains("--totp")
+    let positional = rest.filter { $0 != "--totp" }
+    guard let secretName = positional.first else { usage("type-secret SECRET_NAME [--totp]") }
     req = ["op": "type-secret", "secretName": secretName]
+    if totp { req["totp"] = true }
   case "set-secret":
-    guard rest.count >= 2 else { usage("set-secret ELEM_ID SECRET_NAME [SNAPSHOT]") }
-    req = ["op": "set-secret", "on": rest[0], "secretName": rest[1], "snapshot": rest.count > 2 ? rest[2] : "latest"]
+    let totp = rest.contains("--totp")
+    let positional = rest.filter { $0 != "--totp" }
+    guard positional.count >= 2 else { usage("set-secret ELEM_ID SECRET_NAME [SNAPSHOT] [--totp]") }
+    req = ["op": "set-secret", "on": positional[0], "secretName": positional[1], "snapshot": positional.count > 2 ? positional[2] : "latest"]
+    if totp { req["totp"] = true }
   case "verify":
     req = ["op": "verify"]
     var i = 0
@@ -3241,6 +3248,22 @@ func client(_ args: [String]) -> Never {
 
 let argv = Array(CommandLine.arguments.dropFirst())
 if argv.first == "serve" { serve() }
+if argv.first == "--selftest-totp" {
+  let res = runTotpSelfTests()
+  if let data = try? JSONSerialization.data(withJSONObject: res, options: [.sortedKeys]),
+     let text = String(data: data, encoding: .utf8) {
+    print(text)
+  }
+  exit((res["ok"] as? Bool ?? false) ? 0 : 1)
+}
+if argv.first == "--probe-vdisplay" {
+  let res = probeVirtualDisplay()
+  if let data = try? JSONSerialization.data(withJSONObject: res, options: [.sortedKeys]),
+     let text = String(data: data, encoding: .utf8) {
+    print(text)
+  }
+  exit((res["ok"] as? Bool ?? false) ? 0 : 1)
+}
 if argv.isEmpty || argv.first == "help" {
   print("""
   usage: MultiCCAgent serve | ping | status | request-permissions | resume | release
@@ -3254,9 +3277,10 @@ if argv.isEmpty || argv.first == "help" {
          move|click|rclick|dclick X Y | scroll X Y N | type TEXT | snap /abs.png [x y w h] | call JSON
          batch JSON | --file PATH            execute a sequence of steps with lease & takeover checks
          overlay X Y [W H] [LABEL] [MS]      show non-activating click-through intent overlay
-         type-secret NAME | set-secret ID NAME  inject secret from MultiCC vault without echoing
+         type-secret NAME [--totp] | set-secret ID NAME [--totp]  inject secret or TOTP without echoing
          verify [--front-app APP] [--title T] [--element Q] [--file P]  verify desktop finish state
          virtual-display-create [W H NAME] | virtual-display-list | virtual-display-destroy [ID]
+         --selftest-totp | --probe-vdisplay  run offline TOTP self-tests or non-destructive display probe
   """)
   exit(0)
 }

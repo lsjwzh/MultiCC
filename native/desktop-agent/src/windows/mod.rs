@@ -251,11 +251,17 @@ impl State {
         let Some(secret_name) = req["secretName"].as_str() else {
             return failure("bad-arguments");
         };
-        let secret_val = match secrets::load_secret(secret_name) {
+        let force_totp = req.get("totp").and_then(Value::as_bool).unwrap_or(false);
+        let raw_secret = match secrets::load_secret(secret_name) {
             Ok(v) => v,
             Err(e) => return failure(e),
         };
-        if secret_val.chars().count() > 4000 || secret_val.contains('\0') {
+        let (secret_val, is_totp) =
+            match secrets::prepare_secret_for_injection(&raw_secret, force_totp, None) {
+                Ok(pair) => pair,
+                Err(e) => return failure(e),
+            };
+        if secret_val.char_len() > 4000 || secret_val.expose().contains('\0') {
             return failure("bad-arguments");
         }
         let started = Instant::now();
@@ -303,10 +309,10 @@ impl State {
                 .check(owner, generation, Instant::now())
         };
         let mut sent = 0;
-        let secret_len = secret_val.chars().count();
-        match held.type_secret(&secret_val, &check, &mut sent) {
-            // Never echo or log the secret value.
-            Ok(()) => json!({"ok": true, "secret": secret_name, "length": secret_len}),
+        let secret_len = secret_val.char_len();
+        match held.type_secret(secret_val.expose(), &check, &mut sent) {
+            // Never echo or log the secret value, seed, URI, or generated OTP code.
+            Ok(()) => secrets::secret_injection_response(secret_name, is_totp, secret_len),
             Err(e) => {
                 held.release();
                 partial(e, sent)
@@ -475,6 +481,7 @@ impl State {
                     "batch": true,
                     "verify": true,
                     "zeroContextSecrets": true,
+                    "totp": true,
                     "mouseTakeoverYield": true,
                     "mxcPolicy": true
                 },
