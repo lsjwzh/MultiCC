@@ -1313,7 +1313,7 @@
         el.style.cursor = 'pointer';
         const st = entry && entry.data ? entry.data.status : '';
         const actionable = (st === 'needs_login' || st === 'chrome_unavailable') && QUOTA_LOGIN_ROUTES[kind] && openLoginWindow;
-        el.onclick = actionable ? () => openLoginWindow(kind, el) : () => fetchKind(kind, provider, true);
+        el.onclick = actionable ? () => openLoginWindow(kind, el, provider) : () => fetchKind(kind, provider, true);
       });
     };
     paint();
@@ -1324,7 +1324,7 @@
     // Ask the server to pop a visible Chrome (managed profile) at the vendor
     // login page. The server stops its headless instance first — one profile,
     // one Chrome — and the window stays for the user to log into.
-    openLoginWindow = (kind, el) => {
+    openLoginWindow = (kind, el, provider) => {
       el.textContent = '正在打开登录窗口…';
       el.title = 'multicc 正在拉起 Chrome 登录窗口…';
       Promise.resolve()
@@ -1332,6 +1332,7 @@
         .then((data) => {
           el.textContent = '已打开登录窗口，登录后重点余量';
           el.title = (data && data.message) || '登录完成后点击重新查询余量';
+          if (kind === 'qoder') el.onclick = () => fetchKind(kind, provider, true);
         }, (err) => {
           el.textContent = '登录窗口打开失败（点击重试）';
           el.title = (err && err.message) || String(err);
