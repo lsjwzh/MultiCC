@@ -998,6 +998,61 @@ pub fn failover_safety_of(request: &Value) -> Value {
     json!({ "ok": true, "reason": reason })
 }
 
+/// Evaluates whether a failed mid-turn attempt (where partial output or tool
+/// side effects have already occurred, so replaying the original prompt is
+/// unsafe) may still switch to another provider via a safe **continuation
+/// handoff** instead of terminating the turn.
+///
+/// Unlike replay failover (which uses a broad blocklist), mid-turn continuation
+/// only triggers on clear provider/upstream faults (rate limit, quota/billing,
+/// auth/permission, transient upstream, network, timeout, or model unsupported)
+/// so local/unknown/request-side failures still stop cleanly for inspection.
+pub fn mid_turn_continuation_safety_of(request: &Value) -> Value {
+    let refuse = |reason: &str| json!({ "ok": false, "reason": reason });
+    let decision = request.get("decision").and_then(Value::as_object);
+    let Some(error) = decision
+        .and_then(|d| d.get("error"))
+        .and_then(Value::as_object)
+    else {
+        return refuse("missing_error_classification");
+    };
+    let error = Some(error);
+    let category = match field(error, "category") {
+        value if value.truthy() => value,
+        _ => Js::Str("unknown"),
+    };
+    if NON_FAILOVER_CATEGORIES.iter().any(|name| category.is(name)) {
+        return refuse("category_not_failoverable");
+    }
+    let status = field(error, "httpStatus").number();
+    let status_u16 = if status.is_finite() && status.trunc() == status && status > 0.0 {
+        Some(status as u16)
+    } else {
+        None
+    };
+    let provider_fault = PROVIDER_FAULT_CATEGORIES
+        .iter()
+        .any(|name| category.is(name))
+        || category.is("model_unsupported")
+        || matches!(
+            status_u16,
+            Some(401 | 402 | 403 | 404 | 408 | 409 | 429 | 500..=599)
+        );
+    if !provider_fault {
+        return refuse("not_provider_fault_for_continuation");
+    }
+    let label = if category.is("unknown") {
+        match status_u16 {
+            Some(429) => "rate_limit".to_string(),
+            Some(code) => format!("http_{code}"),
+            None => "provider_fault".to_string(),
+        }
+    } else {
+        category.text().into_owned()
+    };
+    json!({ "ok": true, "reason": format!("mid_turn_continuation_{label}") })
+}
+
 /// The policy's exported constants.
 pub fn facts() -> String {
     json!({
@@ -1387,6 +1442,63 @@ mod tests {
                 open.clone()
             )["reason"],
             "failover_adapter_configuration"
+        );
+    }
+
+    #[test]
+    fn mid_turn_continuation_safety_only_allows_provider_faults() {
+        let check = |err: Value| {
+            mid_turn_continuation_safety_of(&json!({ "decision": { "error": err } }))
+        };
+
+        for (err, expected) in [
+            (
+                json!({ "category": "rate_limit", "httpStatus": 429 }),
+                "mid_turn_continuation_rate_limit",
+            ),
+            (
+                json!({ "category": "billing_quota", "httpStatus": 402 }),
+                "mid_turn_continuation_billing_quota",
+            ),
+            (
+                json!({ "category": "authentication_permission", "httpStatus": 401 }),
+                "mid_turn_continuation_authentication_permission",
+            ),
+            (
+                json!({ "category": "provider_transient", "httpStatus": 503 }),
+                "mid_turn_continuation_provider_transient",
+            ),
+            (
+                json!({ "category": "model_unsupported", "httpStatus": 404 }),
+                "mid_turn_continuation_model_unsupported",
+            ),
+            (
+                json!({ "category": "unknown", "httpStatus": 429 }),
+                "mid_turn_continuation_rate_limit",
+            ),
+            (
+                json!({ "category": "unknown", "httpStatus": 529 }),
+                "mid_turn_continuation_http_529",
+            ),
+        ] {
+            let res = check(err);
+            assert_eq!(res["ok"], json!(true), "expected ok for {expected}: {res}");
+            assert_eq!(res["reason"], json!(expected));
+        }
+
+        for err in [
+            json!({ "category": "cancel_shutdown" }),
+            json!({ "category": "context_token_limit", "httpStatus": 400 }),
+            json!({ "category": "tool_protocol", "httpStatus": 400 }),
+            json!({ "category": "invalid_request", "httpStatus": 400 }),
+            json!({ "category": "unknown" }),
+        ] {
+            let res = check(err.clone());
+            assert_eq!(res["ok"], json!(false), "expected refusal for {err}: {res}");
+        }
+        assert_eq!(
+            mid_turn_continuation_safety_of(&json!({ "decision": {} }))["ok"],
+            json!(false)
         );
     }
 }

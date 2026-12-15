@@ -933,16 +933,23 @@ async fn persist_task_state_and_board(
     let task_opt = turn.task.clone();
     let cancel_reason = cancel_reason_for_source(turn.cancel_source);
     let persisted_error = api_error.clone();
-    let auto_route = (phase == "succeeded")
-        .then(|| {
-            provider::remembered_route(
-                &app.data_root,
-                &app.home_dir,
-                &state.stored.record,
-                &turn.route,
-            )
-        })
-        .flatten();
+    let auto_route = if phase == "succeeded" {
+        provider::remembered_route(
+            &app.data_root,
+            &app.home_dir,
+            &state.stored.record,
+            &turn.route,
+        )
+    } else if phase == "failed" {
+        provider::remembered_route_on_failure(
+            &app.data_root,
+            &app.home_dir,
+            &state.stored.record,
+            &turn.route,
+        )
+    } else {
+        None
+    };
     let now_end = auth_runtime::now_ms();
     let (classify_state, run_state) =
         classify_and_run_state(phase, awaiting.is_some(), turn.cancel_source);
