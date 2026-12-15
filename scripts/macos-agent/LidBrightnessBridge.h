@@ -13,4 +13,6 @@ typedef struct {
 int MCKeyboardRead(MCKeyboardBrightness *result);
 int MCKeyboardSet(uint64_t identifier, float brightness, MCKeyboardBrightness *result);
 
+#include "VirtualDisplayBridge.h"
+
 #endif

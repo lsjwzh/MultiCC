@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "MultiCC CDP Bridge",
+  "version": "0.1.0",
+  "description": "Lightweight chrome.debugger bridge connecting Chrome to local multicc-cdpd without --remote-debugging-port.",
+  "permissions": [
+    "debugger",
+    "tabs",
+    "storage",
+    "alarms"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "MultiCC CDP Bridge"
+  }
+}

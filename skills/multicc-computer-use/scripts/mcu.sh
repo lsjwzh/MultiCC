@@ -22,6 +22,11 @@
 #   mcu.sh click|dclick|rclick|move X Y    logical coordinates, same as the snap
 #   mcu.sh scroll X Y N                    N<0 down, N>0 up
 #   mcu.sh type TEXT                       Unicode text into the focused field
+#   mcu.sh batch JSON | --file PATH        run a sequence of steps with lease & takeover yield (agent only)
+#   mcu.sh overlay X Y [W H] [LABEL] [MS]  show non-activating click-through intent overlay (agent only)
+#   mcu.sh type-secret NAME | set-secret ID NAME  inject secret from MultiCC vault without echoing (agent only)
+#   mcu.sh verify [--front-app APP] [--title TEXT] [--element QUERY] [--file PATH]  verify finish state (agent only)
+#   mcu.sh vdisplay-create [W H NAME] | vdisplay-list | vdisplay-destroy [ID]       manage virtual display (agent only)
 #   mcu.sh unlock                          auto-unlock a locked screen from the keychain password
 #   mcu.sh probe-unlock [SECONDS]          ask the keychain once (system sheet allowed) whether the agent may read it
 #   mcu.sh resume | release                clear an Esc stop (only when the user says so) / free the lease
@@ -65,8 +70,24 @@ case "$cmd" in
   backend) backend ;;
   status) agent_call status ;;
 
-  see|click-el|rclick-el|dclick-el|click-text|set|type-el|resume|release|unlock|probe-unlock)
+  see|click-el|rclick-el|dclick-el|click-text|set|type-el|resume|release|unlock|probe-unlock|overlay|type-secret|set-secret|verify)
     agent_only "$cmd"; agent_call "$cmd" "$@" ;;
+
+  batch)
+    agent_only "$cmd"
+    if [ $# -eq 0 ]; then
+      agent_call batch -
+    else
+      agent_call batch "$@"
+    fi
+    ;;
+
+  vdisplay-create)
+    agent_only "$cmd"; agent_call virtual-display-create "$@" ;;
+  vdisplay-list)
+    agent_only "$cmd"; agent_call virtual-display-list "$@" ;;
+  vdisplay-destroy)
+    agent_only "$cmd"; agent_call virtual-display-destroy "$@" ;;
 
   press|key)
     if is_agent; then agent_call press "$@"
@@ -133,6 +154,6 @@ case "$cmd" in
     fi
     ;;
 
-  ""|help|-h|--help) sed -n '2,26p' "$0" ;;
+  ""|help|-h|--help) sed -n '2,32p' "$0" ;;
   *) echo "mcu: unknown command $cmd" >&2; exit 2 ;;
 esac

@@ -6,6 +6,15 @@ fn main() {
         println!("multicc-desktop-agent {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    if std::env::args().any(|a| a == "--print-mxc-policy") {
+        let policy = multicc_desktop_agent::policy::load_policy();
+        let manifest = multicc_desktop_agent::workspace::mxc_policy_manifest(&policy);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&manifest).expect("serialize mxc policy")
+        );
+        return;
+    }
     #[cfg(windows)]
     if let Err(e) = windows::run() {
         eprintln!("multicc-desktop-agent: {e}");

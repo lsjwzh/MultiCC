@@ -38,8 +38,8 @@ pub fn ws_config() -> WebSocketConfig {
         .max_frame_size(Some(MAX_WS_MESSAGE))
 }
 
-type BrowserSink = Pin<Box<dyn Sink<Message, Error = tungstenite::Error> + Send>>;
-type BrowserStream = Pin<Box<dyn Stream<Item = Result<Message, tungstenite::Error>> + Send>>;
+pub type BrowserSink = Pin<Box<dyn Sink<Message, Error = tungstenite::Error> + Send>>;
+pub type BrowserStream = Pin<Box<dyn Stream<Item = Result<Message, tungstenite::Error>> + Send>>;
 
 /// The isolation supervisor exposes line-delimited CDP on a private local
 /// socket. The same router handles it and Chrome WebSockets; no second set of
@@ -126,6 +126,25 @@ pub fn spawn(
     tx
 }
 
+/// 为反向连入的上游（如 MV3 Chrome 扩展 `/bridge/<token>`）直接启动 ready actor。
+pub fn spawn_connected(
+    pool: Arc<Pool>,
+    key: String,
+    generation: u64,
+    url: String,
+    sink: BrowserSink,
+    stream: BrowserStream,
+) -> mpsc::Sender<Cmd> {
+    let (tx, rx) = mpsc::channel(1024);
+    let own = tx.clone();
+    tokio::spawn(async move {
+        crate::log!("[{url}] ready (reverse bridge connected)");
+        let outcome = run_ready(&url, rx, own, (sink, stream), Vec::new()).await;
+        pool.finished(&key, generation, outcome);
+    });
+    tx
+}
+
 async fn run(
     url: &str,
     mut rx: mpsc::Receiver<Cmd>,
@@ -176,8 +195,15 @@ async fn run(
         Ok(Ok(socket)) => socket,
         Ok(Err(error)) => {
             let (code, outcome) = classify(&error);
+            let detail = if code == "chrome_unavailable"
+                && (url.starts_with("ws://") || url.starts_with("wss://"))
+            {
+                crate::paths::unreachable_active_port_diagnostic(url, &error.to_string())
+            } else {
+                error.to_string()
+            };
             crate::log!("[{url}] connect failed ({code}): {error}");
-            fail_all(waiting, code, &error.to_string());
+            fail_all(waiting, code, &detail);
             return outcome;
         }
         Err(_) => {
@@ -191,11 +217,20 @@ async fn run(
         }
     };
     crate::log!("[{url}] ready after {}ms", started.elapsed().as_millis());
+    run_ready(url, rx, own, socket, early).await
+}
 
+async fn run_ready(
+    url: &str,
+    mut rx: mpsc::Receiver<Cmd>,
+    own: mpsc::Sender<Cmd>,
+    socket: (BrowserSink, BrowserStream),
+    early: Vec<Cmd>,
+) -> Outcome {
     let (mut sink, mut stream) = socket;
     let (to_chrome, mut chrome_queue) = mpsc::unbounded_channel::<String>();
     let writer_events = own.clone();
-    tokio::spawn(async move {
+    let writer_task = tokio::spawn(async move {
         while let Some(text) = chrome_queue.recv().await {
             if let Err(error) = sink.send(Message::Text(text.into())).await {
                 let _ = writer_events
@@ -207,7 +242,7 @@ async fn run(
         let _ = sink.close().await;
     });
     let reader_events = own;
-    tokio::spawn(async move {
+    let reader_task = tokio::spawn(async move {
         let reason = loop {
             let text = match stream.next().await {
                 Some(Ok(Message::Text(text))) => text.to_string(),
@@ -245,7 +280,7 @@ async fn run(
         actor.handle(cmd);
     }
     let mut tick = tokio::time::interval(Duration::from_secs(1));
-    loop {
+    let outcome = loop {
         tokio::select! {
             cmd = rx.recv() => match cmd {
                 Some(Cmd::UpstreamClosed(reason)) => {
@@ -254,17 +289,21 @@ async fn run(
                     for (_, tx) in actor.conns.drain() {
                         let _ = tx.try_send(ConnMsg::Close(Some(notice.clone())));
                     }
-                    return Outcome::Closed;
+                    break Outcome::Closed;
                 }
                 Some(cmd) => actor.handle(cmd),
-                None => return Outcome::Closed,
+                None => break Outcome::Closed,
             },
             _ = tick.tick() => {
                 let out = actor.router.expire(now_ms());
                 actor.apply(out);
             }
         }
-    }
+    };
+    drop(actor);
+    writer_task.abort();
+    reader_task.abort();
+    outcome
 }
 
 struct Ready {

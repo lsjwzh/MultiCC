@@ -144,6 +144,7 @@ func click(_ p: CGPoint, right: Bool, middle: Bool = false, count: Int, flags: C
     }
     usleep(30_000)
   }
+  control.recordInjectedCursor(p)
 }
 
 // Press at a, smooth-step through ~60Hz leftMouseDragged events, release at b.
@@ -167,6 +168,7 @@ func drag(_ a: CGPoint, _ b: CGPoint, ms: Int, flags: CGEventFlags = []) -> Bool
   // after a person has taken over. A partial drag needs fresh observation.
   let releasePoint = completed ? lastPoint : (CGEvent(source: nil)?.location ?? lastPoint)
   post(CGEvent(mouseEventSource: automationEventSource, mouseType: .leftMouseUp, mouseCursorPosition: releasePoint, mouseButton: .left), flags: flags)
+  control.recordInjectedCursor(releasePoint)
   return completed
 }
 
@@ -1151,16 +1153,21 @@ func waitForHumanIdle() -> Bool {
 final class Control {
   private let lock = NSLock()
   private var halted = false
+  private var haltReason: String?
   private var haltedAt: Date?
   private var stopNoticeUntil = Date.distantPast
   private var active = 0
   private var lastMutationAt = Date.distantPast
   private var leaseHolder: String?
   private var leaseUntil = Date.distantPast
+  private var lastInjectedCursorPoint: CGPoint?
+  private var lastInjectedCursorAt: Date?
   static let leaseSeconds: TimeInterval = 120
   static let stopNoticeSeconds: TimeInterval = 4
+  static let mouseTakeoverThreshold: CGFloat = 24.0
 
   var isHalted: Bool { lock.lock(); defer { lock.unlock() }; return halted }
+  var currentHaltReason: String? { lock.lock(); defer { lock.unlock() }; return haltReason }
 
   // Esc only counts while we are driving the machine (or just were), so a user
   // pressing Esc in their own work an hour later is not a stop signal.
@@ -1171,7 +1178,7 @@ final class Control {
     lock.lock(); defer { lock.unlock() }
     if active > 0 || Date().timeIntervalSince(lastMutationAt) < 20 {
       if !halted { log("user pressed Esc: computer use stopped") }
-      haltLocked()
+      haltLocked(reason: "user-stopped")
     }
   }
   // The control bar's cancel button: unlike Esc it is an explicit click on our
@@ -1179,19 +1186,19 @@ final class Control {
   func userStop() {
     lock.lock(); defer { lock.unlock() }
     if !halted { log("cancelled from the control bar: computer use stopped") }
-    haltLocked()
+    haltLocked(reason: "control-bar")
   }
-  private func haltLocked() {
-    halted = true; haltedAt = Date()
+  private func haltLocked(reason: String) {
+    halted = true; haltReason = reason; haltedAt = Date()
     stopNoticeUntil = Date().addingTimeInterval(Control.stopNoticeSeconds)
   }
   // A halt with no operation in flight is the residue of a cancel that already
   // did its job. Clear it and report whether anything was cleared, so callers
-  // can proceed instead of refusing forever.
+  // can proceed instead of refusing forever. Takeover halts persist until resume.
   func clearIdleHalt() -> Bool {
     lock.lock(); defer { lock.unlock() }
-    guard halted, active == 0 else { return false }
-    halted = false; stopNoticeUntil = Date.distantPast
+    guard halted, active == 0, haltReason != "user-takeover" else { return false }
+    halted = false; haltReason = nil; stopNoticeUntil = Date.distantPast
     log("halt cleared: the cancelled operation already ended (one-shot cancel)")
     return true
   }
@@ -1211,8 +1218,41 @@ final class Control {
     return false
   }
   func resume(_ session: String) {
-    lock.lock(); halted = false; stopNoticeUntil = Date.distantPast; lock.unlock()
+    lock.lock()
+    halted = false; haltReason = nil; stopNoticeUntil = Date.distantPast
+    lastInjectedCursorPoint = nil; lastInjectedCursorAt = nil
+    lock.unlock()
     log("resumed by \(session)")
+  }
+  func recordInjectedCursor(_ p: CGPoint) {
+    lock.lock()
+    lastInjectedCursorPoint = p
+    lastInjectedCursorAt = Date()
+    lock.unlock()
+  }
+  func checkMouseTakeover(session: String, enabled: Bool) -> [String: Any]? {
+    guard enabled, session != "remote-screen" else { return nil }
+    lock.lock(); defer { lock.unlock() }
+    let now = Date()
+    guard let prev = lastInjectedCursorPoint,
+          let at = lastInjectedCursorAt,
+          leaseHolder == session,
+          leaseUntil > now,
+          now.timeIntervalSince(at) <= Control.leaseSeconds else {
+      return nil
+    }
+    guard let live = CGEvent(source: nil)?.location else { return nil }
+    let dist = hypot(live.x - prev.x, live.y - prev.y)
+    if dist > Control.mouseTakeoverThreshold {
+      log("physical mouse moved by user (\(Int(dist.rounded()))pt): yielding control")
+      haltLocked(reason: "user-takeover")
+      lastInjectedCursorPoint = nil
+      lastInjectedCursorAt = nil
+      return ["ok": false, "outcome": "refused", "dispatched": "none", "retrySafe": false,
+              "reason": "user-takeover", "error": "user-takeover",
+              "message": "Physical mouse moved by user; yielded control. Call resume when user confirms."]
+    }
+    return nil
   }
 
   func holderConflict(_ session: String) -> String? {
@@ -1227,8 +1267,9 @@ final class Control {
     lock.lock(); active -= 1; lastMutationAt = Date()
     // One-shot cancel: once the interrupted operation has ended, the halt flag
     // clears itself so the next dispatch proceeds without a manual resume.
-    if active <= 0 && halted {
-      halted = false; stopNoticeUntil = Date.distantPast
+    // Physical mouse takeover requires explicit resume.
+    if active <= 0 && halted && haltReason != "user-takeover" {
+      halted = false; haltReason = nil; stopNoticeUntil = Date.distantPast
       log("halt cleared on operation end (one-shot cancel)")
     }
     lock.unlock()
@@ -1236,7 +1277,8 @@ final class Control {
   func release(_ session: String) -> Bool {
     lock.lock(); defer { lock.unlock() }
     guard leaseHolder == session else { return false }
-    leaseHolder = nil; return true
+    leaseHolder = nil; lastInjectedCursorPoint = nil; lastInjectedCursorAt = nil
+    return true
   }
   // Hold (or renew) the lease without any input: a caller that thinks between
   // operations for longer than leaseSeconds keeps other sessions out instead of
@@ -1257,6 +1299,7 @@ final class Control {
     r["resumeSecondsLeft"] = 0
     if let h = leaseHolder, leaseUntil > Date() { r["leaseHolder"] = h; r["leaseSecondsLeft"] = Int(leaseUntil.timeIntervalSinceNow) }
     if let t = haltedAt, halted { r["haltedAt"] = ISO8601DateFormatter().string(from: t) }
+    if let reason = haltReason, halted { r["haltReason"] = reason }
     return r
   }
 }
@@ -1278,11 +1321,28 @@ let TERMINALS: Set<String> = ["com.apple.Terminal", "com.googlecode.iterm2", "de
 
 enum MutKind { case pointer, keyboard }
 
+func maybeShowOverlay(_ req: [String: Any], x: Double, y: Double, w: Double? = nil, h: Double? = nil, defaultLabel: String) {
+  let enabled = (req["overlay"] as? Bool) ?? loadDesktopPolicy().autoOverlay
+  guard enabled else { return }
+  let label = (req["overlayLabel"] as? String) ?? defaultLabel
+  let durationMs = Int(num(req["overlayDurationMs"]) ?? 900)
+  intentOverlay.show(x: x, y: y, w: w, h: h, label: label, durationMs: durationMs)
+}
+
 func withMutation(_ req: [String: Any], session: String, target: pid_t?, kind: MutKind,
                   _ body: () -> [String: Any]) -> [String: Any] {
   if !AXIsProcessTrusted() { return refused("accessibility-not-granted", "grant Accessibility to MultiCC Agent") }
   if screenLocked() { return refused("screen-locked", "the screen is locked; input would go to the login window. Wait for the user") }
+  let policy = loadDesktopPolicy()
+  if let blocked = checkDesktopPolicy(op: req["op"] as? String ?? "", targetPid: target, policy: policy) {
+    return blocked
+  }
   if control.isHalted && !control.clearIdleHalt() {
+    if control.currentHaltReason == "user-takeover" {
+      return ["ok": false, "outcome": "refused", "dispatched": "none", "retrySafe": false,
+              "reason": "user-takeover", "error": "user-takeover",
+              "message": "Physical mouse moved by user; yielded control. Call resume when user confirms."]
+    }
     return refused("user-stopped", "the user pressed Esc to stop computer use: stop and ask the user; only run resume when they say so", retrySafe: false)
   }
   if let h = control.holderConflict(session) {
@@ -1305,7 +1365,18 @@ func withMutation(_ req: [String: Any], session: String, target: pid_t?, kind: M
   }
   defer { mutationLane.unlock() }
   if let h = control.holderConflict(session) { return refused("busy", "another session (\(h)) is using the computer") }
-  if control.isHalted && !control.clearIdleHalt() { return refused("user-stopped", "the user pressed Esc to stop computer use", retrySafe: false) }
+  if control.isHalted && !control.clearIdleHalt() {
+    if control.currentHaltReason == "user-takeover" {
+      return ["ok": false, "outcome": "refused", "dispatched": "none", "retrySafe": false,
+              "reason": "user-takeover", "error": "user-takeover",
+              "message": "Physical mouse moved by user; yielded control. Call resume when user confirms."]
+    }
+    return refused("user-stopped", "the user pressed Esc to stop computer use", retrySafe: false)
+  }
+  let yieldEnabled = (req["yieldOnMouseMove"] as? Bool) ?? policy.yieldOnMouseMove
+  if kind == .pointer, let takeover = control.checkMouseTakeover(session: session, enabled: yieldEnabled) {
+    return takeover
+  }
   control.begin(session)
   let automation = session != "remote-screen"
   if automation {
@@ -1314,8 +1385,11 @@ func withMutation(_ req: [String: Any], session: String, target: pid_t?, kind: M
   }
   defer { if automation { humanInput.end(at: inputClock()) }; control.end() }
   guard waitForHumanIdle() else {
-    return refused(control.isHalted ? "user-stopped" : "user-active",
+    return refused(control.isHalted ? (control.currentHaltReason ?? "user-stopped") : "user-active",
                    "computer use paused from the control bar; nothing was sent", retrySafe: !control.isHalted)
+  }
+  if kind == .pointer, let takeover = control.checkMouseTakeover(session: session, enabled: yieldEnabled) {
+    return takeover
   }
   // The user may have switched windows during the pause. Re-check protection
   // and refuse stale foreground/coordinate targets before delivering input.
@@ -1355,6 +1429,9 @@ func elementClick(_ req: [String: Any], session: String) -> [String: Any] {
       return refused("stale", "\(why); run see again")
     case .ok(let e, let f):
       snap.consumed = true
+      let lbl = (el.desc ?? el.title ?? el.value ?? el.id)
+      maybeShowOverlay(req, x: Double(f.minX), y: Double(f.minY), w: Double(f.width), h: Double(f.height),
+                       defaultLabel: right ? "Right-click \(lbl)" : "Click \(lbl)")
       if strategy != "synth" && count == 1 {
         let action = right ? "AXShowMenu" : kAXPressAction
         if axActions(e).contains(action) {
@@ -1454,9 +1531,32 @@ func writePNG(_ image: CGImage, to path: String) -> Bool {
   return CGImageDestinationFinalize(dest)
 }
 
-/// Legacy tier (macOS 11+): the system screencapture tool. It runs as our
-/// child, so it is covered by OUR Screen Recording grant.
-func captureWithTool(_ path: String, rect: [Int]?) -> String? {
+/// Legacy tier (macOS 11+): the system screencapture tool (or CGDisplayCreateImage
+/// when a specific displayId is targeted). Runs in our process/child so it is
+/// covered by OUR Screen Recording grant.
+func captureWithTool(_ path: String, rect: [Int]?, displayId: CGDirectDisplayID? = nil) -> String? {
+  if let targetId = displayId {
+    let img: CGImage?
+    if let r = rect, r.count == 4 {
+      img = CGDisplayCreateImage(targetId, rect: CGRect(x: r[0], y: r[1], width: r[2], height: r[3]))
+    } else {
+      img = CGDisplayCreateImage(targetId)
+    }
+    if let img = img {
+      return writePNG(img, to: path) ? nil : "could not write \(path)"
+    }
+    // Fallback to screencapture -D <1-based display index> if CGDisplayCreateImage returned nil.
+    var activeIds = [CGDirectDisplayID](repeating: 0, count: 32)
+    var activeCount: UInt32 = 0
+    if CGGetActiveDisplayList(32, &activeIds, &activeCount) == .success,
+       let idx = activeIds[0..<Int(activeCount)].firstIndex(of: targetId) {
+      var args = ["-x", "-D", String(idx + 1)]
+      if let r = rect { args += ["-R", r.map(String.init).joined(separator: ",")] }
+      let (code, out) = runTool("/usr/sbin/screencapture", args + [path])
+      return code == 0 ? nil : "screencapture failed: \(out)"
+    }
+    return "display \(targetId) not found"
+  }
   var args = ["-x"]
   if let r = rect { args += ["-R", r.map(String.init).joined(separator: ",")] }
   let (code, out) = runTool("/usr/sbin/screencapture", args + [path])
@@ -1464,11 +1564,11 @@ func captureWithTool(_ path: String, rect: [Int]?) -> String? {
 }
 
 #if canImport(ScreenCaptureKit) && compiler(>=5.9)
-/// macOS 14+ tier: in-process ScreenCaptureKit screenshot of the main display
+/// macOS 14+ tier: in-process ScreenCaptureKit screenshot of the target/main display
 /// at native pixel resolution — no subprocess. Completion handlers rather than
 /// async/await, so no Swift concurrency runtime is needed on older systems.
 @available(macOS 14.0, *)
-func captureWithScreenCaptureKit(_ path: String, rect: [Int]?) -> String? {
+func captureWithScreenCaptureKit(_ path: String, rect: [Int]?, displayId: CGDirectDisplayID? = nil) -> String? {
   let sem = DispatchSemaphore(value: 0)
   var content: SCShareableContent?
   var failure: String?
@@ -1477,8 +1577,9 @@ func captureWithScreenCaptureKit(_ path: String, rect: [Int]?) -> String? {
   }
   if sem.wait(timeout: .now() + 5) == .timedOut { return "shareable content timed out" }
   guard let displays = content?.displays else { return failure ?? "no displays" }
-  guard let display = displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? displays.first else {
-    return "main display not found"
+  let targetId = displayId ?? CGMainDisplayID()
+  guard let display = displays.first(where: { $0.displayID == targetId }) ?? (displayId == nil ? displays.first : nil) else {
+    return displayId != nil ? "display \(targetId) not found" : "main display not found"
   }
   // Native pixels, same as screencapture (CGDisplayPixelsWide reports points on Retina).
   let mode = CGDisplayCopyDisplayMode(display.displayID)
@@ -1505,22 +1606,24 @@ func captureWithScreenCaptureKit(_ path: String, rect: [Int]?) -> String? {
 
 /// Tries the backends best-first (or only the one the caller forced) and
 /// reports which one produced the file.
-func capture(_ path: String, rect: [Int]?, forced: String?) -> [String: Any] {
+func capture(_ path: String, rect: [Int]?, forced: String?, displayId: CGDirectDisplayID? = nil) -> [String: Any] {
   var tried: [String] = []
   for backend in Platform.captureBackends where forced == nil || forced == backend {
     var err: String?
     switch backend {
     case "screencapturekit":
       #if canImport(ScreenCaptureKit) && compiler(>=5.9)
-      if #available(macOS 14.0, *) { err = captureWithScreenCaptureKit(path, rect: rect) }
+      if #available(macOS 14.0, *) { err = captureWithScreenCaptureKit(path, rect: rect, displayId: displayId) }
       #endif
     default:
-      err = captureWithTool(path, rect: rect)
+      err = captureWithTool(path, rect: rect, displayId: displayId)
     }
     if let e = err { tried.append("\(backend): \(e)"); continue }
+    let did = displayId ?? CGMainDisplayID()
     var r: [String: Any] = ["ok": true, "path": path, "backend": backend]
+    if let explicit = displayId { r["displayId"] = Int(explicit) }
     if rect == nil {
-      let bounds = CGDisplayBounds(CGMainDisplayID())
+      let bounds = CGDisplayBounds(did)
       if bounds.width > 0 && bounds.height > 0 {
         r["width"] = Int(bounds.width.rounded())
         r["height"] = Int(bounds.height.rounded())
@@ -1531,6 +1634,131 @@ func capture(_ path: String, rect: [Int]?, forced: String?) -> [String: Any] {
   }
   if tried.isEmpty { return ["ok": false, "error": "capture backend \(forced ?? "?") not available on macOS \(Platform.osString)"] }
   return ["ok": false, "error": tried.joined(separator: "; ")]
+}
+
+func handleBatch(_ req: [String: Any], session: String) -> [String: Any] {
+  let policy = loadDesktopPolicy()
+  if let blocked = checkDesktopPolicy(op: "batch", targetPid: focusedAppPid(), policy: policy) {
+    return blocked
+  }
+  guard let steps = req["steps"] as? [[String: Any]], !steps.isEmpty, steps.count <= 200 else {
+    return refused("bad-arguments", "steps must be a non-empty array (max 200)")
+  }
+  if control.isHalted && !control.clearIdleHalt() {
+    if control.currentHaltReason == "user-takeover" {
+      return ["ok": false, "outcome": "refused", "dispatched": "none", "retrySafe": false,
+              "reason": "user-takeover", "error": "user-takeover",
+              "message": "Physical mouse moved by user; yielded control. Call resume when user confirms."]
+    }
+    return refused("user-stopped", "the user pressed Esc to stop computer use", retrySafe: false)
+  }
+  if let h = control.holderConflict(session) {
+    return refused("busy", "another session (\(h)) is using the computer; wait or ask the user")
+  }
+  // Acquire/renew lease once for the batch session.
+  if session != "anonymous" && session != "remote-screen" {
+    if let h = control.hold(session, seconds: Control.leaseSeconds) {
+      return refused("busy", "another session (\(h)) is using the computer; wait or ask the user")
+    }
+  }
+
+  let stopOnError = (req["stopOnError"] as? Bool) ?? true
+  let yieldOnMouseMove = (req["yieldOnMouseMove"] as? Bool) ?? true
+  let batchOverlay = (req["overlay"] as? Bool) ?? false
+  let allowedStepOps: Set<String> = [
+    "move", "click", "click-el", "scroll", "drag", "type", "press",
+    "set", "type-secret", "set-secret", "wait", "overlay", "snap", "verify",
+  ]
+
+  var results: [[String: Any]] = []
+  var completed = 0
+  var stoppedReason: String?
+
+  for rawStep in steps {
+    if control.isHalted {
+      stoppedReason = control.currentHaltReason ?? "user-stopped"
+      break
+    }
+    if control.holderConflict(session) != nil {
+      stoppedReason = "busy"
+      break
+    }
+    if let takeover = control.checkMouseTakeover(session: session, enabled: yieldOnMouseMove) {
+      results.append(takeover)
+      stoppedReason = "user-takeover"
+      break
+    }
+    let rawOp = (rawStep["op"] as? String) ?? ""
+    if !allowedStepOps.contains(rawOp) {
+      let errRes = refused("bad-arguments", "unsupported batch step op: \(rawOp)")
+      results.append(errRes)
+      if stopOnError {
+        stoppedReason = "bad-arguments"
+        break
+      }
+      continue
+    }
+
+    if rawOp == "wait" {
+      let ms = max(0, min(30_000, Int(num(rawStep["ms"]) ?? 100)))
+      let endTime = Date().addingTimeInterval(Double(ms) / 1000.0)
+      var abortedReason: String?
+      while Date() < endTime {
+        if control.isHalted {
+          abortedReason = control.currentHaltReason ?? "user-stopped"
+          break
+        }
+        if let takeover = control.checkMouseTakeover(session: session, enabled: yieldOnMouseMove) {
+          results.append(takeover)
+          abortedReason = "user-takeover"
+          break
+        }
+        usleep(25_000)
+      }
+      if let reason = abortedReason {
+        stoppedReason = reason
+        break
+      }
+      results.append(["ok": true, "op": "wait", "ms": ms])
+      completed += 1
+      continue
+    }
+
+    var stepReq = rawStep
+    if rawOp == "click-el" {
+      stepReq["op"] = "click"
+    }
+    stepReq["session"] = session
+    if stepReq["allowSystem"] == nil, let v = req["allowSystem"] { stepReq["allowSystem"] = v }
+    if stepReq["allowTerminal"] == nil, let v = req["allowTerminal"] { stepReq["allowTerminal"] = v }
+    if stepReq["overlay"] == nil && batchOverlay { stepReq["overlay"] = true }
+    if stepReq["yieldOnMouseMove"] == nil { stepReq["yieldOnMouseMove"] = yieldOnMouseMove }
+
+    let res = handle(stepReq)
+    results.append(res)
+    if (res["ok"] as? Bool) == true {
+      completed += 1
+    } else if stopOnError {
+      stoppedReason = (res["reason"] as? String) ?? (res["error"] as? String) ?? "step-failed"
+      break
+    }
+  }
+
+  let allOk = stoppedReason == nil && completed == steps.count
+  var reply: [String: Any] = [
+    "ok": allOk,
+    "completed": completed,
+    "total": steps.count,
+    "results": results,
+  ]
+  if let reason = stoppedReason {
+    reply["stoppedReason"] = reason
+    if reason == "user-takeover" {
+      reply["error"] = "user-takeover"
+      reply["message"] = "Physical mouse moved by user; yielded control. Call resume when user confirms."
+    }
+  }
+  return reply
 }
 
 func handle(_ req: [String: Any]) -> [String: Any] {
@@ -1545,6 +1773,14 @@ func handle(_ req: [String: Any]) -> [String: Any] {
             "screenRecording": CGPreflightScreenCaptureAccess(),
             "postEvents": CGPreflightPostEventAccess(),
             "platform": Platform.snapshot,
+            "features": [
+              "virtualDisplay": MCVirtualDisplaySupported() != 0,
+              "overlay": true,
+              "batch": true,
+              "verify": true,
+              "zeroContextSecrets": true,
+              "mouseTakeoverYield": true,
+            ],
             "escMonitor": escMonitorInstalled,
             "listenAccess": CGPreflightListenEventAccess(),
             "escTaps": Dictionary(uniqueKeysWithValues: escTaps.map { ($0.name, $0.snapshot) }),
@@ -1607,7 +1843,9 @@ func handle(_ req: [String: Any]) -> [String: Any] {
       withTransientMods(httpMods(req)) { flags in
         if op == "move" {
           post(CGEvent(mouseEventSource: automationEventSource, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left), flags: flags)
+          control.recordInjectedCursor(p)
         } else if op == "click" {
+          maybeShowOverlay(req, x: x, y: y, defaultLabel: button == "right" ? "Right-click" : "Click")
           click(p, right: button == "right", middle: button == "middle", count: Int(num(req["count"]) ?? 1), flags: flags)
         } else {
           post(CGEvent(mouseEventSource: automationEventSource, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left), flags: flags)
@@ -1615,6 +1853,7 @@ func handle(_ req: [String: Any]) -> [String: Any] {
           let amountX = Int32(max(-50, min(50, (num(req["amountX"]) ?? 0).rounded())))
           post(CGEvent(scrollWheelEvent2Source: automationEventSource, units: .line,
                        wheelCount: amountX != 0 ? 2 : 1, wheel1: amount, wheel2: amountX, wheel3: 0), flags: flags)
+          control.recordInjectedCursor(p)
         }
         return dispatched("hid_events")
       }
@@ -1718,7 +1957,7 @@ func handle(_ req: [String: Any]) -> [String: Any] {
                    : ["ok": false, "error": "could not write the system clipboard"]
   case "snap":
     // The only caller input is the output file (absolute, .png, no "..") and
-    // optionally which backend to use (see Platform tiers).
+    // optionally which backend / displayId to use (see Platform tiers).
     guard let path = req["path"] as? String, path.hasPrefix("/"), path.hasSuffix(".png"),
           !path.contains("/../") else { return ["ok": false, "error": "path must be an absolute .png path"] }
     if !CGPreflightScreenCaptureAccess() {
@@ -1727,7 +1966,24 @@ func handle(_ req: [String: Any]) -> [String: Any] {
     }
     var rect: [Int]?
     if let r = req["rect"] as? [NSNumber], r.count == 4 { rect = r.map { $0.intValue } }
-    return capture(path, rect: rect, forced: req["backend"] as? String)
+    let displayId = num(req["displayId"]).flatMap { $0 > 0 ? CGDirectDisplayID($0) : nil }
+    return capture(path, rect: rect, forced: req["backend"] as? String, displayId: displayId)
+  case "batch":
+    return handleBatch(req, session: session)
+  case "overlay":
+    return handleOverlay(req)
+  case "type-secret":
+    return handleTypeSecret(req, session: session)
+  case "set-secret":
+    return handleSetSecret(req, session: session)
+  case "verify":
+    return handleVerify(req)
+  case "virtual-display-create":
+    return handleVirtualDisplayCreate(req)
+  case "virtual-display-list":
+    return handleVirtualDisplayList()
+  case "virtual-display-destroy":
+    return handleVirtualDisplayDestroy(req)
   case "unlock":
     return unlockScreen(req)
   case "probe-unlock":
@@ -2873,6 +3129,89 @@ func client(_ args: [String]) -> Never {
     req["path"] = path
     if rest.count >= 5 { req["rect"] = rest[1...4].compactMap { Int($0) } }
     if let b = ProcessInfo.processInfo.environment["MULTICC_AGENT_CAPTURE"], !b.isEmpty { req["backend"] = b }
+  case "batch":
+    let rawJson: String
+    if rest.first == "--file", rest.count >= 2 {
+      guard let data = try? Data(contentsOf: URL(fileURLWithPath: rest[1])),
+            let text = String(data: data, encoding: .utf8) else {
+        usage("batch --file /path/to/steps.json")
+      }
+      rawJson = text
+    } else if let first = rest.first, first != "-" {
+      rawJson = first
+    } else {
+      let data = FileHandle.standardInput.readDataToEndOfFile()
+      rawJson = String(data: data, encoding: .utf8) ?? ""
+    }
+    guard let parsed = try? JSONSerialization.jsonObject(with: Data(rawJson.utf8)) else {
+      usage("batch '{\"steps\":[...]}' | batch --file steps.json")
+    }
+    if var obj = parsed as? [String: Any] {
+      obj["op"] = "batch"
+      req = obj
+    } else if let arr = parsed as? [[String: Any]] {
+      req = ["op": "batch", "steps": arr]
+    } else {
+      usage("batch expects a JSON object with steps or a JSON array of steps")
+    }
+  case "overlay":
+    guard rest.count >= 2, let x = Double(rest[0]), let y = Double(rest[1]) else {
+      usage("overlay X Y [W H] [LABEL] [DURATION_MS]")
+    }
+    req = ["op": "overlay", "x": x, "y": y]
+    var tail = Array(rest.dropFirst(2))
+    if tail.count >= 2, let w = Double(tail[0]), let h = Double(tail[1]) {
+      req["w"] = w
+      req["h"] = h
+      tail = Array(tail.dropFirst(2))
+    }
+    if let last = tail.last, tail.count >= 2, let dur = Int(last) {
+      req["durationMs"] = dur
+      tail.removeLast()
+      req["label"] = tail.joined(separator: " ")
+    } else if tail.count == 1 {
+      if let dur = Int(tail[0]) { req["durationMs"] = dur }
+      else { req["label"] = tail[0] }
+    } else if tail.count > 1 {
+      req["label"] = tail.joined(separator: " ")
+    }
+  case "type-secret":
+    guard let secretName = rest.first else { usage("type-secret SECRET_NAME") }
+    req = ["op": "type-secret", "secretName": secretName]
+  case "set-secret":
+    guard rest.count >= 2 else { usage("set-secret ELEM_ID SECRET_NAME [SNAPSHOT]") }
+    req = ["op": "set-secret", "on": rest[0], "secretName": rest[1], "snapshot": rest.count > 2 ? rest[2] : "latest"]
+  case "verify":
+    req = ["op": "verify"]
+    var i = 0
+    while i < rest.count {
+      let flag = rest[i]
+      guard i + 1 < rest.count else { usage("verify [--front-app APP] [--title TEXT] [--element QUERY] [--file PATH]") }
+      let val = rest[i + 1]
+      switch flag {
+      case "--front-app": req["frontApp"] = val
+      case "--title": req["windowTitleContains"] = val
+      case "--element": req["elementQuery"] = val
+      case "--file": req["fileExists"] = val
+      default: usage("verify [--front-app APP] [--title TEXT] [--element QUERY] [--file PATH]")
+      }
+      i += 2
+    }
+  case "virtual-display-create":
+    req = ["op": "virtual-display-create"]
+    if rest.count >= 2, let w = Int(rest[0]), let h = Int(rest[1]) {
+      req["width"] = w
+      req["height"] = h
+      if rest.count >= 3 { req["name"] = rest[2] }
+      if rest.count >= 4, let ppi = Int(rest[3]) { req["ppi"] = ppi }
+    } else if rest.count == 1 {
+      req["name"] = rest[0]
+    }
+  case "virtual-display-list":
+    req = ["op": "virtual-display-list"]
+  case "virtual-display-destroy":
+    req = ["op": "virtual-display-destroy"]
+    if let first = rest.first, let did = Int(first) { req["displayId"] = did }
   default: break
   }
   if req["session"] == nil, let s = ProcessInfo.processInfo.environment["MULTICC_SESSION_ID"], !s.isEmpty {
@@ -2913,6 +3252,11 @@ if argv.isEmpty || argv.first == "help" {
          unlock                              auto-unlock the locked screen from the keychain password
          probe-unlock [SECONDS] [--allow-ui]  check keychain access; prompts require --allow-ui
          move|click|rclick|dclick X Y | scroll X Y N | type TEXT | snap /abs.png [x y w h] | call JSON
+         batch JSON | --file PATH            execute a sequence of steps with lease & takeover checks
+         overlay X Y [W H] [LABEL] [MS]      show non-activating click-through intent overlay
+         type-secret NAME | set-secret ID NAME  inject secret from MultiCC vault without echoing
+         verify [--front-app APP] [--title T] [--element Q] [--file P]  verify desktop finish state
+         virtual-display-create [W H NAME] | virtual-display-list | virtual-display-destroy [ID]
   """)
   exit(0)
 }

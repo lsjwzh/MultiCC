@@ -95,7 +95,7 @@ end run
 /// 在等待建连期间周期性尝试自动点「允许」。返回的 handle 由调用方 abort。
 /// 非 macOS 或 pipe:// 上游返回 None（调用方已经按这两个条件过滤，这里兜底）。
 pub fn spawn(url: String) -> Option<tokio::task::JoinHandle<()>> {
-    if url.starts_with("pipe://") {
+    if url.starts_with("pipe://") || url.starts_with("extension://") {
         return None;
     }
     #[cfg(not(target_os = "macos"))]
@@ -202,6 +202,7 @@ mod tests {
     #[test]
     fn pipe_upstreams_never_spawn() {
         assert!(spawn("pipe:///tmp/x.sock".to_string()).is_none());
+        assert!(spawn("extension://bridge".to_string()).is_none());
     }
 
     #[cfg(not(target_os = "macos"))]

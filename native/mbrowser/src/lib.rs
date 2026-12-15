@@ -11,12 +11,17 @@ pub mod isolation;
 pub mod keys;
 pub mod lifecycle;
 pub mod main_chrome;
+pub mod markdown;
 pub mod page_session;
 pub mod paths;
+pub mod policy;
+pub mod recipe;
 pub mod registry;
+pub mod secrets;
 pub mod seed;
 pub mod snapshot;
 pub mod version;
+pub mod webmcp;
 
 #[cfg(test)]
 mod tests;

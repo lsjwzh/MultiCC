@@ -2,10 +2,14 @@ use crate::daemon::Daemon;
 use crate::error::{MbError, MbResult};
 use crate::keys;
 use crate::page_session::{PageSession, RefRegistry};
-use crate::snapshot::{self, SnapshotOptions};
+use crate::policy::{self, Policy};
+use crate::recipe::{self, SemanticAnchor};
+use crate::secrets;
+use crate::snapshot::{self, RefEntry, SnapshotOptions};
+use crate::webmcp;
 use base64::Engine;
 use regex::Regex;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -32,6 +36,11 @@ pub const PAGE_COMMANDS: &[&str] = &[
     "tab",
     "close",
     "dialog",
+    "batch",
+    "tools",
+    "call-tool",
+    "fill-secret",
+    "assert",
 ];
 
 pub fn normalize_url(input: &str) -> MbResult<String> {
@@ -372,6 +381,44 @@ pub async fn dispatch(
     command: &str,
     args: &Value,
 ) -> MbResult<Value> {
+    let pol = Policy::load()?;
+    match command {
+        "tabs" | "tab" | "close" => {
+            pol.check_command(command)?;
+            dispatch_tab_command(daemon, owner, command, args).await
+        }
+        "batch" => {
+            pol.check_command("batch")?;
+            let session = session.ok_or_else(|| {
+                MbError::new("no_tab", "command batch requires an active tab")
+            })?;
+            run_batch(daemon, session, owner, args, &pol).await
+        }
+        "recipe-run" => {
+            pol.check_command("recipe")?;
+            let session = session.ok_or_else(|| {
+                MbError::new("no_tab", "command recipe run requires an active tab")
+            })?;
+            run_recipe(daemon, session, owner, args, &pol).await
+        }
+        _ => {
+            let session = session.ok_or_else(|| {
+                MbError::new(
+                    "no_tab",
+                    format!("command {command} requires an active tab"),
+                )
+            })?;
+            dispatch_single_step(daemon, session, owner, command, args, &pol).await
+        }
+    }
+}
+
+async fn dispatch_tab_command(
+    daemon: &Arc<Daemon>,
+    owner: &str,
+    command: &str,
+    args: &Value,
+) -> MbResult<Value> {
     match command {
         "tabs" => {
             let list = daemon.list_tabs(owner);
@@ -416,16 +463,66 @@ pub async fn dispatch(
                 .filter(|s| !s.is_empty());
             daemon.close_tab(owner, target).await
         }
-        _ => {
-            let session = session.ok_or_else(|| {
-                MbError::new(
-                    "no_tab",
-                    format!("command {command} requires an active tab"),
-                )
-            })?;
-            dispatch_page(daemon, session, owner, command, args).await
-        }
+        _ => Err(MbError::usage(format!("unknown tab command: {command}"))),
     }
+}
+
+async fn enforce_step_policy(
+    daemon: &Arc<Daemon>,
+    session: &Arc<PageSession>,
+    command: &str,
+    args: &Value,
+    pol: &Policy,
+) -> MbResult<()> {
+    pol.check_command(command)?;
+    if command == "assert"
+        && args
+            .get("js")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        pol.check_command("eval")?;
+    }
+    if pol.is_unrestricted() {
+        return Ok(());
+    }
+    if command == "open" {
+        if let Some(raw_url) = args.get("url").and_then(Value::as_str) {
+            let url = normalize_url(raw_url)?;
+            pol.check_navigation_url(&url, "open")?;
+        }
+        return Ok(());
+    }
+    let (_, current_url) = page_info_synced(daemon, session).await;
+    if command == "fill-secret" {
+        return pol.check_secret_fill(&current_url);
+    }
+    if command == "call-tool" {
+        let tool_name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let read_only = if !tool_name.is_empty() {
+            webmcp::is_tool_read_only(session, tool_name).await
+        } else {
+            false
+        };
+        return pol.check_page_action("call-tool", &current_url, !read_only);
+    }
+    pol.check_page_action(command, &current_url, policy::is_mutating_command(command))
+}
+
+async fn dispatch_single_step(
+    daemon: &Arc<Daemon>,
+    session: &Arc<PageSession>,
+    owner: &str,
+    command: &str,
+    args: &Value,
+    pol: &Policy,
+) -> MbResult<Value> {
+    enforce_step_policy(daemon, session, command, args, pol).await?;
+    dispatch_page(daemon, session, owner, command, args).await
 }
 
 async fn dispatch_page(
@@ -1438,8 +1535,778 @@ async fn dispatch_page(
                 "defaultPrompt": info.default_prompt,
             }))
         }
+        "fill-secret" => {
+            let ref_id = args
+                .get("ref")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| MbError::usage("fill-secret needs REF and SECRET_NAME"))?;
+            let secret_name = args
+                .get("secret")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| MbError::usage("fill-secret needs REF and SECRET_NAME"))?;
+            let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
+
+            // Load secret directly from local vault (policy was already checked above)
+            let secret = secrets::load_secret(secret_name)?;
+            let char_len = secret.char_len();
+
+            let entry = session.resolve_ref(ref_id).await?;
+            focus_and_optionally_clear(session, entry.backend_dom_node_id, clear).await?;
+
+            if !secret.as_str().is_empty() {
+                session
+                    .send("Input.insertText", json!({ "text": secret.as_str() }), 15_000)
+                    .await
+                    .map_err(|e| {
+                        // Never echo secret value in any error path
+                        MbError::new(e.code, "failed to inject secret text into element")
+                    })?;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            Ok(json!({
+                "ok": true,
+                "ref": ref_id,
+                "secret": secret_name,
+                "filled": true,
+                "length": char_len,
+            }))
+        }
+        "tools" => {
+            let (_, url) = page_info_synced(daemon, session).await;
+            webmcp::discover_tools(session, &url).await
+        }
+        "call-tool" => {
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| MbError::usage("call-tool needs a tool NAME"))?;
+            let input = match args.get("input") {
+                None | Some(Value::Null) => json!({}),
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        json!({})
+                    } else {
+                        serde_json::from_str::<Value>(trimmed).map_err(|e| {
+                            MbError::usage(format!("call-tool --input is not valid JSON: {e}"))
+                        })?
+                    }
+                }
+                Some(other) => other.clone(),
+            };
+            webmcp::invoke_tool(session, name, &input).await
+        }
+        "assert" => run_assert(daemon, session, args).await,
         _ => Err(MbError::usage(format!("unknown page command: {command}"))),
     }
+}
+
+async fn focus_and_optionally_clear(
+    session: &PageSession,
+    backend_dom_node_id: i64,
+    clear: bool,
+) -> MbResult<()> {
+    if session
+        .send(
+            "DOM.focus",
+            json!({ "backendNodeId": backend_dom_node_id }),
+            8000,
+        )
+        .await
+        .is_err()
+    {
+        let _ = call_on_node(
+            session,
+            backend_dom_node_id,
+            "function(){ this.focus(); }",
+            vec![],
+            true,
+        )
+        .await;
+    }
+
+    if clear {
+        let is_ce = call_on_node(
+            session,
+            backend_dom_node_id,
+            "function(){ return Boolean(this.isContentEditable); }",
+            vec![],
+            false,
+        )
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+        if is_ce {
+            let _ = call_on_node(
+                session,
+                backend_dom_node_id,
+                "function(){ const r = document.createRange(); r.selectNodeContents(this); const s = window.getSelection(); s.removeAllRanges(); s.addRange(r); }",
+                vec![],
+                true,
+            )
+            .await;
+            let _ = press_chord(session, "Backspace").await;
+        } else {
+            let _ = call_on_node(
+                session,
+                backend_dom_node_id,
+                "function(){ const proto = this.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const d = Object.getOwnPropertyDescriptor(proto, 'value'); if (d && d.set) d.set.call(this, ''); else this.value = ''; this.dispatchEvent(new Event('input', { bubbles: true })); this.dispatchEvent(new Event('change', { bubbles: true })); }",
+                vec![],
+                true,
+            )
+            .await;
+        }
+    }
+    Ok(())
+}
+
+pub fn is_js_truthy(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
+async fn run_assert(
+    daemon: &Arc<Daemon>,
+    session: &Arc<PageSession>,
+    args: &Value,
+) -> MbResult<Value> {
+    let url_contains = args
+        .get("urlContains")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let url_regex = args
+        .get("urlRegex")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let title_contains = args
+        .get("titleContains")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let text_contains = args
+        .get("textContains")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let text_absent = args
+        .get("textAbsent")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let role = args
+        .get("role")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let name = args
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let js_expr = args
+        .get("js")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if url_contains.is_none()
+        && url_regex.is_none()
+        && title_contains.is_none()
+        && text_contains.is_none()
+        && text_absent.is_none()
+        && role.is_none()
+        && name.is_none()
+        && js_expr.is_none()
+    {
+        return Err(MbError::usage(
+            "assert requires at least one condition (--url-contains, --url-regex, --title-contains, --text-contains, --text-absent, --role/--name, --js)",
+        ));
+    }
+
+    let compiled_re = match url_regex {
+        Some(pat) => Some(
+            Regex::new(pat)
+                .map_err(|e| MbError::usage(format!("invalid --url-regex `{pat}`: {e}")))?,
+        ),
+        None => None,
+    };
+
+    let (title, url) = page_info_synced(daemon, session).await;
+    let mut checks: Vec<Value> = Vec::new();
+
+    if let Some(expected) = url_contains {
+        let passed = url.contains(expected);
+        checks.push(json!({
+            "kind": "urlContains",
+            "expected": expected,
+            "actual": url,
+            "passed": passed,
+        }));
+    }
+
+    if let (Some(pat), Some(re)) = (url_regex, compiled_re.as_ref()) {
+        let passed = re.is_match(&url);
+        checks.push(json!({
+            "kind": "urlRegex",
+            "expected": pat,
+            "actual": url,
+            "passed": passed,
+        }));
+    }
+
+    if let Some(expected) = title_contains {
+        let passed = title.contains(expected);
+        checks.push(json!({
+            "kind": "titleContains",
+            "expected": expected,
+            "actual": title,
+            "passed": passed,
+        }));
+    }
+
+    if text_contains.is_some() || text_absent.is_some() {
+        let res = session
+            .send(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "document.body ? document.body.innerText : \"\"",
+                    "returnByValue": true
+                }),
+                15_000,
+            )
+            .await?;
+        let body_text = res
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if let Some(expected) = text_contains {
+            let passed = body_text.contains(expected);
+            checks.push(json!({
+                "kind": "textContains",
+                "expected": expected,
+                "passed": passed,
+            }));
+        }
+        if let Some(expected) = text_absent {
+            let passed = !body_text.contains(expected);
+            checks.push(json!({
+                "kind": "textAbsent",
+                "expected": expected,
+                "passed": passed,
+            }));
+        }
+    }
+
+    if role.is_some() || name.is_some() {
+        let (main_nodes, frames) = session.collect_frames().await?;
+        let anchor = SemanticAnchor {
+            role: role.map(str::to_string),
+            name: name.map(str::to_string),
+            exact: false,
+            nth: 0,
+        };
+        let matched = recipe::match_anchor_across_frames(&main_nodes, &frames, &anchor);
+        let actual = matched
+            .as_ref()
+            .map(|m| json!({ "role": m.role, "name": m.name }))
+            .unwrap_or(Value::Null);
+        checks.push(json!({
+            "kind": "axNode",
+            "expected": { "role": role, "name": name },
+            "actual": actual,
+            "passed": matched.is_some(),
+        }));
+    }
+
+    if let Some(expr) = js_expr {
+        let res = session
+            .send(
+                "Runtime.evaluate",
+                json!({
+                    "expression": expr,
+                    "returnByValue": true,
+                    "awaitPromise": true,
+                    "userGesture": false
+                }),
+                15_000,
+            )
+            .await?;
+        if let Some(ex) = res.get("exceptionDetails") {
+            let msg = ex
+                .get("exception")
+                .and_then(|e| e.get("description"))
+                .or_else(|| ex.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("JS exception");
+            checks.push(json!({
+                "kind": "js",
+                "expected": expr,
+                "actual": format!("exception: {msg}"),
+                "passed": false,
+            }));
+        } else {
+            let val = res
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let passed = is_js_truthy(&val);
+            checks.push(json!({
+                "kind": "js",
+                "expected": expr,
+                "actual": val,
+                "passed": passed,
+            }));
+        }
+    }
+
+    let all_passed = checks
+        .iter()
+        .all(|c| c.get("passed") == Some(&Value::Bool(true)));
+
+    Ok(json!({
+        "ok": true,
+        "passed": all_passed,
+        "url": url,
+        "title": title,
+        "checks": checks,
+    }))
+}
+
+async fn run_batch(
+    daemon: &Arc<Daemon>,
+    session: &Arc<PageSession>,
+    owner: &str,
+    args: &Value,
+    pol: &Policy,
+) -> MbResult<Value> {
+    let steps = args
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| MbError::usage("batch requires a JSON array of `steps`"))?;
+    let continue_on_error = args
+        .get("continueOnError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let delay_ms = num_arg(args, "delayMs")
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .map(|n| n as u64)
+        .unwrap_or(0);
+
+    let total = steps.len();
+    let mut completed = 0usize;
+    let mut stopped_early = false;
+    let mut results: Vec<Value> = Vec::with_capacity(total);
+    let mut active_session = Arc::clone(session);
+
+    for (idx, raw_step) in steps.iter().enumerate() {
+        let norm = match recipe::normalize_step(raw_step) {
+            Ok(n) => n,
+            Err(e) => {
+                let cmd_name = raw_step
+                    .get("cmd")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                results.push(json!({
+                    "index": idx,
+                    "cmd": cmd_name,
+                    "ok": false,
+                    "error": { "code": e.code, "message": e.message },
+                }));
+                if !continue_on_error {
+                    stopped_early = idx + 1 < total;
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let step_res = if matches!(norm.cmd.as_str(), "tabs" | "tab" | "close") {
+            match pol.check_command(&norm.cmd) {
+                Ok(()) => {
+                    let r = dispatch_tab_command(daemon, owner, &norm.cmd, &norm.args).await;
+                    if r.is_ok() && norm.cmd == "tab" {
+                        if let Some(tid) = daemon.current_tab(owner) {
+                            if let Ok(new_sess) = daemon.get_or_create_page_session(&tid) {
+                                active_session = new_sess;
+                            }
+                        }
+                    }
+                    r
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            dispatch_single_step(daemon, &active_session, owner, &norm.cmd, &norm.args, pol).await
+        };
+
+        match step_res {
+            Ok(val) => {
+                if norm.cmd == "assert" && val.get("passed") == Some(&Value::Bool(false)) {
+                    results.push(json!({
+                        "index": idx,
+                        "cmd": norm.cmd,
+                        "ok": false,
+                        "result": val,
+                        "error": {
+                            "code": "assertion_failed",
+                            "message": "assert check failed",
+                        },
+                    }));
+                    if !continue_on_error {
+                        stopped_early = idx + 1 < total;
+                        break;
+                    }
+                } else {
+                    completed += 1;
+                    results.push(json!({
+                        "index": idx,
+                        "cmd": norm.cmd,
+                        "ok": true,
+                        "result": val,
+                    }));
+                }
+            }
+            Err(e) => {
+                results.push(json!({
+                    "index": idx,
+                    "cmd": norm.cmd,
+                    "ok": false,
+                    "error": { "code": e.code, "message": e.message },
+                }));
+                if !continue_on_error {
+                    stopped_early = idx + 1 < total;
+                    break;
+                }
+            }
+        }
+
+        if delay_ms > 0 && idx + 1 < total {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+    }
+
+    let all_ok = completed == total;
+    Ok(json!({
+        "ok": all_ok,
+        "completed": completed,
+        "total": total,
+        "stoppedEarly": stopped_early,
+        "results": results,
+    }))
+}
+
+async fn run_recipe(
+    daemon: &Arc<Daemon>,
+    session: &Arc<PageSession>,
+    owner: &str,
+    args: &Value,
+    pol: &Policy,
+) -> MbResult<Value> {
+    let recipe_name = args
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("recipe")
+        .to_string();
+    let steps = args
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| MbError::usage("recipe-run requires a JSON array of `steps`"))?;
+    let continue_on_error = args
+        .get("continueOnError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let delay_ms = num_arg(args, "delayMs")
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .map(|n| n as u64)
+        .unwrap_or(0);
+
+    let total = steps.len();
+    let mut completed = 0usize;
+    let mut stopped_early = false;
+    let mut needs_reexplore = false;
+    let mut failed_step: Option<usize> = None;
+    let mut first_error: Option<Value> = None;
+    let mut results: Vec<Value> = Vec::with_capacity(total);
+    let mut active_session = Arc::clone(session);
+
+    for (idx, raw_step) in steps.iter().enumerate() {
+        let mut norm = match recipe::normalize_step(raw_step) {
+            Ok(n) => n,
+            Err(e) => {
+                let err_obj = json!({ "code": e.code, "message": e.message });
+                if first_error.is_none() {
+                    first_error = Some(err_obj.clone());
+                    failed_step = Some(idx);
+                }
+                results.push(json!({
+                    "index": idx,
+                    "cmd": raw_step.get("cmd").and_then(Value::as_str).unwrap_or(""),
+                    "ok": false,
+                    "resolution": "direct",
+                    "error": err_obj,
+                }));
+                if !continue_on_error {
+                    stopped_early = idx + 1 < total;
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let mut resolution = "direct";
+        let mut resolved_ref: Option<String> = None;
+
+        // Self-healing semantic element resolution
+        if recipe::step_uses_element_ref(&norm.cmd) {
+            let saved_ref = norm
+                .args
+                .get("ref")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            if let Some(ref rid) = saved_ref {
+                match active_session.resolve_ref_cached_only(rid).await {
+                    Ok(_) => {
+                        resolution = "cacheHit";
+                    }
+                    Err(stale_err) => {
+                        if let Some(ref anchor) = norm.anchor {
+                            match heal_step_anchor(&active_session, anchor).await {
+                                Ok(healed_ref) => {
+                                    if let Some(obj) = norm.args.as_object_mut() {
+                                        obj.insert("ref".into(), json!(healed_ref));
+                                    }
+                                    resolved_ref = Some(healed_ref);
+                                    resolution = "healed";
+                                }
+                                Err(heal_err) => {
+                                    needs_reexplore = true;
+                                    let err_obj = json!({
+                                        "code": heal_err.code,
+                                        "message": heal_err.message,
+                                        "anchor": anchor,
+                                    });
+                                    if first_error.is_none() {
+                                        first_error = Some(err_obj.clone());
+                                        failed_step = Some(idx);
+                                    }
+                                    results.push(json!({
+                                        "index": idx,
+                                        "cmd": norm.cmd,
+                                        "ok": false,
+                                        "resolution": "failed",
+                                        "needsReexplore": true,
+                                        "error": err_obj,
+                                    }));
+                                    if !continue_on_error {
+                                        stopped_early = idx + 1 < total;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else {
+                            // No anchor; try standard ref re-resolution
+                            match active_session.resolve_ref(rid).await {
+                                Ok(_) => {
+                                    resolution = "healed";
+                                }
+                                Err(_) => {
+                                    needs_reexplore = true;
+                                    let err_obj = json!({
+                                        "code": stale_err.code,
+                                        "message": stale_err.message,
+                                    });
+                                    if first_error.is_none() {
+                                        first_error = Some(err_obj.clone());
+                                        failed_step = Some(idx);
+                                    }
+                                    results.push(json!({
+                                        "index": idx,
+                                        "cmd": norm.cmd,
+                                        "ok": false,
+                                        "resolution": "failed",
+                                        "needsReexplore": true,
+                                        "error": err_obj,
+                                    }));
+                                    if !continue_on_error {
+                                        stopped_early = idx + 1 < total;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Some(ref anchor) = norm.anchor {
+                match heal_step_anchor(&active_session, anchor).await {
+                    Ok(healed_ref) => {
+                        if let Some(obj) = norm.args.as_object_mut() {
+                            obj.insert("ref".into(), json!(healed_ref));
+                        }
+                        resolved_ref = Some(healed_ref);
+                        resolution = "healed";
+                    }
+                    Err(heal_err) => {
+                        needs_reexplore = true;
+                        let err_obj = json!({
+                            "code": heal_err.code,
+                            "message": heal_err.message,
+                            "anchor": anchor,
+                        });
+                        if first_error.is_none() {
+                            first_error = Some(err_obj.clone());
+                            failed_step = Some(idx);
+                        }
+                        results.push(json!({
+                            "index": idx,
+                            "cmd": norm.cmd,
+                            "ok": false,
+                            "resolution": "failed",
+                            "needsReexplore": true,
+                            "error": err_obj,
+                        }));
+                        if !continue_on_error {
+                            stopped_early = idx + 1 < total;
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let step_res = if matches!(norm.cmd.as_str(), "tabs" | "tab" | "close") {
+            match pol.check_command(&norm.cmd) {
+                Ok(()) => {
+                    let r = dispatch_tab_command(daemon, owner, &norm.cmd, &norm.args).await;
+                    if r.is_ok() && norm.cmd == "tab" {
+                        if let Some(tid) = daemon.current_tab(owner) {
+                            if let Ok(new_sess) = daemon.get_or_create_page_session(&tid) {
+                                active_session = new_sess;
+                            }
+                        }
+                    }
+                    r
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            dispatch_single_step(daemon, &active_session, owner, &norm.cmd, &norm.args, pol).await
+        };
+
+        match step_res {
+            Ok(val) => {
+                if norm.cmd == "assert" && val.get("passed") == Some(&Value::Bool(false)) {
+                    let err_obj = json!({
+                        "code": "assertion_failed",
+                        "message": "assert check failed",
+                    });
+                    if first_error.is_none() {
+                        first_error = Some(err_obj.clone());
+                        failed_step = Some(idx);
+                    }
+                    results.push(json!({
+                        "index": idx,
+                        "cmd": norm.cmd,
+                        "ok": false,
+                        "resolution": resolution,
+                        "result": val,
+                        "error": err_obj,
+                    }));
+                    if !continue_on_error {
+                        stopped_early = idx + 1 < total;
+                        break;
+                    }
+                } else {
+                    completed += 1;
+                    let mut entry = Map::new();
+                    entry.insert("index".into(), json!(idx));
+                    entry.insert("cmd".into(), json!(norm.cmd));
+                    entry.insert("ok".into(), json!(true));
+                    entry.insert("resolution".into(), json!(resolution));
+                    if let Some(rr) = resolved_ref {
+                        entry.insert("resolvedRef".into(), json!(rr));
+                    }
+                    entry.insert("result".into(), val);
+                    results.push(Value::Object(entry));
+                }
+            }
+            Err(e) => {
+                if e.code == "stale_ref" || e.code == "not_visible" {
+                    needs_reexplore = true;
+                }
+                let err_obj = json!({ "code": e.code, "message": e.message });
+                if first_error.is_none() {
+                    first_error = Some(err_obj.clone());
+                    failed_step = Some(idx);
+                }
+                results.push(json!({
+                    "index": idx,
+                    "cmd": norm.cmd,
+                    "ok": false,
+                    "resolution": resolution,
+                    "error": err_obj,
+                }));
+                if !continue_on_error {
+                    stopped_early = idx + 1 < total;
+                    break;
+                }
+            }
+        }
+
+        if delay_ms > 0 && idx + 1 < total {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+    }
+
+    let all_ok = completed == total;
+    let mut out = Map::new();
+    out.insert("ok".into(), json!(all_ok));
+    out.insert("recipe".into(), json!(recipe_name));
+    out.insert("completed".into(), json!(completed));
+    out.insert("total".into(), json!(total));
+    out.insert("stoppedEarly".into(), json!(stopped_early));
+    out.insert("needsReexplore".into(), json!(needs_reexplore));
+    if let Some(fs_idx) = failed_step {
+        out.insert("failedStep".into(), json!(fs_idx));
+    }
+    if let Some(err_obj) = first_error {
+        out.insert("error".into(), err_obj);
+    }
+    out.insert("results".into(), Value::Array(results));
+    Ok(Value::Object(out))
+}
+
+async fn heal_step_anchor(session: &PageSession, anchor: &SemanticAnchor) -> MbResult<String> {
+    let (main_nodes, frames) = session.collect_frames().await?;
+    let Some(matched) = recipe::match_anchor_across_frames(&main_nodes, &frames, anchor) else {
+        return Err(MbError::new(
+            "anchor_not_found",
+            format!(
+                "no element matched semantic anchor (role={:?}, name={:?})",
+                anchor.role, anchor.name
+            ),
+        ));
+    };
+    let ref_id = session.register_temp_ref(RefEntry {
+        backend_dom_node_id: matched.backend_dom_node_id,
+        frame_id: matched.frame_id,
+        role: matched.role,
+        name: matched.name,
+        nth: anchor.nth,
+    });
+    Ok(ref_id)
 }
 
 fn now_ms_u64() -> u64 {

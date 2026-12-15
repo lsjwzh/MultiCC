@@ -5,9 +5,12 @@ mod input;
 mod ipc;
 
 use multicc_desktop_agent::{
-    failure, number, parse_input, partial, session, Control, Input, IDLE, POINTER_IDLE,
+    evaluate_verify, failure, number, parse_batch_request, parse_input, partial, policy,
+    policy_failure, secrets, session, takeover_failure, workspace, Control, Input, IDLE,
+    POINTER_IDLE,
 };
 use serde_json::{json, Value};
+use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex, OnceLock,
@@ -15,7 +18,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{
     Foundation::*,
-    System::StationsAndDesktops::*,
+    System::{StationsAndDesktops::*, Threading::*},
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
 
@@ -66,7 +69,7 @@ pub(super) fn desktop_ready() -> bool {
     unsafe {
         let mut session_id = 0;
         if windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(
-            windows_sys::Win32::System::Threading::GetCurrentProcessId(),
+            GetCurrentProcessId(),
             &mut session_id,
         ) == 0
             || session_id == 0
@@ -87,6 +90,59 @@ pub(super) fn desktop_ready() -> bool {
     }
 }
 
+pub(super) fn cursor_pos() -> Option<(i32, i32)> {
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) != 0 {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+}
+
+pub(super) fn foreground_info() -> (Option<String>, Option<String>) {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return (None, None);
+        }
+        let mut title_buf = [0u16; 512];
+        let title_len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        let title = if title_len > 0 {
+            Some(String::from_utf16_lossy(&title_buf[..title_len as usize]))
+        } else {
+            None
+        };
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let process = if pid != 0 {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if !handle.is_null() {
+                let mut path_buf = [0u16; 512];
+                let mut size = path_buf.len() as u32;
+                let ok = QueryFullProcessImageNameW(handle, 0, path_buf.as_mut_ptr(), &mut size);
+                CloseHandle(handle);
+                if ok != 0 && size > 0 {
+                    let full = String::from_utf16_lossy(&path_buf[..size as usize]);
+                    Path::new(&full)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (title, process)
+    }
+}
+
 fn sensitive_focus() -> bool {
     unsafe {
         let mut info: GUITHREADINFO = std::mem::zeroed();
@@ -100,6 +156,21 @@ fn sensitive_focus() -> bool {
         (name.contains("edit") && GetWindowLongW(info.hwndFocus, GWL_STYLE) & ES_PASSWORD != 0)
             || name.contains("credential")
             || name.contains("password")
+    }
+}
+
+/// Blocks OS credential / UAC prompts even during explicit `type-secret`.
+pub(super) fn credential_prompt_focus() -> bool {
+    unsafe {
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(0, &mut info) == 0 || info.hwndFocus.is_null() {
+            return false;
+        }
+        let mut class = [0u16; 256];
+        let n = GetClassNameW(info.hwndFocus, class.as_mut_ptr(), 256);
+        let name = String::from_utf16_lossy(&class[..n.max(0) as usize]).to_ascii_lowercase();
+        name.contains("credential")
     }
 }
 
@@ -158,6 +229,234 @@ fn watch(state: Arc<State>) {
 }
 
 impl State {
+    fn check_takeover(&self, owner: &str, enabled: bool) -> Result<(), &'static str> {
+        if !enabled {
+            return Ok(());
+        }
+        if let Some(live) = cursor_pos() {
+            self.control
+                .lock()
+                .unwrap()
+                .check_mouse_takeover(owner, live, Instant::now())?;
+        }
+        Ok(())
+    }
+
+    fn dispatch_type_secret(&self, req: &Value, owner: &str, cancel: &Arc<AtomicBool>) -> Value {
+        let (_, fg_proc) = foreground_info();
+        let pol = policy::load_policy();
+        if let Err(msg) = policy::check_policy(&pol, "type-secret", fg_proc.as_deref()) {
+            return policy_failure(&msg);
+        }
+        let Some(secret_name) = req["secretName"].as_str() else {
+            return failure("bad-arguments");
+        };
+        let secret_val = match secrets::load_secret(secret_name) {
+            Ok(v) => v,
+            Err(e) => return failure(e),
+        };
+        if secret_val.chars().count() > 4000 || secret_val.contains('\0') {
+            return failure("bad-arguments");
+        }
+        let started = Instant::now();
+        let mut held = loop {
+            if cancel.load(Ordering::Acquire) {
+                return partial("interrupted", 0);
+            }
+            if let Ok(lock) = self.input.try_lock() {
+                break lock;
+            }
+            if started.elapsed() > Duration::from_secs(3) {
+                return failure("busy");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        if !desktop_ready() {
+            return failure("screen-locked");
+        }
+        if credential_prompt_focus() {
+            return failure("protected-app");
+        }
+        let generation = match self
+            .control
+            .lock()
+            .unwrap()
+            .acquire(owner, Instant::now(), IDLE)
+        {
+            Ok(g) => g,
+            Err("user-takeover") => return takeover_failure(),
+            Err(e) => return failure(e),
+        };
+        let check = || {
+            if cancel.load(Ordering::Acquire) {
+                return Err("interrupted");
+            }
+            if !self.watching.load(Ordering::Acquire) {
+                return Err("no-display");
+            }
+            if !desktop_ready() {
+                return Err("screen-locked");
+            }
+            self.control
+                .lock()
+                .unwrap()
+                .check(owner, generation, Instant::now())
+        };
+        let mut sent = 0;
+        let secret_len = secret_val.chars().count();
+        match held.type_secret(&secret_val, &check, &mut sent) {
+            // Never echo or log the secret value.
+            Ok(()) => json!({"ok": true, "secret": secret_name, "length": secret_len}),
+            Err(e) => {
+                held.release();
+                partial(e, sent)
+            }
+        }
+    }
+
+    fn dispatch_batch(&self, req: &Value, owner: &str, cancel: &Arc<AtomicBool>) -> Value {
+        let (_, fg_proc) = foreground_info();
+        let pol = policy::load_policy();
+        if let Err(msg) = policy::check_policy(&pol, "batch", fg_proc.as_deref()) {
+            return policy_failure(&msg);
+        }
+        let spec = match parse_batch_request(req) {
+            Ok(s) => s,
+            Err(e) => return failure(e),
+        };
+        // Acquire / validate lease once at batch entry.
+        if let Err(e) = self
+            .control
+            .lock()
+            .unwrap()
+            .acquire(owner, Instant::now(), IDLE)
+        {
+            return if e == "user-takeover" {
+                takeover_failure()
+            } else {
+                failure(e)
+            };
+        }
+
+        let mut results = Vec::with_capacity(spec.steps.len());
+        let mut completed = 0usize;
+        let mut stopped_reason: Option<String> = None;
+
+        for raw_step in &spec.steps {
+            if cancel.load(Ordering::Acquire) {
+                stopped_reason = Some("interrupted".into());
+                break;
+            }
+            if !desktop_ready() {
+                stopped_reason = Some("screen-locked".into());
+                break;
+            }
+            {
+                let c = self.control.lock().unwrap();
+                if c.halted {
+                    stopped_reason = Some(c.halt_error().into());
+                    break;
+                }
+            }
+            if let Err("user-takeover") = self.check_takeover(owner, spec.yield_on_mouse_move) {
+                results.push(takeover_failure());
+                stopped_reason = Some("user-takeover".into());
+                break;
+            }
+
+            let step_op = raw_step["op"].as_str().unwrap_or("");
+            if step_op == "wait" {
+                let ms = match number(raw_step, "ms", Some(100.), 0., 30_000.) {
+                    Ok(v) => v as u64,
+                    Err(e) => {
+                        results.push(failure(e));
+                        if spec.stop_on_error {
+                            stopped_reason = Some(e.into());
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let deadline = Instant::now() + Duration::from_millis(ms);
+                let mut aborted: Option<&'static str> = None;
+                while Instant::now() < deadline {
+                    if cancel.load(Ordering::Acquire) {
+                        aborted = Some("interrupted");
+                        break;
+                    }
+                    {
+                        let c = self.control.lock().unwrap();
+                        if c.halted {
+                            aborted = Some(c.halt_error());
+                            break;
+                        }
+                    }
+                    if let Err("user-takeover") =
+                        self.check_takeover(owner, spec.yield_on_mouse_move)
+                    {
+                        results.push(takeover_failure());
+                        aborted = Some("user-takeover");
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                if let Some(reason) = aborted {
+                    stopped_reason = Some(reason.into());
+                    break;
+                }
+                results.push(json!({"ok": true, "op": "wait", "ms": ms}));
+                completed += 1;
+                continue;
+            }
+
+            let mut step_req = raw_step.clone();
+            if let Some(obj) = step_req.as_object_mut() {
+                obj.insert("session".into(), json!(owner));
+                if !obj.contains_key("allowSystem") && req.get("allowSystem").is_some() {
+                    obj.insert("allowSystem".into(), req["allowSystem"].clone());
+                }
+                if !obj.contains_key("yieldOnMouseMove") {
+                    obj.insert(
+                        "yieldOnMouseMove".into(),
+                        json!(spec.yield_on_mouse_move),
+                    );
+                }
+            }
+            let res = self.dispatch(step_req, cancel.clone());
+            let ok = res["ok"] == true;
+            results.push(res.clone());
+            if ok {
+                completed += 1;
+            } else if spec.stop_on_error {
+                let reason = res["reason"]
+                    .as_str()
+                    .or_else(|| res["error"].as_str())
+                    .unwrap_or("step-failed")
+                    .to_string();
+                stopped_reason = Some(reason);
+                break;
+            }
+        }
+
+        let all_ok = stopped_reason.is_none() && completed == spec.steps.len();
+        let mut reply = json!({
+            "ok": all_ok,
+            "completed": completed,
+            "total": spec.steps.len(),
+            "results": results
+        });
+        if let Some(reason) = stopped_reason {
+            reply["stoppedReason"] = json!(reason);
+            if reason == "user-takeover" {
+                reply["error"] = json!("user-takeover");
+                reply["message"] = json!(
+                    "Physical mouse moved by user; yielded control. Call resume when user confirms."
+                );
+            }
+        }
+        reply
+    }
+
     pub(super) fn dispatch(&self, req: Value, cancel: Arc<AtomicBool>) -> Value {
         let op = req["op"].as_str().unwrap_or("");
         if op == "ping" {
@@ -166,8 +465,33 @@ impl State {
         if op == "status" {
             let c = self.control.lock().unwrap();
             let (w, h) = capture::size();
-            return json!({"ok":true,"backend":"win32-gdi","screenLocked":!desktop_ready(),"accessibility":self.watching.load(Ordering::Acquire),"screenRecording":desktop_ready(),
-                "screen":{"width":w,"height":h},"control":{"halted":c.halted,"leaseHolder":c.holder(Instant::now()),"escWatch":self.watching.load(Ordering::Acquire)}});
+            let ws = workspace::current_workspace();
+            return json!({
+                "ok": true,
+                "backend": "win32-gdi",
+                "screenLocked": !desktop_ready(),
+                "accessibility": self.watching.load(Ordering::Acquire),
+                "screenRecording": desktop_ready(),
+                "screen": {"width": w, "height": h},
+                "workspace": ws.to_json(),
+                "features": {
+                    "batch": true,
+                    "verify": true,
+                    "zeroContextSecrets": true,
+                    "mouseTakeoverYield": true,
+                    "mxcPolicy": true
+                },
+                "control": {
+                    "halted": c.halted,
+                    "haltReason": c.halt_reason,
+                    "leaseHolder": c.holder(Instant::now()),
+                    "escWatch": self.watching.load(Ordering::Acquire)
+                }
+            });
+        }
+        if op == "verify" {
+            let (fg_title, fg_proc) = foreground_info();
+            return evaluate_verify(&req, fg_title.as_deref(), fg_proc.as_deref());
         }
         if op == "snap" {
             return capture::snap(&req);
@@ -186,7 +510,17 @@ impl State {
             return failure("op-required");
         }
         if ![
-            "release", "lease", "move", "click", "scroll", "drag", "pointer", "type", "press",
+            "release",
+            "lease",
+            "move",
+            "click",
+            "scroll",
+            "drag",
+            "pointer",
+            "type",
+            "type-secret",
+            "press",
+            "batch",
         ]
         .contains(&op)
         {
@@ -225,12 +559,26 @@ impl State {
                 Duration::from_secs_f64(secs),
             ) {
                 Ok(_) => json!({"ok":true}),
+                Err("user-takeover") => takeover_failure(),
                 Err(e) => failure(e),
             };
+        }
+        if op == "batch" {
+            return self.dispatch_batch(&req, owner, &cancel);
         }
         if req["allowSystem"] != true {
             return failure("not-allowed");
         }
+        if op == "type-secret" {
+            return self.dispatch_type_secret(&req, owner, &cancel);
+        }
+
+        let (_, fg_proc) = foreground_info();
+        let pol = policy::load_policy();
+        if let Err(msg) = policy::check_policy(&pol, op, fg_proc.as_deref()) {
+            return policy_failure(&msg);
+        }
+
         let (w, h) = capture::size();
         let action = match parse_input(&req, w, h) {
             Ok(a) => a,
@@ -255,6 +603,15 @@ impl State {
         if held.conflicts(&action, owner) {
             return failure("busy");
         }
+        let yield_enabled = req
+            .get("yieldOnMouseMove")
+            .and_then(Value::as_bool)
+            .unwrap_or(pol.yield_on_mouse_move);
+        if action.is_pointer() {
+            if let Err("user-takeover") = self.check_takeover(owner, yield_enabled) {
+                return takeover_failure();
+            }
+        }
         if matches!(&action, Input::Type(_) | Input::Press(_)) && sensitive_focus() {
             return failure("protected-app");
         }
@@ -273,8 +630,10 @@ impl State {
             .acquire(owner, Instant::now(), IDLE)
         {
             Ok(g) => g,
+            Err("user-takeover") => return takeover_failure(),
             Err(e) => return failure(e),
         };
+        let end_point = action.end_point();
         let check = || {
             if cancel.load(Ordering::Acquire) {
                 return Err("interrupted");
@@ -295,7 +654,16 @@ impl State {
         };
         let mut sent = 0;
         match held.perform(action, &req, owner, &check, &mut sent) {
-            Ok(()) => json!({"ok":true,"op":op}),
+            Ok(()) => {
+                if let Some((ex, ey)) = end_point {
+                    let pos = cursor_pos().unwrap_or((ex, ey));
+                    self.control
+                        .lock()
+                        .unwrap()
+                        .record_injected_cursor(pos.0, pos.1, Instant::now());
+                }
+                json!({"ok":true,"op":op})
+            }
             Err(e) => {
                 held.release();
                 partial(e, sent)

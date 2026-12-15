@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use crate::daemon::{self, Attached, Daemon};
-use crate::pool::{resolve_url, Refusal};
+use crate::pool::{resolve_url, resolve_url_with_bridge, Refusal};
 use crate::upstream::{Cmd, ConnMsg};
 use crate::wire::{write_line, FrameError, LineReader};
 use crate::PROTOCOL_VERSION;
@@ -135,6 +135,14 @@ pub fn target_url(request: &Value) -> Result<String, Refusal> {
     resolve_url(request["wsUrl"].as_str(), request["activePort"].as_str())
 }
 
+pub fn target_url_for(request: &Value, bridge_connected: bool) -> Result<String, Refusal> {
+    resolve_url_with_bridge(
+        request["wsUrl"].as_str(),
+        request["activePort"].as_str(),
+        bridge_connected,
+    )
+}
+
 pub async fn handle(io: Box<dyn Duplex>, daemon: Arc<Daemon>) {
     let (reader, mut writer) = tokio::io::split(io);
     let mut lines = LineReader::new(reader, MAX_FRAME_BYTES);
@@ -153,20 +161,30 @@ pub async fn handle(io: Box<dyn Duplex>, daemon: Arc<Daemon>) {
             return;
         }
     };
+    let bridge_connected = daemon.pool.bridge_connected();
     let reply = match request["op"].as_str().unwrap_or("") {
         "ping" => daemon.ping_body(),
         "status" => daemon.status().await,
-        "register" => match target_url(&request).and_then(|url| daemon.pool.handle(&url, false)) {
+        "discover" => daemon.discover().await,
+        "register" => match target_url_for(&request, bridge_connected)
+            .and_then(|url| daemon.pool.handle(&url, false))
+        {
             Ok(_) => json!({"ok":true,"registered":true}),
             Err(refusal) => refusal_value(&refusal),
         },
         "endpoint" => match daemon.front.get() {
-            Some(front) => json!({ "ok": true, "url": front.base() }),
+            Some(front) => json!({
+                "ok": true,
+                "url": front.base(),
+                "bridgeUrl": front.bridge_base(),
+                "port": front.port,
+                "token": front.token,
+            }),
             None => {
                 json!({ "ok": false, "error": "endpoint-disabled", "detail": "the WebSocket endpoint is off (MULTICC_CDP_WS=0)" })
             }
         },
-        "release" => match (target_url(&request), request["lane"].as_str()) {
+        "release" => match (target_url_for(&request, bridge_connected), request["lane"].as_str()) {
             (Ok(url), Some(lane)) => {
                 json!({ "ok": true, "released": daemon.release(&url, lane).await })
             }
@@ -205,7 +223,7 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let attached = async {
-        let url = target_url(&request)?;
+        let url = target_url_for(&request, daemon.pool.bridge_connected())?;
         let options = daemon::join_options(
             request["lane"].as_str(),
             request["laneTtlMs"].as_u64(),

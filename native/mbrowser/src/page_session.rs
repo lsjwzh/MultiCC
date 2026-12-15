@@ -418,8 +418,36 @@ impl PageSession {
         Ok((main_nodes, frames))
     }
 
-    pub async fn resolve_ref(&self, ref_id: &str) -> MbResult<RefEntry> {
-        let (entry, need_re_resolve) = {
+    pub fn normalize_ref(ref_id: &str) -> &str {
+        ref_id.strip_prefix('@').unwrap_or(ref_id)
+    }
+
+    pub fn register_temp_ref(&self, entry: RefEntry) -> String {
+        let mut guard = self.state.lock().unwrap();
+        let cur_loader = guard.loader_id.clone();
+        let reg = guard.registry.get_or_insert_with(|| RefRegistry {
+            refs: HashMap::new(),
+            loader_id: cur_loader.clone(),
+            stale: false,
+        });
+        let mut idx = reg.refs.len() + 1;
+        loop {
+            let candidate = format!("h{idx}");
+            if !reg.refs.contains_key(&candidate) {
+                reg.refs.insert(candidate.clone(), entry);
+                reg.stale = false;
+                reg.loader_id = cur_loader;
+                return candidate;
+            }
+            idx += 1;
+        }
+    }
+
+    /// Resolve a cached ref strictly without triggering AX re-resolution.
+    /// Used by `recipe run` to distinguish cache hits from self-healed lookups.
+    pub async fn resolve_ref_cached_only(&self, ref_id: &str) -> MbResult<RefEntry> {
+        let key = Self::normalize_ref(ref_id);
+        let entry = {
             let guard = self.state.lock().unwrap();
             let Some(reg) = guard.registry.as_ref() else {
                 return Err(MbError::new(
@@ -427,14 +455,53 @@ impl PageSession {
                     "No snapshot yet — run `mbrowser snapshot` first",
                 ));
             };
-            let Some(entry) = reg.refs.get(ref_id).cloned() else {
+            let Some(entry) = reg.refs.get(ref_id).or_else(|| reg.refs.get(key)).cloned() else {
+                return Err(MbError::new(
+                    "stale_ref",
+                    format!("Unknown ref {ref_id}. Take a new snapshot"),
+                ));
+            };
+            if reg.stale || reg.loader_id != guard.loader_id {
+                return Err(MbError::new(
+                    "stale_ref",
+                    format!("Stale ref {ref_id}. Take a new snapshot"),
+                ));
+            }
+            entry
+        };
+
+        self.send(
+            "DOM.resolveNode",
+            json!({ "backendNodeId": entry.backend_dom_node_id }),
+            8000,
+        )
+        .await
+        .map_err(|_| MbError::new("stale_ref", format!("Stale ref {ref_id}")))?;
+        Ok(entry)
+    }
+
+    pub async fn resolve_ref(&self, ref_id: &str) -> MbResult<RefEntry> {
+        let norm_key = Self::normalize_ref(ref_id);
+        let (lookup_key, entry, need_re_resolve) = {
+            let guard = self.state.lock().unwrap();
+            let Some(reg) = guard.registry.as_ref() else {
+                return Err(MbError::new(
+                    "stale_ref",
+                    "No snapshot yet — run `mbrowser snapshot` first",
+                ));
+            };
+            let (lk, entry) = if let Some(e) = reg.refs.get(ref_id) {
+                (ref_id.to_string(), e.clone())
+            } else if let Some(e) = reg.refs.get(norm_key) {
+                (norm_key.to_string(), e.clone())
+            } else {
                 return Err(MbError::new(
                     "stale_ref",
                     format!("Unknown ref {ref_id}. Take a new snapshot"),
                 ));
             };
             let stale = reg.stale || reg.loader_id != guard.loader_id;
-            (entry, stale)
+            (lk, entry, stale)
         };
 
         if !need_re_resolve
@@ -494,7 +561,7 @@ impl PageSession {
         if let Ok(mut guard) = self.state.lock() {
             let cur_loader = guard.loader_id.clone();
             if let Some(ref mut reg) = guard.registry {
-                if let Some(slot) = reg.refs.get_mut(ref_id) {
+                if let Some(slot) = reg.refs.get_mut(&lookup_key) {
                     slot.backend_dom_node_id = new_bid;
                 }
                 reg.stale = false;
