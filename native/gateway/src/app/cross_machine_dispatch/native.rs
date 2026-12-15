@@ -216,6 +216,9 @@ async fn bind_target(
     binding.map_err(|code| match code.as_str() {
         "target_not_found" | "target_task_not_found" => failure(404, "target_not_found", code),
         "target_directory_not_found" => failure(404, "target_directory_not_found", code),
+        "employee_not_found" => failure(404, "employee_not_found", "目标电脑找不到该虚拟员工"),
+        "employee_archived" => failure(400, "employee_archived", "目标电脑上的虚拟员工已归档"),
+        "invalid_employee_id" => failure(400, "invalid_employee_id", "虚拟员工标识无效"),
         "target_task_terminal" => failure(409, "target_task_terminal", code),
         "target_execution_unavailable" => failure(409, "target_execution_unavailable", code),
         _ => storage(code),

@@ -494,6 +494,12 @@
                 "minLength": 1,
                 "maxLength": 128
               },
+              "assignee_employee_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "description": "Stable id of the virtual employee assigned to this new task, validated on the target machine."
+              },
               "cli": {
                 "type": "string",
                 "minLength": 1,
@@ -678,6 +684,12 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 128
+              },
+              "assignee_employee_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "description": "Stable id of the virtual employee assigned to this new task, validated on the target machine."
               },
               "cli": {
                 "type": "string",

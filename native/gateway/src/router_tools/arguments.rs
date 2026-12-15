@@ -424,6 +424,7 @@ fn dispatch(tool: &str, args: &Value) -> Result<Call, Error> {
                     "provider",
                     "provider_selection",
                     "effort",
+                    "assignee_employee_id",
                 ]
                 .contains(&key.as_str())
                 {
@@ -454,6 +455,12 @@ fn dispatch(tool: &str, args: &Value) -> Result<Call, Error> {
                 }
                 create["providerSelection"] =
                     json!(clean(selection, "new_task.provider_selection", 256)?);
+            }
+            if let Some(id) = optional_id(
+                &args["new_task"]["assignee_employee_id"],
+                "new_task.assignee_employee_id",
+            )? {
+                create["assigneeEmployeeId"] = json!(id);
             }
             Target::NewTask(create)
         }
@@ -778,5 +785,16 @@ mod tests {
         assert_eq!(legacy["provider"], "line-1");
         assert_eq!(legacy["effort"], "high");
         assert!(legacy["providerSelection"].is_null());
+    }
+
+    #[test]
+    fn new_task_passes_employee_identity_to_creation() {
+        let task =
+            spec(json!({"title":"Ask engineer", "assignee_employee_id":"emp_1234567890123456"}));
+        assert_eq!(task["assigneeEmployeeId"], "emp_1234567890123456");
+        assert_eq!(
+            rejection(json!({"title":"x", "assigneeEmployeeId":"emp_123"})).0,
+            StatusCode::BAD_REQUEST
+        );
     }
 }

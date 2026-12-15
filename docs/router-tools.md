@@ -34,7 +34,7 @@ queuing, idempotency, and result completion remain server-side.
 
 Supply exactly one of `target_session_id` and `new_task`. An explicit target
 receives work under its existing canonical task identity. For an independent
-task, use `new_task: {title, cli?, model?, provider?, effort?}`. The host creates
+task, use `new_task: {title, cli?, model?, provider?, effort?, assignee_employee_id?}`. The host creates
 the task and its matching execution session in the caller's directory through
 the same task-shell service used by the UI, then admits the message. Agents
 must not pre-create sessions/tasks with curl, Python, or management REST APIs.

@@ -269,6 +269,22 @@ pub(super) async fn prepare_turn(
     )
     .await?;
 
+    // Only human input may request a new employee dispatch. Routed messages and
+    // receipts can contain quoted @ mentions and must never recursively dispatch.
+    if super::mention::should_resolve(delivery.map(|delivery| delivery.source.as_str()), prompt) {
+        let root = app.data_root.clone();
+        let text = prompt.to_owned();
+        let guidance = shell::blocking(move || super::mention::guidance(&root, &text)).await;
+        match guidance {
+            Ok(Some(guidance)) => reference_seed.push_str(&guidance),
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("[multicc/mention] employee lookup failed: {error}");
+                reference_seed.push_str("\n[虚拟员工提及] 无法读取员工名单，请告知用户暂时无法验证 @ 员工，不要猜测或派发。\n\n");
+            }
+        }
+    }
+
     let fresh_native_turn = runner.is_fresh_native_turn();
     if let Some(handoff) = history::pending_checkpoint(&state.stored.record) {
         if fresh_native_turn || history::pending_rotation(&state.stored.record).is_none() {

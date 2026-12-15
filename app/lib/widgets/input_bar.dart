@@ -9,11 +9,13 @@ import '../models/message.dart';
 import '../services/annotation_inbox.dart';
 import '../services/attachment_picker.dart';
 import '../services/chat_service.dart';
+import '../services/employee_service.dart';
 import '../services/voice_launch_service.dart';
 import '../utils/dispatch_hint.dart';
 import 'attachment_image_editor_screen.dart';
 import 'attachment_preview.dart';
 import 'chat_runtime_panels.dart';
+import 'chat_employee_mentions.dart';
 import 'dispatch_mode_selector.dart';
 import 'scheduled_send_dock.dart';
 import 'scheduled_send_store.dart';
@@ -618,6 +620,11 @@ class _InputBarState extends State<InputBar> {
             // 无人值守 banner 紧贴输入框上方：active 时说明「为什么锁」并给
             // 「暂停并接管」；暂停/终态时给小号的「继续无人值守」。
             UnattendedComposerBanner(provider: provider),
+            ChatEmployeeMentions(
+              controller: _ctrl,
+              focusNode: _focusNode,
+              loadEmployees: () => EmployeeService(settings: provider.settings).list(),
+            ),
             _ComposerBand(provider: provider),
             _composerCard(
               provider,

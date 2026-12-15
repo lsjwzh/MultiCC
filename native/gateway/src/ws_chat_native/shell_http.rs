@@ -206,6 +206,15 @@ pub(super) fn execution(root: &Path, owner: &SessionRecords, task: &Value) -> Re
         ] {
             quota_guard::set(&mut record, key, js::from_serde(&value));
         }
+        for key in [
+            "assigneeEmployeeId",
+            "assigneeSnapshot",
+            "employeeRoleBinding",
+        ] {
+            if let Some(value) = task.get(key) {
+                quota_guard::set(&mut record, key, js::from_serde(value));
+            }
+        }
         if let Some(commit) = task["forkBaseline"]["commit"].as_str() {
             quota_guard::set(&mut record, "workspaceBaseCommit", V::from(commit));
         }
