@@ -25,7 +25,7 @@ fn mention_positions(text: &str) -> Vec<usize> {
     let mut previous = None;
     let mut escapes = 0usize;
     while let Some((index, ch)) = chars.next() {
-        if (ch == '`' || ch == '~') && escapes % 2 == 0 {
+        if (ch == '`' || ch == '~') && escapes.is_multiple_of(2) {
             let mut count = 1;
             while chars.peek().is_some_and(|(_, next)| *next == ch) {
                 chars.next();
@@ -40,7 +40,11 @@ fn mention_positions(text: &str) -> Vec<usize> {
             escapes = 0;
             continue;
         }
-        if ch == '@' && code.is_none() && escapes % 2 == 0 && previous.is_none_or(mention_start) {
+        if ch == '@'
+            && code.is_none()
+            && escapes.is_multiple_of(2)
+            && previous.is_none_or(mention_start)
+        {
             result.push(index);
         }
         escapes = if ch == '\\' { escapes + 1 } else { 0 };

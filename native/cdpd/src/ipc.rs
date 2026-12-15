@@ -184,7 +184,10 @@ pub async fn handle(io: Box<dyn Duplex>, daemon: Arc<Daemon>) {
                 json!({ "ok": false, "error": "endpoint-disabled", "detail": "the WebSocket endpoint is off (MULTICC_CDP_WS=0)" })
             }
         },
-        "release" => match (target_url_for(&request, bridge_connected), request["lane"].as_str()) {
+        "release" => match (
+            target_url_for(&request, bridge_connected),
+            request["lane"].as_str(),
+        ) {
             (Ok(url), Some(lane)) => {
                 json!({ "ok": true, "released": daemon.release(&url, lane).await })
             }

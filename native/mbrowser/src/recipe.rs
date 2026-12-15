@@ -22,11 +22,7 @@ fn var_placeholder_re() -> &'static Regex {
 }
 
 pub fn validate_recipe_name(name: &str) -> MbResult<&str> {
-    if !recipe_name_re().is_match(name)
-        || name == "."
-        || name == ".."
-        || name.contains("..")
-    {
+    if !recipe_name_re().is_match(name) || name == "." || name == ".." || name.contains("..") {
         return Err(MbError::usage(format!(
             "invalid recipe name {:?}: must match [A-Za-z0-9._-]{{1,64}} without path traversal",
             name
@@ -168,9 +164,7 @@ pub fn match_anchor_in_ax_nodes(nodes: &[Value], anchor: &SemanticAnchor) -> Opt
                         frame_id,
                         exact_match: true,
                     });
-                } else if !anchor.exact
-                    && name.to_lowercase().contains(&wn.to_lowercase())
-                {
+                } else if !anchor.exact && name.to_lowercase().contains(&wn.to_lowercase()) {
                     sub_matches.push(AnchorMatch {
                         backend_dom_node_id: bid,
                         role,
@@ -441,9 +435,7 @@ pub fn normalize_step(step: &Value) -> MbResult<NormalizedStep> {
                 }
             }
             _ => {
-                return Err(MbError::usage(
-                    "step `args` must be an array or an object",
-                ));
+                return Err(MbError::usage("step `args` must be an array or an object"));
             }
         }
     }
@@ -503,6 +495,14 @@ pub fn normalize_step(step: &Value) -> MbResult<NormalizedStep> {
 pub fn step_uses_element_ref(cmd: &str) -> bool {
     matches!(
         cmd,
-        "click" | "type" | "select" | "hover" | "scroll" | "upload" | "fill-secret" | "text" | "screenshot"
+        "click"
+            | "type"
+            | "select"
+            | "hover"
+            | "scroll"
+            | "upload"
+            | "fill-secret"
+            | "text"
+            | "screenshot"
     )
 }

@@ -78,7 +78,12 @@ pub fn synthesize_declarative_schema(fields: &[DeclarativeField]) -> Value {
             .entry("type".to_string())
             .or_insert_with(|| json!(prop_type));
 
-        if let Some(desc) = f.description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(desc) = f
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             schema
                 .entry("description".to_string())
                 .or_insert_with(|| json!(desc));
@@ -467,7 +472,11 @@ pub fn call_tool_script(name: &str, input: &Value) -> String {
     )
 }
 
-async fn eval_js_value(session: &PageSession, expression: &str, timeout_ms: u64) -> MbResult<Value> {
+async fn eval_js_value(
+    session: &PageSession,
+    expression: &str,
+    timeout_ms: u64,
+) -> MbResult<Value> {
     let res = session
         .send(
             "Runtime.evaluate",

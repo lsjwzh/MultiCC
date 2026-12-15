@@ -154,9 +154,7 @@ impl Policy {
                 Some(ref h) => {
                     return Err(MbError::with_details(
                         "policy_blocked",
-                        format!(
-                            "policy-blocked: `fill-secret` is not permitted on domain `{h}`"
-                        ),
+                        format!("policy-blocked: `fill-secret` is not permitted on domain `{h}`"),
                         json!({
                             "reason": "policy-blocked",
                             "rule": "allowSecretFillDomains",

@@ -464,10 +464,8 @@ fn policy_engine_domains_commands_and_defaults() {
     );
 
     // Missing policy file -> permissive default
-    let missing_path = std::env::temp_dir().join(format!(
-        "mbrowser-policy-missing-{}.json",
-        P::uuid_v4()
-    ));
+    let missing_path =
+        std::env::temp_dir().join(format!("mbrowser-policy-missing-{}.json", P::uuid_v4()));
     let default_pol = Policy::load_from_path(&missing_path).unwrap();
     assert!(default_pol.is_unrestricted());
     default_pol
@@ -478,10 +476,8 @@ fn policy_engine_domains_commands_and_defaults() {
         .unwrap();
 
     // Load real policy JSON
-    let tmp_policy = std::env::temp_dir().join(format!(
-        "mbrowser-policy-test-{}.json",
-        P::uuid_v4()
-    ));
+    let tmp_policy =
+        std::env::temp_dir().join(format!("mbrowser-policy-test-{}.json", P::uuid_v4()));
     fs::write(
         &tmp_policy,
         r#"{
@@ -545,10 +541,8 @@ fn policy_engine_domains_commands_and_defaults() {
     assert_eq!(sec_ro_err.code, "policy_blocked");
 
     // Invalid JSON fails closed
-    let bad_policy = std::env::temp_dir().join(format!(
-        "mbrowser-policy-bad-{}.json",
-        P::uuid_v4()
-    ));
+    let bad_policy =
+        std::env::temp_dir().join(format!("mbrowser-policy-bad-{}.json", P::uuid_v4()));
     fs::write(&bad_policy, "{not valid json").unwrap();
     assert_eq!(
         Policy::load_from_path(&bad_policy).unwrap_err().code,
@@ -659,7 +653,10 @@ fn recipe_crud_traversal_vars_steps_and_anchor_matching() {
 
     let deleted = delete_recipe_in(&dir, "login-flow").unwrap();
     assert_eq!(deleted["deleted"], "login-flow");
-    assert_eq!(load_recipe_in(&dir, "login-flow").unwrap_err().code, "not_found");
+    assert_eq!(
+        load_recipe_in(&dir, "login-flow").unwrap_err().code,
+        "not_found"
+    );
     let _ = fs::remove_dir_all(&dir);
 
     // Var substitution
@@ -823,10 +820,16 @@ fn webmcp_scripts_and_declarative_schema_synthesis() {
     ]);
     assert_eq!(schema["type"], "object");
     assert_eq!(schema["properties"]["query"]["type"], "string");
-    assert_eq!(schema["properties"]["query"]["description"], "Search keywords");
+    assert_eq!(
+        schema["properties"]["query"]["description"],
+        "Search keywords"
+    );
     assert_eq!(schema["properties"]["maxPrice"]["type"], "number");
     assert_eq!(schema["properties"]["inStock"]["type"], "boolean");
-    assert_eq!(schema["properties"]["category"]["enum"], json!(["camp", "hike"]));
+    assert_eq!(
+        schema["properties"]["category"]["enum"],
+        json!(["camp", "hike"])
+    );
     assert!(schema["properties"].get("csrf").is_none());
     assert_eq!(schema["required"], json!(["query", "category"]));
 }
@@ -850,10 +853,13 @@ async fn fetch_md_http_mock_server_and_policy() {
             let n = sock.read(&mut buf).await.unwrap_or(0);
             let req = String::from_utf8_lossy(&buf[..n]);
             let first_line = req.lines().next().unwrap_or("");
-            let has_md_accept = req
-                .lines()
-                .any(|l| l.to_ascii_lowercase().starts_with("accept:") && l.contains("text/markdown"));
-            assert!(has_md_accept, "expected Accept: text/markdown header, got:\n{req}");
+            let has_md_accept = req.lines().any(|l| {
+                l.to_ascii_lowercase().starts_with("accept:") && l.contains("text/markdown")
+            });
+            assert!(
+                has_md_accept,
+                "expected Accept: text/markdown header, got:\n{req}"
+            );
 
             let resp = if first_line.contains("GET /doc ") {
                 let body = "# Hello Markdown\n\nFast read works.";
@@ -970,10 +976,7 @@ fn cli_parsing_for_all_new_commands() {
     ])
     .unwrap();
     assert_eq!(p_run.positional, vec!["recipe", "run", "checkout"]);
-    assert_eq!(
-        p_run.flag_str_list("var"),
-        vec!["email=a@b.com", "sku=ABC"]
-    );
+    assert_eq!(p_run.flag_str_list("var"), vec!["email=a@b.com", "sku=ABC"]);
     assert!(p_run.flag_bool("strict"));
     assert!(p_run.flag_bool("continueOnError"));
 
@@ -1006,7 +1009,10 @@ fn cli_parsing_for_all_new_commands() {
         "32768".into(),
     ])
     .unwrap();
-    assert_eq!(p_md.positional, vec!["fetch-md", "https://example.com/docs"]);
+    assert_eq!(
+        p_md.positional,
+        vec!["fetch-md", "https://example.com/docs"]
+    );
     assert_eq!(p_md.flag_str("timeout"), Some("8000"));
     assert_eq!(p_md.flag_str("maxBytes"), Some("32768"));
 
@@ -1101,7 +1107,10 @@ async fn mock_cdp_batch_recipe_healing_assert_and_webmcp() {
                     "result": { "frameTree": { "frame": { "id": "F1", "loaderId": "L1", "url": "https://shop.example.com/checkout" } } }
                 }),
                 "Runtime.evaluate" => {
-                    let expr = params.get("expression").and_then(|v| v.as_str()).unwrap_or("");
+                    let expr = params
+                        .get("expression")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
                     let val = if expr.contains("document.title") {
                         json!({ "title": "Checkout Done", "href": "https://shop.example.com/checkout" })
                     } else if expr.contains("document.body.innerText") {
@@ -1134,7 +1143,10 @@ async fn mock_cdp_batch_recipe_healing_assert_and_webmcp() {
                     json!({ "id": id, "result": { "result": { "value": val } } })
                 }
                 "DOM.resolveNode" => {
-                    let bid = params.get("backendNodeId").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let bid = params
+                        .get("backendNodeId")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
                     if bid == 101 || bid == 202 {
                         json!({ "id": id, "result": { "object": { "objectId": format!("obj-{bid}") } } })
                     } else {
@@ -1160,7 +1172,9 @@ async fn mock_cdp_batch_recipe_healing_assert_and_webmcp() {
         }
     });
 
-    let cdp = CdpClient::connect(&format!("ws://{addr}"), 5_000).await.unwrap();
+    let cdp = CdpClient::connect(&format!("ws://{addr}"), 5_000)
+        .await
+        .unwrap();
     let session = Arc::new(PageSession::new("T1".to_string(), cdp));
     session.ensure_attached().await.unwrap();
     let daemon = Daemon::new(format!("mbrowser-test-{}", P::uuid_v4())).unwrap();
