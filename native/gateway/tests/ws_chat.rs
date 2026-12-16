@@ -4975,7 +4975,7 @@ async fn codebuddy_synthetic_429_assistant_frame_triggers_cross_cli_failover_to_
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn codebuddy_real_partial_output_before_429_preserves_replay_fence() {
+async fn codebuddy_real_partial_output_before_429_continues_via_mid_turn_handoff() {
     let mut gateway = Gateway::start_native();
     let fake_bin_dir = gateway.state.join("fake-codebuddy-partial-bin");
     write_fake_codebuddy_script(&fake_bin_dir, true);
@@ -5043,16 +5043,45 @@ async fn codebuddy_real_partial_output_before_429_preserves_replay_fence() {
     )
     .await;
 
+    // 真实前缀输出后的 429 不再以 unsafe_replay_boundary 终止本轮，而是走「轮中续接交接」
+    // （mid-turn continuation handoff，见 turn_execute.rs Recovery B 与
+    // auto_provider_policy::mid_turn_continuation_safety_of）：保留已发出的可见输出、绝不重放
+    // 原始 prompt，在明确的上游故障（此处 billing_quota/429）上无缝切到健康线路续跑。续接路径
+    // 的 reasonCode 前缀 mid_turn_continuation_ 与重放失败切换的 failover_ 前缀互斥，据此判定
+    // 走的是保留 replay fence 的续接、而非重放原始 prompt。
+    const REAL_PREFIX: &str = "先检查一下定时任务配置。";
     let mut saw_switched_route = false;
+    let mut saw_mid_turn_reason = false;
     let mut saw_unsafe_replay = false;
+    let mut saw_real_prefix = false;
     for _ in 0..60 {
         let raw = match next(&mut socket).await {
             Message::Text(text) => text,
             _ => continue,
         };
         let frame: Value = serde_json::from_str(&raw).unwrap();
+        if frame["type"] == "assistant" {
+            let text = frame["message"]["content"]
+                .as_array()
+                .map(|blocks| {
+                    blocks
+                        .iter()
+                        .filter_map(|b| b["text"].as_str())
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            if text.contains(REAL_PREFIX) {
+                saw_real_prefix = true;
+            }
+        }
         if frame["type"] == "provider_route_event" && frame["routePhase"] == "switched" {
             saw_switched_route = true;
+            if frame["reasonCode"]
+                .as_str()
+                .is_some_and(|code| code.starts_with("mid_turn_continuation"))
+            {
+                saw_mid_turn_reason = true;
+            }
         }
         if frame["type"] == "api_error_policy" && frame["reason"] == "unsafe_replay_boundary" {
             saw_unsafe_replay = true;
@@ -5062,12 +5091,18 @@ async fn codebuddy_real_partial_output_before_429_preserves_replay_fence() {
         }
     }
     assert!(
-        !saw_switched_route,
-        "must not replay after real assistant output was already emitted"
+        saw_real_prefix,
+        "real partial output must be emitted before the 429; gateway log:\n{}",
+        gateway.log()
     );
     assert!(
-        saw_unsafe_replay,
-        "expected unsafe_replay_boundary after real partial output; gateway log:\n{}",
+        saw_switched_route && saw_mid_turn_reason,
+        "429 after real partial output must continue via mid-turn handoff (reasonCode mid_turn_continuation_*), not replay the original prompt; gateway log:\n{}",
+        gateway.log()
+    );
+    assert!(
+        !saw_unsafe_replay,
+        "mid-turn continuation must not emit the legacy unsafe_replay_boundary terminate; gateway log:\n{}",
         gateway.log()
     );
 }
