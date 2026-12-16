@@ -492,12 +492,8 @@ fn prune_codex_value(
                 break;
             }
             if let Some(output) = items[idx].get_mut("output") {
-                let (pruned, _) = prune_codex_output_images(
-                    output,
-                    &mut estimated_bytes,
-                    stop_target,
-                    false,
-                );
+                let (pruned, _) =
+                    prune_codex_output_images(output, &mut estimated_bytes, stop_target, false);
                 if pruned > 0 {
                     stats.pruned_images += pruned;
                     stats.pruned_entries += 1;
@@ -667,7 +663,9 @@ mod tests {
             max_forward_bytes: 200_000,
             keep_recent_tool_image_outputs: 1,
         };
-        assert!(prune_parsed_if_needed(Protocol::CodexResponses, &mut body, &mut raw, policy).is_none());
+        assert!(
+            prune_parsed_if_needed(Protocol::CodexResponses, &mut body, &mut raw, policy).is_none()
+        );
         assert_eq!(raw, original_raw);
     }
 
@@ -803,9 +801,15 @@ mod tests {
         assert_eq!(body["messages"][0]["content"][1]["type"], "image");
         // Old tool_result pruned, tool_use_id preserved.
         assert_eq!(body["messages"][1]["content"][0]["tool_use_id"], "toolu_1");
-        assert_eq!(body["messages"][1]["content"][0]["content"][1]["type"], "text");
+        assert_eq!(
+            body["messages"][1]["content"][0]["content"][1]["type"],
+            "text"
+        );
         // Latest tool_result preserved.
-        assert_eq!(body["messages"][2]["content"][0]["content"][1]["type"], "image");
+        assert_eq!(
+            body["messages"][2]["content"][0]["content"][1]["type"],
+            "image"
+        );
     }
 
     #[test]
@@ -825,9 +829,8 @@ mod tests {
             ]
         });
         let mut raw = body.to_string();
-        let report =
-            prune_value_for_upstream_413(Protocol::CodexResponses, &mut body, &mut raw)
-                .expect("should strip newest tool image on upstream 413");
+        let report = prune_value_for_upstream_413(Protocol::CodexResponses, &mut body, &mut raw)
+            .expect("should strip newest tool image on upstream 413");
         assert_eq!(report.pruned_images, 1);
         assert_eq!(report.kept_images, 0);
         assert!(report.after_bytes < 1_000);

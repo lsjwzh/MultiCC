@@ -941,8 +941,7 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
                 .unwrap_or_default();
             // 若该线路下所有模型共用同一套 efforts 列表，合并写一次以大幅精简输入 token
             let shared_efforts: Option<&[String]> = c.models.first().and_then(|first| {
-                if !first.efforts.is_empty()
-                    && c.models.iter().all(|m| m.efforts == first.efforts)
+                if !first.efforts.is_empty() && c.models.iter().all(|m| m.efforts == first.efforts)
                 {
                     Some(first.efforts.as_slice())
                 } else {
@@ -2562,8 +2561,8 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                 continue;
             }
             let resolved = intelligence_catalog::resolve_model(model_str);
-            let superseded = intelligence_catalog::tier_standing(model_str)
-                .is_some_and(|(group, is_newest)| {
+            let superseded =
+                intelligence_catalog::tier_standing(model_str).is_some_and(|(group, is_newest)| {
                     !is_newest && pool_tiers_with_newest.contains(&group)
                 });
 
@@ -2886,28 +2885,52 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                         (TaskTier::Simple, _, "low" | "minimal" | "none") => 0.8,
                         (TaskTier::Standard, SmartPreference::Quality, "medium") => 2.0,
                         (TaskTier::Standard, SmartPreference::Quality, "high") => 1.5,
-                        (TaskTier::Standard, SmartPreference::Quality, "low" | "minimal" | "none") => -1.5,
+                        (
+                            TaskTier::Standard,
+                            SmartPreference::Quality,
+                            "low" | "minimal" | "none",
+                        ) => -1.5,
                         (TaskTier::Standard, SmartPreference::Balanced, "medium") => 1.2,
                         (TaskTier::Complex, SmartPreference::Quality, "high") => 3.5,
                         (TaskTier::Complex, SmartPreference::Quality, "medium" | "xhigh") => 2.0,
                         (TaskTier::Complex, SmartPreference::Quality, "max") => 1.0,
-                        (TaskTier::Complex, SmartPreference::Quality, "low" | "minimal" | "none") => -4.0,
+                        (
+                            TaskTier::Complex,
+                            SmartPreference::Quality,
+                            "low" | "minimal" | "none",
+                        ) => -4.0,
                         (TaskTier::Complex, SmartPreference::Balanced, "medium") => 2.5,
                         (TaskTier::Complex, SmartPreference::Balanced, "high") => 1.8,
-                        (TaskTier::Complex, SmartPreference::Balanced, "low" | "minimal" | "none") => -2.5,
+                        (
+                            TaskTier::Complex,
+                            SmartPreference::Balanced,
+                            "low" | "minimal" | "none",
+                        ) => -2.5,
                         (TaskTier::Complex, SmartPreference::QuotaSaver, "medium") => 1.0,
                         (TaskTier::Frontier, SmartPreference::Quality, "xhigh") => 4.5,
                         (TaskTier::Frontier, SmartPreference::Quality, "high") => 4.0,
                         (TaskTier::Frontier, SmartPreference::Quality, "max") => 3.5,
                         (TaskTier::Frontier, SmartPreference::Quality, "medium") => 1.5,
-                        (TaskTier::Frontier, SmartPreference::Quality, "low" | "minimal" | "none") => -6.0,
+                        (
+                            TaskTier::Frontier,
+                            SmartPreference::Quality,
+                            "low" | "minimal" | "none",
+                        ) => -6.0,
                         (TaskTier::Frontier, SmartPreference::Balanced, "high") => 2.8,
                         (TaskTier::Frontier, SmartPreference::Balanced, "medium") => 2.5,
                         (TaskTier::Frontier, SmartPreference::Balanced, "xhigh") => 2.0,
-                        (TaskTier::Frontier, SmartPreference::Balanced, "low" | "minimal" | "none") => -4.5,
+                        (
+                            TaskTier::Frontier,
+                            SmartPreference::Balanced,
+                            "low" | "minimal" | "none",
+                        ) => -4.5,
                         (TaskTier::Frontier, SmartPreference::QuotaSaver, "medium") => 2.0,
                         (TaskTier::Frontier, SmartPreference::QuotaSaver, "high") => 1.0,
-                        (TaskTier::Frontier, SmartPreference::QuotaSaver, "low" | "minimal" | "none") => -2.0,
+                        (
+                            TaskTier::Frontier,
+                            SmartPreference::QuotaSaver,
+                            "low" | "minimal" | "none",
+                        ) => -2.0,
                         _ => 0.0,
                     };
                     utility += fit * health_scale;
@@ -5028,10 +5051,7 @@ mod tests {
         toapis.provider_name = "ToAPIs".to_string();
         toapis.is_official = false;
         toapis.auto_model = true;
-        toapis.model_options = vec![
-            "claude-opus-5".to_string(),
-            "claude-sonnet-5".to_string(),
-        ];
+        toapis.model_options = vec!["claude-opus-5".to_string(), "claude-sonnet-5".to_string()];
         toapis.effort = Some("auto".to_string());
 
         let mut zeus = mk_candidate(1, "claude", "p-zeus", "claude-opus-5-5", None, None);
@@ -5061,10 +5081,7 @@ mod tests {
         assert_eq!(chosen.model.as_deref(), Some("claude-opus-5-5"));
 
         // When ToAPIs is the ONLY eligible line, claude-opus-5 is NOT superseded and remains usable
-        let mut solo_req = base_req(
-            "重构多服务分布式状态机并排查并发竞态死锁",
-            vec![toapis],
-        );
+        let mut solo_req = base_req("重构多服务分布式状态机并排查并发竞态死锁", vec![toapis]);
         solo_req.preference = SmartPreference::Quality;
         solo_req.allow_auto_effort = true;
         let solo_out = select_best(&solo_req);
@@ -5087,7 +5104,10 @@ mod tests {
         low_borrowed.provider_name = "Claude 账号 · low@example.com · 远程共享".to_string();
         low_borrowed.is_official = false;
         low_borrowed.auto_model = true;
-        low_borrowed.model_options = vec!["claude-opus-5-5".to_string(), "claude-sonnet-5-5".to_string()];
+        low_borrowed.model_options = vec![
+            "claude-opus-5-5".to_string(),
+            "claude-sonnet-5-5".to_string(),
+        ];
         low_borrowed.effort = Some("auto".to_string());
 
         let mut healthy_borrowed =
@@ -5095,7 +5115,10 @@ mod tests {
         healthy_borrowed.provider_name = "ZeusNoRun · 远程共享".to_string();
         healthy_borrowed.is_official = false;
         healthy_borrowed.auto_model = true;
-        healthy_borrowed.model_options = vec!["claude-opus-5-5".to_string(), "claude-sonnet-5-5".to_string()];
+        healthy_borrowed.model_options = vec![
+            "claude-opus-5-5".to_string(),
+            "claude-sonnet-5-5".to_string(),
+        ];
         healthy_borrowed.effort = Some("auto".to_string());
 
         let specs = build_aux_candidate_specs(
@@ -5111,8 +5134,14 @@ mod tests {
             ..Default::default()
         });
         assert!(sys.contains("\"check\""));
-        assert!(!usr.contains("providerId="), "UUID noise should be omitted from Aux prompt");
-        assert!(usr.contains(",旧代"), "cross-pool older opus-5 should be tagged 旧代");
+        assert!(
+            !usr.contains("providerId="),
+            "UUID noise should be omitted from Aux prompt"
+        );
+        assert!(
+            usr.contains(",旧代"),
+            "cross-pool older opus-5 should be tagged 旧代"
+        );
         let pos_zeus = usr.find("[#2]").expect("zeus line");
         let pos_low = usr.find("[#1]").expect("low-quota borrowed line");
         let pos_relay = usr.find("[#0]").expect("relay line");
