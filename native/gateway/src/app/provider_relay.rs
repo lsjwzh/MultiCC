@@ -1097,9 +1097,8 @@ pub async fn handle_inference(
             | InferenceLane::ClaudeRemote
             | InferenceLane::ClaudeCliRelay => {
                 let tail_lower = tail_owned.to_ascii_lowercase();
-                (tail_lower.ends_with("messages")
-                    || tail_lower.ends_with("messages/count_tokens"))
-                .then_some(multicc_cpr::payload_prune::Protocol::ClaudeMessages)
+                (tail_lower.ends_with("messages") || tail_lower.ends_with("messages/count_tokens"))
+                    .then_some(multicc_cpr::payload_prune::Protocol::ClaudeMessages)
             }
         }
     } else {

@@ -332,7 +332,8 @@ pub fn prune_codex_rollout_file(
         return Ok(None);
     }
 
-    let mut replacements: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+    let mut replacements: std::collections::HashMap<usize, String> =
+        std::collections::HashMap::new();
     for (ci, cand) in candidates.into_iter().enumerate() {
         if !modified_flags[ci] {
             continue;
@@ -436,7 +437,8 @@ mod tests {
     #[test]
     fn prunes_older_tool_images_preserving_recent_user_images_and_verbatim_lines() {
         let img = format!("data:image/png;base64,{}", "X".repeat(24_000));
-        let meta = r#"{"type":"session_meta","payload":{"id":"t1","model_provider":"multicc_native"}}"#;
+        let meta =
+            r#"{"type":"session_meta","payload":{"id":"t1","model_provider":"multicc_native"}}"#;
         let user_msg = json!({
             "type": "response_item",
             "payload": {
