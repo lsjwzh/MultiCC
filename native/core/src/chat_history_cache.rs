@@ -219,7 +219,7 @@ pub struct FileStamp {
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
     #[cfg(not(unix))]
-    created: Option<SystemTime>,
+    identity: (u64, u64),
 }
 
 pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
@@ -233,8 +233,57 @@ pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
             (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
         },
         #[cfg(not(unix))]
-        created: meta.created().ok(),
+        identity: windows_file_identity(path)?,
     })
+}
+
+/// Windows `Metadata` has no inode, and the creation time is unreliable as an
+/// identity: file-system tunneling copies the replaced file's creation time onto
+/// a renamed-in replacement, so a same-length rename-replace inside one ~15.6ms
+/// timestamp tick produced an identical stamp and `scan_reply` missed the change.
+/// Every NTFS/ReFS file instead carries a stable volume-relative reference number
+/// that differs whenever a distinct file occupies the path. Reading it needs only
+/// an open handle plus `GetFileInformationByHandle` (stat-level, no content read),
+/// so the cheap "unchanged" gate stays intact while a rename-replace is always
+/// detected — the analogue of the unix `(dev, ino)`.
+#[cfg(not(unix))]
+fn windows_file_identity(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+
+    // BY_HANDLE_FILE_INFORMATION: attributes plus three FILETIMEs fill the first
+    // seven DWORDs, then the volume serial, then size high/low and the link
+    // count, then the 64-bit file index split across the final two DWORDs.
+    #[repr(C)]
+    struct FileInformation {
+        before_serial: [u32; 7],
+        volume_serial_number: u32,
+        before_index: [u32; 3],
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        #[link_name = "GetFileInformationByHandle"]
+        fn get_file_information_by_handle(
+            file: *mut std::ffi::c_void,
+            information: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+
+    let file = fs::File::open(path)?;
+    let mut information = std::mem::MaybeUninit::<FileInformation>::uninit();
+    // SAFETY: the handle stays open and the API writes the full output structure
+    // on success; a failed call is never read.
+    let success = unsafe {
+        get_file_information_by_handle(file.as_raw_handle(), information.as_mut_ptr().cast())
+    };
+    if success == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the successful call initialized the complete output structure.
+    let information = unsafe { information.assume_init() };
+    let index = ((information.file_index_high as u64) << 32) | (information.file_index_low as u64);
+    Ok((information.volume_serial_number as u64, index))
 }
 
 #[derive(Clone, Debug)]
