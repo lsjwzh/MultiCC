@@ -217,8 +217,10 @@ async fn client_with(url: &Url) -> Result<Client, Error> {
 }
 
 /// Event streams must not inherit the request deadline: idle gaps are normal.
+/// They share the pooled client so every stream request does not rebuild the
+/// TLS configuration (which parses every root anchor) from scratch.
 pub async fn stream_client(url: &Url) -> Result<Client, Error> {
-    client_with(url).await
+    pooled_client(url).await
 }
 
 pub(crate) fn has_certificate_error(error: &(dyn std::error::Error + 'static)) -> bool {
