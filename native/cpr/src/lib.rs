@@ -6,4 +6,5 @@ pub mod plan;
 pub mod transport;
 
 pub mod codex_official;
+pub mod payload_prune;
 pub mod provider_host;

@@ -312,7 +312,7 @@ fn source_catalog(facts: &Value, app_type: &str, id: &str, now: i64) -> (u16, Va
     )
 }
 
-const MAX_INFERENCE_BODY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_INFERENCE_BODY_BYTES: usize = multicc_cpr::payload_prune::HARD_READ_LIMIT_BYTES;
 const INFERENCE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const INFERENCE_HEADERS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
@@ -1043,12 +1043,16 @@ pub async fn handle_inference(
     {
         Ok(bytes) => bytes.to_bytes(),
         Err(_) => {
-            return express::json(
-                &ctx,
-                413,
-                &json!({"error": "request body too large", "code": "PAYLOAD_TOO_LARGE"}),
-                NO_STORE,
+            let err_body = multicc_cpr::payload_prune::payload_too_large_body(
+                format!(
+                    "请求体超过中继最大读取上限（{}），无法安全转发；请压缩上下文后重试。",
+                    multicc_cpr::payload_prune::format_mib(MAX_INFERENCE_BODY_BYTES)
+                ),
+                None,
+                None,
+                MAX_INFERENCE_BODY_BYTES,
             );
+            return express::json(&ctx, 413, &err_body, NO_STORE);
         }
     };
 
@@ -1081,6 +1085,59 @@ pub async fn handle_inference(
     }
 
     let mut outgoing_body = collected.to_vec();
+    let prune_protocol = if parts.method == Method::POST {
+        match lane {
+            InferenceLane::Codex => {
+                let api_tail = normalize_codex_tail(&tail_owned);
+                (api_tail.eq_ignore_ascii_case("responses")
+                    || api_tail.eq_ignore_ascii_case("v1/responses"))
+                .then_some(multicc_cpr::payload_prune::Protocol::CodexResponses)
+            }
+            InferenceLane::ClaudeAux
+            | InferenceLane::ClaudeRemote
+            | InferenceLane::ClaudeCliRelay => {
+                let tail_lower = tail_owned.to_ascii_lowercase();
+                (tail_lower.ends_with("messages")
+                    || tail_lower.ends_with("messages/count_tokens"))
+                .then_some(multicc_cpr::payload_prune::Protocol::ClaudeMessages)
+            }
+        }
+    } else {
+        None
+    };
+    let relay_prune_policy = multicc_cpr::payload_prune::PrunePolicy::provider_relay();
+    let incoming_body_len = outgoing_body.len();
+    if let Some(proto) = prune_protocol {
+        if let Some(report) = multicc_cpr::payload_prune::prune_bytes_if_needed(
+            proto,
+            &mut outgoing_body,
+            relay_prune_policy,
+        ) {
+            eprintln!(
+                "[multicc-relay] pruned {} old tool image(s) ({} entry/entries, {} kept) for provider {}: {} -> {}",
+                report.pruned_images,
+                report.pruned_entries,
+                report.kept_images,
+                provider_id,
+                multicc_cpr::payload_prune::format_mib(report.before_bytes),
+                multicc_cpr::payload_prune::format_mib(report.after_bytes),
+            );
+        }
+        if outgoing_body.len() > relay_prune_policy.max_forward_bytes {
+            let err_body = multicc_cpr::payload_prune::payload_too_large_body(
+                format!(
+                    "请求体过大（原始 {}，裁剪旧工具图片后仍为 {}，超过中继上限 {}）。请压缩上下文后重试。",
+                    multicc_cpr::payload_prune::format_mib(incoming_body_len),
+                    multicc_cpr::payload_prune::format_mib(outgoing_body.len()),
+                    multicc_cpr::payload_prune::format_mib(relay_prune_policy.max_forward_bytes),
+                ),
+                Some(incoming_body_len),
+                Some(outgoing_body.len()),
+                relay_prune_policy.max_forward_bytes,
+            );
+            return express::json(&ctx, 413, &err_body, NO_STORE);
+        }
+    }
     let target_url = if lane == InferenceLane::Codex {
         let cfg = settings_config_object(&record);
         let is_official_id = provider_id == "codex-official"
@@ -1258,32 +1315,56 @@ pub async fn handle_inference(
 
     let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
         .unwrap_or(reqwest::Method::POST);
-    let mut req_builder = client.request(method, &target_url);
-    for (name, val) in &forward_headers {
-        req_builder = req_builder.header(name.as_str(), val.as_str());
-    }
-    if !outgoing_body.is_empty() {
-        req_builder = req_builder.body(outgoing_body);
-    }
+    let mut outgoing_bytes = axum::body::Bytes::from(outgoing_body);
+    let mut pruned_on_upstream_413 = false;
+    let upstream = loop {
+        let mut req_builder = client.request(method.clone(), &target_url);
+        for (name, val) in &forward_headers {
+            req_builder = req_builder.header(name.as_str(), val.as_str());
+        }
+        if !outgoing_bytes.is_empty() {
+            req_builder = req_builder.body(outgoing_bytes.clone());
+        }
 
-    let upstream = match tokio::time::timeout(INFERENCE_HEADERS_TIMEOUT, req_builder.send()).await {
-        Ok(Ok(resp)) => resp,
-        Ok(Err(error)) => {
-            return express::json(
-                &ctx,
-                502,
-                &json!({"error": format!("upstream request failed: {error}"), "code": "UPSTREAM_UNREACHABLE"}),
-                NO_STORE,
-            );
+        let resp = match tokio::time::timeout(INFERENCE_HEADERS_TIMEOUT, req_builder.send()).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(error)) => {
+                return express::json(
+                    &ctx,
+                    502,
+                    &json!({"error": format!("upstream request failed: {error}"), "code": "UPSTREAM_UNREACHABLE"}),
+                    NO_STORE,
+                );
+            }
+            Err(_) => {
+                return express::json(
+                    &ctx,
+                    504,
+                    &json!({"error": "upstream response headers timed out", "code": "UPSTREAM_TIMEOUT"}),
+                    NO_STORE,
+                );
+            }
+        };
+        if resp.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE && !pruned_on_upstream_413 {
+            if let Some(proto) = prune_protocol {
+                let mut candidate = outgoing_bytes.to_vec();
+                if let Some(report) =
+                    multicc_cpr::payload_prune::prune_bytes_for_upstream_413(proto, &mut candidate)
+                {
+                    eprintln!(
+                        "[multicc-relay] upstream returned 413 for provider {}; pruned {} tool image(s) ({} -> {}) and retrying once",
+                        provider_id,
+                        report.pruned_images,
+                        multicc_cpr::payload_prune::format_mib(report.before_bytes),
+                        multicc_cpr::payload_prune::format_mib(report.after_bytes),
+                    );
+                    outgoing_bytes = axum::body::Bytes::from(candidate);
+                    pruned_on_upstream_413 = true;
+                    continue;
+                }
+            }
         }
-        Err(_) => {
-            return express::json(
-                &ctx,
-                504,
-                &json!({"error": "upstream response headers timed out", "code": "UPSTREAM_TIMEOUT"}),
-                NO_STORE,
-            );
-        }
+        break resp;
     };
 
     let status = upstream.status().as_u16();
