@@ -585,6 +585,30 @@ pub fn ensure_turn_rollout(
     }
 }
 
+/// Locate the active Codex rollout JSONL file for a turn in either the managed
+/// per-session `CODEX_HOME` (`managed == true`) or `~/.codex` (`managed == false`).
+pub fn find_turn_rollout(
+    home_dir: &Path,
+    logical_session_id: &str,
+    native_session_id: &str,
+    managed: bool,
+) -> Result<Option<PathBuf>, String> {
+    if native_session_id.is_empty() {
+        return Ok(None);
+    }
+    identity(native_session_id)?;
+    identity(logical_session_id)?;
+    let root = if managed {
+        let canonical = canonical_home(home_dir, logical_session_id).join("sessions");
+        check_canonical_ancestors(&canonical)?;
+        canonical
+    } else {
+        home_dir.join(".codex/sessions")
+    };
+    let mut inspected = 0;
+    find(&root, native_session_id, &mut inspected)
+}
+
 pub fn request(input: &str) -> Result<String, String> {
     let input: Input = crate::json_lenient::from_str(input).map_err(|e| e.to_string())?;
     serde_json::to_string(&prepare(&input)?).map_err(|e| e.to_string())

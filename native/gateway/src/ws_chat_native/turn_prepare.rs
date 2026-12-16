@@ -257,6 +257,7 @@ pub(super) async fn prepare_turn(
     {
         eprintln!("[multicc-gateway] auto idle context rollover skipped ({id}): {error}");
     }
+    prune_claude_transcript_before_turn(app, id, state).await?;
     let is_system_session = prompt_assembly::is_system_session(&state.stored.record);
     let has_pending_checkpoint = history::pending_checkpoint(&state.stored.record).is_some();
 
@@ -861,6 +862,168 @@ async fn consume_smart_tier_nudge(app: &Arc<App>, id: &str) {
     .await;
 }
 
+fn format_mb(bytes: f64) -> String {
+    format!("{:.2}MB", bytes / (1024.0 * 1024.0))
+}
+
+fn claude_session_ref(record: &V) -> multicc_core::transcript_prune::ClaudeSessionRef {
+    let cli_states = record.get("cliStates");
+    let claude_state = cli_states.and_then(|states| states.get("claude"));
+    let claude_exp_state = cli_states.and_then(|states| states.get("claude-exp"));
+    multicc_core::transcript_prune::ClaudeSessionRef {
+        cli: optional_text(record, "cli"),
+        stream_session_id: optional_text(record, "_streamSessionId"),
+        cli_session_id: optional_text(record, "cliSessionId"),
+        claude_stream_session_id: claude_state
+            .and_then(|state| optional_text(state, "streamSessionId")),
+        claude_cli_session_id: claude_state.and_then(|state| optional_text(state, "cliSessionId")),
+        claude_exp_stream_session_id: claude_exp_state
+            .and_then(|state| optional_text(state, "streamSessionId")),
+        claude_exp_cli_session_id: claude_exp_state
+            .and_then(|state| optional_text(state, "cliSessionId")),
+    }
+}
+
+/// Prune oversized Claude transcripts (active or dormant in `cliStates`) before
+/// resuming. If an active Claude transcript was trimmed while a resident Claude
+/// process is still alive, request a resident recycle so the process restarts
+/// against the pruned file instead of its untrimmed in-memory state.
+async fn prune_claude_transcript_before_turn(
+    app: &App,
+    id: &str,
+    state: &Session,
+) -> Result<(), (&'static str, String)> {
+    let session_ref = claude_session_ref(&state.stored.record);
+    let cwd = state.stored.cwd.to_string_lossy().into_owned();
+    let home = app.home_dir.to_string_lossy().into_owned();
+    let outcome = match shell::blocking(move || {
+        Ok(multicc_core::transcript_prune::prune_session_claude(
+            &cwd,
+            &session_ref,
+            &home,
+            &multicc_core::transcript_prune::Options::default(),
+        ))
+    })
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            eprintln!("[multicc-gateway] claude transcript prune failed ({id}): {error}");
+            return Ok(());
+        }
+    };
+
+    for item in &outcome.errors {
+        eprintln!(
+            "[multicc-gateway] claude transcript prune error ({id}, {:?}): {}",
+            item.cli_session_id, item.error
+        );
+    }
+
+    for item in &outcome.pruned {
+        let report = &item.report;
+        eprintln!(
+            "[multicc-gateway] claude transcript pruned ({id}, {:?}): {} -> {} ({}, elided={}, dropped={})",
+            item.cli_session_id,
+            format_mb(report.before_bytes),
+            format_mb(report.after_bytes),
+            report.strategy,
+            report.elided_entries,
+            report.dropped_lines,
+        );
+        if report.context_affected {
+            let detail = if report.lost_turns > 0 {
+                format!("已丢弃 {} 轮最早的对话", report.lost_turns)
+            } else {
+                format!("已压缩 {} 条过大的工具输出", report.elided_entries)
+            };
+            let prefix = if outcome.active_claude {
+                "上下文已自动整理"
+            } else {
+                "Claude 历史上下文已自动整理"
+            };
+            app.native_chat.publish(
+                id,
+                value(json!({
+                    "type": "system",
+                    "subtype": "context_pruned",
+                    "message": format!(
+                        "{prefix}：{} → {}，{detail}。",
+                        format_mb(report.before_bytes),
+                        format_mb(report.after_bytes),
+                    ),
+                })),
+                false,
+            );
+        }
+    }
+
+    if outcome.active_claude && outcome.any_context_affected && state.resident_claude.is_some() {
+        return Err((
+            "resident_recycle_required",
+            "Claude transcript pruned on disk".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Prune oversized historical tool-output images from a Codex rollout JSONL
+/// right before resuming so disk history does not snowball across turns.
+async fn prune_codex_rollout_before_turn(app: &App, id: &str, thread: &str, managed: bool) {
+    let home_dir = app.home_dir.clone();
+    let session_id = id.to_owned();
+    let native_id = thread.to_owned();
+    let report = match shell::blocking(move || {
+        let Some(path) = multicc_core::cli_switch_route::find_turn_rollout(
+            &home_dir,
+            &session_id,
+            &native_id,
+            managed,
+        )?
+        else {
+            return Ok(None);
+        };
+        multicc_core::transcript_prune::prune_codex_rollout_file(
+            &path,
+            &multicc_core::transcript_prune::CodexPruneOptions::default(),
+        )
+    })
+    .await
+    {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!("[multicc-gateway] codex rollout prune skipped ({id}): {error}");
+            return;
+        }
+    };
+    let Some(report) = report else {
+        return;
+    };
+    eprintln!(
+        "[multicc-gateway] codex rollout pruned ({id}): {} -> {} (omitted {} image(s) across {} entry/entries, kept {})",
+        format_mb(report.before_bytes as f64),
+        format_mb(report.after_bytes as f64),
+        report.pruned_images,
+        report.pruned_entries,
+        report.kept_images,
+    );
+    app.native_chat.publish(
+        id,
+        value(json!({
+            "type": "system",
+            "subtype": "context_pruned",
+            "message": format!(
+                "上下文已自动整理：{} → {}，已省略 {} 张较早的工具图片（保留 {} 张）。",
+                format_mb(report.before_bytes as f64),
+                format_mb(report.after_bytes as f64),
+                report.pruned_images,
+                report.kept_images,
+            ),
+        })),
+        false,
+    );
+}
+
 async fn open_provider_proxy_for_runner(
     app: &App,
     id: &str,
@@ -906,16 +1069,18 @@ async fn open_provider_proxy_for_runner(
             if let Some(thread) = options.thread.clone() {
                 let home_dir = app.home_dir.clone();
                 let session_id = id.to_owned();
+                let ensure_thread = thread.clone();
                 shell::blocking(move || {
                     multicc_core::cli_switch_route::ensure_turn_rollout(
                         &home_dir,
                         &session_id,
-                        &thread,
+                        &ensure_thread,
                         true,
                     )
                 })
                 .await
                 .map_err(|error| ("chat_provider_unavailable", error))?;
+                prune_codex_rollout_before_turn(app, id, &thread, true).await;
             }
             options.model = provider.model.clone();
             if let Some(effort) = provider.effort() {
@@ -938,16 +1103,18 @@ async fn open_provider_proxy_for_runner(
             if let Some(thread) = options.thread.clone() {
                 let home_dir = app.home_dir.clone();
                 let session_id = id.to_owned();
+                let ensure_thread = thread.clone();
                 shell::blocking(move || {
                     multicc_core::cli_switch_route::ensure_turn_rollout(
                         &home_dir,
                         &session_id,
-                        &thread,
+                        &ensure_thread,
                         false,
                     )
                 })
                 .await
                 .map_err(|error| ("chat_provider_unavailable", error))?;
+                prune_codex_rollout_before_turn(app, id, &thread, false).await;
             }
             None
         }

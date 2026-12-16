@@ -2092,5 +2092,11 @@ pub fn triggers_for_js(
     Ok(triggers_for(file_bytes, largest, &options))
 }
 
+pub mod codex;
+pub use codex::{
+    prune_codex_rollout_file, CodexPruneOptions, CodexPruneReport, DEFAULT_CODEX_TARGET_BYTES,
+    DEFAULT_CODEX_TRIGGER_BYTES,
+};
+
 #[cfg(test)]
 mod tests;

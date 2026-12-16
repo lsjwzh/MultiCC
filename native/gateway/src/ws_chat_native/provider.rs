@@ -32,7 +32,7 @@ use std::{
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use url::Url;
 
-const MAX_REQUEST: usize = 25 * 1024 * 1024;
+const MAX_REQUEST: usize = multicc_cpr::payload_prune::HARD_READ_LIMIT_BYTES;
 const MODEL_KEYS: [&str; 5] = [
     "ANTHROPIC_MODEL",
     "ANTHROPIC_DEFAULT_SONNET_MODEL",
@@ -3927,9 +3927,62 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
             Ok(text) => text.to_owned(),
             Err(_) => return StatusCode::BAD_REQUEST.into_response(),
         },
-        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(_) => {
+            return payload_too_large_response(
+                format!(
+                    "请求体超过本地代理最大读取上限（{}），无法安全转发；请压缩上下文或新建会话后重试。",
+                    multicc_cpr::payload_prune::format_mib(MAX_REQUEST)
+                ),
+                None,
+                None,
+                MAX_REQUEST,
+            );
+        }
     };
     let mut body: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let prune_protocol = match (base_provider.protocol, head.method.as_str(), path) {
+        ("codex", "POST", "responses" | "sub/responses") => {
+            Some(multicc_cpr::payload_prune::Protocol::CodexResponses)
+        }
+        ("claude", "POST", "v1/messages" | "v1/messages/count_tokens") => {
+            Some(multicc_cpr::payload_prune::Protocol::ClaudeMessages)
+        }
+        _ => None,
+    };
+    let proxy_prune_policy = multicc_cpr::payload_prune::PrunePolicy::local_proxy();
+    let incoming_raw_len = raw.len();
+    if let Some(proto) = prune_protocol {
+        if let Some(report) = multicc_cpr::payload_prune::prune_parsed_if_needed(
+            proto,
+            &mut body,
+            &mut raw,
+            proxy_prune_policy,
+        ) {
+            eprintln!(
+                "[multicc-gateway] pruned {} old tool image(s) ({} entry/entries, {} kept) from {} request ({}): {} -> {}",
+                report.pruned_images,
+                report.pruned_entries,
+                report.kept_images,
+                base_provider.protocol,
+                state.session,
+                multicc_cpr::payload_prune::format_mib(report.before_bytes),
+                multicc_cpr::payload_prune::format_mib(report.after_bytes),
+            );
+        }
+        if raw.len() > proxy_prune_policy.max_forward_bytes {
+            return payload_too_large_response(
+                format!(
+                    "请求体过大（原始 {}，裁剪旧工具图片后仍为 {}，超过本地代理上限 {}）。文本上下文或单条工具输出过长，请压缩上下文后重试。",
+                    multicc_cpr::payload_prune::format_mib(incoming_raw_len),
+                    multicc_cpr::payload_prune::format_mib(raw.len()),
+                    multicc_cpr::payload_prune::format_mib(proxy_prune_policy.max_forward_bytes),
+                ),
+                Some(incoming_raw_len),
+                Some(raw.len()),
+                proxy_prune_policy.max_forward_bytes,
+            );
+        }
+    }
     let mut is_subagent = false;
     let mut role = "main".to_owned();
     let mut agent_role = String::new();
@@ -4012,6 +4065,7 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
     let mut tried_ids = vec![current_provider.id.clone()];
     let mut hop: usize = 0;
     let mut stripped_thinking_for_hop = false;
+    let mut pruned_on_upstream_413 = false;
     let mut last_fault_reason = String::from("rate_limit");
 
     loop {
@@ -4210,6 +4264,26 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
                 }
             };
             let (err_code, err_snippet) = extract_error_snippet(&error_body.data, &secrets);
+            if status == StatusCode::PAYLOAD_TOO_LARGE && !pruned_on_upstream_413 {
+                if let Some(proto) = prune_protocol {
+                    if let Some(report) = multicc_cpr::payload_prune::prune_value_for_upstream_413(
+                        proto,
+                        &mut current_body,
+                        &mut current_raw,
+                    ) {
+                        eprintln!(
+                            "[multicc-gateway] upstream returned 413 for {} ({}); pruned {} tool image(s) ({} -> {}) and retrying once",
+                            current_provider.protocol,
+                            state.session,
+                            report.pruned_images,
+                            multicc_cpr::payload_prune::format_mib(report.before_bytes),
+                            multicc_cpr::payload_prune::format_mib(report.after_bytes),
+                        );
+                        pruned_on_upstream_413 = true;
+                        continue;
+                    }
+                }
+            }
             if failover_enabled
                 && (hop > 0 || was_hot_switched)
                 && status == StatusCode::BAD_REQUEST
@@ -4439,6 +4513,24 @@ impl Drop for ProviderBody {
 fn sanitized_header(value: &Value, secrets: &Secrets) -> Option<HeaderValue> {
     let parts = redact_fragments(vec![JsString::from_rust_str(value.as_str()?)], secrets);
     HeaderValue::from_str(&parts.first()?.to_string_lossy()).ok()
+}
+
+fn payload_too_large_response(
+    message: String,
+    before_bytes: Option<usize>,
+    after_bytes: Option<usize>,
+    max_bytes: usize,
+) -> Response {
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        axum::Json(multicc_cpr::payload_prune::payload_too_large_body(
+            message,
+            before_bytes,
+            after_bytes,
+            max_bytes,
+        )),
+    )
+        .into_response()
 }
 
 fn upstream_error(message: String) -> Response {
@@ -6385,6 +6477,156 @@ mod tests {
         srv_a.abort();
         srv_b.abort();
         srv_c.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn codex_proxy_prunes_oversized_tool_images_and_retries_upstream_413() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-codex-prune-proxy-{}",
+            random_id::prefixed_id("t").unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let seen_bodies: Arc<tokio::sync::Mutex<Vec<Value>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_bodies);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+
+        // Mock upstream accepts request #1 (oversized -> pre-pruned by local proxy),
+        // then rejects request #2 with 413 if it still contains tool images, and
+        // accepts request #3 (the aggressive-prune retry).
+        let mock = Router::new().fallback(move |req: Request| {
+            let seen = Arc::clone(&seen_clone);
+            let calls = Arc::clone(&calls_clone);
+            async move {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let bytes = to_bytes(req.into_body(), MAX_REQUEST).await.unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                seen.lock().await.push(body.clone());
+                if n == 2 {
+                    return (
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        axum::Json(json!({"error": {"message": "upstream limit"}})),
+                    )
+                        .into_response();
+                }
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({"id": format!("resp_{n}"), "bytes": bytes.len()})),
+                )
+                    .into_response()
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let provider = Provider::configured_codex(
+            json!({
+                "id": "codex-test",
+                "name": "Codex Test",
+                "appType": "codex",
+                "settingsConfig": {
+                    "auth": { "OPENAI_API_KEY": "sk-test" },
+                    "config": format!(
+                        "model = \"gpt-5.4\"\nmodel_provider = \"custom\"\n[model_providers.custom]\nname = \"custom\"\nbase_url = \"http://{addr}\"\nenv_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\n"
+                    )
+                }
+            }),
+            "codex-test".to_owned(),
+            Some("gpt-5.4".to_owned()),
+            &dir,
+            &dir,
+        )
+        .unwrap();
+
+        let (proxy, endpoint, token) = provider.start_proxy("sess-codex-prune").await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1) >14 MiB Codex payload (4 x 4 MiB tool images + 1 user image) -> local proxy prunes oldest tool images.
+        let big_img = format!("data:image/png;base64,{}", "A".repeat(4 * 1024 * 1024));
+        let user_img = format!("data:image/png;base64,{}", "U".repeat(128 * 1024));
+        let resp1 = client
+            .post(format!("{endpoint}/responses"))
+            .header("authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "model": "gpt-5.4",
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "check this"},
+                            {"type": "input_image", "image_url": user_img}
+                        ]
+                    },
+                    {"type": "custom_tool_call_output", "call_id": "c1", "output": [{"type": "input_text", "text": "t1"}, {"type": "input_image", "image_url": big_img}]},
+                    {"type": "custom_tool_call_output", "call_id": "c2", "output": [{"type": "input_text", "text": "t2"}, {"type": "input_image", "image_url": big_img}]},
+                    {"type": "custom_tool_call_output", "call_id": "c3", "output": [{"type": "input_text", "text": "t3"}, {"type": "input_image", "image_url": big_img}]},
+                    {"type": "custom_tool_call_output", "call_id": "c4", "output": [{"type": "input_text", "text": "t4"}, {"type": "input_image", "image_url": big_img}]}
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let first_seen = seen_bodies.lock().await[0].clone();
+        // User image kept, oldest tool images pruned, latest tool image kept.
+        assert_eq!(first_seen["input"][0]["content"][1]["type"], "input_image");
+        assert_eq!(first_seen["input"][1]["output"][1]["type"], "input_text");
+        assert_eq!(first_seen["input"][2]["output"][1]["type"], "input_text");
+        assert_eq!(first_seen["input"][3]["output"][1]["type"], "input_text");
+        assert_eq!(first_seen["input"][4]["output"][1]["type"], "input_image");
+
+        // 2) Sub-threshold payload rejected by upstream with 413 -> proxy aggressively prunes and retries once.
+        let med_img = format!("data:image/png;base64,{}", "M".repeat(256 * 1024));
+        let resp2 = client
+            .post(format!("{endpoint}/responses"))
+            .header("authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "model": "gpt-5.4",
+                "input": [
+                    {"type": "custom_tool_call_output", "call_id": "m1", "output": [{"type": "input_text", "text": "old"}, {"type": "input_image", "image_url": med_img}]},
+                    {"type": "custom_tool_call_output", "call_id": "m2", "output": [{"type": "input_text", "text": "new"}, {"type": "input_image", "image_url": med_img}]}
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let retried = seen_bodies.lock().await[2].clone();
+        assert_eq!(retried["input"][0]["output"][1]["type"], "input_text");
+        assert_eq!(retried["input"][1]["output"][1]["type"], "input_image");
+
+        // 3) Unprunable >24 MiB pure-text payload -> structured 413 JSON (not empty Unknown error).
+        let huge_text = "T".repeat(25 * 1024 * 1024);
+        let resp3 = client
+            .post(format!("{endpoint}/responses"))
+            .header("authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "model": "gpt-5.4",
+                "input": [
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": huge_text}]}
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp3.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let err_json: Value = resp3.json().await.unwrap();
+        assert_eq!(err_json["code"], "PAYLOAD_TOO_LARGE");
+        assert!(err_json["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("请求体过大"));
+
+        drop(proxy);
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
