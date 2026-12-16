@@ -1825,6 +1825,7 @@ dependencies = [
  "reqwest",
  "ring",
  "rusqlite",
+ "rustls-native-certs",
  "ryu-js",
  "scrypt",
  "serde",

@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -109,19 +109,109 @@ pub async fn addresses(url: &Url) -> Result<Vec<SocketAddr>, Error> {
     Ok(addresses)
 }
 
+type Roots = Arc<Vec<reqwest::Certificate>>;
+
+/// `reqwest` with `rustls-tls-native-roots` reloads and re-parses the OS root
+/// store every time a client is built. On macOS that is one Security call per
+/// root certificate, and stream clients are built per request, so the store is
+/// read once per process instead and handed to every machine client.
+static NATIVE_ROOTS: tokio::sync::OnceCell<Roots> = tokio::sync::OnceCell::const_new();
+
+#[derive(Debug)]
+struct RootsUnavailable;
+
+fn roots_from(certs: Vec<reqwest::Certificate>) -> Result<Roots, RootsUnavailable> {
+    // Same tolerance as reqwest: skip entries the parser rejects, and only
+    // treat the store as unusable when nothing valid came back.
+    if certs.is_empty() {
+        return Err(RootsUnavailable);
+    }
+    Ok(Arc::new(certs))
+}
+
+fn load_native_roots() -> Result<Roots, RootsUnavailable> {
+    roots_from(
+        rustls_native_certs::load_native_certs()
+            .certs
+            .iter()
+            .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok())
+            .collect(),
+    )
+}
+
+/// A failed or empty load is not cached: that client falls back to reqwest's
+/// own store, and the next one tries the shared load again.
+async fn shared_roots_from(
+    cell: &'static tokio::sync::OnceCell<Roots>,
+    load: fn() -> Result<Roots, RootsUnavailable>,
+) -> Option<Roots> {
+    cell.get_or_try_init(|| async {
+        match tokio::task::spawn_blocking(load).await {
+            Ok(Ok(roots)) => Ok(roots),
+            _ => Err(RootsUnavailable),
+        }
+    })
+    .await
+    .ok()
+    .cloned()
+}
+
+async fn native_roots() -> Option<Roots> {
+    shared_roots_from(&NATIVE_ROOTS, load_native_roots).await
+}
+
+/// Where a machine client's trust anchors come from.
+#[derive(Debug, Clone)]
+struct Trust {
+    built_in_native_certs: bool,
+    shared_roots: Option<Roots>,
+}
+
+impl Trust {
+    /// Redirects are disabled, so plain HTTP never speaks TLS and loads nothing.
+    fn plain_http() -> Self {
+        Self {
+            built_in_native_certs: false,
+            shared_roots: None,
+        }
+    }
+
+    /// HTTPS trusts the shared copy of the OS root store. Without one, reqwest
+    /// loads the store itself, as every client did before the copy existed.
+    fn https(shared_roots: Option<Roots>) -> Self {
+        Self {
+            built_in_native_certs: shared_roots.is_none(),
+            shared_roots,
+        }
+    }
+
+    fn apply(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        let builder = builder.tls_built_in_native_certs(self.built_in_native_certs);
+        match &self.shared_roots {
+            Some(roots) => roots
+                .iter()
+                .cloned()
+                .fold(builder, |builder, root| builder.add_root_certificate(root)),
+            None => builder,
+        }
+    }
+}
+
 async fn client_with(url: &Url) -> Result<Client, Error> {
     let addresses = addresses(url).await?;
-    let mut builder = Client::builder()
+    let trust = match url.scheme() {
+        // The first HTTPS client pays the one-time OS root store read, off
+        // the async workers; every later client only pins DNS.
+        "http" => Trust::plain_http(),
+        _ => Trust::https(native_roots().await),
+    };
+    let builder = Client::builder()
         .redirect(Policy::none())
         .no_proxy()
         .connect_timeout(Duration::from_secs(8))
         .resolve_to_addrs(url.host_str().unwrap().trim_matches(['[', ']']), &addresses);
-    if url.scheme() == "http" {
-        // Redirects are disabled, so plain HTTP never speaks TLS and does not
-        // need to reload the OS root certificate store on every call.
-        builder = builder.tls_built_in_native_certs(false);
-    }
-    builder
+    trust
+        .apply(builder)
         .build()
         .map_err(|_| fail(503, "machine_transport_unavailable", "电脑连接暂时不可用"))
 }
@@ -385,4 +475,86 @@ pub fn response_json(response: &Value) -> Result<Value, Error> {
             "目标地址没有返回有效的电脑数据",
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn certificate() -> reqwest::Certificate {
+        reqwest::Certificate::from_der(&[1, 2, 3]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn shared_roots_are_loaded_once_and_handed_out_as_one_copy() {
+        static CELL: tokio::sync::OnceCell<Roots> = tokio::sync::OnceCell::const_new();
+        static LOADS: AtomicUsize = AtomicUsize::new(0);
+        fn load() -> Result<Roots, RootsUnavailable> {
+            LOADS.fetch_add(1, Ordering::SeqCst);
+            roots_from(vec![certificate()])
+        }
+
+        let (first, second) = tokio::join!(
+            shared_roots_from(&CELL, load),
+            shared_roots_from(&CELL, load)
+        );
+        let first = first.unwrap();
+        assert!(Arc::ptr_eq(&first, &second.unwrap()));
+        assert!(Arc::ptr_eq(
+            &first,
+            &shared_roots_from(&CELL, load).await.unwrap()
+        ));
+        assert_eq!(LOADS.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_or_empty_root_load_is_not_cached_and_keeps_reqwest_fallback() {
+        static FAILED: tokio::sync::OnceCell<Roots> = tokio::sync::OnceCell::const_new();
+        static EMPTY: tokio::sync::OnceCell<Roots> = tokio::sync::OnceCell::const_new();
+        static LOADS: AtomicUsize = AtomicUsize::new(0);
+        fn fail() -> Result<Roots, RootsUnavailable> {
+            LOADS.fetch_add(1, Ordering::SeqCst);
+            Err(RootsUnavailable)
+        }
+        fn empty() -> Result<Roots, RootsUnavailable> {
+            LOADS.fetch_add(1, Ordering::SeqCst);
+            roots_from(Vec::new())
+        }
+
+        assert!(shared_roots_from(&FAILED, fail).await.is_none());
+        assert!(shared_roots_from(&FAILED, fail).await.is_none());
+        assert!(shared_roots_from(&EMPTY, empty).await.is_none());
+        assert!(shared_roots_from(&EMPTY, empty).await.is_none());
+        assert_eq!(LOADS.load(Ordering::SeqCst), 4);
+
+        // Without a shared copy, HTTPS keeps trusting reqwest's own store.
+        let fallback = Trust::https(None);
+        assert!(fallback.built_in_native_certs);
+        assert!(fallback.shared_roots.is_none());
+    }
+
+    #[test]
+    fn https_clients_trust_the_shared_roots_and_http_clients_load_none() {
+        let roots: Roots = Arc::new(vec![certificate()]);
+        let https = Trust::https(Some(roots.clone()));
+        assert!(!https.built_in_native_certs);
+        assert!(https
+            .shared_roots
+            .is_some_and(|shared| Arc::ptr_eq(&shared, &roots)));
+
+        let http = Trust::plain_http();
+        assert!(!http.built_in_native_certs);
+        assert!(http.shared_roots.is_none());
+    }
+
+    #[tokio::test]
+    async fn client_with_builds_http_and_https_clients() {
+        for raw in ["http://127.0.0.1:3000", "https://127.0.0.1:3000"] {
+            assert!(
+                client_with(&origin(raw).unwrap()).await.is_ok(),
+                "{raw} client was not built"
+            );
+        }
+    }
 }
