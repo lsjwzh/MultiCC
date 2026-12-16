@@ -23,8 +23,8 @@ use tokio::sync::Mutex;
 use multicc_core::agy_remote::{
     build_remote_agy_exec_command, build_remote_bootstrap_script, mutagen_session_name,
     parse_remote_target, posix_shell_quote, remote_workspace_rel_or_abs, workspace_hash,
-    RemoteAgyTarget, RemoteExecSpec, RemoteWorkspaceRecord, DEFAULT_REMOTE_AGY_BIN,
-    FILE_MODE_MUTAGEN, REMOTE_COMMON_PATH_EXPORT,
+    RemoteAgyTarget, RemoteExecSpec, RemoteRouterEnv, RemoteWorkspaceRecord,
+    DEFAULT_REMOTE_AGY_BIN, FILE_MODE_MUTAGEN, REMOTE_COMMON_PATH_EXPORT,
 };
 #[cfg(unix)]
 use multicc_core::mutagen_runtime::managed_mutagen_data_dir;
@@ -38,6 +38,7 @@ use crate::host_exec::{generate_token, start_host_exec_server, AsyncHook, HostEx
 
 mod mutagen_session;
 mod remote_gc;
+mod secrets;
 
 const REMOTE_WS_MARKER: &str = "MULTICC_REMOTE_WS=";
 
@@ -194,6 +195,9 @@ pub async fn run_ssh_script(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .env_remove("MULTICC_AGY_REMOTE_ACCOUNT_JSON")
+        .env_remove("MULTICC_DATA_ROOT")
+        .env_remove("MULTICC_HOST_EXEC_IDENTITY")
+        .env_remove("MULTICC_ROUTER_CAPABILITY")
         .spawn()
         .map_err(|err| format!("无法启动 SSH 客户端 ({}): {err}", ssh_bin()))?;
 
@@ -704,6 +708,9 @@ fn prepare_mutagen_ssh_env(target: &RemoteAgyTarget) -> Result<Option<(PathBuf, 
 }
 
 fn apply_mutagen_ssh_env(cmd: &mut Command, env_dirs: &Option<(PathBuf, PathBuf)>) {
+    cmd.env_remove("MULTICC_ROUTER_CAPABILITY")
+        .env_remove("MULTICC_DATA_ROOT")
+        .env_remove("MULTICC_HOST_EXEC_IDENTITY");
     if let Some((data_dir, ssh_dir)) = env_dirs {
         cmd.env("MUTAGEN_DATA_DIRECTORY", data_dir)
             .env("MUTAGEN_SSH_PATH", ssh_dir);
@@ -1041,6 +1048,19 @@ pub async fn serve(args: &[String]) -> i32 {
         hook
     });
 
+    let router_proxy = if let Some(config) = crate::cli_relay_client::LocalRouterConfig::from_env()
+    {
+        match crate::agy_router_proxy::start(config).await {
+            Ok(proxy) => Some(proxy),
+            Err(err) => {
+                emit_bridge_error(&err);
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+
     let (local_addr, server_handle) = match start_host_exec_server(HostExecServerConfig {
         local_root: local_root.clone(),
         remote_root: remote_abs_ws.clone(),
@@ -1048,6 +1068,13 @@ pub async fn serve(args: &[String]) -> i32 {
         token: token.clone(),
         before_exec: flush_hook.clone(),
         after_exec: flush_hook,
+        secrets: Some(secrets::host_exec_secrets_from_env()),
+        router: router_proxy
+            .as_ref()
+            .map(|proxy| crate::host_exec::HostExecRouter {
+                base_url: format!("http://{}", proxy.addr),
+                capability: proxy.token.clone(),
+            }),
     })
     .await
     {
@@ -1078,8 +1105,24 @@ pub async fn serve(args: &[String]) -> i32 {
         format!("http://127.0.0.1:{remote_port}")
     };
 
+    let router_port = router_proxy.as_ref().map(|_| {
+        let mut port = pick_remote_port();
+        while port == remote_port {
+            port = pick_remote_port();
+        }
+        port
+    });
+    let router_url = router_proxy.as_ref().zip(router_port).map(|(proxy, port)| {
+        let actual_port = if std::env::var("MULTICC_REMOTE_DIRECT_LOOPBACK").as_deref() == Ok("1") {
+            proxy.addr.port()
+        } else {
+            port
+        };
+        format!("http://127.0.0.1:{actual_port}")
+    });
+
     // 出口代理完全由远端 Host（VPS 上的 MultiCC）通过 `agy-host-exec` 本地解析与注入，
-    // Client 侧只建立 host_exec 回连隧道，绝不把 VPS 流量绕回开发机代理。
+    // Client 侧仅转发 host_exec 和受限 Router 流量，VPS 普通出口不绕回开发机。
     let remote_script = build_remote_agy_exec_command(&RemoteExecSpec {
         remote_agy_bin,
         remote_home: target.remote_home.as_deref(),
@@ -1090,6 +1133,17 @@ pub async fn serve(args: &[String]) -> i32 {
         file_mode: &target.file_mode,
         host_exec_url: &host_exec_url,
         host_exec_token: &token,
+        router: router_proxy
+            .as_ref()
+            .zip(router_url.as_deref())
+            .map(|(proxy, url)| RemoteRouterEnv {
+                base_url: url,
+                capability: &proxy.token,
+                session_id: &proxy.config.session_id,
+                turn_id: &proxy.config.turn_id,
+                origin_dispatch_id: &proxy.config.origin_dispatch_id,
+                image_bridge: &proxy.config.image_bridge,
+            }),
         agy_args: &flags,
         prompt: &prompt,
     });
@@ -1102,6 +1156,10 @@ pub async fn serve(args: &[String]) -> i32 {
         "127.0.0.1:{remote_port}:127.0.0.1:{}",
         local_addr.port()
     ));
+    if let Some((proxy, port)) = router_proxy.as_ref().zip(router_port) {
+        ssh_args.push("-R".to_string());
+        ssh_args.push(format!("127.0.0.1:{port}:127.0.0.1:{}", proxy.addr.port()));
+    }
     ssh_args.push(target.ssh_target.clone());
     ssh_args.push("--".to_string());
     ssh_args.push("sh".to_string());
@@ -1114,6 +1172,9 @@ pub async fn serve(args: &[String]) -> i32 {
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .env_remove("MULTICC_AGY_REMOTE_ACCOUNT_JSON")
+        .env_remove("MULTICC_DATA_ROOT")
+        .env_remove("MULTICC_HOST_EXEC_IDENTITY")
+        .env_remove("MULTICC_ROUTER_CAPABILITY")
         .spawn()
     {
         Ok(c) => c,
@@ -1183,6 +1244,7 @@ pub async fn serve(args: &[String]) -> i32 {
     }
 
     server_handle.abort();
+    drop(router_proxy);
 
     // Reclaiming idle replicas runs after the turn has fully delivered its result, so a
     // slow or failing sweep can never degrade the turn itself.

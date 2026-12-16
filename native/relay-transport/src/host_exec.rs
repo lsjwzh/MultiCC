@@ -22,20 +22,39 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
-use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
 use base64::Engine;
+use multicc_core::exact_secret::{normalize_secrets, redact_fragments, Secrets};
 use multicc_core::host_exec::{
     apply_fs_edit, clamp_timeout_ms, map_remote_to_local_cwd, map_remote_to_local_path,
     truncate_utf8_bytes, verify_bearer_token, HostExecRequest, HostExecResponse, HostFsEditRequest,
     HostFsListRequest, HostFsReadRequest, HostFsWriteRequest, HostViewImageRequest,
     MAX_OUTPUT_BYTES,
 };
+use multicc_core::js::JsString;
+use multicc_core::vault_store::{valid_name, EXCLUDED};
 
 use crate::cli_relay_attachments::{image_media_type_for_path, MAX_RELAY_IMAGE_BYTES};
 use crate::cli_relay_skills::{client_home_dir, default_readonly_skill_roots};
 
 pub type AsyncHook =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
+
+/// A locally supplied snapshot; never accept this from the remote request.
+#[derive(Default)]
+pub struct HostExecSecrets {
+    pub allowed: Vec<(String, String)>,
+    pub denied: Vec<String>,
+}
+
+pub type SecretEnvHook = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<HostExecSecrets, String>> + Send>> + Send + Sync,
+>;
+
+pub struct HostExecRouter {
+    pub base_url: String,
+    pub capability: String,
+}
 
 pub struct HostExecServerConfig {
     pub local_root: PathBuf,
@@ -44,6 +63,8 @@ pub struct HostExecServerConfig {
     pub token: String,
     pub before_exec: Option<AsyncHook>,
     pub after_exec: Option<AsyncHook>,
+    pub secrets: Option<SecretEnvHook>,
+    pub router: Option<HostExecRouter>,
 }
 
 struct ServerState {
@@ -57,6 +78,8 @@ struct ServerState {
     token: String,
     before_exec: Option<AsyncHook>,
     after_exec: Option<AsyncHook>,
+    secrets: Option<SecretEnvHook>,
+    router: Option<HostExecRouter>,
     exec_lock: Mutex<()>,
 }
 
@@ -269,6 +292,23 @@ async fn handle_exec(
         }
     }
 
+    let secrets = if let Some(hook) = &state.secrets {
+        match hook().await {
+            Ok(secrets) => secrets,
+            Err(_) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "ok": false, "error": "本机密钥策略或保险箱不可用，命令未执行"
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        HostExecSecrets::default()
+    };
+
     let timeout_ms = clamp_timeout_ms(req.timeout_ms);
     let mut cmd = if cfg!(windows) {
         let mut c = Command::new("cmd");
@@ -285,16 +325,74 @@ async fn handle_exec(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .env_remove("MULTICC_AGY_REMOTE_ACCOUNT_JSON")
+        .env_remove("MULTICC_DATA_ROOT")
+        .env_remove("MULTICC_HOST_EXEC_IDENTITY")
         .env_remove("MULTICC_HOST_EXEC_TOKEN")
+        .env_remove("MULTICC_BASE_URL")
         .env_remove("MULTICC_ROUTER_CAPABILITY");
     if let Some(extra_env) = &req.env {
         for (k, v) in extra_env {
             let key = k.trim();
-            if !key.is_empty() && !key.starts_with("MULTICC_") {
+            if valid_name(key) && !key.starts_with("MULTICC_") {
                 cmd.env(key, v);
             }
         }
     }
+
+    // Denied vault names must not leak via the bridge's inherited environment
+    // or a request-provided override. The vault overlay itself is set-if-absent.
+    for key in &secrets.denied {
+        if valid_name(key) && !EXCLUDED.iter().any(|prefix| key.starts_with(prefix)) {
+            cmd.env_remove(key);
+        }
+    }
+    let mut redact_values = Vec::new();
+    if let Some(router) = &state.router {
+        cmd.env("MULTICC_BASE_URL", &router.base_url)
+            .env("MULTICC_ROUTER_CAPABILITY", &router.capability);
+        redact_values.push(JsString::from_rust_str(&router.capability));
+    }
+    for (key, value) in &secrets.allowed {
+        if !valid_name(key)
+            || EXCLUDED.iter().any(|prefix| key.starts_with(prefix))
+            || secrets.denied.contains(key)
+            || value.is_empty()
+            || value.contains('\0')
+        {
+            continue;
+        }
+        redact_values.push(JsString::from_rust_str(value));
+        let override_value = req.env.as_ref().and_then(|env| {
+            env.iter()
+                .find(|(name, _)| name.trim() == key)
+                .map(|(_, value)| value)
+        });
+        let inherited = std::env::var_os(key);
+        if let Some(existing) = override_value {
+            redact_values.push(JsString::from_rust_str(existing));
+        } else if let Some(existing) = inherited {
+            redact_values.push(JsString::from_rust_str(&existing.to_string_lossy()));
+        } else {
+            cmd.env(key, value);
+        }
+    }
+    let mut forms = Vec::new();
+    for value in redact_values {
+        if value.len() >= 6 {
+            let bytes = value.utf8_lossy_bytes();
+            forms.push(JsString::from_rust_str(&BASE64.encode(&bytes)));
+            forms.push(JsString::from_rust_str(&URL_SAFE_NO_PAD.encode(&bytes)));
+            forms.push(JsString::from_rust_str(
+                &multicc_core::http_gate::encode_uri_component(&value.to_string_lossy()),
+            ));
+            let quoted = multicc_core::js::json_quote(&value);
+            if quoted.len() >= 2 {
+                forms.push(JsString::from_rust_str(&quoted[1..quoted.len() - 1]));
+            }
+        }
+        forms.push(value);
+    }
+    let redactions = normalize_secrets(forms);
 
     let child = match cmd.spawn() {
         Ok(child) => child,
@@ -326,8 +424,8 @@ async fn handle_exec(
                     true,
                     code,
                     false,
-                    truncate_utf8_bytes(&output.stdout, MAX_OUTPUT_BYTES),
-                    truncate_utf8_bytes(&output.stderr, MAX_OUTPUT_BYTES),
+                    redact_output(&output.stdout, &redactions),
+                    redact_output(&output.stderr, &redactions),
                     None,
                 )
             }
@@ -696,6 +794,13 @@ async fn handle_fs_view_image(
     }
 }
 
+fn redact_output(output: &[u8], secrets: &Secrets) -> String {
+    // Redact before truncating so a secret crossing the output limit cannot leak.
+    let text = String::from_utf8_lossy(output);
+    let parts = redact_fragments(vec![JsString::from_rust_str(&text)], secrets);
+    truncate_utf8_bytes(parts[0].to_string_lossy().as_bytes(), MAX_OUTPUT_BYTES)
+}
+
 /// 在 `127.0.0.1:0` 启动一次性真机执行 HTTP 服务。
 pub async fn start_host_exec_server(
     config: HostExecServerConfig,
@@ -713,6 +818,8 @@ pub async fn start_host_exec_server(
         token: config.token,
         before_exec: config.before_exec,
         after_exec: config.after_exec,
+        secrets: config.secrets,
+        router: config.router,
         exec_lock: Mutex::new(()),
     });
 
@@ -1160,6 +1267,93 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[test]
+    fn output_redaction_precedes_truncation_at_secret_boundary() {
+        let secret = "secret-crosses-output-limit";
+        let input = format!("{}{secret}", "x".repeat(MAX_OUTPUT_BYTES - 4));
+        let secrets = normalize_secrets([JsString::from_rust_str(secret)]);
+        let output = redact_output(input.as_bytes(), &secrets);
+        assert!(!output.contains("secr"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_exec_secrets_apply_policy_preserve_overrides_and_redact_output() {
+        let token = generate_token().unwrap();
+        let (addr, handle) = start_host_exec_server(HostExecServerConfig {
+            local_root: std::env::temp_dir(),
+            remote_root: "/remote".into(),
+            file_mode: "remote_mcp".into(),
+            token: token.clone(),
+            before_exec: None,
+            after_exec: None,
+            router: Some(HostExecRouter {
+                base_url: "http://127.0.0.1:12345".into(),
+                capability: "temporary-router-secret".into(),
+            }),
+            secrets: Some(Arc::new(|| {
+                Box::pin(async {
+                    Ok(HostExecSecrets {
+                        allowed: vec![
+                            ("MULTICC_TEST_VAULT".into(), "excluded-value".into()),
+                            ("INJECT_TEST_KEY".into(), "secret+value/123".into()),
+                            ("OVERRIDE_TEST_KEY".into(), "vault-value-123".into()),
+                            ("bad-name".into(), "invalid-value".into()),
+                        ],
+                        denied: vec!["DENIED_TEST_KEY".into(), "HOME".into()],
+                    })
+                })
+            })),
+        })
+        .await
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response: Value = client.post(format!("http://{addr}/exec"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "command": "test \"$INJECT_TEST_KEY\" = 'secret+value/123' && test \"$OVERRIDE_TEST_KEY\" = 'override-value-123' && test -z \"$DENIED_TEST_KEY\" && test -z \"$HOME\" && test -z \"$MULTICC_TEST_VAULT\" && test \"$MULTICC_BASE_URL\" = 'http://127.0.0.1:12345' && test \"$MULTICC_ROUTER_CAPABILITY\" = 'temporary-router-secret' && printf '%s' \"$MULTICC_ROUTER_CAPABILITY\" && printf '%s %s' \"$INJECT_TEST_KEY\" 'c2VjcmV0K3ZhbHVlLzEyMw==' && printf '%s' \"$OVERRIDE_TEST_KEY\" >&2",
+                "env": {"DENIED_TEST_KEY":"remote-value", "OVERRIDE_TEST_KEY":"override-value-123"}
+            })).send().await.unwrap().json().await.unwrap();
+        assert_eq!(response["exitCode"], 0, "{response}");
+        let stdout = response["stdout"].as_str().unwrap();
+        let stderr = response["stderr"].as_str().unwrap();
+        assert!(!stdout.contains("temporary-router-secret"));
+        assert!(!stdout.contains("secret+value/123"));
+        assert!(!stdout.contains("c2VjcmV0K3ZhbHVlLzEyMw=="));
+        assert!(!stderr.contains("override-value-123"));
+        handle.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_exec_secrets_failure_refuses_to_run_command() {
+        let token = generate_token().unwrap();
+        let (addr, handle) = start_host_exec_server(HostExecServerConfig {
+            local_root: std::env::temp_dir(),
+            remote_root: "/remote".into(),
+            file_mode: "remote_mcp".into(),
+            token: token.clone(),
+            before_exec: None,
+            after_exec: None,
+            secrets: Some(Arc::new(|| Box::pin(async { Err("audit failed".into()) }))),
+            router: None,
+        })
+        .await
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .post(format!("http://{addr}/exec"))
+            .bearer_auth(token)
+            .json(&json!({"command":"exit 0"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = response.text().await.unwrap();
+        assert!(!body.contains("audit failed"));
+        handle.abort();
+    }
+
     #[tokio::test]
     async fn host_exec_server_runs_commands_fs_ops_and_enforces_auth_and_jail() {
         let dir = std::env::temp_dir().join(format!(
@@ -1196,6 +1390,8 @@ mod tests {
                     Ok(())
                 })
             })),
+            secrets: None,
+            router: None,
         })
         .await
         .unwrap();
@@ -1367,6 +1563,8 @@ mod tests {
             token: token.clone(),
             before_exec: None,
             after_exec: None,
+            secrets: None,
+            router: None,
         })
         .await
         .unwrap();

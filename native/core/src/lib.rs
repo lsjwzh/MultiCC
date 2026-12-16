@@ -146,6 +146,7 @@ pub mod search;
 pub mod search_diversity;
 pub mod search_tokens;
 pub mod secret_audit;
+pub mod secret_policy;
 pub mod session_bundle;
 pub mod session_create_record;
 pub mod session_delivery;

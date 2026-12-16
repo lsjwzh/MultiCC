@@ -196,6 +196,17 @@ async fn resolve_vault_secrets(
     turn: &Turn,
     names: &[String],
 ) -> Result<Vec<(String, JsString)>, Error> {
+    let allowed = super::secret_allowlist(app, turn).await?;
+    if names
+        .iter()
+        .any(|name| !super::secret_allowed(&allowed, name))
+    {
+        return Err(Error::new(
+            StatusCode::FORBIDDEN,
+            "secret_forbidden",
+            "Secret is not authorized for this session",
+        ));
+    }
     let vault = app.auth.local_vault().ok_or_else(|| {
         Error::new(
             StatusCode::INTERNAL_SERVER_ERROR,

@@ -235,11 +235,63 @@ pub(super) fn artifact_env(
         ),
         ("MULTICC_BASE_URL", base_url.into()),
         ("MULTICC_SESSION_ID", session.into()),
+        (
+            "MULTICC_DATA_ROOT",
+            std::path::absolute(&app.data_root)
+                .unwrap_or_else(|_| app.data_root.clone())
+                .into_os_string(),
+        ),
     ];
+    // The bridge cannot reopen the session-record owner (it is exclusively
+    // held by the gateway). Pass only a gateway-derived identity snapshot; the
+    // child reloads the employee's current policy before every host command.
+    let identity = app
+        .session_records()
+        .ok()
+        .and_then(|owner| {
+            owner
+                .session(&multicc_core::js::JsString::from(session))
+                .ok()
+                .flatten()
+        })
+        .and_then(|record| host_exec_identity(&multicc_core::js::to_serde(&record)))
+        .unwrap_or_else(|| json!({"valid": false}));
+    env.push(("MULTICC_HOST_EXEC_IDENTITY", identity.to_string().into()));
     if let Ok(binary) = std::env::current_exe() {
         env.push(("MULTICC_GATEWAY_BIN", binary.into_os_string()));
     }
     env
+}
+
+fn host_exec_identity(record: &Value) -> Option<Value> {
+    multicc_core::secret_policy::Identity::from_record(record)
+        .and_then(|identity| serde_json::to_value(identity).ok())
+}
+
+#[cfg(test)]
+mod host_exec_identity_tests {
+    use super::*;
+
+    #[test]
+    fn validates_all_session_employee_references() {
+        assert_eq!(
+            host_exec_identity(&json!({})).unwrap()["employeeId"],
+            Value::Null
+        );
+        let id = "emp_1234567890123456";
+        let identity = host_exec_identity(
+            &json!({"taskBoundTaskId":"tsk_123", "assigneeEmployeeId":id, "employee":{"id":id}}),
+        )
+        .unwrap();
+        assert_eq!(identity["employeeId"], id);
+        assert_eq!(identity["taskId"], "tsk_123");
+        assert!(host_exec_identity(
+            &json!({"employeeId":id, "assigneeEmployeeId":"emp_0000000000000000"})
+        )
+        .is_none());
+        assert!(host_exec_identity(&json!({"employeeId":"invalid"})).is_none());
+        assert!(host_exec_identity(&json!({"taskBoundTaskId":123})).is_none());
+    }
 }
 
 pub(super) fn relay_options(

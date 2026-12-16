@@ -394,6 +394,8 @@ where
         token: local_token.clone(),
         before_exec: None,
         after_exec: None,
+        secrets: None,
+        router: None,
     })
     .await
     {

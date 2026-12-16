@@ -349,8 +349,11 @@ fn ensure_host_exec_mcp_config(account_home: &Path) -> Result<(), String> {
         *servers = json!({});
     }
     let map = servers.as_object_mut().expect("mcpServers object");
-    if map.get("multicc_host_exec") != Some(&desired) {
+    let router = json!({ "command": mcp_bin, "args": ["router-mcp"] });
+    if map.get("multicc_host_exec") != Some(&desired) || map.get("multicc_router") != Some(&router)
+    {
         map.insert("multicc_host_exec".to_string(), desired);
+        map.insert("multicc_router".to_string(), router);
         state_file::write_json_atomic(&cfg_path, &root)
             .map_err(|err| format!("写入 Host mcp_config.json 失败: {err}"))?;
     }
@@ -711,6 +714,10 @@ esac
                 "command": "/opt/multicc/multicc-gateway",
                 "args": ["host-exec-mcp"]
             })
+        );
+        assert_eq!(
+            updated["mcpServers"]["multicc_router"],
+            json!({"command": "/opt/multicc/multicc-gateway", "args": ["router-mcp"]})
         );
         assert_eq!(
             updated["mcpServers"]["custom"],
