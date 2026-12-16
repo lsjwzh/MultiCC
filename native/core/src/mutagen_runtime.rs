@@ -206,7 +206,10 @@ pub async fn list_sync_sessions(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .kill_on_drop(true)
+        .env_remove("MULTICC_ROUTER_CAPABILITY")
+        .env_remove("MULTICC_DATA_ROOT")
+        .env_remove("MULTICC_HOST_EXEC_IDENTITY");
     if let Some(dir) = data_dir {
         command.env("MUTAGEN_DATA_DIRECTORY", dir);
     }

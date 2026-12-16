@@ -631,6 +631,11 @@ pub fn build_remote_bootstrap_script(remote_home: Option<&str>) -> String {
     let script_b64 = base64::engine::general_purpose::STANDARD
         .encode(crate::host_exec::render_remote_mcp_script().as_bytes());
     let home_export = render_remote_home_export(remote_home);
+    let catalog =
+        base64::engine::general_purpose::STANDARD.encode(include_str!("router_mcp_catalog.json"));
+    let router_script =
+        include_str!("remote_router_mcp.cjs").replace("__MULTICC_ROUTER_CATALOG__", &catalog);
+    let router_b64 = base64::engine::general_purpose::STANDARD.encode(router_script);
     format!(
         r#"{path_export}{home_export}set -e
 mkdir -p "$HOME/.multicc-remote/bin" "$HOME/.gemini/config"
@@ -638,6 +643,10 @@ SCRIPT="$HOME/.multicc-remote/bin/host-exec-mcp.cjs"
 printf '%s' {b64} | base64 -d > "$SCRIPT.tmp"
 chmod 700 "$SCRIPT.tmp"
 mv -f "$SCRIPT.tmp" "$SCRIPT"
+ROUTER_SCRIPT="$HOME/.multicc-remote/bin/router-mcp.cjs"
+printf '%s' {router_b64} | base64 -d > "$ROUTER_SCRIPT.tmp"
+chmod 700 "$ROUTER_SCRIPT.tmp"
+mv -f "$ROUTER_SCRIPT.tmp" "$ROUTER_SCRIPT"
 NODE_BIN="$(command -v node || true)"
 if [ -z "$NODE_BIN" ]; then
   echo "MULTICC_REMOTE_BOOTSTRAP_ERROR: node is required on the remote VPS for multicc_host_exec MCP" >&2
@@ -656,16 +665,28 @@ if (fs.existsSync(cfgPath)) {{
 }}
 if (!root.mcpServers || typeof root.mcpServers !== "object" || Array.isArray(root.mcpServers)) root.mcpServers = {{}};
 const desired = {{ command: process.execPath, args: [process.argv[1]] }};
-if (JSON.stringify(root.mcpServers.multicc_host_exec) !== JSON.stringify(desired)) {{
+const desiredRouter = {{ command: process.execPath, args: [process.argv[2]] }};
+if (JSON.stringify(root.mcpServers.multicc_host_exec) !== JSON.stringify(desired) || JSON.stringify(root.mcpServers.multicc_router) !== JSON.stringify(desiredRouter)) {{
   root.mcpServers.multicc_host_exec = desired;
+  root.mcpServers.multicc_router = desiredRouter;
   fs.writeFileSync(cfgPath, JSON.stringify(root, null, 2) + "\n", "utf8");
 }}
-' "$SCRIPT"
+' "$SCRIPT" "$ROUTER_SCRIPT"
 "#,
         path_export = REMOTE_COMMON_PATH_EXPORT,
         home_export = home_export,
         b64 = posix_shell_quote(&script_b64),
+        router_b64 = posix_shell_quote(&router_b64),
     )
+}
+
+pub struct RemoteRouterEnv<'a> {
+    pub base_url: &'a str,
+    pub capability: &'a str,
+    pub session_id: &'a str,
+    pub turn_id: &'a str,
+    pub origin_dispatch_id: &'a str,
+    pub image_bridge: &'a str,
 }
 
 pub struct RemoteExecSpec<'a> {
@@ -680,6 +701,7 @@ pub struct RemoteExecSpec<'a> {
     pub file_mode: &'a str,
     pub host_exec_url: &'a str,
     pub host_exec_token: &'a str,
+    pub router: Option<RemoteRouterEnv<'a>>,
     pub agy_args: &'a [String],
     pub prompt: &'a str,
 }
@@ -739,6 +761,30 @@ pub fn build_remote_agy_exec_command(spec: &RemoteExecSpec<'_>) -> String {
         posix_shell_quote(spec.file_mode)
     ));
 
+    if let Some(router) = &spec.router {
+        for (key, value) in [
+            ("MULTICC_BASE_URL", router.base_url),
+            ("MULTICC_ROUTER_CAPABILITY", router.capability),
+            ("MULTICC_SESSION_ID", router.session_id),
+            ("MULTICC_TURN_ID", router.turn_id),
+            ("MULTICC_ORIGIN_DISPATCH_ID", router.origin_dispatch_id),
+            ("MULTICC_IMAGE_BRIDGE", router.image_bridge),
+        ] {
+            env_parts.push(format!("{key}={}", posix_shell_quote(value)));
+        }
+    } else {
+        for key in [
+            "MULTICC_BASE_URL",
+            "MULTICC_ROUTER_CAPABILITY",
+            "MULTICC_SESSION_ID",
+            "MULTICC_TURN_ID",
+            "MULTICC_ORIGIN_DISPATCH_ID",
+            "MULTICC_IMAGE_BRIDGE",
+        ] {
+            env_parts.push(format!("{key}=''"));
+        }
+    }
+
     let ws_expr = if spec.remote_workspace_path.starts_with('/') {
         posix_shell_quote(spec.remote_workspace_path)
     } else {
@@ -762,6 +808,40 @@ pub fn build_remote_agy_exec_command(spec: &RemoteExecSpec<'_>) -> String {
         let agy_q = posix_shell_quote(spec.remote_agy_bin);
         let env_joined = env_parts.join(" ");
         let args_joined = quoted_args.join(" ");
+        // Older Host gateways register host-exec but not router-mcp. Register the
+        // credential-free entry before invoking them when a JSON runtime exists.
+        let router_compat = if spec.router.is_some() {
+            format!(
+                r#"ACCOUNT_BASE="${{MULTICC_AGY_ACCOUNTS_HOME:-$ORIG_HOME}}"
+if command -v python3 >/dev/null 2>&1; then
+  python3 -c 'import json,os,re,sys,tempfile
+base,account,gw=sys.argv[1:]
+if not re.fullmatch("[0-9a-f]{{16}}",account): sys.exit(1)
+home=os.path.join(base,".multicc","official-accounts","agy",account+".home")
+if not os.path.isdir(home): sys.exit(0)
+path=os.path.join(home,".gemini","config","mcp_config.json")
+os.makedirs(os.path.dirname(path),exist_ok=True)
+try:
+ with open(path,encoding="utf-8") as f: root=json.load(f)
+except FileNotFoundError: root={{}}
+if not isinstance(root,dict) or not isinstance(root.setdefault("mcpServers",{{}}),dict): sys.exit("invalid MCP configuration")
+desired={{"command":gw,"args":["router-mcp"]}}
+if root["mcpServers"].get("multicc_router") != desired:
+ root["mcpServers"]["multicc_router"]=desired
+ fd,tmp=tempfile.mkstemp(dir=os.path.dirname(path),prefix=".mcp_config.")
+ try:
+  with os.fdopen(fd,"w",encoding="utf-8") as f: json.dump(root,f,ensure_ascii=False,indent=2); f.write("\n")
+  os.replace(tmp,path)
+ finally:
+  if os.path.exists(tmp): os.unlink(tmp)' "$ACCOUNT_BASE" {host_id_q} "$HOST_GW"
+elif command -v node >/dev/null 2>&1; then
+  node -e 'const fs=require("fs"),path=require("path");const [base,id,gw]=process.argv.slice(1);if(!/^[0-9a-f]{{16}}$/.test(id))process.exit(1);const h=path.join(base,".multicc","official-accounts","agy",id+".home");if(!fs.existsSync(h))process.exit(0);const p=path.join(h,".gemini","config","mcp_config.json");fs.mkdirSync(path.dirname(p),{{recursive:true}});let r={{}};try{{r=JSON.parse(fs.readFileSync(p,"utf8"))}}catch(e){{if(e.code!=="ENOENT")throw e}}if(!r||typeof r!=="object"||Array.isArray(r))throw Error("invalid MCP configuration");r.mcpServers??={{}};if(!r.mcpServers||typeof r.mcpServers!=="object"||Array.isArray(r.mcpServers))throw Error("invalid MCP configuration");const d={{command:gw,args:["router-mcp"]}};if(JSON.stringify(r.mcpServers.multicc_router)!==JSON.stringify(d)){{r.mcpServers.multicc_router=d;const t=p+"."+process.pid+".tmp";try{{fs.writeFileSync(t,JSON.stringify(r,null,2)+"\n",{{mode:0o600}});fs.renameSync(t,p)}}finally{{if(fs.existsSync(t))fs.unlinkSync(t)}}}}' "$ACCOUNT_BASE" {host_id_q} "$HOST_GW"
+fi
+"#
+            )
+        } else {
+            String::new()
+        };
         return format!(
             r#"{path_export}set -e
 ORIG_HOME="$HOME"
@@ -808,13 +888,14 @@ if [ -z "$HOST_GW" ] || [ ! -x "$HOST_GW" ]; then
   echo "VPS（Host）上的 multicc-gateway 不可用（$HOST_GW），请重启 VPS 上的 MultiCC" >&2
   exit 14
 fi
-mkdir -p {ws} && cd {ws}
+{router_compat}mkdir -p {ws} && cd {ws}
 if [ -n "$HOST_PLUGINS" ]; then
   exec env {env_joined} "$HOST_GW" agy-host-exec --account-id {host_id_q} --plugins-dir "$HOST_PLUGINS" --host-exec-mcp native --bin {agy_q} -- {args_joined}
 else
   exec env {env_joined} "$HOST_GW" agy-host-exec --account-id {host_id_q} --host-exec-mcp native --bin {agy_q} -- {args_joined}
 fi"#,
             path_export = REMOTE_COMMON_PATH_EXPORT,
+            router_compat = router_compat,
             ws = ws_expr,
             env_joined = env_joined,
             host_id_q = host_id_q,
@@ -1066,6 +1147,68 @@ mod tests {
         assert_ne!(s_a, s_b);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn host_exec_script_registers_router_for_older_gateway() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "multicc-host-router-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let account_home = root.join(".multicc/official-accounts/agy/0123456789abcdef.home");
+        let config_dir = account_home.join(".gemini/config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config = config_dir.join("mcp_config.json");
+        std::fs::write(&config, r#"{"mcpServers":{"custom":{"command":"custom"}}}"#).unwrap();
+        let gateway = root.join("old-gateway");
+        std::fs::write(&gateway, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&gateway, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let workspace = root.join("workspace");
+        let script = build_remote_agy_exec_command(&RemoteExecSpec {
+            remote_agy_bin: "agy",
+            remote_home: None,
+            host_account_id: Some("0123456789abcdef"),
+            remote_workspace_path: workspace.to_str().unwrap(),
+            local_root: "/local",
+            local_os: "darwin",
+            file_mode: FILE_MODE_MUTAGEN,
+            host_exec_url: "http://127.0.0.1:1234",
+            host_exec_token: "host-token",
+            router: Some(RemoteRouterEnv {
+                base_url: "http://127.0.0.1:5678",
+                capability: "temporary-token",
+                session_id: "sess",
+                turn_id: "turn",
+                origin_dispatch_id: "dispatch",
+                image_bridge: "1",
+            }),
+            agy_args: &["-p".into()],
+            prompt: "hello",
+        });
+        assert!(script.contains("MULTICC_ROUTER_CAPABILITY='temporary-token'"));
+        assert!(script.contains("MULTICC_SESSION_ID='sess'"));
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .env("HOME", &root)
+            .env("MULTICC_HOST_GATEWAY_BIN", &gateway)
+            .env_remove("MULTICC_AGY_ACCOUNTS_HOME")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let config: Value = serde_json::from_slice(&std::fs::read(config).unwrap()).unwrap();
+        assert_eq!(config["mcpServers"]["custom"]["command"], "custom");
+        assert_eq!(
+            config["mcpServers"]["multicc_router"],
+            json!({"command":gateway.to_str().unwrap(), "args":["router-mcp"]})
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn remote_exec_command_denies_builtin_command_and_injects_host_exec_env() {
         let cmd = build_remote_agy_exec_command(&RemoteExecSpec {
@@ -1078,6 +1221,7 @@ mod tests {
             file_mode: FILE_MODE_MUTAGEN,
             host_exec_url: "http://127.0.0.1:41234",
             host_exec_token: "tok_secret_abc",
+            router: None,
             agy_args: &[
                 "--output-format".into(),
                 "stream-json".into(),
@@ -1105,6 +1249,7 @@ mod tests {
             file_mode: FILE_MODE_MUTAGEN,
             host_exec_url: "http://127.0.0.1:41234",
             host_exec_token: "tok_secret_abc",
+            router: None,
             agy_args: &["-p".into()],
             prompt: "hello host",
         });

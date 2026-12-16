@@ -167,6 +167,7 @@ async fn list_secret_metadata(app: &App, turn: &Arc<Turn>) -> Result<Value, Erro
             "Cannot read secret metadata",
         )
     };
+    let allowed = secret_allowlist(app, turn).await?;
     let vault = app.auth.local_vault().ok_or_else(unavailable)?;
     let turn = Arc::clone(turn);
     let entries = tokio::task::spawn_blocking(move || {
@@ -181,10 +182,145 @@ async fn list_secret_metadata(app: &App, turn: &Arc<Turn>) -> Result<Value, Erro
     .map_err(|_| unavailable())?
     .map_err(|_| unavailable())?;
     let entries = multicc_core::js::to_serde(&entries);
-    let secrets: Vec<Value> = entries.as_array().into_iter().flatten().map(|entry| {
+    let secrets: Vec<Value> = entries.as_array().into_iter().flatten().filter(|entry| {
+        entry["name"].as_str().is_some_and(|name| secret_allowed(&allowed, name))
+    }).map(|entry| {
         json!({"name":entry["name"],"description":entry["description"],"updatedAt":entry["updatedAt"]})
     }).collect();
     Ok(json!({"secrets":secrets}))
+}
+
+fn secret_allowed(allowed: &Option<Vec<String>>, name: &str) -> bool {
+    allowed
+        .as_ref()
+        .is_none_or(|names| names.iter().any(|entry| entry == name))
+}
+
+async fn secret_allowlist(app: &App, turn: &Turn) -> Result<Option<Vec<String>>, Error> {
+    let unavailable = || {
+        Error::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "secret_policy_unavailable",
+            "Cannot verify session secret policy",
+        )
+    };
+    let owner = app.session_records().map_err(|_| unavailable())?;
+    let root = app.data_root.clone();
+    let session = turn.session_id.clone();
+    tokio::task::spawn_blocking(move || {
+        let record = owner
+            .session(&multicc_core::js::JsString::from(session.as_str()))
+            .map_err(|_| ())?
+            .ok_or(())?;
+        let identity = multicc_core::secret_policy::Identity::from_record(
+            &multicc_core::js::to_serde(&record),
+        )
+        .ok_or(())?;
+        multicc_core::secret_policy::allowed(&root, &session, &identity).map_err(|_| ())
+    })
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(|_| unavailable())
+}
+
+#[cfg(test)]
+mod secret_policy_tests {
+    use super::*;
+    use crate::args::ServeOptions;
+    use multicc_core::{
+        employee_store::{db_path_for, EmployeeStore},
+        js,
+        network_policy::NetworkPolicy,
+        session_records::SessionRecords,
+        task_store::TaskStore,
+    };
+
+    #[tokio::test]
+    async fn router_secrets_obey_live_session_employee_policy() {
+        let root = std::env::temp_dir().join(format!(
+            "multicc-router-policy-{}-{}",
+            std::process::id(),
+            multicc_core::random_id::random_uuid_v4().unwrap()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let options = ServeOptions {
+            cwd: root.clone(),
+            stdin_lifeline: false,
+            ephemeral_loopback: false,
+        };
+        let policy = NetworkPolicy {
+            host: "127.0.0.1".into(),
+            port: 0,
+            development: false,
+            allow_remote: false,
+            access_token: String::new(),
+            lan_only: false,
+        };
+        let mut app = App::from_env(&options, &policy);
+        app.data_root = root.clone();
+        app.auth.initialize_native(&root, None).unwrap();
+        let records = Arc::new(SessionRecords::open(&root).unwrap());
+        let mut employees = EmployeeStore::open(&db_path_for(&root)).unwrap();
+        let employee = employees.create(&json!({"name":"tester", "secretsPolicy":"allowlist", "allowedSecrets":["APP_KEY"]})).unwrap();
+        records.mutate("test", |tables| {
+            tables.sessions.insert(js::from_serde(&json!({"id":"bound", "kind":"chat", "worktreePath":root, "taskBoundTaskId":"tsk_test", "assigneeEmployeeId":employee.id})))?;
+            tables.sessions.insert(js::from_serde(&json!({"id":"ordinary", "kind":"chat", "cwd":root})))?;
+            Ok(())
+        }).unwrap();
+        app.session_records.set(records).ok().unwrap();
+        let mut tasks = TaskStore::open(root.join("task-shells.sqlite").to_str().unwrap()).unwrap();
+        let task = json!({"id":"tsk_test", "sessionId":"bound", "assigneeEmployeeId":employee.id});
+        tasks
+            .run(
+                &json!({"op":"set", "kind":"task", "id":"tsk_test", "body":task.to_string()})
+                    .to_string(),
+            )
+            .unwrap();
+        std::fs::write(root.join("secrets.json"), json!([{"name":"APP_KEY","value":"demo-alpha"},{"name":"OTHER_KEY","value":"demo-beta"}]).to_string()).unwrap();
+        let app = Arc::new(app);
+        let turn = |session: &str| {
+            Arc::new(Turn {
+                session_id: session.into(),
+                turn_id: "turn1".into(),
+                origin_dispatch_id: String::new(),
+                request_id: String::new(),
+                task_id: String::new(),
+                user_text: String::new(),
+                task_start: false,
+                image_bridge: false,
+            })
+        };
+        let bound = turn("bound");
+        let listing = list_secret_metadata(&app, &bound).await.ok().unwrap();
+        assert_eq!(listing["secrets"].as_array().unwrap().len(), 1);
+        assert_eq!(listing["secrets"][0]["name"], "APP_KEY");
+        let ordinary = list_secret_metadata(&app, &turn("ordinary"))
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(ordinary["secrets"].as_array().unwrap().len(), 2);
+        for call in [
+            Call::RunWithSecrets(json!({"command":"true", "secrets":["OTHER_KEY"]})),
+            Call::HttpWithSecret(json!({"url":"https://example.com/?q={{secret:OTHER_KEY}}"})),
+        ] {
+            let result = native_missing::handle(&app, &bound, &call).await.unwrap();
+            assert!(matches!(result, Err(error) if error.status == StatusCode::FORBIDDEN));
+        }
+        let mismatched = json!({"id":"tsk_test", "sessionId":"bound", "assigneeEmployeeId":null});
+        tasks
+            .run(
+                &json!({"op":"set", "kind":"task", "id":"tsk_test", "body":mismatched.to_string()})
+                    .to_string(),
+            )
+            .unwrap();
+        assert!(
+            matches!(list_secret_metadata(&app, &bound).await, Err(error) if error.status == StatusCode::SERVICE_UNAVAILABLE)
+        );
+        drop(tasks);
+        drop(app);
+        drop(employees);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 pub(crate) fn install(app: &Arc<App>, bound: SocketAddr) -> Result<(), &'static str> {

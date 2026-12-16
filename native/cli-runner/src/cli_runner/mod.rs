@@ -542,6 +542,15 @@ impl Launch {
         for (k, v) in &account.set {
             command.env(k, v);
         }
+        // Security context comes from the gateway, never provider/account env.
+        for (key, value) in &self.artifact_env {
+            if matches!(
+                *key,
+                "MULTICC_DATA_ROOT" | "MULTICC_HOST_EXEC_IDENTITY" | "MULTICC_SESSION_ID"
+            ) {
+                command.env(key, value);
+            }
+        }
 
         #[cfg(unix)]
         {
