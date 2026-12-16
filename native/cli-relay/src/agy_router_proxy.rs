@@ -138,7 +138,8 @@ async fn forward(
     }
 }
 
-#[cfg(test)]
+// Both tests spawn `sh -c`, `curl`, and the ssh bootstrap, which exist only on unix.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use axum::{http::HeaderMap, routing::post};
