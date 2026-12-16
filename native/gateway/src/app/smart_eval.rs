@@ -134,7 +134,7 @@ pub async fn evaluate_for_smart(
     }
 
     let (system_prompt, user_prompt) = smart_routing::build_aux_eval_prompt(input);
-    let max_tokens: u64 = 2048;
+    let max_tokens: u64 = 512;
     let started = Instant::now();
     let reply = aux_transport::execute_quick_with_meta(
         root.to_path_buf(),
@@ -153,6 +153,17 @@ pub async fn evaluate_for_smart(
         Ok((raw, resolved_model)) => {
             match smart_routing::parse_aux_eval_response(&raw, Some(elapsed_ms)) {
                 Ok(mut verdict) => {
+                    if let Some(idx) = verdict.selected_candidate_index {
+                        if let Some(spec) = input.candidate_catalog.iter().find(|c| c.index == idx)
+                        {
+                            if verdict.selected_provider_id.is_none() {
+                                verdict.selected_provider_id = Some(spec.provider_id.clone());
+                            }
+                            if verdict.selected_cli.is_none() {
+                                verdict.selected_cli = Some(spec.cli.clone());
+                            }
+                        }
+                    }
                     verdict.evaluator_model = resolved_model.clone();
                     let mut trace = verdict.trace.take().unwrap_or_default();
                     trace.evaluator = Some("aux".to_string());

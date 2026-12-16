@@ -6,7 +6,27 @@ use multicc_core::{
     public_safety::sanitize_public_text,
 };
 use serde_json::{json, Value};
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
+
+static SHARED_DIRECT_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn direct_client() -> Result<reqwest::Client, String> {
+    if let Some(client) = SHARED_DIRECT_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(8)
+        .tcp_keepalive(Duration::from_secs(30))
+        .build()
+        .map_err(|_| "Aux transport unavailable".to_string())?;
+    Ok(SHARED_DIRECT_CLIENT.get_or_init(|| client).clone())
+}
 
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
@@ -90,12 +110,22 @@ fn prepare(home: &Path, a: &AuxProvider, model: &str, job: &Value) -> Result<Req
         .as_u64()
         .filter(|n| *n > 0)
         .unwrap_or(128000);
+    let disable_thinking = job["meta"]["disableThinking"].as_bool().unwrap_or(false);
+    let temperature = job["meta"]["temperature"]
+        .as_f64()
+        .filter(|t| t.is_finite() && (0.0..=2.0).contains(t));
     let mut headers = std::collections::BTreeMap::new();
     let mut body = match a.wire.as_str() {
         "messages" => {
             let mut b = json!({"model":model,"max_tokens":max_tokens,"messages":[{"role":"user","content":prompt}]});
             if multicc_core::js::serde::truthy(system) {
                 b["system"] = system.clone();
+            }
+            if disable_thinking {
+                b["thinking"] = json!({"type": "disabled"});
+            }
+            if let Some(temp) = temperature {
+                b["temperature"] = json!(temp);
             }
             b
         }
@@ -108,7 +138,11 @@ fn prepare(home: &Path, a: &AuxProvider, model: &str, job: &Value) -> Result<Req
                 m.push(json!({"role":"system","content":system}));
             }
             m.push(json!({"role":"user","content":prompt}));
-            json!({"model":model,"max_tokens":max_tokens,"messages":m})
+            let mut b = json!({"model":model,"max_tokens":max_tokens,"messages":m});
+            if let Some(temp) = temperature {
+                b["temperature"] = json!(temp);
+            }
+            b
         }
         _ => return Err("不支持的 Aux wire API".into()),
     };
@@ -329,16 +363,104 @@ pub async fn verify_exit(
     Err("出口 IP 探测失败，暂不能使用该 Provider".into())
 }
 
+fn should_retry_without_thinking(status: u16, msg: &str) -> bool {
+    if status != 400 && status != 422 {
+        return false;
+    }
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("thinking")
+        || lower.contains("unknown")
+        || lower.contains("unrecognized")
+        || lower.contains("unsupported")
+        || lower.contains("extra inputs")
+        || lower.contains("invalid")
+}
+
+async fn send_once(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &std::collections::BTreeMap<String, String>,
+    body: &Value,
+    wire: &str,
+    timeout: u64,
+    secrets: &[String],
+) -> Result<String, (Option<u16>, String)> {
+    let mut req = client
+        .post(url)
+        .timeout(Duration::from_millis(timeout))
+        .header("content-type", "application/json")
+        .body(body.to_string());
+    for (k, v) in headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    let mut res = req.send().await.map_err(|e| {
+        if e.is_timeout() {
+            (None, "timeout".to_string())
+        } else {
+            (None, "Aux connection failed".to_string())
+        }
+    })?;
+    let status = res.status();
+    let sse = res
+        .headers()
+        .get("content-type")
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|s| s.contains("text/event-stream"));
+    let mut data = vec![];
+    while let Some(b) = res.chunk().await.map_err(|e| {
+        if e.is_timeout() {
+            (None, "timeout".to_string())
+        } else {
+            (
+                None,
+                "Aux response disconnected before completion".to_string(),
+            )
+        }
+    })? {
+        if data.len() + b.len() > 16 * 1024 * 1024 {
+            return Err((None, "Aux response exceeds size limit".to_string()));
+        }
+        data.extend_from_slice(&b);
+    }
+    let raw_body = String::from_utf8_lossy(&data);
+    let redact = |mut s: String| {
+        for secret in secrets {
+            s = s.replace(secret, "[REDACTED]");
+        }
+        s
+    };
+    if status.as_u16() >= 400 {
+        let code = status.as_u16();
+        let default = format!("HTTP {code}");
+        let msg = match serde_json::from_str::<Value>(&raw_body) {
+            Ok(v) => message(&v, &default),
+            Err(_) => sanitize_public_text(
+                Some(&redact(format!(
+                    "{default}: {}",
+                    raw_body.chars().take(200).collect::<String>()
+                ))),
+                &default,
+            ),
+        };
+        return Err((Some(code), redact(msg)));
+    }
+    parse(wire, sse, &raw_body)
+        .map(&redact)
+        .map_err(|e| (None, redact(e)))
+}
+
 async fn send(request: Request, wire: &str, timeout: u64) -> Result<String, String> {
-    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
-    if let Some(binding) = &request.binding {
+    let client = if let Some(binding) = &request.binding {
+        let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
         let url = crate::egress_runtime::resolve_egress_proxy_url(binding)
             .await
             .map_err(|_| "Aux Provider 专用出口不可用")?;
         let proxy = reqwest::Proxy::all(url).map_err(|_| "Aux Provider 专用出口配置无效")?;
         builder = builder.proxy(proxy);
-    }
-    let client = builder.build().map_err(|_| "Aux transport unavailable")?;
+        builder.build().map_err(|_| "Aux transport unavailable")?
+    } else {
+        direct_client()?
+    };
     // Use the resolved provider proxy, before attaching any provider credentials.
     verify_exit(
         &client,
@@ -346,11 +468,6 @@ async fn send(request: Request, wire: &str, timeout: u64) -> Result<String, Stri
         &["https://checkip.amazonaws.com", "https://icanhazip.com"],
     )
     .await?;
-    let mut req = client
-        .post(request.url)
-        .timeout(Duration::from_millis(timeout))
-        .header("content-type", "application/json")
-        .body(request.body.to_string());
     let secrets: Vec<_> = request
         .headers
         .iter()
@@ -363,57 +480,47 @@ async fn send(request: Request, wire: &str, timeout: u64) -> Result<String, Stri
         .map(|(_, v)| v.strip_prefix("Bearer ").unwrap_or(v).to_owned())
         .filter(|v| !v.is_empty())
         .collect();
-    for (k, v) in request.headers {
-        req = req.header(k, v);
+
+    let started = Instant::now();
+    match send_once(
+        &client,
+        &request.url,
+        &request.headers,
+        &request.body,
+        wire,
+        timeout,
+        &secrets,
+    )
+    .await
+    {
+        Ok(out) => Ok(out),
+        Err((Some(code), err_msg))
+            if request.body.get("thinking").is_some()
+                && should_retry_without_thinking(code, &err_msg) =>
+        {
+            let elapsed = started.elapsed().as_millis() as u64;
+            let remaining = timeout.saturating_sub(elapsed);
+            if remaining < 300 {
+                return Err(err_msg);
+            }
+            let mut stripped = request.body.clone();
+            if let Some(obj) = stripped.as_object_mut() {
+                obj.remove("thinking");
+            }
+            send_once(
+                &client,
+                &request.url,
+                &request.headers,
+                &stripped,
+                wire,
+                remaining,
+                &secrets,
+            )
+            .await
+            .map_err(|(_, e)| e)
+        }
+        Err((_, err_msg)) => Err(err_msg),
     }
-    let mut res = req.send().await.map_err(|e| {
-        if e.is_timeout() {
-            "timeout"
-        } else {
-            "Aux connection failed"
-        }
-    })?;
-    let status = res.status();
-    let sse = res
-        .headers()
-        .get("content-type")
-        .and_then(|h| h.to_str().ok())
-        .is_some_and(|s| s.contains("text/event-stream"));
-    let mut data = vec![];
-    while let Some(b) = res.chunk().await.map_err(|e| {
-        if e.is_timeout() {
-            "timeout"
-        } else {
-            "Aux response disconnected before completion"
-        }
-    })? {
-        if data.len() + b.len() > 16 * 1024 * 1024 {
-            return Err("Aux response exceeds size limit".into());
-        }
-        data.extend_from_slice(&b);
-    }
-    let body = String::from_utf8_lossy(&data);
-    let redact = |mut s: String| {
-        for secret in &secrets {
-            s = s.replace(secret, "[REDACTED]");
-        }
-        s
-    };
-    if status.as_u16() >= 400 {
-        let default = format!("HTTP {}", status.as_u16());
-        let msg = match serde_json::from_str::<Value>(&body) {
-            Ok(v) => message(&v, &default),
-            Err(_) => sanitize_public_text(
-                Some(&redact(format!(
-                    "{default}: {}",
-                    body.chars().take(200).collect::<String>()
-                ))),
-                &default,
-            ),
-        };
-        return Err(redact(msg));
-    }
-    parse(wire, sse, &body).map(&redact).map_err(redact)
 }
 pub async fn execute(
     root: std::path::PathBuf,
@@ -480,6 +587,8 @@ pub async fn execute_quick_with_meta(
         "meta": {
             "timeout": clamped_timeout,
             "maxTokens": max_tokens.clamp(64, 4096),
+            "disableThinking": true,
+            "temperature": 0.0,
         }
     });
     let prepared = tokio::task::spawn_blocking(move || {
@@ -538,6 +647,7 @@ pub async fn execute_quick(
 mod tests {
     use super::{parse, verify_exit};
     use axum::{http::HeaderMap, routing::get, Router};
+    use serde_json::{json, Value};
 
     #[test]
     fn parse_rejects_empty_text_from_thinking_truncation() {
@@ -590,6 +700,58 @@ mod tests {
             .await
             .unwrap_err()
             .contains("探测失败"));
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn send_retries_without_thinking_when_upstream_rejects_thinking_param() {
+        use axum::{http::StatusCode, routing::post, Json};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move |Json(body): Json<Value>| {
+                let calls = calls_ref.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    if body.get("thinking").is_some() {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error":{"message":"unknown parameter: thinking"}})),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({"content":[{"type":"text","text":"{\"tier\":\"complex\"}"}],"stop_reason":"end_turn"})),
+                    )
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let req = super::Request {
+            binding: None,
+            allowed_ips: vec![],
+            url: format!("{origin}/v1/messages"),
+            headers: std::collections::BTreeMap::new(),
+            body: json!({
+                "model": "deepseek-v4-flash",
+                "max_tokens": 512,
+                "thinking": {"type": "disabled"},
+                "temperature": 0.0,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        };
+        let out = super::send(req, "messages", 5000).await.unwrap();
+        assert_eq!(out, r#"{"tier":"complex"}"#);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         server.abort();
         let _ = server.await;
     }

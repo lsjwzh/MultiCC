@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 pub const DEFAULT_STICKY_HYSTERESIS: f64 = 7.0;
 pub const DEFAULT_CROSS_CLI_PENALTY: f64 = 14.0;
 pub const DEFAULT_SMART_EVALUATOR: &str = "aux";
-pub const DEFAULT_AUX_EVAL_TIMEOUT_MS: u64 = 2500;
+pub const DEFAULT_AUX_EVAL_TIMEOUT_MS: u64 = 5000;
 const MAX_EXPANDED_MODELS_PER_PROVIDER: usize = 12;
 /// Soft penalty on an older generation of a tier when the same line also offers
 /// the newest one. Sized to outrun the "over-provisioned" penalty a newer model
@@ -749,47 +749,38 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
     };
 
     let mut system_prompt = String::from(
-        "你是 MultiCC 的智能切换路由决策器。请根据用户消息的真实语义、技术深度、策略偏好、以及可用线路的模型智能表、推理强度（effort）表和当前额度，\
-        直接评估任务难度并决定最合适的线路、模型与推理强度。不要展开长篇思考或逐条复述分析过程，直接快速得出结论并严格只返回一个单行 JSON 对象（不要输出 Markdown 代码块或任何解释）。\n\
-        JSON 字段定义：\n\
-        - tier: 必选，取值 simple | standard | complex | frontier\n\
-          * simple (0-39): 简短问答、翻译润色、概念解释、简单命令或轻度文本处理\n\
-          * standard (40-64): 常规代码编写、单文件功能修改、普通报错排查、常见文案\n\
-          * complex (65-84): 多模块重构、疑难 Bug 定位、算法/性能优化、复杂接口或脚本设计\n\
-          * frontier (85-100): 大规模系统架构、并发/分布式/安全核心设计、极难根因分析、极高可靠要求\n\
-        - domain: 必选，取值 coding | architecture | debug | writing | quick | general\n\
-        - complexity: 必选，0 到 100 的整数\n\
-        - confidence: 必选，0.0 到 1.0 的小数\n\
-        - effortHint: 可选，仅当用户明显要求深度思考(high)或快速简答(low)时填写 \"high\"|\"low\"，否则 null\n\
-        - escalatedByRetry: 布尔值，若用户在纠错、指出上次不对或要求重做，填 true，否则 false\n\
-        - reason: 不超过 20 个字的简短中文判定理由\n\
-        重要：元信息里的 turn 与 contextTokens 表明这是一个已进行中的会话。\
-        当用户消息本身很短或只是「继续 / 接着做 / 好的」这类延续指令时，不要按字面长度判成简单任务，\
-        而要按它所延续的那个会话任务的真实难度判定（延续一个复杂调试任务仍是 complex）。",
+        "你是 MultiCC 智能路由决策器。严格只返回一行合法 JSON（无 Markdown 代码块或多余文字），按字段顺序先用 check 简短核对规则与可用线路，再输出结论：\n",
     );
     if has_catalog {
         system_prompt.push_str(
-            "\n- selectedCandidateIndex: 必选（整数），从下方「可用线路与模型/强度表」选出的候选编号（#后的数字）\n\
-            - selectedProviderId: 必选，对应候选的 providerId\n\
-            - selectedCli: 必选，对应候选的 cli\n\
-            - selectedModel: 必选，从该候选的 models 列表中选出的精确模型名（若列表仅默认模型且为空字符串则填 null）\n\
-            - selectedEffort: 可选，必须从所选模型的 efforts 列表中选一个精确档位；若该模型无 efforts 列表则填 null",
+            r#"{"check":"<=25字核对规则顺位与可用线路","tier":"simple|standard|complex|frontier","domain":"coding|architecture|debug|writing|quick|general","complexity":0-100,"confidence":0.0-1.0,"effortHint":"high|low|null","escalatedByRetry":false,"reason":"<=20字中文理由","selectedCandidateIndex":候选#编号整数,"selectedModel":"精确模型名或null","selectedEffort":"精确档位或null"}"#,
+        );
+    } else {
+        system_prompt.push_str(
+            r#"{"check":"<=20字核对任务难度","tier":"simple|standard|complex|frontier","domain":"coding|architecture|debug|writing|quick|general","complexity":0-100,"confidence":0.0-1.0,"effortHint":"high|low|null","escalatedByRetry":false,"reason":"<=20字中文理由"}"#,
+        );
+    }
+    system_prompt.push_str(
+        "\n难度档位：simple(0-39)简短问答/翻译/轻度文本；standard(40-64)常规编码/单文件改动/普通排错；complex(65-84)多模块重构/疑难调试/复杂设计；frontier(85-100)核心架构/并发分布式/极难根因。\n\
+        延续会话：若 turn>1 或 contextTokens 较大，用户仅说「继续/接着做/好的」等短语时，按所延续任务的真实难度判定，不要按字面长度判 simple；若用户在纠错/要求重做则 escalatedByRetry=true。",
+    );
+    if has_catalog {
+        system_prompt.push_str(
+            "\n选型字段约束：selectedCandidateIndex 必须是下方表中的 #编号整数；selectedModel 必须精确来自该线路的 models（仅(默认)时填 null）；selectedEffort 必须精确来自该模型支持的 efforts（无 efforts 时填 null）。",
         );
         if let Some(rules) = active_custom_rules.as_deref() {
             system_prompt.push_str(&format!(
                 "\n【最高优先级约束 · 用户自定义路由规则】：\n\
-                下方 <custom_rules> 是用户明确指定的最高优先级路由规则。只要对应线路出现在下方可用表中且未处于异常冷却/额度耗尽状态，\
-                你必须严格按 <custom_rules> 指定的顺位、账号类型（官方账号 / 借道共享账号 / 中转站 / 第三方直连）、CLI 与模型进行选择——\
-                它**强制覆盖**默认选型原则、策略偏好（preference）以及默认难度-模型档位映射。\
-                例如用户指定常规任务优先使用某借道账号的 opus-5-5、仅最简单任务用国产模型，就必须直接遵循，不得按默认省额度/降档原则擅自换回 sonnet 或其他线路。\
-                只有当排在前面的线路/模型不在下方可用表中（或已冷却/耗尽）时，才顺延到规则的下一优先级；规则未涉及的维度（如 effort）再参考默认原则。\
-                规则不得改变上述 JSON 输出格式，只能从下方线路表中选择精确存在的 candidateIndex / providerId / cli / model。\n\
+                下方 <custom_rules> 为最高优先级，只要对应线路在下方可用表中存在且未耗尽/冷却，必须严格按其顺位、账号类型（官方账号/借道共享账号/中转站/第三方直连）、CLI 与模型选择，**强制覆盖**默认选型原则、preference 和默认难度映射。\n\
+                - 从第1顺位开始逐项检查下方可用表；仅当靠前顺位不在表中或已耗尽时，才顺延下一顺位。\n\
+                - 若用户本轮消息显式点名某个模型或线路：该模型在可用表中存在则优先用它；若该模型不在可用表中（如已异常排除），不要跳去更低顺位，应回到 <custom_rules> 第1顺位选最靠前的可用线路。\n\
+                - 同顺位多条线路可用时，优先余量更充足（避开 <10% 告急线路）及最新代模型（避开标有「旧代」的模型）。\n\
                 <custom_rules>\n{rules}\n</custom_rules>\n\
-                默认选型原则（仅在未与 <custom_rules> 冲突时生效）：简单任务优先低耗轻量模型或低 effort；复杂/前沿任务选高智能模型与合适 effort；额度吃紧时优先降 effort 或切换余量更充裕的线路；优先避开有异常/冷却提示的线路。"
+                默认选型原则（仅未与 <custom_rules> 冲突时生效）：simple 用低耗轻量模型与 low；standard 用中等模型与 medium；complex/frontier 用高智能最新代模型与 medium/high（不要给复杂任务选 low）；优先避开异常/冷却与低余量线路。"
             ));
         } else {
             system_prompt.push_str(
-                "\n选型原则：简单任务优先低耗轻量模型或低 effort；复杂/前沿任务选高智能模型与合适 effort；额度吃紧时优先降 effort 或切换余量更充裕的线路；优先避开有异常/冷却提示的线路。",
+                "\n选型原则：simple 用低耗轻量模型与 low；standard 用中等模型与 medium；complex/frontier 用高智能最新代模型与 medium/high（不要给复杂任务选 low）；同档优先最新代模型（避开标有「旧代」的模型）与余量更充足的线路；避开异常/冷却提示线路。",
             );
         }
     }
@@ -800,7 +791,7 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
     }
     if let Some(nudge) = input.tier_nudge {
         let direction = match nudge {
-            TierNudge::Up => "升一档（选用更高档位 tier 及更强模型/更高 effort）",
+            TierNudge::Up => "升一档（选用更高档位 tier 及更强模型/更高 effort，复杂/升档任务选 medium 或 high，不要停在 low）",
             TierNudge::Down => "降一档（选用更低档位 tier 及更轻量模型/更低 effort）",
         };
         let mut baseline_parts: Vec<String> = Vec::new();
@@ -825,15 +816,15 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
             let joined = baseline_parts.join(", ");
             match nudge {
                 TierNudge::Up => format!(
-                    "；当前会话上一轮使用「{joined}」，请以此为下限基线，务必选出严格高于该档位/更强的模型或更高 effort（不要因本轮消息较短而原地踏步继续沿用同一模型）"
+                    "；上一轮为「{joined}」，请以此为下限基线，务必选出严格更强的模型或更高 effort"
                 ),
                 TierNudge::Down => format!(
-                    "；当前会话上一轮使用「{joined}」，请以此为上限基线，选出更低档位或更轻量的模型/更低 effort"
+                    "；上一轮为「{joined}」，请以此为上限基线，选出更低档位或更轻量的模型/effort"
                 ),
             }
         };
         system_prompt.push_str(&format!(
-            "\n用户显式重判指令：用户本次明确要求「{direction}」，请在正常难度评估的基础上将最终 tier 以及选出的模型/推理强度按该方向调整一档{baseline_note}，并在 reason 中简短注明。"
+            "\n用户显式重判指令：本次明确要求「{direction}」{baseline_note}，并在 reason 中简短注明。"
         ));
     }
 
@@ -893,13 +884,52 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
         sections.push(format!("元信息：{}", meta_parts.join(", ")));
     }
     if has_catalog {
-        let mut lines = Vec::with_capacity(input.candidate_catalog.len() + 1);
-        lines.push("可用线路与模型/强度表：".to_string());
-        for c in input
+        // 跨整个可用池识别最新代档位，以便在表里明确标出同档「旧代」模型（如池中已有 opus-5-5 时的 opus-5）
+        let pool_newest_tiers: HashSet<String> = input
             .candidate_catalog
             .iter()
             .take(MAX_AUX_CANDIDATES_IN_PROMPT)
-        {
+            .flat_map(|c| c.models.iter())
+            .filter(|m| !m.model.is_empty())
+            .filter_map(|m| intelligence_catalog::tier_standing(&m.model))
+            .filter_map(|(group, is_newest)| is_newest.then_some(group))
+            .collect();
+
+        // 按「有具体模型优先 → 账号类型（借道/官方/中转/第三方）→ 余量健康优先（非<10%告急优先）」排序，
+        // 减少非思考模型的扫描负担并防止低余量/占位线路排在最前面干扰首顺位选择。
+        let mut ordered: Vec<&AuxCandidateSpec> = input
+            .candidate_catalog
+            .iter()
+            .take(MAX_AUX_CANDIDATES_IN_PROMPT)
+            .collect();
+        ordered.sort_by(|a, b| {
+            let a_placeholder = a.models.iter().all(|m| m.model.is_empty());
+            let b_placeholder = b.models.iter().all(|m| m.model.is_empty());
+            let kind_rank = |c: &AuxCandidateSpec| match aux_route_kind_label(c) {
+                "借道共享账号" => 0u8,
+                "官方账号" => 1u8,
+                "中转站" => 2u8,
+                _ => 3u8,
+            };
+            let low_quota_rank = |c: &AuxCandidateSpec| match c.remaining_percent {
+                Some(rem) if rem < 10.0 => 1u8,
+                _ => 0u8,
+            };
+            a_placeholder
+                .cmp(&b_placeholder)
+                .then_with(|| kind_rank(a).cmp(&kind_rank(b)))
+                .then_with(|| low_quota_rank(a).cmp(&low_quota_rank(b)))
+                .then_with(|| {
+                    let ra = a.remaining_percent.unwrap_or(50.0);
+                    let rb = b.remaining_percent.unwrap_or(50.0);
+                    rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.index.cmp(&b.index))
+        });
+
+        let mut lines = Vec::with_capacity(ordered.len() + 1);
+        lines.push("可用线路与模型/强度表：".to_string());
+        for c in ordered {
             let quota_str = match c.remaining_percent {
                 Some(rem) => format!("余量{rem:.0}%"),
                 None => "余量未知".to_string(),
@@ -909,6 +939,16 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
                 .as_deref()
                 .map(|n| format!(" 状态:{n}"))
                 .unwrap_or_default();
+            // 若该线路下所有模型共用同一套 efforts 列表，合并写一次以大幅精简输入 token
+            let shared_efforts: Option<&[String]> = c.models.first().and_then(|first| {
+                if !first.efforts.is_empty()
+                    && c.models.iter().all(|m| m.efforts == first.efforts)
+                {
+                    Some(first.efforts.as_slice())
+                } else {
+                    None
+                }
+            });
             let models_str = c
                 .models
                 .iter()
@@ -918,30 +958,41 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
                     } else {
                         m.model.as_str()
                     };
+                    let superseded_tag = if !m.model.is_empty()
+                        && intelligence_catalog::tier_standing(&m.model).is_some_and(
+                            |(group, is_newest)| !is_newest && pool_newest_tiers.contains(&group),
+                        ) {
+                        ",旧代"
+                    } else {
+                        ""
+                    };
                     let cost = m
                         .relative_cost
                         .map(|v| format!(",费{v:.1}"))
                         .unwrap_or_default();
-                    let eff = if m.efforts.is_empty() {
+                    let eff = if shared_efforts.is_some() || m.efforts.is_empty() {
                         String::new()
                     } else {
                         format!(",efforts:[{}]", m.efforts.join("/"))
                     };
-                    format!("{name}(分{:.0}{cost}{eff})", m.base_score)
+                    format!("{name}(分{:.0}{cost}{superseded_tag}{eff})", m.base_score)
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
+            let shared_eff_str = shared_efforts
+                .map(|e| format!(" efforts:[{}]", e.join("/")))
+                .unwrap_or_default();
             let kind = aux_route_kind_label(c);
             lines.push(format!(
-                "[#{}] cli={} providerId={} name={} type={} {}{} models=[{}]",
+                "[#{}] cli={} name={} type={} {}{} models=[{}]{}",
                 c.index,
                 c.cli,
-                c.provider_id,
                 c.provider_name,
                 kind,
                 quota_str,
                 health_str,
-                models_str
+                models_str,
+                shared_eff_str
             ));
         }
         sections.push(lines.join("\n"));
@@ -1050,6 +1101,7 @@ pub fn parse_aux_eval_response(
     let selected_candidate_index = obj
         .get("selectedCandidateIndex")
         .or_else(|| obj.get("candidateIndex"))
+        .or_else(|| obj.get("idx"))
         .and_then(|v| {
             v.as_u64().or_else(|| {
                 v.as_str()
@@ -2459,16 +2511,43 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
     }
 
     let mut authorized_slots: Vec<AuthorizedSlot<'_>> = Vec::new();
+    // 跨整个可用池收集各档位是否存在最新代模型：只要池里任一可用线路提供某档最新代
+    // （如其他可用线路有 claude-opus-5-5），只提供旧代（如 ToAPIs 仅 claude-opus-5）的
+    // 线路也会被正确标记为 superseded，避免旧代在中转站上反超排第一；若全池都没有最新代，
+    // 旧代模型不扣分，仍可正常兜底。
+    let mut pool_tiers_with_newest: HashSet<String> = HashSet::new();
+    for (c, _) in &eligible {
+        for model_opt in candidate_models(c) {
+            let Some(model_str) = model_opt.as_deref() else {
+                continue;
+            };
+            if model_is_hard_blocked(c, model_str) {
+                continue;
+            }
+            if c.cli == "agy" {
+                let h = evaluate_quota_health(
+                    c.limit_entry.as_ref(),
+                    req.now_ms,
+                    req.stale_after_ms,
+                    Some(model_str),
+                    &c.cli,
+                    c.is_official,
+                    c.in_flight_turns,
+                    c.guard_blocked_reason.as_deref(),
+                );
+                if !h.usable {
+                    continue;
+                }
+            }
+            if let Some((group, true)) = intelligence_catalog::tier_standing(model_str) {
+                pool_tiers_with_newest.insert(group);
+            }
+        }
+    }
     for (c, base_health) in &eligible {
         let models = candidate_models(c);
         let mut expanded_models = 0usize;
         let mut blocked_count = 0usize;
-        let tiers_with_newest: HashSet<String> = models
-            .iter()
-            .filter(|m| !m.as_deref().is_some_and(|s| model_is_hard_blocked(c, s)))
-            .filter_map(|model| intelligence_catalog::tier_standing(model.as_deref()?))
-            .filter_map(|(group, is_newest)| is_newest.then_some(group))
-            .collect();
         let rhealth = c
             .route_health
             .clone()
@@ -2484,7 +2563,9 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
             }
             let resolved = intelligence_catalog::resolve_model(model_str);
             let superseded = intelligence_catalog::tier_standing(model_str)
-                .is_some_and(|(group, is_newest)| !is_newest && tiers_with_newest.contains(&group));
+                .is_some_and(|(group, is_newest)| {
+                    !is_newest && pool_tiers_with_newest.contains(&group)
+                });
 
             // Agy 不同模型可能属于不同配额桶（Gemini vs Claude/GPT），按模型重算额度健康度
             let health = if c.cli == "agy" && model_opt.is_some() {
@@ -2765,14 +2846,72 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                     utility -= 24.0 + (demand.floor_score - slot.eff_score) * 3.0;
                 }
             } else {
+                // 质量优先或复杂/前沿任务：对过线后的有效智能增益给予边际加分，
+                // 避免 100 分平顶导致所有旗舰模型因低倍率压力扣分更小而全部锁死在 effort=low。
+                let excess = (slot.eff_score - demand.required_score).max(0.0);
+                let quality_headroom_bonus = match (req.preference, demand.tier) {
+                    (SmartPreference::Quality, TaskTier::Simple) => 0.0,
+                    (SmartPreference::Quality, TaskTier::Standard) => excess.min(8.0) * 0.25,
+                    (SmartPreference::Quality, TaskTier::Complex | TaskTier::Frontier) => {
+                        excess.min(12.0) * 0.45
+                    }
+                    (SmartPreference::Balanced, TaskTier::Complex) => excess.min(8.0) * 0.25,
+                    (SmartPreference::Balanced, TaskTier::Frontier) => excess.min(10.0) * 0.45,
+                    _ => 0.0,
+                };
+                utility += quality_headroom_bonus;
+
                 // 高于需求 6 分以上的通用过配部分，随额度紧张程度、模型成本与强度倍率扣分
-                let overshoot = (slot.general_score - demand.required_score - 6.0).max(0.0);
-                let pressure_amp = 1.0 + pool_avg_pressure * 0.9 + slot.health.pressure * 0.8;
-                utility -= overshoot
-                    * waste_weight
-                    * pressure_amp
-                    * (0.5 + total_cost_factor * 0.4)
-                    * waste_cost_share(rel_cost);
+                // （质量优先处理复杂/前沿任务，或均衡模式处理前沿任务时不做“过配浪费”倒扣，避免反过来惩罚强模型）
+                let suppress_overshoot = (req.preference == SmartPreference::Quality
+                    && matches!(demand.tier, TaskTier::Complex | TaskTier::Frontier))
+                    || (req.preference == SmartPreference::Balanced
+                        && demand.tier == TaskTier::Frontier);
+                if !suppress_overshoot {
+                    let overshoot = (slot.general_score - demand.required_score - 6.0).max(0.0);
+                    let pressure_amp = 1.0 + pool_avg_pressure * 0.9 + slot.health.pressure * 0.8;
+                    utility -= overshoot
+                        * waste_weight
+                        * pressure_amp
+                        * (0.5 + total_cost_factor * 0.4)
+                        * waste_cost_share(rel_cost);
+                }
+            }
+
+            // 难度与推理强度自然对齐（额度健康时生效；额度吃紧 pressure>=0.65 自动退让给省额度逻辑）
+            if let Some(level) = sc_effort {
+                if slot.health.pressure < 0.65 {
+                    let health_scale = ((0.65 - slot.health.pressure) / 0.45).clamp(0.0, 1.0);
+                    let fit = match (demand.tier, req.preference, level) {
+                        (TaskTier::Simple, _, "low" | "minimal" | "none") => 0.8,
+                        (TaskTier::Standard, SmartPreference::Quality, "medium") => 2.0,
+                        (TaskTier::Standard, SmartPreference::Quality, "high") => 1.5,
+                        (TaskTier::Standard, SmartPreference::Quality, "low" | "minimal" | "none") => -1.5,
+                        (TaskTier::Standard, SmartPreference::Balanced, "medium") => 1.2,
+                        (TaskTier::Complex, SmartPreference::Quality, "high") => 3.5,
+                        (TaskTier::Complex, SmartPreference::Quality, "medium" | "xhigh") => 2.0,
+                        (TaskTier::Complex, SmartPreference::Quality, "max") => 1.0,
+                        (TaskTier::Complex, SmartPreference::Quality, "low" | "minimal" | "none") => -4.0,
+                        (TaskTier::Complex, SmartPreference::Balanced, "medium") => 2.5,
+                        (TaskTier::Complex, SmartPreference::Balanced, "high") => 1.8,
+                        (TaskTier::Complex, SmartPreference::Balanced, "low" | "minimal" | "none") => -2.5,
+                        (TaskTier::Complex, SmartPreference::QuotaSaver, "medium") => 1.0,
+                        (TaskTier::Frontier, SmartPreference::Quality, "xhigh") => 4.5,
+                        (TaskTier::Frontier, SmartPreference::Quality, "high") => 4.0,
+                        (TaskTier::Frontier, SmartPreference::Quality, "max") => 3.5,
+                        (TaskTier::Frontier, SmartPreference::Quality, "medium") => 1.5,
+                        (TaskTier::Frontier, SmartPreference::Quality, "low" | "minimal" | "none") => -6.0,
+                        (TaskTier::Frontier, SmartPreference::Balanced, "high") => 2.8,
+                        (TaskTier::Frontier, SmartPreference::Balanced, "medium") => 2.5,
+                        (TaskTier::Frontier, SmartPreference::Balanced, "xhigh") => 2.0,
+                        (TaskTier::Frontier, SmartPreference::Balanced, "low" | "minimal" | "none") => -4.5,
+                        (TaskTier::Frontier, SmartPreference::QuotaSaver, "medium") => 2.0,
+                        (TaskTier::Frontier, SmartPreference::QuotaSaver, "high") => 1.0,
+                        (TaskTier::Frontier, SmartPreference::QuotaSaver, "low" | "minimal" | "none") => -2.0,
+                        _ => 0.0,
+                    };
+                    utility += fit * health_scale;
+                }
             }
 
             // 显式强度提示微调（agy 的提示对应型号名里的那一档）
@@ -4854,5 +4993,141 @@ mod tests {
             "complex task must not be stolen by deepseek-flash, got {:?}",
             chosen
         );
+    }
+
+    #[test]
+    fn quality_complex_flagship_does_not_collapse_to_low_effort() {
+        let mut opus55 = mk_candidate(0, "claude", "p-opus55", "claude-opus-5-5", None, None);
+        opus55.auto_model = true;
+        opus55.model_options = vec![
+            "claude-opus-5-5".to_string(),
+            "claude-sonnet-5-5".to_string(),
+            "claude-haiku-5-5".to_string(),
+        ];
+        opus55.effort = Some("auto".to_string());
+
+        let mut req = base_req(
+            "请帮我设计整个分布式锁与状态机重构方案，需要分析并发死锁和全部边界 case",
+            vec![opus55],
+        );
+        req.preference = SmartPreference::Quality;
+        req.allow_auto_effort = true;
+        let out = select_best(&req);
+        let chosen = out.chosen.expect("chosen");
+        assert_eq!(chosen.model.as_deref(), Some("claude-opus-5-5"));
+        assert!(
+            matches!(chosen.effort.as_deref(), Some("high" | "xhigh" | "medium")),
+            "Quality+Complex on opus-5-5 must not collapse to low effort, got {:?}",
+            chosen.effort
+        );
+    }
+
+    #[test]
+    fn superseded_older_generation_loses_across_eligible_providers() {
+        let mut toapis = mk_candidate(0, "claude", "p-toapis", "claude-opus-5", None, None);
+        toapis.provider_name = "ToAPIs".to_string();
+        toapis.is_official = false;
+        toapis.auto_model = true;
+        toapis.model_options = vec![
+            "claude-opus-5".to_string(),
+            "claude-sonnet-5".to_string(),
+        ];
+        toapis.effort = Some("auto".to_string());
+
+        let mut zeus = mk_candidate(1, "claude", "p-zeus", "claude-opus-5-5", None, None);
+        zeus.provider_name = "ZeusNoRun · 远程共享".to_string();
+        zeus.is_official = false;
+        zeus.auto_model = true;
+        zeus.model_options = vec![
+            "claude-opus-5-5".to_string(),
+            "claude-sonnet-5-5".to_string(),
+        ];
+        zeus.effort = Some("auto".to_string());
+
+        // When both lines are eligible, older claude-opus-5 on ToAPIs must lose to newer claude-opus-5-5 on ZeusNoRun
+        let mut req = base_req(
+            "重构多服务分布式状态机并排查并发竞态死锁",
+            vec![toapis.clone(), zeus],
+        );
+        req.preference = SmartPreference::Quality;
+        req.allow_auto_effort = true;
+        let out = select_best(&req);
+        let chosen = out.chosen.expect("chosen");
+        assert_eq!(
+            chosen.provider_id, "p-zeus",
+            "newer opus-5-5 must beat cross-pool superseded opus-5 on ToAPIs, got {:?}",
+            chosen
+        );
+        assert_eq!(chosen.model.as_deref(), Some("claude-opus-5-5"));
+
+        // When ToAPIs is the ONLY eligible line, claude-opus-5 is NOT superseded and remains usable
+        let mut solo_req = base_req(
+            "重构多服务分布式状态机并排查并发竞态死锁",
+            vec![toapis],
+        );
+        solo_req.preference = SmartPreference::Quality;
+        solo_req.allow_auto_effort = true;
+        let solo_out = select_best(&solo_req);
+        let solo_chosen = solo_out.chosen.expect("solo chosen");
+        assert_eq!(solo_chosen.provider_id, "p-toapis");
+        assert_eq!(solo_chosen.model.as_deref(), Some("claude-opus-5"));
+    }
+
+    #[test]
+    fn aux_prompt_orders_borrowed_before_relay_dedupes_efforts_and_parses_short_idx() {
+        let mut relay = mk_candidate(0, "claude", "p-toapis", "claude-opus-5", None, None);
+        relay.provider_name = "ToAPIs".to_string();
+        relay.is_official = false;
+        relay.auto_model = true;
+        relay.model_options = vec!["claude-opus-5".to_string(), "claude-sonnet-5".to_string()];
+        relay.effort = Some("auto".to_string());
+
+        let mut low_borrowed =
+            mk_candidate(1, "claude", "p-low", "claude-opus-5-5", Some(97.0), None);
+        low_borrowed.provider_name = "Claude 账号 · low@example.com · 远程共享".to_string();
+        low_borrowed.is_official = false;
+        low_borrowed.auto_model = true;
+        low_borrowed.model_options = vec!["claude-opus-5-5".to_string(), "claude-sonnet-5-5".to_string()];
+        low_borrowed.effort = Some("auto".to_string());
+
+        let mut healthy_borrowed =
+            mk_candidate(2, "claude", "p-zeus", "claude-opus-5-5", None, None);
+        healthy_borrowed.provider_name = "ZeusNoRun · 远程共享".to_string();
+        healthy_borrowed.is_official = false;
+        healthy_borrowed.auto_model = true;
+        healthy_borrowed.model_options = vec!["claude-opus-5-5".to_string(), "claude-sonnet-5-5".to_string()];
+        healthy_borrowed.effort = Some("auto".to_string());
+
+        let specs = build_aux_candidate_specs(
+            &[relay, low_borrowed, healthy_borrowed],
+            1_700_000_000_000.0,
+            300_000.0,
+            true,
+        );
+        let (sys, usr) = build_aux_eval_prompt(&TaskEvalInput {
+            text: "换6.3atsra继续".to_string(),
+            candidate_catalog: specs,
+            custom_rules: Some("优先使用claude借道账号的opus5.5，再最后用中转站".to_string()),
+            ..Default::default()
+        });
+        assert!(sys.contains("\"check\""));
+        assert!(!usr.contains("providerId="), "UUID noise should be omitted from Aux prompt");
+        assert!(usr.contains(",旧代"), "cross-pool older opus-5 should be tagged 旧代");
+        let pos_zeus = usr.find("[#2]").expect("zeus line");
+        let pos_low = usr.find("[#1]").expect("low-quota borrowed line");
+        let pos_relay = usr.find("[#0]").expect("relay line");
+        assert!(
+            pos_zeus < pos_low && pos_low < pos_relay,
+            "expected healthy borrowed < low-quota borrowed < relay, got:\n{usr}"
+        );
+        // Short alias `idx` + `model` + `effort` should parse cleanly
+        let parsed = parse_aux_eval_response(
+            r#"{"check":"规则首顺位借道opus5.5","tier":"complex","domain":"coding","complexity":72,"confidence":0.88,"effortHint":"high","escalatedByRetry":false,"reason":"借道opus5.5","idx":2,"model":"claude-opus-5-5","effort":"high"}"#,
+            Some(610.0),
+        )
+        .expect("should parse compact aux json");
+        assert_eq!(parsed.selected_candidate_index, Some(2));
+        assert_eq!(parsed.selected_model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(parsed.selected_effort.as_deref(), Some("high"));
     }
 }
