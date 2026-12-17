@@ -100,6 +100,60 @@ test('survives the new tab navigating between open and the first read', async ()
   assert.deepEqual(fixture.calls.at(-1), ['close', 'owned-tab']);
 });
 
+test('fast-fails on chrome network error page instead of waiting 45s', async () => {
+  let elapsed = 0;
+  const calls = [];
+  const browser = async args => {
+    calls.push(args);
+    if (args[0] === 'open') return { targetId: 'owned-tab', newTab: true };
+    if (args[0] === 'close') return {};
+    return {
+      value: vm.runInNewContext(args[1], {
+        location: { protocol: 'chrome-error:', href: 'chrome-error://chromewebdata/' },
+        document: { title: 'en.macromicro.me', body: { innerText: 'ERR_CONNECTION_CLOSED' } },
+      }),
+    };
+  };
+  await assert.rejects(
+    capture(browser, { now: () => elapsed, pause: async ms => { elapsed += ms; } }),
+    /ERR_CONNECTION_CLOSED/
+  );
+  assert.equal(elapsed, 0);
+  assert.deepEqual(calls.at(-1), ['close', 'owned-tab']);
+});
+
+test('fast-fails on Cloudflare block page instead of waiting 45s', async () => {
+  let elapsed = 0;
+  const calls = [];
+  const browser = async args => {
+    calls.push(args);
+    if (args[0] === 'open') return { targetId: 'owned-tab', newTab: true };
+    if (args[0] === 'close') return {};
+    return {
+      value: vm.runInNewContext(args[1], {
+        location: { protocol: 'https:', href: 'https://en.macromicro.me/charts/148532/test' },
+        document: { title: 'Attention Required! | Cloudflare', body: { innerText: 'Sorry, you have been blocked' } },
+      }),
+    };
+  };
+  await assert.rejects(
+    capture(browser, { now: () => elapsed, pause: async ms => { elapsed += ms; } }),
+    /Cloudflare/
+  );
+  assert.equal(elapsed, 0);
+  assert.deepEqual(calls.at(-1), ['close', 'owned-tab']);
+});
+
+test('waits briefly past transient latest-two preview when full history hydrates right after', async () => {
+  const fixture = simulate([
+    { at: 0, points: [30, 31], completed: true },
+    { at: 2000, points: [28, 29, 30, 31], completed: true },
+  ]);
+  const result = JSON.parse(await capture(fixture.browser, fixture.options));
+  assert.equal(result.historyCoverage, 'history');
+  assert.equal(result.data['c:148532'].series[0].length, 4);
+});
+
 test('repair forces manual fetches and displays upstream coverage without treating provider lag as a failed save', () => {
   const sources = {
     fetch: "const pid = findMainChrome();\n" +
