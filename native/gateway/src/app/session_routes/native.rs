@@ -464,15 +464,28 @@ fn apply_preferences(home: &Path, record: &mut Value, body: &Value) -> Result<()
                 existing.insert(cli.clone(), account.clone());
             }
         }
-        if (record["cli"] == "agy" && record["cliAccounts"]["agy"] != json!(existing.get("agy")))
-            || (record["cli"] == "codebuddy"
-                && record["cliAccounts"]["codebuddy"] != json!(existing.get("codebuddy")))
-        {
-            record["cliSessionId"] = Value::Null;
-            record
-                .as_object_mut()
-                .expect("session")
-                .remove("_streamSessionId");
+        for lane in ["agy", "codebuddy"] {
+            let prev = record["cliAccounts"][lane].clone();
+            let next = existing.get(lane).cloned().unwrap_or(Value::Null);
+            if prev != next {
+                if record["cli"] == lane {
+                    record["cliSessionId"] = Value::Null;
+                    record["nativePromptLedger"] = Value::Null;
+                    record
+                        .as_object_mut()
+                        .expect("session")
+                        .remove("_streamSessionId");
+                }
+                if let Some(state) = record
+                    .get_mut("cliStates")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|states| states.get_mut(lane))
+                    .and_then(Value::as_object_mut)
+                {
+                    state.insert("cliSessionId".into(), Value::Null);
+                    state.insert("streamSessionId".into(), Value::Null);
+                }
+            }
         }
         if existing.is_empty() {
             record

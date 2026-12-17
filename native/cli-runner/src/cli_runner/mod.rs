@@ -185,6 +185,7 @@ fn agy_has_recent_brain_activity(
     false
 }
 
+#[derive(Clone)]
 pub struct Launch {
     pub cli: String,
     pub cwd: PathBuf,
@@ -587,6 +588,30 @@ impl Launch {
     }
 }
 
+fn append_unique_stderr(error: &mut String, stderr_text: &str) {
+    let trimmed_stderr = stderr_text.trim();
+    if trimmed_stderr.is_empty() {
+        return;
+    }
+    let trimmed_error = error.trim();
+    if trimmed_error.is_empty() {
+        *error = trimmed_stderr.to_owned();
+        return;
+    }
+    if trimmed_error.contains(trimmed_stderr) {
+        return;
+    }
+    // `agy-stream-bridge` mirrors child stderr while also packaging the
+    // rejection line into a JSON `result` error frame (e.g. `error: conversation
+    // "<id>" not found`). Avoid duplicating a single-line stderr echo that
+    // merely wraps the stdout error message.
+    if !trimmed_stderr.contains('\n') && trimmed_stderr.contains(trimmed_error) {
+        return;
+    }
+    error.push('\n');
+    error.push_str(trimmed_stderr);
+}
+
 async fn stderr_tail(mut stderr: tokio::process::ChildStderr) -> Vec<u8> {
     let mut tail = Vec::new();
     let mut chunk = [0; 4096];
@@ -927,10 +952,7 @@ where
             }
         }
     } else if let Outcome::Failed(error) = &mut outcome {
-        if !stderr_text.is_empty() {
-            error.push('\n');
-            error.push_str(&stderr_text);
-        }
+        append_unique_stderr(error, &stderr_text);
     }
     if !writer_stopped && matches!(outcome, Outcome::Result(_)) {
         outcome = Outcome::Failed(format!(
@@ -1284,5 +1306,20 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn append_unique_stderr_suppresses_echoed_single_line_duplicates() {
+        let mut exact = r#"conversation "abc" not found"#.to_owned();
+        super::append_unique_stderr(&mut exact, r#"error: conversation "abc" not found"#);
+        assert_eq!(exact, r#"conversation "abc" not found"#);
+
+        let mut same = r#"error: conversation "abc" not found"#.to_owned();
+        super::append_unique_stderr(&mut same, r#"conversation "abc" not found"#);
+        assert_eq!(same, r#"error: conversation "abc" not found"#);
+
+        let mut distinct = "agy exited".to_owned();
+        super::append_unique_stderr(&mut distinct, "permission denied");
+        assert_eq!(distinct, "agy exited\npermission denied");
     }
 }
