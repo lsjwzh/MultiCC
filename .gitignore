@@ -238,3 +238,6 @@ services/openrouter-usage/
 /machines.json
 /machines.lock
 /machines.write_*.tmp
+
+# Scratch directory: throwaway files (screenshots, dumps) must never be committed
+/tmp/
