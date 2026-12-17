@@ -2,6 +2,11 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.16 - Paired-machine client TLS reuse (2026-12-17)
+
+- Load the OS root certificate store **once per process** for paired-machine HTTPS clients instead of re-reading and re-parsing every root certificate each time a client is built; the shared copy is loaded off the async workers, and the client falls back to reqwest's built-in native roots if the shared load fails or comes back empty.
+- Reuse the pooled machine client for **stream requests**: streams no longer build a fresh reqwest client (and a new rustls root store) per call, so they share one TLS configuration and connection pool while request deadlines stay per-request. Together these remove a large share of the gateway's CPU spent on certificate parsing under paired-machine traffic.
+
 ## v2.27.15 - Smart-routing detail inspector and borrowed-CLI relay observability (2026-12-14)
 
 - Add a **Smart Routing Details** inspector to web chat: auto-routed messages gain a "Details" button that opens a panel (Overview / Request / Response / Raw JSON tabs) showing the request data, response data, and scoring behind each routing decision, with one-click copy-JSON. Decisions are labeled by mode (AI Direct, Rule Scored, Cache Locked, Failover Switch, Jev Judge, Fallback); records created before detailed traces were enabled fall back to a summary-only view.
