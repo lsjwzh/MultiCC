@@ -2650,6 +2650,164 @@ async fn native_task_shell_executes_agy_and_persists_conversation_id() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_agy_missing_conversation_recovers_with_checkpoint_and_fresh_session() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut gateway = Gateway::start_native();
+    let fake_bin_dir = gateway.state.join("fake-agy-missing-conv-bin");
+    std::fs::create_dir_all(&fake_bin_dir).unwrap();
+    let captured_prompt = gateway.state.join("agy-recovered-prompt.txt");
+    let fake_agy = fake_bin_dir.join("agy");
+    std::fs::write(
+        &fake_agy,
+        format!(
+            "#!/bin/sh\n\
+             conv=\"\"\n\
+             prompt=\"\"\n\
+             prev=\"\"\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$arg\" = \"--help\" ]; then\n\
+                 exit 1\n\
+               fi\n\
+               if [ \"$prev\" = \"--conversation\" ]; then\n\
+                 conv=\"$arg\"\n\
+                 prev=\"\"\n\
+                 continue\n\
+               fi\n\
+               if [ \"$prev\" = \"-p\" ]; then\n\
+                 prompt=\"$arg\"\n\
+                 prev=\"\"\n\
+                 continue\n\
+               fi\n\
+               if [ \"$arg\" = \"--conversation\" ] || [ \"$arg\" = \"-p\" ]; then\n\
+                 prev=\"$arg\"\n\
+               fi\n\
+             done\n\
+             if [ \"$conv\" = \"conv_agy_stale_1\" ]; then\n\
+               printf 'error: conversation \"%s\" not found\\n' \"$conv\" >&2\n\
+               printf '{{\"event\":\"result\",\"result\":{{\"status\":\"ERROR\",\"error\":\"conversation \\\"%s\\\" not found\",\"finished_reason\":\"error\"}}}}\\n' \"$conv\"\n\
+               exit 1\n\
+             fi\n\
+             if [ -f \"{cap}.turn1\" ]; then\n\
+               printf '%s' \"$prompt\" > \"{cap}\"\n\
+               printf '{{\"event\":\"init\",\"conversation_id\":\"conv_agy_recovered_2\",\"init\":{{\"model\":\"gemini-4-neon\"}}}}\\n'\n\
+               printf '{{\"event\":\"step_update\",\"conversation_id\":\"conv_agy_recovered_2\",\"step_update\":{{\"step_index\":1,\"step_type\":\"agent_response\",\"state\":\"DONE\",\"text_delta\":\"recovered fresh answer\"}}}}\\n'\n\
+               printf '{{\"event\":\"result\",\"conversation_id\":\"conv_agy_recovered_2\",\"result\":{{\"status\":\"SUCCESS\",\"usage\":{{\"input_tokens\":8,\"output_tokens\":4}}}}}}\\n'\n\
+             else\n\
+               touch \"{cap}.turn1\"\n\
+               printf '{{\"event\":\"init\",\"conversation_id\":\"conv_agy_stale_1\",\"init\":{{\"model\":\"gemini-4-neon\"}}}}\\n'\n\
+               printf '{{\"event\":\"step_update\",\"conversation_id\":\"conv_agy_stale_1\",\"step_update\":{{\"step_index\":1,\"step_type\":\"agent_response\",\"state\":\"DONE\",\"text_delta\":\"remembered prior answer\"}}}}\\n'\n\
+               printf '{{\"event\":\"result\",\"conversation_id\":\"conv_agy_stale_1\",\"result\":{{\"status\":\"SUCCESS\",\"usage\":{{\"input_tokens\":5,\"output_tokens\":3}}}}}}\\n'\n\
+             fi\n",
+            cap = captured_prompt.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    mutate_native_records(&gateway, |rows| {
+        let bound = rows.iter_mut().find(|row| row["id"] == "bound").unwrap();
+        bound["cli"] = Value::from("agy");
+        bound["cliSessionId"] = Value::Null;
+    });
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin_dir.display());
+    gateway.restart_native_with_path(&path_env);
+
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    until(&mut socket, "session_queue").await;
+
+    // Turn 1: establishes `conv_agy_stale_1` and writes prior assistant output to history.
+    let (status1, body1) = native_shell_request(
+        &gateway,
+        "POST",
+        "/api/task-shells/shell-bound/messages",
+        serde_json::json!({"clientMsgId":"agy-stale-turn-1","text":"first prompt"}),
+    );
+    assert_eq!(status1, 200, "turn 1 should be accepted: {body1}");
+    until(&mut socket, "stream_end").await;
+
+    // Turn 2: passes `--conversation conv_agy_stale_1`, receives `conversation "..." not found`,
+    // and must auto-recover into `conv_agy_recovered_2` with a bounded checkpoint.
+    let (status2, body2) = native_shell_request(
+        &gateway,
+        "POST",
+        "/api/task-shells/shell-bound/messages",
+        serde_json::json!({"clientMsgId":"agy-stale-turn-2","text":"follow up after switch"}),
+    );
+    assert_eq!(status2, 200, "turn 2 should be accepted: {body2}");
+
+    let mut saw_warning = false;
+    let mut saw_recovered_text = false;
+    let mut saw_success_result = false;
+    let mut seen = Vec::new();
+    loop {
+        let Message::Text(raw) = next_data(&mut socket).await else {
+            continue;
+        };
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        seen.push(frame.clone());
+        match frame["type"].as_str().unwrap_or("") {
+            "system"
+                if frame["subtype"] == "warning"
+                    && frame["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("Antigravity 原生会话记录")) =>
+            {
+                saw_warning = true;
+            }
+            "stream_event"
+                if frame["event"]["delta"]["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("recovered fresh answer")) =>
+            {
+                saw_recovered_text = true;
+            }
+            "result" if frame["is_error"] != true => {
+                saw_success_result = true;
+            }
+            "stream_end" => break,
+            _ => {}
+        }
+    }
+    assert!(
+        saw_warning,
+        "expected system warning announcing AGY conversation recovery; seen={seen:#?}"
+    );
+    assert!(
+        saw_recovered_text,
+        "expected recovered AGY answer text; seen={seen:#?}"
+    );
+    assert!(
+        saw_success_result,
+        "expected successful result after AGY recovery; seen={seen:#?}"
+    );
+
+    let retry_prompt = std::fs::read_to_string(&captured_prompt)
+        .expect("fresh AGY retry should have captured its prompt");
+    assert!(
+        retry_prompt.contains("[MultiCC context checkpoint v1]"),
+        "expected bounded checkpoint in recovered prompt: {retry_prompt}"
+    );
+    assert!(
+        retry_prompt.contains("remembered prior answer"),
+        "expected prior turn content in recovered prompt: {retry_prompt}"
+    );
+    assert!(
+        retry_prompt.contains("follow up after switch"),
+        "expected current user message in recovered prompt: {retry_prompt}"
+    );
+
+    let saved = std::fs::read_to_string(gateway.state.join("sessions.json")).unwrap();
+    let parsed: Value = serde_json::from_str(&saved).unwrap();
+    let rows = parsed["data"].as_array().unwrap();
+    let bound = rows.iter().find(|row| row["id"] == "bound").unwrap();
+    assert_eq!(bound["cliSessionId"], "conv_agy_recovered_2");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_agy_error_persists_streamed_assistant_output_and_reports_error_status() {
     use std::os::unix::fs::PermissionsExt;
 

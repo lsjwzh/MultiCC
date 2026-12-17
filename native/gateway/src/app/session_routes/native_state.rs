@@ -2521,6 +2521,27 @@ pub(crate) async fn release_cli_account_references(
                         } else {
                             quota_guard::set(row, "cliAccounts", V::Object(accounts));
                         }
+                        if matches!(cli_key.as_str(), "agy" | "codebuddy") {
+                            if store::cli(row) == cli_key {
+                                quota_guard::set(row, "cliSessionId", V::Null);
+                                quota_guard::set(row, "_streamSessionId", V::Null);
+                                quota_guard::set(row, "nativePromptLedger", V::Null);
+                            }
+                            if let Some(mut states) = row.get("cliStates").cloned() {
+                                if let Some(mut lane_state) = states.get(&cli_key).cloned() {
+                                    if matches!(lane_state, V::Object(_)) {
+                                        quota_guard::set(&mut lane_state, "cliSessionId", V::Null);
+                                        quota_guard::set(
+                                            &mut lane_state,
+                                            "streamSessionId",
+                                            V::Null,
+                                        );
+                                        quota_guard::set(&mut states, &cli_key, lane_state);
+                                        quota_guard::set(row, "cliStates", states);
+                                    }
+                                }
+                            }
+                        }
                         changes.insert(id, row.clone());
                     }
                 }

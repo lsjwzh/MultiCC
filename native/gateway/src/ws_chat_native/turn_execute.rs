@@ -34,8 +34,8 @@ use super::{
     apply_auto_cross_cli_switch_record, build_auto_route_artifacts, claude_resident, cli_runner,
     codex, finish, frames, history, launch, lifecycle, observe, optional_text, prompt_assembly,
     property, provider, question, save_row, shell, spawn_unverified_reconciler, store,
-    turn_finalization::classify_replay_fence, turn_runtime, usage, ClaudeResident, RunningTurn,
-    Session, TurnEnd, TurnRunner, UnverifiedRecovery,
+    turn_finalization::classify_replay_fence, turn_runtime, usage, value, ClaudeResident,
+    RunningTurn, Session, TurnEnd, TurnRunner, UnverifiedRecovery,
 };
 
 const MAX_MID_TURN_CONTINUATION_HOPS: u32 = 3;
@@ -330,6 +330,7 @@ pub(super) async fn run_turn(
         let mut attempt_no: u32 = 1;
         let mut mid_turn_continuation_hops: u32 = 0;
         let mut retried_session_resume = false;
+        let mut retried_agy_missing_conversation = false;
         let mut current_runner = launched.runner;
         let mut current_relay = launched.relay;
         let mut current_provider = launched.provider.take();
@@ -345,6 +346,19 @@ pub(super) async fn run_turn(
             let is_claude_runner = matches!(&current_runner, TurnRunner::Claude(_));
             let was_claude_fresh =
                 matches!(&current_runner, TurnRunner::Claude(opts) if !opts.launch.resume);
+            let agy_resumed_options = match &current_runner {
+                TurnRunner::Cli(opts)
+                    if multicc_core::cli_capability::name_of(&opts.cli) == "agy"
+                        && !opts.is_first_turn
+                        && opts
+                            .native_id
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty()) =>
+                {
+                    Some(opts.as_ref().clone())
+                }
+                _ => None,
+            };
             let proxy_fault_flag = current_proxy
                 .as_ref()
                 .map(provider::Proxy::fault_recorded_flag);
@@ -745,12 +759,15 @@ pub(super) async fn run_turn(
                     host.publish(id, limit_evt, true);
                 }
             }
+            let is_agy_missing_conversation = agy_resumed_options.is_some()
+                && multicc_core::agy_stream::missing_conversation(&failure.detail);
             let prev_provider_name = active_provider_name.clone();
             if !proxy_fault_flag
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
                 && !active_provider_id.is_empty()
                 && !multicc_core::api_error_policy::is_session_id_in_use(&failure.detail)
+                && !is_agy_missing_conversation
             {
                 let cat = decision
                     .get("error")
@@ -846,6 +863,95 @@ pub(super) async fn run_turn(
                     current_proxy = next_proxy;
                     current_contract = next_contract;
                     continue;
+                }
+
+                // Recovery A2: Antigravity launched with `--conversation <id>` whose
+                // native conversation no longer exists on the active account or remote
+                // host (e.g. after switching AGY account, deleting an account, or
+                // pruning remote brain state). Clear the stale conversation id, build
+                // a bounded checkpoint from MultiCC's chat history, and retry once as
+                // a fresh native conversation without penalizing route health.
+                if is_agy_missing_conversation && !retried_agy_missing_conversation {
+                    if let Some(mut next_options) = agy_resumed_options {
+                        retried_agy_missing_conversation = true;
+                        if let Ok(updated_record) =
+                            clear_stale_agy_conversation_record(app, id).await
+                        {
+                            let (history_path, role, is_system_session) = {
+                                let mut state = session.lock().await;
+                                lifecycle::refresh_live(&mut state, updated_record.clone(), None)
+                                    .await;
+                                state.native_started = false;
+                                let role = launched
+                                    .role_prompt
+                                    .clone()
+                                    .or_else(|| optional_text(&state.stored.record, "rolePrompt"));
+                                let is_system_session =
+                                    prompt_assembly::is_system_session(&state.stored.record);
+                                let (tx, rx) = oneshot::channel();
+                                if let Some(active) =
+                                    state.active.as_mut().filter(|a| a.id == turn_id)
+                                {
+                                    active.error = None;
+                                    active.observed_roles = usage::ObservedRoles::default();
+                                    active.cancel = Some(tx);
+                                }
+                                current_cancelled = rx;
+                                (state.stored.history_path.clone(), role, is_system_session)
+                            };
+                            active_record = updated_record.clone();
+                            launched.record = updated_record.clone();
+                            let channel = prompt_assembly::assemble_channel_prompts(
+                                "agy",
+                                true,
+                                role.as_deref(),
+                                is_system_session,
+                            );
+                            let checkpoint_prefix = if has_multicc_handoff_prefix(&provider_prompt)
+                            {
+                                String::new()
+                            } else {
+                                build_agy_recovery_checkpoint_prefix(
+                                    history_path,
+                                    updated_record,
+                                    turn_id.clone(),
+                                )
+                                .await
+                            };
+                            provider_prompt = Cow::Owned(compose_agy_recovery_prompt(
+                                &channel.first_turn_prefix,
+                                &checkpoint_prefix,
+                                &provider_prompt,
+                            ));
+                            next_options.native_id = None;
+                            next_options.is_first_turn = true;
+                            eprintln!(
+                                "[multicc-gateway] agy_missing_conversation_recovered (session={id} turn={turn_id})"
+                            );
+                            host.publish(
+                                id,
+                                value(json!({
+                                    "type": "system",
+                                    "subtype": "warning",
+                                    "message": "Antigravity 原生会话记录在当前账号或远端主机上不存在，已自动新建上下文并重试本条消息。",
+                                })),
+                                false,
+                            );
+                            current_runner = TurnRunner::Cli(Box::new(next_options));
+                            continue;
+                        }
+                    }
+                }
+            } else if is_agy_missing_conversation {
+                // Even if partial output prevented safe in-turn replay, clear the dead
+                // conversation id so the next user message starts cleanly instead of
+                // hitting `conversation "<id>" not found` forever.
+                if let Ok(updated_record) = clear_stale_agy_conversation_record(app, id).await {
+                    let mut state = session.lock().await;
+                    lifecycle::refresh_live(&mut state, updated_record.clone(), None).await;
+                    state.native_started = false;
+                    active_record = updated_record.clone();
+                    launched.record = updated_record;
                 }
             }
 
@@ -1108,6 +1214,124 @@ pub(super) async fn run_turn(
         }
     }
     end
+}
+
+fn clear_agy_native_session_fields(record: &mut V) {
+    quota_guard::set(record, "cliSessionId", V::Null);
+    quota_guard::set(record, "_streamSessionId", V::Null);
+    quota_guard::set(record, "nativePromptLedger", V::Null);
+    let mut states = property(record, "cliStates");
+    if matches!(states, V::Object(_)) {
+        let mut agy_state = property(&states, "agy");
+        if matches!(agy_state, V::Object(_)) {
+            quota_guard::set(&mut agy_state, "cliSessionId", V::Null);
+            quota_guard::set(&mut agy_state, "streamSessionId", V::Null);
+            quota_guard::set(&mut states, "agy", agy_state);
+            quota_guard::set(record, "cliStates", states);
+        }
+    }
+}
+
+async fn clear_stale_agy_conversation_record(app: &App, id: &str) -> Result<V, String> {
+    let _records = app.native_chat.records.lock().await;
+    let owner = app.session_records()?;
+    let session_id = id.to_owned();
+    shell::blocking(move || {
+        store::update_record(&owner, &session_id, |record| {
+            clear_agy_native_session_fields(record);
+        })
+    })
+    .await
+}
+
+fn has_multicc_handoff_prefix(prompt: &str) -> bool {
+    let trimmed = prompt.trim_start();
+    trimmed.starts_with("[MultiCC context checkpoint")
+        || trimmed.starts_with("[MultiCC CLI handoff")
+}
+
+fn compose_agy_recovery_prompt(
+    first_turn_prefix: &str,
+    checkpoint_prefix: &str,
+    base_prompt: &str,
+) -> String {
+    let mut out = String::new();
+    if !first_turn_prefix.is_empty() && !base_prompt.starts_with(first_turn_prefix) {
+        out.push_str(first_turn_prefix);
+    }
+    if !checkpoint_prefix.is_empty() {
+        out.push_str(checkpoint_prefix);
+    }
+    out.push_str(base_prompt);
+    out
+}
+
+fn render_agy_recovery_checkpoint_from_path(
+    history_path: &std::path::Path,
+    record: &V,
+    turn_id: &str,
+) -> Result<String, String> {
+    use multicc_core::cli_switch;
+    let exclude = (!turn_id.is_empty()).then(|| V::from(turn_id));
+    let mut checkpoint = cli_switch::checkpoint_from_transcript(
+        history_path,
+        Some(record),
+        exclude.as_ref(),
+        cli_switch::DEFAULT_CHECKPOINT_MAX_MESSAGES,
+        cli_switch::DEFAULT_CHECKPOINT_MAX_CHARS,
+    )?;
+    let has_transcript = matches!(
+        checkpoint.get("transcript"),
+        Some(V::Array(items)) if !items.is_empty()
+    );
+    let has_task = checkpoint.get("task").is_some_and(|task| {
+        ["goal", "phase", "lastSummary"]
+            .iter()
+            .any(|field| task.get(field).is_some_and(js::truthy))
+    });
+    if !has_transcript && !has_task {
+        return Ok(String::new());
+    }
+    let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    for (field, val) in [
+        ("version", V::Number(1.0)),
+        ("createdAt", V::from(now_iso)),
+        ("fromCli", V::from("agy")),
+        ("toCli", V::from("agy")),
+        ("reason", V::from("auto_native_resume_recovery")),
+    ] {
+        quota_guard::set(&mut checkpoint, field, val);
+    }
+    let mut handoff = value(json!({
+        "id": "agy-resume-recovery",
+        "fromCli": "agy",
+        "toCli": "agy",
+        "reason": "auto_native_resume_recovery",
+    }));
+    quota_guard::set(&mut handoff, "checkpoint", checkpoint);
+    let rendered = cli_switch::render_handoff_prompt(Some(&handoff))?;
+    Ok(rendered.as_str_lossy().into_owned())
+}
+
+async fn build_agy_recovery_checkpoint_prefix(
+    history_path: std::path::PathBuf,
+    record: V,
+    turn_id: String,
+) -> String {
+    let turn_id_for_log = turn_id.clone();
+    match shell::blocking(move || {
+        render_agy_recovery_checkpoint_from_path(&history_path, &record, &turn_id)
+    })
+    .await
+    {
+        Ok(prefix) => prefix,
+        Err(error) => {
+            eprintln!(
+                "[multicc-gateway] agy missing-conversation checkpoint fallback (turn={turn_id_for_log}): {error}"
+            );
+            String::new()
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1706,5 +1930,95 @@ mod tests {
         assert!(cross.contains("换个更强的模型，重新再做一遍相同的分析"));
         assert!(cross.contains("Bash×2, Read, Write"));
         assert!(cross.contains("已下载 196 个视频"));
+    }
+
+    #[test]
+    fn clear_agy_native_session_fields_clears_active_and_dormant_agy_only() {
+        let mut record = value(json!({
+            "id": "s1",
+            "cli": "agy",
+            "cliSessionId": "conv-stale",
+            "_streamSessionId": "conv-stale",
+            "nativePromptLedger": {"threadId": "conv-stale"},
+            "cliStates": {
+                "agy": {
+                    "cliSessionId": "conv-stale",
+                    "streamSessionId": "conv-stale",
+                    "model": "gemini-4-neon"
+                },
+                "claude": {
+                    "cliSessionId": "claude-keep",
+                    "streamSessionId": "claude-keep"
+                }
+            }
+        }));
+        clear_agy_native_session_fields(&mut record);
+        assert_eq!(record.get("cliSessionId"), Some(&V::Null));
+        assert_eq!(record.get("_streamSessionId"), Some(&V::Null));
+        assert_eq!(record.get("nativePromptLedger"), Some(&V::Null));
+        assert_eq!(
+            record
+                .get("cliStates")
+                .and_then(|s| s.get("agy"))
+                .and_then(|s| s.get("cliSessionId")),
+            Some(&V::Null)
+        );
+        assert_eq!(
+            record
+                .get("cliStates")
+                .and_then(|s| s.get("agy"))
+                .and_then(|s| s.get("streamSessionId")),
+            Some(&V::Null)
+        );
+        assert_eq!(
+            record
+                .get("cliStates")
+                .and_then(|s| s.get("claude"))
+                .and_then(|s| s.get("cliSessionId")),
+            Some(&V::from("claude-keep"))
+        );
+    }
+
+    #[test]
+    fn agy_recovery_checkpoint_renders_prior_history_and_excludes_active_turn() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-agy-recovery-ckpt-{}",
+            random_id::random_uuid_v4().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let history = dir.join("s1.jsonl");
+        std::fs::write(
+            &history,
+            concat!(
+                r#"{"role":"user","content":"earlier question","ts":1,"turnId":"t1"}"#,
+                "\n",
+                r#"{"role":"assistant","content":"earlier answer","ts":2,"turnId":"t1"}"#,
+                "\n",
+                r#"{"role":"user","content":"current question","ts":3,"turnId":"t2"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let record = value(json!({"id": "s1", "cli": "agy"}));
+        let rendered = render_agy_recovery_checkpoint_from_path(&history, &record, "t2").unwrap();
+        assert!(rendered.contains("[MultiCC context checkpoint v1]"));
+        assert!(rendered.contains("The native CLI transcript required for resume was unavailable"));
+        assert!(rendered.contains("earlier question"));
+        assert!(rendered.contains("earlier answer"));
+        assert!(!rendered.contains("current question"));
+
+        let combined = compose_agy_recovery_prompt("[EFFICIENCY]\n", &rendered, "current question");
+        assert!(combined.starts_with("[EFFICIENCY]\n[MultiCC context checkpoint v1]"));
+        assert!(combined.ends_with("current question"));
+        assert!(has_multicc_handoff_prefix(&rendered));
+
+        // Empty history produces no checkpoint wrapper.
+        let empty = dir.join("empty.jsonl");
+        std::fs::write(&empty, "").unwrap();
+        assert_eq!(
+            render_agy_recovery_checkpoint_from_path(&empty, &record, "t1").unwrap(),
+            ""
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
