@@ -2,6 +2,15 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.18 - Antigravity missing-conversation recovery (2026-12-17)
+
+- **Recover when an Antigravity native conversation is gone**: if an `agy` turn resumes a conversation (`--conversation <id>`) that no longer exists on the active account or remote host (for example after switching or deleting an AGY account, or pruning remote brain state), the gateway clears the stale conversation id, builds a bounded checkpoint from the MultiCC chat history (the active turn is excluded), and retries the same message once as a fresh native conversation. A system warning says that the context was rebuilt and the message was retried.
+- If the turn can no longer be replayed safely inside the same turn, the dead conversation id is still cleared, so the next user message starts cleanly instead of failing with `conversation not found` forever.
+- Do not count a missing native conversation against route health: it is a stale session reference, not a provider or account fault.
+- **Clear stale native session ids when an AGY or CodeBuddy account changes**: changing the account of a session, or deleting an account that sessions still reference, now clears that CLI lane's stored native session ids even when the lane is not the active one, and also clears the prompt ledger together with the session ids when it is the active CLI, so a session never resumes a conversation that belongs to a different account.
+- Keep failed-turn error text readable: stderr that only echoes the error line already reported on stdout (such as `error: conversation "<id>" not found`) is no longer appended a second time.
+- Add a regression test for the missing-conversation recovery.
+
 ## v2.27.17 - OpenRouter usage bridge fail-fast diagnostics (2026-12-17)
 
 - Make the `scripts/openrouter-usage` isolated-browser bridge **fail fast with a specific cause**: a Chrome network error page (`chrome-error://`) now reports its `ERR_*` code and a Cloudflare block page reports that the egress IP was refused, instead of both waiting out the 45-second polling deadline behind a generic timeout; the top-level error line now carries the actual reason (up to 400 characters) instead of one fixed message.
