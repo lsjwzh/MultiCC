@@ -2,6 +2,14 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.17 - OpenRouter usage bridge fail-fast diagnostics (2026-12-17)
+
+- Make the `scripts/openrouter-usage` isolated-browser bridge **fail fast with a specific cause**: a Chrome network error page (`chrome-error://`) now reports its `ERR_*` code and a Cloudflare block page reports that the egress IP was refused, instead of both waiting out the 45-second polling deadline behind a generic timeout; the top-level error line now carries the actual reason (up to 400 characters) instead of one fixed message.
+- **Auto-start the isolation environment** when it is not running: the bridge probes it first and only runs `mbrowser start` on an explicit not-running verdict, so any other probe failure still surfaces instead of masking the real cause. The default profile is now `iso:openrouter-usage` (override with `OPENROUTER_BROWSER_PROFILE`).
+- Execute `mbrowser` **directly** rather than through `process.execPath`, because it is a POSIX shell wrapper now rather than a Node script, and wait up to 5 seconds of stable readings when the upstream chart first serves its latest-two preview, so the full history can hydrate before the snapshot is taken.
+- Ignore the repository-root `tmp/` scratch directory in `.gitignore` so throwaway screenshots and dumps are never committed.
+- Add regression tests for the network error page, the Cloudflare block page, and the transient latest-two preview.
+
 ## v2.27.16 - Paired-machine client TLS reuse (2026-12-17)
 
 - Load the OS root certificate store **once per process** for paired-machine HTTPS clients instead of re-reading and re-parsing every root certificate each time a client is built; the shared copy is loaded off the async workers, and the client falls back to reqwest's built-in native roots if the shared load fails or comes back empty.
