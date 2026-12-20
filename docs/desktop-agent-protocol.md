@@ -153,6 +153,7 @@ Windows 首版已具备构建与验证入口；真实桌面验收仍须按下文
 | `virtual-display-create` / `list` / `destroy` | `virtualDisplay` | macOS 运行时反射 `CGVirtualDisplay` 离屏虚拟屏管理；`snap` 支持 `displayId` 定向截屏（ADR/Go-No-Go 见 `docs/design/background-desktop-isolation-adr.md`） |
 | `ping` | — | 存活探测 |
 | `request-permissions` | — | 弹系统授权引导（macOS 专属语义） |
+| `approve-cdp-dialog` | — | 经 MultiCC Agent 的 AX 权限查找并点击目标浏览器（默认 `Google Chrome`）的「允许远程调试」授权框，供 `multicc-cdpd` 委托调用，避免 `multicc-gateway` 触发额外 TCC 权限（macOS 专属语义） |
 
 - **物理鼠标接管让权（`user-takeover`）**：无需输入监控权限，Agent 记录上次注入指针坐标，后续步进检测到真实指针偏离 >24pt（macOS）/ >24px（Windows）即自动停手并返回 `user-takeover`（`status.control.haltReason = "user-takeover"`），待用户确认后 `resume`。
 - **外部策略文件（`desktop-policy.json`）**：可选配置于 `MULTICC_DESKTOP_POLICY_PATH` 或 `~/.multicc/desktop-policy.json`，支持 `allowedApps`、`blockedApps`、`blockedOps`、`yieldOnMouseMove`、`autoOverlay`，命中返回 `policy-blocked`。

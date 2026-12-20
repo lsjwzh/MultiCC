@@ -1796,6 +1796,8 @@ func handle(_ req: [String: Any]) -> [String: Any] {
             "chrome": chrome.snapshot()]
   case "request-permissions":
     return requestAgentPermissions(req)
+  case "approve-cdp-dialog":
+    return approveCdpDialog(req)
   case "resume":
     control.resume(session)
     return ["ok": true, "halted": false]

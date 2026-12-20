@@ -42,6 +42,8 @@ const DAEMON_ENV_KEEP: &[&str] = &[
     "TEMP",
     "TMP",
     "LANG",
+    "MULTICC_AGENT_SOCK",
+    "MULTICC_AGENT_DIR",
     "SystemRoot",
     "SYSTEMROOT",
 ];

@@ -58,7 +58,7 @@ pub struct Settings {
     pub cooldown_base: Duration,
     pub cooldown_max: Duration,
     pub allow_remote: bool,
-    /// macOS：等建连时尝试用辅助功能自动点掉「允许远程调试」弹窗；
+    /// macOS：等建连时委托 MultiCC Agent（`approve-cdp-dialog`）用辅助功能自动点掉「允许远程调试」弹窗；
     /// 点不掉仍走原来的「用户亲手点 / 超时退避」。MULTICC_CDP_AUTO_APPROVE=0 关掉。
     pub auto_approve: bool,
 }
