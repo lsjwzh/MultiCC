@@ -106,16 +106,22 @@ pub(super) fn classify_replay_fence(has_tools: bool, has_content: bool) -> &'sta
 }
 
 /// Returns true only when cancellation was explicitly triggered by a user/control-plane
-/// cancel request (`manual_cancel`), as opposed to server shutdown (`shutdown`) or an
+/// cancel or takeover request (`manual_cancel`, `insert_queued`, `force_insert`,
+/// `new_user_message`), as opposed to server shutdown (`shutdown`) or an
 /// unexpected upstream/CLI interruption (`None`).
 pub(super) fn is_user_manual_cancel(cancel_source: Option<&str>) -> bool {
-    cancel_source == Some("manual_cancel")
+    matches!(
+        cancel_source,
+        Some("manual_cancel" | "insert_queued" | "force_insert" | "new_user_message")
+    )
 }
 
 /// Maps `turn.cancel_source` to the persisted `taskState.cancelReason`.
 pub(super) fn cancel_reason_for_source(cancel_source: Option<&str>) -> &'static str {
     match cancel_source {
-        Some("manual_cancel") => "user_cancelled",
+        Some("manual_cancel" | "insert_queued" | "force_insert" | "new_user_message") => {
+            "user_cancelled"
+        }
         Some("shutdown") => "server_restart",
         Some(other) if !other.trim().is_empty() => "interrupted",
         _ => "provider_cancelled",
@@ -1791,5 +1797,28 @@ mod tests {
         let mut buf2 = "hi".to_string();
         append_text_with_limit(&mut buf2, "中文", 5);
         assert_eq!(buf2, "hi中");
+    }
+
+    #[test]
+    fn insert_queued_cancel_source_settles_as_deliberate_user_cancel() {
+        for src in [
+            "manual_cancel",
+            "insert_queued",
+            "force_insert",
+            "new_user_message",
+        ] {
+            assert!(is_user_manual_cancel(Some(src)), "{src}");
+            assert_eq!(
+                cancel_reason_for_source(Some(src)),
+                "user_cancelled",
+                "{src}"
+            );
+            assert_eq!(
+                classify_and_run_state("released", false, Some(src)),
+                ("E", "idle")
+            );
+        }
+        assert!(!is_user_manual_cancel(Some("shutdown")));
+        assert!(!is_user_manual_cancel(None));
     }
 }

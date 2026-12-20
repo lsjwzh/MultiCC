@@ -443,6 +443,49 @@ pub(crate) async fn chat_state(
     current(records, session).await.map(|(state, _)| state)
 }
 
+/// Pause active unattended supervision when a human explicitly takes over via
+/// queue insertion (`insert_queued` -> `pausedBy: "input"`), clearing any armed
+/// fault-backoff `retryAt` so `scheduleClaimChat` can immediately run the user
+/// entry even when no turn was actively running at insertion time.
+pub(crate) async fn pause_on_user_takeover(app: &App, session: &str, paused_by: &'static str) {
+    let Ok(records) = app.session_records() else {
+        return;
+    };
+    let _session = lock(app, session).await;
+    let id = session.to_owned();
+    let changed = blocking(move || {
+        let key = id.as_str().into();
+        records.mutate("unattended_action", |tables| {
+            let Some(record) = tables.sessions.get_mut(&key) else {
+                return Ok(None);
+            };
+            let (state, work) = fields(record);
+            if state["status"] != "active" {
+                return Ok(None);
+            }
+            let mut next = state.clone();
+            next["status"] = "stopped".into();
+            next["pausedBy"] = paused_by.into();
+            next["evaluating"] = false.into();
+            next["retryAt"] = Value::Null;
+            next["retryCategory"] = Value::Null;
+            next["updatedAt"] = now().into();
+            let cancel = if work["kind"] == "evaluate" {
+                work["id"].clone()
+            } else {
+                Value::Null
+            };
+            save(record, &next, &Value::Null);
+            Ok(Some((next, cancel)))
+        })
+    })
+    .await;
+    if let Ok(Some((next, cancel))) = changed {
+        notify(app, session, &next);
+        cancel_aux(app, &cancel).await;
+    }
+}
+
 /// Call after the turn's output and result are durable and its session mutex is released.
 pub(crate) async fn turn_ended(
     app: &Arc<App>,
@@ -830,21 +873,24 @@ async fn advance(app: &Arc<App>, records: &Arc<SessionRecords>, id: &str) -> Res
         {
             return Ok(());
         }
-        let recovering = work["kind"] != "deliver";
-        let client = if recovering {
+        let timer_recovery = work["kind"] != "deliver";
+        let is_recovery = timer_recovery || work["recovery"] == true;
+        let client = if timer_recovery {
             format!(
                 "unattended-recovery:{}:{}",
                 state["startedAt"], state["retryAt"]
             )
         } else {
-            format!(
-                "unattended:{}",
-                work["id"]
-                    .as_str()
-                    .ok_or("missing unattended delivery identity")?
-            )
+            let work_id = work["id"]
+                .as_str()
+                .ok_or("missing unattended delivery identity")?;
+            if is_recovery {
+                format!("unattended-recovery:{work_id}")
+            } else {
+                format!("unattended:{work_id}")
+            }
         };
-        let mut body = if recovering {
+        let mut body = if timer_recovery {
             json!({"intent":"work","text":format!("{} {}", rules::UNATTENDED_TAG, rules::fault_instruction())})
         } else if let Some((request_id, turn_id)) = question_identity(&pending)
             .filter(|identity| question_identity(&work) == Some(*identity))

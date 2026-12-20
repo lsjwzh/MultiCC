@@ -661,6 +661,13 @@ pub(super) fn admit_queue(queue: &mut OwnerClient, request: String) -> Result<Va
     unreachable!("the last admission returns its result")
 }
 
+fn is_unattended_recovery_receipt(receipt_id: &str, payload: &Value) -> bool {
+    payload["clientMsgId"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("unattended-recovery:"))
+        || receipt_id.starts_with("unattended-recovery:")
+}
+
 pub(super) fn admit_receipt(
     scheduler: &Scheduler,
     root: &Path,
@@ -691,8 +698,9 @@ pub(super) fn admit_receipt(
         // ordinary unattended work while a fault (E) is unresolved, so without
         // this flag the queued recovery entry can never be claimed and the
         // FIFO wedges until a human stops unattended mode. The runtime stamps
-        // recovery deliveries with an `unattended-recovery:` clientMsgId.
-        if receipt_id.starts_with("unattended-recovery:") {
+        // recovery deliveries with an `unattended-recovery:` clientMsgId on
+        // `payload.clientMsgId` (while `receipt.id` is `sr_<hash>`).
+        if is_unattended_recovery_receipt(receipt_id, payload) {
             request["options"]["unattendedRecovery"] = Value::Bool(true);
         }
     }
@@ -912,7 +920,7 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
                 continue;
             }
             if delivery.was_queued {
-                publish_claimed_queue_event(&app, &id, &delivery).await;
+                publish_claimed_queue_event(&app, &id, &delivery, &mut state).await;
             }
             if state
                 .resident_claude
@@ -1630,11 +1638,20 @@ pub(super) async fn publish_queue_snapshot(app: &App, id: &str) {
     })
     .await
     {
+        if let Some(loaded) = app.native_chat.loaded(id).await {
+            loaded.lock().await.last_queue_snapshot =
+                Some(multicc_core::js::json_stringify_or_undefined(&queue));
+        }
         app.native_chat.publish(id, queue, false);
     }
 }
 
-async fn publish_claimed_queue_event(app: &App, id: &str, delivery: &Delivery) {
+async fn publish_claimed_queue_event(
+    app: &App,
+    id: &str,
+    delivery: &Delivery,
+    state: &mut super::Session,
+) {
     let root = app.data_root.clone();
     let execution = id.to_owned();
     if let Ok(mut queue) = blocking(move || {
@@ -1642,6 +1659,7 @@ async fn publish_claimed_queue_event(app: &App, id: &str, delivery: &Delivery) {
     })
     .await
     {
+        state.last_queue_snapshot = Some(multicc_core::js::json_stringify_or_undefined(&queue));
         quota_guard::set(&mut queue, "event", V::from("claimed"));
         quota_guard::set(&mut queue, "entryId", V::from(delivery.entry.as_str()));
         quota_guard::set(&mut queue, "taskId", V::from(delivery.task.as_str()));
@@ -1668,4 +1686,25 @@ pub(super) async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|error| error.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unattended_recovery_detection_matches_payload_client_msg_id_on_sr_receipts() {
+        assert!(is_unattended_recovery_receipt(
+            "sr_8f245896e6d84bf00f5914ccbdd814afc1c045b7",
+            &json!({"clientMsgId": "unattended-recovery:1797777567404:1797778142815"})
+        ));
+        assert!(is_unattended_recovery_receipt(
+            "sr_1be1e8104084e263acdd4448d9ad07fb5ee252ea",
+            &json!({"clientMsgId": "unattended-recovery:77b2104b-c69e-4c4b-9e6a-1f90f563d7f2"})
+        ));
+        assert!(!is_unattended_recovery_receipt(
+            "sr_1be1e8104084e263acdd4448d9ad07fb5ee252ea",
+            &json!({"clientMsgId": "unattended:77b2104b-c69e-4c4b-9e6a-1f90f563d7f2"})
+        ));
+    }
 }

@@ -356,7 +356,7 @@ pub(crate) async fn wake_session(app: &Arc<App>, id: &str) -> Result<(), String>
             state.active.is_some() || state.shell_worker
         };
         if busy {
-            super::question_delivery::queue_changed(app, id).await;
+            super::question_delivery::queue_changed_if_modified(app, id, &session).await;
         }
         shell::wake(app, id, &session, task).await;
     }
@@ -504,9 +504,15 @@ pub(crate) async fn queue_control(
     input["at"] = json!(shell::now());
     let result = app.orchestration.request(operation, input).await?;
     if insert && result["ok"] == true {
-        if let Some(cancel) = current.active.as_mut().and_then(super::Active::take_cancel) {
+        if let Some(cancel) = current
+            .active
+            .as_mut()
+            .and_then(|active| active.take_cancel_for("insert_queued"))
+        {
             let _ = cancel.send(());
         }
+        drop(current);
+        crate::app::unattended_runtime::pause_on_user_takeover(app, id, "input").await;
     }
     Ok(result)
 }

@@ -26,7 +26,39 @@ pub(crate) async fn queue_changed(app: &App, id: &str) {
     })
     .await
     {
+        if let Some(loaded) = app.native_chat.loaded(id).await {
+            loaded.lock().await.last_queue_snapshot =
+                Some(multicc_core::js::json_stringify_or_undefined(&frame));
+        }
         app.native_chat.publish(id, frame, false);
+    }
+}
+
+pub(super) async fn queue_changed_if_modified(
+    app: &App,
+    id: &str,
+    session: &tokio::sync::Mutex<super::Session>,
+) {
+    let file = app.data_root.join("orchestration.sqlite");
+    let session_id = id.to_owned();
+    if let Ok(frame) = shell::blocking(move || {
+        multicc_core::orchestration_store::chat_queue_snapshot(&file, &session_id)
+    })
+    .await
+    {
+        let encoded = multicc_core::js::json_stringify_or_undefined(&frame);
+        let changed = {
+            let mut state = session.lock().await;
+            if state.last_queue_snapshot.as_deref() == Some(encoded.as_str()) {
+                false
+            } else {
+                state.last_queue_snapshot = Some(encoded);
+                true
+            }
+        };
+        if changed {
+            app.native_chat.publish(id, frame, false);
+        }
     }
 }
 

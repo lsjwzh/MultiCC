@@ -827,9 +827,20 @@ pub(super) async fn run_turn(
                             .and_then(|p| p.cli_relay(app.public_port()));
                         let (tx, rx) = oneshot::channel();
                         if let Some(active) = state.active.as_mut().filter(|a| a.id == turn_id) {
+                            if active.cancel_source.is_some() || active.cancel.is_none() {
+                                break Ok(chat_turn_host::RunResult {
+                                    outcome: chat_turn_host::Outcome::Cancelled,
+                                    writer_stopped: true,
+                                });
+                            }
                             active.error = None;
                             active.observed_roles = usage::ObservedRoles::default();
                             active.cancel = Some(tx);
+                        } else {
+                            break Ok(chat_turn_host::RunResult {
+                                outcome: chat_turn_host::Outcome::Cancelled,
+                                writer_stopped: true,
+                            });
                         }
                         current_cancelled = rx;
                         (options, next_relay, next_contract)
@@ -892,9 +903,20 @@ pub(super) async fn run_turn(
                                 if let Some(active) =
                                     state.active.as_mut().filter(|a| a.id == turn_id)
                                 {
+                                    if active.cancel_source.is_some() || active.cancel.is_none() {
+                                        break Ok(chat_turn_host::RunResult {
+                                            outcome: chat_turn_host::Outcome::Cancelled,
+                                            writer_stopped: true,
+                                        });
+                                    }
                                     active.error = None;
                                     active.observed_roles = usage::ObservedRoles::default();
                                     active.cancel = Some(tx);
+                                } else {
+                                    break Ok(chat_turn_host::RunResult {
+                                        outcome: chat_turn_host::Outcome::Cancelled,
+                                        writer_stopped: true,
+                                    });
                                 }
                                 current_cancelled = rx;
                                 (state.stored.history_path.clone(), role, is_system_session)
@@ -1078,53 +1100,59 @@ pub(super) async fn run_turn(
             {
                 let mut state = session.lock().await;
                 let (tx, rx) = oneshot::channel();
-                let mut active_task_id = None;
-                let mut is_active_turn = false;
-                if let Some(active) = state.active.as_mut().filter(|a| a.id == turn_id) {
-                    if is_mid_turn_continuation {
-                        if !active.delta.is_empty() {
-                            let delta = std::mem::take(&mut active.delta);
-                            super::turn_finalization::append_text(&mut active.content, &delta);
-                        }
-                        if !active.content.is_empty() && !active.content.ends_with('\n') {
-                            super::turn_finalization::append_text(&mut active.content, "\n\n");
-                        }
-                    }
-                    active.route = next_route;
-                    active.error = None;
-                    active.observed_roles = usage::ObservedRoles::default();
-                    active.cancel = Some(tx);
-                    active_task_id = active.task.clone();
-                    is_active_turn = true;
-                    host.publish(id, active.attribute(switched), false);
-                }
-                if is_active_turn {
-                    if let Some((payload, content)) = switch_auto_route {
-                        let note_client_msg_id =
-                            format!("auto-route-{turn_id}-{next_attempt_no}");
-                        let (note_row, auto_route_frame) = build_auto_route_artifacts(
-                            &turn_id,
-                            &note_client_msg_id,
-                            active_task_id.as_deref(),
-                            payload,
-                            content,
-                        );
-                        if let Err(error) = save_row(&mut state.stored, note_row).await {
-                            eprintln!(
-                                "[multicc-gateway] unable to persist switched auto_route note ({id}): {error}"
-                            );
-                        } else {
-                            let app_refresh = app.clone();
-                            tokio::spawn(async move {
-                                let _ = crate::app::air_routes::native::refresh_after_write(
-                                    &app_refresh,
-                                )
-                                .await;
+                let active_task_id =
+                    if let Some(active) = state.active.as_mut().filter(|a| a.id == turn_id) {
+                        if active.cancel_source.is_some() || active.cancel.is_none() {
+                            break Ok(chat_turn_host::RunResult {
+                                outcome: chat_turn_host::Outcome::Cancelled,
+                                writer_stopped: true,
                             });
                         }
-                        if let Some(active) = state.active.as_ref().filter(|a| a.id == turn_id) {
-                            host.publish(id, active.attribute(auto_route_frame), false);
+                        if is_mid_turn_continuation {
+                            if !active.delta.is_empty() {
+                                let delta = std::mem::take(&mut active.delta);
+                                super::turn_finalization::append_text(&mut active.content, &delta);
+                            }
+                            if !active.content.is_empty() && !active.content.ends_with('\n') {
+                                super::turn_finalization::append_text(&mut active.content, "\n\n");
+                            }
                         }
+                        active.route = next_route;
+                        active.error = None;
+                        active.observed_roles = usage::ObservedRoles::default();
+                        active.cancel = Some(tx);
+                        let task_id = active.task.clone();
+                        host.publish(id, active.attribute(switched), false);
+                        task_id
+                    } else {
+                        break Ok(chat_turn_host::RunResult {
+                            outcome: chat_turn_host::Outcome::Cancelled,
+                            writer_stopped: true,
+                        });
+                    };
+                if let Some((payload, content)) = switch_auto_route {
+                    let note_client_msg_id = format!("auto-route-{turn_id}-{next_attempt_no}");
+                    let (note_row, auto_route_frame) = build_auto_route_artifacts(
+                        &turn_id,
+                        &note_client_msg_id,
+                        active_task_id.as_deref(),
+                        payload,
+                        content,
+                    );
+                    if let Err(error) = save_row(&mut state.stored, note_row).await {
+                        eprintln!(
+                            "[multicc-gateway] unable to persist switched auto_route note ({id}): {error}"
+                        );
+                    } else {
+                        let app_refresh = app.clone();
+                        tokio::spawn(async move {
+                            let _ =
+                                crate::app::air_routes::native::refresh_after_write(&app_refresh)
+                                    .await;
+                        });
+                    }
+                    if let Some(active) = state.active.as_ref().filter(|a| a.id == turn_id) {
+                        host.publish(id, active.attribute(auto_route_frame), false);
                     }
                 }
                 current_cancelled = rx;
