@@ -1214,6 +1214,18 @@ pub fn decide_turn_end(input: &str) -> Result<String, String> {
 ///     run（调用方证明 `runActive:false`）——分类转换已随进程一起死掉，永远
 ///     不会再产出 D。两处都只在值守 `active` 且队列非空时发生；驱动 FIFO 头
 ///     本身就是恢复：下一回合的 settle 会重建干净的分类字母。
+fn is_fault_recovery_message(message: &str) -> bool {
+    let trimmed = message.trim_start().trim_start_matches('🔇').trim_start();
+    let prefix = format!(
+        "{UNATTENDED_TAG} {}",
+        FAULT_INSTRUCTION
+            .split('.')
+            .next()
+            .unwrap_or(FAULT_INSTRUCTION)
+    );
+    trimmed.starts_with(&prefix)
+}
+
 pub fn select_queued(input: &str) -> Result<String, String> {
     let value: Value = crate::json_lenient::from_str(input)
         .map_err(|error| format!("unattended_invalid_input: {error}"))?;
@@ -1223,19 +1235,12 @@ pub fn select_queued(input: &str) -> Result<String, String> {
             rows.iter()
                 .any(|item| state_text(item, "taskSource") == "auto_provider_handoff")
         });
-        let fault_prefix = format!(
-            "🔇{UNATTENDED_TAG} {}",
-            FAULT_INSTRUCTION
-                .split('.')
-                .next()
-                .unwrap_or(FAULT_INSTRUCTION)
-        );
         let fault_ids: Vec<Value> = items
             .into_iter()
             .flatten()
             .filter(|item| {
                 state_text(item, "taskSource") == "continuation"
-                    && state_text(item, "message").starts_with(&fault_prefix)
+                    && is_fault_recovery_message(&state_text(item, "message"))
             })
             .filter_map(|item| field(item, "id").cloned())
             .collect();
@@ -1262,7 +1267,11 @@ pub fn select_queued(input: &str) -> Result<String, String> {
     let items = field(&value, "items").and_then(Value::as_array);
     let automatic = |item: &&Value| {
         field(item, "unattendedSystem").and_then(Value::as_bool) == Some(true)
-            || state_text(item, "message").starts_with(&format!("🔇{UNATTENDED_TAG}"))
+            || state_text(item, "message")
+                .trim_start()
+                .trim_start_matches('🔇')
+                .trim_start()
+                .starts_with(UNATTENDED_TAG)
     };
     let pending_id = state_text(&value, "pendingRequestId");
     // D pushes the FIFO head. E pushes it too once the fault settle is older
@@ -1291,6 +1300,19 @@ pub fn select_queued(input: &str) -> Result<String, String> {
         _ => !dead_letter,
     } || !pending_id.is_empty();
     let selected = items.and_then(|items| {
+        // Explicit user "insert_queued" (`priority: true`) always takes over
+        // immediately, including overriding an open question stamped in
+        // `userInputOverrideId` or breaking out of an E fault-backoff window.
+        let user_priority = items.iter().find(|item| {
+            field(item, "priority").and_then(Value::as_bool) == Some(true)
+                && (pending_id.is_empty()
+                    || state_text(item, "userInputOverrideId") == pending_id
+                    || (state_text(item, "workKind") == "answer"
+                        && state_text(item, "requestId") == pending_id))
+        });
+        if user_priority.is_some() {
+            return user_priority;
+        }
         // An already admitted provider handoff is this fault's recovery, not
         // ordinary FIFO work. Never use it to answer an outstanding question.
         let handoff = if pending_id.is_empty() && state_text(&value, "classifyState") == "E" {
@@ -1312,13 +1334,7 @@ pub fn select_queued(input: &str) -> Result<String, String> {
                     && state_text(item, "requestId") == pending_id)
                     || field(item, "unattendedRecovery").and_then(Value::as_bool) == Some(true)
                     || (automatic(item) && state_text(item, "workKind") == "answer")
-                    || state_text(item, "message").starts_with(&format!(
-                        "🔇{UNATTENDED_TAG} {}",
-                        FAULT_INSTRUCTION
-                            .split('.')
-                            .next()
-                            .unwrap_or(FAULT_INSTRUCTION)
-                    ))
+                    || is_fault_recovery_message(&state_text(item, "message"))
             })
             .or_else(|| {
                 if waiting {
@@ -3248,6 +3264,99 @@ mod tests {
         assert_eq!(
             boot_json(json!({ "classifyState": "E", "now": 5_000 })),
             json!({ "recover": false, "reason": "not_active" })
+        );
+    }
+
+    #[test]
+    fn select_queued_prioritizes_user_inserted_entry_over_fault_backoff_and_pending_question() {
+        let bare_fault_msg = format!("{UNATTENDED_TAG} {FAULT_INSTRUCTION}");
+        let on_fault_backoff = json!({
+            "state": {
+                "status": "active",
+                "deadlineAt": 9_999_999,
+                "retryAt": 500_000,
+                "lastSettleAt": 100_000
+            },
+            "now": 105_000,
+            "hasActive": false,
+            "classifyState": "E",
+            "pendingRequestId": Value::Null,
+            "items": [
+                {
+                    "id": "user_inserted",
+                    "workKind": "task",
+                    "priority": true,
+                    "taskSource": "task-shell",
+                    "message": "jixu"
+                }
+            ]
+        });
+        let picked: Value =
+            serde_json::from_str(&select_queued(&on_fault_backoff.to_string()).unwrap()).unwrap();
+        assert_eq!(
+            picked,
+            json!({ "handled": true, "entryId": "user_inserted" })
+        );
+
+        let on_open_question = json!({
+            "state": {
+                "status": "active",
+                "deadlineAt": 9_999_999
+            },
+            "now": 105_000,
+            "hasActive": false,
+            "classifyState": "W",
+            "pendingRequestId": "q_open",
+            "items": [
+                {
+                    "id": "user_override",
+                    "workKind": "task",
+                    "priority": true,
+                    "userInputOverrideId": "q_open",
+                    "taskSource": "task-shell",
+                    "message": "skip question and continue"
+                }
+            ]
+        });
+        let picked_q: Value =
+            serde_json::from_str(&select_queued(&on_open_question.to_string()).unwrap()).unwrap();
+        assert_eq!(
+            picked_q,
+            json!({ "handled": true, "entryId": "user_override" })
+        );
+
+        let bare_recovery = json!({
+            "state": {
+                "status": "active",
+                "deadlineAt": 9_999_999,
+                "retryAt": 500_000,
+                "lastSettleAt": 100_000
+            },
+            "now": 101_000,
+            "hasActive": false,
+            "classifyState": "E",
+            "pendingRequestId": Value::Null,
+            "items": [
+                {
+                    "id": "ordinary_user",
+                    "workKind": "task",
+                    "taskSource": "task-shell",
+                    "message": "jixu"
+                },
+                {
+                    "id": "recovery_without_mute",
+                    "workKind": "continuation",
+                    "unattendedSystem": true,
+                    "taskSource": "unattended",
+                    "message": bare_fault_msg
+                }
+            ]
+        });
+        let picked_rec: Value =
+            serde_json::from_str(&select_queued(&bare_recovery.to_string()).unwrap()).unwrap();
+        assert_eq!(
+            picked_rec,
+            json!({ "handled": true, "entryId": "recovery_without_mute" })
         );
     }
 }

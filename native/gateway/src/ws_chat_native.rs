@@ -107,6 +107,7 @@ struct Session {
     last_activity: Option<u64>,
     lifecycle_busy: Arc<AtomicBool>,
     resident_claude: Option<ClaudeResident>,
+    pub(crate) last_queue_snapshot: Option<String>,
 }
 
 struct ClaudeResident {

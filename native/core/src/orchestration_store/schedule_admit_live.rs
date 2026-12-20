@@ -1087,15 +1087,20 @@ pub(super) fn select(
         truthy(pending) && field(pending, "resolved") != JsValue::Bool(true) && truthy(&pending_id);
     let unattended = field(category, "unattended");
     if truthy(&unattended) && !queue.is_empty() {
+        let priority_id = field(schedule, "priorityEntryId");
         let mut rows = Vec::with_capacity(queue.len());
         for item in queue {
             let payload = field(item, "payload");
             let options = field(&payload, "options");
+            let item_id = field(item, "id");
+            let is_priority = truthy(&priority_id) && item_id == priority_id;
             let message = js_to_string(&fallback(field(&payload, "message"), JsValue::string("")));
             rows.push(JsValue::object(vec![
-                ("id", field(item, "id")),
+                ("id", item_id),
                 ("workKind", kind(item)),
                 ("requestId", field(&payload, "requestId")),
+                ("priority", JsValue::Bool(is_priority)),
+                ("userInputOverrideId", field(item, "userInputOverrideId")),
                 ("unattendedSystem", field(&options, "unattendedSystem")),
                 ("unattendedRecovery", field(&options, "unattendedRecovery")),
                 (

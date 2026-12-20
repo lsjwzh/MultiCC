@@ -808,7 +808,16 @@ fn insert_queue(
     let mut active = field(&schedule, "active");
     let superseded = field(&active, "supersededByEntryId");
     if !superseded.is_nullish() && !is(&superseded, entry) {
-        return Ok(failure("active_supersession_in_progress"));
+        let superseded_live = match &superseded {
+            V::String(prev_id) if prev_id.is_well_formed() => {
+                let prev = row(db, "outbox", &prev_id.to_string_lossy())?;
+                is(&field(&prev, "state"), "pending") || is(&field(&prev, "state"), "leased")
+            }
+            _ => false,
+        };
+        if superseded_live {
+            return Ok(failure("active_supersession_in_progress"));
+        }
     }
     if !active.is_nullish() {
         put(&mut active, "supersededByEntryId", V::string(entry))?;
@@ -865,6 +874,25 @@ fn queue_change(db: &Connection, input: &Value, at: i64) -> Result<Value> {
     if action == "cancel_queued" {
         put(&mut item, "state", V::string("cancelled"))?;
         put(&mut item, "cancelledAt", clock.clone())?;
+        let mut schedule = row(db, "sessionSchedules", session)?;
+        if schedule != V::Null {
+            let mut schedule_dirty = false;
+            if is(&field(&schedule, "priorityEntryId"), entry) {
+                put(&mut schedule, "priorityEntryId", V::Null)?;
+                schedule_dirty = true;
+            }
+            let mut active = field(&schedule, "active");
+            if !active.is_nullish() && is(&field(&active, "supersededByEntryId"), entry) {
+                put(&mut active, "supersededByEntryId", V::Null)?;
+                put(&mut active, "supersededAt", V::Null)?;
+                put(&mut schedule, "active", active)?;
+                schedule_dirty = true;
+            }
+            if schedule_dirty {
+                put(&mut schedule, "updatedAt", clock.clone())?;
+                write(db, "sessionSchedules", session, &schedule)?;
+            }
+        }
         if dispatch {
             let operation = to_serde(&field(&payload, "operationId"));
             let id = operation

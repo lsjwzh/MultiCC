@@ -277,7 +277,7 @@ pub(super) fn claim_chat(store: &mut Store, input: &Value) -> Result<Value> {
     let options = field(&payload, "options");
     let shell = is(&typ, "session.work")
         && is(&field(&payload, "source"), "task-shell")
-        && field(&options, "nativeShellWork") == V::Bool(true);
+        && (field(&options, "nativeShellWork") == V::Bool(true) || input["standalone"] == true);
     let dispatch = is(&typ, "dispatch.request");
     let manual = is(&typ, "session.work")
         && is(&field(&payload, "source"), "manual-resolution")
@@ -885,5 +885,173 @@ mod tests {
         let cat: serde_json::Value =
             serde_json::from_str(snap["categoryJson"].as_str().unwrap()).unwrap();
         assert_eq!(cat["unattended"]["status"], "stopped");
+    }
+
+    #[test]
+    fn insert_queued_unblocks_waiting_to_insert_during_unattended_fault_backoff_and_cancel_clears_supersession(
+    ) {
+        let (_tmp, mut store) = open_store_with_pending(
+            "insert-unblocks-fault-backoff",
+            json!({"status": "active", "deadlineAt": 9_999_999, "retryAt": 9_999_999}),
+        );
+        {
+            let conn = store.connection.as_mut().unwrap();
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            let fault_cat = json!({
+                "classifyState": "E",
+                "unattended": {"status": "active", "deadlineAt": 9_999_999, "retryAt": 9_999_999}
+            });
+            super::session_work_state::write_in_transaction(
+                &tx,
+                "s1",
+                1,
+                &super::session_work_state::EncodedState {
+                    pending_question_json: "null".into(),
+                    active_turn_json: "null".into(),
+                    category_json: super::super::record::encode(&crate::js::from_serde(&fault_cat))
+                        .unwrap(),
+                },
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        // Before `insert_queued`, ordinary FIFO is held back by unattended retryAt.
+        let deferred = store
+            .request(
+                "scheduleClaimChat",
+                &json!({"sessionId":"s1","taskId":"t1","workerId":"w1","at":100}),
+            )
+            .unwrap();
+        assert!(deferred.is_null());
+
+        // Clicking "立即插入" (`insert_queued`) sets `priorityEntryId` ("等待插入")
+        // and must allow immediate claiming without wedging behind `retryAt`.
+        let inserted = store
+            .request(
+                "schedulerQueueChange",
+                &json!({"sessionId":"s1","action":"insert_queued","entryId":"e1","at":110}),
+            )
+            .unwrap();
+        assert_eq!(inserted["ok"], true, "{inserted}");
+
+        let picked = store
+            .request(
+                "scheduleClaimChat",
+                &json!({"sessionId":"s1","taskId":"t1","workerId":"w1","at":120}),
+            )
+            .unwrap();
+        assert_eq!(picked["entryId"], "e1");
+
+        // Now e1 is active ("starting"); stage e2 and e3, insert e2, cancel e2,
+        // and verify inserting e3 is NOT blocked by `active_supersession_in_progress`.
+        {
+            let conn = store.connection.as_mut().unwrap();
+            let tx = conn.transaction().unwrap();
+            for (id, seq) in [("e2", 2), ("e3", 3)] {
+                let row = json!({
+                    "id": id,
+                    "sessionId": "s1",
+                    "state": "pending",
+                    "sequence": seq,
+                    "attempts": 0,
+                    "availableAt": 120,
+                    "directRun": true,
+                    "payload": {
+                        "type": "session.work",
+                        "source": "task-shell",
+                        "taskId": "t1",
+                        "message": id,
+                        "options": {"taskId": "t1", "nativeShellWork": true}
+                    }
+                });
+                super::write_record_json(
+                    &tx,
+                    "outbox",
+                    id,
+                    &super::super::record::encode(&crate::js::from_serde(&row)).unwrap(),
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let ins2 = store
+            .request(
+                "schedulerQueueChange",
+                &json!({"sessionId":"s1","action":"insert_queued","entryId":"e2","at":130}),
+            )
+            .unwrap();
+        assert_eq!(ins2["ok"], true, "{ins2}");
+        let cancel2 = store
+            .request(
+                "schedulerQueueChange",
+                &json!({"sessionId":"s1","action":"cancel_queued","entryId":"e2","reason":"user removed","at":140}),
+            )
+            .unwrap();
+        assert_eq!(cancel2["ok"], true, "{cancel2}");
+        let queue_view = store
+            .request("schedulerQueue", &json!({"sessionId":"s1","at":141}))
+            .unwrap();
+        assert_eq!(
+            queue_view["active"]["supersededByEntryId"],
+            serde_json::Value::Null
+        );
+        let ins3 = store
+            .request(
+                "schedulerQueueChange",
+                &json!({"sessionId":"s1","action":"insert_queued","entryId":"e3","at":150}),
+            )
+            .unwrap();
+        assert_eq!(ins3["ok"], true, "{ins3}");
+    }
+
+    #[test]
+    fn claim_chat_standalone_claims_legacy_task_shell_entry_without_native_shell_work_flag() {
+        let (_tmp, mut store) =
+            open_store_with_pending("legacy-task-shell", serde_json::Value::Null);
+        {
+            let conn = store.connection.as_mut().unwrap();
+            let tx = conn.transaction().unwrap();
+            let legacy = json!({
+                "id": "e1",
+                "sessionId": "s1",
+                "state": "pending",
+                "sequence": 1,
+                "attempts": 0,
+                "availableAt": 50,
+                "directRun": false,
+                "payload": {
+                    "type": "session.work",
+                    "source": "task-shell",
+                    "taskId": "t1",
+                    "message": "legacy cron task-shell",
+                    "options": {"taskId": "t1", "taskShellReceiptId": "sr_legacy"}
+                }
+            });
+            super::write_record_json(
+                &tx,
+                "outbox",
+                "e1",
+                &super::super::record::encode(&crate::js::from_serde(&legacy)).unwrap(),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let non_standalone = store
+            .request(
+                "scheduleClaimChat",
+                &json!({"sessionId":"s1","taskId":"t1","workerId":"w1","at":100}),
+            )
+            .unwrap();
+        assert!(non_standalone.is_null());
+
+        let standalone = store
+            .request(
+                "scheduleClaimChat",
+                &json!({"sessionId":"s1","taskId":"t1","workerId":"w1","at":100,"standalone":true}),
+            )
+            .unwrap();
+        assert_eq!(standalone["entryId"], "e1");
     }
 }

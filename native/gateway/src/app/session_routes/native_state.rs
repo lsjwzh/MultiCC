@@ -166,6 +166,7 @@ pub(super) async fn load_chat(app: &App, id: &str) -> Result<Arc<Mutex<Session>>
                         last_activity: None,
                         lifecycle_busy: Arc::new(AtomicBool::new(false)),
                         resident_claude: None,
+                        last_queue_snapshot: None,
                     })))
                 })
                 .await
