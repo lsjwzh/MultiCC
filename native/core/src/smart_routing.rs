@@ -358,6 +358,9 @@ pub struct TaskEvalInput {
     /// 会话上一轮实际使用的模型 ID（用于升/降档重判时作为相对基准，避免 Aux 不知道当前模型而原地踏步）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_model: Option<String>,
+    /// 上一轮实际跑的推理强度（agy 的强度在型号名里，这里为空）。升档下限按它算上一轮的分。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_effort: Option<String>,
     /// 会话上一轮智能判定的档位锚点（用于升/降档重判时作为相对基准）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_tier: Option<TaskTier>,
@@ -557,8 +560,201 @@ pub fn inherited_verdict(tier: TaskTier) -> ExternalVerdict {
 }
 
 /// 根据当前候选池构建传给 Aux AI 的「线路 + 模型智能表 + 推理强度（effort）表 + 额度」清单。
+/// Which lines a smart pick may land on, before any task is scored. `select_best`
+/// and the Aux candidate table read this one rule set, so the evaluator is never
+/// shown a line the pick would then refuse. Quota health is judged separately.
+#[derive(Clone, Debug)]
+pub struct LinePolicy {
+    pub home_cli: String,
+    pub allow_cross_cli: bool,
+    pub allow_cross_trust: bool,
+    pub background_active: bool,
+    pub sticky_provider_id: Option<String>,
+    pub attempted_provider_ids: Vec<String>,
+}
+
+impl LinePolicy {
+    /// No line-level restriction beyond line health, for callers with no session.
+    pub fn open() -> Self {
+        Self {
+            home_cli: String::new(),
+            allow_cross_cli: true,
+            allow_cross_trust: true,
+            background_active: false,
+            sticky_provider_id: None,
+            attempted_provider_ids: Vec::new(),
+        }
+    }
+
+    pub fn of(req: &SmartSelectRequest) -> Self {
+        Self {
+            home_cli: req.home_cli.clone(),
+            allow_cross_cli: req.allow_cross_cli,
+            allow_cross_trust: req.allow_cross_trust,
+            background_active: req.background_active,
+            sticky_provider_id: req.sticky_provider_id.clone(),
+            attempted_provider_ids: req.attempted_provider_ids.clone(),
+        }
+    }
+
+    /// The trust domain (official or not) a pick must stay in: the sticky line's,
+    /// when cross-trust switching is off. With no sticky line there is no domain to
+    /// cross from yet, so none is pinned.
+    fn pinned_trust(&self, pool: &[SmartCandidateInput]) -> Option<bool> {
+        if self.allow_cross_trust {
+            return None;
+        }
+        let sticky = self.sticky_provider_id.as_deref()?;
+        pool.iter()
+            .find(|c| c.provider_id == sticky && c.enabled)
+            .map(|c| c.is_official)
+    }
+
+    /// Why `c` can never be picked from `pool`, or `None` when it may be.
+    pub fn exclusion(
+        &self,
+        c: &SmartCandidateInput,
+        pool: &[SmartCandidateInput],
+    ) -> Option<&'static str> {
+        if !c.enabled {
+            return Some("disabled");
+        }
+        if self.attempted_provider_ids.contains(&c.provider_id) {
+            return Some("already_attempted");
+        }
+        // A hard-blocked route (payment/credential/model failures, plus anything
+        // inside its short cooldown) is never a smart-pool pick.
+        if c.route_health.as_ref().is_some_and(|h| h.hard_blocked) {
+            return Some("route_blocked");
+        }
+        if !c.cli_available {
+            return Some("cli_unavailable");
+        }
+        if c.cli != self.home_cli {
+            if self.background_active {
+                return Some("background_task_lane_locked");
+            }
+            if !self.allow_cross_cli {
+                return Some("cross_cli_disabled");
+            }
+        }
+        if self
+            .pinned_trust(pool)
+            .is_some_and(|official| c.is_official != official)
+        {
+            return Some("cross_trust_blocked");
+        }
+        None
+    }
+}
+
+/// Least effective-score gain that counts as "stronger" on an escalated turn.
+const ESCALATION_MIN_GAIN: f64 = 1.0;
+
+/// The least effective score an escalated turn may land on: one step above what
+/// the previous turn ran, capped at the best the pool offers, so a pool with
+/// nothing stronger stays on its strongest slot. `None` when not escalating.
+fn escalation_bar(
+    req: &SmartSelectRequest,
+    domain: &str,
+    pool_scores: impl Iterator<Item = f64>,
+) -> Option<f64> {
+    if req.task.tier_nudge != Some(TierNudge::Up) {
+        return None;
+    }
+    let previous = req
+        .task
+        .previous_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())?;
+    let best = pool_scores.fold(f64::NEG_INFINITY, f64::max);
+    if !best.is_finite() {
+        return None;
+    }
+    Some((previous_turn_score(req, previous, domain) + ESCALATION_MIN_GAIN).min(best))
+}
+
+/// How the pool scores the model the previous turn ran. agy carries the effort in
+/// the id; other lanes use the recorded effort, and the default level when none
+/// was recorded. When the previous line is no longer in the pool its lane is
+/// unknown, so an effort embedded in the id is read as such (erring strict).
+fn previous_turn_score(req: &SmartSelectRequest, previous: &str, domain: &str) -> f64 {
+    let lists_previous = |c: &&SmartCandidateInput| {
+        c.model
+            .iter()
+            .chain(c.model_options.iter())
+            .any(|m| m.trim().eq_ignore_ascii_case(previous))
+    };
+    let cli = req
+        .candidates
+        .iter()
+        .filter(lists_previous)
+        .max_by_key(|c| req.sticky_provider_id.as_deref() == Some(c.provider_id.as_str()))
+        .map_or("", |c| c.cli.as_str());
+    let recorded = req
+        .task
+        .previous_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty());
+    let effort = match cli {
+        "agy" => intelligence_catalog::embedded_effort(previous),
+        "" => recorded.or_else(|| intelligence_catalog::embedded_effort(previous)),
+        _ => recorded,
+    };
+    intelligence_catalog::effective_score(previous, effort, Some(domain))
+}
+
+/// What a model lacks for this task. Local scoring turns each gap into a penalty;
+/// an AI direct pick, which is not scored, hands such a pick back to local scoring.
+struct CapabilityShortfall {
+    vision: bool,
+    context: bool,
+}
+
+impl CapabilityShortfall {
+    fn any(&self) -> bool {
+        self.vision || self.context
+    }
+}
+
+fn capability_shortfall(
+    model: &str,
+    context_window: Option<u64>,
+    demand: &TaskDemand,
+) -> CapabilityShortfall {
+    CapabilityShortfall {
+        vision: demand.needs_vision
+            && intelligence_catalog::supports_capability(model, "vision") == Some(false),
+        context: context_window.is_some_and(|window| demand.min_context_tokens > window),
+    }
+}
+
+/// Why an AI direct pick is handed back to local scoring.
+enum DirectVeto {
+    NotStronger,
+    Superseded,
+    NoVision,
+    ContextTooSmall,
+}
+
+impl DirectVeto {
+    fn label(&self, previous_model: Option<&str>) -> String {
+        match self {
+            Self::NotStronger => {
+                format!("升档但不强于上一轮的 {}", previous_model.unwrap_or("模型"))
+            }
+            Self::Superseded => "同档已有更新一代的模型".to_string(),
+            Self::NoVision => "本轮需要识图，该模型不支持".to_string(),
+            Self::ContextTooSmall => "上下文窗口装不下本轮内容".to_string(),
+        }
+    }
+}
+
 pub fn build_aux_candidate_specs(
     candidates: &[SmartCandidateInput],
+    policy: &LinePolicy,
     now_ms: f64,
     stale_after_ms: f64,
     allow_auto_effort: bool,
@@ -568,11 +764,8 @@ pub fn build_aux_candidate_specs(
         if specs.len() >= MAX_AUX_CANDIDATES_IN_PROMPT {
             break;
         }
-        if !c.enabled || !c.cli_available {
-            continue;
-        }
         // Never offer the Aux evaluator a line the smart pool would reject anyway.
-        if c.route_health.as_ref().is_some_and(|h| h.hard_blocked) {
+        if policy.exclusion(c, candidates).is_some() {
             continue;
         }
         let base_health = if c.cli == "agy" && c.auto_model {
@@ -2368,92 +2561,20 @@ fn preference_weights(pref: SmartPreference) -> (f64, f64, f64) {
 /// 智能联合选型主入口：基于智能水平表 + 任务难度 + 额度健康度，选出最优 `(cli, provider, model, effort)`。
 pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
     let demand = evaluate_task(&req.task);
-    let attempted: HashSet<&str> = req
-        .attempted_provider_ids
-        .iter()
-        .map(String::as_str)
-        .collect();
     let mut skipped: Vec<SkippedCandidate> = Vec::new();
 
-    // 若禁止跨信任域且存在明确的粘性/主线路信任域，确定本池允许的信任域
-    let pinned_trust_official: Option<bool> = if !req.allow_cross_trust {
-        req.sticky_provider_id
-            .as_deref()
-            .and_then(|sid| {
-                req.candidates
-                    .iter()
-                    .find(|c| c.provider_id == sid && c.enabled)
-            })
-            .map(|c| c.is_official)
-    } else {
-        None
-    };
-
-    // 先做线路级硬过滤，并统计池中是否存在健康的订阅线路
+    // 先做线路级硬过滤（与 Aux 候选表共用同一套规则），并统计池中是否存在健康的订阅线路
+    let line_policy = LinePolicy::of(req);
     let mut eligible: Vec<(&SmartCandidateInput, QuotaHealth)> = Vec::new();
     for c in &req.candidates {
-        if !c.enabled {
+        if let Some(reason) = line_policy.exclusion(c, &req.candidates) {
             skipped.push(SkippedCandidate {
                 candidate_index: c.index,
                 cli: c.cli.clone(),
                 provider_id: c.provider_id.clone(),
-                reason: "disabled".to_string(),
+                reason: reason.to_string(),
             });
             continue;
-        }
-        if attempted.contains(c.provider_id.as_str()) {
-            skipped.push(SkippedCandidate {
-                candidate_index: c.index,
-                cli: c.cli.clone(),
-                provider_id: c.provider_id.clone(),
-                reason: "already_attempted".to_string(),
-            });
-            continue;
-        }
-        // A hard-blocked route (payment/credential/model failures, plus anything
-        // inside its short cooldown) is never a smart-pool pick. This is a line-level
-        // exclusion placed with the other hard filters, before availability/trust.
-        if c.route_health.as_ref().is_some_and(|h| h.hard_blocked) {
-            skipped.push(SkippedCandidate {
-                candidate_index: c.index,
-                cli: c.cli.clone(),
-                provider_id: c.provider_id.clone(),
-                reason: "route_blocked".to_string(),
-            });
-            continue;
-        }
-        if !c.cli_available {
-            skipped.push(SkippedCandidate {
-                candidate_index: c.index,
-                cli: c.cli.clone(),
-                provider_id: c.provider_id.clone(),
-                reason: "cli_unavailable".to_string(),
-            });
-            continue;
-        }
-        if (!req.allow_cross_cli || req.background_active) && c.cli != req.home_cli {
-            skipped.push(SkippedCandidate {
-                candidate_index: c.index,
-                cli: c.cli.clone(),
-                provider_id: c.provider_id.clone(),
-                reason: if req.background_active {
-                    "background_task_lane_locked".to_string()
-                } else {
-                    "cross_cli_disabled".to_string()
-                },
-            });
-            continue;
-        }
-        if let Some(required_official) = pinned_trust_official {
-            if c.is_official != required_official {
-                skipped.push(SkippedCandidate {
-                    candidate_index: c.index,
-                    cli: c.cli.clone(),
-                    provider_id: c.provider_id.clone(),
-                    reason: "cross_trust_blocked".to_string(),
-                });
-                continue;
-            }
         }
 
         let health = if c.cli == "agy" && c.auto_model {
@@ -2622,6 +2743,56 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
         }
     }
 
+    // 升档硬下限（写在代码里，不靠提示词）：用户点了升档，这一轮必须严格强于上一轮实际跑的
+    // 型号；池里没有更强的，就停在池里最强的那档，绝不退回更弱的。AI 直选与本地打分都受它约束。
+    let slot_shortfall = |s: &AuthorizedSlot<'_>| {
+        capability_shortfall(
+            s.model.as_deref().unwrap_or(""),
+            s.resolved.profile.context_window,
+            &demand,
+        )
+    };
+    // The cap is the best slot that can actually serve this turn, so an image turn
+    // is never forced onto the one strong model that cannot read the image.
+    let capable_scores: Vec<f64> = authorized_slots
+        .iter()
+        .filter(|s| !slot_shortfall(s).any())
+        .map(|s| s.eff_score)
+        .collect();
+    let escalation_bar = if capable_scores.is_empty() {
+        escalation_bar(
+            req,
+            &demand.domain,
+            authorized_slots.iter().map(|s| s.eff_score),
+        )
+    } else {
+        escalation_bar(req, &demand.domain, capable_scores.into_iter())
+    };
+    let meets_escalation =
+        |s: &AuthorizedSlot<'_>| escalation_bar.is_none_or(|bar| s.eff_score >= bar);
+    // AI 直选不打分。本地打分里靠扣分表达的几条（旧代、缺识图、上下文不够）和升档下限，
+    // 直选没法掂量轻重：命中任一条，就把这一轮交还本地打分，由它把这类槽位排到后面。
+    // 用户写了自定义规则时不拦旧代：规则可能就是点名要它，而本地打分读不到规则。
+    let rules_in_play = req
+        .task
+        .custom_rules
+        .as_deref()
+        .is_some_and(|r| !r.trim().is_empty());
+    let direct_veto = |s: &AuthorizedSlot<'_>| -> Option<DirectVeto> {
+        let gap = slot_shortfall(s);
+        if !meets_escalation(s) {
+            Some(DirectVeto::NotStronger)
+        } else if s.superseded && !rules_in_play {
+            Some(DirectVeto::Superseded)
+        } else if gap.vision {
+            Some(DirectVeto::NoVision)
+        } else if gap.context {
+            Some(DirectVeto::ContextTooSmall)
+        } else {
+            None
+        }
+    };
+
     let slot_to_pick = |slot: &AuthorizedSlot<'_>, utility: f64| -> SmartPick {
         let c = slot.candidate;
         SmartPick {
@@ -2787,9 +2958,11 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                 .filter(|s| matches_cand(s))
                 .collect();
             cand_slots.sort_by(|a, b| {
+                let a_ok = direct_veto(a).is_none();
+                let b_ok = direct_veto(b).is_none();
                 let a_meets = a.eff_score >= demand.required_score;
                 let b_meets = b.eff_score >= demand.required_score;
-                b_meets.cmp(&a_meets).then_with(|| {
+                b_ok.cmp(&a_ok).then(b_meets.cmp(&a_meets)).then_with(|| {
                     (a.eff_score - demand.required_score)
                         .abs()
                         .partial_cmp(&(b.eff_score - demand.required_score).abs())
@@ -2801,27 +2974,39 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
         None
     });
 
-    let (chosen, alternatives) = if let Some(slot) = aux_matched_slot {
-        // Aux 直选命中合法池：直接落地，完全跳过本地效用打分，也不生成本地公式 Top4 混淆视角
+    let direct_pick = aux_matched_slot.map(|slot| (slot, direct_veto(slot)));
+    let (chosen, alternatives) = if let Some((slot, None)) = direct_pick {
+        // Aux 直选命中合法池且未被护栏拦下：直接落地，跳过本地效用打分，也不生成本地公式 Top4
         ai_direct_picked = true;
         (Some(slot_to_pick(slot, 0.0)), Vec::new())
     } else {
         if let Some(ext) = aux_proposed_pick {
-            let skipped_hit = ext.selected_provider_id.as_deref().and_then(|pid| {
-                skipped
-                    .iter()
-                    .find(|s| s.provider_id.eq_ignore_ascii_case(pid))
-            });
-            ai_direct_rejected_reason = Some(match skipped_hit {
-                Some(s) => format!(
-                    "AI 直选的线路 {} 已被护栏排除（{}），回退到本地打分选线",
-                    s.provider_id, s.reason
-                ),
-                None => format!(
-                    "AI 直选的组合（providerId={}, model={}）不在当前可用前沿候选/模型范围内，回退到本地打分选线",
-                    ext.selected_provider_id.as_deref().unwrap_or("-"),
-                    ext.selected_model.as_deref().unwrap_or("-")
-                ),
+            ai_direct_rejected_reason = Some(if let Some((slot, Some(veto))) = &direct_pick {
+                format!(
+                    "AI 直选的 {} / {} 被护栏拦下（{}），回退到本地打分选线",
+                    slot.candidate.provider_name,
+                    slot.model.as_deref().unwrap_or("默认模型"),
+                    veto.label(req.task.previous_model.as_deref())
+                )
+            } else {
+                let skipped_hit =
+                    skipped
+                        .iter()
+                        .find(|s| match ext.selected_provider_id.as_deref() {
+                            Some(pid) => s.provider_id.eq_ignore_ascii_case(pid),
+                            None => ext.selected_candidate_index == Some(s.candidate_index),
+                        });
+                match skipped_hit {
+                    Some(s) => format!(
+                        "AI 直选的线路 {} 已被护栏排除（{}），回退到本地打分选线",
+                        s.provider_id, s.reason
+                    ),
+                    None => format!(
+                        "AI 直选的组合（providerId={}, model={}）不在当前可用前沿候选/模型范围内，回退到本地打分选线",
+                        ext.selected_provider_id.as_deref().unwrap_or("-"),
+                        ext.selected_model.as_deref().unwrap_or("-")
+                    ),
+                }
             });
         }
 
@@ -2845,22 +3030,20 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
         };
 
         let mut scored: Vec<(SmartPick, i64)> = Vec::with_capacity(authorized_slots.len());
-        for slot in &authorized_slots {
+        for slot in authorized_slots.iter().filter(|s| meets_escalation(s)) {
             let c = slot.candidate;
             let model_str = slot.model.as_deref().unwrap_or("");
             let sc_effort = scoring_effort(&c.cli, model_str, slot.effort.as_deref());
 
-            // 能力软/硬惩罚（vision 与上下文窗口）
+            // 能力软惩罚（vision 与上下文窗口）
+            let gap =
+                capability_shortfall(model_str, slot.resolved.profile.context_window, &demand);
             let mut capability_penalty = 0.0;
-            if demand.needs_vision
-                && intelligence_catalog::supports_capability(model_str, "vision") == Some(false)
-            {
+            if gap.vision {
                 capability_penalty += 40.0;
             }
-            if let Some(ctx_win) = slot.resolved.profile.context_window {
-                if demand.min_context_tokens > ctx_win {
-                    capability_penalty += 35.0;
-                }
+            if gap.context {
+                capability_penalty += 35.0;
             }
 
             let rel_cost = slot.resolved.profile.relative_cost.unwrap_or(1.5);
@@ -3076,6 +3259,10 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
             } else {
                 String::new()
             };
+            let escalation_part = match (escalation_bar, req.task.previous_model.as_deref()) {
+                (Some(_), Some(prev)) => format!(" · 升档须强于上一轮 {prev}"),
+                _ => String::new(),
+            };
             if ai_direct_picked {
                 let why = demand
                     .reason
@@ -3084,25 +3271,28 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                     .map(|r| format!("（{r}）"))
                     .unwrap_or_default();
                 format!(
-                    "AI 直选 · {}任务{} → {} / {}{}（智能 {:.0} 分{}）{}",
+                    "AI 直选 · {}任务{} → {} / {}{}（智能 {:.0} 分 · 需≥{:.0} 分{}{}）{}",
                     demand.tier.zh_label(),
                     why,
                     pick.provider_name,
                     model_label,
                     effort_part,
                     pick.effective_intelligence,
+                    demand.required_score,
+                    escalation_part,
                     quota_part,
                     health_part,
                 )
             } else {
                 format!(
-                    "{}任务（需≥{:.0}分）→ {} / {}{}（智能 {:.0} 分{}）{}",
+                    "{}任务（需≥{:.0}分）→ {} / {}{}（智能 {:.0} 分{}{}）{}",
                     demand.tier.zh_label(),
                     demand.required_score,
                     pick.provider_name,
                     model_label,
                     effort_part,
                     pick.effective_intelligence,
+                    escalation_part,
                     quota_part,
                     health_part,
                 )
@@ -3725,7 +3915,13 @@ mod tests {
     /// candidate table has to tell agy's rungs apart too.
     #[test]
     fn aux_candidate_table_scores_agy_rungs_apart() {
-        let specs = build_aux_candidate_specs(&[agy_line()], 1_700_000_000_000.0, 300_000.0, true);
+        let specs = build_aux_candidate_specs(
+            &[agy_line()],
+            &LinePolicy::open(),
+            1_700_000_000_000.0,
+            300_000.0,
+            true,
+        );
         let models = &specs[0].models;
         let score = |model: &str| {
             models
@@ -4398,8 +4594,13 @@ mod tests {
             Some(10.0),
             None,
         );
-        let specs =
-            build_aux_candidate_specs(&[blocked, healthy], 1_700_000_000_000.0, 300_000.0, true);
+        let specs = build_aux_candidate_specs(
+            &[blocked, healthy],
+            &LinePolicy::open(),
+            1_700_000_000_000.0,
+            300_000.0,
+            true,
+        );
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].provider_id, "healthy");
     }
@@ -4513,7 +4714,13 @@ mod tests {
     fn aux_candidate_specs_omit_blocked_models_but_keep_the_line() {
         let mut line = auto_line_with(0, "volcano", &["claude-opus-5-5", "claude-sonnet-5-5"]);
         line.blocked_models = vec!["claude-opus-5-5".to_string()];
-        let specs = build_aux_candidate_specs(&[line], 1_700_000_000_000.0, 300_000.0, true);
+        let specs = build_aux_candidate_specs(
+            &[line],
+            &LinePolicy::open(),
+            1_700_000_000_000.0,
+            300_000.0,
+            true,
+        );
         assert_eq!(specs.len(), 1);
         let models: Vec<&str> = specs[0].models.iter().map(|m| m.model.as_str()).collect();
         assert!(models.contains(&"claude-sonnet-5-5"));
@@ -4550,6 +4757,7 @@ mod tests {
         domestic.provider_name = "Zhipu GLM".to_string();
         let specs = build_aux_candidate_specs(
             &[relay, borrowed, official, domestic],
+            &LinePolicy::open(),
             1_700_000_000_000.0,
             300_000.0,
             true,
@@ -4597,7 +4805,13 @@ mod tests {
         agy.provider_name = "Antigravity · panwenye007 · SSH 借用".to_string();
         agy.is_official = false;
         many.push(agy);
-        let many_specs = build_aux_candidate_specs(&many, 1_700_000_000_000.0, 300_000.0, true);
+        let many_specs = build_aux_candidate_specs(
+            &many,
+            &LinePolicy::open(),
+            1_700_000_000_000.0,
+            300_000.0,
+            true,
+        );
         assert!(
             many_specs
                 .iter()
@@ -4688,7 +4902,13 @@ mod tests {
         c_codex.effort = Some("auto".to_string());
 
         let cands = vec![c_claude.clone(), c_codex.clone()];
-        let specs = build_aux_candidate_specs(&cands, 1_700_000_000_000.0, 300_000.0, true);
+        let specs = build_aux_candidate_specs(
+            &cands,
+            &LinePolicy::open(),
+            1_700_000_000_000.0,
+            300_000.0,
+            true,
+        );
         assert_eq!(specs.len(), 2);
         let (sys_prompt, user_prompt) = build_aux_eval_prompt(&TaskEvalInput {
             text: "帮我做一个中等难度的协议重构".to_string(),
@@ -4829,8 +5049,13 @@ mod tests {
         .map(String::from)
         .collect();
 
-        let specs =
-            build_aux_candidate_specs(&[relay.clone()], 1_700_000_000_000.0, 300_000.0, true);
+        let specs = build_aux_candidate_specs(
+            &[relay.clone()],
+            &LinePolicy::open(),
+            1_700_000_000_000.0,
+            300_000.0,
+            true,
+        );
         assert_eq!(specs.len(), 1);
         let exposed: Vec<&str> = specs[0].models.iter().map(|m| m.model.as_str()).collect();
         assert_eq!(
@@ -4874,8 +5099,13 @@ mod tests {
         // 当 claude-opus-5-5 被硬阻断时，claude-opus-5[1m] / claude-opus-5 自动补位为该档兜底
         let mut blocked_relay = relay;
         blocked_relay.blocked_models = vec!["claude-opus-5-5".to_string()];
-        let fallback_specs =
-            build_aux_candidate_specs(&[blocked_relay], 1_700_000_000_000.0, 300_000.0, true);
+        let fallback_specs = build_aux_candidate_specs(
+            &[blocked_relay],
+            &LinePolicy::open(),
+            1_700_000_000_000.0,
+            300_000.0,
+            true,
+        );
         let fallback_exposed: Vec<&str> = fallback_specs[0]
             .models
             .iter()
@@ -5005,6 +5235,7 @@ mod tests {
         // 1. Aux catalog must NOT advertise Claude effort levels on deepseek-flash.
         let specs = build_aux_candidate_specs(
             &[ds.clone(), claude.clone()],
+            &LinePolicy::open(),
             1_700_000_000_000.0,
             300_000.0,
             true,
@@ -5154,6 +5385,7 @@ mod tests {
 
         let specs = build_aux_candidate_specs(
             &[relay, low_borrowed, healthy_borrowed],
+            &LinePolicy::open(),
             1_700_000_000_000.0,
             300_000.0,
             true,
@@ -5285,5 +5517,256 @@ mod tests {
         };
         assert_eq!(pick(Some("high")).as_deref(), Some("high"));
         assert_eq!(pick(None).as_deref(), Some("medium"));
+    }
+
+    /// An agy line listing three rungs of one model, low first.
+    fn neon_rungs(index: usize) -> SmartCandidateInput {
+        let mut agy = mk_candidate(
+            index,
+            "agy",
+            "agy-native:agy",
+            "gemini-4-neon-low",
+            None,
+            None,
+        );
+        agy.auto_model = true;
+        agy.model_options = vec![
+            "gemini-4-neon-low".to_string(),
+            "gemini-4-neon-high".to_string(),
+            "gemini-4-neon-xhigh".to_string(),
+        ];
+        agy
+    }
+
+    fn aux_pick(index: usize, model: &str) -> ExternalVerdict {
+        ExternalVerdict {
+            ok: true,
+            source: Some("aux".to_string()),
+            tier: Some(TaskTier::Complex),
+            selected_candidate_index: Some(index),
+            selected_model: Some(model.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn escalated_req(previous: &str, verdict: Option<ExternalVerdict>) -> SmartSelectRequest {
+        let mut req = base_req("在两台机器上装好这个 app", vec![neon_rungs(0)]);
+        req.home_cli = "agy".to_string();
+        req.task.tier_nudge = Some(TierNudge::Up);
+        req.task.previous_model = Some(previous.to_string());
+        req.task.external_verdict = verdict;
+        req
+    }
+
+    #[test]
+    fn escalation_hands_back_a_direct_pick_no_stronger_than_the_previous_turn() {
+        // The production trace: escalate from neon-low, Aux names neon-low again.
+        let res = select_best(&escalated_req(
+            "gemini-4-neon-low",
+            Some(aux_pick(0, "gemini-4-neon-low")),
+        ));
+        assert!(!res.ai_direct_picked);
+        let reason = res.ai_direct_rejected_reason.as_deref().unwrap_or("");
+        assert!(reason.contains("升档"), "{reason}");
+        let pick = res.chosen.expect("a pick");
+        assert_ne!(pick.model.as_deref(), Some("gemini-4-neon-low"));
+        assert!(res.reason_summary.contains("升档须强于上一轮"));
+    }
+
+    #[test]
+    fn escalation_binds_local_scoring_too() {
+        // No verdict at all: a short task would normally score down to neon-low.
+        let res = select_best(&escalated_req("gemini-4-neon-low", None));
+        let pick = res.chosen.expect("a pick");
+        assert_ne!(pick.model.as_deref(), Some("gemini-4-neon-low"));
+        assert!(res
+            .alternatives
+            .iter()
+            .all(|alt| alt.model.as_deref() != Some("gemini-4-neon-low")));
+    }
+
+    #[test]
+    fn escalation_stays_on_the_strongest_slot_when_nothing_is_stronger() {
+        let direct = select_best(&escalated_req(
+            "gemini-4-neon-xhigh",
+            Some(aux_pick(0, "gemini-4-neon-xhigh")),
+        ));
+        assert!(
+            direct.ai_direct_picked,
+            "{:?}",
+            direct.ai_direct_rejected_reason
+        );
+        assert_eq!(
+            direct.chosen.and_then(|p| p.model).as_deref(),
+            Some("gemini-4-neon-xhigh")
+        );
+        let local = select_best(&escalated_req("gemini-4-neon-xhigh", None));
+        assert_eq!(
+            local.chosen.and_then(|p| p.model).as_deref(),
+            Some("gemini-4-neon-xhigh")
+        );
+    }
+
+    #[test]
+    fn direct_pick_of_a_superseded_model_goes_back_to_local_scoring() {
+        let mut old = mk_candidate(0, "claude", "p-old", "claude-opus-5", None, None);
+        old.effort = Some("auto".to_string());
+        let mut new = mk_candidate(1, "claude", "p-new", "claude-opus-5-5", None, None);
+        new.effort = Some("auto".to_string());
+        let mut req = base_req("重构路由状态机", vec![old, new]);
+        req.task.external_verdict = Some(aux_pick(0, "claude-opus-5"));
+        let res = select_best(&req);
+        assert!(!res.ai_direct_picked);
+        assert!(res
+            .ai_direct_rejected_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("更新一代")));
+        assert_eq!(res.chosen.expect("a pick").provider_id, "p-new");
+    }
+
+    #[test]
+    fn direct_pick_without_vision_goes_back_to_local_scoring_on_an_image_turn() {
+        let kimi = mk_candidate(0, "claude", "p-kimi", "kimi-k2.7-code", None, None);
+        let sonnet = mk_candidate(1, "claude", "p-sonnet", "claude-sonnet-5-5", None, None);
+        let mut req = base_req("看看这张截图哪里不对", vec![kimi, sonnet]);
+        req.task.has_images = true;
+        req.task.external_verdict = Some(aux_pick(0, "kimi-k2.7-code"));
+        let res = select_best(&req);
+        assert!(!res.ai_direct_picked);
+        assert!(res
+            .ai_direct_rejected_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("识图")));
+        assert_eq!(res.chosen.expect("a pick").provider_id, "p-sonnet");
+
+        // Without images the same pick stands.
+        req.task.has_images = false;
+        assert!(select_best(&req).ai_direct_picked);
+    }
+
+    /// The Aux table and the pick read one rule set: every line the table offers
+    /// is one the pick may land on, and every line the pick refuses is absent.
+    #[test]
+    fn aux_table_offers_exactly_the_lines_the_pick_accepts() {
+        let mut official = mk_candidate(0, "claude", "p-official", "claude-opus-5-5", None, None);
+        official.is_official = true;
+        let mut borrowed = mk_candidate(1, "claude", "p-borrowed", "claude-opus-5-5", None, None);
+        borrowed.is_official = false;
+        let mut codex = mk_candidate(2, "codex", "p-codex", "gpt-6.3-astra", None, None);
+        codex.is_official = false;
+        let tried = mk_candidate(3, "claude", "p-tried", "claude-sonnet-5-5", None, None);
+        let mut blocked = mk_candidate(4, "claude", "p-blocked", "claude-sonnet-5-5", None, None);
+        blocked.route_health = Some(RouteHealthSignal {
+            hard_blocked: true,
+            ..RouteHealthSignal::healthy()
+        });
+        let pool = vec![official, borrowed, codex, tried, blocked];
+
+        type Tweak = fn(&mut SmartSelectRequest);
+        let policies: [(&str, Tweak); 6] = [
+            ("open", |_| {}),
+            ("trust pinned to the sticky line", |r| {
+                r.allow_cross_trust = false;
+                r.sticky_provider_id = Some("p-borrowed".to_string());
+            }),
+            // The sticky line just failed: it stays in the pool as already
+            // attempted, so the trust pin still resolves on both sides.
+            ("retry after the sticky line failed", |r| {
+                r.allow_cross_trust = false;
+                r.sticky_provider_id = Some("p-borrowed".to_string());
+                r.attempted_provider_ids = vec!["p-borrowed".to_string()];
+            }),
+            ("no cross-CLI", |r| r.allow_cross_cli = false),
+            ("background lane lock", |r| r.background_active = true),
+            ("retry after a failed line", |r| {
+                r.attempted_provider_ids = vec!["p-tried".to_string()]
+            }),
+        ];
+        for (label, tweak) in policies {
+            let mut req = base_req("重构路由状态机", pool.clone());
+            tweak(&mut req);
+            let offered: HashSet<String> = build_aux_candidate_specs(
+                &req.candidates,
+                &LinePolicy::of(&req),
+                req.now_ms,
+                req.stale_after_ms,
+                true,
+            )
+            .into_iter()
+            .map(|spec| spec.provider_id)
+            .collect();
+            let refused: HashSet<String> = select_best(&req)
+                .skipped
+                .into_iter()
+                .map(|s| s.provider_id)
+                .collect();
+            let accepted: HashSet<String> = req
+                .candidates
+                .iter()
+                .map(|c| c.provider_id.clone())
+                .filter(|id| !refused.contains(id))
+                .collect();
+            assert_eq!(offered, accepted, "{label}");
+        }
+    }
+
+    #[test]
+    fn escalation_uses_the_recorded_effort_of_the_previous_turn() {
+        let mut sonnet = mk_candidate(0, "claude", "p-claude", "claude-sonnet-5-5", None, None);
+        sonnet.auto_model = true;
+        sonnet.model_options = vec![
+            "claude-sonnet-5-5".to_string(),
+            "claude-opus-5-5".to_string(),
+        ];
+        sonnet.effort = Some("auto".to_string());
+        let pick = |recorded: Option<&str>| {
+            let mut req = base_req("重构路由状态机", vec![sonnet.clone()]);
+            req.task.tier_nudge = Some(TierNudge::Up);
+            req.task.previous_model = Some("claude-sonnet-5-5".to_string());
+            req.task.previous_effort = recorded.map(str::to_string);
+            req.task.external_verdict = Some(ExternalVerdict {
+                selected_effort: Some("high".to_string()),
+                ..aux_pick(0, "claude-sonnet-5-5")
+            });
+            select_best(&req)
+        };
+        // Last turn already ran sonnet at high: the same pick is no escalation.
+        let same = pick(Some("high"));
+        assert!(!same.ai_direct_picked);
+        let stronger = same.chosen.expect("a pick");
+        assert!(
+            stronger.model.as_deref() != Some("claude-sonnet-5-5")
+                || stronger.effort.as_deref() != Some("high"),
+            "{stronger:?}"
+        );
+        // Last turn ran sonnet at the default level: high is a real step up.
+        assert!(pick(None).ai_direct_picked);
+    }
+
+    #[test]
+    fn escalation_cap_ignores_a_strong_model_that_cannot_serve_the_turn() {
+        // qwen3.7-max is the strongest slot but cannot read images.
+        let qwen = mk_candidate(0, "claude", "p-qwen", "qwen3.7-max", None, None);
+        let flash = mk_candidate(1, "claude", "p-flash", "deepseek-flash", None, None);
+        let mut req = base_req("看看这张截图哪里不对", vec![qwen, flash]);
+        req.task.has_images = true;
+        req.task.tier_nudge = Some(TierNudge::Up);
+        req.task.previous_model = Some("qwen3.7-max".to_string());
+        let res = select_best(&req);
+        assert_eq!(res.chosen.expect("a pick").provider_id, "p-flash");
+    }
+
+    #[test]
+    fn custom_rules_let_a_direct_pick_name_an_older_model() {
+        let mut old = mk_candidate(0, "claude", "p-old", "claude-opus-5", None, None);
+        old.effort = Some("auto".to_string());
+        let mut new = mk_candidate(1, "claude", "p-new", "claude-opus-5-5", None, None);
+        new.effort = Some("auto".to_string());
+        let mut req = base_req("重构路由状态机", vec![old, new]);
+        req.task.custom_rules = Some("优先用 p-old 线路的 claude-opus-5".to_string());
+        req.task.external_verdict = Some(aux_pick(0, "claude-opus-5"));
+        let res = select_best(&req);
+        assert!(res.ai_direct_picked, "{:?}", res.ai_direct_rejected_reason);
+        assert_eq!(res.chosen.expect("a pick").provider_id, "p-old");
     }
 }

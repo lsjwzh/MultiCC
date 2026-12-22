@@ -347,7 +347,6 @@ impl Provider {
         let record_for_cands = record_json.clone();
         let sel_for_cands = sel.clone();
         let home_cli_for_cands = home_cli.clone();
-        let attempted_p_owned = attempted_providers.to_vec();
         let attempted_c_owned = attempted_clis.to_vec();
         let (health_notes, smart_candidates) = tokio::task::spawn_blocking(move || {
             build_smart_candidates_for_pool(
@@ -358,7 +357,10 @@ impl Provider {
                 &logins,
                 &home_cli_for_cands,
                 true,
-                &attempted_p_owned,
+                // Already-attempted lines stay in the pool: `LinePolicy` excludes them
+                // for the Aux table and the pick alike, and the trust pin can still
+                // resolve when the sticky line is the one that just failed.
+                &[],
                 &attempted_c_owned,
             )
         })
@@ -370,6 +372,32 @@ impl Provider {
         }
 
         let allow_auto_effort = routing["allowAutoEffort"] != false;
+        let sticky_pid = (sel["sticky"] != false
+            && record_json["autoProviderLastRoute"]["selectionKey"]
+                == multicc_core::auto_provider_selection_key::key_of(
+                    &record_json["providerSelection"],
+                ))
+        .then(|| {
+            record_json["autoProviderLastRoute"]["providerId"]
+                .as_str()
+                .map(ToOwned::to_owned)
+        })
+        .flatten();
+        // The Aux table and the pick read the same line rules.
+        let line_policy = multicc_core::smart_routing::LinePolicy {
+            home_cli: home_cli.clone(),
+            allow_cross_cli: true,
+            allow_cross_trust: sel["allowCrossTrust"] == true,
+            background_active: false,
+            sticky_provider_id: sticky_pid,
+            attempted_provider_ids: attempted_providers.to_vec(),
+        };
+        if smart_candidates
+            .iter()
+            .all(|c| line_policy.exclusion(c, &smart_candidates).is_some())
+        {
+            return Ok(None);
+        }
         let preference =
             multicc_core::smart_routing::SmartPreference::parse(routing["preference"].as_str());
         let custom_rules = routing["customRules"]
@@ -416,6 +444,7 @@ impl Provider {
                     } else if evaluator.eq_ignore_ascii_case("aux") {
                         let catalog = multicc_core::smart_routing::build_aux_candidate_specs(
                             &smart_candidates,
+                            &line_policy,
                             now,
                             5.0 * 60_000.0,
                             allow_auto_effort,
@@ -456,19 +485,8 @@ impl Provider {
             .as_ref()
             .filter(|v| v.source.as_deref() == Some("jev") && v.ok)
             .map(|v| (v.tier_index, v.tier_count, v.code.clone()));
-        let sticky_pid = (sel["sticky"] != false
-            && record_json["autoProviderLastRoute"]["selectionKey"]
-                == multicc_core::auto_provider_selection_key::key_of(
-                    &record_json["providerSelection"],
-                ))
-        .then(|| {
-            record_json["autoProviderLastRoute"]["providerId"]
-                .as_str()
-                .map(ToOwned::to_owned)
-        })
-        .flatten();
         let req = multicc_core::smart_routing::SmartSelectRequest {
-            home_cli: home_cli.clone(),
+            home_cli: line_policy.home_cli.clone(),
             now_ms: now,
             stale_after_ms: 5.0 * 60_000.0,
             task: multicc_core::smart_routing::TaskEvalInput {
@@ -480,19 +498,21 @@ impl Provider {
                 route_health_notes: health_notes,
                 tier_nudge,
                 previous_model,
+                previous_effort: last_route_effort(&record_json),
                 previous_tier: session_tier,
+                custom_rules,
                 ..Default::default()
             },
             candidates: smart_candidates,
-            attempted_provider_ids: attempted_providers.to_vec(),
+            attempted_provider_ids: line_policy.attempted_provider_ids,
             sticky_cli: Some(home_cli),
-            sticky_provider_id: sticky_pid,
+            sticky_provider_id: line_policy.sticky_provider_id,
             sticky: sel["sticky"] != false,
             prefer_max_quota: sel["preferMaxQuota"] != false,
             allow_auto_effort,
-            allow_cross_cli: true,
-            allow_cross_trust: sel["allowCrossTrust"] == true,
-            background_active: false,
+            allow_cross_cli: line_policy.allow_cross_cli,
+            allow_cross_trust: line_policy.allow_cross_trust,
+            background_active: line_policy.background_active,
             preference,
             sticky_hysteresis: multicc_core::smart_routing::DEFAULT_STICKY_HYSTERESIS,
             cross_cli_penalty: multicc_core::smart_routing::DEFAULT_CROSS_CLI_PENALTY,
@@ -1936,6 +1956,7 @@ pub(super) fn remembered_route(
         ("providerId", super::property(&route.scope, "providerId")),
         ("providerName", route.provider_name.clone()),
         ("model", route.model.clone()),
+        ("effort", route.effort.as_deref().map_or(V::Null, V::from)),
         ("tier", tier),
         ("selectionKey", V::from(selection_key)),
         ("decidedAt", V::Number(decided_at)),
@@ -1971,6 +1992,7 @@ pub(super) fn remembered_route_on_failure(
         ("providerId", V::Null),
         ("providerName", V::Null),
         ("model", V::Null),
+        ("effort", V::Null),
         ("tier", V::from(tier)),
         ("selectionKey", V::from(selection_key)),
         ("decidedAt", V::Null),
@@ -2689,7 +2711,16 @@ fn last_route_tier(record: &Value) -> Option<multicc_core::smart_routing::TaskTi
 
 /// 上次智能判定实际使用的模型 ID（用于升/降档重判时作为相对基准）。
 fn last_route_model(record: &Value) -> Option<String> {
-    record["autoProviderLastRoute"]["model"]
+    last_route_text(record, "model")
+}
+
+/// 上次智能判定实际使用的推理强度（升档时判断「严格更强」的基准）。
+fn last_route_effort(record: &Value) -> Option<String> {
+    last_route_text(record, "effort")
+}
+
+fn last_route_text(record: &Value, field: &str) -> Option<String> {
+    record["autoProviderLastRoute"][field]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -3062,7 +3093,7 @@ async fn prepare_smart_verdict(
     let home_for_health = app.home_dir.clone();
     let selection_for_aux = selection.clone();
     let record_for_aux = record.clone();
-    let attempted_owned = attempted.to_vec();
+    let line_policy = claude_pool_line_policy(record, selection, attempted);
     let logins = local_logins(root).await.ok()?;
     let (health_notes, candidate_catalog) = tokio::task::spawn_blocking(move || {
         let now = auth_runtime::now_ms();
@@ -3074,11 +3105,14 @@ async fn prepare_smart_verdict(
             &logins,
             "claude",
             false,
-            &attempted_owned,
+            // `LinePolicy` excludes already-attempted lines, so the pool keeps them
+            // and the trust pin resolves exactly as it does in `choose`.
+            &[],
             &[],
         );
         let specs = multicc_core::smart_routing::build_aux_candidate_specs(
             &smart_cands,
+            &line_policy,
             now,
             5.0 * 60_000.0,
             allow_auto_effort,
@@ -3110,6 +3144,37 @@ async fn prepare_smart_verdict(
         timeout_ms,
     )
     .await
+}
+
+/// The line the claude-lane pool sticks to: the last route's, while the pool
+/// that produced it is still the session's selection.
+fn claude_pool_sticky<'a>(record: &'a Value, selection: &Value) -> Option<&'a str> {
+    record["autoProviderLastRoute"]["providerId"]
+        .as_str()
+        .filter(|_| {
+            selection["sticky"] == true
+                && record["autoProviderLastRoute"]["selectionKey"]
+                    == multicc_core::auto_provider_selection_key::key_of(
+                        &record["providerSelection"],
+                    )
+        })
+}
+
+/// Line rules for the claude-lane pool. `prepare_smart_verdict` builds the Aux
+/// table from it and `choose` picks with it, so the two cannot drift apart.
+fn claude_pool_line_policy(
+    record: &Value,
+    selection: &Value,
+    attempted: &[String],
+) -> multicc_core::smart_routing::LinePolicy {
+    multicc_core::smart_routing::LinePolicy {
+        home_cli: "claude".to_string(),
+        allow_cross_cli: false,
+        allow_cross_trust: selection["allowCrossTrust"] == true,
+        background_active: false,
+        sticky_provider_id: claude_pool_sticky(record, selection).map(ToOwned::to_owned),
+        attempted_provider_ids: attempted.to_vec(),
+    }
 }
 
 fn choose(
@@ -3205,15 +3270,7 @@ fn choose(
     }
     let smart = selection["routing"]["provider"] == "smart"
         || selection["routing"]["tiering"] == "intelligence";
-    let sticky = record["autoProviderLastRoute"]["providerId"]
-        .as_str()
-        .filter(|_| {
-            selection["sticky"] == true
-                && record["autoProviderLastRoute"]["selectionKey"]
-                    == multicc_core::auto_provider_selection_key::key_of(
-                        &record["providerSelection"],
-                    )
-        });
+    let sticky = claude_pool_sticky(record, selection);
     if smart {
         let now = auth_runtime::now_ms() as f64;
         let prompt_text = record["lastPromptText"]
@@ -3432,8 +3489,9 @@ fn choose(
             .as_ref()
             .filter(|v| v.source.as_deref() == Some("jev") && v.ok)
             .map(|v| (v.tier_index, v.tier_count, v.code.clone()));
+        let line_policy = claude_pool_line_policy(record, selection, attempted);
         let req = multicc_core::smart_routing::SmartSelectRequest {
-            home_cli: "claude".to_string(),
+            home_cli: line_policy.home_cli.clone(),
             now_ms: now,
             stale_after_ms: 5.0 * 60_000.0,
             task: multicc_core::smart_routing::TaskEvalInput {
@@ -3445,19 +3503,23 @@ fn choose(
                 route_health_notes: health_notes,
                 tier_nudge,
                 previous_model: last_route_model(record),
+                previous_effort: last_route_effort(record),
                 previous_tier: last_route_tier(record),
+                custom_rules: selection["routing"]["customRules"]
+                    .as_str()
+                    .and_then(multicc_core::smart_routing::clean_custom_rules),
                 ..Default::default()
             },
             candidates: smart_candidates,
-            attempted_provider_ids: attempted.to_vec(),
+            attempted_provider_ids: line_policy.attempted_provider_ids,
             sticky_cli: Some("claude".to_string()),
-            sticky_provider_id: sticky.map(ToOwned::to_owned),
+            sticky_provider_id: line_policy.sticky_provider_id,
             sticky: selection["sticky"] == true,
             prefer_max_quota: selection["preferMaxQuota"] != false,
             allow_auto_effort: selection["routing"]["allowAutoEffort"] != false,
-            allow_cross_cli: false,
-            allow_cross_trust: selection["allowCrossTrust"] == true,
-            background_active: false,
+            allow_cross_cli: line_policy.allow_cross_cli,
+            allow_cross_trust: line_policy.allow_cross_trust,
+            background_active: line_policy.background_active,
             preference: multicc_core::smart_routing::SmartPreference::parse(
                 selection["routing"]["preference"].as_str(),
             ),

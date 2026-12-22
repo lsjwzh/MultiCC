@@ -1,5 +1,6 @@
 //! Replay real `auto_route` traces through `select_best` and check that an
-//! `ai_direct` pick is the model/effort the Aux verdict named.
+//! `ai_direct` pick is the model/effort the Aux verdict named, and that an
+//! escalated turn never lands below the model the previous turn ran.
 //!
 //! Point `MULTICC_ROUTING_TRACE_DIR` at a directory of chat-history JSONL
 //! files. Without the variable the test is a no-op so CI stays green without
@@ -264,7 +265,8 @@ fn replayed_aux_traces_honor_the_verdict_pick() {
     );
     print_report_only(&report);
 
-    let failed = i1.fail + i2.fail + i3.fail;
+    // I4: an escalated turn never lands below the model the previous turn ran.
+    let failed = i1.fail + i2.fail + i3.fail + report.nudge_violated;
     assert!(
         failed == 0,
         "smart routing replay: {failed} invariant violation(s)"
@@ -300,7 +302,7 @@ fn print_report_only(report: &ReportOnly) {
         println!("  {sample}");
     }
     println!(
-        "report-only tierNudge=up weaker than previousModel: total={} applicable={} ok={} violated={} unknown={}",
+        "I4 tierNudge=up not weaker than previousModel: total={} applicable={} ok={} violated={} unknown={}",
         report.nudge_up,
         report.nudge_applicable,
         report.nudge_ok,
