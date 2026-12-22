@@ -26,7 +26,7 @@
 <p align="center">
   <img src="https://img.shields.io/github/v/release/lsjwzh/MultiCC?label=latest%20release" alt="Latest Release" />
   <img src="https://img.shields.io/badge/node-%3E%3D22.16-brightgreen" alt="Node.js >=22.16" />
-  <img src="https://img.shields.io/badge/CLIs-claude%20%7C%20codex%20%7C%20opencode%20%7C%20zcode%20%7C%20kimi%20%7C%20qoder%20%7C%20workbuddy%20%7C%20dsh%20%7C%20gemini%20%7C%20commandcode%20%7C%20grok%20%7C%20pi-8A2BE2" alt="Supported CLIs" />
+  <img src="https://img.shields.io/badge/CLIs-claude%20%7C%20codex%20%7C%20opencode%20%7C%20zcode%20%7C%20kimi%20%7C%20qoder%20%7C%20workbuddy%20%7C%20dsh%20%7C%20gemini%20%7C%20commandcode%20%7C%20grok%20%7C%20pi%20%7C%20agy-8A2BE2" alt="Supported CLIs" />
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-blue" alt="Platform" />
   <img src="https://img.shields.io/badge/flutter-Android%20%7C%20iOS-02569B" alt="Flutter app" />
   <img src="https://img.shields.io/badge/desktop-macOS%20%7C%20Windows%20%7C%20Linux-47848F" alt="Desktop app (Electron)" />
@@ -123,7 +123,7 @@ Desktop and standalone version: **v2.27.19**. See [Releases](https://github.com/
 | Wait for a build or external result | Background commands, scheduled tasks, and registered waits that return results to the conversation |
 | Step away from your desk | The same task on the web or mobile app; human assistance and remote desktop access on supported hosts |
 
-Supported engines include **Claude Code, Codex, OpenCode, ZCode, Kimi Code, Qoder, WorkBuddy, DSH, Gemini CLI, Command Code, Grok, and pi**. Provider and model controls, subagent routing, memory, voice, and IM bridges support these workflows; see the [feature catalogue](docs/features.md).
+Supported engines include **Claude Code, Codex, OpenCode, ZCode, Kimi Code, Qoder, WorkBuddy, DSH, Gemini CLI, Command Code, Grok, pi, and Antigravity (`agy`)**. Provider and model controls, subagent routing, memory, voice, and IM bridges support these workflows; see the [feature catalogue](docs/features.md).
 
 <a id="the-headline-one-chat-eight-clis"></a>
 
@@ -449,6 +449,7 @@ keeps the full output and offers a force retry.
 **Models & cost**
 - **Multi-provider**: bind any Anthropic- or OpenAI-compatible endpoint per CLI
 - **Auto Provider routing & failover** — use ordered failover, or let Jev route simple and complex requests to different provider/model tiers before the first byte or tool side effect; evaluation failures follow a configurable safe fallback
+- **Smart routing inspector** — auto-routed messages get a Details panel (overview, request, response, raw JSON) showing what each routing decision was based on, plus a one-shot ↑/↓ tier nudge for the next re-evaluation
 - **AI Assistant (aux)** — intent classification, task attribution, and auto-advance; configured from its own console page (a lightweight flash-tier model is enough)
 - Read-only import from **cc-switch**
 - **Official account management** — sign in to separate Claude/Codex accounts and discover account-specific models
