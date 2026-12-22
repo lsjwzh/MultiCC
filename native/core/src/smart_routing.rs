@@ -413,6 +413,19 @@ impl PreviousTurn {
         non_empty(&self.effort)
     }
 
+    /// The previous turn failed on exactly this line and model. Whether that
+    /// still counts is route health's call: the caller pairs it with the line
+    /// not being back to healthy, so request-side failures (never recorded
+    /// against the line) and fully recovered lines do not count.
+    fn failed_on(&self, cli: &str, provider_id: &str, model: Option<&str>) -> bool {
+        self.failed
+            && non_empty(&self.provider_id) == Some(provider_id)
+            && non_empty(&self.cli).is_none_or(|c| c.eq_ignore_ascii_case(cli))
+            && self
+                .model()
+                .is_none_or(|m| model.is_some_and(|x| x.trim().eq_ignore_ascii_case(m)))
+    }
+
     /// Everything the Aux prompt shows about the previous turn, so a cached Aux
     /// verdict is never reused after the previous turn changed.
     pub fn fingerprint(&self) -> String {
@@ -842,6 +855,7 @@ fn capability_shortfall(
 /// Why an AI direct pick is handed back to local scoring.
 enum DirectVeto {
     NotStronger,
+    FailedLastTurn,
     Superseded,
     NoVision,
     ContextTooSmall,
@@ -852,6 +866,9 @@ impl DirectVeto {
         match self {
             Self::NotStronger => {
                 format!("升档但不强于上一轮的 {}", previous_model.unwrap_or("模型"))
+            }
+            Self::FailedLastTurn => {
+                "上一轮刚在这条线路的这个模型上失败，线路仍在恢复期".to_string()
             }
             Self::Superseded => "同档已有更新一代的模型".to_string(),
             Self::NoVision => "本轮需要识图，该模型不支持".to_string(),
@@ -2872,8 +2889,9 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
     };
     let meets_escalation =
         |s: &AuthorizedSlot<'_>| escalation_bar.is_none_or(|bar| s.eff_score >= bar);
-    // AI 直选不打分。本地打分里靠扣分表达的几条（旧代、缺识图、上下文不够）和升档下限，
-    // 直选没法掂量轻重：命中任一条，就把这一轮交还本地打分，由它把这类槽位排到后面。
+    // AI 直选不打分。本地打分里靠扣分表达的几条（旧代、缺识图、上下文不够、上一轮刚失败
+    // 且线路仍在恢复期）和升档下限，直选没法掂量轻重：命中任一条，就把这一轮交还本地打分，
+    // 由它把这类槽位排到后面。上一轮失败本身不另扣分：失败已记进线路健康，本地打分按它扣。
     // 用户写了自定义规则时不拦旧代：规则可能就是点名要它，而本地打分读不到规则。
     let rules_in_play = req
         .task
@@ -2882,8 +2900,18 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
         .is_some_and(|r| !r.trim().is_empty());
     let direct_veto = |s: &AuthorizedSlot<'_>| -> Option<DirectVeto> {
         let gap = slot_shortfall(s);
+        let failed_last_turn = s.rhealth.state != "healthy"
+            && req.task.previous_turn.as_ref().is_some_and(|p| {
+                p.failed_on(
+                    &s.candidate.cli,
+                    &s.candidate.provider_id,
+                    s.model.as_deref(),
+                )
+            });
         if !meets_escalation(s) {
             Some(DirectVeto::NotStronger)
+        } else if failed_last_turn {
+            Some(DirectVeto::FailedLastTurn)
         } else if s.superseded && !rules_in_play {
             Some(DirectVeto::Superseded)
         } else if gap.vision {
@@ -5986,5 +6014,47 @@ mod tests {
             previous_turn_score(&previous, "claude-sonnet-5-5", "coding"),
             high
         );
+    }
+
+    #[test]
+    fn direct_pick_of_the_line_that_just_failed_goes_back_while_it_recovers() {
+        let mut glm = mk_candidate(0, "claude", "p-glm", "glm-5.4", None, None);
+        glm.route_health = Some(RouteHealthSignal {
+            state: "recovering".to_string(),
+            penalty: 6.0,
+            ..RouteHealthSignal::healthy()
+        });
+        let opus = mk_candidate(1, "claude", "p-opus", "claude-opus-5-5", None, None);
+        let previous = |failed: bool| PreviousTurn {
+            cli: Some("claude".to_string()),
+            provider_id: Some("p-glm".to_string()),
+            failed,
+            ..ran("glm-5.4")
+        };
+        let pick = |pool: Vec<SmartCandidateInput>, prev: PreviousTurn| {
+            let mut req = base_req("继续改这个页面", pool);
+            req.task.previous_turn = Some(prev);
+            req.task.external_verdict = Some(aux_pick(0, "glm-5.4"));
+            select_best(&req)
+        };
+
+        let back = pick(vec![glm.clone(), opus.clone()], previous(true));
+        assert!(!back.ai_direct_picked);
+        assert!(back
+            .ai_direct_rejected_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("上一轮刚在这条线路")));
+
+        // The same pick stands once the line is healthy again, after a
+        // successful previous turn, or for another model on the line.
+        let mut healed = glm.clone();
+        healed.route_health = None;
+        assert!(pick(vec![healed, opus.clone()], previous(true)).ai_direct_picked);
+        assert!(pick(vec![glm.clone(), opus.clone()], previous(false)).ai_direct_picked);
+        let other_model = PreviousTurn {
+            model: Some("glm-5.3-flash".to_string()),
+            ..previous(true)
+        };
+        assert!(pick(vec![glm, opus], other_model).ai_direct_picked);
     }
 }
