@@ -355,15 +355,144 @@ pub struct TaskEvalInput {
     /// 胶囊按钮落下的一次性档位提示：下一次判定把需求整体升/降一档。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier_nudge: Option<TierNudge>,
-    /// 会话上一轮实际使用的模型 ID（用于升/降档重判时作为相对基准，避免 Aux 不知道当前模型而原地踏步）。
+    /// 会话上一轮实际跑了什么、结果如何。Aux 提示词、升降档基线、升档下限都只读它。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous_model: Option<String>,
-    /// 上一轮实际跑的推理强度（agy 的强度在型号名里，这里为空）。升档下限按它算上一轮的分。
+    pub previous_turn: Option<PreviousTurn>,
+}
+
+/// What the session's previous turn ran and how it ended. The gateway writes it
+/// once when a turn finishes (`autoProviderLastRoute.lastTurn`) and reads it back
+/// into this one struct; nothing else carries previous-turn facts. The line's
+/// current quota and health are not copied here: the Aux table already shows them
+/// for the same line, fresher than a snapshot from the end of the last turn.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviousTurn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous_effort: Option<String>,
-    /// 会话上一轮智能判定的档位锚点（用于升/降档重判时作为相对基准）。
+    pub cli: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous_tier: Option<TaskTier>,
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// 推理强度。agy 的强度在型号名里，这里为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// 会话档位锚点。失败轮也保留，供升降档和「继续」类短消息继承。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<TaskTier>,
+    #[serde(default)]
+    pub failed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<PreviousTurnError>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviousTurnError {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    /// 一句话原因（已脱敏的 rootCause / reason）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+fn non_empty(value: &Option<String>) -> Option<&str> {
+    value.as_deref().map(str::trim).filter(|v| !v.is_empty())
+}
+
+impl PreviousTurn {
+    pub fn model(&self) -> Option<&str> {
+        non_empty(&self.model)
+    }
+
+    pub fn effort(&self) -> Option<&str> {
+        non_empty(&self.effort)
+    }
+
+    /// Everything the Aux prompt shows about the previous turn, so a cached Aux
+    /// verdict is never reused after the previous turn changed.
+    pub fn fingerprint(&self) -> String {
+        let error = self.error.as_ref();
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}",
+            non_empty(&self.cli).unwrap_or(""),
+            non_empty(&self.provider_id).unwrap_or(""),
+            self.model().unwrap_or(""),
+            self.effort().unwrap_or(""),
+            self.tier.map(|t| t.as_str()).unwrap_or(""),
+            self.failed,
+            error.and_then(|e| non_empty(&e.category)).unwrap_or(""),
+            error.and_then(|e| e.http_status).unwrap_or(0),
+        )
+    }
+
+    /// The Aux prompt section. The line is named by its index in the Aux table
+    /// when it is still offered, so its current quota and health are read there.
+    fn aux_section(&self, catalog: &[AuxCandidateSpec]) -> Option<String> {
+        let provider_id = non_empty(&self.provider_id);
+        if provider_id.is_none() && self.model().is_none() {
+            return None;
+        }
+        let mut parts: Vec<String> = Vec::new();
+        let offered = provider_id.and_then(|id| catalog.iter().find(|c| c.provider_id == id));
+        match (offered, provider_id) {
+            (Some(spec), _) => parts.push(format!(
+                "线路 [#{}] cli={} name={}（当前额度与状态见上表）",
+                spec.index, spec.cli, spec.provider_name
+            )),
+            (None, Some(_)) => parts.push(format!(
+                "线路 cli={} name={}（本轮已不在可用表中）",
+                non_empty(&self.cli).unwrap_or("?"),
+                non_empty(&self.provider_name)
+                    .or(provider_id)
+                    .unwrap_or("?")
+            )),
+            (None, None) => {}
+        }
+        if let Some(model) = self.model() {
+            parts.push(format!("model={model}"));
+        }
+        if let Some(effort) = self.effort() {
+            parts.push(format!("effort={effort}"));
+        }
+        if let Some(tier) = self.tier {
+            parts.push(format!("tier={}({})", tier.as_str(), tier.zh_label()));
+        }
+        let outcome = if self.failed {
+            let error = self.error.as_ref();
+            let detail = [
+                error
+                    .and_then(|e| non_empty(&e.category))
+                    .map(str::to_string),
+                error
+                    .and_then(|e| e.http_status)
+                    .map(|s| format!("HTTP {s}")),
+                error
+                    .and_then(|e| non_empty(&e.summary))
+                    .map(str::to_string),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+            let detail = if detail.is_empty() {
+                String::new()
+            } else {
+                format!("（{detail}）")
+            };
+            format!(
+                "结果=失败{detail}。除非失败属于请求侧原因（上下文超长、用户取消等），本轮不要再选同一线路的同一模型"
+            )
+        } else {
+            "结果=成功".to_string()
+        };
+        parts.push(outcome);
+        Some(format!("上一轮：{}", parts.join("，")))
+    }
 }
 
 /// 自定义路由规则的最大字符数。
@@ -662,48 +791,27 @@ fn escalation_bar(
     if req.task.tier_nudge != Some(TierNudge::Up) {
         return None;
     }
-    let previous = req
-        .task
-        .previous_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())?;
+    let previous = req.task.previous_turn.as_ref()?;
+    let model = previous.model()?;
     let best = pool_scores.fold(f64::NEG_INFINITY, f64::max);
     if !best.is_finite() {
         return None;
     }
-    Some((previous_turn_score(req, previous, domain) + ESCALATION_MIN_GAIN).min(best))
+    Some((previous_turn_score(previous, model, domain) + ESCALATION_MIN_GAIN).min(best))
 }
 
-/// How the pool scores the model the previous turn ran. agy carries the effort in
-/// the id; other lanes use the recorded effort, and the default level when none
-/// was recorded. When the previous line is no longer in the pool its lane is
-/// unknown, so an effort embedded in the id is read as such (erring strict).
-fn previous_turn_score(req: &SmartSelectRequest, previous: &str, domain: &str) -> f64 {
-    let lists_previous = |c: &&SmartCandidateInput| {
-        c.model
-            .iter()
-            .chain(c.model_options.iter())
-            .any(|m| m.trim().eq_ignore_ascii_case(previous))
+/// How the pool scores the model the previous turn ran, at the effort it ran:
+/// agy carries the effort in the id, other lanes record it. A turn recorded
+/// before the lane was stored reads an effort embedded in the id (erring strict).
+fn previous_turn_score(previous: &PreviousTurn, model: &str, domain: &str) -> f64 {
+    let effort = match non_empty(&previous.cli) {
+        Some("agy") => intelligence_catalog::embedded_effort(model),
+        Some(_) => previous.effort(),
+        None => previous
+            .effort()
+            .or_else(|| intelligence_catalog::embedded_effort(model)),
     };
-    let cli = req
-        .candidates
-        .iter()
-        .filter(lists_previous)
-        .max_by_key(|c| req.sticky_provider_id.as_deref() == Some(c.provider_id.as_str()))
-        .map_or("", |c| c.cli.as_str());
-    let recorded = req
-        .task
-        .previous_effort
-        .as_deref()
-        .map(str::trim)
-        .filter(|e| !e.is_empty());
-    let effort = match cli {
-        "agy" => intelligence_catalog::embedded_effort(previous),
-        "" => recorded.or_else(|| intelligence_catalog::embedded_effort(previous)),
-        _ => recorded,
-    };
-    intelligence_catalog::effective_score(previous, effort, Some(domain))
+    intelligence_catalog::effective_score(model, effort, Some(domain))
 }
 
 /// What a model lacks for this task. Local scoring turns each gap into a penalty;
@@ -988,20 +1096,16 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
             TierNudge::Down => "降一档（选用更低档位 tier 及更轻量模型/更低 effort）",
         };
         let mut baseline_parts: Vec<String> = Vec::new();
-        if let Some(prev_model) = input
-            .previous_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            baseline_parts.push(format!("model={prev_model}"));
-        }
-        if let Some(prev_tier) = input.previous_tier {
-            baseline_parts.push(format!(
-                "tier={}({})",
-                prev_tier.as_str(),
-                prev_tier.zh_label()
-            ));
+        if let Some(previous) = input.previous_turn.as_ref() {
+            if let Some(model) = previous.model() {
+                baseline_parts.push(format!("model={model}"));
+            }
+            if let Some(effort) = previous.effort() {
+                baseline_parts.push(format!("effort={effort}"));
+            }
+            if let Some(tier) = previous.tier {
+                baseline_parts.push(format!("tier={}({})", tier.as_str(), tier.zh_label()));
+            }
         }
         let baseline_note = if baseline_parts.is_empty() {
             String::new()
@@ -1059,17 +1163,6 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
             nudge.as_str(),
             nudge.zh_label()
         ));
-        if let Some(prev_model) = input
-            .previous_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            meta_parts.push(format!("previousModel={prev_model}"));
-        }
-        if let Some(prev_tier) = input.previous_tier {
-            meta_parts.push(format!("previousTier={}", prev_tier.as_str()));
-        }
     }
 
     let mut sections: Vec<String> = Vec::new();
@@ -1188,6 +1281,13 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
             ));
         }
         sections.push(lines.join("\n"));
+    }
+    if let Some(section) = input
+        .previous_turn
+        .as_ref()
+        .and_then(|p| p.aux_section(&input.candidate_catalog))
+    {
+        sections.push(section);
     }
     if !input.route_health_notes.is_empty() {
         let joined = input
@@ -1581,7 +1681,8 @@ fn evaluate_task_inherited(input: &TaskEvalInput, ext: &ExternalVerdict) -> Task
     }
     let mut final_reason = ext.reason.clone();
     if let Some(nudge) = input.tier_nudge {
-        let shifted = nudge.apply_with_baseline(tier, input.previous_tier);
+        let shifted =
+            nudge.apply_with_baseline(tier, input.previous_turn.as_ref().and_then(|p| p.tier));
         if shifted != tier {
             tier = shifted;
             let note = format!("已按用户要求{}重判", nudge.zh_label());
@@ -1848,7 +1949,8 @@ fn evaluate_task_local(input: &TaskEvalInput) -> TaskDemand {
     };
     // 用户手动升/降一档：本地/Jev 模式下结合上次档位基准挪一格并换算需求分
     if let Some(nudge) = input.tier_nudge {
-        let shifted = nudge.apply_with_baseline(tier, input.previous_tier);
+        let shifted =
+            nudge.apply_with_baseline(tier, input.previous_turn.as_ref().and_then(|p| p.tier));
         if shifted != tier {
             tier = shifted;
             let note = format!("已按用户要求{}重判", nudge.zh_label());
@@ -2986,7 +3088,12 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                     "AI 直选的 {} / {} 被护栏拦下（{}），回退到本地打分选线",
                     slot.candidate.provider_name,
                     slot.model.as_deref().unwrap_or("默认模型"),
-                    veto.label(req.task.previous_model.as_deref())
+                    veto.label(
+                        req.task
+                            .previous_turn
+                            .as_ref()
+                            .and_then(PreviousTurn::model)
+                    )
                 )
             } else {
                 let skipped_hit =
@@ -3259,7 +3366,12 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
             } else {
                 String::new()
             };
-            let escalation_part = match (escalation_bar, req.task.previous_model.as_deref()) {
+            let previous_model = req
+                .task
+                .previous_turn
+                .as_ref()
+                .and_then(PreviousTurn::model);
+            let escalation_part = match (escalation_bar, previous_model) {
                 (Some(_), Some(prev)) => format!(" · 升档须强于上一轮 {prev}"),
                 _ => String::new(),
             };
@@ -3430,8 +3542,9 @@ pub fn build_routing_trace(
             "previousFailed": req.task.previous_failed,
             "attemptedProviderIds": req.attempted_provider_ids,
             "tierNudge": req.task.tier_nudge.map(|n| n.as_str()),
-            "previousModel": req.task.previous_model,
-            "previousTier": req.task.previous_tier.map(|t| t.as_str()),
+            "previousTurn": req.task.previous_turn,
+            "previousModel": req.task.previous_turn.as_ref().and_then(PreviousTurn::model),
+            "previousTier": req.task.previous_turn.as_ref().and_then(|p| p.tier).map(|t| t.as_str()),
             "customRules": custom_rules.and_then(clean_custom_rules),
             "promptText": clip_trace_text(&req.task.text, 2400),
             "candidateCount": req.candidates.len(),
@@ -5186,16 +5299,20 @@ mod tests {
         let (sys, usr) = build_aux_eval_prompt(&TaskEvalInput {
             text: "改个按钮样式".to_string(),
             tier_nudge: Some(TierNudge::Up),
-            previous_model: Some("claude-sonnet-5-5".to_string()),
-            previous_tier: Some(TaskTier::Standard),
+            previous_turn: Some(PreviousTurn {
+                model: Some("claude-sonnet-5-5".to_string()),
+                tier: Some(TaskTier::Standard),
+                ..Default::default()
+            }),
             ..Default::default()
         });
         assert!(sys.contains("升一档"));
         assert!(sys.contains("claude-sonnet-5-5"));
         assert!(sys.contains("下限基线"));
         assert!(usr.contains("tierNudge=up"));
-        assert!(usr.contains("previousModel=claude-sonnet-5-5"));
-        assert!(usr.contains("previousTier=standard"));
+        assert!(usr.contains("上一轮："));
+        assert!(usr.contains("model=claude-sonnet-5-5"));
+        assert!(usr.contains("tier=standard"));
         assert!(should_break_cache_lock(
             "改个按钮样式",
             1,
@@ -5209,7 +5326,10 @@ mod tests {
         let baseline_up = evaluate_task(&TaskEvalInput {
             text: "可以，你先拿一个以前上过的品试试".to_string(),
             tier_nudge: Some(TierNudge::Up),
-            previous_tier: Some(TaskTier::Standard),
+            previous_turn: Some(PreviousTurn {
+                tier: Some(TaskTier::Standard),
+                ..Default::default()
+            }),
             ..Default::default()
         });
         assert!(
@@ -5519,6 +5639,14 @@ mod tests {
         assert_eq!(pick(None).as_deref(), Some("medium"));
     }
 
+    /// A previous turn known only by its model, as recorded before lanes were stored.
+    fn ran(model: &str) -> PreviousTurn {
+        PreviousTurn {
+            model: Some(model.to_string()),
+            ..Default::default()
+        }
+    }
+
     /// An agy line listing three rungs of one model, low first.
     fn neon_rungs(index: usize) -> SmartCandidateInput {
         let mut agy = mk_candidate(
@@ -5553,7 +5681,7 @@ mod tests {
         let mut req = base_req("在两台机器上装好这个 app", vec![neon_rungs(0)]);
         req.home_cli = "agy".to_string();
         req.task.tier_nudge = Some(TierNudge::Up);
-        req.task.previous_model = Some(previous.to_string());
+        req.task.previous_turn = Some(ran(previous));
         req.task.external_verdict = verdict;
         req
     }
@@ -5722,8 +5850,11 @@ mod tests {
         let pick = |recorded: Option<&str>| {
             let mut req = base_req("重构路由状态机", vec![sonnet.clone()]);
             req.task.tier_nudge = Some(TierNudge::Up);
-            req.task.previous_model = Some("claude-sonnet-5-5".to_string());
-            req.task.previous_effort = recorded.map(str::to_string);
+            req.task.previous_turn = Some(PreviousTurn {
+                cli: Some("claude".to_string()),
+                effort: recorded.map(str::to_string),
+                ..ran("claude-sonnet-5-5")
+            });
             req.task.external_verdict = Some(ExternalVerdict {
                 selected_effort: Some("high".to_string()),
                 ..aux_pick(0, "claude-sonnet-5-5")
@@ -5751,7 +5882,7 @@ mod tests {
         let mut req = base_req("看看这张截图哪里不对", vec![qwen, flash]);
         req.task.has_images = true;
         req.task.tier_nudge = Some(TierNudge::Up);
-        req.task.previous_model = Some("qwen3.7-max".to_string());
+        req.task.previous_turn = Some(ran("qwen3.7-max"));
         let res = select_best(&req);
         assert_eq!(res.chosen.expect("a pick").provider_id, "p-flash");
     }
@@ -5768,5 +5899,92 @@ mod tests {
         let res = select_best(&req);
         assert!(res.ai_direct_picked, "{:?}", res.ai_direct_rejected_reason);
         assert_eq!(res.chosen.expect("a pick").provider_id, "p-old");
+    }
+
+    #[test]
+    fn aux_prompt_names_the_previous_line_and_how_it_ended() {
+        let mut glm = mk_candidate(0, "claude", "p-glm", "glm-5.4", Some(12.0), None);
+        glm.provider_name = "Zhipu".to_string();
+        let opus = mk_candidate(1, "claude", "p-opus", "claude-opus-5-5", None, None);
+        let catalog = build_aux_candidate_specs(
+            &[glm, opus],
+            &LinePolicy::open(),
+            1_700_000_000_000.0,
+            300_000.0,
+            true,
+        );
+        let failed = PreviousTurn {
+            cli: Some("claude".to_string()),
+            provider_id: Some("p-glm".to_string()),
+            provider_name: Some("Zhipu".to_string()),
+            model: Some("glm-5.4".to_string()),
+            tier: Some(TaskTier::Standard),
+            failed: true,
+            error: Some(PreviousTurnError {
+                category: Some("quota_exhausted".to_string()),
+                http_status: Some(402),
+                summary: Some("余额不足".to_string()),
+            }),
+            ..Default::default()
+        };
+        let (_, usr) = build_aux_eval_prompt(&TaskEvalInput {
+            text: "继续改".to_string(),
+            candidate_catalog: catalog.clone(),
+            previous_turn: Some(failed.clone()),
+            ..Default::default()
+        });
+        assert!(
+            usr.contains("上一轮：线路 [#0] cli=claude name=Zhipu"),
+            "{usr}"
+        );
+        assert!(usr.contains("model=glm-5.4"));
+        assert!(
+            usr.contains("结果=失败（quota_exhausted · HTTP 402 · 余额不足）"),
+            "{usr}"
+        );
+
+        // The line dropped out of the table: say so instead of pointing at a row.
+        let (_, gone) = build_aux_eval_prompt(&TaskEvalInput {
+            text: "继续改".to_string(),
+            candidate_catalog: catalog[1..].to_vec(),
+            previous_turn: Some(failed.clone()),
+            ..Default::default()
+        });
+        assert!(gone.contains("本轮已不在可用表中"), "{gone}");
+
+        // A different outcome must not reuse a cached verdict.
+        let ok = PreviousTurn {
+            failed: false,
+            error: None,
+            ..failed.clone()
+        };
+        assert_ne!(ok.fingerprint(), failed.fingerprint());
+        let (_, fine) = build_aux_eval_prompt(&TaskEvalInput {
+            text: "继续改".to_string(),
+            candidate_catalog: catalog,
+            previous_turn: Some(ok),
+            ..Default::default()
+        });
+        assert!(fine.contains("结果=成功"));
+    }
+
+    #[test]
+    fn escalation_reads_the_previous_lane_not_the_pool() {
+        // The previous turn ran claude at high; the pool now lists the same model
+        // on agy only. The lane on record decides how the effort is read.
+        let previous = PreviousTurn {
+            cli: Some("claude".to_string()),
+            effort: Some("high".to_string()),
+            ..ran("claude-sonnet-5-5")
+        };
+        let high = intelligence_catalog::effective_score(
+            "claude-sonnet-5-5",
+            Some("high"),
+            Some("coding"),
+        );
+        assert_eq!(
+            previous_turn_score(&previous, "claude-sonnet-5-5", "coding"),
+            high
+        );
     }
 }

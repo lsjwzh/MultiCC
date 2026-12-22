@@ -10,7 +10,7 @@
 use multicc_core::intelligence_catalog;
 use multicc_core::route_health::RouteHealthSignal;
 use multicc_core::smart_routing::{
-    select_best, ExternalVerdict, SmartCandidateInput, SmartPick, SmartPreference,
+    select_best, ExternalVerdict, PreviousTurn, SmartCandidateInput, SmartPick, SmartPreference,
     SmartSelectRequest, TaskEvalInput, TaskTier, TierNudge, DEFAULT_CROSS_CLI_PENALTY,
     DEFAULT_STICKY_HYSTERESIS,
 };
@@ -368,7 +368,11 @@ fn record_report_only(
 
     if req.task.tier_nudge == Some(TierNudge::Up) {
         report.nudge_up += 1;
-        match (req.task.previous_model.as_deref(), result.chosen.as_ref()) {
+        let previous = req.task.previous_turn.as_ref();
+        match (
+            previous.and_then(PreviousTurn::model),
+            result.chosen.as_ref(),
+        ) {
             (Some(prev), Some(pick))
                 if intelligence_catalog::resolve_model(prev).match_kind != "unknown" =>
             {
@@ -500,15 +504,7 @@ fn rebuild_request(trace: &Value) -> Result<SmartSelectRequest, &'static str> {
             .unwrap_or(false),
         external_verdict: Some(verdict_from_trace(raw_verdict)?),
         tier_nudge: TierNudge::parse(req.get("tierNudge").and_then(Value::as_str)),
-        previous_model: req
-            .get("previousModel")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        previous_tier: req
-            .get("previousTier")
-            .and_then(Value::as_str)
-            .and_then(parse_tier),
+        previous_turn: previous_turn_from_trace(req),
         ..Default::default()
     };
     Ok(SmartSelectRequest {
@@ -640,6 +636,31 @@ fn candidate_from_trace(v: &Value, pos: usize) -> Result<SmartCandidateInput, &'
         claude_workflow: None,
         route_health,
         blocked_models: string_vec(v.get("blockedModels")),
+    })
+}
+
+/// Newer traces carry the whole previous turn; older ones only its model and tier.
+fn previous_turn_from_trace(req: &serde_json::Map<String, Value>) -> Option<PreviousTurn> {
+    if let Some(turn) = req
+        .get("previousTurn")
+        .filter(|v| v.is_object())
+        .and_then(|v| serde_json::from_value::<PreviousTurn>(v.clone()).ok())
+    {
+        return Some(turn);
+    }
+    let model = req
+        .get("previousModel")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let tier = req
+        .get("previousTier")
+        .and_then(Value::as_str)
+        .and_then(parse_tier);
+    (model.is_some() || tier.is_some()).then(|| PreviousTurn {
+        model,
+        tier,
+        ..Default::default()
     })
 }
 
