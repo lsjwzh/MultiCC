@@ -404,7 +404,7 @@ impl Provider {
             .as_str()
             .and_then(multicc_core::smart_routing::clean_custom_rules);
         let session_tier = last_route_tier(&record_json);
-        let previous_model = last_route_model(&record_json);
+        let previous_turn = last_route_turn(&record_json);
         let previous_failed = !attempted_providers.is_empty() || !attempted_clis.is_empty();
         let evaluator = routing["evaluator"].as_str().unwrap_or_else(|| {
             if routing["gateway"].is_string() || routing["endpoint"].is_string() {
@@ -459,8 +459,7 @@ impl Provider {
                             preference: Some(preference),
                             custom_rules: custom_rules.clone(),
                             tier_nudge,
-                            previous_model: previous_model.clone(),
-                            previous_tier: session_tier,
+                            previous_turn: previous_turn.clone(),
                             ..Default::default()
                         };
                         crate::app::smart_eval::evaluate_for_smart(
@@ -497,9 +496,7 @@ impl Provider {
                 external_verdict,
                 route_health_notes: health_notes,
                 tier_nudge,
-                previous_model,
-                previous_effort: last_route_effort(&record_json),
-                previous_tier: session_tier,
+                previous_turn,
                 custom_rules,
                 ..Default::default()
             },
@@ -1956,8 +1953,8 @@ pub(super) fn remembered_route(
         ("providerId", super::property(&route.scope, "providerId")),
         ("providerName", route.provider_name.clone()),
         ("model", route.model.clone()),
-        ("effort", route.effort.as_deref().map_or(V::Null, V::from)),
         ("tier", tier),
+        ("lastTurn", last_turn(route, None)),
         ("selectionKey", V::from(selection_key)),
         ("decidedAt", V::Number(decided_at)),
         ("lastActiveAt", V::Number(now)),
@@ -1967,16 +1964,20 @@ pub(super) fn remembered_route(
 /// 失败轮次不锁定故障线路（清空 `providerId` / 缓存锁时间戳），但保留本轮智能判定出的
 /// `tier` 锚点（若本轮未重判则保留既有锚点），避免用户紧接着发「继续」时错误退回到更早
 /// 轮次的简单档位。
+///
+/// The failed line itself is kept under `lastTurn`, with the error, so the next
+/// turn's judgement knows what ran and why it failed.
 pub(super) fn remembered_route_on_failure(
     root: &Path,
     home: &Path,
     record: &V,
     route: &super::route::Route,
+    api_error: &V,
 ) -> Option<V> {
     let effective = effective_smart_selection(root, home, record)?;
     let prev = record.get("autoProviderLastRoute");
     let tier = match route.smart_tier.as_deref() {
-        Some(tier) if !tier.trim().is_empty() => tier.trim().to_owned(),
+        Some(tier) if !tier.trim().is_empty() => Some(tier.trim().to_owned()),
         _ => prev.and_then(|p| p.get("tier")).and_then(|t| match t {
             V::String(s) => {
                 let text = s.to_string_lossy();
@@ -1984,7 +1985,7 @@ pub(super) fn remembered_route_on_failure(
                 (!trimmed.is_empty()).then(|| trimmed.to_owned())
             }
             _ => None,
-        })?,
+        }),
     };
     let selection_key = multicc_core::auto_provider_selection_key::key_of(&effective);
     Some(V::object(vec![
@@ -1992,8 +1993,8 @@ pub(super) fn remembered_route_on_failure(
         ("providerId", V::Null),
         ("providerName", V::Null),
         ("model", V::Null),
-        ("effort", V::Null),
-        ("tier", V::from(tier)),
+        ("tier", tier.map_or(V::Null, V::from)),
+        ("lastTurn", last_turn(route, Some(api_error))),
         ("selectionKey", V::from(selection_key)),
         ("decidedAt", V::Null),
         ("lastActiveAt", V::Null),
@@ -2709,22 +2710,88 @@ fn last_route_tier(record: &Value) -> Option<multicc_core::smart_routing::TaskTi
     }
 }
 
-/// 上次智能判定实际使用的模型 ID（用于升/降档重判时作为相对基准）。
-fn last_route_model(record: &Value) -> Option<String> {
-    last_route_text(record, "model")
+/// What a finished turn ran and how it ended, stored as
+/// `autoProviderLastRoute.lastTurn` and read back by [`last_route_turn`].
+fn last_turn(route: &super::route::Route, failure: Option<&V>) -> V {
+    let scope = js::to_serde(&route.scope);
+    let text = |value: &Value| value.as_str().map_or(V::Null, V::from);
+    let mut fields = vec![
+        ("cli", text(&scope["cli"])),
+        ("providerId", text(&scope["providerId"])),
+        ("providerName", route.provider_name.clone()),
+        ("model", route.model.clone()),
+        ("effort", route.effort.as_deref().map_or(V::Null, V::from)),
+        (
+            "outcome",
+            V::from(if failure.is_some() {
+                "failed"
+            } else {
+                "succeeded"
+            }),
+        ),
+    ];
+    if let Some(error) = failure.map(js::to_serde) {
+        let summary = ["rootCause", "reason"]
+            .iter()
+            .find_map(|key| {
+                error[*key]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(|s| s.chars().take(160).collect::<String>());
+        fields.push((
+            "error",
+            V::object(vec![
+                ("category", text(&error["category"])),
+                (
+                    "httpStatus",
+                    error["httpStatus"].as_f64().map_or(V::Null, V::Number),
+                ),
+                ("summary", summary.map_or(V::Null, V::from)),
+            ]),
+        ));
+    }
+    V::object(fields)
 }
 
-/// 上次智能判定实际使用的推理强度（升档时判断「严格更强」的基准）。
-fn last_route_effort(record: &Value) -> Option<String> {
-    last_route_text(record, "effort")
-}
-
-fn last_route_text(record: &Value, field: &str) -> Option<String> {
-    record["autoProviderLastRoute"][field]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
+/// The session's previous turn, read back from `autoProviderLastRoute`. A record
+/// written before `lastTurn` existed yields what its top-level fields carry.
+fn last_route_turn(record: &Value) -> Option<multicc_core::smart_routing::PreviousTurn> {
+    let route = &record["autoProviderLastRoute"];
+    let turn = if route["lastTurn"].is_object() {
+        &route["lastTurn"]
+    } else {
+        route
+    };
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let error = &turn["error"];
+    let previous = multicc_core::smart_routing::PreviousTurn {
+        cli: text(&turn["cli"]),
+        provider_id: text(&turn["providerId"]),
+        provider_name: text(&turn["providerName"]),
+        model: text(&turn["model"]),
+        effort: text(&turn["effort"]),
+        tier: last_route_tier(record),
+        failed: turn["outcome"] == "failed",
+        error: error
+            .is_object()
+            .then(|| multicc_core::smart_routing::PreviousTurnError {
+                category: text(&error["category"]),
+                http_status: error["httpStatus"]
+                    .as_f64()
+                    .filter(|n| (100.0..600.0).contains(n))
+                    .map(|n| n as u16),
+                summary: text(&error["summary"]),
+            }),
+    };
+    (previous != Default::default()).then_some(previous)
 }
 
 fn collect_codex_provider_models(config: &Value, home: &Path, is_official: bool) -> Vec<String> {
@@ -3131,8 +3198,7 @@ async fn prepare_smart_verdict(
         preference: Some(preference),
         custom_rules,
         tier_nudge,
-        previous_model: last_route_model(record),
-        previous_tier: session_tier,
+        previous_turn: last_route_turn(record),
         ..Default::default()
     };
     crate::app::smart_eval::evaluate_for_smart(
@@ -3502,9 +3568,7 @@ fn choose(
                 external_verdict,
                 route_health_notes: health_notes,
                 tier_nudge,
-                previous_model: last_route_model(record),
-                previous_effort: last_route_effort(record),
-                previous_tier: last_route_tier(record),
+                previous_turn: last_route_turn(record),
                 custom_rules: selection["routing"]["customRules"]
                     .as_str()
                     .and_then(multicc_core::smart_routing::clean_custom_rules),
@@ -6243,7 +6307,7 @@ mod tests {
             None,
         );
         failed_route.smart_tier = Some("complex".to_owned());
-        let persisted = remembered_route_on_failure(&root, &home, &record, &failed_route)
+        let persisted = remembered_route_on_failure(&root, &home, &record, &failed_route, &V::Null)
             .expect("failed complex smart turn must preserve tier anchor");
         let persisted_json = js::to_serde(&persisted);
         assert_eq!(persisted_json["tier"], json!("complex"));
@@ -6255,6 +6319,91 @@ mod tests {
             last_route_tier(&json!({ "autoProviderLastRoute": persisted_json })),
             Some(multicc_core::smart_routing::TaskTier::Complex)
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A finished turn is written once and read back whole: line, model, effort,
+    /// tier and outcome, and on failure the error, while the failed line is still
+    /// not made sticky.
+    #[test]
+    fn previous_turn_round_trips_through_the_session_record() {
+        use multicc_core::smart_routing::{PreviousTurn, PreviousTurnError, TaskTier};
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-previous-turn-{}",
+            random_id::random_uuid_v4().unwrap()
+        ));
+        let root = dir.join("root");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let record = js::from_serde(&json!({
+            "cli": "claude",
+            "providerSelection": {
+                "version": 1,
+                "mode": "auto",
+                "protocol": "anthropic",
+                "candidates": [
+                    { "providerId": "p-glm", "cli": "claude", "priority": 1, "enabled": true }
+                ],
+                "routing": { "provider": "smart", "tiering": "intelligence" }
+            }
+        }));
+        let mut route = super::super::route::Route::new_attempt("e", "t", "a", 1, 1, &record, None);
+        multicc_core::quota_guard::set(&mut route.scope, "cli", V::from("claude"));
+        multicc_core::quota_guard::set(&mut route.scope, "providerId", V::from("p-glm"));
+        route.provider_name = V::from("Zhipu");
+        route.model = V::from("glm-5.4");
+        route.effort = Some("high".to_owned());
+        route.smart_tier = Some("standard".to_owned());
+        let read_back = |persisted: V| {
+            last_route_turn(&json!({ "autoProviderLastRoute": js::to_serde(&persisted) }))
+                .expect("a previous turn")
+        };
+        let ran = PreviousTurn {
+            cli: Some("claude".to_owned()),
+            provider_id: Some("p-glm".to_owned()),
+            provider_name: Some("Zhipu".to_owned()),
+            model: Some("glm-5.4".to_owned()),
+            effort: Some("high".to_owned()),
+            tier: Some(TaskTier::Standard),
+            ..Default::default()
+        };
+
+        let ok = remembered_route(&root, &home, &record, &route).expect("success route");
+        assert_eq!(read_back(ok), ran);
+
+        let api_error = js::from_serde(&json!({
+            "category": "quota_exhausted",
+            "httpStatus": 402,
+            "rootCause": "余额不足",
+        }));
+        let failed = remembered_route_on_failure(&root, &home, &record, &route, &api_error)
+            .expect("failure route");
+        assert!(
+            js::to_serde(&failed)["providerId"].is_null(),
+            "failed line is not sticky"
+        );
+        assert_eq!(
+            read_back(failed),
+            PreviousTurn {
+                failed: true,
+                error: Some(PreviousTurnError {
+                    category: Some("quota_exhausted".to_owned()),
+                    http_status: Some(402),
+                    summary: Some("余额不足".to_owned()),
+                }),
+                ..ran.clone()
+            }
+        );
+
+        // A record written before `lastTurn` existed still yields its model.
+        let legacy = last_route_turn(&json!({ "autoProviderLastRoute": {
+            "cli": "claude", "providerId": "p-glm", "model": "glm-5.4", "tier": "simple"
+        }}))
+        .expect("legacy record");
+        assert_eq!(legacy.model(), Some("glm-5.4"));
+        assert!(!legacy.failed);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

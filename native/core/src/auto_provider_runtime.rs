@@ -510,8 +510,13 @@ fn choose_smart(
             external_verdict: external,
             route_health_notes: health_notes,
             tier_nudge,
-            previous_model,
-            previous_tier: session_tier,
+            previous_turn: (previous_model.is_some() || session_tier.is_some()).then(|| {
+                smart_routing::PreviousTurn {
+                    model: previous_model,
+                    tier: session_tier,
+                    ..Default::default()
+                }
+            }),
             ..Default::default()
         },
         candidates: inputs,

@@ -952,6 +952,7 @@ async fn persist_task_state_and_board(
             &app.home_dir,
             &state.stored.record,
             &turn.route,
+            api_error,
         )
     } else {
         None
