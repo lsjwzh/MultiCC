@@ -2,6 +2,11 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.20 - README refresh for engines and smart routing (2026-12-22)
+
+- Refresh `README.md` and `README.zh.md`: list Antigravity (`agy`) among the supported engines and in the engine badge, and document the smart-routing Details inspector and one-shot tier nudge that shipped in v2.27.14 and v2.27.15.
+- Documentation-only release: no runtime, installer or app behavior changes.
+
 ## v2.27.19 - CDP dialog approval via MultiCC Agent and immediate queue insertion during unattended runs (2026-12-21)
 
 - **Approve Chrome's remote-debugging dialog through MultiCC Agent**: while `multicc-cdpd` waits for a CDP handshake on macOS, it now asks the resident MultiCC Agent (new `approve-cdp-dialog` op over `agent.sock`) to find and press "Allow" in the target browser's "Allow remote debugging?" dialog (default `Google Chrome`), instead of running `osascript` / System Events itself. Accessibility permission stays on the single signed `MultiCC Agent.app`, so macOS no longer attributes an extra permission prompt to `multicc-gateway`. The gateway now passes `MULTICC_AGENT_SOCK` and `MULTICC_AGENT_DIR` through to the daemon, and the MultiCC Agent build moves to 12.
