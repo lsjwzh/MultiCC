@@ -2695,6 +2695,17 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
             }
             true
         };
+        // The literal id wins over a normalized one: agy folds the effort into the id
+        // (`gemini-4-neon-xhigh`), and normalizing strips it, so every rung of a model
+        // looked identical and the pick fell to whichever rung was listed first (`-low`).
+        let matches_model_exact = |slot: &AuthorizedSlot<'_>| -> bool {
+            let Some(wanted) = ext.selected_model.as_deref() else {
+                return true;
+            };
+            slot.model
+                .as_deref()
+                .is_some_and(|actual| actual.trim().eq_ignore_ascii_case(wanted.trim()))
+        };
         let matches_model = |slot: &AuthorizedSlot<'_>| -> bool {
             let Some(wanted) = ext.selected_model.as_deref() else {
                 return true;
@@ -2706,44 +2717,61 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                 || intelligence_catalog::normalize_model_id(actual)
                     == intelligence_catalog::normalize_model_id(wanted)
         };
+        // agy slots carry no separate effort; read the level off the model id.
+        let slot_effort = |slot: &AuthorizedSlot<'_>| -> Option<String> {
+            scoring_effort(
+                &slot.candidate.cli,
+                slot.model.as_deref().unwrap_or(""),
+                slot.effort.as_deref(),
+            )
+            .map(str::to_string)
+        };
+        let effort_is = |slot: &AuthorizedSlot<'_>, wanted: &str| -> bool {
+            slot_effort(slot).is_some_and(|e| e.eq_ignore_ascii_case(wanted))
+        };
         let matches_effort = |slot: &AuthorizedSlot<'_>| -> bool {
-            let Some(wanted) = ext.selected_effort.as_deref() else {
-                return true;
-            };
-            slot.effort
-                .as_deref()
-                .is_some_and(|e| e.eq_ignore_ascii_case(wanted))
+            match ext.selected_effort.as_deref() {
+                Some(wanted) => effort_is(slot, wanted),
+                None => true,
+            }
         };
 
-        // 1. 精确命中 (线路 + 模型 + effort)
+        // 1. 精确命中 (线路 + 模型 + effort)：字面型号优先；归一型号会把同一模型的
+        //    各档位（agy 的 -low/-xhigh）并成一个，只有 AI 明确给了 effort 才能据此定档，
+        //    否则交给第 2 步按 effort_hint → medium 选档，不能默认落到排在第一的档位。
         if let Some(slot) = authorized_slots
             .iter()
-            .find(|s| matches_cand(s) && matches_model(s) && matches_effort(s))
+            .find(|s| matches_cand(s) && matches_model_exact(s) && matches_effort(s))
+            .or_else(|| {
+                authorized_slots.iter().find(|s| {
+                    wants_effort && matches_cand(s) && matches_model(s) && matches_effort(s)
+                })
+            })
         {
             return Some(slot);
         }
         // 2. 命中 (线路 + 模型)，若 AI 漏填或给的 effort 不在该模型支持列表里，
         //    按确定性优先级选 effort（demand.effort_hint → medium → 首个支持档位），不走本地打分
         if wants_model {
-            let model_slots: Vec<&AuthorizedSlot<'_>> = authorized_slots
+            let exact_slots: Vec<&AuthorizedSlot<'_>> = authorized_slots
                 .iter()
-                .filter(|s| matches_cand(s) && matches_model(s))
+                .filter(|s| matches_cand(s) && matches_model_exact(s))
                 .collect();
+            let model_slots: Vec<&AuthorizedSlot<'_>> = if exact_slots.is_empty() {
+                authorized_slots
+                    .iter()
+                    .filter(|s| matches_cand(s) && matches_model(s))
+                    .collect()
+            } else {
+                exact_slots
+            };
             if !model_slots.is_empty() {
                 if let Some(hint) = demand.effort_hint.as_deref() {
-                    if let Some(slot) = model_slots.iter().copied().find(|s| {
-                        s.effort
-                            .as_deref()
-                            .is_some_and(|e| e.eq_ignore_ascii_case(hint))
-                    }) {
+                    if let Some(slot) = model_slots.iter().copied().find(|s| effort_is(s, hint)) {
                         return Some(slot);
                     }
                 }
-                if let Some(slot) = model_slots.iter().copied().find(|s| {
-                    s.effort
-                        .as_deref()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("medium"))
-                }) {
+                if let Some(slot) = model_slots.iter().copied().find(|s| effort_is(s, "medium")) {
                     return Some(slot);
                 }
                 return model_slots.first().copied();
@@ -5158,5 +5186,74 @@ mod tests {
         assert_eq!(parsed.selected_candidate_index, Some(2));
         assert_eq!(parsed.selected_model.as_deref(), Some("claude-opus-5-5"));
         assert_eq!(parsed.selected_effort.as_deref(), Some("high"));
+    }
+
+    /// agy folds the effort into the model id. When Aux names `gemini-4-neon-xhigh` on a
+    /// line that lists `-low` first, the pick must land on `-xhigh`, not on whichever rung
+    /// shares the normalized id and happens to come first.
+    #[test]
+    fn ai_direct_pick_keeps_the_agy_rung_aux_named() {
+        let mut agy = mk_candidate(0, "agy", "agy-native:agy", "gemini-4-neon-low", None, None);
+        agy.auto_model = true;
+        agy.model_options = vec![
+            "gemini-4-neon-low".to_string(),
+            "gemini-4-neon-high".to_string(),
+            "gemini-4-neon-xhigh".to_string(),
+        ];
+        let pick = |model: Option<&str>, effort: Option<&str>, hint: Option<&str>| {
+            let req = SmartSelectRequest {
+                home_cli: "agy".to_string(),
+                now_ms: 1_700_000_000_000.0,
+                stale_after_ms: 300_000.0,
+                task: TaskEvalInput {
+                    text: "在两台机器上安装 app".to_string(),
+                    external_verdict: Some(ExternalVerdict {
+                        ok: true,
+                        source: Some("aux".to_string()),
+                        tier: Some(TaskTier::Frontier),
+                        effort_hint: hint.map(str::to_string),
+                        selected_candidate_index: Some(0),
+                        selected_model: model.map(str::to_string),
+                        selected_effort: effort.map(str::to_string),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                candidates: vec![agy.clone()],
+                attempted_provider_ids: vec![],
+                sticky_cli: Some("agy".to_string()),
+                sticky_provider_id: Some("agy-native:agy".to_string()),
+                sticky: true,
+                prefer_max_quota: true,
+                allow_auto_effort: true,
+                allow_cross_cli: true,
+                allow_cross_trust: false,
+                background_active: false,
+                preference: SmartPreference::Balanced,
+                sticky_hysteresis: DEFAULT_STICKY_HYSTERESIS,
+                cross_cli_penalty: DEFAULT_CROSS_CLI_PENALTY,
+            };
+            let res = select_best(&req);
+            assert!(res.ai_direct_picked, "{:?}", res.ai_direct_rejected_reason);
+            res.chosen.expect("a pick").model
+        };
+        // The production verdict: literal rung plus a separate effort agy cannot take.
+        assert_eq!(
+            pick(Some("gemini-4-neon-xhigh"), Some("xhigh"), Some("high")).as_deref(),
+            Some("gemini-4-neon-xhigh")
+        );
+        assert_eq!(
+            pick(Some("gemini-4-neon-xhigh"), None, None).as_deref(),
+            Some("gemini-4-neon-xhigh")
+        );
+        // A bare base id still resolves, and the effort is read off the rung names.
+        assert_eq!(
+            pick(Some("gemini-4-neon"), Some("high"), None).as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        assert_eq!(
+            pick(Some("gemini-4-neon"), None, Some("high")).as_deref(),
+            Some("gemini-4-neon-high")
+        );
     }
 }
