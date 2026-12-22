@@ -3840,6 +3840,167 @@ async fn smart_routing_failover_emits_and_persists_switched_auto_route() {
     );
 }
 
+/// Bound session with a non-sticky smart pool: `bad-prov` runs `bad-model`, which
+/// the fixture CLI rejects for `failover-400-test`; `good-prov` answers. Every
+/// turn fails for the text `fail`.
+#[cfg(unix)]
+fn smart_bad_good_pool(gateway: &mut Gateway) {
+    mutate_native_records(gateway, |sessions| {
+        let bound = sessions
+            .iter_mut()
+            .find(|row| row["id"] == "bound")
+            .unwrap();
+        bound["providerSelection"] = serde_json::json!({
+            "version": 1,
+            "mode": "auto",
+            "protocol": "anthropic",
+            // Not sticky: a pick on the next turn comes from the pool, not the last line.
+            "sticky": false,
+            "maxAttempts": 2,
+            "routing": {
+                "provider": "smart",
+                "tiering": "intelligence",
+                "evaluator": "local",
+                "preference": "balanced"
+            },
+            "candidates": [
+                {"providerId": "bad-prov", "cli": "claude", "priority": 1, "enabled": true},
+                {"providerId": "good-prov", "cli": "claude", "priority": 2, "enabled": true}
+            ]
+        });
+    });
+    let line = |id: &str, name: &str, model: &str| {
+        serde_json::json!({
+            "id": id,
+            "name": name,
+            "appType": "claude",
+            "settingsConfig": {"env": {
+                "ANTHROPIC_BASE_URL": format!("http://127.0.0.1:1/{id}"),
+                "ANTHROPIC_AUTH_TOKEN": format!("sk-{id}"),
+                "ANTHROPIC_MODEL": model
+            }}
+        })
+    };
+    fs::write(
+        gateway.state.join("providers.json"),
+        serde_json::json!([
+            line("bad-prov", "Bad Provider", "bad-model"),
+            line("good-prov", "Good Provider", "good-model")
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    gateway.restart_native();
+}
+
+/// Sends one task-shell message and returns the `provider_auto_route` frames of
+/// that turn, in order, once the turn has settled.
+#[cfg(unix)]
+async fn smart_turn(socket: &mut Ws, client_msg_id: &str, text_body: &str) -> Vec<Value> {
+    send_text(
+        socket,
+        &serde_json::json!({
+            "type": "user_message",
+            "taskShell": true,
+            "clientMsgId": client_msg_id,
+            "text": text_body
+        })
+        .to_string(),
+    )
+    .await;
+    let mut routes = Vec::new();
+    for _ in 0..80 {
+        let raw = match next_data(socket).await {
+            Message::Text(text) => text,
+            _ => continue,
+        };
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        if frame["type"] == "provider_auto_route" {
+            routes.push(frame);
+        } else if frame["type"] == "stream_end" {
+            break;
+        }
+    }
+    until(socket, "session_queue").await;
+    routes
+}
+
+#[cfg(unix)]
+fn bound_last_route(gateway: &Gateway) -> Value {
+    let file = gateway.state.join("sessions.json");
+    let data = multicc_core::js::to_serde(
+        &multicc_core::durable_state::load_or_recover(&file)
+            .unwrap()
+            .unwrap(),
+    );
+    data.as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "bound")
+        .unwrap()["autoProviderLastRoute"]
+        .clone()
+}
+
+/// Across turns, end to end through the fixture CLI: the line that failed in one
+/// turn is not tried again first in the next, and the finished turn is recorded
+/// as `lastTurn` for the next judgement.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn smart_routing_next_turn_starts_off_the_line_that_failed_and_records_the_last_turn() {
+    let mut gateway = Gateway::start_native();
+    smart_bad_good_pool(&mut gateway);
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    until(&mut socket, "session_queue").await;
+
+    // Turn 1: bad-prov first (priority), fails, switches to good-prov.
+    let first = smart_turn(&mut socket, "cross-turn-1", "failover-400-test").await;
+    let phases: Vec<(&str, &str)> = first
+        .iter()
+        .map(|f| {
+            (
+                f["routePhase"].as_str().unwrap_or(""),
+                f["providerId"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        phases,
+        [("selected", "bad-prov"), ("switched", "good-prov")],
+        "{first:#?}"
+    );
+    let last = bound_last_route(&gateway);
+    assert_eq!(last["lastTurn"]["providerId"], "good-prov", "{last:#}");
+    assert_eq!(last["lastTurn"]["model"], "good-model");
+    assert_eq!(last["lastTurn"]["outcome"], "succeeded");
+
+    // Turn 2: route health remembers bad-prov, so the turn starts on good-prov
+    // and never needs a switch.
+    let second = smart_turn(&mut socket, "cross-turn-2", "failover-400-test").await;
+    assert_eq!(second.len(), 1, "no switch expected: {second:#?}");
+    assert_eq!(second[0]["routePhase"], "selected");
+    assert_eq!(second[0]["providerId"], "good-prov");
+    let skipped = second[0]["routing"]["trace"]["response"]["skipped"].to_string();
+    assert!(
+        skipped.contains("bad-prov"),
+        "bad-prov must be skipped: {skipped}"
+    );
+
+    // Turn 3: every line fails. The failure is recorded with its error, and the
+    // failed line is not made sticky.
+    let third = smart_turn(&mut socket, "cross-turn-3", "fail").await;
+    assert!(!third.is_empty());
+    let last = bound_last_route(&gateway);
+    assert!(last["providerId"].is_null(), "{last:#}");
+    assert_eq!(last["lastTurn"]["outcome"], "failed", "{last:#}");
+    assert!(last["lastTurn"]["providerId"].is_string());
+    assert!(
+        last["lastTurn"]["error"]["category"].is_string(),
+        "error recorded: {last:#}"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_turn_end_and_manual_reclassify_resolve_interact_and_achieved_goal_states() {
