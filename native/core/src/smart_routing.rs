@@ -2729,10 +2729,13 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
         let effort_is = |slot: &AuthorizedSlot<'_>, wanted: &str| -> bool {
             slot_effort(slot).is_some_and(|e| e.eq_ignore_ascii_case(wanted))
         };
+        // With no effort named, only a slot that carries no separate effort (an agy
+        // rung, or a model without effort levels) is an exact hit. Any other slot is
+        // just the first-listed level (`low` on claude), so step 2 picks the level.
         let matches_effort = |slot: &AuthorizedSlot<'_>| -> bool {
             match ext.selected_effort.as_deref() {
                 Some(wanted) => effort_is(slot, wanted),
-                None => true,
+                None => slot.effort.is_none(),
             }
         };
 
@@ -5255,5 +5258,32 @@ mod tests {
             pick(Some("gemini-4-neon"), None, Some("high")).as_deref(),
             Some("gemini-4-neon-high")
         );
+    }
+
+    /// A lane with a separate effort: when Aux names the model but no effort, the
+    /// level comes from effortHint (then medium), never from the first-listed level.
+    #[test]
+    fn ai_direct_pick_without_effort_follows_the_hint_not_the_first_level() {
+        let mut claude = mk_candidate(0, "claude", "p-claude", "claude-opus-5-5", None, None);
+        claude.auto_model = true;
+        claude.model_options = vec!["claude-opus-5-5".to_string()];
+        claude.effort = Some("auto".to_string());
+        let pick = |hint: Option<&str>| {
+            let mut req = base_req("重构路由状态机", vec![claude.clone()]);
+            req.task.external_verdict = Some(ExternalVerdict {
+                ok: true,
+                source: Some("aux".to_string()),
+                tier: Some(TaskTier::Frontier),
+                effort_hint: hint.map(str::to_string),
+                selected_candidate_index: Some(0),
+                selected_model: Some("claude-opus-5-5".to_string()),
+                ..Default::default()
+            });
+            let res = select_best(&req);
+            assert!(res.ai_direct_picked, "{:?}", res.ai_direct_rejected_reason);
+            res.chosen.expect("a pick").effort
+        };
+        assert_eq!(pick(Some("high")).as_deref(), Some("high"));
+        assert_eq!(pick(None).as_deref(), Some("medium"));
     }
 }
