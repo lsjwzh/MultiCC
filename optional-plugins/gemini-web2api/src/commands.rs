@@ -1,0 +1,366 @@
+//! 面板命令（plugin.json 的 commands 白名单）。
+//!
+//! 常驻时 MultiCC 把 `/api/plugins/<id>/run` 转给常驻进程：启停/绑定类命令投递给监督循环异步执行（毫秒级返回，
+//! 面板随后轮询 status）；status 读监督循环最近一轮快照。按次运行（无状态）时只读文件与现场探活，
+//! doctor / isolation-status 两条纯检查命令在两种模式都能跑。
+
+use crate::client;
+use crate::config::Config;
+use crate::docker;
+use crate::log;
+use crate::peer;
+use crate::supervisor::{Action, Shared, STATUS_FILE};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub struct Ctx {
+    pub data_dir: PathBuf,
+    pub shared: Option<Arc<Shared>>,
+}
+
+impl Ctx {
+    fn config(&self) -> Config {
+        match &self.shared {
+            Some(s) => s.config(),
+            None => Config::load(&self.data_dir),
+        }
+    }
+}
+
+const NOT_RESIDENT: &str = "插件没有常驻运行：这个操作要由 MultiCC 拉起的常驻进程来做（需要支持常驻插件的 MultiCC）";
+
+fn status(ctx: &Ctx) -> Value {
+    let cfg = ctx.config();
+    let (resident, snapshot, alerts) = match &ctx.shared {
+        Some(s) => {
+            let snap = s.state();
+            let alerts = snap.get("alerts").cloned().unwrap_or_else(|| json!([]));
+            (true, snap, alerts)
+        }
+        None => {
+            let file = std::fs::read(ctx.data_dir.join(STATUS_FILE))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .unwrap_or(Value::Null);
+            let alerts = file.get("alerts").cloned().unwrap_or_else(|| json!([]));
+            (false, file, alerts)
+        }
+    };
+    json!({
+        "version": crate::VERSION,
+        "resident": resident,
+        "dataDir": ctx.data_dir.to_string_lossy(),
+        "status": snapshot,
+        "alerts": alerts,
+        "config": cfg.redacted_json(),
+    })
+}
+
+fn config_set(ctx: &Ctx, input: &Value) -> Result<Value, String> {
+    let mut next = ctx.config();
+    next.apply_patch(input)?;
+    next.save(&ctx.data_dir)?;
+    if let Some(shared) = &ctx.shared {
+        *shared.config.lock().unwrap_or_else(|p| p.into_inner()) = next.clone();
+    }
+    log::info("面板改了设置");
+    Ok(json!({ "config": next.redacted_json() }))
+}
+
+fn action(ctx: &Ctx, action: Action) -> Result<Value, String> {
+    let shared = ctx.shared.as_ref().ok_or(NOT_RESIDENT)?;
+    if !shared.send(action) {
+        return Err("监督循环已经停了".into());
+    }
+    Ok(json!({ "queued": true }))
+}
+
+fn push_check(checks: &mut Vec<Value>, name: &str, ok: bool, detail: String) {
+    checks.push(json!({ "name": name, "ok": ok, "detail": detail }));
+}
+
+fn short(text: &str, limit: usize) -> String {
+    text.chars().take(limit).collect()
+}
+
+fn doctor(ctx: &Ctx) -> Value {
+    let cfg = ctx.config();
+    let mut checks: Vec<Value> = Vec::new();
+
+    match docker::daemon_ok() {
+        Ok(version) => push_check(&mut checks, "docker", true, format!("Docker {version}")),
+        Err(e) => push_check(&mut checks, "docker", false, e),
+    }
+
+    match docker::inspect_summary(&cfg) {
+        Ok(Some(sum)) => {
+            let running = sum.get("running").and_then(Value::as_bool) == Some(true);
+            let detail = if running {
+                format!("运行中（{}）", short(sum.get("image").and_then(Value::as_str).unwrap_or(""), 80))
+            } else {
+                format!("已停止，状态 {}", sum.get("status").and_then(Value::as_str).unwrap_or("?"))
+            };
+            push_check(&mut checks, "container", running, detail);
+        }
+        Ok(None) => push_check(&mut checks, "container", false, "容器不存在（自动托管开启时监督循环会按规格新建）".to_string()),
+        Err(e) => push_check(&mut checks, "container", false, e),
+    }
+
+    push_check(
+        &mut checks,
+        "image",
+        docker::image_present(&cfg),
+        short(&cfg.image, 90),
+    );
+
+    let env_map = std::fs::read_to_string(&cfg.env_file)
+        .map(|text| client::parse_env_file(&text))
+        .unwrap_or_default();
+    let has_admin = env_map.get("ADMIN_TOKEN").is_some_and(|v| !v.trim().is_empty());
+    let has_api = env_map.get("API_KEY").is_some_and(|v| !v.trim().is_empty());
+    push_check(
+        &mut checks,
+        "envFile",
+        has_admin && has_api,
+        format!(
+            "{}：ADMIN_TOKEN {}、API_KEY {}",
+            cfg.env_file,
+            if has_admin { "已配" } else { "缺失" },
+            if has_api { "已配" } else { "缺失" }
+        ),
+    );
+
+    let health = client::models_health(&cfg);
+    let health_ok = health.get("ok").and_then(Value::as_bool) == Some(true);
+    push_check(
+        &mut checks,
+        "models",
+        health_ok,
+        if health_ok {
+            format!("{} 个模型，{}ms", health.get("count").and_then(Value::as_u64).unwrap_or(0), health.get("latencyMs").and_then(Value::as_u64).unwrap_or(0))
+        } else {
+            health.get("error").and_then(Value::as_str).unwrap_or("").to_string()
+        },
+    );
+
+    match client::keeper_account(&cfg) {
+        Ok(account) if account.get("found").and_then(Value::as_bool) == Some(true) => {
+            let healthy = account.get("health").and_then(Value::as_str) == Some("ok");
+            push_check(
+                &mut checks,
+                "keeperAccount",
+                healthy,
+                format!(
+                    "账号 #{} health={} proxy_id={}（label={}）",
+                    account.get("id").and_then(Value::as_i64).unwrap_or(0),
+                    account.get("health").and_then(Value::as_str).unwrap_or("?"),
+                    account.get("proxyId").and_then(Value::as_i64).unwrap_or(0),
+                    cfg.keeper_label
+                ),
+            );
+        }
+        Ok(_) => push_check(&mut checks, "keeperAccount", false, format!("还没同步到 keeper 账号（label={}）", cfg.keeper_label)),
+        Err(e) => push_check(&mut checks, "keeperAccount", false, e),
+    }
+
+    match client::runtime_config(&cfg) {
+        Ok(runtime) => push_check(
+            &mut checks,
+            "runtimeConfig",
+            true,
+            format!(
+                "请求超时 {}s，重试 {} 次（超时重试 {}），空闲超时 {}s",
+                runtime.get("requestTimeoutSec").map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+                runtime.get("retryAttempts").map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+                runtime.get("retryOnTimeout").map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+                runtime.get("streamIdleTimeoutSec").map(|v| v.to_string()).unwrap_or_else(|| "?".into())
+            ),
+        ),
+        Err(e) => push_check(&mut checks, "runtimeConfig", false, e),
+    }
+
+    let present = peer::plugins_present(&cfg);
+    push_check(
+        &mut checks,
+        "keeperPlugin",
+        present.get("keeperInstalled").and_then(Value::as_bool) == Some(true),
+        if present.get("ok").and_then(Value::as_bool) == Some(true) {
+            format!("{} 已安装={}", cfg.keeper_plugin_id, present.get("keeperInstalled").cloned().unwrap_or(Value::Null))
+        } else {
+            present.get("error").and_then(Value::as_str).unwrap_or("").to_string()
+        },
+    );
+
+    let keeper = peer::keeper_status(&cfg);
+    let keeper_ok = keeper.get("ok").and_then(Value::as_bool) == Some(true)
+        && keeper.get("loggedIn").and_then(Value::as_bool) == Some(true);
+    push_check(
+        &mut checks,
+        "keeperLogin",
+        keeper_ok,
+        if keeper.get("ok").and_then(Value::as_bool) == Some(true) {
+            format!(
+                "resident={} loggedIn={} cookieCount={} lastPush={}",
+                keeper.get("resident").cloned().unwrap_or(Value::Null),
+                keeper.get("loggedIn").cloned().unwrap_or(Value::Null),
+                keeper.get("cookieCount").and_then(Value::as_i64).map(|n| n.to_string()).unwrap_or_else(|| "?".into()),
+                keeper.get("lastPushAt").and_then(Value::as_str).unwrap_or("")
+            )
+        } else {
+            keeper.get("error").and_then(Value::as_str).unwrap_or("").to_string()
+        },
+    );
+
+    let identity = cfg.isolation_identity.trim().to_string();
+    if identity.is_empty() {
+        push_check(&mut checks, "isolation", true, "未配置隔离身份（直连）".to_string());
+    } else {
+        let profile = peer::isolation_profile(&cfg, &identity);
+        let found = profile.get("found").and_then(Value::as_bool) == Some(true);
+        push_check(
+            &mut checks,
+            "isolation",
+            found,
+            if found {
+                format!("{}（{}）", profile.get("name").and_then(Value::as_str).unwrap_or(""), profile.get("running").cloned().unwrap_or(Value::Null))
+            } else if profile.get("ok").and_then(Value::as_bool) == Some(true) {
+                format!("身份 {} 不存在", identity)
+            } else {
+                profile.get("error").and_then(Value::as_str).unwrap_or("").to_string()
+            },
+        );
+        if found {
+            match peer::isolation_egress(&cfg, &identity) {
+                Ok(egress) => push_check(
+                    &mut checks,
+                    "isolationEgress",
+                    true,
+                    format!(
+                        "宿主机 {}，容器内 {}",
+                        egress.get("proxyUrl").and_then(Value::as_str).unwrap_or(""),
+                        egress.get("containerProxyUrl").and_then(Value::as_str).unwrap_or("")
+                    ),
+                ),
+                Err(e) => push_check(&mut checks, "isolationEgress", false, e),
+            }
+        }
+    }
+
+    let passed = checks.iter().filter(|c| c.get("ok").and_then(Value::as_bool) == Some(true)).count();
+    let total = checks.len();
+    json!({
+        "checks": checks,
+        "summary": { "ok": passed == total, "passed": passed, "total": total },
+        "config": cfg.redacted_json(),
+    })
+}
+
+fn isolation_status(ctx: &Ctx, input: &Value) -> Value {
+    let cfg = ctx.config();
+    let identity = input
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or(cfg.isolation_identity.as_str())
+        .to_string();
+    if identity.is_empty() {
+        return json!({
+            "configured": false,
+            "isolationPluginId": cfg.isolation_plugin_id,
+            "detail": "未配置隔离身份（直连）。在设置里填浏览器隔离的身份 id 并保存后，可点「绑定出口」。",
+        });
+    }
+    let profile = peer::isolation_profile(&cfg, &identity);
+    let found = profile.get("found").and_then(Value::as_bool) == Some(true);
+    let egress = if found {
+        match peer::isolation_egress(&cfg, &identity) {
+            Ok(value) => value,
+            Err(e) => json!({ "error": e }),
+        }
+    } else {
+        Value::Null
+    };
+    // 是否已绑到 keeper 账号（只读核对，不读到就报 unknown 而不是 false）。
+    let (bound, bound_proxy) = match (client::keeper_account(&cfg), client::proxies(&cfg)) {
+        (Ok(account), Ok(pool)) => {
+            let bound_id = account.get("proxyId").and_then(Value::as_i64).unwrap_or(0);
+            if bound_id > 0 {
+                match pool.iter().find(|p| p.get("id").and_then(Value::as_i64) == Some(bound_id)) {
+                    Some(entry) => {
+                        let ours = entry.get("name").and_then(Value::as_str) == Some(cfg.isolation_proxy_name().as_str());
+                        (Value::Bool(ours), entry.clone())
+                    }
+                    None => (Value::Bool(false), Value::Null),
+                }
+            } else {
+                (Value::Bool(false), Value::Null)
+            }
+        }
+        _ => (Value::Null, Value::Null),
+    };
+    json!({
+        "configured": true,
+        "identity": identity,
+        "profile": profile,
+        "egress": egress,
+        "bound": bound,
+        "boundProxy": bound_proxy,
+        "proxyName": cfg.isolation_proxy_name(),
+    })
+}
+
+pub fn run(ctx: &Ctx, command: &str, input: &Value) -> Result<Value, String> {
+    match command {
+        "status" => Ok(status(ctx)),
+        "config-get" => Ok(json!({ "config": ctx.config().redacted_json() })),
+        "config-set" => config_set(ctx, input),
+        "start" => action(ctx, Action::Start),
+        "stop" => action(ctx, Action::Stop),
+        "restart" => action(ctx, Action::Restart),
+        "isolation-bind" => action(ctx, Action::BindIsolation),
+        "isolation-unbind" => action(ctx, Action::UnbindIsolation),
+        "doctor" => Ok(doctor(ctx)),
+        "isolation-status" => Ok(isolation_status(ctx, input)),
+        "logs" => {
+            let n = input.get("lines").and_then(Value::as_u64).unwrap_or(200).clamp(1, 1000) as usize;
+            let source = input.get("source").and_then(Value::as_str).unwrap_or("supervisor");
+            if source == "docker" {
+                let cfg = ctx.config();
+                match docker::logs(&cfg, n) {
+                    Ok(lines) => Ok(json!({ "source": "docker", "lines": lines })),
+                    Err(e) => Err(e),
+                }
+            } else {
+                Ok(json!({ "source": "supervisor", "lines": log::tail(&ctx.data_dir, n) }))
+            }
+        }
+        "" => Err("没有指定命令".into()),
+        other => Err(format!("不认识的命令：{other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offline(name: &str) -> Ctx {
+        let dir = std::env::temp_dir().join(format!("gwa-cmd-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Ctx { data_dir: dir, shared: None }
+    }
+
+    #[test]
+    fn offline_actions_need_resident_process() {
+        let ctx = offline("act");
+        assert_eq!(run(&ctx, "start", &json!({})).unwrap_err(), NOT_RESIDENT);
+        assert_eq!(run(&ctx, "isolation-bind", &json!({})).unwrap_err(), NOT_RESIDENT);
+        assert!(run(&ctx, "bogus", &json!({})).unwrap_err().contains("bogus"));
+        assert_eq!(run(&ctx, "status", &json!({})).unwrap()["resident"], false);
+        let iso = run(&ctx, "isolation-status", &json!({})).unwrap();
+        assert_eq!(iso["configured"], false);
+        let _ = std::fs::remove_dir_all(&ctx.data_dir);
+    }
+}

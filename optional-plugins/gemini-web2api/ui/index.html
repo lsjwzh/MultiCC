@@ -1,0 +1,537 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gemini Web2API</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1f2328; --muted: #59636e; --line: #d0d7de; --card: #f6f8fa;
+    --pass: #1a7f37; --fail: #cf222e; --warn: #9a6700; --info: #0969da; --banner: #ffebe9;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1117; --fg: #e6edf3; --muted: #9198a1; --line: #30363d; --card: #161b22;
+      --pass: #3fb950; --fail: #f85149; --warn: #d29922; --info: #58a6ff; --banner: #3d1d20;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { max-width: 100%; }
+  header > * { min-width: 0; }
+  body { margin: 0; padding: 16px; font: 14px/1.55 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; background: var(--bg); color: var(--fg); }
+  h1 { font-size: 18px; margin: 0; }
+  h2 { font-size: 15px; margin: 0 0 8px; }
+  header { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+  header .sub { color: var(--muted); font-size: 13px; flex: 1 1 260px; overflow-wrap: anywhere; }
+  button { font: inherit; padding: 5px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--fg); cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--info); }
+  button:disabled { opacity: .5; cursor: default; }
+  button.primary { background: var(--info); border-color: var(--info); color: #fff; }
+  button.danger { border-color: var(--fail); color: var(--fail); }
+  select { font: inherit; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+  .card { border: 1px solid var(--line); border-radius: 8px; background: var(--card); padding: 12px 14px; margin-bottom: 12px; }
+  .banner { border: 1px solid var(--fail); background: var(--banner); border-radius: 8px; padding: 10px 14px; margin-bottom: 12px; }
+  .banner[hidden], [hidden] { display: none !important; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+  .grid { display: grid; grid-template-columns: 150px 1fr; gap: 6px 12px; }
+  .grid dt { color: var(--muted); }
+  .grid dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+  .ok { color: var(--pass); font-weight: 700; }
+  .bad { color: var(--fail); font-weight: 700; }
+  .warnTxt { color: var(--warn); font-weight: 700; }
+  form .grid { grid-template-columns: 170px 1fr; }
+  label { color: var(--fg); }
+  .hint { color: var(--muted); font-size: 12px; margin: 2px 0 0; }
+  input[type="text"], input[type="password"], input[type="number"], textarea {
+    width: 100%; font: inherit; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg);
+  }
+  textarea { min-height: 64px; resize: vertical; }
+  input[type="number"] { max-width: 180px; }
+  .nums { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+  .nums label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 3px; }
+  .checks { display: flex; gap: 18px; flex-wrap: wrap; align-items: center; }
+  .checks label { display: flex; gap: 6px; align-items: center; }
+  pre.log { margin: 0; padding: 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-size: 12px; line-height: 1.5; max-height: 320px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+  .error { color: var(--fail); }
+  footer { color: var(--muted); font-size: 12px; margin-top: 8px; }
+  @media (max-width: 620px) {
+    body { padding: 12px; }
+    .grid, form .grid { grid-template-columns: 1fr; gap: 2px 0; }
+    .grid dt { margin-top: 8px; }
+    button { padding: 7px 12px; }
+    .row button { flex: 1 1 42%; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1 data-zh="Gemini Web2API" data-en="Gemini Web2API">Gemini Web2API</h1>
+  <div class="sub" data-zh="监督本机 gemini-web2api 容器：启停、探活与状态汇总。登录 Cookie 由「Gemini 会话保活」插件供给；出口可选用浏览器隔离身份。本插件不保存任何 token 或 Cookie 值。"
+       data-en="Supervises the local gemini-web2api container: lifecycle, health checks and status. Login cookies come from the Gemini Session Keeper plugin; egress can optionally use a browser-isolation identity. This plugin stores no tokens or cookie values.">
+    监督本机 gemini-web2api 容器：启停、探活与状态汇总。登录 Cookie 由「Gemini 会话保活」插件供给；出口可选用浏览器隔离身份。本插件不保存任何 token 或 Cookie 值。
+  </div>
+</header>
+
+<div id="error" class="banner" hidden></div>
+
+<div class="card">
+  <h2 data-zh="当前状态" data-en="Status">当前状态</h2>
+  <dl class="grid">
+    <dt data-zh="常驻进程" data-en="Resident process">常驻进程</dt><dd id="stResident">—</dd>
+    <dt data-zh="容器" data-en="Container">容器</dt><dd id="stContainer">—</dd>
+    <dt data-zh="服务探活" data-en="Health">服务探活</dt><dd id="stHealth">—</dd>
+    <dt data-zh="Keeper 账号" data-en="Keeper account">Keeper 账号</dt><dd id="stAccount">—</dd>
+    <dt data-zh="运行期设置" data-en="Runtime settings">运行期设置</dt><dd id="stRuntime">—</dd>
+    <dt data-zh="Keeper 插件" data-en="Keeper plugin">Keeper 插件</dt><dd id="stKeeper">—</dd>
+    <dt data-zh="插件依赖" data-en="Plugin dependencies">插件依赖</dt><dd id="stPresent">—</dd>
+    <dt data-zh="隔离出口" data-en="Isolated egress">隔离出口</dt><dd id="stIso">—</dd>
+    <dt data-zh="保持停机" data-en="Held stopped">保持停机</dt><dd id="stHeld">—</dd>
+    <dt data-zh="当前告警" data-en="Active alerts">当前告警</dt><dd id="stAlerts">—</dd>
+    <dt data-zh="更新时间" data-en="Updated">更新时间</dt><dd id="stUpdated">—</dd>
+  </dl>
+  <div class="row">
+    <button type="button" id="btnStart" class="primary" data-zh="启动服务" data-en="Start">启动服务</button>
+    <button type="button" id="btnStop" class="danger" data-zh="停止服务" data-en="Stop">停止服务</button>
+    <button type="button" id="btnRestart" data-zh="重启服务" data-en="Restart">重启服务</button>
+    <button type="button" id="btnDoctor" data-zh="运行体检" data-en="Run doctor">运行体检</button>
+    <button type="button" id="btnRefresh" data-zh="刷新状态" data-en="Refresh">刷新状态</button>
+  </div>
+  <p class="hint" data-zh="「停止服务」后监督循环不会自动拉起容器，直到点「启动服务」。插件被停用或 MultiCC 重启不影响已在跑的容器。"
+     data-en="After Stop, the supervisor will not relaunch the container until you click Start. Disabling this plugin or restarting MultiCC does not stop a running container.">
+    「停止服务」后监督循环不会自动拉起容器，直到点「启动服务」。插件被停用或 MultiCC 重启不影响已在跑的容器。
+  </p>
+</div>
+
+<div class="card" id="doctorCard" hidden>
+  <h2 data-zh="体检结果" data-en="Doctor">体检结果</h2>
+  <p class="hint" id="doctorSummary">—</p>
+  <dl class="grid" id="doctorList" style="margin-top:8px"></dl>
+</div>
+
+<div class="card">
+  <h2 data-zh="浏览器隔离出口" data-en="Browser-isolation egress">浏览器隔离出口</h2>
+  <dl class="grid">
+    <dt data-zh="绑定状态" data-en="Binding">绑定状态</dt><dd id="isoSummary">—</dd>
+    <dt data-zh="最近动作" data-en="Last action">最近动作</dt><dd id="isoLast">—</dd>
+  </dl>
+  <div class="row">
+    <button type="button" id="btnIso" data-zh="查看出口" data-en="Check egress">查看出口</button>
+    <button type="button" id="btnBind" class="primary" data-zh="绑定到隔离出口" data-en="Bind egress">绑定到隔离出口</button>
+    <button type="button" id="btnUnbind" data-zh="解绑（直连）" data-en="Unbind (direct)">解绑（直连）</button>
+  </div>
+  <p class="hint" data-zh="绑定 = 向隔离插件申请该身份的出口端口，把端口写进 Web2API 代理池并绑到 keeper 账号。容器内通过 host.docker.internal 访问宿主机端口，需要 Docker Desktop。解绑会删除本插件创建的代理条目。"
+     data-en="Binding asks the isolation plugin for that identity's egress port, adds it to the Web2API proxy pool and binds it to the keeper account. Inside the container it is reached via host.docker.internal (Docker Desktop). Unbinding deletes the proxy entry created by this plugin.">
+    绑定 = 向隔离插件申请该身份的出口端口，把端口写进 Web2API 代理池并绑到 keeper 账号。容器内通过 host.docker.internal 访问宿主机端口，需要 Docker Desktop。解绑会删除本插件创建的代理条目。
+  </p>
+  <pre class="log" id="isoBox" hidden></pre>
+</div>
+
+<form id="cfgForm" class="card">
+  <h2 data-zh="设置" data-en="Settings">设置</h2>
+  <div class="grid">
+    <label for="fContainer">容器名</label>
+    <div><input type="text" id="fContainer" spellcheck="false">
+      <p class="hint" data-zh="按名认领已有容器；改名等于换一个容器，旧容器不受影响、也不会被自动删除。" data-en="An existing container is adopted by name; renaming switches containers and leaves the old one untouched.">按名认领已有容器；改名等于换一个容器，旧容器不受影响、也不会被自动删除。</p></div>
+
+    <label for="fImage">镜像</label>
+    <input type="text" id="fImage" spellcheck="false">
+
+    <label for="fVolume">数据卷</label>
+    <div><input type="text" id="fVolume" spellcheck="false">
+      <p class="hint" data-zh="账号/Cookie/设置都存在这个卷的 gemini.db 里。改卷 = 一套全新的服务数据（账号要重新同步）。"
+           data-en="Accounts, cookies and settings live in gemini.db inside this volume. Changing it means a fresh dataset (accounts must re-sync).">账号/Cookie/设置都存在这个卷的 gemini.db 里。改卷 = 一套全新的服务数据（账号要重新同步）。</p></div>
+
+    <label for="fEnvFile">.env 路径</label>
+    <div><input type="text" id="fEnvFile" spellcheck="false">
+      <p class="hint" id="envHint">—</p></div>
+
+    <label for="fHost">监听地址</label>
+    <input type="text" id="fHost" spellcheck="false">
+
+    <label for="fKeeperId">Keeper 插件 id</label>
+    <input type="text" id="fKeeperId" spellcheck="false">
+
+    <label for="fKeeperLabel">Keeper 账号标签</label>
+    <input type="text" id="fKeeperLabel" spellcheck="false">
+
+    <label for="fIsoPlugin">隔离插件 id</label>
+    <input type="text" id="fIsoPlugin" spellcheck="false">
+
+    <label for="fIsoIdentity">隔离身份 id</label>
+    <div><input type="text" id="fIsoIdentity" spellcheck="false">
+      <p class="hint" data-zh="留空 = 直连（和现状一致）。填浏览器隔离里的身份 id 后点「绑定到隔离出口」生效；改动身份后需要重新绑定。"
+           data-en="Leave empty for direct egress. Enter an isolation identity id, save, then click Bind egress; changing it requires re-binding.">留空 = 直连（和现状一致）。填浏览器隔离里的身份 id 后点「绑定到隔离出口」生效；改动身份后需要重新绑定。</p></div>
+
+    <label for="fBaseUrl">MultiCC 网关地址</label>
+    <div><input type="text" id="fBaseUrl" spellcheck="false">
+      <p class="hint" data-zh="留空则自动用插件环境里的 MULTICC_BASE_URL，再缺省本机 3000 端口。peer 检查走这个地址。" data-en="Leave empty to use MULTICC_BASE_URL from the plugin env, defaulting to local port 3000. Peer checks go through it.">留空则自动用插件环境里的 MULTICC_BASE_URL，再缺省本机 3000 端口。peer 检查走这个地址。</p></div>
+  </div>
+
+  <div class="nums" style="margin-top:12px">
+    <div><label for="fPort" data-zh="监听端口" data-en="Port">监听端口</label><input type="number" id="fPort" min="1" max="65535" step="1"></div>
+    <div><label for="fPollSecs" data-zh="巡检间隔（秒）" data-en="Poll interval (s)">巡检间隔（秒）</label><input type="number" id="fPollSecs" min="5" max="3600" step="1"></div>
+  </div>
+
+  <div class="checks" style="margin-top:12px">
+    <label><input type="checkbox" id="fEnabled"> <span data-zh="自动托管（没在跑就拉起）" data-en="Auto-supervise (start when down)">自动托管（没在跑就拉起）</span></label>
+  </div>
+  <p class="hint" data-zh="改容器名、镜像、数据卷、监听地址/端口后，需要点「重启服务」（或先停再启动）才生效；已有同名容器在跑时插件直接认领，不会重建。"
+     data-en="After changing container name, image, volume or listen address/port, click Restart (or Stop then Start) to apply; a running container with the same name is adopted as-is, never recreated.">
+    改容器名、镜像、数据卷、监听地址/端口后，需要点「重启服务」（或先停再启动）才生效；已有同名容器在跑时插件直接认领，不会重建。
+  </p>
+
+  <div class="row" style="margin-top:12px">
+    <button type="submit" class="primary" id="btnSave" data-zh="保存设置" data-en="Save settings">保存设置</button>
+    <span class="hint" id="saveHint"></span>
+  </div>
+</form>
+
+<div class="card">
+  <div class="row" style="justify-content:space-between">
+    <h2 style="margin:0" data-zh="日志" data-en="Log">日志</h2>
+    <span>
+      <select id="logSource">
+        <option value="supervisor" data-zh="监督者日志" data-en="Supervisor">监督者日志</option>
+        <option value="docker" data-zh="容器日志" data-en="Container">容器日志</option>
+      </select>
+      <button type="button" id="btnLogs" data-zh="刷新日志" data-en="Refresh log">刷新日志</button>
+    </span>
+  </div>
+  <pre class="log" id="logBox">—</pre>
+</div>
+
+<footer id="foot">—</footer>
+
+<script>
+(function () {
+  var API = '/api/plugins/gemini-web2api/run';
+
+  var LANG = (function () {
+    var pick = function (v) { return (v === 'zh' || v === 'en') ? v : null; };
+    try { var q = pick(new URLSearchParams(location.search).get('lang')); if (q) return q; } catch (_) {}
+    try {
+      var host = window.parent !== window ? window.parent : null;
+      var fromHost = host && typeof host.getLang === 'function' ? pick(host.getLang()) : null;
+      if (fromHost) return fromHost;
+    } catch (_) {}
+    try { var stored = pick(localStorage.getItem('multicc_lang')); if (stored) return stored; } catch (_) {}
+    var tags = [];
+    try { tags.push.apply(tags, navigator.languages || []); tags.push(navigator.language || ''); } catch (_) {}
+    for (var i = 0; i < tags.length; i++) {
+      var v = String(tags[i] || '').trim().toLowerCase();
+      if (!v) continue;
+      if (v === 'zh' || v.indexOf('zh-') === 0 || v.indexOf('zh_') === 0) return 'zh';
+      if (/^[a-z]{2,3}([_-]|$)/.test(v)) return 'en';
+    }
+    return 'en';
+  })();
+  var LOCALE = LANG === 'zh' ? 'zh-CN' : 'en-US';
+  var L = {
+    yes:    { zh: '是', en: 'Yes' },
+    no:     { zh: '否', en: 'No' },
+    running:{ zh: '运行中', en: 'Running' },
+    stopped:{ zh: '已停止', en: 'Stopped' },
+    missing:{ zh: '不存在', en: 'Missing' },
+    pass:   { zh: '通过', en: 'Pass' },
+    fail:   { zh: '不通过', en: 'Fail' },
+    notResident: { zh: '插件没有常驻运行，只能看保存的状态；启停/绑定需要 MultiCC 拉起常驻进程。', en: 'The plugin is not resident; only saved status is visible. Lifecycle/binding need MultiCC to start the resident process.' },
+    saved:  { zh: '已保存', en: 'Saved' },
+    queued: { zh: '已下达，监督循环马上执行', en: 'Sent; the supervisor will execute it right away' },
+    loadFailed: { zh: '读取失败', en: 'Load failed' },
+    actionFailed: { zh: '操作失败', en: 'Action failed' },
+    unknownErr: { zh: '未知错误', en: 'Unknown error' },
+    confirmStop: { zh: '停止后监督循环不会自动拉起容器，直到点「启动服务」。确定停止？', en: 'After stopping, the supervisor will not relaunch the container until you click Start. Stop now?' },
+    envPresent: { zh: '.env 存在，token 在里面（本插件不保存也不回显，每次调用现读）。', en: 'The .env file exists; tokens live there (this plugin never stores or shows them, it reads them per call).' },
+    envMissing: { zh: '.env 不存在：探活与账号检查会失败，请确认路径。', en: 'The .env file is missing: health/account checks will fail, please verify the path.' },
+    direct: { zh: '直连（未配置隔离身份）', en: 'Direct (no isolation identity)' },
+    footer: { zh: '插件版本 {version} · 数据目录 {dir}', en: 'Plugin {version} · Data dir {dir}' },
+  };
+  function t(key, vars) {
+    var s = (L[key] && L[key][LANG]) || key;
+    if (vars) Object.keys(vars).forEach(function (k) { s = s.split('{' + k + '}').join(String(vars[k])); });
+    return s;
+  }
+  document.querySelectorAll('[data-zh]').forEach(function (el) {
+    var v = LANG === 'en' ? el.getAttribute('data-en') : el.getAttribute('data-zh');
+    if (v) el.textContent = v;
+  });
+  document.documentElement.lang = LANG === 'zh' ? 'zh-CN' : 'en';
+
+  function $(id) { return document.getElementById(id); }
+  function text(el, v) { el.textContent = (v === undefined || v === null || v === '') ? '—' : String(v); }
+  function epochText(secs) {
+    if (!secs) return '—';
+    var d = new Date(Number(secs) * 1000);
+    return isNaN(d.getTime()) ? String(secs) : d.toLocaleString(LOCALE);
+  }
+  function timeText(iso) {
+    if (!iso) return '—';
+    var d = new Date(iso);
+    return isNaN(d.getTime()) ? String(iso) : d.toLocaleString(LOCALE);
+  }
+  function showError(msg) {
+    var box = $('error');
+    box.hidden = !msg;
+    box.textContent = msg ? t('loadFailed') + '：' + msg : '';
+  }
+
+  async function run(command, input) {
+    var response = await fetch(API, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ command: command, input: input || {} }),
+    });
+    var body = await response.json().catch(function () { return {}; });
+    if (body && body.ok === false) throw new Error(body.error || t('unknownErr'));
+    if (!response.ok) throw new Error(body.error || ('HTTP ' + response.status));
+    return (body && body.data !== undefined) ? body.data : body;
+  }
+
+  function fillForm(cfg) {
+    if (!cfg) return;
+    $('fEnabled').checked = !!cfg.enabled;
+    $('fContainer').value = cfg.containerName || '';
+    $('fImage').value = cfg.image || '';
+    $('fVolume').value = cfg.volume || '';
+    $('fEnvFile').value = cfg.envFile || '';
+    $('envHint').textContent = (cfg.envFilePresent ? t('envPresent') : t('envMissing')) + (cfg.envFile ? ' ' + cfg.envFile : '');
+    $('fHost').value = cfg.host || '';
+    $('fPort').value = cfg.port != null ? cfg.port : '';
+    $('fPollSecs').value = cfg.pollSecs != null ? cfg.pollSecs : '';
+    $('fKeeperId').value = cfg.keeperPluginId || '';
+    $('fKeeperLabel').value = cfg.keeperLabel || '';
+    $('fIsoPlugin').value = cfg.isolationPluginId || '';
+    $('fIsoIdentity').value = cfg.isolationIdentity || '';
+    $('fBaseUrl').value = cfg.baseUrl || '';
+  }
+
+  function render(data) {
+    var st = (data && data.status && typeof data.status === 'object') ? data.status : null;
+    var resident = !!(data && data.resident);
+    var alerts = (data && data.alerts) || [];
+    $('stResident').textContent = resident ? t('running') : t('notResident');
+    $('stResident').className = resident ? 'ok' : 'warnTxt';
+    if (!st || !Object.keys(st).length) {
+      ['stContainer','stHealth','stAccount','stRuntime','stKeeper','stPresent','stIso','stHeld','stUpdated'].forEach(function (id) { text($(id), '—'); });
+      $('stAlerts').textContent = alerts.length ? alerts.join(', ') : '—';
+      setActionDisabled(true);
+      $('foot').textContent = t('footer', { version: (data && data.version) || '—', dir: (data && data.dataDir) || '—' });
+      return;
+    }
+    var c = st.container || {};
+    var cText = !c.exists ? t('missing')
+      : ((c.running ? t('running') : t('stopped')) + ' · ' + (c.status || '') + (c.pid ? ' · pid ' + c.pid : '') + (c.image ? ' · ' + c.image : ''));
+    $('stContainer').textContent = cText;
+    $('stContainer').className = c.running ? 'ok' : (c.exists ? 'warnTxt' : 'bad');
+
+    var h = st.health || {};
+    $('stHealth').textContent = h.ok ? (h.count != null ? h.count + ' models · ' : '') + (h.latencyMs != null ? h.latencyMs + 'ms' : '') : (h.error || '—');
+    $('stHealth').className = h.ok ? 'ok' : 'bad';
+
+    var a = st.account || {};
+    if (st.account === null) {
+      text($('stAccount'), '—');
+    } else if (a.found) {
+      text($('stAccount'), '#' + a.id + ' · ' + (a.label || '') + ' · health=' + (a.health || '?') + ' · ' + (a.status || '') +
+        ' · proxy_id=' + (a.proxyId || 0) + (a.proxyName ? ' (' + a.proxyName + ')' : '') +
+        ' · fail=' + (a.failCount || 0) + ' · last_ok=' + epochText(a.lastOkAt) + (a.lastError ? ' · ' + a.lastError : ''));
+      $('stAccount').className = a.health === 'ok' ? 'ok' : 'bad';
+    } else {
+      text($('stAccount'), a.error || t('missing') + '（keeper label=' + ((data.config || {}).keeperLabel || '') + '）');
+      $('stAccount').className = 'warnTxt';
+    }
+
+    var r = st.runtimeConfig || {};
+    text($('stRuntime'), st.runtimeConfig === null ? '—' :
+      ('timeout=' + (r.requestTimeoutSec != null ? r.requestTimeoutSec + 's' : '?') +
+       ' · retry=' + (r.retryAttempts != null ? r.retryAttempts : '?') + '/' + (r.retryOnTimeout ? 'on' : 'off') +
+       ' · idle=' + (r.streamIdleTimeoutSec != null ? r.streamIdleTimeoutSec + 's' : '?') +
+       ' · strictProxy=' + (r.strictProxyBinding ? 'on' : 'off') + ' · fallbackDirect=' + (r.fallbackDirect ? 'on' : 'off') +
+       (r.error ? ' · ' + r.error : '')));
+
+    var k = st.keeper || {};
+    if (k.ok) {
+      $('stKeeper').textContent = (k.resident ? t('running') : t('stopped')) + ' · loggedIn=' + (k.loggedIn ? t('yes') : t('no')) +
+        ' · cookies=' + (k.cookieCount != null ? k.cookieCount : '?') +
+        (k.lastPushAt ? ' · lastPush=' + timeText(k.lastPushAt) + (k.lastPushAction ? ' (' + k.lastPushAction + ')' : '') : '') +
+        (k.lastError ? ' · ' + k.lastError : '');
+      $('stKeeper').className = k.loggedIn ? 'ok' : 'bad';
+    } else {
+      text($('stKeeper'), k.error || '—');
+      $('stKeeper').className = 'bad';
+    }
+
+    var p = st.pluginsPresent || {};
+    text($('stPresent'), p.ok
+      ? ('keeper=' + (p.keeperInstalled ? t('yes') : t('no')) + ' · isolation=' + (p.isolationInstalled ? t('yes') : t('no')))
+      : (p.error || '—'));
+
+    var iso = st.isolation || {};
+    if (!iso.configured) {
+      $('stIso').textContent = t('direct');
+      $('stIso').className = '';
+      text($('isoSummary'), t('direct'));
+    } else {
+      var prof = iso.profile || {};
+      $('stIso').textContent = iso.identity + (prof.found ? ' · ' + (prof.name || '') + ' · ' + (prof.running ? t('running') : t('stopped')) + ' · bound=' + (iso.bound ? t('yes') : t('no')) : ' · ' + t('missing'));
+      $('stIso').className = prof.found ? (iso.bound ? 'ok' : 'warnTxt') : 'bad';
+      text($('isoSummary'), iso.identity + ' · ' + (prof.found ? (prof.name || '') : t('missing')) + ' · bound=' + (iso.bound ? t('yes') : t('no')) +
+        (iso.boundProxy && iso.boundProxy.name ? ' · #' + iso.boundProxy.id + ' ' + iso.boundProxy.name : ''));
+    }
+    var last = iso.lastAction;
+    text($('isoLast'), last && last.at ? (last.action || '') + ' · ' + (last.ok ? t('pass') : t('fail')) + ' · ' + epochText(last.at) +
+      (last.error ? ' · ' + last.error : '') : '—');
+
+    text($('stHeld'), st.heldStop ? t('yes') : t('no'));
+    $('stAlerts').textContent = alerts.length ? alerts.join(', ') : '—';
+    $('stAlerts').className = alerts.length ? 'warnTxt' : '';
+    text($('stUpdated'), epochText(st.updatedAt));
+    setActionDisabled(!resident);
+    $('foot').textContent = t('footer', { version: (data && data.version) || '—', dir: (data && data.dataDir) || '—' });
+  }
+
+  function setActionDisabled(disabled) {
+    ['btnStart','btnStop','btnRestart','btnBind','btnUnbind'].forEach(function (id) { $(id).disabled = disabled; });
+  }
+
+  var formTouched = false;
+  $('cfgForm').addEventListener('input', function () { formTouched = true; });
+  $('cfgForm').addEventListener('change', function () { formTouched = true; });
+
+  async function refresh(fill) {
+    try {
+      var data = await run('status', {});
+      render(data);
+      if (fill || !formTouched) fillForm(data.config);
+      showError('');
+      return data;
+    } catch (e) {
+      showError(e.message || t('unknownErr'));
+      return null;
+    }
+  }
+
+  async function refreshLogs() {
+    try {
+      var data = await run('logs', { lines: 200, source: $('logSource').value });
+      var lines = (data && data.lines) || [];
+      $('logBox').textContent = lines.length ? lines.join('\n') : '—';
+    } catch (e) {
+      $('logBox').textContent = t('loadFailed') + '：' + (e.message || t('unknownErr'));
+    }
+  }
+
+  async function act(command) {
+    try {
+      await run(command, {});
+      $('saveHint').textContent = t('queued');
+      showError('');
+      setTimeout(function () { refresh(false); refreshLogs(); }, 1200);
+    } catch (e) {
+      showError(t('actionFailed') + '：' + (e.message || t('unknownErr')));
+    }
+  }
+
+  async function runDoctor() {
+    var btn = $('btnDoctor');
+    btn.disabled = true;
+    try {
+      var data = await run('doctor', {});
+      $('doctorCard').hidden = false;
+      var list = $('doctorList');
+      list.textContent = '';
+      (data.checks || []).forEach(function (c) {
+        var dt = document.createElement('dt');
+        dt.textContent = c.name;
+        var dd = document.createElement('dd');
+        dd.textContent = (c.ok ? t('pass') : t('fail')) + ' · ' + (c.detail || '');
+        dd.className = c.ok ? 'ok' : 'bad';
+        list.appendChild(dt);
+        list.appendChild(dd);
+      });
+      var s = data.summary || {};
+      $('doctorSummary').textContent = (s.ok ? t('pass') : t('fail')) + ' · ' + (s.passed != null ? s.passed : '?') + '/' + (s.total != null ? s.total : '?');
+      showError('');
+    } catch (e) {
+      showError(t('actionFailed') + '：' + (e.message || t('unknownErr')));
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function checkIsolation() {
+    try {
+      var data = await run('isolation-status', {});
+      var box = $('isoBox');
+      box.hidden = false;
+      box.textContent = JSON.stringify(data, null, 2);
+      if (data.configured) {
+        var eg = data.egress || {};
+        $('isoSummary').textContent = data.identity +
+          (eg && eg.proxyUrl ? ' · ' + eg.proxyUrl + '（容器内 ' + (eg.containerProxyUrl || '') + '）' : '') +
+          ' · bound=' + (data.bound === true ? t('yes') : data.bound === false ? t('no') : '?');
+      } else {
+        $('isoSummary').textContent = data.detail || t('direct');
+      }
+      showError('');
+    } catch (e) {
+      showError(t('actionFailed') + '：' + (e.message || t('unknownErr')));
+    }
+  }
+
+  function num(id) {
+    var v = parseInt($(id).value, 10);
+    return isNaN(v) ? null : v;
+  }
+
+  $('cfgForm').addEventListener('submit', async function (ev) {
+    ev.preventDefault();
+    var patch = {
+      enabled: $('fEnabled').checked,
+      containerName: $('fContainer').value.trim(),
+      image: $('fImage').value.trim(),
+      volume: $('fVolume').value.trim(),
+      envFile: $('fEnvFile').value.trim(),
+      host: $('fHost').value.trim(),
+      keeperPluginId: $('fKeeperId').value.trim(),
+      keeperLabel: $('fKeeperLabel').value.trim(),
+      isolationPluginId: $('fIsoPlugin').value.trim(),
+      isolationIdentity: $('fIsoIdentity').value.trim(),
+      baseUrl: $('fBaseUrl').value.trim(),
+    };
+    var port = num('fPort'); if (port != null) patch.port = port;
+    var poll = num('fPollSecs'); if (poll != null) patch.pollSecs = poll;
+    try {
+      var data = await run('config-set', patch);
+      formTouched = false;
+      if (data && data.config) fillForm(data.config); else await refresh(true);
+      $('saveHint').textContent = t('saved');
+      showError('');
+      setTimeout(function () { refresh(false); }, 700);
+    } catch (e) {
+      showError(e.message || t('unknownErr'));
+    }
+  });
+
+  $('btnStart').addEventListener('click', function () { act('start'); });
+  $('btnStop').addEventListener('click', function () {
+    if (window.confirm(t('confirmStop'))) act('stop');
+  });
+  $('btnRestart').addEventListener('click', function () { act('restart'); });
+  $('btnDoctor').addEventListener('click', runDoctor);
+  $('btnIso').addEventListener('click', checkIsolation);
+  $('btnBind').addEventListener('click', function () { act('isolation-bind'); });
+  $('btnUnbind').addEventListener('click', function () { act('isolation-unbind'); });
+  $('btnRefresh').addEventListener('click', function () { refresh(true); refreshLogs(); });
+  $('btnLogs').addEventListener('click', refreshLogs);
+  $('logSource').addEventListener('change', refreshLogs);
+
+  refresh(true);
+  refreshLogs();
+  setInterval(function () { refresh(false); }, 5000);
+  setInterval(refreshLogs, 15000);
+})();
+</script>
+</body>
+</html>
