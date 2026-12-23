@@ -14,9 +14,14 @@ path = "src/main.rs"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-ureq = { version = "2.12", features = ["tls"] }
+# 只连本机 Web2API：默认不读代理环境变量（没开 proxy-from-env），代码里也显式关掉。
+ureq = { version = "2.12", default-features = false }
 url = "2"
 libc = "0.2"
+
+[dev-dependencies]
+# 端到端测试自己连无头 Chrome 的调试端口塞 cookie（插件本身只走管道）。
+tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 
 [profile.release]
 strip = true
