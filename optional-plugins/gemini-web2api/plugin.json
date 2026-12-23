@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "id": "gemini-web2api",
+  "name": "Gemini Web2API",
+  "nameEn": "Gemini Web2API",
+  "version": "0.1.0",
+  "description": "托管本机 gemini-web2api 服务（Docker 容器）的启停、健康检查与状态面板；登录 Cookie 由 gemini-session-keeper 插件供给，出口可选用浏览器隔离插件分配的隔离身份。",
+  "descriptionEn": "Supervises the local gemini-web2api Docker service: lifecycle, health checks and a status panel. Login cookies come from the gemini-session-keeper plugin; egress can optionally use an isolated identity from the browser-isolation plugin.",
+  "summary": "监督 Web2API 容器启停与健康，联检 keeper 登录态，可选绑定隔离出口。",
+  "summaryEn": "Supervises the Web2API container, checks keeper login state, optional isolated-egress binding.",
+  "icon": "🔌",
+  "category": "browser",
+  "engine": {
+    "type": "command",
+    "binary": "bin/gemini-web2api-plugin",
+    "binaryPlatformDir": "bin",
+    "resident": true
+  },
+  "commands": [
+    "status",
+    "config-get",
+    "config-set",
+    "start",
+    "stop",
+    "restart",
+    "doctor",
+    "logs",
+    "isolation-status",
+    "isolation-bind",
+    "isolation-unbind"
+  ],
+  "requires": {
+    "multicc": ">=2.12.1",
+    "pluginApi": 2,
+    "platforms": [
+      {
+        "os": "darwin",
+        "arch": [
+          "arm64"
+        ],
+        "minOS": "12.0"
+      }
+    ],
+    "apps": [
+      {
+        "id": "com.docker.docker",
+        "name": "Docker",
+        "macosPaths": [
+          "/Applications/Docker.app"
+        ]
+      }
+    ]
+  },
+  "ui": "ui/index.html"
+}
