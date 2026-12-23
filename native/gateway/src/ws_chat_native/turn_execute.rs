@@ -1618,12 +1618,20 @@ async fn build_failover_runner(
                 }
                 next_options.model = provider.model.clone();
                 let subagent_model = provider.subagent.as_deref().map(|sub| sub.model.clone());
+                // start_proxy 会消耗 provider，超时值要先取出来。
+                let stream_idle_timeout_ms = provider.stream_idle_timeout_ms();
+                let subagent_stream_idle_timeout_ms = provider
+                    .subagent
+                    .as_deref()
+                    .map(|sub| sub.stream_idle_timeout_ms());
                 let (proxy, endpoint, token) = provider.start_proxy(id).await.ok()?;
                 next_options.proxy = Some(codex::Managed {
                     home,
                     endpoint,
                     token,
                     subagent_model,
+                    stream_idle_timeout_ms,
+                    subagent_stream_idle_timeout_ms,
                 });
                 Some(proxy)
             }

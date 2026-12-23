@@ -45,6 +45,10 @@ pub struct Managed {
     pub endpoint: String,
     pub token: String,
     pub subagent_model: Option<String>,
+    /// 主线路流式空闲超时（毫秒），由网关按线路配置算好（缺省 90000）。
+    pub stream_idle_timeout_ms: u64,
+    /// 子代理线路的空闲超时；没有子代理时为 None。
+    pub subagent_stream_idle_timeout_ms: Option<u64>,
 }
 
 pub enum Event {
@@ -207,6 +211,8 @@ impl Launch {
                 &proxy.endpoint,
                 proxy.subagent_model.is_some(),
                 active_provider,
+                proxy.stream_idle_timeout_ms,
+                proxy.subagent_stream_idle_timeout_ms,
             ) {
                 command.arg(flag).arg(setting);
             }
@@ -310,6 +316,18 @@ fn resolve_proxy_model_provider(home: &Path, thread: Option<&str>) -> &'static s
         .unwrap_or("multicc_native")
 }
 
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 90_000;
+
+/// 线路空闲超时钳制：0 回默认 90 秒，其余钳制到 10 秒–600 秒。
+/// 网关按线路配置已算好，这里再兜一层，防别的调用方传怪值。
+fn stream_idle_timeout_value(ms: u64) -> u64 {
+    if ms == 0 {
+        DEFAULT_STREAM_IDLE_TIMEOUT_MS
+    } else {
+        ms.clamp(10_000, 600_000)
+    }
+}
+
 /// Bind `multicc_native` and legacy rollout provider IDs (`custom`,
 /// `multicc_official_relay`, `multicc_relay`, `multicc_sync`) to the same
 /// local provider proxy so existing Codex threads created before `--no-node`
@@ -318,10 +336,16 @@ fn proxy_config_settings(
     endpoint: &str,
     with_subagent: bool,
     active_provider: &str,
+    stream_idle_timeout_ms: u64,
+    subagent_stream_idle_timeout_ms: Option<u64>,
 ) -> Vec<String> {
     let mut settings = Vec::with_capacity(8 + PROXY_PROVIDERS.len() * 8);
     settings.push(format!("model_provider={}", json!(active_provider)));
     let base_url = json!(endpoint);
+    let idle_ms = stream_idle_timeout_value(stream_idle_timeout_ms);
+    let sub_idle_ms = subagent_stream_idle_timeout_ms
+        .map(stream_idle_timeout_value)
+        .unwrap_or(idle_ms);
     for id in PROXY_PROVIDERS {
         settings.push(format!("model_providers.{id}.name=\"MultiCC\""));
         settings.push(format!("model_providers.{id}.base_url={base_url}"));
@@ -332,7 +356,7 @@ fn proxy_config_settings(
         settings.push(format!("model_providers.{id}.requires_openai_auth=false"));
         settings.push(format!("model_providers.{id}.request_max_retries=1"));
         settings.push(format!("model_providers.{id}.stream_max_retries=1"));
-        settings.push(format!("model_providers.{id}.stream_idle_timeout_ms=90000"));
+        settings.push(format!("model_providers.{id}.stream_idle_timeout_ms={idle_ms}"));
     }
     if with_subagent {
         let sub_url = json!(format!("{}/sub", endpoint.trim_end_matches('/')));
@@ -345,7 +369,9 @@ fn proxy_config_settings(
         settings.push("model_providers.cpr_subagent.requires_openai_auth=false".to_owned());
         settings.push("model_providers.cpr_subagent.request_max_retries=1".to_owned());
         settings.push("model_providers.cpr_subagent.stream_max_retries=1".to_owned());
-        settings.push("model_providers.cpr_subagent.stream_idle_timeout_ms=90000".to_owned());
+        settings.push(format!(
+            "model_providers.cpr_subagent.stream_idle_timeout_ms={sub_idle_ms}"
+        ));
     }
     settings.push("cli_auth_credentials_store=\"file\"".to_owned());
     settings
@@ -1262,8 +1288,27 @@ mod tests {
     }
 
     #[test]
+    fn proxy_config_uses_per_provider_stream_idle_timeout() {
+        // Web2API 这类整段生成完才回数据的线路放宽到 240 秒，子代理线路单独 120 秒。
+        let settings =
+            proxy_config_settings("http://127.0.0.1:43210", true, "custom", 240_000, Some(120_000));
+        assert!(settings.contains(&"model_providers.custom.stream_idle_timeout_ms=240000".to_owned()));
+        assert!(settings
+            .contains(&"model_providers.cpr_subagent.stream_idle_timeout_ms=120000".to_owned()));
+        // 0 回默认 90 秒；子代理没给值时跟主线路一致。
+        let fallback = proxy_config_settings("http://127.0.0.1:43210", true, "custom", 0, None);
+        assert!(fallback.contains(&"model_providers.custom.stream_idle_timeout_ms=90000".to_owned()));
+        assert!(fallback
+            .contains(&"model_providers.cpr_subagent.stream_idle_timeout_ms=90000".to_owned()));
+        // 超上限钳制到 600 秒。
+        let clamped = proxy_config_settings("http://127.0.0.1:43210", false, "custom", 9_999_999, None);
+        assert!(clamped.contains(&"model_providers.custom.stream_idle_timeout_ms=600000".to_owned()));
+    }
+
+    #[test]
     fn proxy_config_registers_native_and_legacy_rollout_providers() {
-        let settings = proxy_config_settings("http://127.0.0.1:43210", false, "multicc_native");
+        let settings =
+            proxy_config_settings("http://127.0.0.1:43210", false, "multicc_native", 90_000, None);
         assert!(settings.contains(&"model_provider=\"multicc_native\"".to_owned()));
         for id in [
             "multicc_native",
@@ -1286,7 +1331,8 @@ mod tests {
         }
         assert!(!settings.iter().any(|s| s.contains("cpr_subagent")));
 
-        let sub_settings = proxy_config_settings("http://127.0.0.1:43210", true, "custom");
+        let sub_settings =
+            proxy_config_settings("http://127.0.0.1:43210", true, "custom", 90_000, Some(90_000));
         assert!(sub_settings.contains(&"model_provider=\"custom\"".to_owned()));
         assert!(sub_settings.contains(&"features.multi_agent=true".to_owned()));
         assert!(sub_settings.contains(
