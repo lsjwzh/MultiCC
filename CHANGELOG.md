@@ -2,6 +2,11 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.22 - Per-line stream idle timeout for Codex lanes and Gemini optional plugins (2026-12-23)
+
+- **Configure the Codex stream idle timeout per line**: the gateway now computes a stream idle timeout for each provider line (default 90 seconds) and an optional separate value for the sub-agent line, and passes both to the Codex runner. The runner clamps values to 10-600 seconds (0 falls back to the default) instead of using a hard-coded 90 seconds, so slow lines such as Web2API that return data only after the full generation finishes can be given a longer window.
+- Add the optional `gemini-web2api` and `gemini-session-keeper` plugins (Rust, with local build/install scripts, a status UI and an end-to-end test) for connecting a Gemini web session to Codex lanes.
+
 ## v2.27.21 - Smart-routing escalation floor, AI direct-pick guardrails, and unified line policy (2026-12-22)
 
 - **Enforce a hard escalation floor on upward tier nudges**: when a session applies an upward tier nudge (`smartTierNudge: "up"`), smart routing now requires the selected slot's effective score to be strictly stronger than what the previous turn actually ran (accounting for the recorded reasoning effort or the effort embedded in an `agy` model id), capping at the strongest slot in the pool that can serve the turn (for example excluding a non-vision model on an image turn) instead of landing back on the same or a weaker rung. Both AI direct picks and local utility scoring enforce this floor.
