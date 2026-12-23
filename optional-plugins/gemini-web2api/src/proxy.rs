@@ -293,7 +293,7 @@ fn stream_until_eof_chunked<R: Read, W: Write>(reader: &mut R, writer: &mut W) -
     writer.flush().map_err(|e| format!("刷回客户端失败：{e}"))
 }
 
-fn handle_connection(mut stream: TcpStream, peer: std::net::SocketAddr, shared: Arc<Shared>) {
+fn handle_connection(stream: TcpStream, peer: std::net::SocketAddr, shared: Arc<Shared>) {
     let cfg = shared.config();
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
@@ -515,7 +515,7 @@ fn handle_connection(mut stream: TcpStream, peer: std::net::SocketAddr, shared: 
 /// 监听探针：能不能连上 127.0.0.1:port（300ms 超时）。只建连不发数据，对面 accept 后读到 EOF 即退出。
 pub fn listening(port: u32) -> bool {
     let port = port.min(65535) as u16;
-    match (("127.0.0.1", port).to_socket_addrs()) {
+    match ("127.0.0.1", port).to_socket_addrs() {
         Ok(mut addrs) => match addrs.next() {
             Some(addr) => TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok(),
             None => false,
