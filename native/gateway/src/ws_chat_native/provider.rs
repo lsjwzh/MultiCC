@@ -4713,7 +4713,10 @@ mod tests {
     fn stream_idle_timeout_ms_per_provider_record() {
         // 缺失回默认 90 秒。
         assert_eq!(stream_idle_timeout_ms_of(&json!({"id": "x"})), 90_000);
-        assert_eq!(stream_idle_timeout_ms_of(&json!({"settingsConfig": {}})), 90_000);
+        assert_eq!(
+            stream_idle_timeout_ms_of(&json!({"settingsConfig": {}})),
+            90_000
+        );
         // 对象形态放宽到 240 秒（Web2API 线路）。
         assert_eq!(
             stream_idle_timeout_ms_of(&json!({"settingsConfig": {"streamIdleTimeoutMs": 240000}})),
@@ -4721,7 +4724,9 @@ mod tests {
         );
         // JSON 字符串形态同样认。
         assert_eq!(
-            stream_idle_timeout_ms_of(&json!({"settingsConfig": "{\"streamIdleTimeoutMs\":240000}"})),
+            stream_idle_timeout_ms_of(
+                &json!({"settingsConfig": "{\"streamIdleTimeoutMs\":240000}"})
+            ),
             240_000
         );
         // 钳制到 10 秒–600 秒；0 和负数回默认。
@@ -4730,7 +4735,9 @@ mod tests {
             10_000
         );
         assert_eq!(
-            stream_idle_timeout_ms_of(&json!({"settingsConfig": {"streamIdleTimeoutMs": 99999999}})),
+            stream_idle_timeout_ms_of(
+                &json!({"settingsConfig": {"streamIdleTimeoutMs": 99999999}})
+            ),
             600_000
         );
         assert_eq!(
