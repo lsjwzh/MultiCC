@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "id": "gemini-session-keeper",
+  "name": "Gemini 会话保活",
+  "nameEn": "Gemini Session Keeper",
+  "version": "0.1.0",
+  "description": "以独立 Chrome 资料目录在后台保持 Google/Gemini 登录态，自动轮转设备绑定票据并将最新 Cookie 定时同步到本机 gemini-web2api 服务。",
+  "descriptionEn": "Runs a dedicated Chrome profile in the background to keep Google/Gemini sessions alive, rotate device-bound cookies natively, and sync fresh cookies to a local gemini-web2api server.",
+  "summary": "后台托管独立 Chrome 保持 Gemini 登录态，自动同步新鲜 Cookie 到本机 gemini-web2api。",
+  "summaryEn": "Keeps a dedicated Chrome Gemini session alive in the background and syncs fresh cookies to local gemini-web2api.",
+  "icon": "🔑",
+  "category": "browser",
+  "homepage": "https://github.com/lsjwzh/MultiCC/tree/main/optional-plugins/gemini-session-keeper",
+  "engine": {
+    "type": "command",
+    "binary": "bin/gemini-session-keeper",
+    "binaryPlatformDir": "bin",
+    "resident": true
+  },
+  "commands": [
+    "status",
+    "config-get",
+    "config-set",
+    "sync-now",
+    "open-login",
+    "minimize",
+    "reload",
+    "start",
+    "stop",
+    "logs"
+  ],
+  "requires": {
+    "multicc": ">=2.12.1",
+    "pluginApi": 2,
+    "platforms": [
+      {
+        "os": "darwin",
+        "arch": [
+          "arm64"
+        ],
+        "minOS": "12.0"
+      }
+    ],
+    "apps": [
+      {
+        "id": "com.google.Chrome",
+        "name": "Google Chrome",
+        "nameEn": "Google Chrome",
+        "macosPaths": [
+          "/Applications/Google Chrome.app"
+        ]
+      }
+    ]
+  },
+  "ui": "ui/index.html"
+}
