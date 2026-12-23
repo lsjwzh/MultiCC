@@ -52,6 +52,12 @@ pub(super) struct SubagentTarget {
     pub claude_official_token: Option<String>,
 }
 
+impl SubagentTarget {
+    pub(super) fn stream_idle_timeout_ms(&self) -> u64 {
+        stream_idle_timeout_ms_of(&self.provider)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct SmartRouteMeta {
     pub tier: Option<String>,
@@ -96,6 +102,12 @@ pub(super) enum CliRelay {
 }
 
 impl Provider {
+    /// 这条线路的流式空闲超时（毫秒）：`settingsConfig.streamIdleTimeoutMs`，
+    /// 给那种整段生成完才回数据的上游（本机 Web2API 转发 Gemini）放宽用。
+    pub(super) fn stream_idle_timeout_ms(&self) -> u64 {
+        stream_idle_timeout_ms_of(&self.provider)
+    }
+
     /// Only for a one-way in-memory spawn-contract digest. This includes the
     /// credentials so credential rotation forces a resident process recycle.
     pub(super) fn resident_contract(&self) -> Value {
@@ -2288,6 +2300,28 @@ fn catalog(root: &Path) -> Result<Vec<Value>, String> {
 
 fn is_official_claude_record(provider: &Value) -> bool {
     provider["builtinOfficial"] == true || provider_catalog::is_official(provider).unwrap_or(false)
+}
+
+pub(super) const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 90_000;
+const MIN_STREAM_IDLE_TIMEOUT_MS: u64 = 10_000;
+const MAX_STREAM_IDLE_TIMEOUT_MS: u64 = 600_000;
+
+/// 线路记录里的 `settingsConfig.streamIdleTimeoutMs`（对象或 JSON 字符串两种形态都认）。
+/// 缺失或非法值回默认 90 秒；给值则钳制到 10 秒–600 秒（外层还有 cli-runner 的帧死线兜底）。
+pub(super) fn stream_idle_timeout_ms_of(record: &Value) -> u64 {
+    let config = match record.get("settingsConfig") {
+        Some(Value::String(raw)) => serde_json::from_str::<Value>(raw).unwrap_or(Value::Null),
+        Some(v) => v.clone(),
+        None => return DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+    };
+    let raw = config.get("streamIdleTimeoutMs");
+    let ms = raw
+        .and_then(Value::as_u64)
+        .or_else(|| raw.and_then(Value::as_f64).map(|f| f as u64));
+    match ms {
+        Some(v) if v > 0 => v.clamp(MIN_STREAM_IDLE_TIMEOUT_MS, MAX_STREAM_IDLE_TIMEOUT_MS),
+        _ => DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+    }
 }
 
 fn official_account_id_from_record(kind: &str, provider: &Value, id: &str) -> Option<String> {
@@ -4506,6 +4540,7 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
         let source = ProviderBody {
             exchange,
             stopped,
+            idle_timeout: Duration::from_millis(current_provider.stream_idle_timeout_ms()),
             decoder: Utf8Decoder::default(),
             redactor: StreamRedactor::new(current_provider.secrets()),
             prefetched,
@@ -4524,6 +4559,7 @@ async fn forward(State(state): State<Arc<ProxyState>>, req: Request) -> Response
 struct ProviderBody {
     exchange: Exchange,
     stopped: watch::Receiver<bool>,
+    idle_timeout: Duration,
     decoder: Utf8Decoder,
     redactor: StreamRedactor,
     prefetched: Option<Vec<u8>>,
@@ -4546,7 +4582,7 @@ impl ProviderBody {
             }
             let chunk = match tokio::select! {
                 _ = self.stopped.changed() => return None,
-                result = tokio::time::timeout(Duration::from_secs(90), self.exchange.read()) => result
+                result = tokio::time::timeout(self.idle_timeout, self.exchange.read()) => result
                     .unwrap_or_else(|_| Err("UPSTREAM_IDLE_TIMEOUT".into())),
             } {
                 Ok(chunk) => chunk,
@@ -4672,6 +4708,40 @@ fn upstream_error(message: String) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_idle_timeout_ms_per_provider_record() {
+        // 缺失回默认 90 秒。
+        assert_eq!(stream_idle_timeout_ms_of(&json!({"id": "x"})), 90_000);
+        assert_eq!(stream_idle_timeout_ms_of(&json!({"settingsConfig": {}})), 90_000);
+        // 对象形态放宽到 240 秒（Web2API 线路）。
+        assert_eq!(
+            stream_idle_timeout_ms_of(&json!({"settingsConfig": {"streamIdleTimeoutMs": 240000}})),
+            240_000
+        );
+        // JSON 字符串形态同样认。
+        assert_eq!(
+            stream_idle_timeout_ms_of(&json!({"settingsConfig": "{\"streamIdleTimeoutMs\":240000}"})),
+            240_000
+        );
+        // 钳制到 10 秒–600 秒；0 和负数回默认。
+        assert_eq!(
+            stream_idle_timeout_ms_of(&json!({"settingsConfig": {"streamIdleTimeoutMs": 1000}})),
+            10_000
+        );
+        assert_eq!(
+            stream_idle_timeout_ms_of(&json!({"settingsConfig": {"streamIdleTimeoutMs": 99999999}})),
+            600_000
+        );
+        assert_eq!(
+            stream_idle_timeout_ms_of(&json!({"settingsConfig": {"streamIdleTimeoutMs": 0}})),
+            90_000
+        );
+        assert_eq!(
+            stream_idle_timeout_ms_of(&json!({"settingsConfig": {"streamIdleTimeoutMs": -5}})),
+            90_000
+        );
+    }
 
     #[test]
     fn native_line_target_carries_the_auto_candidate_model() {
