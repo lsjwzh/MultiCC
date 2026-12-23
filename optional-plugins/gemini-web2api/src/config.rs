@@ -43,6 +43,14 @@ pub struct Config {
     /// 留空 = 用环境变量 MULTICC_BASE_URL，再缺省 http://127.0.0.1:3000。
     #[serde(default)]
     pub base_url: String,
+    /// 插件内置转发：开启后本进程在 forward_port 上监听（仅 127.0.0.1），把请求转发到 Web2API。
+    #[serde(default)]
+    pub forward_enabled: bool,
+    #[serde(default = "default_forward_port")]
+    pub forward_port: u32,
+    /// 注册到 MultiCC 网关的服务路由名（/services/<forward_route>/）。
+    #[serde(default = "default_forward_route")]
+    pub forward_route: String,
 }
 
 fn default_true() -> bool {
@@ -74,6 +82,12 @@ fn default_keeper_label() -> String {
 }
 fn default_isolation_id() -> String {
     "chrome-proxy-launcher".to_string()
+}
+fn default_forward_port() -> u32 {
+    18083
+}
+fn default_forward_route() -> String {
+    "gemini-web2api".to_string()
 }
 
 pub fn home_dir() -> PathBuf {
@@ -124,6 +138,9 @@ impl Config {
             isolation_plugin_id: default_isolation_id(),
             isolation_identity: String::new(),
             base_url: String::new(),
+            forward_enabled: false,
+            forward_port: default_forward_port(),
+            forward_route: default_forward_route(),
         }
     }
 
@@ -147,6 +164,21 @@ impl Config {
     /// 本插件创建/绑定的代理池条目名（与管理面板里手建的代理区分开）。
     pub fn isolation_proxy_name(&self) -> String {
         format!("multicc-isolation-{}", self.isolation_identity.trim())
+    }
+
+    /// 插件转发监听地址（仅本机）：客户端直连这个端口即走插件转发。
+    pub fn forward_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.forward_port)
+    }
+
+    /// 注册到网关的服务路由目标（同转发监听地址）。
+    pub fn route_target(&self) -> String {
+        self.forward_url()
+    }
+
+    /// 经网关访问 Web2API 转发的地址：<网关>/services/<路由名>/。
+    pub fn route_url(&self) -> String {
+        format!("{}/services/{}/", self.effective_base_url(), self.forward_route)
     }
 
     pub fn load(data_dir: &Path) -> Self {
@@ -211,6 +243,19 @@ impl Config {
         self.isolation_plugin_id = self.isolation_plugin_id.trim().to_string();
         self.isolation_identity = self.isolation_identity.trim().to_string();
         self.base_url = self.base_url.trim().trim_end_matches('/').to_string();
+        if self.forward_port == 0 {
+            self.forward_port = default_forward_port();
+        }
+        self.forward_port = self.forward_port.min(65535);
+        if self.forward_port == self.port {
+            self.forward_port = if self.port == 18083 { 18084 } else { 18083 };
+        }
+        let route = self.forward_route.trim().to_string();
+        let route_ok = !route.is_empty()
+            && route.len() <= 48
+            && !route.starts_with('-')
+            && route.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        self.forward_route = if route_ok { route } else { default_forward_route() };
     }
 
     pub fn apply_patch(&mut self, patch: &Value) -> Result<(), String> {
@@ -259,6 +304,18 @@ impl Config {
         if let Some(v) = obj.get("baseUrl").and_then(Value::as_str) {
             self.base_url = v.trim().to_string();
         }
+        if let Some(v) = obj.get("forwardEnabled").and_then(Value::as_bool) {
+            self.forward_enabled = v;
+        }
+        if let Some(v) = obj.get("forwardPort").and_then(Value::as_u64) {
+            if v == 0 || v > 65535 {
+                return Err("forwardPort 必须是 1 到 65535".to_string());
+            }
+            self.forward_port = v as u32;
+        }
+        if let Some(v) = obj.get("forwardRoute").and_then(Value::as_str) {
+            self.forward_route = v.trim().to_string();
+        }
         self.sanitize();
         Ok(())
     }
@@ -283,6 +340,11 @@ impl Config {
             "isolationProxyName": if self.isolation_identity.is_empty() { Value::Null } else { json!(self.isolation_proxy_name()) },
             "baseUrl": self.base_url,
             "effectiveBaseUrl": self.effective_base_url(),
+            "forwardEnabled": self.forward_enabled,
+            "forwardPort": self.forward_port,
+            "forwardRoute": self.forward_route,
+            "forwardUrl": self.forward_url(),
+            "routeUrl": self.route_url(),
         })
     }
 }
@@ -326,6 +388,16 @@ mod tests {
         cfg.apply_patch(&json!({ "port": 18083, "isolationIdentity": "gapaw", "enabled": false }))
             .unwrap();
         assert_eq!(cfg.port, 18083);
+        // 转发端口与 Web2API 端口撞在一起时 sanitize 会挪开。
+        assert_ne!(cfg.forward_port, cfg.port);
+        cfg.apply_patch(&json!({ "forwardEnabled": true, "forwardPort": 18090, "forwardRoute": "GeminiBad" }))
+            .unwrap();
+        assert!(cfg.forward_enabled);
+        assert_eq!(cfg.forward_port, 18090);
+        assert_eq!(cfg.forward_route, "gemini-web2api");
+        assert_eq!(cfg.forward_url(), "http://127.0.0.1:18090");
+        assert!(cfg.route_url().ends_with("/services/gemini-web2api/"));
+        assert_eq!(cfg.apply_patch(&json!({ "forwardPort": 70000 })).unwrap_err(), "forwardPort 必须是 1 到 65535");
         assert_eq!(cfg.isolation_proxy_name(), "multicc-isolation-gapaw");
         assert_eq!(cfg.apply_patch(&json!({ "port": 70000 })).unwrap_err(), "port 必须是 1 到 65535");
         let shown = cfg.redacted_json();

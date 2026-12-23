@@ -117,6 +117,10 @@ pub fn run(data_dir: &Path) -> i32 {
     let sup_shared = shared.clone();
     let supervisor_thread = std::thread::spawn(move || supervisor::run(sup_shared, rx));
 
+    // 转发线程：按当前配置维持 127.0.0.1:<forwardPort> 监听，把请求转发到 Web2API。
+    let proxy_shared = shared.clone();
+    std::thread::spawn(move || crate::proxy::run(proxy_shared));
+
     // 信号看门狗：收到 SIGTERM/SIGINT 就让监督循环收尾。
     let watch_shared = shared.clone();
     std::thread::spawn(move || loop {
