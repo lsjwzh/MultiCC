@@ -14,6 +14,8 @@ pub struct ChromeSession {
     child: Child,
     write: UnixStream,
     read: BufReader<UnixStream>,
+    /// 还没收齐 `\0` 结尾的半条消息。
+    pending: Vec<u8>,
     next_id: u64,
     closed: bool,
     stderr_tail: Arc<Mutex<Vec<String>>>,
@@ -143,6 +145,7 @@ impl ChromeSession {
             child,
             write: parent_write,
             read: BufReader::new(parent_read),
+            pending: Vec::new(),
             next_id: 1,
             closed: false,
             stderr_tail,
@@ -245,25 +248,27 @@ impl ChromeSession {
         }
 
         let deadline = Instant::now() + timeout;
-        let mut buf = Vec::new();
         loop {
             if Instant::now() >= deadline {
                 return Err(format!("{method}: {}ms 内没有响应", timeout.as_millis()));
             }
-            buf.clear();
-            match self.read.read_until(0, &mut buf) {
+            // 读超时（250ms）可能落在一条消息中间：读到的半截留在 pending 里，下次接着拼，
+            // 不能丢，否则后面的消息全错位。
+            match self.read.read_until(0, &mut self.pending) {
                 Ok(0) => {
                     self.closed = true;
                     return Err("Chrome 调试管道已关闭".to_string());
                 }
                 Ok(_) => {
-                    if buf.last() == Some(&0) {
-                        buf.pop();
-                    }
-                    if buf.is_empty() {
+                    if self.pending.last() != Some(&0) {
                         continue;
                     }
-                    let Ok(msg) = serde_json::from_slice::<Value>(&buf) else {
+                    let mut frame = std::mem::take(&mut self.pending);
+                    frame.pop();
+                    if frame.is_empty() {
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_slice::<Value>(&frame) else {
                         continue;
                     };
                     if msg.get("id").and_then(Value::as_u64) == Some(id) {
