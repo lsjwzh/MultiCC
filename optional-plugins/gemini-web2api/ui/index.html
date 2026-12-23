@@ -66,9 +66,9 @@
 <body>
 <header>
   <h1 data-zh="Gemini Web2API" data-en="Gemini Web2API">Gemini Web2API</h1>
-  <div class="sub" data-zh="监督本机 gemini-web2api 容器：启停、探活与状态汇总。登录 Cookie 由「Gemini 会话保活」插件供给；出口可选用浏览器隔离身份。本插件不保存任何 token 或 Cookie 值。"
-       data-en="Supervises the local gemini-web2api container: lifecycle, health checks and status. Login cookies come from the Gemini Session Keeper plugin; egress can optionally use a browser-isolation identity. This plugin stores no tokens or cookie values.">
-    监督本机 gemini-web2api 容器：启停、探活与状态汇总。登录 Cookie 由「Gemini 会话保活」插件供给；出口可选用浏览器隔离身份。本插件不保存任何 token 或 Cookie 值。
+  <div class="sub" data-zh="监督本机 gemini-web2api 容器并转发请求：启停、探活与状态汇总。登录 Cookie 由「Gemini 会话保活」插件供给；出口可选用浏览器隔离身份。本插件不保存任何 token 或 Cookie 值。"
+       data-en="Supervises the local gemini-web2api container and forwards requests: lifecycle, health checks and status. Login cookies come from the Gemini Session Keeper plugin; egress can optionally use a browser-isolation identity. This plugin stores no tokens or cookie values.">
+    监督本机 gemini-web2api 容器并转发请求：启停、探活与状态汇总。登录 Cookie 由「Gemini 会话保活」插件供给；出口可选用浏览器隔离身份。本插件不保存任何 token 或 Cookie 值。
   </div>
 </header>
 
@@ -85,6 +85,7 @@
     <dt data-zh="Keeper 插件" data-en="Keeper plugin">Keeper 插件</dt><dd id="stKeeper">—</dd>
     <dt data-zh="插件依赖" data-en="Plugin dependencies">插件依赖</dt><dd id="stPresent">—</dd>
     <dt data-zh="隔离出口" data-en="Isolated egress">隔离出口</dt><dd id="stIso">—</dd>
+    <dt data-zh="插件转发" data-en="Plugin forwarding">插件转发</dt><dd id="stForward">—</dd>
     <dt data-zh="保持停机" data-en="Held stopped">保持停机</dt><dd id="stHeld">—</dd>
     <dt data-zh="当前告警" data-en="Active alerts">当前告警</dt><dd id="stAlerts">—</dd>
     <dt data-zh="更新时间" data-en="Updated">更新时间</dt><dd id="stUpdated">—</dd>
@@ -95,10 +96,16 @@
     <button type="button" id="btnRestart" data-zh="重启服务" data-en="Restart">重启服务</button>
     <button type="button" id="btnDoctor" data-zh="运行体检" data-en="Run doctor">运行体检</button>
     <button type="button" id="btnRefresh" data-zh="刷新状态" data-en="Refresh">刷新状态</button>
+    <button type="button" id="btnForwardOn" class="primary" data-zh="启用转发" data-en="Enable forwarding">启用转发</button>
+    <button type="button" id="btnForwardOff" data-zh="停用转发" data-en="Disable forwarding">停用转发</button>
   </div>
   <p class="hint" data-zh="「停止服务」后监督循环不会自动拉起容器，直到点「启动服务」。插件被停用或 MultiCC 重启不影响已在跑的容器。"
      data-en="After Stop, the supervisor will not relaunch the container until you click Start. Disabling this plugin or restarting MultiCC does not stop a running container.">
     「停止服务」后监督循环不会自动拉起容器，直到点「启动服务」。插件被停用或 MultiCC 重启不影响已在跑的容器。
+  </p>
+  <p class="hint" data-zh="启用转发后客户端走本插件：直连 127.0.0.1 转发端口，或经 MultiCC 的 /services/gemini-web2api/ 路由进来，不再直连 8083。keeper 的 Cookie 同步与插件探活仍直连 8083。"
+     data-en="With forwarding on, clients go through this plugin: directly to the 127.0.0.1 forward port, or via the MultiCC /services/gemini-web2api/ route. Cookie sync and health checks still talk to 8083 directly.">
+    启用转发后客户端走本插件：直连 127.0.0.1 转发端口，或经 MultiCC 的 /services/gemini-web2api/ 路由进来，不再直连 8083。keeper 的 Cookie 同步与插件探活仍直连 8083。
   </p>
 </div>
 
@@ -165,15 +172,20 @@
     <label for="fBaseUrl">MultiCC 网关地址</label>
     <div><input type="text" id="fBaseUrl" spellcheck="false">
       <p class="hint" data-zh="留空则自动用插件环境里的 MULTICC_BASE_URL，再缺省本机 3000 端口。peer 检查走这个地址。" data-en="Leave empty to use MULTICC_BASE_URL from the plugin env, defaulting to local port 3000. Peer checks go through it.">留空则自动用插件环境里的 MULTICC_BASE_URL，再缺省本机 3000 端口。peer 检查走这个地址。</p></div>
+
+    <label for="fForwardRoute">转发路由名</label>
+    <input type="text" id="fForwardRoute" spellcheck="false">
   </div>
 
   <div class="nums" style="margin-top:12px">
     <div><label for="fPort" data-zh="监听端口" data-en="Port">监听端口</label><input type="number" id="fPort" min="1" max="65535" step="1"></div>
     <div><label for="fPollSecs" data-zh="巡检间隔（秒）" data-en="Poll interval (s)">巡检间隔（秒）</label><input type="number" id="fPollSecs" min="5" max="3600" step="1"></div>
+    <div><label for="fForwardPort" data-zh="转发端口" data-en="Forward port">转发端口</label><input type="number" id="fForwardPort" min="1" max="65535" step="1"></div>
   </div>
 
   <div class="checks" style="margin-top:12px">
     <label><input type="checkbox" id="fEnabled"> <span data-zh="自动托管（没在跑就拉起）" data-en="Auto-supervise (start when down)">自动托管（没在跑就拉起）</span></label>
+    <label><input type="checkbox" id="fForwardEnabled"> <span data-zh="插件转发（客户端经本插件访问 Web2API）" data-en="Plugin forwarding (clients reach Web2API via this plugin)">插件转发（客户端经本插件访问 Web2API）</span></label>
   </div>
   <p class="hint" data-zh="改容器名、镜像、数据卷、监听地址/端口后，需要点「重启服务」（或先停再启动）才生效；已有同名容器在跑时插件直接认领，不会重建。"
      data-en="After changing container name, image, volume or listen address/port, click Restart (or Stop then Start) to apply; a running container with the same name is adopted as-is, never recreated.">
@@ -244,6 +256,8 @@
     envPresent: { zh: '.env 存在，token 在里面（本插件不保存也不回显，每次调用现读）。', en: 'The .env file exists; tokens live there (this plugin never stores or shows them, it reads them per call).' },
     envMissing: { zh: '.env 不存在：探活与账号检查会失败，请确认路径。', en: 'The .env file is missing: health/account checks will fail, please verify the path.' },
     direct: { zh: '直连（未配置隔离身份）', en: 'Direct (no isolation identity)' },
+    forwardOff: { zh: '未启用（直连 8083）', en: 'Disabled (direct 8083)' },
+    forwardBad: { zh: '异常', en: 'Problem' },
     footer: { zh: '插件版本 {version} · 数据目录 {dir}', en: 'Plugin {version} · Data dir {dir}' },
   };
   function t(key, vars) {
@@ -304,6 +318,9 @@
     $('fIsoPlugin').value = cfg.isolationPluginId || '';
     $('fIsoIdentity').value = cfg.isolationIdentity || '';
     $('fBaseUrl').value = cfg.baseUrl || '';
+    $('fForwardEnabled').checked = cfg.forwardEnabled === true;
+    $('fForwardPort').value = cfg.forwardPort != null ? cfg.forwardPort : '';
+    $('fForwardRoute').value = cfg.forwardRoute || '';
   }
 
   function render(data) {
@@ -313,7 +330,7 @@
     $('stResident').textContent = resident ? t('running') : t('notResident');
     $('stResident').className = resident ? 'ok' : 'warnTxt';
     if (!st || !Object.keys(st).length) {
-      ['stContainer','stHealth','stAccount','stRuntime','stKeeper','stPresent','stIso','stHeld','stUpdated'].forEach(function (id) { text($(id), '—'); });
+      ['stContainer','stHealth','stAccount','stRuntime','stKeeper','stPresent','stIso','stForward','stHeld','stUpdated'].forEach(function (id) { text($(id), '—'); });
       $('stAlerts').textContent = alerts.length ? alerts.join(', ') : '—';
       setActionDisabled(true);
       $('foot').textContent = t('footer', { version: (data && data.version) || '—', dir: (data && data.dataDir) || '—' });
@@ -383,6 +400,21 @@
     text($('isoLast'), last && last.at ? (last.action || '') + ' · ' + (last.ok ? t('pass') : t('fail')) + ' · ' + epochText(last.at) +
       (last.error ? ' · ' + last.error : '') : '—');
 
+    var fw = st.forward || {};
+    var cfgF = data.config || {};
+    if (!fw.enabled && !cfgF.forwardEnabled) {
+      $('stForward').textContent = t('forwardOff');
+      $('stForward').className = '';
+    } else {
+      var e2e = fw.endToEnd || {};
+      var froute = fw.route || {};
+      $('stForward').textContent = (fw.listening ? t('running') : t('forwardBad')) +
+        ' · ' + (fw.directUrl || ('http://127.0.0.1:' + (cfgF.forwardPort || ''))) +
+        ' · models=' + (e2e.ok ? (e2e.count != null ? e2e.count : '?') : (e2e.error || '?')) +
+        ' · route=' + (froute.matches ? (froute.name || '') : (froute.error || t('missing')));
+      $('stForward').className = (fw.listening && e2e.ok && froute.matches) ? 'ok' : 'warnTxt';
+    }
+
     text($('stHeld'), st.heldStop ? t('yes') : t('no'));
     $('stAlerts').textContent = alerts.length ? alerts.join(', ') : '—';
     $('stAlerts').className = alerts.length ? 'warnTxt' : '';
@@ -392,7 +424,7 @@
   }
 
   function setActionDisabled(disabled) {
-    ['btnStart','btnStop','btnRestart','btnBind','btnUnbind'].forEach(function (id) { $(id).disabled = disabled; });
+    ['btnStart','btnStop','btnRestart','btnBind','btnUnbind','btnForwardOn','btnForwardOff'].forEach(function (id) { $(id).disabled = disabled; });
   }
 
   var formTouched = false;
@@ -499,8 +531,11 @@
       isolationPluginId: $('fIsoPlugin').value.trim(),
       isolationIdentity: $('fIsoIdentity').value.trim(),
       baseUrl: $('fBaseUrl').value.trim(),
+      forwardEnabled: $('fForwardEnabled').checked,
+      forwardRoute: $('fForwardRoute').value.trim(),
     };
     var port = num('fPort'); if (port != null) patch.port = port;
+    var fport = num('fForwardPort'); if (fport != null) patch.forwardPort = fport;
     var poll = num('fPollSecs'); if (poll != null) patch.pollSecs = poll;
     try {
       var data = await run('config-set', patch);
@@ -524,6 +559,8 @@
   $('btnBind').addEventListener('click', function () { act('isolation-bind'); });
   $('btnUnbind').addEventListener('click', function () { act('isolation-unbind'); });
   $('btnRefresh').addEventListener('click', function () { refresh(true); refreshLogs(); });
+  $('btnForwardOn').addEventListener('click', function () { act('forward-enable'); });
+  $('btnForwardOff').addEventListener('click', function () { act('forward-disable'); });
   $('btnLogs').addEventListener('click', refreshLogs);
   $('logSource').addEventListener('change', refreshLogs);
 

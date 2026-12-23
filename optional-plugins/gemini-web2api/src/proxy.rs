@@ -1,0 +1,640 @@
+//! 插件内置 HTTP 转发：监听本机端口，把请求逐条转发到 Web2API 上游（127.0.0.1:8083）。
+//!
+//! 客户端改走这里（直连本机端口，或经网关服务路由 /services/gemini-web2api/ 进来）之后，
+//! 请求路径是 客户端 → 本插件转发 → Web2API 容器。本插件不做鉴权改写：Authorization 等
+//! 端到端头原样透传，Web2API 自己的 API_KEY / ADMIN_TOKEN 鉴权照常工作；只替换逐跳头
+//! （Host / Content-Length / Connection 等），并加 X-Forwarded-For 与转发标识。
+//!
+//! 实现约束（只用 std）：
+//! - 请求体：支持 Content-Length 与 chunked 解码（上限 32 MiB），转发时重写 Content-Length；
+//! - 响应体：一律流式透传，支持 SSE。chunked 上游逐块解码再逐块编码下发并及时 flush；
+//!   定长上游按长度拷贝；无长度上游读到 EOF 为止；不做整包缓冲，避免流式对话被憋住。
+//! - 每条连接只服务一个请求（Connection: close），简单可靠；上游同样发 Connection: close。
+//! - 监听只绑 127.0.0.1，不对局域网开放；上游不可用时返回 502 JSON。
+//! - `GET /__multicc_plugin_health` 是转发器自检路径，不访问上游。
+
+use crate::log;
+use crate::supervisor::Shared;
+use serde_json::json;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub const HEALTH_PATH: &str = "/__multicc_plugin_health";
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_REQUEST_BODY: usize = 32 * 1024 * 1024;
+const MAX_CHUNK: usize = 16 * 1024 * 1024;
+const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(600);
+
+fn is_hop_by_hop(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "connection"
+            | "proxy-connection"
+            | "keep-alive"
+            | "te"
+            | "trailer"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+            | "proxy-authorization"
+            | "proxy-authenticate"
+    )
+}
+
+/// 归一化请求目标：origin-form 原样；absolute-form（http://host/path）只取 path 部分；
+/// OPTIONS * 归一到 /；缺前导斜杠补上。
+fn normalize_target(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() || raw == "*" {
+        return "/".to_string();
+    }
+    if let Some(rest) = raw.strip_prefix("http://").or_else(|| raw.strip_prefix("https://")) {
+        return match rest.find('/') {
+            Some(idx) => rest[idx..].to_string(),
+            None => "/".to_string(),
+        };
+    }
+    if raw.starts_with('/') {
+        raw.to_string()
+    } else {
+        format!("/{raw}")
+    }
+}
+
+fn parse_chunk_size(line: &str) -> Result<usize, String> {
+    let token = line.trim().split(';').next().unwrap_or("").trim();
+    if token.is_empty() {
+        return Err("chunk 尺寸行为空".to_string());
+    }
+    let value = usize::from_str_radix(token, 16).map_err(|_| format!("chunk 尺寸不是十六进制：{token}"))?;
+    if value > MAX_CHUNK {
+        return Err(format!("单个 chunk 过大（{value} 字节）"));
+    }
+    Ok(value)
+}
+
+/// 读走 chunk 数据后的行尾（CRLF 或单个 LF）。
+fn consume_chunk_line_end<R: BufRead>(reader: &mut R) -> Result<(), String> {
+    let mut one = [0u8; 1];
+    reader.read_exact(&mut one).map_err(|e| format!("读 chunk 行尾失败：{e}"))?;
+    if one[0] == b'\n' {
+        return Ok(());
+    }
+    if one[0] == b'\r' {
+        let mut two = [0u8; 1];
+        reader.read_exact(&mut two).map_err(|e| format!("读 chunk 行尾失败：{e}"))?;
+        if two[0] == b'\n' {
+            return Ok(());
+        }
+    }
+    Err("chunk 数据后没有合法行尾".to_string())
+}
+
+/// 把 chunked 请求体（或测试输入）完整读成字节（带上限），读到终止 chunk 与尾部头结束为止。
+fn read_chunked_body<R: BufRead>(reader: &mut R, cap: usize) -> Result<Vec<u8>, String> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|e| format!("读 chunk 尺寸失败：{e}"))?;
+        if n == 0 {
+            return Err("chunked 提前结束（EOF）".to_string());
+        }
+        let size = parse_chunk_size(&line)?;
+        if size == 0 {
+            // 尾部头：读到空行或 EOF。
+            loop {
+                line.clear();
+                let m = reader.read_line(&mut line).map_err(|e| format!("读 chunk 尾部失败：{e}"))?;
+                if m == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        if out.len() + size > cap {
+            return Err("请求体超过转发上限（32 MiB）".to_string());
+        }
+        let start = out.len();
+        out.resize(start + size, 0);
+        reader.read_exact(&mut out[start..]).map_err(|e| format!("读 chunk 数据失败：{e}"))?;
+        consume_chunk_line_end(reader)?;
+    }
+}
+
+/// 流式转发 chunked 上游响应：逐块解码、逐块编码下发、及时 flush（SSE 不被缓冲）。
+fn stream_chunked_response<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<u64, String> {
+    let mut total: u64 = 0;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|e| format!("读上游 chunk 尺寸失败：{e}"))?;
+        if n == 0 {
+            return Err("上游 chunked 响应提前结束（EOF）".to_string());
+        }
+        let size = parse_chunk_size(&line)?;
+        if size == 0 {
+            loop {
+                line.clear();
+                let m = reader.read_line(&mut line).map_err(|e| format!("读上游尾部失败：{e}"))?;
+                if m == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            return Ok(total);
+        }
+        let mut buf = vec![0u8; size];
+        reader.read_exact(&mut buf).map_err(|e| format!("读上游 chunk 失败：{e}"))?;
+        consume_chunk_line_end(reader)?;
+        writer
+            .write_all(format!("{size:x}\r\n").as_bytes())
+            .map_err(|e| format!("写回客户端失败：{e}"))?;
+        writer.write_all(&buf).map_err(|e| format!("写回客户端失败：{e}"))?;
+        writer.write_all(b"\r\n").map_err(|e| format!("写回客户端失败：{e}"))?;
+        writer.flush().map_err(|e| format!("刷回客户端失败：{e}"))?;
+        total += size as u64;
+    }
+}
+
+/// 读 HTTP 头块（首行 + 头行），skip_leading_empty 时跳过请求行前的空行。
+/// 返回原始行（不含行尾）；对面直接 EOF 且没有任何行时返回空 vec。
+fn read_head_lines<R: BufRead>(reader: &mut R, skip_leading_empty: bool) -> Result<Vec<String>, String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut total: usize = 0;
+    let mut raw = String::new();
+    loop {
+        raw.clear();
+        let n = reader.read_line(&mut raw).map_err(|e| format!("读 HTTP 头失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        if total > MAX_HEADER_BYTES {
+            return Err("HTTP 头超过 64 KiB 上限".to_string());
+        }
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            if lines.is_empty() && skip_leading_empty {
+                continue;
+            }
+            break;
+        }
+        lines.push(trimmed.to_string());
+    }
+    Ok(lines)
+}
+
+/// 解析头行（续行并入上一头），返回 (原名, 值) 列表。
+fn parse_header_lines(lines: &[String]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        if (line.starts_with(' ') || line.starts_with('\t')) && !out.is_empty() {
+            let extra = line.trim().to_string();
+            if !extra.is_empty() {
+                let last = out.last_mut().unwrap();
+                if !last.1.is_empty() {
+                    last.1.push(' ');
+                }
+                last.1.push_str(&extra);
+            }
+            continue;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim().to_string();
+            if !name.is_empty() && !name.contains(char::is_whitespace) {
+                out.push((name, value.trim().to_string()));
+            }
+        }
+    }
+    out
+}
+
+fn header_value<'a>(headers: &'a [(String, String)], lower_name: &str) -> Option<&'a str> {
+    headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(lower_name)).map(|(_, v)| v.as_str())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    PreserveLength,
+    Chunked,
+    NoBody,
+}
+
+fn send_response_head<W: Write>(
+    writer: &mut W,
+    status_line: &str,
+    headers: &[(String, String)],
+    framing: Framing,
+) -> Result<(), String> {
+    let mut head = String::new();
+    head.push_str(status_line);
+    head.push_str("\r\n");
+    for (name, value) in headers {
+        let lower = name.to_ascii_lowercase();
+        if is_hop_by_hop(&lower) {
+            continue;
+        }
+        if framing == Framing::Chunked && lower == "content-length" {
+            continue;
+        }
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if framing == Framing::Chunked {
+        head.push_str("Transfer-Encoding: chunked\r\n");
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    writer.write_all(head.as_bytes()).map_err(|e| format!("写响应头失败：{e}"))?;
+    writer.flush().map_err(|e| format!("刷响应头失败：{e}"))?;
+    Ok(())
+}
+
+fn send_simple_json<W: Write>(writer: &mut W, status: u16, reason: &str, payload: &serde_json::Value) {
+    let body = payload.to_string();
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = writer.write_all(head.as_bytes());
+    let _ = writer.write_all(body.as_bytes());
+    let _ = writer.flush();
+}
+
+fn copy_exact_n<R: Read, W: Write>(reader: &mut R, writer: &mut W, mut remaining: usize) -> Result<(), String> {
+    let mut buf = [0u8; 8192];
+    while remaining > 0 {
+        let want = remaining.min(buf.len());
+        let n = reader.read(&mut buf[..want]).map_err(|e| format!("读上游响应失败：{e}"))?;
+        if n == 0 {
+            return Err("上游响应提前结束（EOF）".to_string());
+        }
+        writer.write_all(&buf[..n]).map_err(|e| format!("写回客户端失败：{e}"))?;
+        writer.flush().map_err(|e| format!("刷回客户端失败：{e}"))?;
+        remaining -= n;
+    }
+    Ok(())
+}
+
+fn stream_until_eof_chunked<R: Read, W: Write>(reader: &mut R, writer: &mut W) -> Result<(), String> {
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| format!("读上游响应失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(format!("{n:x}\r\n").as_bytes()).map_err(|e| format!("写回客户端失败：{e}"))?;
+        writer.write_all(&buf[..n]).map_err(|e| format!("写回客户端失败：{e}"))?;
+        writer.write_all(b"\r\n").map_err(|e| format!("写回客户端失败：{e}"))?;
+        writer.flush().map_err(|e| format!("刷回客户端失败：{e}"))?;
+    }
+    writer.write_all(b"0\r\n\r\n").map_err(|e| format!("写回客户端失败：{e}"))?;
+    writer.flush().map_err(|e| format!("刷回客户端失败：{e}"))
+}
+
+fn handle_connection(mut stream: TcpStream, peer: std::net::SocketAddr, shared: Arc<Shared>) {
+    let cfg = shared.config();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
+    let mut writer = match stream.try_clone() {
+        Ok(w) => w,
+        Err(_) => return,
+    };
+    let mut reader = BufReader::with_capacity(8192, stream);
+
+    let head = match read_head_lines(&mut reader, true) {
+        Ok(lines) if !lines.is_empty() => lines,
+        Ok(_) => return,
+        Err(e) => {
+            send_simple_json(&mut writer, 400, "Bad Request", &json!({ "error": e }));
+            return;
+        }
+    };
+    let parts: Vec<&str> = head[0].split_whitespace().collect();
+    if parts.len() < 3 {
+        send_simple_json(&mut writer, 400, "Bad Request", &json!({ "error": "请求行不合法" }));
+        return;
+    }
+    let method = parts[0].to_string();
+    if method == "CONNECT" {
+        send_simple_json(&mut writer, 501, "Not Implemented", &json!({ "error": "转发器不支持 CONNECT 隧道" }));
+        return;
+    }
+    let target = normalize_target(parts[1]);
+    let headers = parse_header_lines(&head[1..]);
+
+    // 转发器自检路径：不访问上游。
+    let target_path = target.split('?').next().unwrap_or("/");
+    if method == "GET" && target_path == HEALTH_PATH {
+        send_simple_json(
+            &mut writer,
+            200,
+            "OK",
+            &json!({
+                "ok": true,
+                "plugin": crate::PLUGIN_ID,
+                "version": crate::VERSION,
+                "forwardPort": cfg.forward_port,
+                "upstream": cfg.service_base_url(),
+            }),
+        );
+        return;
+    }
+
+    if let Some(expect) = header_value(&headers, "expect") {
+        if expect.to_ascii_lowercase().contains("100-continue") {
+            let _ = writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            let _ = writer.flush();
+        }
+    }
+
+    // 请求体：chunked 解码或定长读取（无此两者视为无体）。
+    let body: Vec<u8> = if header_value(&headers, "transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+    {
+        match read_chunked_body(&mut reader, MAX_REQUEST_BODY) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                send_simple_json(&mut writer, 400, "Bad Request", &json!({ "error": e }));
+                return;
+            }
+        }
+    } else if let Some(len_text) = header_value(&headers, "content-length") {
+        match len_text.trim().parse::<usize>() {
+            Ok(size) if size <= MAX_REQUEST_BODY => {
+                let mut buf = vec![0u8; size];
+                match reader.read_exact(&mut buf) {
+                    Ok(()) => buf,
+                    Err(e) => {
+                        send_simple_json(&mut writer, 400, "Bad Request", &json!({ "error": format!("读请求体失败：{e}") }));
+                        return;
+                    }
+                }
+            }
+            Ok(_) => {
+                send_simple_json(&mut writer, 413, "Payload Too Large", &json!({ "error": "请求体超过转发上限（32 MiB）" }));
+                return;
+            }
+            Err(_) => {
+                send_simple_json(&mut writer, 400, "Bad Request", &json!({ "error": "Content-Length 不合法" }));
+                return;
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    // 连接上游（逐个已解析地址试，5 秒连接超时）。
+    let upstream_host = cfg.host.clone();
+    let upstream_port = cfg.port.min(65535) as u16;
+    let mut upstream: Option<TcpStream> = None;
+    let mut last_err = String::new();
+    match (upstream_host.as_str(), upstream_port).to_socket_addrs() {
+        Ok(addrs) => {
+            for addr in addrs {
+                match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+                    Ok(s) => {
+                        upstream = Some(s);
+                        break;
+                    }
+                    Err(e) => last_err = e.to_string(),
+                }
+            }
+        }
+        Err(e) => last_err = e.to_string(),
+    }
+    let mut upstream = match upstream {
+        Some(s) => s,
+        None => {
+            log::throttled(
+                "forward-upstream",
+                &format!("转发连不上上游 {}：{last_err}", cfg.service_base_url()),
+                Duration::from_secs(60),
+            );
+            send_simple_json(
+                &mut writer,
+                502,
+                "Bad Gateway",
+                &json!({ "error": "转发失败：连不上 Web2API 上游" }),
+            );
+            return;
+        }
+    };
+    let _ = upstream.set_read_timeout(Some(UPSTREAM_READ_TIMEOUT));
+    let _ = upstream.set_write_timeout(Some(Duration::from_secs(120)));
+
+    // 组装并发送上游请求：逐跳头剔除，长度与连接重写，透传其余端到端头。
+    let mut request_head = String::new();
+    request_head.push_str(&format!("{method} {target} HTTP/1.1\r\n"));
+    request_head.push_str(&format!("Host: {}:{}\r\n", upstream_host, upstream_port));
+    for (name, value) in &headers {
+        let lower = name.to_ascii_lowercase();
+        if is_hop_by_hop(&lower) || lower == "host" || lower == "content-length" || lower == "expect" {
+            continue;
+        }
+        request_head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request_head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    request_head.push_str("Connection: close\r\n");
+    request_head.push_str(&format!("X-Forwarded-For: {}\r\n", peer.ip()));
+    request_head.push_str(&format!("X-MultiCC-Plugin-Forward: {}\r\n", crate::PLUGIN_ID));
+    request_head.push_str("\r\n");
+    if upstream.write_all(request_head.as_bytes()).is_err() || upstream.write_all(&body).is_err() {
+        send_simple_json(
+            &mut writer,
+            502,
+            "Bad Gateway",
+            &json!({ "error": "转发失败：写上游请求失败" }),
+        );
+        return;
+    }
+    let _ = upstream.flush();
+
+    // 读上游响应头并流式下行。
+    let mut up_reader = BufReader::with_capacity(8192, match upstream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    });
+    let resp_head = match read_head_lines(&mut up_reader, false) {
+        Ok(lines) if !lines.is_empty() => lines,
+        _ => {
+            send_simple_json(
+                &mut writer,
+                502,
+                "Bad Gateway",
+                &json!({ "error": "转发失败：上游没有返回响应" }),
+            );
+            return;
+        }
+    };
+    let status_line = resp_head[0].clone();
+    let status_code: u32 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(502);
+    let resp_headers = parse_header_lines(&resp_head[1..]);
+    let no_body = method == "HEAD" || status_code == 204 || status_code == 304 || (100..200).contains(&status_code);
+    if no_body {
+        let _ = send_response_head(&mut writer, &status_line, &resp_headers, Framing::NoBody);
+        return;
+    }
+    let chunked = header_value(&resp_headers, "transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    if chunked {
+        if send_response_head(&mut writer, &status_line, &resp_headers, Framing::Chunked).is_err() {
+            return;
+        }
+        let _ = stream_chunked_response(&mut up_reader, &mut writer);
+        return;
+    }
+    if let Some(len_text) = header_value(&resp_headers, "content-length") {
+        match len_text.trim().parse::<usize>() {
+            Ok(size) => {
+                if send_response_head(&mut writer, &status_line, &resp_headers, Framing::PreserveLength).is_err() {
+                    return;
+                }
+                let _ = copy_exact_n(&mut up_reader, &mut writer, size);
+            }
+            Err(_) => {
+                if send_response_head(&mut writer, &status_line, &resp_headers, Framing::Chunked).is_err() {
+                    return;
+                }
+                let _ = stream_until_eof_chunked(&mut up_reader, &mut writer);
+            }
+        }
+        return;
+    }
+    if send_response_head(&mut writer, &status_line, &resp_headers, Framing::Chunked).is_err() {
+        return;
+    }
+    let _ = stream_until_eof_chunked(&mut up_reader, &mut writer);
+}
+
+/// 监听探针：能不能连上 127.0.0.1:port（300ms 超时）。只建连不发数据，对面 accept 后读到 EOF 即退出。
+pub fn listening(port: u32) -> bool {
+    let port = port.min(65535) as u16;
+    match (("127.0.0.1", port).to_socket_addrs()) {
+        Ok(mut addrs) => match addrs.next() {
+            Some(addr) => TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok(),
+            None => false,
+        },
+        Err(_) => false,
+    }
+}
+
+/// 转发线程主循环：按当前配置维持监听（启用/端口变化即重绑），只绑 127.0.0.1。
+pub fn run(shared: Arc<Shared>) {
+    let mut current: Option<(u16, TcpListener)> = None;
+    loop {
+        if shared.stopping.load(Ordering::SeqCst) {
+            break;
+        }
+        let cfg = shared.config();
+        let desired: Option<u16> = if cfg.forward_enabled && cfg.forward_port > 0 {
+            Some(cfg.forward_port.min(65535) as u16)
+        } else {
+            None
+        };
+        if let Some((bound_port, _)) = &current {
+            if desired != Some(*bound_port) {
+                log::info(&format!("转发监听停止（127.0.0.1:{bound_port}）"));
+                current = None;
+            }
+        }
+        if desired.is_some() && current.is_none() {
+            let port = desired.unwrap();
+            match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(listener) => {
+                    let _ = listener.set_nonblocking(true);
+                    log::info(&format!(
+                        "转发监听启动 http://127.0.0.1:{port} -> {}",
+                        cfg.service_base_url()
+                    ));
+                    current = Some((port, listener));
+                }
+                Err(e) => {
+                    log::throttled(
+                        "forward-bind",
+                        &format!("转发端口 127.0.0.1:{port} 绑定失败：{e}"),
+                        Duration::from_secs(60),
+                    );
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
+            }
+        }
+        match &current {
+            Some((_, listener)) => match listener.accept() {
+                Ok((stream, peer)) => {
+                    let sh = shared.clone();
+                    std::thread::spawn(move || handle_connection(stream, peer, sh));
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    log::throttled(
+                        "forward-accept",
+                        &format!("转发 accept 失败：{e}"),
+                        Duration::from_secs(60),
+                    );
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            },
+            None => std::thread::sleep(Duration::from_millis(200)),
+        }
+    }
+    log::info("转发监听线程退出");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn normalize_targets() {
+        assert_eq!(normalize_target("/v1/models?x=1"), "/v1/models?x=1");
+        assert_eq!(normalize_target("http://127.0.0.1:8083/v1/models"), "/v1/models");
+        assert_eq!(normalize_target("https://example.com"), "/");
+        assert_eq!(normalize_target("*"), "/");
+        assert_eq!(normalize_target("v1/chat"), "/v1/chat");
+        assert_eq!(normalize_target(""), "/");
+    }
+
+    #[test]
+    fn chunked_body_decodes_and_caps() {
+        let mut input = Cursor::new(b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-T: 1\r\n\r\n".to_vec());
+        let body = read_chunked_body(&mut input, 1024).unwrap();
+        assert_eq!(body, b"hello world");
+        let mut big = Cursor::new(b"a\r\n0123456789\r\n0\r\n\r\n".to_vec());
+        assert!(read_chunked_body(&mut big, 4).unwrap_err().contains("上限"));
+        assert_eq!(parse_chunk_size("1f;foo=bar"), Ok(31));
+        assert!(parse_chunk_size("zz").is_err());
+    }
+
+    #[test]
+    fn chunked_request_headers_filtered() {
+        let headers = parse_header_lines(&[
+            "Host: 127.0.0.1:18083".to_string(),
+            "Connection: keep-alive".to_string(),
+            "Authorization: Bearer x".to_string(),
+            "Content-Length: 5".to_string(),
+            "Transfer-Encoding: chunked".to_string(),
+            "X-Custom: a".to_string(),
+            " folded".to_string(),
+        ]);
+        let kept: Vec<String> = headers
+            .iter()
+            .filter(|(n, _)| {
+                let lower = n.to_ascii_lowercase();
+                !is_hop_by_hop(&lower) && lower != "host" && lower != "content-length" && lower != "expect"
+            })
+            .map(|(n, v)| format!("{n}: {v}"))
+            .collect();
+        assert_eq!(kept, vec!["Authorization: Bearer x".to_string(), "X-Custom: a folded".to_string()]);
+    }
+}

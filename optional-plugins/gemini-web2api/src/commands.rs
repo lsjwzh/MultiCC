@@ -247,6 +247,49 @@ fn doctor(ctx: &Ctx) -> Value {
         }
     }
 
+    if !cfg.forward_enabled {
+        push_check(&mut checks, "forwardProxy", true, "转发未启用（客户端直连 Web2API）".to_string());
+        push_check(&mut checks, "forwardRoute", true, "未启用".to_string());
+    } else {
+        let route = peer::route_status(&cfg);
+        let fh = peer::forward_health(&cfg, &route);
+        let listening = fh.get("listening").and_then(Value::as_bool) == Some(true);
+        let e2e = fh.get("endToEnd").cloned().unwrap_or(Value::Null);
+        let e2e_ok = e2e.get("ok").and_then(Value::as_bool) == Some(true);
+        push_check(
+            &mut checks,
+            "forwardProxy",
+            listening && e2e_ok,
+            if listening && e2e_ok {
+                format!(
+                    "{} 监听中，端到端 {} 个模型",
+                    cfg.forward_url(),
+                    e2e.get("count").and_then(Value::as_u64).unwrap_or(0)
+                )
+            } else if !listening {
+                format!("{} 没有监听（端口被占或转发未起）", cfg.forward_url())
+            } else {
+                format!("{} 监听中，但端到端探活失败：{}", cfg.forward_url(), e2e.get("error").and_then(Value::as_str).unwrap_or("?"))
+            },
+        );
+        let route_ok = route.get("ok").and_then(Value::as_bool) == Some(true)
+            && route.get("matches").and_then(Value::as_bool) == Some(true);
+        push_check(
+            &mut checks,
+            "forwardRoute",
+            route_ok,
+            if route_ok {
+                format!("{} -> {}（经网关 {}）", cfg.forward_route, cfg.route_target(), cfg.route_url())
+            } else if route.get("registered").and_then(Value::as_bool) == Some(true) {
+                format!("路由 {} 指向 {}，期望 {}", cfg.forward_route, route.get("target").and_then(Value::as_str).unwrap_or("?"), cfg.route_target())
+            } else if let Some(err) = route.get("error").and_then(Value::as_str) {
+                format!("路由对账失败：{err}")
+            } else {
+                format!("路由 {} 未注册（监督循环会自动注册）", cfg.forward_route)
+            },
+        );
+    }
+
     let passed = checks.iter().filter(|c| c.get("ok").and_then(Value::as_bool) == Some(true)).count();
     let total = checks.len();
     json!({
@@ -311,6 +354,38 @@ fn isolation_status(ctx: &Ctx, input: &Value) -> Value {
     })
 }
 
+fn forward_status(ctx: &Ctx) -> Value {
+    let cfg = ctx.config();
+    let route = peer::route_status(&cfg);
+    peer::forward_health(&cfg, &route)
+}
+
+fn forward_set(ctx: &Ctx, enabled: bool) -> Result<Value, String> {
+    let shared = ctx.shared.as_ref().ok_or(NOT_RESIDENT)?;
+    let mut next = ctx.config();
+    next.forward_enabled = enabled;
+    next.save(&ctx.data_dir)?;
+    *shared.config.lock().unwrap_or_else(|p| p.into_inner()) = next.clone();
+    // 转发线程按新配置在 ~200ms 内启停监听；网关路由这里同步注册/注销（环回直通、无需 token）。
+    let route = if enabled {
+        peer::ensure_route(&next)
+    } else {
+        peer::remove_route(&next)
+    };
+    log::info(&format!(
+        "{}转发：{}（路由 {}）",
+        if enabled { "启用" } else { "停用" },
+        next.forward_url(),
+        if enabled { "已注册" } else { "已注销" }
+    ));
+    Ok(json!({
+        "queued": true,
+        "forwardEnabled": enabled,
+        "route": route,
+        "config": next.redacted_json(),
+    }))
+}
+
 pub fn run(ctx: &Ctx, command: &str, input: &Value) -> Result<Value, String> {
     match command {
         "status" => Ok(status(ctx)),
@@ -321,6 +396,9 @@ pub fn run(ctx: &Ctx, command: &str, input: &Value) -> Result<Value, String> {
         "restart" => action(ctx, Action::Restart),
         "isolation-bind" => action(ctx, Action::BindIsolation),
         "isolation-unbind" => action(ctx, Action::UnbindIsolation),
+        "forward-status" => Ok(forward_status(ctx)),
+        "forward-enable" => forward_set(ctx, true),
+        "forward-disable" => forward_set(ctx, false),
         "doctor" => Ok(doctor(ctx)),
         "isolation-status" => Ok(isolation_status(ctx, input)),
         "logs" => {

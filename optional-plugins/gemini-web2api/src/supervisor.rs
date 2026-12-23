@@ -349,6 +349,14 @@ fn tick(shared: &Shared, ls: &mut LoopState) {
         }
     }
 
+    // 3b) 转发通道：网关路由对账（静默自愈）+ 监听/端到端探活
+    let route = if cfg.forward_enabled {
+        peer::ensure_route(&cfg)
+    } else {
+        peer::route_status(&cfg)
+    };
+    let forward = peer::forward_health(&cfg, &route);
+
     // 4) 告警（持续超过阈值才发；恢复发 resolved）
     let docker_down = docker_error.is_some();
     evaluate_alert(
@@ -409,6 +417,37 @@ fn tick(shared: &Shared, ls: &mut LoopState) {
         "隔离身份不存在",
         &isolation_body,
     );
+    let forward_listen_bad = cfg.forward_enabled
+        && forward.get("listening").and_then(Value::as_bool) != Some(true);
+    let forward_route_bad = cfg.forward_enabled
+        && (route.get("ok").and_then(Value::as_bool) != Some(true)
+            || route.get("matches").and_then(Value::as_bool) != Some(true));
+    let forward_body = if forward_listen_bad {
+        format!("转发端口 127.0.0.1:{} 没有监听（端口被占或绑定失败，看监督者日志）", cfg.forward_port)
+    } else if forward_route_bad {
+        let err = route.get("error").and_then(Value::as_str).unwrap_or("");
+        if err.is_empty() {
+            format!(
+                "网关路由 {} 没有指向转发端口 {}（实际 {}）",
+                cfg.forward_route,
+                cfg.route_target(),
+                route.get("target").and_then(Value::as_str).unwrap_or("未注册")
+            )
+        } else {
+            format!("网关路由对账失败：{err}")
+        }
+    } else {
+        String::new()
+    };
+    evaluate_alert(
+        shared,
+        ls,
+        "web2api-forward-down",
+        !forward_body.is_empty(),
+        60,
+        "转发通道异常",
+        &forward_body,
+    );
 
     // 5) 状态快照：落 status.json + 内存，面板 status 命令直接读（不含任何密钥）
     let mut active_alerts: Vec<String> = ls.alerted.iter().cloned().collect();
@@ -432,6 +471,7 @@ fn tick(shared: &Shared, ls: &mut LoopState) {
             "proxyName": if identity.is_empty() { Value::Null } else { json!(cfg.isolation_proxy_name()) },
             "lastAction": ls.last_isolation_action,
         },
+        "forward": forward,
         "heldStop": ls.held_stop,
         "tick": ls.tick,
         "alerts": active_alerts,

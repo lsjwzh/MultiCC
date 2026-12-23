@@ -5,8 +5,9 @@
 //! 本插件自身不因此崩溃。所有请求直连网关本机地址，不走代理环境变量。
 //! 网关 run 的回包有两种形状（常驻转发时是 data 对象本身，一次性插件是其 stdout JSON），统一 unwrap。
 
-use crate::client::{container_proxy_url, redact_url};
+use crate::client::{self, container_proxy_url, redact_url};
 use crate::config::Config;
+use crate::proxy;
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -157,6 +158,106 @@ pub fn isolation_egress(cfg: &Config, identity: &str) -> Result<Value, String> {
         "node": data.get("node").and_then(Value::as_str).unwrap_or(""),
         "egressText": data.get("egressText").and_then(Value::as_str).unwrap_or(""),
     }))
+}
+
+/// 网关服务路由列表（GET /api/service-routes）。环回直通，无需 token。
+pub fn service_routes(cfg: &Config) -> Result<Vec<Value>, String> {
+    let body = request_json(cfg, "GET", "/api/service-routes", None, 6)?;
+    Ok(body.get("routes").and_then(Value::as_array).cloned().unwrap_or_default())
+}
+
+fn route_summary(routes: &[Value], cfg: &Config) -> Value {
+    let target = cfg.route_target();
+    for route in routes {
+        if route.get("name").and_then(Value::as_str) == Some(cfg.forward_route.as_str()) {
+            let actual = route.get("target").and_then(Value::as_str).unwrap_or("");
+            let matches = actual.trim_end_matches('/') == target.trim_end_matches('/')
+                && route.get("enabled").and_then(Value::as_bool) != Some(false)
+                && route.get("access").and_then(Value::as_str) == Some("private");
+            return json!({
+                "ok": true,
+                "registered": true,
+                "matches": matches,
+                "name": cfg.forward_route,
+                "target": actual,
+                "expectedTarget": target,
+                "access": route.get("access").and_then(Value::as_str).unwrap_or(""),
+                "enabled": route.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+            });
+        }
+    }
+    json!({
+        "ok": true,
+        "registered": false,
+        "matches": false,
+        "name": cfg.forward_route,
+        "target": "",
+        "expectedTarget": target,
+    })
+}
+
+/// 确保网关服务路由存在且指向插件转发端口（幂等静默版，给监督循环每轮调用）。
+/// 插件以本机进程身份直连网关环回地址即可写入（不带 Origin），无需任何 token。
+pub fn ensure_route(cfg: &Config) -> Value {
+    match service_routes(cfg) {
+        Ok(routes) => {
+            let summary = route_summary(&routes, cfg);
+            if summary.get("matches").and_then(Value::as_bool) == Some(true) {
+                return summary;
+            }
+            let payload = json!({
+                "target": cfg.route_target(),
+                "access": "private",
+                "enabled": true,
+            });
+            match request_json(cfg, "PUT", &format!("/api/service-routes/{}", cfg.forward_route), Some(&payload), 8) {
+                Ok(_) => {
+                    let mut out = route_summary(&service_routes(cfg).unwrap_or_default(), cfg);
+                    out["action"] = json!("registered");
+                    out
+                }
+                Err(e) => json!({ "ok": false, "error": e, "name": cfg.forward_route, "expectedTarget": cfg.route_target() }),
+            }
+        }
+        Err(e) => json!({ "ok": false, "error": e, "name": cfg.forward_route, "expectedTarget": cfg.route_target() }),
+    }
+}
+
+/// 只读核对当前路由状态（不写）。
+pub fn route_status(cfg: &Config) -> Value {
+    match service_routes(cfg) {
+        Ok(routes) => route_summary(&routes, cfg),
+        Err(e) => json!({ "ok": false, "error": e, "name": cfg.forward_route, "expectedTarget": cfg.route_target() }),
+    }
+}
+
+/// 注销本插件的服务路由（DELETE 幂等）。
+pub fn remove_route(cfg: &Config) -> Value {
+    match request_json(cfg, "DELETE", &format!("/api/service-routes/{}", cfg.forward_route), None, 8) {
+        Ok(_) => json!({ "ok": true, "removed": true, "name": cfg.forward_route }),
+        Err(e) => json!({ "ok": false, "error": e, "name": cfg.forward_route }),
+    }
+}
+
+/// 转发通道体检摘要：监听探针 + 经转发端口的端到端 models 探活。
+/// route 为网关服务路由核对结果（route_status 或 ensure_route 的返回）。
+pub fn forward_health(cfg: &Config, route: &Value) -> Value {
+    let listening = if cfg.forward_enabled { proxy::listening(cfg.forward_port) } else { false };
+    let end_to_end = if cfg.forward_enabled && listening {
+        client::models_health_at(cfg, &cfg.forward_url())
+    } else {
+        json!({ "ok": false, "error": if cfg.forward_enabled { "转发端口没有监听" } else { "转发未启用" } })
+    };
+    json!({
+        "enabled": cfg.forward_enabled,
+        "port": cfg.forward_port,
+        "listening": listening,
+        "directUrl": cfg.forward_url(),
+        "gatewayUrl": cfg.route_url(),
+        "upstream": cfg.service_base_url(),
+        "endToEnd": end_to_end,
+        "route": route,
+    })
 }
 
 #[cfg(test)]

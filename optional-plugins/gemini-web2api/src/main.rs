@@ -11,7 +11,8 @@
 //!   gemini-web2api-plugin run          前台跑监督循环（不接 MultiCC；调试、测试用，Ctrl-C 退出）
 //!   gemini-web2api-plugin <command>    按次：从标准输入读一个 JSON，结果一行 JSON 写到标准输出
 //!
-//! 只连本机几处：Web2API（127.0.0.1:8083）、MultiCC 网关与 Docker 守护进程，不开放任何端口。
+//! 只连本机几处：Web2API（127.0.0.1:8083）、MultiCC 网关与 Docker 守护进程；
+//! 转发监听只绑 127.0.0.1 的转发端口。
 //! 日志和 status.json 里不写 token、cookie 值或带凭据的代理 URL。
 
 mod client;
@@ -20,6 +21,7 @@ mod config;
 mod docker;
 mod log;
 mod peer;
+mod proxy;
 mod serve;
 mod supervisor;
 
@@ -50,6 +52,8 @@ fn foreground(data_dir: &std::path::Path) -> i32 {
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     });
+    let proxy_shared = shared.clone();
+    std::thread::spawn(move || proxy::run(proxy_shared));
     supervisor::run(shared, rx);
     0
 }

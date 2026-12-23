@@ -111,13 +111,19 @@ fn url(cfg: &Config, path: &str) -> String {
 
 /// 探活：GET /v1/models（带 API_KEY）。结果是摘要值，失败也返回 Value 方便状态页直接展示。
 pub fn models_health(cfg: &Config) -> Value {
+    models_health_at(cfg, &cfg.service_base_url())
+}
+
+/// 同上，但打到指定的 base（插件转发端口的端到端体检用）。
+pub fn models_health_at(cfg: &Config, base: &str) -> Value {
+    let base = base.trim_end_matches('/');
     let started = Instant::now();
     let latency = || started.elapsed().as_millis() as u64;
     let key = match api_key(cfg) {
         Ok(key) => key,
         Err(e) => return json!({ "ok": false, "latencyMs": latency(), "error": e }),
     };
-    match request("GET", &url(cfg, "/v1/models"), Some(&key), None) {
+    match request("GET", &format!("{base}/v1/models"), Some(&key), None) {
         Ok((200, body, _)) => {
             let count = body
                 .get("data")
