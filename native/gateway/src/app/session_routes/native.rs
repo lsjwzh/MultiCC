@@ -254,6 +254,15 @@ fn apply_profile(root: &Path, home: &Path, record: &mut Value, body: &Value) -> 
     let cli = record["cli"].as_str().unwrap_or("claude").to_owned();
     for key in ["claudeWorkflow", "preferSubtasks"] {
         if let Some(value) = body.get(key) {
+            // Deferred config writes every CONFIG_FIELDS key into the pending profile, so a
+            // record that never set these flags ends up storing `null`. Forks/handoffs then
+            // copy that null back in here; treat it as "unset" like the string fields do.
+            if value.is_null() {
+                if let Some(map) = record.as_object_mut() {
+                    map.remove(key);
+                }
+                continue;
+            }
             if !value.is_boolean() {
                 return Err(fail(400, &format!("invalid {key}")));
             }
