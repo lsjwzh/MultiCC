@@ -21,6 +21,21 @@ Web2API 本体是容器里的 Linux 二进制（无本机原生构建），所�
 
 解绑会把账号改回自动选择，并删除本插件创建的代理条目（别人手建的代理不动）。
 
+## 请求转发（客户端经插件进入）
+
+插件进程内置一个只绑 `127.0.0.1` 的 HTTP 转发器（默认端口 `18083`），把请求流式透传到 Web2API 容器（`127.0.0.1:8083`）：鉴权头原样透传（本插件不做鉴权改写，Web2API 自己的 API_KEY 照常生效），响应 chunked / SSE 逐块下发。keeper 同步 Cookie 与插件探活仍直连 `8083`，不走转发。
+
+| 入口 | 地址 | 说明 |
+|---|---|---|
+| 插件直连端口 | `http://127.0.0.1:18083` | 本机客户端直用 |
+| MultiCC 服务路由 | `http://127.0.0.1:3000/services/gemini-web2api/` | 路由名为 `private`：非本机客户端需 MultiCC 登录态，本机环回请求直通 |
+
+开关与配置：面板「启用转发 / 停用转发」按钮（命令 `forward-enable` / `forward-disable`，状态看 `forward-status`），或在设置里改 `forwardEnabled`（默认关）、`forwardPort`（默认 `18083`，不能与 Web2API 端口相同）、`forwardRoute`（默认 `gemini-web2api`）。改路由名或转发端口时旧路由会被同步注销。
+
+路由归属：启用期间路由名 `gemini-web2api` 归本插件所有（指向转发端口）；停用、端口未监听或插件退出时，插件只注销确实指向转发端口的那条路由，同名但指向别处的用户路由不会被删。前提：网关地址 `baseUrl` 须为本机环回地址（默认 `http://127.0.0.1:3000`），插件以本机进程身份直连网关管理路由；配成非环回地址时路由写入会被网关拒（401），体检的 `forwardRoute` 项会报出来。
+
+从直连切到转发的步骤：①面板点「启用转发」并确认体检 `forwardProxy` / `forwardRoute` 全绿；②把客户端（如 Codex 车道线路）的 base_url 从 `http://127.0.0.1:8083/v1` 改到网关路由 `http://127.0.0.1:3000/services/gemini-web2api/v1`（或直连转发端口 `http://127.0.0.1:18083/v1`）；③真实发一条请求确认（流式回复正常返回）。回滚：把 base_url 改回 `8083`，再在面板停用转发即可；转发只是通道，容器与数据未变。
+
 ## 运行方式
 
 | 方式 | 命令 | 说明 |
@@ -31,9 +46,9 @@ Web2API 本体是容器里的 Linux 二进制（无本机原生构建），所�
 
 ## 面板命令
 
-`status`、`config-get`、`config-set`、`start`、`stop`、`restart`、`doctor`、`logs`、`isolation-status`、`isolation-bind`、`isolation-unbind`。面板页在 `ui/index.html`，同源 `fetch('/api/plugins/gemini-web2api/run')`。
+`status`、`config-get`、`config-set`、`start`、`stop`、`restart`、`doctor`、`logs`、`isolation-status`、`isolation-bind`、`isolation-unbind`、`forward-status`、`forward-enable`、`forward-disable`。面板页在 `ui/index.html`，同源 `fetch('/api/plugins/gemini-web2api/run')`。
 
-启停与绑定命令由常驻进程在监督循环里执行，所以每个命令都是毫秒级返回（「已下达」），面板随后轮询 `status` 看结果。
+启停与绑定命令由常驻进程在监督循环里执行，毫秒级返回（「已下达」），面板随后轮询 `status` 看结果。转发开关（`forward-enable` / `forward-disable`）与改转发设置（`config-set`）会同步等转发端口绑上（最长约 2 秒）并写网关路由，网关不可达时可能慢一些；失败时监督循环每轮对账兜底。
 
 ## 数据目录
 
@@ -46,7 +61,7 @@ MultiCC 经 `MULTICC_PLUGIN_DATA_DIR` 给出，默认 `~/.multicc/plugins-data/g
 | `supervisor.log` | 日志（滚动保留一份 `supervisor.log.1`）。 |
 | `serve.lock` | 单实例锁：MultiCC 平滑重启时新进程等旧进程退出（最多 15 秒），等不到以退出码 75 交给 MultiCC 退避重启。 |
 
-默认配置：容器 `gemini-web2api`（认领既有 compose 容器）、镜像为 compose 钉死的 digest、卷 `gemini-web2api-data` 只读挂到 `/data`、宿主机绑定 `127.0.0.1:8083`、`.env` 路径 `~/gemini-web2api/.env`、keeper 插件 `gemini-session-keeper`、keeper 账号标签 `gemini-keeper`、隔离插件 `chrome-proxy-launcher`、巡检间隔 15 秒。
+默认配置：容器 `gemini-web2api`（认领既有 compose 容器）、镜像为 compose 钉死的 digest、卷 `gemini-web2api-data` 只读挂到 `/data`、宿主机绑定 `127.0.0.1:8083`、`.env` 路径 `~/gemini-web2api/.env`、keeper 插件 `gemini-session-keeper`、keeper 账号标签 `gemini-keeper`、隔离插件 `chrome-proxy-launcher`、巡检间隔 15 秒。转发默认关闭（`forwardEnabled=false`，面板可开），转发端口 `18083`、路由名 `gemini-web2api`。
 
 注意：本插件退出（含 MultiCC 重启、停用插件）不连带停容器——容器归 Docker，插件只是监督者。要真正停服务，在面板点「停止服务」（监督循环会保持停机不再拉起，直到点「启动服务」）。
 
@@ -64,6 +79,7 @@ scripts/install-local.sh
 2. 在 MultiCC 插件面板打开本插件确认：常驻运行、容器运行中、探活通过、keeper 已登录；再点一次「运行体检」看全绿。
 3. `~/gemini-web2api/compose.yaml` 和同目录的 `.env` 先留着不动——插件默认就认领同一容器、卷和 `.env`，没有第二套数据要迁。确认稳定运行一段时间后再决定是否归档 compose 文件，归档前确保没有第二个监督者在管同一容器。
 4. （可选）配隔离出口：设置里填隔离身份 id → 保存 → 「绑定到隔离出口」→「查看出口」确认绑定状态。
+5. （可选）把客户端改走插件转发（网关路由或转发直连端口），见上「请求转发」一节。
 
 回滚：停用/卸载本插件后，在 `~/gemini-web2api` 执行 `docker compose up -d --pull never` 即恢复原托管方式（容器被插件认领期间规格没变，回滚无数据迁移）。
 

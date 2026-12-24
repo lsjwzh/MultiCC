@@ -46,8 +46,9 @@ fn foreground(data_dir: &std::path::Path) -> i32 {
     let watch = shared.clone();
     std::thread::spawn(move || loop {
         if serve::signalled() {
-            watch.stopping.store(true, Ordering::SeqCst);
+            // 先投递再置 stopping（理由同 serve.rs：避免监督循环先看到 stopping 直接退出丢掉 Shutdown）。
             watch.send(supervisor::Action::Shutdown);
+            watch.stopping.store(true, Ordering::SeqCst);
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
