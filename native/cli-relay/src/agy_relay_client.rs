@@ -127,11 +127,13 @@ pub async fn fetch_relay_quota(
     if force {
         quota_url.push_str("?force=1");
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(35))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|err| RelayQuotaError::Unavailable(format!("创建 HTTP 客户端失败: {err}")))?;
+    let client = multicc_core::tls::apply_extra_ca_certs(
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(35))
+            .redirect(reqwest::redirect::Policy::none()),
+    )
+    .build()
+    .map_err(|err| RelayQuotaError::Unavailable(format!("创建 HTTP 客户端失败: {err}")))?;
 
     let resp = client
         .get(&quota_url)
@@ -267,11 +269,13 @@ pub async fn fetch_relay_models(
     if refresh {
         models_url.push_str("?refresh=1");
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(25))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|err| RelayCatalogError::Unavailable(format!("创建 HTTP 客户端失败: {err}")))?;
+    let client = multicc_core::tls::apply_extra_ca_certs(
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(25))
+            .redirect(reqwest::redirect::Policy::none()),
+    )
+    .build()
+    .map_err(|err| RelayCatalogError::Unavailable(format!("创建 HTTP 客户端失败: {err}")))?;
 
     let resp = client
         .get(&models_url)
@@ -329,10 +333,12 @@ pub async fn probe_relay_target(target: &RemoteAgyTarget) -> Value {
         return json!({ "ok": false, "error": "缺少借道安全凭据" });
     };
     let ping_url = format!("{}/ping", base_url.trim_end_matches('/'));
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    let client = match multicc_core::tls::apply_extra_ca_certs(
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none()),
+    )
+    .build()
     {
         Ok(c) => c,
         Err(err) => return json!({ "ok": false, "error": format!("创建 HTTP 客户端失败: {err}") }),

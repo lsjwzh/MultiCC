@@ -58,8 +58,12 @@ fn extra_roots() -> Vec<CertificateDer<'static>> {
     roots
 }
 
-fn build() -> Result<Arc<ClientConfig>, &'static str> {
+fn build_root_store() -> RootCertStore {
     let mut roots = RootCertStore::empty();
+    // Include Mozilla's root bundle alongside OS roots so Windows machines with
+    // incomplete lazy-loaded AuthRoot stores (or partial SSL_CERT_FILE overrides)
+    // can still verify public HTTPS certificates such as Let's Encrypt and GTS.
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let native = rustls_native_certs::load_native_certs();
     for cert in native.certs {
         // A root the parser rejects is skipped, exactly as the HTTP client
@@ -69,6 +73,11 @@ fn build() -> Result<Arc<ClientConfig>, &'static str> {
     for cert in extra_roots() {
         let _ = roots.add(cert);
     }
+    roots
+}
+
+fn build() -> Result<Arc<ClientConfig>, &'static str> {
+    let roots = build_root_store();
     if roots.is_empty() {
         return Err("upstream tls roots");
     }
@@ -125,5 +134,16 @@ mod tests {
         warmup();
         let second = config().await.expect("cached tls roots");
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn root_store_includes_webpki_public_roots() {
+        let roots = build_root_store();
+        assert!(
+            roots.len() >= webpki_roots::TLS_SERVER_ROOTS.len(),
+            "expected at least {} webpki roots, got {}",
+            webpki_roots::TLS_SERVER_ROOTS.len(),
+            roots.len()
+        );
     }
 }

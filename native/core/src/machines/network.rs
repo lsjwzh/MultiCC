@@ -163,6 +163,7 @@ async fn native_roots() -> Option<Roots> {
 /// Where a machine client's trust anchors come from.
 #[derive(Debug, Clone)]
 struct Trust {
+    built_in_webpki_certs: bool,
     built_in_native_certs: bool,
     shared_roots: Option<Roots>,
 }
@@ -171,22 +172,26 @@ impl Trust {
     /// Redirects are disabled, so plain HTTP never speaks TLS and loads nothing.
     fn plain_http() -> Self {
         Self {
+            built_in_webpki_certs: false,
             built_in_native_certs: false,
             shared_roots: None,
         }
     }
 
-    /// HTTPS trusts the shared copy of the OS root store. Without one, reqwest
-    /// loads the store itself, as every client did before the copy existed.
+    /// HTTPS trusts Mozilla's webpki bundle plus the shared copy of the OS root
+    /// store. Without a shared OS copy, reqwest loads the OS store itself.
     fn https(shared_roots: Option<Roots>) -> Self {
         Self {
+            built_in_webpki_certs: true,
             built_in_native_certs: shared_roots.is_none(),
             shared_roots,
         }
     }
 
     fn apply(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-        let builder = builder.tls_built_in_native_certs(self.built_in_native_certs);
+        let builder = builder
+            .tls_built_in_webpki_certs(self.built_in_webpki_certs)
+            .tls_built_in_native_certs(self.built_in_native_certs);
         match &self.shared_roots {
             Some(roots) => roots
                 .iter()
@@ -530,8 +535,9 @@ mod tests {
         assert!(shared_roots_from(&EMPTY, empty).await.is_none());
         assert_eq!(LOADS.load(Ordering::SeqCst), 4);
 
-        // Without a shared copy, HTTPS keeps trusting reqwest's own store.
+        // Without a shared copy, HTTPS keeps trusting webpki + reqwest's own OS store.
         let fallback = Trust::https(None);
+        assert!(fallback.built_in_webpki_certs);
         assert!(fallback.built_in_native_certs);
         assert!(fallback.shared_roots.is_none());
     }
@@ -540,12 +546,14 @@ mod tests {
     fn https_clients_trust_the_shared_roots_and_http_clients_load_none() {
         let roots: Roots = Arc::new(vec![certificate()]);
         let https = Trust::https(Some(roots.clone()));
+        assert!(https.built_in_webpki_certs);
         assert!(!https.built_in_native_certs);
         assert!(https
             .shared_roots
             .is_some_and(|shared| Arc::ptr_eq(&shared, &roots)));
 
         let http = Trust::plain_http();
+        assert!(!http.built_in_webpki_certs);
         assert!(!http.built_in_native_certs);
         assert!(http.shared_roots.is_none());
     }

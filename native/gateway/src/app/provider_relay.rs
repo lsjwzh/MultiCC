@@ -1279,7 +1279,9 @@ pub async fn handle_inference(
         }
     };
 
-    let mut client_builder = reqwest::Client::builder().connect_timeout(INFERENCE_CONNECT_TIMEOUT);
+    let mut client_builder = multicc_core::tls::apply_extra_ca_certs(
+        reqwest::Client::builder().connect_timeout(INFERENCE_CONNECT_TIMEOUT),
+    );
     if is_loopback_target(&target_url) {
         client_builder = client_builder.no_proxy();
     } else if let Some(proxy_url) = egress_proxy.as_deref() {

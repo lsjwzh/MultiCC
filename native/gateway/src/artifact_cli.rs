@@ -233,7 +233,7 @@ fn register(
         runtime.block_on(async {
             let Ok(client) = reqwest::Client::builder()
                 .no_proxy()
-                .tls_built_in_native_certs(registry.scheme() == "https")
+                .tls_built_in_root_certs(registry.scheme() == "https")
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(3))
                 .build()

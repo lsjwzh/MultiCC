@@ -17,9 +17,10 @@ hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "client-legacy"] }
 multicc-cli-bridges = { path = "../cli-bridges" }
 multicc-core = { path = "../core" }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots", "stream", "json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
+webpki-roots = "1"
 serde = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
 sha1 = "0.10"

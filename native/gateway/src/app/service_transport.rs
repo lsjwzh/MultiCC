@@ -37,6 +37,7 @@ impl Transport {
     pub fn new() -> io::Result<Self> {
         use rustls::pki_types::{pem::PemObject, CertificateDer};
         let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
         // Preserve the Node service proxy's extra-CA setting. A bad extra file
         // is ignored with a warning, never by disabling certificate validation.

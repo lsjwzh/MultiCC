@@ -222,10 +222,12 @@ where
 /// 探测远端 Host 是否支持 Claude CLI 借道（`GET <relayBaseUrl>/cli-ping`）。
 pub async fn probe_claude_cli_relay(target: &ClaudeCliRelayTarget) -> Value {
     let ping_url = format!("{}/cli-ping", target.relay_base_url.trim_end_matches('/'));
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    let client = match multicc_core::tls::apply_extra_ca_certs(
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none()),
+    )
+    .build()
     {
         Ok(c) => c,
         Err(err) => return json!({ "ok": false, "error": format!("创建 HTTP 客户端失败: {err}") }),
