@@ -66,9 +66,9 @@
 <body>
 <header>
   <h1 data-zh="Gemini Web2API" data-en="Gemini Web2API">Gemini Web2API</h1>
-  <div class="sub" data-zh="监督本机 gemini-web2api 容器并转发请求：启停、探活与状态汇总。登录 Cookie 由「Gemini 会话保活」插件供给；出口可选用浏览器隔离身份。本插件不保存任何 token 或 Cookie 值。"
-       data-en="Supervises the local gemini-web2api container and forwards requests: lifecycle, health checks and status. Login cookies come from the Gemini Session Keeper plugin; egress can optionally use a browser-isolation identity. This plugin stores no tokens or cookie values.">
-    监督本机 gemini-web2api 容器并转发请求：启停、探活与状态汇总。登录 Cookie 由「Gemini 会话保活」插件供给；出口可选用浏览器隔离身份。本插件不保存任何 token 或 Cookie 值。
+  <div class="sub" data-zh="在本机原生运行 gemini-web2api 并转发请求：插件拉起包内原生二进制，负责启停、探活与状态汇总。登录 Cookie 由「Gemini 会话保活」插件供给；出口可选用浏览器隔离身份。本插件不保存任何 token 或 Cookie 值。"
+       data-en="Runs gemini-web2api natively on this machine and forwards requests: the plugin launches the bundled native binary and handles lifecycle, health checks and status. Login cookies come from the Gemini Session Keeper plugin; egress can optionally use a browser-isolation identity. This plugin stores no tokens or cookie values.">
+    在本机原生运行 gemini-web2api 并转发请求：插件拉起包内原生二进制，负责启停、探活与状态汇总。登录 Cookie 由「Gemini 会话保活」插件供给；出口可选用浏览器隔离身份。本插件不保存任何 token 或 Cookie 值。
   </div>
 </header>
 
@@ -78,7 +78,7 @@
   <h2 data-zh="当前状态" data-en="Status">当前状态</h2>
   <dl class="grid">
     <dt data-zh="常驻进程" data-en="Resident process">常驻进程</dt><dd id="stResident">—</dd>
-    <dt data-zh="容器" data-en="Container">容器</dt><dd id="stContainer">—</dd>
+    <dt data-zh="服务进程" data-en="Server process">服务进程</dt><dd id="stServer">—</dd>
     <dt data-zh="服务探活" data-en="Health">服务探活</dt><dd id="stHealth">—</dd>
     <dt data-zh="Keeper 账号" data-en="Keeper account">Keeper 账号</dt><dd id="stAccount">—</dd>
     <dt data-zh="运行期设置" data-en="Runtime settings">运行期设置</dt><dd id="stRuntime">—</dd>
@@ -99,9 +99,9 @@
     <button type="button" id="btnForwardOn" class="primary" data-zh="启用转发" data-en="Enable forwarding">启用转发</button>
     <button type="button" id="btnForwardOff" data-zh="停用转发" data-en="Disable forwarding">停用转发</button>
   </div>
-  <p class="hint" data-zh="「停止服务」后监督循环不会自动拉起容器，直到点「启动服务」。插件被停用或 MultiCC 重启不影响已在跑的容器。"
-     data-en="After Stop, the supervisor will not relaunch the container until you click Start. Disabling this plugin or restarting MultiCC does not stop a running container.">
-    「停止服务」后监督循环不会自动拉起容器，直到点「启动服务」。插件被停用或 MultiCC 重启不影响已在跑的容器。
+  <p class="hint" data-zh="「停止服务」后监督循环不会自动拉起服务进程，直到点「启动服务」。插件被停用、退出或 MultiCC 重启时服务进程会一并停掉，新进程拉起后自动重新拉起。"
+     data-en="After Stop, the supervisor will not relaunch the server process until you click Start. Disabling or restarting this plugin (or MultiCC) also stops the server process; the new resident process relaunches it.">
+    「停止服务」后监督循环不会自动拉起服务进程，直到点「启动服务」。插件被停用、退出或 MultiCC 重启时服务进程会一并停掉，新进程拉起后自动重新拉起。
   </p>
   <p class="hint" data-zh="启用转发后客户端走本插件：直连 127.0.0.1 转发端口，或经 MultiCC 的 /services/gemini-web2api/ 路由进来，不再直连 8083。keeper 的 Cookie 同步与插件探活仍直连 8083。"
      data-en="With forwarding on, clients go through this plugin: directly to the 127.0.0.1 forward port, or via the MultiCC /services/gemini-web2api/ route. Cookie sync and health checks still talk to 8083 directly.">
@@ -126,9 +126,9 @@
     <button type="button" id="btnBind" class="primary" data-zh="绑定到隔离出口" data-en="Bind egress">绑定到隔离出口</button>
     <button type="button" id="btnUnbind" data-zh="解绑（直连）" data-en="Unbind (direct)">解绑（直连）</button>
   </div>
-  <p class="hint" data-zh="绑定 = 向隔离插件申请该身份的出口端口，把端口写进 Web2API 代理池并绑到 keeper 账号。容器内通过 host.docker.internal 访问宿主机端口，需要 Docker Desktop。解绑会删除本插件创建的代理条目。"
-     data-en="Binding asks the isolation plugin for that identity's egress port, adds it to the Web2API proxy pool and binds it to the keeper account. Inside the container it is reached via host.docker.internal (Docker Desktop). Unbinding deletes the proxy entry created by this plugin.">
-    绑定 = 向隔离插件申请该身份的出口端口，把端口写进 Web2API 代理池并绑到 keeper 账号。容器内通过 host.docker.internal 访问宿主机端口，需要 Docker Desktop。解绑会删除本插件创建的代理条目。
+  <p class="hint" data-zh="绑定 = 向隔离插件申请该身份的出口端口，把端口写进 Web2API 代理池并绑到 keeper 账号。服务进程在本机直接使用该端口。解绑会删除本插件创建的代理条目。"
+     data-en="Binding asks the isolation plugin for that identity's egress port, adds it to the Web2API proxy pool and binds it to the keeper account. The server process runs locally and connects to that port directly. Unbinding deletes the proxy entry created by this plugin.">
+    绑定 = 向隔离插件申请该身份的出口端口，把端口写进 Web2API 代理池并绑到 keeper 账号。服务进程在本机直接使用该端口。解绑会删除本插件创建的代理条目。
   </p>
   <pre class="log" id="isoBox" hidden></pre>
 </div>
@@ -136,17 +136,9 @@
 <form id="cfgForm" class="card">
   <h2 data-zh="设置" data-en="Settings">设置</h2>
   <div class="grid">
-    <label for="fContainer">容器名</label>
-    <div><input type="text" id="fContainer" spellcheck="false">
-      <p class="hint" data-zh="按名认领已有容器；改名等于换一个容器，旧容器不受影响、也不会被自动删除。" data-en="An existing container is adopted by name; renaming switches containers and leaves the old one untouched.">按名认领已有容器；改名等于换一个容器，旧容器不受影响、也不会被自动删除。</p></div>
-
-    <label for="fImage">镜像</label>
-    <input type="text" id="fImage" spellcheck="false">
-
-    <label for="fVolume">数据卷</label>
-    <div><input type="text" id="fVolume" spellcheck="false">
-      <p class="hint" data-zh="账号/Cookie/设置都存在这个卷的 gemini.db 里。改卷 = 一套全新的服务数据（账号要重新同步）。"
-           data-en="Accounts, cookies and settings live in gemini.db inside this volume. Changing it means a fresh dataset (accounts must re-sync).">账号/Cookie/设置都存在这个卷的 gemini.db 里。改卷 = 一套全新的服务数据（账号要重新同步）。</p></div>
+    <label for="fServerBinary">服务二进制路径</label>
+    <div><input type="text" id="fServerBinary" spellcheck="false">
+      <p class="hint" data-zh="留空 = 使用插件包内附带的原生二进制（与插件二进制同目录）。一般不用改；仅开发调试时指向外部构建的 gemini-web2api。" data-en="Leave empty to use the bundled native binary shipped with this plugin. Only override it for development, pointing at an externally built gemini-web2api.">留空 = 使用插件包内附带的原生二进制（与插件二进制同目录）。一般不用改；仅开发调试时指向外部构建的 gemini-web2api。</p></div>
 
     <label for="fEnvFile">.env 路径</label>
     <div><input type="text" id="fEnvFile" spellcheck="false">
@@ -187,9 +179,9 @@
     <label><input type="checkbox" id="fEnabled"> <span data-zh="自动托管（没在跑就拉起）" data-en="Auto-supervise (start when down)">自动托管（没在跑就拉起）</span></label>
     <label><input type="checkbox" id="fForwardEnabled"> <span data-zh="插件转发（客户端经本插件访问 Web2API）" data-en="Plugin forwarding (clients reach Web2API via this plugin)">插件转发（客户端经本插件访问 Web2API）</span></label>
   </div>
-  <p class="hint" data-zh="改容器名、镜像、数据卷、监听地址/端口后，需要点「重启服务」（或先停再启动）才生效；已有同名容器在跑时插件直接认领，不会重建。"
-     data-en="After changing container name, image, volume or listen address/port, click Restart (or Stop then Start) to apply; a running container with the same name is adopted as-is, never recreated.">
-    改容器名、镜像、数据卷、监听地址/端口后，需要点「重启服务」（或先停再启动）才生效；已有同名容器在跑时插件直接认领，不会重建。
+  <p class="hint" data-zh="改监听地址/端口、服务二进制路径后，需要点「重启服务」（或先停再启动）才生效；账号/Cookie/设置都存在插件数据目录的 gemini.db 里。"
+     data-en="After changing the listen address/port or the server binary path, click Restart (or Stop then Start) to apply. Accounts, cookies and settings live in gemini.db inside the plugin data directory.">
+    改监听地址/端口、服务二进制路径后，需要点「重启服务」（或先停再启动）才生效；账号/Cookie/设置都存在插件数据目录的 gemini.db 里。
   </p>
 
   <div class="row" style="margin-top:12px">
@@ -204,7 +196,7 @@
     <span>
       <select id="logSource">
         <option value="supervisor" data-zh="监督者日志" data-en="Supervisor">监督者日志</option>
-        <option value="docker" data-zh="容器日志" data-en="Container">容器日志</option>
+        <option value="server" data-zh="服务进程日志" data-en="Server">服务进程日志</option>
       </select>
       <button type="button" id="btnLogs" data-zh="刷新日志" data-en="Refresh log">刷新日志</button>
     </span>
@@ -252,7 +244,7 @@
     loadFailed: { zh: '读取失败', en: 'Load failed' },
     actionFailed: { zh: '操作失败', en: 'Action failed' },
     unknownErr: { zh: '未知错误', en: 'Unknown error' },
-    confirmStop: { zh: '停止后监督循环不会自动拉起容器，直到点「启动服务」。确定停止？', en: 'After stopping, the supervisor will not relaunch the container until you click Start. Stop now?' },
+    confirmStop: { zh: '停止后监督循环不会自动拉起服务进程，直到点「启动服务」。确定停止？', en: 'After stopping, the supervisor will not relaunch the server process until you click Start. Stop now?' },
     envPresent: { zh: '.env 存在，token 在里面（本插件不保存也不回显，每次调用现读）。', en: 'The .env file exists; tokens live there (this plugin never stores or shows them, it reads them per call).' },
     envMissing: { zh: '.env 不存在：探活与账号检查会失败，请确认路径。', en: 'The .env file is missing: health/account checks will fail, please verify the path.' },
     direct: { zh: '直连（未配置隔离身份）', en: 'Direct (no isolation identity)' },
@@ -305,9 +297,7 @@
   function fillForm(cfg) {
     if (!cfg) return;
     $('fEnabled').checked = !!cfg.enabled;
-    $('fContainer').value = cfg.containerName || '';
-    $('fImage').value = cfg.image || '';
-    $('fVolume').value = cfg.volume || '';
+    $('fServerBinary').value = cfg.serverBinary || '';
     $('fEnvFile').value = cfg.envFile || '';
     $('envHint').textContent = (cfg.envFilePresent ? t('envPresent') : t('envMissing')) + (cfg.envFile ? ' ' + cfg.envFile : '');
     $('fHost').value = cfg.host || '';
@@ -330,17 +320,17 @@
     $('stResident').textContent = resident ? t('running') : t('notResident');
     $('stResident').className = resident ? 'ok' : 'warnTxt';
     if (!st || !Object.keys(st).length) {
-      ['stContainer','stHealth','stAccount','stRuntime','stKeeper','stPresent','stIso','stForward','stHeld','stUpdated'].forEach(function (id) { text($(id), '—'); });
+      ['stServer','stHealth','stAccount','stRuntime','stKeeper','stPresent','stIso','stForward','stHeld','stUpdated'].forEach(function (id) { text($(id), '—'); });
       $('stAlerts').textContent = alerts.length ? alerts.join(', ') : '—';
       setActionDisabled(true);
       $('foot').textContent = t('footer', { version: (data && data.version) || '—', dir: (data && data.dataDir) || '—' });
       return;
     }
-    var c = st.container || {};
+    var c = st.server || {};
     var cText = !c.exists ? t('missing')
-      : ((c.running ? t('running') : t('stopped')) + ' · ' + (c.status || '') + (c.pid ? ' · pid ' + c.pid : '') + (c.image ? ' · ' + c.image : ''));
-    $('stContainer').textContent = cText;
-    $('stContainer').className = c.running ? 'ok' : (c.exists ? 'warnTxt' : 'bad');
+      : ((c.running ? t('running') : t('stopped')) + (c.pid ? ' · pid ' + c.pid : '') + (c.version ? ' · ' + c.version : ''));
+    $('stServer').textContent = cText;
+    $('stServer').className = c.running ? 'ok' : (c.exists ? 'warnTxt' : 'bad');
 
     var h = st.health || {};
     $('stHealth').textContent = h.ok ? (h.count != null ? h.count + ' models · ' : '') + (h.latencyMs != null ? h.latencyMs + 'ms' : '') : (h.error || '—');
@@ -501,7 +491,7 @@
       if (data.configured) {
         var eg = data.egress || {};
         $('isoSummary').textContent = data.identity +
-          (eg && eg.proxyUrl ? ' · ' + eg.proxyUrl + '（容器内 ' + (eg.containerProxyUrl || '') + '）' : '') +
+          (eg && eg.proxyUrl ? ' · ' + eg.proxyUrl : '') +
           ' · bound=' + (data.bound === true ? t('yes') : data.bound === false ? t('no') : '?');
       } else {
         $('isoSummary').textContent = data.detail || t('direct');
@@ -521,9 +511,7 @@
     ev.preventDefault();
     var patch = {
       enabled: $('fEnabled').checked,
-      containerName: $('fContainer').value.trim(),
-      image: $('fImage').value.trim(),
-      volume: $('fVolume').value.trim(),
+      serverBinary: $('fServerBinary').value.trim(),
       envFile: $('fEnvFile').value.trim(),
       host: $('fHost').value.trim(),
       keeperPluginId: $('fKeeperId').value.trim(),

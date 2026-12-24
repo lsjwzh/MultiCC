@@ -1,9 +1,9 @@
 [package]
 name = "gemini-web2api"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 publish = false
-description = "MultiCC plugin: supervise the local gemini-web2api Docker service (cookies supplied by gemini-session-keeper, optional egress via browser isolation)"
+description = "MultiCC plugin: run the local gemini-web2api service natively (bundled binary supervised by this plugin; cookies supplied by gemini-session-keeper, optional egress via browser isolation)"
 license = "MIT"
 
 [[bin]]

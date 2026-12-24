@@ -6,8 +6,8 @@
 #   scripts/install-local.sh [插件目录的上级，默认 ~/.multicc/plugins]
 #
 # 支持常驻插件的 MultiCC 会在 30 秒内发现新版本并重启常驻进程。
-# 注意：本插件按名认领既有的 gemini-web2api Docker 容器（同名、同卷、同一份 .env），
-# 不会新建第二套数据；装上后由 MultiCC 面板确认状态即可。切换与回滚见 README.md。
+# 服务二进制（bin/<os>-<arch>/gemini-web2api）与插件二进制并排安装，由常驻进程拉起。
+# 切换与回滚见 README.md。
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -21,7 +21,7 @@ DEST="$PARENT/gemini-web2api"
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/gemini-web2api.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/gemini-web2api"
-cp "$ROOT/plugin.json" "$ROOT/README.md" "$STAGE/gemini-web2api/"
+cp "$ROOT/plugin.json" "$ROOT/README.md" "$ROOT/THIRD_PARTY.md" "$STAGE/gemini-web2api/"
 cp -R "$ROOT/ui" "$ROOT/bin" "$STAGE/gemini-web2api/"
 
 mkdir -p "$PARENT"

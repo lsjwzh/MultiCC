@@ -1,4 +1,4 @@
-//! 监督者配置：容器名、镜像、数据卷、.env 路径、监听地址，以及对 keeper / 隔离插件的依赖声明。
+//! 监督者配置：服务二进制路径、.env 路径、监听地址，以及对 keeper / 隔离插件的依赖声明。
 //!
 //! 本插件不保存任何密钥：ADMIN_TOKEN / API_KEY 每次调用前从 envFile 读（和 keeper 同一约定），
 //! 这样 Web2API 换 token 不用改两处配置。插件间依赖没有声明式字段（网关 requires 白名单里没有），
@@ -8,21 +8,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_IMAGE: &str =
-    "ghcr.io/zexadev/gemini-web2api-go:v4.37.0@sha256:530b1f2e43b8851e3a82f0d733fc0b902ac10b2cf22067bc642ec7f15b134701";
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
-    /// 自动托管：容器没在跑就拉起（手动 stop 后保持停机，直到 start）。
+    /// 自动托管：服务进程没在跑就拉起（手动 stop 后保持停机，直到 start）。
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default = "default_container")]
-    pub container_name: String,
-    #[serde(default = "default_image")]
-    pub image: String,
-    #[serde(default = "default_volume")]
-    pub volume: String,
+    /// 本地原生服务二进制路径；留空 = 用包内附带二进制（与插件二进制同目录的 gemini-web2api）。
+    #[serde(default)]
+    pub server_binary: String,
     #[serde(default)]
     pub env_file: String,
     #[serde(default = "default_host")]
@@ -55,15 +49,6 @@ pub struct Config {
 
 fn default_true() -> bool {
     true
-}
-fn default_container() -> String {
-    "gemini-web2api".to_string()
-}
-fn default_image() -> String {
-    DEFAULT_IMAGE.to_string()
-}
-fn default_volume() -> String {
-    "gemini-web2api-data".to_string()
 }
 fn default_host() -> String {
     "127.0.0.1".to_string()
@@ -122,9 +107,7 @@ impl Config {
     pub fn default_for(_data_dir: &Path) -> Self {
         Self {
             enabled: true,
-            container_name: default_container(),
-            image: default_image(),
-            volume: default_volume(),
+            server_binary: String::new(),
             env_file: home_dir()
                 .join("gemini-web2api")
                 .join(".env")
@@ -200,18 +183,14 @@ impl Config {
     }
 
     pub fn sanitize(&mut self) {
-        if self.container_name.trim().is_empty() {
-            self.container_name = default_container();
-        }
-        self.container_name = self.container_name.trim().to_string();
-        if self.image.trim().is_empty() {
-            self.image = default_image();
-        }
-        self.image = self.image.trim().to_string();
-        if self.volume.trim().is_empty() {
-            self.volume = default_volume();
-        }
-        self.volume = self.volume.trim().to_string();
+        self.server_binary = {
+            let trimmed = self.server_binary.trim().to_string();
+            if trimmed.is_empty() {
+                trimmed
+            } else {
+                expand_tilde(&trimmed)
+            }
+        };
         self.env_file = expand_tilde(&self.env_file);
         if self.env_file.is_empty() {
             self.env_file = home_dir()
@@ -265,14 +244,8 @@ impl Config {
         if let Some(v) = obj.get("enabled").and_then(Value::as_bool) {
             self.enabled = v;
         }
-        if let Some(v) = obj.get("containerName").and_then(Value::as_str) {
-            self.container_name = v.trim().to_string();
-        }
-        if let Some(v) = obj.get("image").and_then(Value::as_str) {
-            self.image = v.trim().to_string();
-        }
-        if let Some(v) = obj.get("volume").and_then(Value::as_str) {
-            self.volume = v.trim().to_string();
+        if let Some(v) = obj.get("serverBinary").and_then(Value::as_str) {
+            self.server_binary = v.trim().to_string();
         }
         if let Some(v) = obj.get("envFile").and_then(Value::as_str) {
             self.env_file = v.trim().to_string();
@@ -324,9 +297,7 @@ impl Config {
     pub fn redacted_json(&self) -> Value {
         json!({
             "enabled": self.enabled,
-            "containerName": self.container_name,
-            "image": self.image,
-            "volume": self.volume,
+            "serverBinary": self.server_binary,
             "envFile": self.env_file,
             "envFilePresent": Path::new(&self.env_file).is_file(),
             "host": self.host,

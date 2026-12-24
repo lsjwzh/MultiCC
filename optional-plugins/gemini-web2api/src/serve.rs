@@ -3,8 +3,8 @@
 //!
 //! - 同一个数据目录只允许一个常驻进程（flock）：MultiCC 平滑重启时新旧两份可能短暂并存，
 //!   新的等旧的退出，最多等 15 秒，等不到就退出码 75，由 MultiCC 退避重启。
-//! - 拿到锁后发 hello，然后在单独线程里跑监督循环（Docker 容器托管与周期巡检）。
-//! - 标准输入读到结束（MultiCC 退出、重启或停掉插件）：监督循环退出，但已在跑的容器保持现状（不连带停）。
+//! - 拿到锁后发 hello，然后在单独线程里跑监督循环（本地服务进程托管与周期巡检）。
+//! - 标准输入读到结束（MultiCC 退出、重启或停掉插件）：监督循环退出，本地服务子进程一并停掉（换进程重启后新进程重新拉起）。
 //! - SIGTERM / SIGINT 同样结束监督循环。
 
 use crate::commands::{self, Ctx};
@@ -125,7 +125,7 @@ pub fn run(data_dir: &Path) -> i32 {
     let watch_shared = shared.clone();
     std::thread::spawn(move || loop {
         if SIGNALLED.load(Ordering::SeqCst) {
-            log::info("收到退出信号：结束监督循环后退出（容器保持现状）");
+            log::info("收到退出信号：结束监督循环后退出（本地服务进程一并停掉）");
             // 先投递 Shutdown 再置 stopping：顺序反了时监督循环可能先看到
             // stopping=true 在循环顶部直接退出、还没排空队列，Shutdown 分支
             // 里的路由注销被跳过（supervisor::run 收尾还会再兜底注销一次）。
@@ -161,7 +161,7 @@ pub fn run(data_dir: &Path) -> i32 {
                 });
             }
         }
-        log::info("标准输入已结束：结束监督循环后退出（容器保持现状）");
+        log::info("标准输入已结束：结束监督循环后退出（本地服务进程一并停掉）");
         stdin_shared.send(Action::Shutdown);
         stdin_shared.stopping.store(true, Ordering::SeqCst);
     });
