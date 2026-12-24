@@ -1,5 +1,5 @@
 use super::{
-    catalog::{self, Asset},
+    catalog::{self, Asset, Dependency},
     discovery,
 };
 use multicc_core::plugin_routes::package;
@@ -10,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Debug)]
 pub(super) struct Failure {
     pub status: u16,
     pub code: &'static str,
@@ -142,7 +143,13 @@ impl Stage {
         Ok(Self(path, std::cell::Cell::new(false)))
     }
 
-    pub fn prepare(root: &Path, id: &str, version: &str, bytes: Vec<u8>) -> Result<Self> {
+    pub fn prepare(
+        root: &Path,
+        id: &str,
+        version: &str,
+        bytes: Vec<u8>,
+        expected_dependencies: &[Dependency],
+    ) -> Result<Self> {
         let stage = Self::create(root, id)?;
         let incoming = stage.0.join("incoming");
         package::unpack(bytes, incoming.join(id)).map_err(|e| Failure::new(422, "package", e))?;
@@ -161,6 +168,15 @@ impl Stage {
                     "the package is version {}, the list says {version}",
                     plugin.manifest["version"]
                 ),
+            ));
+        }
+        if catalog::parse_dependencies(&plugin.manifest["dependencies"]).as_deref()
+            != Some(expected_dependencies)
+        {
+            return Err(Failure::new(
+                422,
+                "mismatch",
+                format!("the package dependencies do not match the signed catalog for {id}"),
             ));
         }
         let binary = plugin.binary.ok_or_else(|| {

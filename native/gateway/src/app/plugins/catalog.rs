@@ -80,6 +80,50 @@ pub(super) struct Asset {
     pub local: bool,
 }
 
+#[derive(Clone)]
+pub(super) struct Candidate {
+    pub asset: Asset,
+    pub dependencies: Vec<Dependency>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Dependency {
+    pub id: String,
+    pub version: String,
+    pub required: bool,
+}
+
+pub(super) fn parse_dependencies(value: &Value) -> Option<Vec<Dependency>> {
+    if value.is_null() {
+        return Some(Vec::new());
+    }
+    value
+        .as_array()?
+        .iter()
+        .map(|dependency| {
+            let id = dependency["id"].as_str().filter(|id| install_id(id))?;
+            let version = dependency["version"].as_str()?.trim();
+            if catalog::terms(version).is_none() {
+                return None;
+            }
+            let required = if dependency["required"].is_null() {
+                true
+            } else {
+                dependency["required"].as_bool()?
+            };
+            Some(Dependency {
+                id: id.to_owned(),
+                version: version.to_owned(),
+                required,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn satisfies(version: &str, range: &str) -> bool {
+    catalog::satisfies(version, range)
+}
+
 fn asset(version: &str, value: &Value, local: bool, sources: &Sources) -> Option<Asset> {
     let url = Url::parse(value["url"].as_str()?).ok()?;
     let sha256 = value["sha256"].as_str()?;
@@ -171,6 +215,11 @@ fn accepted(body: &[u8], sig: &[u8], meta: &Value, sources: &Sources) -> Result<
                         else {
                             return true;
                         };
+                        if parse_dependencies(&r["dependencies"]).is_none_or(|dependencies| {
+                            dependencies.iter().any(|dependency| dependency.id == id)
+                        }) {
+                            return true;
+                        }
                         match &r["assets"] {
                             Value::Null => false,
                             Value::Object(map) => map.iter().any(|(platform, a)| {
@@ -197,6 +246,20 @@ fn accepted(body: &[u8], sig: &[u8], meta: &Value, sources: &Sources) -> Result<
             _ => return false,
         }
         seen.insert(id)
+    });
+    let ids: HashSet<String> = rows
+        .iter()
+        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+        .collect();
+    rows.retain(|row| {
+        row["distribution"] == "builtin"
+            || items(&row["releases"]).iter().all(|release| {
+                parse_dependencies(&release["dependencies"]).is_some_and(|dependencies| {
+                    dependencies
+                        .iter()
+                        .all(|dependency| ids.contains(&dependency.id))
+                })
+            })
     });
     Ok(Snapshot {
         index,
@@ -369,7 +432,7 @@ pub(crate) async fn run(app: Arc<App>) {
 
 pub(super) struct CatalogView {
     pub payload: Value,
-    pub assets: std::collections::HashMap<String, Asset>,
+    pub candidates: std::collections::HashMap<String, Candidate>,
 }
 
 pub(super) async fn payload(
