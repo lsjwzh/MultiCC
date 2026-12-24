@@ -2,10 +2,15 @@
 //!
 //! On macOS, GUI/launchd processes often inherit a minimal PATH containing only
 //! `/usr/bin:/bin:/usr/sbin:/sbin`, where `/usr/bin/git` is a Command Line Tools
-//! shim that fails when CLT is not installed. This resolver checks an explicit
-//! override (`MULTICC_GIT_BIN`), the MultiCC portable Git (`~/.multicc/git/bin/git`),
-//! every executable `git` entry on `PATH` (skipping `/usr/bin/git` when CLT is
-//! absent), and standard macOS installation locations.
+//! shim that fails when CLT is not installed. On Windows, a running desktop or
+//! service process does not inherit PATH updates after Git is installed (or Git
+//! may be installed in Git-Bash-only mode). On Linux, user-space installs such
+//! as Linuxbrew or `~/.local/bin` may be absent from a GUI/systemd PATH.
+//!
+//! This resolver checks an explicit override (`MULTICC_GIT_BIN`), the MultiCC
+//! portable Git on macOS (`~/.multicc/git/bin/git`), every executable `git`
+//! entry on `PATH` (skipping `/usr/bin/git` on macOS when CLT is absent), and
+//! standard platform installation locations.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -19,6 +24,62 @@ const MACOS_FALLBACK_GITS: &[&str] = &[
     "/opt/local/bin/git",
     "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
 ];
+const LINUX_FALLBACK_GITS: &[&str] = &["/usr/local/bin/git", "/home/linuxbrew/.linuxbrew/bin/git"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    MacOs,
+    Windows,
+    Linux,
+    Other,
+}
+
+impl Platform {
+    pub fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(windows) {
+            Self::Windows
+        } else if cfg!(target_os = "linux") {
+            Self::Linux
+        } else {
+            Self::Other
+        }
+    }
+
+    fn git_file_name(self) -> &'static str {
+        match self {
+            Self::Windows => "git.exe",
+            _ => "git",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FallbackRoots {
+    pub program_files: Option<PathBuf>,
+    pub program_files_x86: Option<PathBuf>,
+    pub local_app_data: Option<PathBuf>,
+    pub system_root: Option<PathBuf>,
+}
+
+impl FallbackRoots {
+    pub fn from_env() -> Self {
+        let env_path = |key: &str| {
+            std::env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        Self {
+            program_files: env_path("ProgramFiles"),
+            program_files_x86: env_path("ProgramFiles(x86)"),
+            local_app_data: env_path("LOCALAPPDATA"),
+            system_root: env_path("SystemRoot")
+                .or_else(|| env_path("SYSTEMROOT"))
+                .or_else(|| env_path("windir")),
+        }
+    }
+}
 
 pub fn env_home() -> Option<PathBuf> {
     #[cfg(windows)]
@@ -69,16 +130,23 @@ pub fn is_executable(path: &Path) -> bool {
     }
 }
 
-pub fn find_all_in_path_env(name: &str, path_env: Option<&OsString>) -> Vec<PathBuf> {
+pub fn find_all_in_path_env_for(
+    name: &str,
+    path_env: Option<&OsString>,
+    platform: Platform,
+) -> Vec<PathBuf> {
     let Some(path) = path_env else {
         return Vec::new();
     };
-    #[cfg(windows)]
-    let name = format!("{name}.exe");
+    let file_name = if platform == Platform::Windows && !name.ends_with(".exe") {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    };
     let mut seen = HashSet::new();
     let mut results = Vec::new();
     for dir in std::env::split_paths(path) {
-        let candidate = dir.join(Path::new(&name));
+        let candidate = dir.join(Path::new(&file_name));
         let candidate = if candidate.is_absolute() {
             candidate
         } else {
@@ -92,6 +160,10 @@ pub fn find_all_in_path_env(name: &str, path_env: Option<&OsString>) -> Vec<Path
         }
     }
     results
+}
+
+pub fn find_all_in_path_env(name: &str, path_env: Option<&OsString>) -> Vec<PathBuf> {
+    find_all_in_path_env_for(name, path_env, Platform::current())
 }
 
 pub fn find_all_in_path(name: &str) -> Vec<PathBuf> {
@@ -111,10 +183,84 @@ pub fn macos_clt_installed() -> bool {
         .is_ok_and(|status| status.success())
 }
 
-fn path_includes_usr_bin(path_env: Option<&OsString>) -> bool {
-    match path_env {
-        None => true,
-        Some(path) => std::env::split_paths(path).any(|dir| dir == Path::new("/usr/bin")),
+fn normalize_win_dir(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn path_allows_fallbacks(
+    path_env: Option<&OsString>,
+    platform: Platform,
+    roots: &FallbackRoots,
+) -> bool {
+    let Some(path) = path_env else {
+        return true;
+    };
+    match platform {
+        Platform::MacOs | Platform::Linux | Platform::Other => {
+            std::env::split_paths(path).any(|dir| dir == Path::new("/usr/bin"))
+        }
+        Platform::Windows => {
+            let expected = roots
+                .system_root
+                .as_deref()
+                .map(|root| format!("{}/system32", normalize_win_dir(root)));
+            std::env::split_paths(path).any(|dir| {
+                let norm = normalize_win_dir(&dir);
+                expected.as_deref() == Some(norm.as_str()) || norm.ends_with("/windows/system32")
+            })
+        }
+    }
+}
+
+fn platform_fallback_paths(
+    platform: Platform,
+    home: Option<&Path>,
+    roots: &FallbackRoots,
+) -> Vec<PathBuf> {
+    match platform {
+        Platform::MacOs => MACOS_FALLBACK_GITS.iter().map(PathBuf::from).collect(),
+        Platform::Linux => {
+            let mut list: Vec<PathBuf> = LINUX_FALLBACK_GITS.iter().map(PathBuf::from).collect();
+            if let Some(home_dir) = home {
+                list.push(home_dir.join(".local/bin/git"));
+            }
+            list
+        }
+        Platform::Windows => {
+            let mut list = Vec::new();
+            if let Some(pf) = roots.program_files.as_deref() {
+                list.push(pf.join("Git").join("cmd").join("git.exe"));
+                list.push(pf.join("Git").join("bin").join("git.exe"));
+            }
+            if let Some(pf86) = roots.program_files_x86.as_deref() {
+                list.push(pf86.join("Git").join("cmd").join("git.exe"));
+                list.push(pf86.join("Git").join("bin").join("git.exe"));
+            }
+            if let Some(local) = roots.local_app_data.as_deref() {
+                list.push(
+                    local
+                        .join("Programs")
+                        .join("Git")
+                        .join("cmd")
+                        .join("git.exe"),
+                );
+                list.push(
+                    local
+                        .join("Programs")
+                        .join("Git")
+                        .join("bin")
+                        .join("git.exe"),
+                );
+            }
+            if let Some(home_dir) = home {
+                list.push(home_dir.join("scoop").join("shims").join("git.exe"));
+            }
+            list
+        }
+        Platform::Other => Vec::new(),
     }
 }
 
@@ -122,12 +268,15 @@ fn path_includes_usr_bin(path_env: Option<&OsString>) -> bool {
 /// 1. `MULTICC_GIT_BIN` (if set and executable)
 /// 2. `~/.multicc/git/bin/git` (macOS portable Git)
 /// 3. All executable `git` binaries on `PATH`
-/// 4. Standard macOS installation locations (only when `PATH` is unset or includes `/usr/bin`)
-pub fn resolve_git_candidates_with(
+/// 4. Standard platform installation locations (only when `PATH` is unset or
+///    contains the OS system bin directory so isolated test environments are
+///    not polluted)
+pub fn resolve_git_candidates_for(
     home: Option<&Path>,
     path_env: Option<&OsString>,
     explicit_bin: Option<&OsString>,
-    is_macos: bool,
+    platform: Platform,
+    roots: &FallbackRoots,
 ) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
@@ -140,30 +289,51 @@ pub fn resolve_git_candidates_with(
     if let Some(bin) = explicit_bin.filter(|v| !v.is_empty()) {
         push(PathBuf::from(bin));
     }
-    if is_macos {
+    if platform == Platform::MacOs {
         if let Some(home_dir) = home {
             push(portable_git(home_dir));
         }
     }
-    for path in find_all_in_path_env("git", path_env) {
+    for path in find_all_in_path_env_for(platform.git_file_name(), path_env, platform) {
         push(path);
     }
-    if is_macos && path_includes_usr_bin(path_env) {
-        for fallback in MACOS_FALLBACK_GITS {
-            push(PathBuf::from(fallback));
+    if path_allows_fallbacks(path_env, platform, roots) {
+        for fallback in platform_fallback_paths(platform, home, roots) {
+            push(fallback);
         }
     }
     candidates
 }
 
+pub fn resolve_git_candidates_with(
+    home: Option<&Path>,
+    path_env: Option<&OsString>,
+    explicit_bin: Option<&OsString>,
+    is_macos: bool,
+) -> Vec<PathBuf> {
+    let platform = if is_macos {
+        Platform::MacOs
+    } else {
+        Platform::current()
+    };
+    resolve_git_candidates_for(
+        home,
+        path_env,
+        explicit_bin,
+        platform,
+        &FallbackRoots::from_env(),
+    )
+}
+
 pub fn resolve_git_candidates(home: Option<&Path>) -> Vec<PathBuf> {
     let owned_home = if home.is_none() { env_home() } else { None };
     let resolved_home = home.or(owned_home.as_deref());
-    resolve_git_candidates_with(
+    resolve_git_candidates_for(
         resolved_home,
         std::env::var_os("PATH").as_ref(),
         std::env::var_os("MULTICC_GIT_BIN").as_ref(),
-        cfg!(target_os = "macos"),
+        Platform::current(),
+        &FallbackRoots::from_env(),
     )
 }
 
@@ -279,6 +449,97 @@ mod tests {
         let path_env = std::env::join_paths([&empty]).unwrap();
         let list = resolve_git_candidates_with(Some(&root), Some(&path_env), None, true);
         assert!(list.is_empty(), "expected empty candidates, got {list:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_fallbacks_resolve_with_system32_and_stay_isolated_without_it() {
+        let root = temp_dir("windows");
+        let home = root.join("home");
+        let pf = root.join("ProgramFiles");
+        let local = root.join("LocalAppData");
+        let sys_root = root.join("Windows");
+        let sys32 = sys_root.join("System32");
+        let empty = root.join("empty");
+        fs::create_dir_all(&sys32).unwrap();
+        fs::create_dir_all(&empty).unwrap();
+
+        let pf_git = pf.join("Git/cmd/git.exe");
+        let local_git = local.join("Programs/Git/cmd/git.exe");
+        let scoop_git = home.join("scoop/shims/git.exe");
+        make_exec(&pf_git);
+        make_exec(&local_git);
+        make_exec(&scoop_git);
+
+        let roots = FallbackRoots {
+            program_files: Some(pf),
+            program_files_x86: None,
+            local_app_data: Some(local),
+            system_root: Some(sys_root),
+        };
+        let normal_path = std::env::join_paths([&sys32]).unwrap();
+        let list = resolve_git_candidates_for(
+            Some(&home),
+            Some(&normal_path),
+            None,
+            Platform::Windows,
+            &roots,
+        );
+        assert_eq!(list, vec![pf_git, local_git, scoop_git]);
+
+        let isolated_path = std::env::join_paths([&empty]).unwrap();
+        let isolated = resolve_git_candidates_for(
+            Some(&home),
+            Some(&isolated_path),
+            None,
+            Platform::Windows,
+            &roots,
+        );
+        assert!(
+            isolated.is_empty(),
+            "expected empty candidates, got {isolated:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn linux_fallbacks_resolve_home_local_bin_and_stay_isolated_without_usr_bin() {
+        let root = temp_dir("linux");
+        let home = root.join("home");
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+
+        let local_git = home.join(".local/bin/git");
+        make_exec(&local_git);
+
+        let roots = FallbackRoots::default();
+        let normal_path = std::env::join_paths([Path::new("/usr/bin")]).unwrap();
+        let list = resolve_git_candidates_for(
+            Some(&home),
+            Some(&normal_path),
+            None,
+            Platform::Linux,
+            &roots,
+        );
+        assert!(
+            list.contains(&local_git),
+            "expected {local_git:?} in {list:?}"
+        );
+
+        let isolated_path = std::env::join_paths([&empty]).unwrap();
+        let isolated = resolve_git_candidates_for(
+            Some(&home),
+            Some(&isolated_path),
+            None,
+            Platform::Linux,
+            &roots,
+        );
+        assert!(
+            isolated.is_empty(),
+            "expected empty candidates, got {isolated:?}"
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 }
