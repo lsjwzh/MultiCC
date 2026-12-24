@@ -26,6 +26,7 @@ use multicc_core::cli_capability;
 use multicc_core::cli_switch::SUPPORTED_CHAT_CLIS;
 use multicc_core::cli_tools_runtime::{official_specs, Runtime};
 use multicc_core::cli_upstream_version;
+use multicc_core::desktop_release;
 use multicc_core::dotenv;
 use multicc_core::homebrew_takeover;
 use multicc_core::http_gate::{query_param, QueryParam};
@@ -263,6 +264,7 @@ fn build_runtime() -> Runtime {
     let specs = official_specs(&catalog_doc["updates"]);
     let npm_packages = catalog_doc["npmPackages"].clone();
     let pypi_packages = catalog_doc["pypiPackages"].clone();
+    let desktop_packages = catalog_doc["desktopPackages"].clone();
 
     let mut catalog = Vec::with_capacity(SUPPORTED_CHAT_CLIS.len());
     for id in SUPPORTED_CHAT_CLIS {
@@ -298,6 +300,7 @@ fn build_runtime() -> Runtime {
         "supported": SUPPORTED_CHAT_CLIS,
         "npmPackages": npm_packages,
         "pypiPackages": pypi_packages,
+        "desktopPackages": desktop_packages,
         "catalog": catalog,
     }))
 }
@@ -508,9 +511,8 @@ async fn fetch_latest_version(app: &App, pkg: &str) -> Value {
     json!({ "version": null, "registry": null })
 }
 
-/// Newest release `dsh_runtime_install.sh` would install, read from the same
-/// PyPI simple index (PEP 691 JSON). There is no registry for the install
-/// environment to pin, so `registry` stays null.
+/// Newest release of a generic PyPI-backed CLI. dsh uses the official Desktop
+/// feed below instead, so there is no registry for its install environment.
 async fn fetch_pypi_latest(app: &App, project: &str) -> Value {
     let Ok(url) = reqwest::Url::parse(&pypi_release::index_url(project)) else {
         return json!({ "version": null, "registry": null });
@@ -538,6 +540,29 @@ async fn fetch_pypi_latest(app: &App, project: &str) -> Value {
                     std::env::consts::ARCH,
                 )
             }),
+        _ => None,
+    };
+    json!({ "version": version, "registry": null })
+}
+
+async fn fetch_desktop_latest(app: &App) -> Value {
+    let Some(feed) = desktop_release::feed_url(std::env::consts::OS, std::env::consts::ARCH) else {
+        return json!({ "version": null, "registry": null });
+    };
+    let Ok(url) = reqwest::Url::parse(feed) else {
+        return json!({ "version": null, "registry": null });
+    };
+    let request = crate::outbound::Request {
+        method: reqwest::Method::GET,
+        url,
+        headers: vec![("User-Agent".into(), "multicc-cli-version-check/1.0".into())],
+        body: None,
+        timeout: UPSTREAM_FETCH_TIMEOUT,
+        follow_redirects: true,
+        max_body: Some(64 * 1024),
+    };
+    let version = match app.outbound.send(request).await {
+        Ok(reply) if reply.status == 200 => desktop_release::latest(&reply.body),
         _ => None,
     };
     json!({ "version": version, "registry": null })
@@ -610,7 +635,9 @@ async fn collect_versions(app: &App, state: &CliToolsState, force: bool) -> Valu
             let futures = probes.into_iter().map(|item| async move {
                 let family = item["family"].clone();
                 let pkg = item["pkg"].as_str().unwrap_or_default().to_owned();
-                let result = if item["source"] == "pypi" {
+                let result = if item["source"] == "desktop" {
+                    fetch_desktop_latest(app).await
+                } else if item["source"] == "pypi" {
                     fetch_pypi_latest(app, &pkg).await
                 } else {
                     fetch_latest_version(app, &pkg).await
@@ -925,10 +952,10 @@ async fn handle_install_or_upgrade(
 
     let mut child_env = build_child_env(app, &environment["patch"]).await;
     if target == "dsh" {
-        // The PyPI installer takes its pin from the environment, not argv.
-        if let Some(version) = requested_version.as_deref() {
-            child_env.insert("DSH_RUNTIME_VERSION".into(), version.to_owned());
-        }
+        // The fixed Desktop URL always selects the current stable bundle.
+        // An explicit version is intentionally ignored because DeepSeek does
+        // not publish versioned standalone CLI archives.
+        child_env.remove("DSH_RUNTIME_VERSION");
     }
     spawn_install_job(
         state.clone(),

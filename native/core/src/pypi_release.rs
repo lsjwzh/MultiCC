@@ -1,11 +1,7 @@
-//! Upstream version of a CLI that ships as PyPI platform wheels: dsh's
-//! `deepseek-harness-runtime-bin` (see `cli_capability::DSH_UPDATE`).
+//! Upstream version helper for CLI packages that publish PyPI platform wheels.
 //!
-//! Reads the PEP 691 JSON flavour of the simple index and applies the channel
-//! rule `dsh_runtime_install.sh` installs by: the highest rc or final release
-//! that has a non-yanked wheel for this host. Alpha, beta, dev and post builds
-//! are skipped, as the script skips them, so the version check never offers a
-//! release the upgrade job would not install.
+//! Reads the PEP 691 JSON flavour of a simple index and selects the highest rc
+//! or final release with a non-yanked wheel for the current host.
 use serde_json::Value;
 
 /// PEP 691 media type of the JSON simple index.

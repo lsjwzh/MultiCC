@@ -262,6 +262,8 @@ pub struct Update {
     /// PyPI project its published version is read from instead of npm
     /// (see [`crate::pypi_release`]).
     pub pypi: Option<&'static str>,
+    /// Official Desktop feed used for a CLI bundled inside a Desktop app.
+    pub desktop: Option<&'static str>,
     /// Official install/upgrade command (absent: no script).
     pub command: Option<&'static str>,
     /// One-line label shown in place of a long embedded script.
@@ -273,28 +275,56 @@ pub struct Update {
 const UPDATE: Update = Update {
     package: None,
     pypi: None,
+    desktop: None,
     command: None,
     display: None,
     manual: None,
 };
 
-/// PyPI project carrying dsh as a self-contained native executable.
-pub const DSH_RUNTIME_PYPI: &str = "deepseek-harness-runtime-bin";
-/// Installs [`DSH_RUNTIME_PYPI`] into `~/.local/share/dsh-runtime/<version>`
-/// and points `~/.local/bin/dsh` at it; run through `bash -c` by the job.
-pub const DSH_RUNTIME_INSTALL: &str = include_str!("dsh_runtime_install.sh");
+/// Installs the official Desktop bundle and links its embedded dsh launcher.
+pub const DSH_DESKTOP_INSTALL: &str = include_str!("dsh_desktop_install.sh");
+/// Windows installer command for the official x64 Desktop bundle.
+pub const DSH_DESKTOP_INSTALL_WINDOWS: &str = concat!(
+    "powershell -NoProfile -ExecutionPolicy Bypass -Command \"",
+    "$ErrorActionPreference='Stop';",
+    "$exe=Join-Path $env:TEMP 'deepseek-harness-latest.exe';",
+    "Invoke-WebRequest -UseBasicParsing -Uri 'https://download.deepseek.com/desktop/dsh-latest-windows-x64.exe' -OutFile $exe;",
+    "Start-Process -FilePath $exe -ArgumentList '/S' -Wait;",
+    "$bin=Join-Path $env:LOCALAPPDATA 'Programs\\DeepSeek Harness\\resources\\runtime\\cli\\bin';",
+    "$launcher=Join-Path $bin 'dsh.cmd';",
+    "if (!(Test-Path -LiteralPath $launcher)) { throw 'DeepSeek Desktop installed without dsh.cmd' };",
+    "$local=Join-Path $env:USERPROFILE '.local\\bin'; New-Item -ItemType Directory -Force -Path $local | Out-Null;",
+    "$wrapper=Join-Path $local 'dsh.cmd';",
+    "[IO.File]::WriteAllLines($wrapper,@('@echo off',('call '+[char]34+$launcher+[char]34+' %*')));",
+    "& $wrapper --version\""
+);
 
 // npm 全局装要求系统 Node 落在 dsh 的 engines 里（0.3.0 起 ^24.22.3 || >=26.13.1），
 // 不满足时 npm 丢掉 latest 标签、又因 dsh 只发预发布版而无版本可退，报 ETARGET，
-// 一键升级永远失败。POSIX 改装官方 PyPI wheel 里的原生可执行文件：不依赖 Node、
-// Homebrew、Python，版本也从同一个 PyPI 项目读。Windows 的任务跑 `cmd /C`，仍走 npm。
-const DSH_UPDATE: Option<Update> = if cfg!(windows) {
-    npm("@deepseek-ai/dsh", "npm install -g @deepseek-ai/dsh")
+// 一键升级永远失败。macOS 改装官方 Desktop 固定包里的 dsh launcher，不依赖系统 Node
+// 或 Homebrew。Windows x64 也走官方 Desktop EXE。Linux 暂无官方固定 dsh Desktop 包，明确报不支持。
+const DSH_UPDATE: Option<Update> = if cfg!(target_os = "windows") && cfg!(target_arch = "x86_64") {
+    Some(Update {
+        desktop: Some("deepseek-harness-desktop"),
+        command: Some(DSH_DESKTOP_INSTALL_WINDOWS),
+        display: Some("DeepSeek Desktop 官方包 -> dsh"),
+        ..UPDATE
+    })
+} else if cfg!(target_os = "macos") {
+    Some(Update {
+        desktop: Some("deepseek-harness-desktop"),
+        command: Some(DSH_DESKTOP_INSTALL),
+        display: Some("DeepSeek Desktop 官方包 -> dsh"),
+        ..UPDATE
+    })
+} else if cfg!(target_os = "windows") {
+    Some(Update {
+        manual: Some("DeepSeek 暂无 Windows ARM64 官方 dsh 安装包，请使用 x64 Desktop 版"),
+        ..UPDATE
+    })
 } else {
     Some(Update {
-        pypi: Some(DSH_RUNTIME_PYPI),
-        command: Some(DSH_RUNTIME_INSTALL),
-        display: Some("PyPI deepseek-harness-runtime-bin -> ~/.local/bin/dsh"),
+        manual: Some("DeepSeek 暂无 Linux 独立 dsh curl 安装包，请从 Desktop 发布页安装"),
         ..UPDATE
     })
 };
@@ -953,6 +983,7 @@ fn update_spec(update: &Update) -> Value {
         "manual": if command.is_some() { None } else { update.manual },
         "package": update.package,
         "pypi": update.pypi,
+        "desktop": update.desktop,
     })
 }
 
@@ -966,6 +997,7 @@ fn build(families: &[Family]) -> Result<Value, String> {
     let mut updates = Map::new();
     let mut npm_packages = Map::new();
     let mut pypi_packages = Map::new();
+    let mut desktop_packages = Map::new();
     let mut bundled = Map::new();
     let mut bundled_engines = Map::new();
     let mut families_for: Vec<(&str, Vec<&str>)> =
@@ -1006,6 +1038,9 @@ fn build(families: &[Family]) -> Result<Value, String> {
             if let Some(project) = update.pypi {
                 pypi_packages.insert(family.id.into(), json!(project));
             }
+            if let Some(project) = update.desktop {
+                desktop_packages.insert(family.id.into(), json!(project));
+            }
         }
     }
 
@@ -1042,6 +1077,7 @@ fn build(families: &[Family]) -> Result<Value, String> {
         "updates": updates,
         "npmPackages": npm_packages,
         "pypiPackages": pypi_packages,
+        "desktopPackages": desktop_packages,
         "bundled": bundled,
         "bundledEngines": bundled_engines,
     }))
@@ -1177,19 +1213,21 @@ mod tests {
             value["updates"]["codex"]["command"]
         );
         let dsh = &value["updates"]["dsh"];
-        assert_eq!(dsh["auto"], true);
-        if cfg!(windows) {
-            assert_eq!(value["npmPackages"]["dsh"], "@deepseek-ai/dsh");
-            assert!(value["pypiPackages"].get("dsh").is_none());
-        } else {
+        if cfg!(target_os = "windows") && cfg!(target_arch = "x86_64") {
+            assert_eq!(dsh["auto"], true);
+            assert_eq!(dsh["command"], DSH_DESKTOP_INSTALL_WINDOWS);
+            assert_eq!(dsh["display"], "DeepSeek Desktop 官方包 -> dsh");
+            assert_eq!(value["desktopPackages"]["dsh"], "deepseek-harness-desktop");
+        } else if cfg!(target_os = "macos") {
+            assert_eq!(dsh["auto"], true);
             // The embedded script runs; clients only ever show the one-line label.
-            assert_eq!(dsh["command"], DSH_RUNTIME_INSTALL);
-            assert_eq!(
-                dsh["display"],
-                "PyPI deepseek-harness-runtime-bin -> ~/.local/bin/dsh"
-            );
-            assert_eq!(value["pypiPackages"]["dsh"], DSH_RUNTIME_PYPI);
+            assert_eq!(dsh["command"], DSH_DESKTOP_INSTALL);
+            assert_eq!(dsh["display"], "DeepSeek Desktop 官方包 -> dsh");
+            assert_eq!(value["desktopPackages"]["dsh"], "deepseek-harness-desktop");
             assert!(value["npmPackages"].get("dsh").is_none());
+        } else {
+            assert_eq!(dsh["auto"], false);
+            assert!(dsh["manual"].is_string());
         }
         assert_eq!(
             family_of("codex-exp").map(|family| family.id),

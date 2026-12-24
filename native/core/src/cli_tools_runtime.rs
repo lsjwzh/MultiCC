@@ -528,9 +528,12 @@ impl Runtime {
                 let mut registry = Map::new();
                 let mut probes = Vec::new();
                 for (family, _lane) in self.targets() {
-                    // A PyPI-shipped CLI reads its version where its installer reads it.
+                    // A Desktop-shipped CLI reads its version where its installer reads it.
+                    let desktop = &self.config["desktopPackages"][&family];
                     let pypi = &self.config["pypiPackages"][&family];
-                    let (pkg, source) = if truthy(pypi) {
+                    let (pkg, source) = if truthy(desktop) {
+                        (desktop, "desktop")
+                    } else if truthy(pypi) {
                         (pypi, "pypi")
                     } else {
                         (&self.config["npmPackages"][&family], "npm")
@@ -730,6 +733,8 @@ impl Runtime {
             entry["updateAvailable"] = Value::Bool(update);
             entry["updateSource"] = if bundled_rule {
                 json!("multiCC")
+            } else if truthy(&self.config["desktopPackages"][&family]) {
+                json!("desktop")
             } else if truthy(&self.config["pypiPackages"][&family]) {
                 json!("pypi")
             } else if truthy(&self.config["npmPackages"][&family]) {
@@ -1267,12 +1272,13 @@ mod tests {
     }
 
     #[test]
-    fn a_pypi_shipped_cli_reads_its_version_from_pypi_and_shows_its_label() {
+    fn a_desktop_shipped_cli_reads_its_version_from_the_official_feed() {
         let mut rt = Runtime::new(json!({
             "supported":["dsh"],
-            "specs":{"dsh":{"auto":true,"command":"#!/usr/bin/env bash\nset -eu\n","display":"PyPI x -> ~/.local/bin/dsh"}},
+            "specs":{"dsh":{"auto":true,"command":"#!/usr/bin/env bash\nset -eu\n","display":"Desktop x -> ~/.local/bin/dsh"}},
             "npmPackages":{},
-            "pypiPackages":{"dsh":"deepseek-harness-runtime-bin"},
+            "pypiPackages":{},
+            "desktopPackages":{"dsh":"deepseek-harness-desktop"},
             "catalog":[
                 {"id":"dsh","canonical":"dsh","family":"dsh","terminal":true,"bundled":false,"engines":[]}
             ]
@@ -1283,7 +1289,7 @@ mod tests {
         );
         assert_eq!(
             plan["probes"],
-            json!([{"family":"dsh","pkg":"deepseek-harness-runtime-bin","source":"pypi"}])
+            json!([{"family":"dsh","pkg":"deepseek-harness-desktop","source":"desktop"}])
         );
         let upstream = rt.data_request(
             "latestCommit",
@@ -1301,7 +1307,7 @@ mod tests {
         // rc.2 -> rc.4 share a core: only prerelease ordering can see the update.
         assert_eq!(entry["updateAvailable"], true);
         assert_eq!(entry["latest"], "0.3.0-rc.4");
-        assert_eq!(entry["updateSource"], "pypi");
+        assert_eq!(entry["updateSource"], "desktop");
         assert_eq!(entry["latestRegistry"], Value::Null);
         let specs =
             official_specs(&json!({"dsh":{"auto":true,"command":"long script","display":"label"}}));
