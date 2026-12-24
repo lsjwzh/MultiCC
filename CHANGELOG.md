@@ -2,6 +2,10 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.23 - Gemini Web2API plugin built-in HTTP forwarder (2026-12-24)
+
+- **Forward requests through the `gemini-web2api` plugin (0.2.0)**: the plugin now includes a built-in HTTP forwarder, so clients can reach the supervised Web2API service through the plugin port or the MultiCC service route. It also adds peer and supervisor improvements and a refreshed status UI.
+
 ## v2.27.22 - Per-line stream idle timeout for Codex lanes and Gemini optional plugins (2026-12-23)
 
 - **Configure the Codex stream idle timeout per line**: the gateway now computes a stream idle timeout for each provider line (default 90 seconds) and an optional separate value for the sub-agent line, and passes both to the Codex runner. The runner clamps values to 10-600 seconds (0 falls back to the default) instead of using a hard-coded 90 seconds, so slow lines such as Web2API that return data only after the full generation finishes can be given a longer window.
