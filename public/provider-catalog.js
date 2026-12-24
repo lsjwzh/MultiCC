@@ -206,7 +206,9 @@
       name: 'DSH',
       colour: '#4d6bfe',
       mark: 'D',
-      update: { package: '@deepseek-ai/dsh', command: 'npm install -g @deepseek-ai/dsh' },
+      // 服务端在 macOS/Linux 跑内嵌的 native/core/src/dsh_runtime_install.sh（PyPI 原生包，
+      // 不依赖 Node）；镜像只留界面上显示的那一行，与服务端的 display 一致。
+      update: { pypi: 'deepseek-harness-runtime-bin', command: 'PyPI deepseek-harness-runtime-bin -> ~/.local/bin/dsh' },
     },
     pi: {
       name: 'Pi',

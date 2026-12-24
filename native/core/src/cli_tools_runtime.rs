@@ -26,6 +26,10 @@ static NETWORK: LazyLock<Regex> = LazyLock::new(|| {
 static REQUIRED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)is required but not installed|Neither curl nor wget").unwrap()
 });
+// npm skips a release whose engines.node excludes the local Node, then finds
+// nothing to fall back to when the package only publishes prereleases.
+static NODE_ENGINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bETARGET\b|\bEBADENGINE\b").unwrap());
 fn env_key(line: &str) -> Option<&str> {
     let line = line.trim_start_matches(crate::js::is_js_whitespace_char);
     let before = line.split_once('=')?.0;
@@ -156,6 +160,8 @@ fn hint(log: &str) -> Value {
         Some("目标位置已有一个不是 npm 装的同名文件（例如 Homebrew 或其它渠道装的旧版），npm 拒绝覆盖。请先卸载那份旧安装再重试。")
     } else if REQUIRED.is_match(log) {
         Some("缺少安装所需的命令行工具（如 curl / unzip / tar）。请先安装相应工具后重试。")
+    } else if NODE_ENGINE.is_match(log) {
+        Some("npm 没找到能装在本机 Node.js 上的版本：新版的 engines.node 通常要求更高的 Node（只发预发布版的包也不会回退到旧版）。请先升级 Node.js 再重试，或在终端手动执行上面的命令查看 npm 的完整输出。")
     } else {
         None
     };
@@ -522,7 +528,13 @@ impl Runtime {
                 let mut registry = Map::new();
                 let mut probes = Vec::new();
                 for (family, _lane) in self.targets() {
-                    let pkg = &self.config["npmPackages"][&family];
+                    // A PyPI-shipped CLI reads its version where its installer reads it.
+                    let pypi = &self.config["pypiPackages"][&family];
+                    let (pkg, source) = if truthy(pypi) {
+                        (pypi, "pypi")
+                    } else {
+                        (&self.config["npmPackages"][&family], "npm")
+                    };
                     if !truthy(pkg)
                         || !truthy(&input["versions"][&family]["available"])
                         || (family == "claude" && truthy(&input["baseline"]))
@@ -530,7 +542,7 @@ impl Runtime {
                         initial.insert(family.clone(), Value::Null);
                         registry.insert(family, Value::Null);
                     } else {
-                        probes.push(json!({"family":family,"pkg":pkg}));
+                        probes.push(json!({"family":family,"pkg":pkg,"source":source}));
                     }
                 }
                 json!({"cached":false,"at":now,"initial":initial,"registry":registry,"probes":probes})
@@ -718,6 +730,8 @@ impl Runtime {
             entry["updateAvailable"] = Value::Bool(update);
             entry["updateSource"] = if bundled_rule {
                 json!("multiCC")
+            } else if truthy(&self.config["pypiPackages"][&family]) {
+                json!("pypi")
             } else if truthy(&self.config["npmPackages"][&family]) {
                 json!("npm")
             } else {
@@ -948,7 +962,12 @@ pub fn official_specs(input: &Value) -> Value {
             out.insert(
                 family.clone(),
                 if truthy(&spec["auto"]) {
-                    json!({"auto":true,"command":spec["command"],"display":spec["command"]})
+                    let display = if truthy(&spec["display"]) {
+                        &spec["display"]
+                    } else {
+                        &spec["command"]
+                    };
+                    json!({"auto":true,"command":spec["command"],"display":display})
                 } else {
                     json!({"auto":false,"manual":spec["manual"]})
                 },
@@ -1245,5 +1264,61 @@ mod tests {
             &json!({"id":"align-1","availability":{"claude":{"available":true}}}),
         );
         assert_eq!(refresh["verify"], true);
+    }
+
+    #[test]
+    fn a_pypi_shipped_cli_reads_its_version_from_pypi_and_shows_its_label() {
+        let mut rt = Runtime::new(json!({
+            "supported":["dsh"],
+            "specs":{"dsh":{"auto":true,"command":"#!/usr/bin/env bash\nset -eu\n","display":"PyPI x -> ~/.local/bin/dsh"}},
+            "npmPackages":{},
+            "pypiPackages":{"dsh":"deepseek-harness-runtime-bin"},
+            "catalog":[
+                {"id":"dsh","canonical":"dsh","family":"dsh","terminal":true,"bundled":false,"engines":[]}
+            ]
+        }));
+        let plan = rt.data_request(
+            "latestPlan",
+            &json!({"now":1.0,"versions":{"dsh":{"available":true}}}),
+        );
+        assert_eq!(
+            plan["probes"],
+            json!([{"family":"dsh","pkg":"deepseek-harness-runtime-bin","source":"pypi"}])
+        );
+        let upstream = rt.data_request(
+            "latestCommit",
+            &json!({"now":1.0,"initial":{},"registry":{},"results":[
+                {"family":"dsh","result":{"version":"0.3.0-rc.4","registry":null}}
+            ]}),
+        );
+        let local = json!({"cached":false,"at":1.0,"versions":{"dsh":
+            {"cmd":"/h/.local/bin/dsh","available":true,"version":"0.3.0-rc.2","error":null,"bundled":[]}}});
+        let reply = rt.data_request(
+            "versions",
+            &json!({"local":local,"upstream":upstream,"active":[],"pins":{},"realPaths":{},"sep":"/"}),
+        );
+        let entry = &reply["response"]["body"]["versions"]["dsh"];
+        // rc.2 -> rc.4 share a core: only prerelease ordering can see the update.
+        assert_eq!(entry["updateAvailable"], true);
+        assert_eq!(entry["latest"], "0.3.0-rc.4");
+        assert_eq!(entry["updateSource"], "pypi");
+        assert_eq!(entry["latestRegistry"], Value::Null);
+        let specs =
+            official_specs(&json!({"dsh":{"auto":true,"command":"long script","display":"label"}}));
+        assert_eq!(
+            specs["dsh"],
+            json!({"auto":true,"command":"long script","display":"label"})
+        );
+        let plain =
+            official_specs(&json!({"kimi":{"auto":true,"command":"npm i -g k","display":null}}));
+        assert_eq!(plain["kimi"]["display"], "npm i -g k");
+    }
+
+    #[test]
+    fn npm_engine_misses_get_a_node_upgrade_hint() {
+        let log = "npm error code ETARGET\nnpm error notarget No matching version found for @deepseek-ai/dsh@*.";
+        assert!(s(&hint(log)).contains("Node.js"));
+        assert!(s(&hint("npm warn EBADENGINE Unsupported engine")).contains("engines.node"));
+        assert_eq!(hint("added 3 packages"), Value::Null);
     }
 }

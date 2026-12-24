@@ -60,6 +60,39 @@ pub fn parse_semver(value: &J) -> Option<([f64; 3], bool)> {
         matched.get(4).is_some(),
     ))
 }
+/// Identifiers of a `-pre` suffix with build metadata dropped; `None` for no
+/// suffix or a `+build`-only one (which this port ranks like a prerelease).
+fn prerelease(value: &J) -> Option<String> {
+    let raw = without_v(text(value).trim()).to_string_lossy();
+    let suffix = SEMVER.captures(&raw)?.get(4)?.as_str().to_owned();
+    let pre = suffix.strip_prefix('-')?;
+    Some(pre.split('+').next().unwrap_or(pre).to_owned())
+}
+/// SemVer 2.0 §11.4: numeric identifiers compare numerically and rank below
+/// alphanumeric ones; a shorter list of equal leading identifiers ranks lower.
+fn compare_prerelease(left: &str, right: &str) -> f64 {
+    use std::cmp::Ordering;
+    let numeric = |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+    let (mut a, mut b) = (left.split('.'), right.split('.'));
+    loop {
+        let ordering = match (a.next(), b.next()) {
+            (None, None) => return 0.0,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(x), Some(y)) => match (numeric(x), numeric(y)) {
+                (true, true) => (x.len(), x).cmp(&(y.len(), y)),
+                (true, false) => Ordering::Less,
+                (false, true) => Ordering::Greater,
+                (false, false) => x.cmp(y),
+            },
+        };
+        match ordering {
+            Ordering::Less => return -1.0,
+            Ordering::Greater => return 1.0,
+            Ordering::Equal => {}
+        }
+    }
+}
 pub fn compare_semver(left: &J, right: &J) -> f64 {
     let (Some((a, ap)), Some((b, bp))) = (parse_semver(left), parse_semver(right)) else {
         return 0.0;
@@ -68,6 +101,14 @@ pub fn compare_semver(left: &J, right: &J) -> f64 {
         if a[i] != b[i] {
             return a[i] - b[i];
         }
+    }
+    if ap && bp {
+        // Prerelease-only CLIs (dsh) move rc.2 -> rc.4 on the same core; equal
+        // cores must still order their `-pre` identifiers or no update shows.
+        return match (prerelease(left), prerelease(right)) {
+            (Some(a), Some(b)) => compare_prerelease(&a, &b),
+            _ => 0.0,
+        };
     }
     if ap == bp {
         0.0
@@ -587,6 +628,15 @@ mod tests {
             -1.0
         );
         assert!(parse_semver(&J::string("\u{feff}v1.2.3\u{feff}")).is_some());
+        let cmp = |a: &str, b: &str| compare_semver(&J::string(a), &J::string(b));
+        assert_eq!(cmp("0.3.0-rc.2", "0.3.0-rc.4"), -1.0);
+        assert_eq!(cmp("0.3.0-rc.10", "0.3.0-rc.9"), 1.0);
+        assert_eq!(cmp("0.3.0-rc.2", "0.3.0-rc.2+build.7"), 0.0);
+        assert_eq!(cmp("1.0.0-alpha", "1.0.0-alpha.1"), -1.0);
+        assert_eq!(cmp("1.0.0-alpha.beta", "1.0.0-alpha.1"), 1.0);
+        assert_eq!(cmp("1.0.0-beta.11", "1.0.0-rc.1"), -1.0);
+        assert_eq!(cmp("0.2.2-rc.1", "0.3.0-rc.4"), -1.0);
+        assert_eq!(cmp("1.0.0+a", "1.0.0+b"), 0.0);
         assert!(parse_semver(&J::string("١.2.3")).is_none());
     }
     #[test]

@@ -31,6 +31,7 @@ use multicc_core::homebrew_takeover;
 use multicc_core::http_gate::{query_param, QueryParam};
 use multicc_core::js::{self, js_trim, JsString, JsValue};
 use multicc_core::outbound_proxy;
+use multicc_core::pypi_release;
 use serde_json::{json, Map, Value};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -43,6 +44,8 @@ use crate::cli_bin;
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_FETCH_TIMEOUT: Duration = Duration::from_millis(8000);
 const UPSTREAM_MAX_BODY: usize = 256 * 1024;
+/// The simple index lists every file of every release (~3 KB per release today).
+const PYPI_MAX_BODY: usize = 4 * 1024 * 1024;
 const DEFAULT_JOB_TIMEOUT_MS: u64 = 900_000;
 
 /// Claimed `/api/cli/*` route variants (`Copy` so they embed directly in `app::Route`).
@@ -259,6 +262,7 @@ fn build_runtime() -> Runtime {
     let catalog_doc: Value = serde_json::from_str(&catalog_raw).unwrap_or_else(|_| json!({}));
     let specs = official_specs(&catalog_doc["updates"]);
     let npm_packages = catalog_doc["npmPackages"].clone();
+    let pypi_packages = catalog_doc["pypiPackages"].clone();
 
     let mut catalog = Vec::with_capacity(SUPPORTED_CHAT_CLIS.len());
     for id in SUPPORTED_CHAT_CLIS {
@@ -293,6 +297,7 @@ fn build_runtime() -> Runtime {
         "specs": specs,
         "supported": SUPPORTED_CHAT_CLIS,
         "npmPackages": npm_packages,
+        "pypiPackages": pypi_packages,
         "catalog": catalog,
     }))
 }
@@ -503,6 +508,41 @@ async fn fetch_latest_version(app: &App, pkg: &str) -> Value {
     json!({ "version": null, "registry": null })
 }
 
+/// Newest release `dsh_runtime_install.sh` would install, read from the same
+/// PyPI simple index (PEP 691 JSON). There is no registry for the install
+/// environment to pin, so `registry` stays null.
+async fn fetch_pypi_latest(app: &App, project: &str) -> Value {
+    let Ok(url) = reqwest::Url::parse(&pypi_release::index_url(project)) else {
+        return json!({ "version": null, "registry": null });
+    };
+    let request = crate::outbound::Request {
+        method: reqwest::Method::GET,
+        url,
+        headers: vec![
+            ("User-Agent".into(), "multicc-cli-version-check/1.0".into()),
+            ("Accept".into(), pypi_release::SIMPLE_JSON.into()),
+        ],
+        body: None,
+        timeout: UPSTREAM_FETCH_TIMEOUT,
+        follow_redirects: true,
+        max_body: Some(PYPI_MAX_BODY),
+    };
+    let version = match app.outbound.send(request).await {
+        Ok(reply) if reply.status == 200 => serde_json::from_slice::<Value>(&reply.body)
+            .ok()
+            .and_then(|index| {
+                pypi_release::latest(
+                    &index,
+                    project,
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                )
+            }),
+        _ => None,
+    };
+    json!({ "version": version, "registry": null })
+}
+
 async fn collect_versions(app: &App, state: &CliToolsState, force: bool) -> Value {
     let now = now_ms();
     let local = {
@@ -570,7 +610,11 @@ async fn collect_versions(app: &App, state: &CliToolsState, force: bool) -> Valu
             let futures = probes.into_iter().map(|item| async move {
                 let family = item["family"].clone();
                 let pkg = item["pkg"].as_str().unwrap_or_default().to_owned();
-                let result = fetch_latest_version(app, &pkg).await;
+                let result = if item["source"] == "pypi" {
+                    fetch_pypi_latest(app, &pkg).await
+                } else {
+                    fetch_latest_version(app, &pkg).await
+                };
                 json!({ "family": family, "result": result })
             });
             let results = join_all(futures).await;
@@ -879,7 +923,13 @@ async fn handle_install_or_upgrade(
         .as_u64()
         .unwrap_or(DEFAULT_JOB_TIMEOUT_MS);
 
-    let child_env = build_child_env(app, &environment["patch"]).await;
+    let mut child_env = build_child_env(app, &environment["patch"]).await;
+    if target == "dsh" {
+        // The PyPI installer takes its pin from the environment, not argv.
+        if let Some(version) = requested_version.as_deref() {
+            child_env.insert("DSH_RUNTIME_VERSION".into(), version.to_owned());
+        }
+    }
     spawn_install_job(
         state.clone(),
         job_id.clone(),

@@ -17,7 +17,7 @@ This is MultiCC's defining feature, so it is worth being precise about what it d
 | Kimi Code (Moonshot) | `kimi` | yes — OpenAI-format providers only (`KIMI_API_KEY`/`KIMI_BASE_URL` injection) | `npm install -g @moonshot-ai/kimi-code` |
 | Qoder CN | `qoder` | **no** — provider and subagent are forced to `null` | `curl -fsSL https://qoder.cn/install \| bash` |
 | WorkBuddy (Tencent) | `codebuddy` | **no** — vendor auth via `codebuddy` TUI `/login` (`~/.codebuddy`) | `npm install -g @tencent-ai/codebuddy-code` |
-| DeepSeek Harness | `dsh` | **no** — DeepSeek-native credentials (`DEEPSEEK_API_KEY` env or the `dsh web` Models page) | `npm install -g @deepseek-ai/dsh` |
+| DeepSeek Harness | `dsh` | **no** — DeepSeek-native credentials (`DEEPSEEK_API_KEY` env or the `dsh web` Models page) | macOS/Linux: MultiCC's one-click install (native executable from the PyPI `deepseek-harness-runtime-bin` wheel into `~/.local/bin/dsh`, no Node.js needed); Windows: `npm install -g @deepseek-ai/dsh` |
 
 Source of truth: `SUPPORTED_CHAT_CLIS` in `native/core/src/cli_switch.rs`; the lane/alias/engine table is `native/core/src/cli_capability.rs` (mirrored by `public/provider-catalog.js` and `app/lib/utils/cli_display.dart`).
 
