@@ -1,7 +1,7 @@
 use std::{path::Path, process::Command};
 
 fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
+    let output = Command::new(crate::git_binary::git_program())
         .current_dir(cwd)
         .args(args)
         .output()
@@ -21,7 +21,7 @@ pub fn count_range(cwd: &Path, range: &str) -> Result<(usize, usize), String> {
             .map_err(|_| "无法统计 Git 提交历史".into())
     };
     let checked = count(&["rev-list", "--count", "--end-of-options", range])?;
-    let default_ref = Command::new("git")
+    let default_ref = Command::new(crate::git_binary::git_program())
         .current_dir(cwd)
         .args(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
         .output()
@@ -35,7 +35,7 @@ pub fn count_range(cwd: &Path, range: &str) -> Result<(usize, usize), String> {
         "refs/remotes/origin/master".to_owned(),
     ]);
     let trusted = candidates.into_iter().find_map(|reference| {
-        let output = Command::new("git")
+        let output = Command::new(crate::git_binary::git_program())
             .current_dir(cwd)
             .args([
                 "rev-parse",

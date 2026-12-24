@@ -1173,7 +1173,7 @@ fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn git_with_index(repo: &Path, args: &[&str], index: Option<&OsStr>) -> Result<String, String> {
-    let mut command = Command::new("git");
+    let mut command = Command::new(multicc_core::git_binary::git_program());
     command
         .current_dir(repo)
         .args(args)

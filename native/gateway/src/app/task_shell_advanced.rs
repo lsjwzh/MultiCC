@@ -295,7 +295,7 @@ fn task_title(tasks: &TaskStore, task_id: &str) -> Option<String> {
 }
 
 fn git_cmd(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
+    let out = Command::new(multicc_core::git_binary::git_program())
         .current_dir(cwd)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")

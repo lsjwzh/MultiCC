@@ -207,7 +207,7 @@ fn observation_failed<T>(_: T) -> String {
 // SIGKILL timeout and a 32MB stdout cap. stderr only ever decorated the
 // error message and was never classified, so it is discarded here.
 fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let mut child = Command::new("git")
+    let mut child = Command::new(crate::git_binary::git_program())
         .args(args)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")

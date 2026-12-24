@@ -72,12 +72,15 @@
       await new Promise(resolve => setTimeout(resolve, 1500));
       result = await request(url, undefined, 'GET');
     }
-    if (result && result.state === 'failed') throw new Error(result.error || '');
+    if (result && result.state === 'failed') {
+      const tail = String(result.logTail || '').split(/[\r\n]+/).map(l => l.trim()).filter(Boolean).pop();
+      throw new Error(result.error || tail || '');
+    }
     return result;
   }
 
-  function renderFix(container, fix, retry, context) {
-    for (const alternative of FIX_ALTERNATIVES[fix] || []) renderFix(container, alternative, retry, context);
+  function renderFix(container, fix, retry, context, note) {
+    for (const alternative of FIX_ALTERNATIVES[fix] || []) renderFix(container, alternative, retry, context, note);
     const action = FIX_ACTIONS[fix];
     if (!action) return;
     if (action.opensTerminal) {
@@ -94,14 +97,22 @@
     button.type = 'button';
     const status = node('span', '', 'air-fix-status');
     const detail = node('code', '', 'air-fix-detail');
+    if (note && note.fix === fix) {
+      status.textContent = note.message || '';
+      if (note.detail) detail.textContent = note.detail;
+    }
     button.onclick = async () => {
       button.disabled = true;
       status.textContent = (action.working || (() => t('airTaskSettingsInstallDevToolsWorking')))();
       try {
         let result = await request(action.url, {});
         if (action.poll) result = await followJob(action.url, result, status, action.working());
-        status.textContent = action.message(result);
-        if (action.retryOnSuccess && retry) retry();
+        const message = action.message(result);
+        status.textContent = message;
+        if (action.retryOnSuccess && retry) {
+          await retry({ fix, message });
+          return;
+        }
         // Best-effort: the action already succeeded, so a detail lookup that
         // fails must not turn it into a reported failure.
         if (action.detail) {
@@ -145,17 +156,18 @@
     cancel.type = 'button'; submit.className = 'primary';
     cancel.onclick = () => d.close(); form.append(node('h2', title));
     const save = build(form, d); form.append(error, fixBox, cancel, submit);
-    form.onsubmit = async event => {
-      event.preventDefault(); submit.disabled = true; error.textContent = ''; fixBox.replaceChildren();
+    const submitForm = async note => {
+      submit.disabled = true; error.textContent = ''; fixBox.replaceChildren();
       try { await save(); d.close(); }
       catch (e) {
         error.textContent = e.message;
-        const retry = () => form.requestSubmit();
-        if (e.fix) renderFix(fixBox, e.fix, retry, e.diagnose);
+        const retry = nextNote => submitForm(nextNote);
+        if (e.fix) renderFix(fixBox, e.fix, retry, e.diagnose, note);
         if (e.diagnose) renderDiagnose(fixBox, e.diagnose, retry);
       }
       finally { submit.disabled = false; }
     };
+    form.onsubmit = event => { event.preventDefault(); return submitForm(null); };
     d.onclose = () => d.remove(); d.append(form); document.body.append(d); d.showModal();
   }
 
