@@ -878,8 +878,9 @@ const REVIEWED_EXEMPTIONS = Object.freeze({
     // +19 双语键（autoRouteDetail*）：Web 聊天页智能路由判定详情按钮与弹窗，重跑实测 11486/750551。
     // +9 双语键，供本机登录的禁用、启用和选线提示使用。
     // +6 双语键用于添加项目时的目录权限提示和远程协助。
-    maxLines: 11516,
-    maxBytes: 753457,
+    // +4 双语键（插件目录相关），重跑实测 11520/753826。
+    maxLines: 11520,
+    maxBytes: 753826,
     reason: 'generated bilingual dictionary (scripts/generate-i18n.js) — data, not hand-written source',
   }),
   // 第一方文件，不是 vendored/生成物：macOS Agent 原生桥（desktop-agent / cdp-bridge
