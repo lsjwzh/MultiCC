@@ -3,7 +3,7 @@
   "id": "gemini-web2api",
   "name": "Gemini Web2API",
   "nameEn": "Gemini Web2API",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "在本机原生运行 gemini-web2api 服务并托管其启停与健康检查：插件拉起包内附带的原生二进制处理全部业务请求，客户端经插件转发端口或 MultiCC 服务路由访问；登录 Cookie 由 gemini-session-keeper 插件供给，出口可选用浏览器隔离插件分配的隔离身份。",
   "descriptionEn": "Runs the gemini-web2api service natively on this machine: the plugin launches its bundled native binary, which handles all business requests locally, with lifecycle supervision, health checks, a status panel and a built-in HTTP forwarder via the plugin port or the MultiCC service route. Login cookies come from the gemini-session-keeper plugin; egress can optionally use an isolated identity from the browser-isolation plugin.",
   "summary": "本地原生运行 Web2API、插件转发请求、联检 keeper 登录态，可选绑定隔离出口。",
@@ -33,7 +33,7 @@
     "forward-disable"
   ],
   "requires": {
-    "multicc": ">=2.12.1",
+    "multicc": ">=2.27.23",
     "pluginApi": 2,
     "platforms": [
       {
@@ -45,5 +45,12 @@
       }
     ]
   },
-  "ui": "ui/index.html"
+  "ui": "ui/index.html",
+  "dependencies": [
+    {
+      "id": "gemini-session-keeper",
+      "version": ">=0.1.0",
+      "required": true
+    }
+  ]
 }

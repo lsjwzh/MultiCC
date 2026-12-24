@@ -13,7 +13,7 @@
 | `gemini-session-keeper` | 专用 Chrome、Google 登录态轮转，把新鲜 Cookie 直推 Web2API |
 | `gemini-web2api`（本插件） | 本地原生 Web2API 进程的启停与健康，只读核对 keeper 账号是否同步到、健康吗、绑没绑隔离出口，不碰 Cookie 本身 |
 
-依赖是运行时检查，不是清单声明：网关 `requires` 白名单里没有「依赖另一个插件」的字段（写了会被判未知需求拦下安装），所以本插件通过网关在本机环回调用 `GET /api/plugins` 和对方的 `/run` 命令确认 peer 在不在、登录态如何。缺失时降级为告警（`keeper-missing`），不崩溃重试刷屏。
+`gemini-session-keeper` 是本插件的必需插件依赖，已写入 `plugin.json` 和插件目录的每个 release。安装器会递归解析依赖、先安装 keeper，再安装本插件，并在卸载时阻止删除仍被本插件依赖的 keeper。运行时仍会通过网关在本机环回调用 `GET /api/plugins` 和对方的 `/run` 命令确认 peer 在不在、登录态如何。缺失时降级为告警（`keeper-missing`），不崩溃重试刷屏。
 
 浏览器隔离（`chrome-proxy-launcher`，内置插件）是可选出口：
 

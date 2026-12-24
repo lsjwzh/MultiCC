@@ -64,6 +64,9 @@
             ],
             "permissions": ["accessibility", "screenRecording"]
           },
+          "dependencies": [
+            { "id": "some-plugin", "version": ">=1.0.0", "required": true }
+          ],
           "assets": {
             "darwin-arm64": { "url": "https://github.com/lsjwzh/multicc-wechat-notify/releases/download/v0.1.0/wechat-desktop-notify-0.1.0-darwin-arm64.zip", "sha256": "…", "size": 1234567 },
             "darwin-x64": { "url": "…", "sha256": "…", "size": 1234567 }
@@ -89,6 +92,7 @@
 | `requires.platforms` | 支持的系统、架构和**最低系统版本** `minOS`；不在列表里的系统一律算“不支持” |
 | `requires.apps` | 依赖的外部 App：bundle id、最低版本、实测过的版本。只做检测和提示，不帮用户安装 |
 | `requires.permissions` | 需要的系统权限，展示用，并提示由 Agent 持有 |
+| `dependencies` | 依赖的 MultiCC 插件。`id` 必须出现在同一份签名列表中，`version` 是版本范围，`required` 默认为 `true`。安装器会递归解析并先安装必需依赖。 |
 | `assets` | 按 `<os>-<arch>` 给下载包，必须带 `sha256` 和 `size`；URL 只接受 `https://github.com/` 和 `https://objects.githubusercontent.com/` 开头 |
 
 插件自己的 `plugin.json` 也加同样的 `requires` 和 `distribution` 字段。这样手动复制进来、或者离线安装的插件，也能做同样的兼容检查。
@@ -122,11 +126,12 @@
 
 ## 六、安装、更新、卸载
 
-- **安装 / 更新**：按 `<os>-<arch>` 下载对应的包到 `~/.multicc/plugins/.staging/`，校验 size 和 sha256，解压，检查 `plugin.json` 的 `id` 和 `version` 与列表一致、可执行文件有执行权限。确认无误后整体换入 `~/.multicc/plugins/<id>/`，旧版本留在 `~/.multicc/plugins/.previous/<id>/`，可以一键退回。
+- **安装 / 更新**：先从目标 release 递归解析 `dependencies`，检测循环、缺失插件、版本冲突和已安装版本是否满足要求，按依赖优先顺序下载对应的 `<os>-<arch>` 包到 `~/.multicc/plugins/.staging/`。所有包通过 size、sha256、清单依赖一致性和可执行文件校验后才整体换入。任一依赖失败时主插件不会换入，已换入的同一事务项目会恢复。旧版本留在 `~/.multicc/plugins/.previous/<id>/`，可以一键退回。
 - **常驻插件**：先停旧进程，再换文件，最后起新进程；新进程体检不过就自动退回旧版。（插件系统还没有常驻运行，这一条随常驻能力一起做。）
 - **下载包里只能有普通文件**：链接、设备文件一律拒收；权限位保留，去掉组和其他人的写权限。可以多包一层顶层目录（`<id>-<version>/`），解压时去掉。
 - **同时只做一件事**：同一个插件正在安装、卸载或退回时，再点会得到“正在处理”；`.staging/` 里超过一天的残留在下次操作时清掉。
 - **卸载**：只删程序文件，`~/.multicc/plugins-data/<id>/` 里的配置和记录保留，并在卸载确认框里写清楚这一点。
+- **依赖保护**：仍被已安装插件声明为必需依赖的插件不能卸载，避免留下不可运行的插件链。
 - **权限**：安装、更新、卸载只接受本机请求（和 Agent 权限按钮一样）；从手机或远程打开的页面只能查看，按钮上写“请在这台电脑上操作”。本机请求不需要口令，所以还要求请求来自 MultiCC 自己的页面：带 `Origin` 头而且和服务地址不同源的一律拒绝（`crossOrigin`），免得别的网站在浏览器里提交一个表单就能替用户装卸插件。
 - **来源**：`src/routes/plugins.js` 改为扫两个目录，程序目录的 `plugins/`（内置）和 `~/.multicc/plugins/`（后置安装）。同一 id 两边都有时以内置为准，并在面板上报冲突。
 

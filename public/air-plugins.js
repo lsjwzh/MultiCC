@@ -146,6 +146,12 @@
     return parts.length ? t('airPluginsNeeds', { list: parts.join(' · ') }) : '';
   }
 
+  function dependencyText(dependencies) {
+    if (!Array.isArray(dependencies) || !dependencies.length) return '';
+    const list = dependencies.map(dependency => `${dependency.id} ${dependency.version || '*'}`).join(' · ');
+    return t('airPluginsDependencies', { list });
+  }
+
   function stateTag(row) {
     const tags = make('span', null, 'air-plugins-tags');
     const label = {
@@ -177,6 +183,8 @@
     copy.append(title, make('div', pickText(row, 'summary', 'summaryEn'), 'air-plugins-desc'));
     const needs = LOCAL_STATES.has(row.state) && row.state !== 'incompatible' ? '' : requirementText(row.requires);
     if (needs) copy.append(make('div', needs, 'air-plugins-meta'));
+    const dependencies = dependencyText(row.dependencies);
+    if (dependencies) copy.append(make('div', dependencies, 'air-plugins-meta'));
     if (row.reason) copy.append(make('div', reasonText(row.reason), 'air-plugins-why'));
     if (failures[row.id]) copy.append(make('div', t('airPluginsActionFailed', { error: failures[row.id] }), 'air-plugins-why'));
     if (local && !local.engine.available) {
@@ -225,6 +233,8 @@
   const ERROR_KEYS = {
     localOnly: 'airPluginsLocalOnly', busy: 'airPluginsErrBusy', download: 'airPluginsErrDownload',
     size: 'airPluginsErrChecksum', checksum: 'airPluginsErrChecksum', package: 'airPluginsErrPackage', mismatch: 'airPluginsErrPackage',
+    dependencyMissing: 'airPluginsErrDependency', dependencyCycle: 'airPluginsErrDependency',
+    dependencyVersion: 'airPluginsErrDependency', dependencyInUse: 'airPluginsErrDependency',
   };
 
   async function runAction(row, action) {

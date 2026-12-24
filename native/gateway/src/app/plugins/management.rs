@@ -10,7 +10,7 @@ use axum::{
 };
 use multicc_core::{http_gate, plugin_routes::catalog::API_VERSION};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
@@ -90,16 +90,95 @@ fn guard(ctx: &RequestCtx, local: bool) -> Result<(), Failure> {
     Ok(())
 }
 
+struct Prepared {
+    id: String,
+    stage: Stage,
+    change: Change,
+    had_current: bool,
+}
+
+fn resolve_dependency(
+    id: &str,
+    required: Option<&str>,
+    root: bool,
+    candidates: &HashMap<String, catalog::Candidate>,
+    installed: &HashMap<String, String>,
+    visiting: &mut Vec<String>,
+    selected: &mut HashMap<String, String>,
+    order: &mut Vec<String>,
+) -> Result<(), Failure> {
+    if !root {
+        if let Some(version) = installed.get(id) {
+            if required.is_none_or(|range| catalog::satisfies(version, range)) {
+                return Ok(());
+            }
+        }
+    }
+    if let Some(version) = selected.get(id) {
+        if required.is_none_or(|range| catalog::satisfies(version, range)) {
+            return Ok(());
+        }
+        return Err(Failure::new(
+            409,
+            "dependencyVersion",
+            format!("插件 {id} 的依赖版本范围冲突"),
+        ));
+    }
+    if let Some(position) = visiting.iter().position(|item| item == id) {
+        let mut chain = visiting[position..].to_vec();
+        chain.push(id.to_owned());
+        return Err(Failure::new(
+            409,
+            "dependencyCycle",
+            format!("插件依赖形成循环：{}", chain.join(" -> ")),
+        ));
+    }
+    let candidate = candidates.get(id).ok_or_else(|| {
+        Failure::new(
+            409,
+            "dependencyMissing",
+            format!("找不到插件 {id} 的可安装版本"),
+        )
+    })?;
+    if required.is_some_and(|range| !catalog::satisfies(&candidate.asset.version, range)) {
+        return Err(Failure::new(
+            409,
+            "dependencyVersion",
+            format!("插件 {id} 没有满足 {required:?} 的版本"),
+        ));
+    }
+    visiting.push(id.to_owned());
+    for dependency in &candidate.dependencies {
+        if dependency.required {
+            resolve_dependency(
+                &dependency.id,
+                Some(&dependency.version),
+                false,
+                candidates,
+                installed,
+                visiting,
+                selected,
+                order,
+            )?;
+        }
+    }
+    visiting.pop();
+    selected.insert(id.to_owned(), candidate.asset.version.clone());
+    order.push(id.to_owned());
+    Ok(())
+}
+
 async fn stage_operation(
     app: &Arc<App>,
     op: Operation,
     id: &str,
-) -> Result<(Stage, Change), Failure> {
+) -> Result<Vec<Prepared>, Failure> {
     let roots = discovery::roots(app);
     let root = roots[1].0.clone();
     let present = {
         let id = id.to_owned();
-        tokio::task::spawn_blocking(move || discovery::find(&roots, &id))
+        let roots_for_find = roots.clone();
+        tokio::task::spawn_blocking(move || discovery::find(&roots_for_find, &id))
             .await
             .map_err(Failure::internal)?
     };
@@ -110,10 +189,33 @@ async fn stage_operation(
             format!("插件 {id} 放在程序目录的 plugins/ 里"),
         ));
     }
+    if op == Operation::Uninstall {
+        let (plugins, _) = discovery::scan(&roots);
+        let dependents: Vec<_> = plugins
+            .iter()
+            .filter(|plugin| plugin.id != id)
+            .filter(|plugin| {
+                discovery::items(&plugin.manifest["dependencies"])
+                    .iter()
+                    .any(|dependency| {
+                        dependency["id"] == id && dependency["required"].as_bool().unwrap_or(true)
+                    })
+            })
+            .map(|plugin| plugin.id.clone())
+            .collect();
+        if !dependents.is_empty() {
+            return Err(Failure::new(
+                409,
+                "dependencyInUse",
+                format!("插件 {id} 仍被 {} 依赖，不能卸载", dependents.join(", ")),
+            ));
+        }
+    }
     if op == Operation::Install {
         let catalog::CatalogView {
             payload,
-            mut assets,
+            candidates,
+            ..
         } = catalog::payload(app, true)
             .await
             .map_err(Failure::internal)?;
@@ -128,7 +230,7 @@ async fn stage_operation(
                 format!("插件 {id} 不在插件列表里，或者是内置插件"),
             ));
         };
-        let Some(asset) = assets.remove(id) else {
+        let Some(_candidate) = candidates.get(id) else {
             let mut fault = Failure::new(
                 409,
                 "notInstallable",
@@ -140,6 +242,18 @@ async fn stage_operation(
             fault.state = Some(row["state"].clone());
             return Err(fault);
         };
+        if !matches!(row["state"].as_str(), Some("installable" | "update")) {
+            let mut fault = Failure::new(
+                409,
+                "notInstallable",
+                format!(
+                    "插件 {id} 现在不能安装（{}）",
+                    row["state"].as_str().unwrap_or("")
+                ),
+            );
+            fault.state = Some(row["state"].clone());
+            return Err(fault);
+        }
         if row["local"]["source"] == "builtin" {
             return Err(Failure::new(
                 409,
@@ -147,15 +261,62 @@ async fn stage_operation(
                 format!("插件 {id} 放在程序目录的 plugins/ 里，先把它移走再从列表安装"),
             ));
         }
-        let bytes = install::download(&asset).await?;
-        let version = asset.version;
-        let id = id.to_owned();
-        return tokio::task::spawn_blocking(move || {
-            let stage = Stage::prepare(&root, &id, &version, bytes)?;
-            Ok((stage, Change::Install(version)))
-        })
-        .await
-        .map_err(Failure::internal)?;
+        let installed: HashMap<_, _> = discovery::items(&payload["plugins"])
+            .iter()
+            .filter_map(|plugin| {
+                Some((
+                    plugin["id"].as_str()?.to_owned(),
+                    plugin["installedVersion"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        let mut selected = HashMap::new();
+        let mut order = Vec::new();
+        resolve_dependency(
+            id,
+            None,
+            true,
+            &candidates,
+            &installed,
+            &mut Vec::new(),
+            &mut selected,
+            &mut order,
+        )?;
+        let mut prepared = Vec::new();
+        for plugin_id in order {
+            let candidate = candidates.get(&plugin_id).ok_or_else(|| {
+                Failure::new(
+                    409,
+                    "dependencyMissing",
+                    format!("找不到插件 {plugin_id} 的安装包"),
+                )
+            })?;
+            let bytes = install::download(&candidate.asset).await?;
+            let version = candidate.asset.version.clone();
+            let dependencies = candidate.dependencies.clone();
+            let id_for_stage = plugin_id.clone();
+            let version_for_stage = version.clone();
+            let id_for_prepare = id_for_stage.clone();
+            let root_for_stage = root.clone();
+            let stage = tokio::task::spawn_blocking(move || {
+                Stage::prepare(
+                    &root_for_stage,
+                    &id_for_prepare,
+                    &version_for_stage,
+                    bytes,
+                    &dependencies,
+                )
+            })
+            .await
+            .map_err(Failure::internal)??;
+            prepared.push(Prepared {
+                id: plugin_id,
+                stage,
+                change: Change::Install(version),
+                had_current: installed.contains_key(&id_for_stage),
+            });
+        }
+        return Ok(prepared);
     }
     let id = id.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -164,7 +325,12 @@ async fn stage_operation(
         } else {
             Change::Rollback
         };
-        Ok((Stage::create(&root, &id)?, change))
+        Ok(vec![Prepared {
+            id: id.clone(),
+            stage: Stage::create(&root, &id)?,
+            change,
+            had_current: true,
+        }])
     })
     .await
     .map_err(Failure::internal)?
@@ -225,14 +391,67 @@ async fn change(app: Arc<App>, op: Operation, id: String) -> Result<Value, Failu
         }
         return Ok(json!({"ok":true,"plugin":app.channels.row(&id)}));
     }
-    let (stage, change) = stage_operation(&app, op, &id).await?;
-    app.channels.suspend(&id).await.map_err(Failure::internal)?;
+    let prepared = stage_operation(&app, op, &id).await?;
+    let changed_ids: Vec<_> = prepared.iter().map(|item| item.id.clone()).collect();
+    let mut suspended: Vec<String> = Vec::new();
+    for changed_id in &changed_ids {
+        if let Err(error) = app.channels.suspend(changed_id).await {
+            for resumed_id in suspended {
+                let _ = app.channels.resume(&resumed_id).await;
+            }
+            return Err(Failure::internal(error));
+        }
+        suspended.push(changed_id.clone());
+    }
     let root = discovery::roots(&app)[1].0.clone();
-    let name = id.clone();
-    let result = tokio::task::spawn_blocking(move || stage.change(&root, &name, change)).await;
-    let resumed = app.channels.resume(&id).await;
-    let result = result.map_err(Failure::internal)??;
-    resumed.map_err(Failure::internal)?;
+    let mut results = Vec::new();
+    let mut applied = Vec::new();
+    for item in prepared {
+        let item_id = item.id.clone();
+        let had_current = item.had_current;
+        let root_for_change = root.clone();
+        let id_for_change = item_id.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            item.stage
+                .change(&root_for_change, &id_for_change, item.change)
+        })
+        .await
+        .map_err(Failure::internal)?;
+        match result {
+            Ok(value) => {
+                applied.push((item_id, had_current));
+                results.push(value);
+            }
+            Err(error) => {
+                for (rollback_id, rollback_had_current) in applied.into_iter().rev() {
+                    let root_for_rollback = root.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let stage = Stage::create(&root_for_rollback, &rollback_id)?;
+                        if rollback_had_current {
+                            stage.change(&root_for_rollback, &rollback_id, Change::Rollback)
+                        } else {
+                            stage.change(&root_for_rollback, &rollback_id, Change::Uninstall)
+                        }
+                    })
+                    .await;
+                }
+                for resumed_id in suspended {
+                    let _ = app.channels.resume(&resumed_id).await;
+                }
+                return Err(error);
+            }
+        }
+    }
+    for resumed_id in suspended {
+        app.channels
+            .resume(&resumed_id)
+            .await
+            .map_err(Failure::internal)?;
+    }
+    let mut result = results.pop().unwrap_or_else(|| json!({}));
+    if changed_ids.len() > 1 {
+        result["installed"] = json!(changed_ids);
+    }
     let mut payload = catalog::payload(&app, true)
         .await
         .map_err(Failure::internal)?
@@ -299,5 +518,72 @@ pub(super) async fn handle(
         Ok(Ok(value)) => express::json(ctx, 200, &value, &[]),
         Ok(Err(e)) => express::json(ctx, e.status, &e.payload(), &[]),
         Err(e) => error_json(ctx, 500, &e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use url::Url;
+
+    fn candidate(dependencies: Vec<catalog::Dependency>) -> catalog::Candidate {
+        catalog::Candidate {
+            asset: catalog::Asset {
+                version: "1.0.0".into(),
+                url: Url::parse("https://github.com/example/plugin.zip").unwrap(),
+                sha256: "a".repeat(64),
+                size: 1,
+                local: false,
+            },
+            dependencies,
+        }
+    }
+
+    fn dependency(id: &str) -> catalog::Dependency {
+        catalog::Dependency {
+            id: id.into(),
+            version: ">=1.0.0".into(),
+            required: true,
+        }
+    }
+
+    #[test]
+    fn resolves_required_dependencies_before_root() {
+        let mut candidates = HashMap::new();
+        candidates.insert("web2api".into(), candidate(vec![dependency("keeper")]));
+        candidates.insert("keeper".into(), candidate(Vec::new()));
+        let mut selected = HashMap::new();
+        let mut order = Vec::new();
+        resolve_dependency(
+            "web2api",
+            None,
+            true,
+            &candidates,
+            &HashMap::new(),
+            &mut Vec::new(),
+            &mut selected,
+            &mut order,
+        )
+        .unwrap();
+        assert_eq!(order, ["keeper", "web2api"]);
+    }
+
+    #[test]
+    fn rejects_dependency_cycles() {
+        let mut candidates = HashMap::new();
+        candidates.insert("a".into(), candidate(vec![dependency("b")]));
+        candidates.insert("b".into(), candidate(vec![dependency("a")]));
+        let error = resolve_dependency(
+            "a",
+            None,
+            true,
+            &candidates,
+            &HashMap::new(),
+            &mut Vec::new(),
+            &mut HashMap::new(),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "dependencyCycle");
     }
 }

@@ -220,7 +220,7 @@ fn listed(e: &Value, local: &Value) -> Value {
         "distribution":e["distribution"],"summary":fallback(&string_field(&e["summary"]), json!("")),
         "summaryEn":string_field(&e["summaryEn"]),"homepage":e["homepage"].as_str().filter(|s| s.starts_with("https://")),
         "listed":true,"local":local,"state":null,"reason":null,"installedVersion":local["version"],
-        "candidate":null,"latest":null,"requires":null,"notes":null,"notesEn":null
+        "candidate":null,"latest":null,"requires":null,"dependencies":null,"notes":null,"notesEn":null
     })
 }
 
@@ -231,7 +231,7 @@ fn unlisted(local: Value, available: bool, reason: Value) -> Value {
         "summary":local["description"],"summaryEn":local["descriptionEn"],"homepage":null,
         "listed":available.then_some(false),"local":local,"state":if reason.is_null() {"installed"} else {"incompatible"},
         "reason":reason,"installedVersion":local["version"],"candidate":null,"latest":null,
-        "requires":local["requires"],"notes":null,"notesEn":null
+        "requires":local["requires"],"dependencies":local["dependencies"],"notes":null,"notesEn":null
     })
 }
 
@@ -250,7 +250,7 @@ pub(super) fn payload(
         .map(|p| (p.id.clone(), p.dto()))
         .collect();
     let mut rows = Vec::new();
-    let mut assets = HashMap::new();
+    let mut candidates = HashMap::new();
     let mut apps = HashMap::new();
     if let Some(snapshot) = snapshot {
         for entry in items(&snapshot.index["plugins"]) {
@@ -302,6 +302,7 @@ pub(super) fn payload(
                 let shown = usable.as_ref().map_or(latest, |(r, _)| *r);
                 row["latest"] = latest["version"].clone();
                 row["requires"] = shown["requires"].clone();
+                row["dependencies"] = shown["dependencies"].clone();
                 row["notes"] = string_field(&shown["notes"]);
                 row["notesEn"] = string_field(&shown["notesEn"]);
                 let why = requirements(
@@ -309,6 +310,17 @@ pub(super) fn payload(
                     &host,
                     &mut apps,
                 );
+                if let Some((release, candidate)) = usable.as_ref() {
+                    if let Some(dependencies) = parse_dependencies(&release["dependencies"]) {
+                        candidates.insert(
+                            id.to_owned(),
+                            Candidate {
+                                asset: candidate.clone(),
+                                dependencies,
+                            },
+                        );
+                    }
+                }
                 let state = if !local.is_null() && !why.is_null() {
                     row["reason"] = why;
                     "incompatible"
@@ -316,7 +328,6 @@ pub(super) fn payload(
                     local.is_null() || catalog::compare(&a.version, text(&local["version"])) > 0.
                 }) {
                     row["candidate"] = json!(candidate.version);
-                    assets.insert(id.to_owned(), candidate);
                     if local.is_null() {
                         "installable"
                     } else {
@@ -367,6 +378,6 @@ pub(super) fn payload(
     CatalogView {
         payload: json!({"pluginApi":API_VERSION,"host":host,"catalog":metadata,"conflicts":conflicts,
                         "manage":{"available":true,"allowed":local},"plugins":rows}),
-        assets,
+        candidates,
     }
 }

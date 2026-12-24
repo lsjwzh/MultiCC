@@ -74,6 +74,7 @@ plugins/<id>/
 | `ui` | 面板页相对路径；只有该文件所在子树会通过 HTTP 暴露 |
 | `category` / `provides` | 可选。分组用的分类（`channel`、`browser`）和插件提供的能力（如 `channel`：可作提醒渠道） |
 | `requires` | 可选，和插件列表里每个版本的 `requires` 同一格式：`multicc`（版本范围）、`pluginApi`、`agentBuild`、`platforms[{os, arch, minOS}]`、`apps[{id, name, minVersion}]`、`permissions`。装着的插件以这里为准判断兼容性 |
+| `dependencies` | 可选的 MultiCC 插件依赖数组，项为 `{id, version, required?}`。安装器会按依赖优先顺序安装必需依赖，检测循环和版本冲突。仍被必需依赖的插件不能卸载 |
 
 ## 通信协议
 

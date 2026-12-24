@@ -87,7 +87,7 @@ impl Plugin {
         let m = &self.manifest;
         json!({
             "id": self.id, "source": self.source,
-            "requires": m["requires"].as_object(), "category": m["category"].as_str(),
+            "requires": m["requires"].as_object(), "dependencies": m["dependencies"], "category": m["category"].as_str(),
             "provides": items(&m["provides"]).iter().filter_map(Value::as_str).collect::<Vec<_>>(),
             "name": fallback(&m["name"], json!(self.id)), "nameEn": fallback(&m["nameEn"], Value::Null),
             "version": fallback(&m["version"], json!("0.0.0")),
