@@ -1,0 +1,10 @@
+/Users/Zhuanz/Downloads/gapasea-all-in-one/code/claudecode/multicc/.multicc-worktrees/task-aee3ebfe9e8e7d7a7257b602eaeb455d/.release-target/release/deps/log-4cb86b36fac51254.d: /Users/Zhuanz/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.35/src/lib.rs /Users/Zhuanz/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.35/src/macros.rs /Users/Zhuanz/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.35/src/serde.rs /Users/Zhuanz/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.35/src/__private_api.rs
+
+/Users/Zhuanz/Downloads/gapasea-all-in-one/code/claudecode/multicc/.multicc-worktrees/task-aee3ebfe9e8e7d7a7257b602eaeb455d/.release-target/release/deps/liblog-4cb86b36fac51254.rlib: /Users/Zhuanz/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.35/src/lib.rs /Users/Zhuanz/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.35/src/macros.rs /Users/Zhuanz/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.35/src/serde.rs /Users/Zhuanz/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.35/src/__private_api.rs
+
+/Users/Zhuanz/Downloads/gapasea-all-in-one/code/claudecode/multicc/.multicc-worktrees/task-aee3ebfe9e8e7d7a7257b602eaeb455d/.release-target/release/deps/liblog-4cb86b36fac51254.rmeta: /Users/Zhuanz/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.35/src/lib.rs /Users/Zhuanz/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.35/src/macros.rs /Users/Zhuanz/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.35/src/serde.rs /Users/Zhuanz/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.35/src/__private_api.rs
+
+/Users/Zhuanz/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.35/src/lib.rs:
+/Users/Zhuanz/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.35/src/macros.rs:
+/Users/Zhuanz/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.35/src/serde.rs:
+/Users/Zhuanz/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/log-0.4.35/src/__private_api.rs:
