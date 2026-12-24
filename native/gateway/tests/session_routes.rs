@@ -312,7 +312,34 @@ async fn standalone_role_workers_and_session_bundle_import_and_crud_work_without
         .unwrap()
         .to_owned();
 
-    for sid in [forked_id, imported_id] {
+    // Records that went through a deferred config change store `claudeWorkflow: null`;
+    // using such a session as the fork configuration must not 400 with "invalid claudeWorkflow".
+    let nulled = gateway
+        .send_json(
+            Method::POST,
+            &format!("/api/directories/{dir_id}/sessions"),
+            &json!({ "kind": "chat", "cli": "claude", "label": "Null Flags",
+                     "claudeWorkflow": null, "preferSubtasks": null }),
+        )
+        .await;
+    let nulled_status = nulled.status();
+    let nulled_body: Value = nulled.json().await.unwrap();
+    assert_eq!(nulled_status, 200, "{nulled_body}");
+    let nulled_id = nulled_body["id"].as_str().unwrap().to_owned();
+    let null_fork = gateway
+        .send_json(
+            Method::POST,
+            &format!("/api/sessions/{session_id}/fork"),
+            &json!({ "configurationSessionId": nulled_id }),
+        )
+        .await;
+    let null_fork_status = null_fork.status();
+    let null_fork_body: Value = null_fork.json().await.unwrap();
+    assert_eq!(null_fork_status, 200, "{null_fork_body}");
+    let null_fork_id = null_fork_body["id"].as_str().unwrap().to_owned();
+
+    // `nulled_id` is task-bound like `session_id`, so only the forks/import are deletable.
+    for sid in [forked_id, imported_id, null_fork_id] {
         let del = gateway
             .send(Method::DELETE, &format!("/api/sessions/{sid}?force=1"))
             .await;
