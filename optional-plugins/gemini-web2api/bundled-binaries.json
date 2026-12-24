@@ -1,0 +1,15 @@
+{
+  "source": "https://github.com/zexadev/gemini-web2api-go",
+  "version": "v4.37.0",
+  "license": "MIT",
+  "assets": {
+    "darwin-arm64": {
+      "url": "https://github.com/zexadev/gemini-web2api-go/releases/download/v4.37.0/gemini-web2api-go_v4.37.0_darwin_arm64",
+      "sha256": "8bcadf9a398c14c20663e7712ccf652775f4a84dacedccdcbf7db92ac6e91f82"
+    },
+    "darwin-x64": {
+      "url": "https://github.com/zexadev/gemini-web2api-go/releases/download/v4.37.0/gemini-web2api-go_v4.37.0_darwin_amd64",
+      "sha256": "6c5088aa96e4839f3a0d59080b01e333d3d87aa199ff99c8f4b734872042d265"
+    }
+  }
+}

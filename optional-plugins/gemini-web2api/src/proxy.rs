@@ -1,7 +1,7 @@
 //! 插件内置 HTTP 转发：监听本机端口，把请求逐条转发到 Web2API 上游（127.0.0.1:8083）。
 //!
 //! 客户端改走这里（直连本机端口，或经网关服务路由 /services/gemini-web2api/ 进来）之后，
-//! 请求路径是 客户端 → 本插件转发 → Web2API 容器。本插件不做鉴权改写：Authorization 等
+//! 请求路径是 客户端 → 本插件转发 → 本地服务进程。本插件不做鉴权改写：Authorization 等
 //! 端到端头原样透传，Web2API 自己的 API_KEY / ADMIN_TOKEN 鉴权照常工作；只替换逐跳头
 //! （Host / Content-Length / Connection 等），并加 X-Forwarded-For 与转发标识。
 //!

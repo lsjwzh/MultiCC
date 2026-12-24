@@ -277,14 +277,6 @@ pub fn redact_url(raw: &str) -> String {
     out.chars().take(160).collect()
 }
 
-/// 宿主机侧代理 URL（127.0.0.1/localhost）改成容器内可达的写法。
-/// Docker Desktop 下 host.docker.internal 指向宿主机；容器若不是 Docker Desktop 则可能不可达，doctor 会暴露。
-pub fn container_proxy_url(host_proxy_url: &str) -> String {
-    host_proxy_url
-        .replacen("127.0.0.1", "host.docker.internal", 1)
-        .replacen("localhost", "host.docker.internal", 1)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,9 +289,5 @@ mod tests {
         assert_eq!(parsed["C"], "three");
         assert_eq!(redact_url("http://user:pass@1.2.3.4:8080"), "http://***@1.2.3.4:8080");
         assert_eq!(redact_url("http://127.0.0.1:56499"), "http://127.0.0.1:56499");
-        assert_eq!(
-            container_proxy_url("http://127.0.0.1:56499"),
-            "http://host.docker.internal:56499"
-        );
     }
 }

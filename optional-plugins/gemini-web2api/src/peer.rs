@@ -5,7 +5,7 @@
 //! 本插件自身不因此崩溃。所有请求直连网关本机地址，不走代理环境变量。
 //! 网关 run 的回包有两种形状（常驻转发时是 data 对象本身，一次性插件是其 stdout JSON），统一 unwrap。
 
-use crate::client::{self, container_proxy_url, redact_url};
+use crate::client;
 use crate::config::Config;
 use crate::proxy;
 use serde_json::{json, Value};
@@ -137,8 +137,9 @@ pub fn isolation_profile(cfg: &Config, identity: &str) -> Value {
     }
 }
 
-/// 给指定隔离身份分配出口（egress 命令，未启动浏览器时也会拉起 relay/core），
-/// 返回宿主机代理 URL 与容器内应使用的写法（127.0.0.1 → host.docker.internal）。
+/// 给指定隔离身份分配出口（egress 命令，未启动浏览器时也会拉起 relay/core）。
+/// 服务进程跑在本机（无容器网络边界），隔离插件返回的宿主机代理 URL 原样写入代理池；
+/// 该值只供内部绑定使用，任何回面板/外露处必须先脱敏。
 pub fn isolation_egress(cfg: &Config, identity: &str) -> Result<Value, String> {
     let data = plugin_run(cfg, &cfg.isolation_plugin_id, "egress", &json!({ "id": identity }))?;
     let proxy_url = data
@@ -150,8 +151,7 @@ pub fn isolation_egress(cfg: &Config, identity: &str) -> Result<Value, String> {
         return Err("egress 没有返回 proxyUrl".to_string());
     }
     Ok(json!({
-        "proxyUrl": redact_url(&proxy_url),
-        "containerProxyUrl": container_proxy_url(&proxy_url),
+        "proxyUrl": proxy_url,
         "corePort": data.get("corePort").and_then(Value::as_i64),
         "kind": data.get("kind").and_then(Value::as_str).unwrap_or(""),
         "name": data.get("name").and_then(Value::as_str).unwrap_or(""),

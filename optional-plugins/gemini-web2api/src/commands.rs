@@ -6,7 +6,7 @@
 
 use crate::client;
 use crate::config::Config;
-use crate::docker;
+use crate::server;
 use crate::log;
 use crate::peer;
 use crate::proxy;
@@ -114,38 +114,38 @@ fn push_check(checks: &mut Vec<Value>, name: &str, ok: bool, detail: String) {
     checks.push(json!({ "name": name, "ok": ok, "detail": detail }));
 }
 
-fn short(text: &str, limit: usize) -> String {
-    text.chars().take(limit).collect()
-}
-
 fn doctor(ctx: &Ctx) -> Value {
     let cfg = ctx.config();
     let mut checks: Vec<Value> = Vec::new();
 
-    match docker::daemon_ok() {
-        Ok(version) => push_check(&mut checks, "docker", true, format!("Docker {version}")),
-        Err(e) => push_check(&mut checks, "docker", false, e),
-    }
-
-    match docker::inspect_summary(&cfg) {
-        Ok(Some(sum)) => {
-            let running = sum.get("running").and_then(Value::as_bool) == Some(true);
-            let detail = if running {
-                format!("运行中（{}）", short(sum.get("image").and_then(Value::as_str).unwrap_or(""), 80))
-            } else {
-                format!("已停止，状态 {}", sum.get("status").and_then(Value::as_str).unwrap_or("?"))
-            };
-            push_check(&mut checks, "container", running, detail);
-        }
-        Ok(None) => push_check(&mut checks, "container", false, "容器不存在（自动托管开启时监督循环会按规格新建）".to_string()),
-        Err(e) => push_check(&mut checks, "container", false, e),
-    }
-
+    // 1) 包内原生二进制：存在且 --version 可运行。
+    let binary = server::resolve_binary(&cfg);
+    let version = server::binary_version(&binary);
     push_check(
         &mut checks,
-        "image",
-        docker::image_present(&cfg),
-        short(&cfg.image, 90),
+        "serverBinary",
+        version.is_some(),
+        match &version {
+            Some(v) => format!("{v} · {}", binary.display()),
+            None => format!(
+                "找不到或不可运行：{}（先运行 scripts/build.sh 构建包内二进制，或在设置里填服务二进制路径）",
+                binary.display()
+            ),
+        },
+    );
+
+    // 2) 数据文件：插件数据目录的 gemini.db（从 Docker 迁移时需预先拷入；全新装则服务进程首启自动建库）。
+    let db = server::db_path(&ctx.data_dir);
+    let db_bytes = std::fs::metadata(&db).map(|m| m.len()).unwrap_or(0);
+    push_check(
+        &mut checks,
+        "dbFile",
+        db.is_file(),
+        if db.is_file() {
+            format!("{}（{} 字节）", db.display(), db_bytes)
+        } else {
+            format!("{} 不存在（首次拉起服务进程时会自动建库；从 Docker 版迁移需先拷入旧库）", db.display())
+        },
     );
 
     let env_map = std::fs::read_to_string(&cfg.env_file)
@@ -177,6 +177,35 @@ fn doctor(ctx: &Ctx) -> Value {
             health.get("error").and_then(Value::as_str).unwrap_or("").to_string()
         },
     );
+
+    // 服务进程本身：常驻模式看子进程存活；按次模式以 models 探活为准（进程归常驻进程管）。
+    let (proc_ok, proc_detail) = match &ctx.shared {
+        Some(shared) => {
+            let sum = server::summary(shared, &cfg);
+            let running = sum.get("running").and_then(Value::as_bool) == Some(true);
+            (
+                running,
+                if running {
+                    format!(
+                        "运行中 pid {}（{}）",
+                        sum.get("pid").and_then(Value::as_i64).unwrap_or(0),
+                        sum.get("version").and_then(Value::as_str).unwrap_or("?")
+                    )
+                } else {
+                    "服务进程未运行（自动托管开启时监督循环会拉起它）".to_string()
+                },
+            )
+        }
+        None => (
+            health_ok,
+            if health_ok {
+                "按次模式：服务有响应（进程状态需常驻模式确认）".to_string()
+            } else {
+                "按次模式：服务无响应".to_string()
+            },
+        ),
+    };
+    push_check(&mut checks, "serverProcess", proc_ok, proc_detail);
 
     match client::keeper_account(&cfg) {
         Ok(account) if account.get("found").and_then(Value::as_bool) == Some(true) => {
@@ -271,9 +300,8 @@ fn doctor(ctx: &Ctx) -> Value {
                     "isolationEgress",
                     true,
                     format!(
-                        "宿主机 {}，容器内 {}",
-                        egress.get("proxyUrl").and_then(Value::as_str).unwrap_or(""),
-                        egress.get("containerProxyUrl").and_then(Value::as_str).unwrap_or("")
+                        "出口 {}",
+                        egress.get("proxyUrl").and_then(Value::as_str).unwrap_or("")
                     ),
                 ),
                 Err(e) => push_check(&mut checks, "isolationEgress", false, e),
@@ -365,7 +393,13 @@ fn isolation_status(ctx: &Ctx, input: &Value) -> Value {
     let found = profile.get("found").and_then(Value::as_bool) == Some(true);
     let egress = if found {
         match peer::isolation_egress(&cfg, &identity) {
-            Ok(value) => value,
+            Ok(mut value) => {
+                // egress 里是未脱敏的本机代理 URL，只供绑定内部使用；回面板前必须脱敏。
+                if let Some(u) = value.get("proxyUrl").and_then(Value::as_str).map(str::to_string) {
+                    value["proxyUrl"] = json!(client::redact_url(&u));
+                }
+                value
+            }
             Err(e) => json!({ "error": e }),
         }
     } else {
@@ -455,12 +489,9 @@ pub fn run(ctx: &Ctx, command: &str, input: &Value) -> Result<Value, String> {
         "logs" => {
             let n = input.get("lines").and_then(Value::as_u64).unwrap_or(200).clamp(1, 1000) as usize;
             let source = input.get("source").and_then(Value::as_str).unwrap_or("supervisor");
-            if source == "docker" {
-                let cfg = ctx.config();
-                match docker::logs(&cfg, n) {
-                    Ok(lines) => Ok(json!({ "source": "docker", "lines": lines })),
-                    Err(e) => Err(e),
-                }
+            if source == "server" || source == "docker" {
+                // docker 是旧面板的取值，兼容映射到本地服务进程日志。
+                Ok(json!({ "source": "server", "lines": server::logs(&ctx.data_dir, n) }))
             } else {
                 Ok(json!({ "source": "supervisor", "lines": log::tail(&ctx.data_dir, n) }))
             }

@@ -1,9 +1,9 @@
-//! Gemini Web2API —— MultiCC 插件（监督者）。
+//! Gemini Web2API —— MultiCC 插件（监督者 + 本地托管）。
 //!
-//! 托管本机 gemini-web2api 服务：它本体是容器里的 Linux 二进制（没有本机原生构建），
-//! 所以本插件按 compose 的既有规格接管 Docker 容器（同名容器、同数据卷、同一份 .env），
-//! 负责启停、周期探活与状态汇总。登录 Cookie 不归这里管：由 gemini-session-keeper 插件
-//! 的 Chrome 供给并直推 Web2API；本插件只做运行期检查（账号在不在、健康吗、绑没绑隔离出口）。
+//! 本插件包内附带上游 gemini-web2api 的原生二进制（darwin/arm64），插件进程在本地
+//! 拉起它并监督启停、探活与状态汇总，业务请求由它在本机处理；客户端经插件转发端口
+//! 或 MultiCC 服务路由进入。登录 Cookie 不归这里管：由 gemini-session-keeper 插件的
+//! Chrome 供给并直推 Web2API；本插件只做运行期检查（账号在不在、健康吗、绑没绑隔离出口）。
 //! 出口可选：经浏览器隔离插件分配出口端口，写入 Web2API 代理池并绑到 keeper 账号。
 //!
 //! 运行方式：
@@ -11,18 +11,18 @@
 //!   gemini-web2api-plugin run          前台跑监督循环（不接 MultiCC；调试、测试用，Ctrl-C 退出）
 //!   gemini-web2api-plugin <command>    按次：从标准输入读一个 JSON，结果一行 JSON 写到标准输出
 //!
-//! 只连本机几处：Web2API（127.0.0.1:8083）、MultiCC 网关与 Docker 守护进程；
+//! 只连本机几处：Web2API（127.0.0.1:8083）、MultiCC 网关；
 //! 转发监听只绑 127.0.0.1 的转发端口。
 //! 日志和 status.json 里不写 token、cookie 值或带凭据的代理 URL。
 
 mod client;
 mod commands;
 mod config;
-mod docker;
 mod log;
 mod peer;
 mod proxy;
 mod serve;
+mod server;
 mod supervisor;
 
 use serde_json::{json, Value};

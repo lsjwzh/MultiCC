@@ -1,15 +1,15 @@
-//! 监督循环：周期性确保容器在跑、探活 Web2API、核对 keeper 账号与 peer 登录态，
+//! 监督循环：周期性确保本地服务进程在跑、探活 Web2API、核对 keeper 账号与 peer 登录态，
 //! 写 status.json 供面板读，并按持续时长发 alert / resolved 事件。
 //!
-//! 启停语义：容器是独立 Docker 容器，本进程退出不连带停它；
-//! 面板 stop 把循环置为 held（保持停机不再被拉起），start 才解除。
+//! 启停语义：服务进程是本插件拉起的子进程，本进程退出时一并停掉它（换进程重启后
+//! 新进程会重新拉起）；面板 stop 把循环置为 held（保持停机不再被拉起），start 才解除。
 //! 隔离出口绑定只在 isolation-bind 命令触发时发生（分配出口、建代理条目、绑账号），巡检不自动改绑定。
 
 use crate::client;
 use crate::config::Config;
-use crate::docker;
 use crate::log;
 use crate::peer;
+use crate::server;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -37,6 +37,8 @@ pub struct Shared {
     state: Mutex<Value>,
     notify: Option<Box<dyn Fn(Value) + Send + Sync>>,
     pub data_dir: PathBuf,
+    /// 本地服务子进程状态（supervisor 独占操作，其余只读摘要）。
+    pub server: Mutex<server::ServerState>,
 }
 
 impl Shared {
@@ -48,6 +50,7 @@ impl Shared {
             state: Mutex::new(Value::Null),
             notify,
             data_dir,
+            server: Mutex::new(server::ServerState::new()),
         }
     }
 
@@ -132,19 +135,19 @@ fn do_bind(cfg: &Config) -> Result<Value, String> {
         return Err("还没有配置隔离身份：先在面板「隔离身份」填浏览器隔离的身份 id 并保存".to_string());
     }
     let egress = peer::isolation_egress(cfg, identity)?;
-    let container_url = egress
-        .get("containerProxyUrl")
+    let proxy_url = egress
+        .get("proxyUrl")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    if container_url.is_empty() {
-        return Err("egress 没有返回容器内代理地址".to_string());
+    if proxy_url.is_empty() {
+        return Err("egress 没有返回代理地址".to_string());
     }
     let name = cfg.isolation_proxy_name();
     let pool = client::proxies(cfg)?;
     let proxy_id = match pool.iter().find(|p| p.get("name").and_then(Value::as_str) == Some(name.as_str())) {
         Some(existing) => existing.get("id").and_then(Value::as_i64).unwrap_or(0),
-        None => client::create_proxy(cfg, &name, &container_url)?,
+        None => client::create_proxy(cfg, &name, &proxy_url)?,
     };
     if proxy_id == 0 {
         return Err("代理条目没有拿到 id".to_string());
@@ -161,7 +164,7 @@ fn do_bind(cfg: &Config) -> Result<Value, String> {
         "proxyId": proxy_id,
         "proxyName": name,
         "accountId": account.get("id"),
-        "containerProxyUrl": client::redact_url(&container_url),
+        "proxyUrl": client::redact_url(&proxy_url),
     }))
 }
 
@@ -205,29 +208,28 @@ fn handle_action(shared: &Shared, ls: &mut LoopState, action: Action) -> bool {
     match action {
         Action::Start => {
             ls.held_stop = false;
-            match docker::start(&cfg) {
-                Ok(_) => log::info(&format!("已启动容器 {}", cfg.container_name)),
-                Err(e) => log::throttled("start-error", &format!("启动容器失败：{e}"), Duration::from_secs(60)),
+            match server::start(shared, &cfg) {
+                Ok(_) => log::info("已启动本地服务进程"),
+                Err(e) => log::throttled("start-error", &format!("启动本地服务进程失败：{e}"), Duration::from_secs(60)),
             }
         }
         Action::Stop => {
             ls.held_stop = true;
-            match docker::stop(&cfg) {
-                Ok(_) => log::info(&format!("已停止容器 {}（保持停机，直到面板点启动）", cfg.container_name)),
-                Err(e) => log::throttled("stop-error", &format!("停止容器失败：{e}"), Duration::from_secs(60)),
+            if server::terminate(shared) {
+                log::info("已停止本地服务进程（保持停机，直到面板点启动）");
             }
         }
         Action::Restart => {
             ls.held_stop = false;
-            match docker::restart(&cfg) {
-                Ok(_) => log::info(&format!("已重启容器 {}", cfg.container_name)),
-                Err(e) => log::throttled("restart-error", &format!("重启容器失败：{e}"), Duration::from_secs(60)),
+            match server::restart(shared, &cfg) {
+                Ok(_) => log::info("已重启本地服务进程"),
+                Err(e) => log::throttled("restart-error", &format!("重启本地服务进程失败：{e}"), Duration::from_secs(60)),
             }
         }
         Action::BindIsolation => {
             ls.last_isolation_action = match do_bind(&cfg) {
                 Ok(detail) => {
-                    log::info(&format!("隔离出口已绑定：{}（代理 URL {})", cfg.isolation_proxy_name(), detail.get("containerProxyUrl").and_then(Value::as_str).unwrap_or("")));
+                    log::info(&format!("隔离出口已绑定：{}（代理 URL {})", cfg.isolation_proxy_name(), detail.get("proxyUrl").and_then(Value::as_str).unwrap_or("")));
                     json!({ "action": "bind", "ok": true, "at": epoch_secs(), "detail": detail })
                 }
                 Err(e) => {
@@ -262,8 +264,13 @@ fn handle_action(shared: &Shared, ls: &mut LoopState, action: Action) -> bool {
                     route.get("skipped").and_then(Value::as_bool).unwrap_or(false)
                 ));
             }
+            // 子进程归本插件所有：退出时一并停掉，换进程重启后新进程会重新拉起；
+            // 若放任存活，它会占住端口和 DB 与新进程冲突。
+            if server::terminate(shared) {
+                log::info("退出时已停止本地服务进程");
+            }
             shared.stopping.store(true, Ordering::SeqCst);
-            log::info("收到退出动作：结束监督循环（容器保持现状）");
+            log::info("收到退出动作：结束监督循环（本地服务进程已停）");
             return false;
         }
     }
@@ -274,50 +281,26 @@ fn tick(shared: &Shared, ls: &mut LoopState) {
     ls.tick += 1;
     let cfg = shared.config();
 
-    // 1) 容器状态与确保运行
-    let mut docker_error: Option<String> = None;
-    let mut summary = json!({ "exists": false, "running": false });
-    match docker::inspect_summary(&cfg) {
-        Ok(Some(found)) => {
-            summary = found;
-            let running = summary.get("running").and_then(Value::as_bool) == Some(true);
-            if cfg.enabled && !ls.held_stop && !running {
-                log::throttled(
-                    "ensure",
-                    &format!("容器 {} 未运行，正在拉起", cfg.container_name),
-                    Duration::from_secs(120),
-                );
-                match docker::ensure_running(&cfg) {
-                    Ok(after) => summary = after,
-                    Err(e) => {
-                        log::throttled("ensure-error", &format!("拉起容器失败：{e}"), Duration::from_secs(60));
-                        docker_error = Some(e);
-                    }
-                }
+    // 1) 本地服务进程状态与确保运行
+    let mut server_error: Option<String> = None;
+    let mut summary = server::summary(shared, &cfg);
+    if cfg.enabled && !ls.held_stop && summary.get("running").and_then(Value::as_bool) != Some(true) {
+        match server::ensure_running(shared, &cfg) {
+            Ok(after) => summary = after,
+            Err(e) => {
+                log::throttled("ensure-error", &format!("拉起本地服务进程失败：{e}"), Duration::from_secs(60));
+                server_error = Some(e);
+                summary = server::summary(shared, &cfg);
             }
         }
-        Ok(None) => {
-            if cfg.enabled && !ls.held_stop {
-                match docker::ensure_running(&cfg) {
-                    Ok(after) => {
-                        summary = after;
-                        log::info(&format!("已按规格新建并启动容器 {}", cfg.container_name));
-                    }
-                    Err(e) => {
-                        docker_error = Some(e);
-                    }
-                }
-            }
-        }
-        Err(e) => docker_error = Some(e),
     }
-    let container_running = summary.get("running").and_then(Value::as_bool) == Some(true);
+    let server_running = summary.get("running").and_then(Value::as_bool) == Some(true);
 
-    // 2) 服务探活与账号/设置摘要（容器没跑时跳过，避免日志刷连接拒绝）
-    let health = if container_running {
+    // 2) 服务探活与账号/设置摘要（进程没跑时跳过，避免日志刷连接拒绝）
+    let health = if server_running {
         client::models_health(&cfg)
     } else {
-        json!({ "ok": false, "error": "容器未运行" })
+        json!({ "ok": false, "error": "本地服务进程未运行" })
     };
     let health_ok = health.get("ok").and_then(Value::as_bool) == Some(true);
     let account = if health_ok {
@@ -370,26 +353,26 @@ fn tick(shared: &Shared, ls: &mut LoopState) {
     let forward = peer::forward_health(&fcfg, &route);
 
     // 4) 告警（持续超过阈值才发；恢复发 resolved）
-    let docker_down = docker_error.is_some();
+    let server_spawn_failed = server_error.is_some();
     evaluate_alert(
         shared,
         ls,
-        "web2api-docker-down",
-        docker_down,
+        "web2api-server-down",
+        server_spawn_failed,
         60,
-        "Docker 不可用",
-        &docker_error.clone().unwrap_or_default(),
+        "本地服务进程异常",
+        &server_error.clone().unwrap_or_default(),
     );
-    let service_down_body = if container_running {
+    let service_down_body = if server_running {
         health.get("error").and_then(Value::as_str).unwrap_or("").to_string()
     } else {
-        format!("容器状态：{}", summary.get("status").and_then(Value::as_str).unwrap_or("不存在"))
+        format!("服务进程未运行（二进制存在={}）", summary.get("exists").and_then(Value::as_bool).unwrap_or(false))
     };
     evaluate_alert(
         shared,
         ls,
         "web2api-down",
-        !docker_down && (!container_running || !health_ok),
+        !server_spawn_failed && (!server_running || !health_ok),
         60,
         "Web2API 不可用",
         &service_down_body,
@@ -466,9 +449,9 @@ fn tick(shared: &Shared, ls: &mut LoopState) {
     active_alerts.sort();
     let snapshot = json!({
         "pid": std::process::id(),
-        "running": container_running,
-        "container": summary,
-        "dockerError": docker_error,
+        "running": server_running,
+        "server": summary,
+        "serverError": server_error,
         "health": health,
         "account": account,
         "runtimeConfig": runtime,
@@ -502,9 +485,8 @@ fn tick(shared: &Shared, ls: &mut LoopState) {
 pub fn run(shared: Arc<Shared>, rx: Receiver<Action>) {
     let cfg = shared.config();
     log::info(&format!(
-        "监督循环启动（{}，容器 {}，服务 {}）",
+        "监督循环启动（{}，服务 {}）",
         crate::VERSION,
-        cfg.container_name,
         cfg.service_base_url()
     ));
     let mut ls = LoopState {
@@ -562,6 +544,9 @@ pub fn run(shared: Arc<Shared>, rx: Receiver<Action>) {
                 route.get("skipped").and_then(Value::as_bool).unwrap_or(false)
             ));
         }
+    }
+    if server::terminate(&shared) {
+        log::info("退出收尾已停止本地服务进程");
     }
     log::info("监督循环退出");
 }
