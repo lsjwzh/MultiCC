@@ -47,6 +47,28 @@ pub fn log_path(data_dir: &Path) -> PathBuf {
     data_dir.join(SERVER_LOG)
 }
 
+/// Keep the database, SQLite sidecar files, and server log private even when
+/// the upstream binary creates them with the process umask. The directory
+/// mode closes the access window before the first supervisor tick.
+pub fn harden_private_files(data_dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _ = std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700));
+        for path in [
+            db_path(data_dir),
+            data_dir.join("gemini.db-wal"),
+            data_dir.join("gemini.db-shm"),
+            log_path(data_dir),
+        ] {
+            if path.exists() {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+}
+
 /// 解析要拉起的二进制：配置里的 serverBinary 覆盖 > 与本插件二进制同目录的包内二进制
 /// （bin/<os>-<arch>/gemini-web2api，与 gemini-web2api-plugin 并排）。
 pub fn resolve_binary(cfg: &Config) -> PathBuf {
@@ -104,6 +126,7 @@ fn poll(st: &mut ServerState) -> bool {
 }
 
 fn summary_from(st: &mut ServerState, shared: &crate::supervisor::Shared, cfg: &Config) -> Value {
+    harden_private_files(&shared.data_dir);
     let running = poll(st);
     let binary = resolve_binary(cfg);
     let db = db_path(&shared.data_dir);
@@ -147,11 +170,13 @@ fn spawn_locked(
     if let Some(parent) = db.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建数据目录失败：{e}"))?;
     }
+    harden_private_files(&shared.data_dir);
     let log_file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(log_path(&shared.data_dir))
         .map_err(|e| format!("打开 server.log 失败：{e}"))?;
+    harden_private_files(&shared.data_dir);
     let log_clone = log_file.try_clone().map_err(|e| format!("打开 server.log 失败：{e}"))?;
     let mut cmd = Command::new(&binary);
     cmd.args(server_args(cfg, &db))
