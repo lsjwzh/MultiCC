@@ -160,7 +160,11 @@ fn client_for_proxy_timeout(
 ) -> Result<Client, String> {
     // An absent proxy explicitly means direct, never an environment override.
     let timeout_ms = timeout_ms.filter(|v| *v > 0).unwrap_or(30_000);
-    let key = format!("{timeout_ms}\0{}", proxy_url.unwrap_or("direct"));
+    let extra_ca_key = multicc_core::tls::extra_ca_cache_key();
+    let key = format!(
+        "{timeout_ms}\0{}\0{extra_ca_key}",
+        proxy_url.unwrap_or("direct")
+    );
     let mut cache = CLIENTS
         .get_or_init(Default::default)
         .lock()
@@ -168,11 +172,13 @@ fn client_for_proxy_timeout(
     if let Some(client) = cache.get(&key) {
         return Ok(client);
     }
-    let mut builder = Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_millis(timeout_ms))
-        .pool_idle_timeout(Duration::from_secs(60));
+    let mut builder = multicc_core::tls::apply_extra_ca_certs(
+        Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_millis(timeout_ms))
+            .pool_idle_timeout(Duration::from_secs(60)),
+    );
     if let Some(proxy) = proxy_url {
         builder = builder
             .no_proxy()
@@ -243,11 +249,13 @@ async fn probe_request(context: &ProbeContext, pooled: bool) -> Value {
             .connect_timeout_ms
             .filter(|value| *value > 0)
             .unwrap_or(30_000);
-        match Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_millis(timeout_ms))
-            .build()
+        match multicc_core::tls::apply_extra_ca_certs(
+            Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_millis(timeout_ms)),
+        )
+        .build()
         {
             Ok(client) => client,
             Err(error) => {
@@ -1508,5 +1516,18 @@ mod tests {
         tokio::task::spawn_blocking(move || closed.recv_timeout(Duration::from_secs(2)).unwrap())
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn cpr_client_enables_webpki_and_native_roots() {
+        // Compile-time & runtime guard: `rustls-tls-webpki-roots` must stay enabled
+        // alongside `rustls-tls-native-roots` so Windows hosts with incomplete lazy
+        // AuthRoot stores can verify public HTTPS relay endpoints.
+        let client = Client::builder()
+            .no_proxy()
+            .tls_built_in_webpki_certs(true)
+            .tls_built_in_native_certs(true)
+            .build();
+        assert!(client.is_ok());
     }
 }

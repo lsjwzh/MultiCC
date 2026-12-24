@@ -18,13 +18,15 @@ fn direct_client() -> Result<reqwest::Client, String> {
     if let Some(client) = SHARED_DIRECT_CLIENT.get() {
         return Ok(client.clone());
     }
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .pool_idle_timeout(Duration::from_secs(90))
-        .pool_max_idle_per_host(8)
-        .tcp_keepalive(Duration::from_secs(30))
-        .build()
-        .map_err(|_| "Aux transport unavailable".to_string())?;
+    let client = multicc_core::tls::apply_extra_ca_certs(
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .tcp_keepalive(Duration::from_secs(30)),
+    )
+    .build()
+    .map_err(|_| "Aux transport unavailable".to_string())?;
     Ok(SHARED_DIRECT_CLIENT.get_or_init(|| client).clone())
 }
 
@@ -451,7 +453,9 @@ async fn send_once(
 
 async fn send(request: Request, wire: &str, timeout: u64) -> Result<String, String> {
     let client = if let Some(binding) = &request.binding {
-        let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        let mut builder = multicc_core::tls::apply_extra_ca_certs(
+            reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()),
+        );
         let url = crate::egress_runtime::resolve_egress_proxy_url(binding)
             .await
             .map_err(|_| "Aux Provider 专用出口不可用")?;

@@ -639,7 +639,7 @@ fn gateway_notify_client() -> Option<&'static reqwest::Client> {
             reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
-                .tls_built_in_native_certs(false)
+                .tls_built_in_root_certs(false)
                 .timeout(Duration::from_secs(2))
                 .build()
                 .ok()

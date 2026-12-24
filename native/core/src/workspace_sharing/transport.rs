@@ -67,8 +67,8 @@ async fn client(plan: &Plan) -> Result<Client> {
         .resolve_to_addrs(hostname, &addresses);
     if plan.url.scheme() == "http" {
         // Redirects are disabled, so plain HTTP requests never speak TLS and do
-        // not need to reload the OS root certificate store on every exchange.
-        builder = builder.tls_built_in_native_certs(false);
+        // not need to load built-in root certificates on every exchange.
+        builder = builder.tls_built_in_root_certs(false);
     }
     if let Some(path) = std::env::var_os("NODE_EXTRA_CA_CERTS").filter(|p| !p.is_empty()) {
         let certs = tokio::fs::read(path).await.map_err(|_| {
