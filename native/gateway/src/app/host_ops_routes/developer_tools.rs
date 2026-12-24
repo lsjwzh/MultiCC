@@ -22,21 +22,11 @@ pub(super) struct Toolchain {
 }
 
 fn portable_git_dir(home: &Path) -> PathBuf {
-    let dir = std::env::var_os("MULTICC_PORTABLE_GIT_DIR")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".multicc/git"));
-    if dir.is_absolute() {
-        dir
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| home.to_owned())
-            .join(dir)
-    }
+    multicc_core::git_binary::portable_git_dir(home)
 }
 
 pub(super) fn portable_git(home: &Path) -> PathBuf {
-    portable_git_dir(home).join("bin/git")
+    multicc_core::git_binary::portable_git(home)
 }
 
 async fn git_version(git: &Path, home: &Path) -> Option<String> {
@@ -57,22 +47,19 @@ async fn clt_installed(home: &Path) -> bool {
 
 pub(super) async fn toolchain(home: &Path) -> Toolchain {
     let portable = portable_git(home);
-    let (clt_installed, paths) = tokio::join!(
+    let home_owned = home.to_path_buf();
+    let (clt_installed, discovered) = tokio::join!(
         clt_installed(home),
         tokio::task::spawn_blocking(move || {
             (
-                ops_terminal::is_executable(&portable).then_some(portable),
-                ops_terminal::find_in_path("git"),
+                ops_terminal::is_executable(&portable),
+                multicc_core::git_binary::resolve_git_candidates(Some(&home_owned)),
             )
         }),
     );
-    let (portable, git_on_path) = paths.unwrap_or_default();
-    let portable_installed = cfg!(target_os = "macos") && portable.is_some();
-    for candidate in portable
-        .into_iter()
-        .filter(|_| cfg!(target_os = "macos"))
-        .chain(git_on_path)
-    {
+    let (portable_ok, candidates) = discovered.unwrap_or_default();
+    let portable_installed = cfg!(target_os = "macos") && portable_ok;
+    for candidate in candidates {
         if cfg!(target_os = "macos") && !clt_installed && candidate == Path::new("/usr/bin/git") {
             continue;
         }

@@ -33,7 +33,7 @@ pub async fn git(repo: &Path, args: &[&str], limit: usize, raw: bool) -> Value {
         Ok(bytes)
     }
     let run = async {
-        let mut child = Command::new("git")
+        let mut child = Command::new(crate::git_binary::git_program())
             .current_dir(repo)
             .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
             .args(args)

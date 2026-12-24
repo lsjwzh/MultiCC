@@ -85,7 +85,7 @@ pub(super) async fn git_output_with_env(
     args: &[&str],
     env: &[(&str, &OsStr)],
 ) -> Result<Vec<u8>, String> {
-    let child = tokio::process::Command::new("git")
+    let child = tokio::process::Command::new(multicc_core::git_binary::git_program())
         .current_dir(cwd)
         .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
         .args(args)

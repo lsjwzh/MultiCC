@@ -42,7 +42,7 @@ fn rotation_event(plan: &V) -> Option<V> {
 
 fn git_snapshot(cwd: &Path, record: &V) -> V {
     let git = |args: &[&str]| {
-        let output = Command::new("git")
+        let output = Command::new(multicc_core::git_binary::git_program())
             .arg("--no-optional-locks")
             .current_dir(cwd)
             .args(args)

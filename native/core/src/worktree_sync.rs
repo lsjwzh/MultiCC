@@ -56,7 +56,7 @@ fn strip_windows_verbatim(path: &Path) -> std::borrow::Cow<'_, Path> {
 // worker threads so neither large output nor a stuck helper can pin admission.
 fn git(cwd: &Path, args: &[&str], env: &BTreeMap<String, String>) -> Result<String, String> {
     let cwd = strip_windows_verbatim(cwd);
-    let mut child = Command::new("git")
+    let mut child = Command::new(crate::git_binary::git_program())
         .current_dir(cwd.as_ref())
         .args(["-c", "core.hooksPath=", "-c", "commit.gpgSign=false"])
         .args(args)

@@ -73,6 +73,7 @@ pub mod employee_store;
 pub mod event_routes;
 pub mod events;
 pub mod exact_secret;
+pub mod git_binary;
 pub mod git_history;
 pub mod goal_precheck;
 pub mod handoff_zip;

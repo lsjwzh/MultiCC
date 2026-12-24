@@ -321,7 +321,9 @@ fn spawn_command(mut command: Command, cwd: &Path, home: &Path) -> io::Result<(C
     command.env("USERPROFILE", home);
     #[cfg(target_os = "macos")]
     {
-        let git = super::developer_tools::portable_git(home);
+        let git = multicc_core::git_binary::resolve_git_binary(Some(home))
+            .filter(|path| path != Path::new("/usr/bin/git"))
+            .unwrap_or_else(|| super::developer_tools::portable_git(home));
         if let Some(bin) = git.parent().filter(|_| is_executable(&git)) {
             let inherited = std::env::var_os("PATH").unwrap_or_default();
             let mut dirs: Vec<_> = std::env::split_paths(&inherited)

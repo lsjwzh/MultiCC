@@ -176,22 +176,25 @@ async fn developer_status(app: &App) -> Value {
             .unwrap_or(false);
     let mut git_works = mac && installed;
     if !git_works {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let git = tokio::task::spawn_blocking(move || {
-            let name = if cfg!(windows) { "git.exe" } else { "git" };
-            std::env::split_paths(&path)
-                .map(|dir| dir.join(name))
-                .find(|path| is_executable(path))
+        let home = app.home_dir.clone();
+        let candidates = tokio::task::spawn_blocking(move || {
+            multicc_core::git_binary::resolve_git_candidates(Some(&home))
         })
         .await
-        .ok()
-        .flatten();
-        if let Some(git) = git.filter(|path| !mac || path != Path::new("/usr/bin/git")) {
-            git_works = app
+        .unwrap_or_default();
+        for git in candidates {
+            if mac && git == Path::new("/usr/bin/git") {
+                continue;
+            }
+            if app
                 .power
                 .exec(&git.to_string_lossy(), &["--version"], 5000)
                 .await
-                .is_ok_and(|value| !cfg!(windows) || value.starts_with("git version "));
+                .is_ok_and(|value| !cfg!(windows) || value.starts_with("git version "))
+            {
+                git_works = true;
+                break;
+            }
         }
     }
     json!({"ok":true,"platform":if mac {"darwin"} else {platform()},"applicable":mac && !git_works,

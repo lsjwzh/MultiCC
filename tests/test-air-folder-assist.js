@@ -117,3 +117,20 @@ test('slow save offers control without resubmitting and releases before changing
   assert.deepEqual(h.actions.slice(0, 3), ['control', 'close', 'saved']);
   assert.ok(!h.get('dialog'));
 });
+
+test('portable git install keeps status visible if automatic retry fails again', async () => {
+  const h = harness();
+  const first = h.submit();
+  h.requests[0].reply({ message: 'missing git', fix: 'install-developer-tools' }, 400);
+  await first;
+  const button = h.get('airTaskSettingsInstallPortableGit');
+  assert.ok(button);
+  const installing = button.onclick();
+  assert.equal(h.requests[1].url, '/api/system/developer-tools/install-git');
+  h.requests[1].reply({ ok: true, status: 'already-installed', state: 'done' });
+  await settle();
+  assert.equal(h.requests[2].url, '/api/directories');
+  h.requests[2].reply({ message: 'still missing git', fix: 'install-developer-tools' }, 400);
+  await installing;
+  assert.equal(h.get('air-fix-status').textContent, t('airTaskSettingsInstallPortableGitDone'));
+});

@@ -123,7 +123,7 @@ impl Tree {
             {
                 return Err(err);
             }
-            let status = std::process::Command::new("git")
+            let status = std::process::Command::new(multicc_core::git_binary::git_program())
                 .current_dir(&expected)
                 .args([
                     "status",
@@ -153,14 +153,14 @@ impl Tree {
         }
         if !force {
             let branch = format!("refs/heads/{}", self.branch);
-            let found = std::process::Command::new("git")
+            let found = std::process::Command::new(multicc_core::git_binary::git_program())
                 .current_dir(&repo)
                 .args(["show-ref", "--verify", "--quiet", &branch])
                 .status()
                 .map_err(|_| err)?;
             if found.success() {
                 let range = format!("refs/heads/{}..{branch}", self.base);
-                let ahead = std::process::Command::new("git")
+                let ahead = std::process::Command::new(multicc_core::git_binary::git_program())
                     .current_dir(&repo)
                     .args(["rev-list", "--count", &range, "--"])
                     .output()

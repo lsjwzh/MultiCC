@@ -359,7 +359,7 @@ pub(super) fn collect_referenced_skills(
 
 pub(super) fn read_repo_remote(dir_path: Option<&Path>) -> Option<String> {
     let dir = dir_path.filter(|p| p.is_dir())?;
-    let out = Command::new("git")
+    let out = Command::new(multicc_core::git_binary::git_program())
         .current_dir(dir)
         .args(["remote", "get-url", "origin"])
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -987,7 +987,7 @@ impl Drop for TempFileGuard {
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new("git")
+    Command::new(multicc_core::git_binary::git_program())
         .current_dir(cwd)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
