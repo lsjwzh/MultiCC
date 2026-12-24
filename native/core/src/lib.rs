@@ -275,6 +275,7 @@ pub mod air_routes;
 pub mod api_contract;
 pub mod claude_quota;
 pub mod cli_upstream_version;
+pub mod pypi_release;
 pub mod homebrew_takeover;
 pub mod limit_cache_recorder;
 pub mod local_cli_sync;

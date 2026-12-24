@@ -259,11 +259,45 @@ const LANE: Lane = Lane {
 pub struct Update {
     /// npm package its published version is read from (absent: no comparable source).
     pub package: Option<&'static str>,
+    /// PyPI project its published version is read from instead of npm
+    /// (see [`crate::pypi_release`]).
+    pub pypi: Option<&'static str>,
     /// Official install/upgrade command (absent: no script).
     pub command: Option<&'static str>,
+    /// One-line label shown in place of a long embedded script.
+    pub display: Option<&'static str>,
     /// What to tell the user instead when there is no command.
     pub manual: Option<&'static str>,
 }
+
+const UPDATE: Update = Update {
+    package: None,
+    pypi: None,
+    command: None,
+    display: None,
+    manual: None,
+};
+
+/// PyPI project carrying dsh as a self-contained native executable.
+pub const DSH_RUNTIME_PYPI: &str = "deepseek-harness-runtime-bin";
+/// Installs [`DSH_RUNTIME_PYPI`] into `~/.local/share/dsh-runtime/<version>`
+/// and points `~/.local/bin/dsh` at it; run through `bash -c` by the job.
+pub const DSH_RUNTIME_INSTALL: &str = include_str!("dsh_runtime_install.sh");
+
+// npm 全局装要求系统 Node 落在 dsh 的 engines 里（0.3.0 起 ^24.22.3 || >=26.13.1），
+// 不满足时 npm 丢掉 latest 标签、又因 dsh 只发预发布版而无版本可退，报 ETARGET，
+// 一键升级永远失败。POSIX 改装官方 PyPI wheel 里的原生可执行文件：不依赖 Node、
+// Homebrew、Python，版本也从同一个 PyPI 项目读。Windows 的任务跑 `cmd /C`，仍走 npm。
+const DSH_UPDATE: Option<Update> = if cfg!(windows) {
+    npm("@deepseek-ai/dsh", "npm install -g @deepseek-ai/dsh")
+} else {
+    Some(Update {
+        pypi: Some(DSH_RUNTIME_PYPI),
+        command: Some(DSH_RUNTIME_INSTALL),
+        display: Some("PyPI deepseek-harness-runtime-bin -> ~/.local/bin/dsh"),
+        ..UPDATE
+    })
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Family {
@@ -293,7 +327,7 @@ const fn npm(package: &'static str, command: &'static str) -> Option<Update> {
     Some(Update {
         package: Some(package),
         command: Some(command),
-        manual: None,
+        ..UPDATE
     })
 }
 
@@ -342,7 +376,7 @@ pub const CLIS: &[Family] = &[
         update: Some(Update {
             package: Some("@openai/codex"),
             command: Some("curl -fsSL https://chatgpt.com/codex/install.sh | sh"),
-            manual: None,
+            ..UPDATE
         }),
         lanes: Some(&[
             (
@@ -401,9 +435,8 @@ pub const CLIS: &[Family] = &[
         mark: Some("Z"),
         // 协议是 zcode-app-server（常驻），但它没有官方 CLI 安装脚本：CLI 在桌面版里。
         update: Some(Update {
-            package: None,
-            command: None,
             manual: Some("ZCode 暂无官方 CLI 安装脚本, 请从官网 https://zcode.z.ai 下载安装 ZCode 桌面版(其内置 CLI)"),
+            ..UPDATE
         }),
         ..FAMILY
     },
@@ -415,9 +448,8 @@ pub const CLIS: &[Family] = &[
         providerless: true,
         // curl 脚本安装，没有可比对的 npm 发布源。
         update: Some(Update {
-            package: None,
             command: Some("curl -fsSL https://qoder.cn/install | bash"),
-            manual: None,
+            ..UPDATE
         }),
         ..FAMILY
     },
@@ -448,7 +480,7 @@ pub const CLIS: &[Family] = &[
         mark: Some("D"),
         // 2026-10-15 起接入 Anthropic 协议线路池（DEEPSEEK_BASE_URL 实测遵守），
         // 不再 providerless；自有账号登录仍保留为默认选项。
-        update: npm("@deepseek-ai/dsh", "npm install -g @deepseek-ai/dsh"),
+        update: DSH_UPDATE,
         ..FAMILY
     },
     Family {
@@ -507,9 +539,8 @@ pub const CLIS: &[Family] = &[
         mark: Some("A"),
         providerless: true,
         update: Some(Update {
-            package: None,
             command: Some("curl -fsSL https://antigravity.google/cli/install.sh | bash"),
-            manual: None,
+            ..UPDATE
         }),
         lanes: Some(&[
             ("chat", &[Lane { id: "agy", engine: Some("agy --output-format stream-json"), ..LANE }]),
@@ -918,9 +949,10 @@ fn update_spec(update: &Update) -> Value {
     json!({
         "auto": command.is_some(),
         "command": command,
-        "display": command,
+        "display": command.and(update.display).or(command),
         "manual": if command.is_some() { None } else { update.manual },
         "package": update.package,
+        "pypi": update.pypi,
     })
 }
 
@@ -933,6 +965,7 @@ fn build(families: &[Family]) -> Result<Value, String> {
     let mut lanes = Map::new();
     let mut updates = Map::new();
     let mut npm_packages = Map::new();
+    let mut pypi_packages = Map::new();
     let mut bundled = Map::new();
     let mut bundled_engines = Map::new();
     let mut families_for: Vec<(&str, Vec<&str>)> =
@@ -970,6 +1003,9 @@ fn build(families: &[Family]) -> Result<Value, String> {
             if let Some(package) = update.package {
                 npm_packages.insert(family.id.into(), json!(package));
             }
+            if let Some(project) = update.pypi {
+                pypi_packages.insert(family.id.into(), json!(project));
+            }
         }
     }
 
@@ -1005,6 +1041,7 @@ fn build(families: &[Family]) -> Result<Value, String> {
         "familiesFor": families_for,
         "updates": updates,
         "npmPackages": npm_packages,
+        "pypiPackages": pypi_packages,
         "bundled": bundled,
         "bundledEngines": bundled_engines,
     }))
@@ -1135,6 +1172,25 @@ mod tests {
         assert!(value["bundledEngines"].get("claude").is_none());
         assert_eq!(value["updates"]["zcode"]["auto"], false);
         assert!(value["npmPackages"].get("qoder").is_none());
+        assert_eq!(
+            value["updates"]["codex"]["display"],
+            value["updates"]["codex"]["command"]
+        );
+        let dsh = &value["updates"]["dsh"];
+        assert_eq!(dsh["auto"], true);
+        if cfg!(windows) {
+            assert_eq!(value["npmPackages"]["dsh"], "@deepseek-ai/dsh");
+            assert!(value["pypiPackages"].get("dsh").is_none());
+        } else {
+            // The embedded script runs; clients only ever show the one-line label.
+            assert_eq!(dsh["command"], DSH_RUNTIME_INSTALL);
+            assert_eq!(
+                dsh["display"],
+                "PyPI deepseek-harness-runtime-bin -> ~/.local/bin/dsh"
+            );
+            assert_eq!(value["pypiPackages"]["dsh"], DSH_RUNTIME_PYPI);
+            assert!(value["npmPackages"].get("dsh").is_none());
+        }
         assert_eq!(
             family_of("codex-exp").map(|family| family.id),
             Some("codex")

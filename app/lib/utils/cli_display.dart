@@ -228,7 +228,9 @@ const Map<String, CliFamily> kCliFamilies = <String, CliFamily>{
   'codebuddy': CliFamily('WorkBuddy', AppColors.codebuddy, mark: 'W', providerless: true,
       update: CliUpdate(package: '@tencent-ai/codebuddy-code', command: 'npm install -g @tencent-ai/codebuddy-code')),
   'dsh': CliFamily('DSH', AppColors.dsh, mark: 'D',
-      update: CliUpdate(package: '@deepseek-ai/dsh', command: 'npm install -g @deepseek-ai/dsh')),
+      // 服务端在 macOS/Linux 跑内嵌的 PyPI 原生包安装脚本（不依赖 Node），版本也读 PyPI；
+      // 这里只留界面上显示的那一行，与服务端的 display 一致。
+      update: CliUpdate(command: 'PyPI deepseek-harness-runtime-bin -> ~/.local/bin/dsh')),
   'pi': CliFamily('Pi', AppColors.pi, mark: 'P', providerless: true,
       update: CliUpdate(package: '@earendil-works/pi-coding-agent', command: 'npm install -g @earendil-works/pi-coding-agent'),
       lanes: <String, List<CliLane>>{
