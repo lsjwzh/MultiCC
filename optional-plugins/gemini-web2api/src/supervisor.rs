@@ -249,6 +249,19 @@ fn handle_action(shared: &Shared, ls: &mut LoopState, action: Action) -> bool {
             };
         }
         Action::Shutdown => {
+            if cfg.forward_enabled {
+                // 退出（停用/卸载/重启换进程）时先把指向本插件端口的网关路由收掉：
+                // 不收会残留一个指向已停端口的路由，之后该端口被别的进程占用时，
+                // 网关会把带 Authorization 的请求送错地方。重启换进程时新进程
+                // 首轮巡检会立即重新注册，窗口只是秒级。
+                let route = peer::remove_route(&cfg);
+                log::info(&format!(
+                    "退出时注销网关转发路由：{}（removed={} skipped={}）",
+                    cfg.forward_route,
+                    route.get("removed").and_then(Value::as_bool).unwrap_or(false),
+                    route.get("skipped").and_then(Value::as_bool).unwrap_or(false)
+                ));
+            }
             shared.stopping.store(true, Ordering::SeqCst);
             log::info("收到退出动作：结束监督循环（容器保持现状）");
             return false;
@@ -349,13 +362,12 @@ fn tick(shared: &Shared, ls: &mut LoopState) {
         }
     }
 
-    // 3b) 转发通道：网关路由对账（静默自愈）+ 监听/端到端探活
-    let route = if cfg.forward_enabled {
-        peer::ensure_route(&cfg)
-    } else {
-        peer::route_status(&cfg)
-    };
-    let forward = peer::forward_health(&cfg, &route);
+    // 3b) 转发通道：用最新配置对账网关路由（本轮开头的 cfg 快照可能已过期——
+    // 用户刚点停用删掉路由时，旧快照会把它注册回来且无人再删）+ 监听/端到端探活。
+    // 对账规则：启用且端口真在监听才注册；未启用/未监听只注销指向本插件端口的残留路由。
+    let fcfg = shared.config();
+    let route = peer::reconcile_route(&fcfg);
+    let forward = peer::forward_health(&fcfg, &route);
 
     // 4) 告警（持续超过阈值才发；恢复发 resolved）
     let docker_down = docker_error.is_some();
@@ -417,20 +429,20 @@ fn tick(shared: &Shared, ls: &mut LoopState) {
         "隔离身份不存在",
         &isolation_body,
     );
-    let forward_listen_bad = cfg.forward_enabled
+    let forward_listen_bad = fcfg.forward_enabled
         && forward.get("listening").and_then(Value::as_bool) != Some(true);
-    let forward_route_bad = cfg.forward_enabled
+    let forward_route_bad = fcfg.forward_enabled
         && (route.get("ok").and_then(Value::as_bool) != Some(true)
             || route.get("matches").and_then(Value::as_bool) != Some(true));
     let forward_body = if forward_listen_bad {
-        format!("转发端口 127.0.0.1:{} 没有监听（端口被占或绑定失败，看监督者日志）", cfg.forward_port)
+        format!("转发端口 127.0.0.1:{} 没有监听（端口被占或绑定失败，看监督者日志）", fcfg.forward_port)
     } else if forward_route_bad {
         let err = route.get("error").and_then(Value::as_str).unwrap_or("");
         if err.is_empty() {
             format!(
                 "网关路由 {} 没有指向转发端口 {}（实际 {}）",
-                cfg.forward_route,
-                cfg.route_target(),
+                fcfg.forward_route,
+                fcfg.route_target(),
                 route.get("target").and_then(Value::as_str).unwrap_or("未注册")
             )
         } else {
@@ -535,6 +547,20 @@ pub fn run(shared: Arc<Shared>, rx: Receiver<Action>) {
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    // 收尾兜底：无论经 Shutdown 分支还是 stopping/通道断开直接退出，离开前都
+    // 注销指向本插件端口的网关路由（已在 Shutdown 分支注销过则此时只是多一次只读核对）。
+    {
+        let cfg = shared.config();
+        if cfg.forward_enabled {
+            let route = peer::remove_route(&cfg);
+            log::info(&format!(
+                "退出收尾注销网关转发路由：{}（removed={} skipped={}）",
+                cfg.forward_route,
+                route.get("removed").and_then(Value::as_bool).unwrap_or(false),
+                route.get("skipped").and_then(Value::as_bool).unwrap_or(false)
+            ));
         }
     }
     log::info("监督循环退出");

@@ -196,6 +196,15 @@ fn route_summary(routes: &[Value], cfg: &Config) -> Value {
     })
 }
 
+/// 这条同名路由是不是本插件建的（指向本插件转发端口）。只按目标判定归属：
+/// access/enabled 可能被用户在网关 UI 里改过，改过仍应由本插件在关转发时收掉；
+/// 指向别处（例如用户手建到别处的同名路由）则不是我们的，不删除。
+fn route_is_ours(summary: &Value, cfg: &Config) -> bool {
+    summary.get("registered").and_then(Value::as_bool) == Some(true)
+        && summary.get("target").and_then(Value::as_str).unwrap_or("").trim_end_matches('/')
+            == cfg.route_target().trim_end_matches('/')
+}
+
 /// 确保网关服务路由存在且指向插件转发端口（幂等静默版，给监督循环每轮调用）。
 /// 插件以本机进程身份直连网关环回地址即可写入（不带 Origin），无需任何 token。
 pub fn ensure_route(cfg: &Config) -> Value {
@@ -204,6 +213,19 @@ pub fn ensure_route(cfg: &Config) -> Value {
             let summary = route_summary(&routes, cfg);
             if summary.get("matches").and_then(Value::as_bool) == Some(true) {
                 return summary;
+            }
+            let existing_target = summary.get("target").and_then(Value::as_str).unwrap_or("");
+            if summary.get("registered").and_then(Value::as_bool) == Some(true)
+                && existing_target.trim_end_matches('/') != cfg.route_target().trim_end_matches('/')
+            {
+                // 同名路由指向别处（例如用户手建到 8083 的迁移源路由）：启用转发就是
+                // 要接管这个名字，但接管动作记一笔日志，不无声改写。
+                crate::log::info(&format!(
+                    "网关路由 {} 已存在且指向 {}，启用转发时接管为 {}",
+                    cfg.forward_route,
+                    existing_target,
+                    cfg.route_target()
+                ));
             }
             let payload = json!({
                 "target": cfg.route_target(),
@@ -231,12 +253,56 @@ pub fn route_status(cfg: &Config) -> Value {
     }
 }
 
-/// 注销本插件的服务路由（DELETE 幂等）。
+/// 注销本插件的服务路由（DELETE 幂等）。只删除指向本插件转发端口的同名路由；
+/// 同名但指向别处视为用户路由，跳过不删（返回 skipped）。
 pub fn remove_route(cfg: &Config) -> Value {
-    match request_json(cfg, "DELETE", &format!("/api/service-routes/{}", cfg.forward_route), None, 8) {
-        Ok(_) => json!({ "ok": true, "removed": true, "name": cfg.forward_route }),
+    match service_routes(cfg) {
+        Ok(routes) => {
+            let summary = route_summary(&routes, cfg);
+            if summary.get("registered").and_then(Value::as_bool) != Some(true) {
+                return json!({ "ok": true, "removed": false, "registered": false, "name": cfg.forward_route });
+            }
+            if !route_is_ours(&summary, cfg) {
+                return json!({
+                    "ok": true, "removed": false, "skipped": true,
+                    "reason": format!("路由 {} 指向 {}，非本插件转发端口，不删除", cfg.forward_route, summary.get("target").and_then(Value::as_str).unwrap_or("")),
+                    "name": cfg.forward_route,
+                    "target": summary.get("target").cloned().unwrap_or(Value::Null),
+                    "expectedTarget": cfg.route_target(),
+                });
+            }
+            match request_json(cfg, "DELETE", &format!("/api/service-routes/{}", cfg.forward_route), None, 8) {
+                Ok(_) => json!({ "ok": true, "removed": true, "name": cfg.forward_route }),
+                Err(e) => json!({ "ok": false, "error": e, "name": cfg.forward_route }),
+            }
+        }
         Err(e) => json!({ "ok": false, "error": e, "name": cfg.forward_route }),
     }
+}
+
+/// 路由对账（监督循环每轮调用）：启用且转发端口真在监听才注册路由（端口被别的进程
+/// 占用时网关若仍指向该端口会把带 Authorization 的请求送错地方）；未启用或未监听时，
+/// 只注销指向本插件端口的残留路由，同名用户路由不动。
+pub fn reconcile_route(cfg: &Config) -> Value {
+    if cfg.forward_enabled && proxy::listening(cfg.forward_port) {
+        let mut out = ensure_route(cfg);
+        out["listening"] = json!(true);
+        return out;
+    }
+    let mut status = route_status(cfg);
+    status["listening"] = json!(false);
+    if route_is_ours(&status, cfg) {
+        let removed = remove_route(cfg);
+        status["removed"] = removed.get("removed").cloned().unwrap_or(json!(false));
+        status["action"] = json!(if cfg.forward_enabled { "removed_not_listening" } else { "removed_disabled" });
+    }
+    if cfg.forward_enabled {
+        status["ok"] = json!(false);
+        if status.get("error").and_then(Value::as_str).map(|s| s.is_empty()).unwrap_or(true) {
+            status["error"] = json!("转发端口未监听，未注册网关路由（端口被占或绑定失败）");
+        }
+    }
+    status
 }
 
 /// 转发通道体检摘要：监听探针 + 经转发端口的端到端 models 探活。
@@ -268,5 +334,15 @@ mod tests {
     fn unwrap_handles_both_envelopes() {
         assert_eq!(unwrap_run(json!({ "ok": true, "data": { "a": 1 } })), json!({ "a": 1 }));
         assert_eq!(unwrap_run(json!({ "profiles": [] })), json!({ "profiles": [] }));
+    }
+
+    #[test]
+    fn route_ownership_checks_target() {
+        let cfg = Config::default_for(std::path::Path::new("/tmp"));
+        assert!(route_is_ours(&json!({ "registered": true, "target": "http://127.0.0.1:18083" }), &cfg));
+        assert!(route_is_ours(&json!({ "registered": true, "target": "http://127.0.0.1:18083/" }), &cfg));
+        assert!(!route_is_ours(&json!({ "registered": true, "target": "http://127.0.0.1:8083" }), &cfg));
+        assert!(!route_is_ours(&json!({ "registered": false, "target": "http://127.0.0.1:18083" }), &cfg));
+        assert!(!route_is_ours(&json!({ "target": "http://127.0.0.1:18083" }), &cfg));
     }
 }

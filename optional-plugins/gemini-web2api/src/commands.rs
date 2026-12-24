@@ -9,10 +9,12 @@ use crate::config::Config;
 use crate::docker;
 use crate::log;
 use crate::peer;
+use crate::proxy;
 use crate::supervisor::{Action, Shared, STATUS_FILE};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub struct Ctx {
     pub data_dir: PathBuf,
@@ -58,14 +60,46 @@ fn status(ctx: &Ctx) -> Value {
 }
 
 fn config_set(ctx: &Ctx, input: &Value) -> Result<Value, String> {
-    let mut next = ctx.config();
+    let old = ctx.config();
+    let mut next = old.clone();
     next.apply_patch(input)?;
     next.save(&ctx.data_dir)?;
     if let Some(shared) = &ctx.shared {
         *shared.config.lock().unwrap_or_else(|p| p.into_inner()) = next.clone();
+        // 转发开关/路由名/转发端口变了要同步网关路由：关转发或改路由时先按旧配置
+        // 注销旧路由（只删指向旧转发端口的），从关到开或改到新路由时按新配置注册。
+        // 监督循环每轮也会对账兜底，这里同步处理让面板立刻看到结果。
+        let route_changed = old.forward_route != next.forward_route || old.forward_port != next.forward_port;
+        if !next.forward_enabled || route_changed {
+            // 按旧配置注销（remove_route 有归属校验，只删指向旧转发端口的路由）：
+            // 关转发时连同旧名/旧端口残留一起收掉，改路由时先撤旧的再建新的。
+            peer::remove_route(&old);
+        }
+        if next.forward_enabled && (!old.forward_enabled || route_changed) {
+            wait_forward_listening(&next);
+            // 走对账而不是裸 ensure：端口没真绑上（被占用）时不注册路由。
+            peer::reconcile_route(&next);
+        }
     }
     log::info("面板改了设置");
     Ok(json!({ "config": next.redacted_json() }))
+}
+
+/// 转发线程按新配置重绑监听需要一点时间（轮询周期约 200ms）：注册网关路由前先等
+/// 端口真在监听，避免路由指向一个还没绑上、或被别的进程占着的端口。
+fn wait_forward_listening(cfg: &Config) -> bool {
+    // 总等待约 2 秒封顶（单次自检探针自身的超时另计）；路由注册的成败由对账决定，
+    // 等不到也只是这次不注册，监督循环每轮会再对账。
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if proxy::listening(cfg.forward_port) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return proxy::listening(cfg.forward_port);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 fn action(ctx: &Ctx, action: Action) -> Result<Value, String> {
@@ -249,7 +283,19 @@ fn doctor(ctx: &Ctx) -> Value {
 
     if !cfg.forward_enabled {
         push_check(&mut checks, "forwardProxy", true, "转发未启用（客户端直连 Web2API）".to_string());
-        push_check(&mut checks, "forwardRoute", true, "未启用".to_string());
+        let route = peer::route_status(&cfg);
+        let stale_ours = route.get("registered").and_then(Value::as_bool) == Some(true)
+            && route.get("target").and_then(Value::as_str).unwrap_or("").trim_end_matches('/') == cfg.route_target().trim_end_matches('/');
+        push_check(
+            &mut checks,
+            "forwardRoute",
+            !stale_ours,
+            if stale_ours {
+                format!("转发已关闭，但网关路由 {} 仍指向转发端口 {}（监督循环将自动注销，稍后复跑体检）", cfg.forward_route, cfg.route_target())
+            } else {
+                "未启用".to_string()
+            },
+        );
     } else {
         let route = peer::route_status(&cfg);
         let fh = peer::forward_health(&cfg, &route);
@@ -366,17 +412,22 @@ fn forward_set(ctx: &Ctx, enabled: bool) -> Result<Value, String> {
     next.forward_enabled = enabled;
     next.save(&ctx.data_dir)?;
     *shared.config.lock().unwrap_or_else(|p| p.into_inner()) = next.clone();
-    // 转发线程按新配置在 ~200ms 内启停监听；网关路由这里同步注册/注销（环回直通、无需 token）。
+    // 转发线程按新配置在 ~200ms 内启停监听；启用时先等端口真绑上再对账路由，
+    // 停用时只注销确实指向本插件端口的路由（同名用户路由不动）。
     let route = if enabled {
-        peer::ensure_route(&next)
+        wait_forward_listening(&next);
+        peer::reconcile_route(&next)
     } else {
         peer::remove_route(&next)
     };
     log::info(&format!(
-        "{}转发：{}（路由 {}）",
+        "{}转发：{}（路由 ok={} removed={} skipped={} registered={}）",
         if enabled { "启用" } else { "停用" },
         next.forward_url(),
-        if enabled { "已注册" } else { "已注销" }
+        route.get("ok").and_then(Value::as_bool).unwrap_or(false),
+        route.get("removed").and_then(Value::as_bool).unwrap_or(false),
+        route.get("skipped").and_then(Value::as_bool).unwrap_or(false),
+        route.get("registered").and_then(Value::as_bool).unwrap_or(false)
     ));
     Ok(json!({
         "queued": true,

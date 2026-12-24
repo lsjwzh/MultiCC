@@ -64,12 +64,20 @@ fn normalize_target(raw: &str) -> String {
     }
 }
 
-fn parse_chunk_size(line: &str) -> Result<usize, String> {
+fn parse_chunk_size_raw(line: &str) -> Result<u64, String> {
     let token = line.trim().split(';').next().unwrap_or("").trim();
     if token.is_empty() {
         return Err("chunk 尺寸行为空".to_string());
     }
-    let value = usize::from_str_radix(token, 16).map_err(|_| format!("chunk 尺寸不是十六进制：{token}"))?;
+    u64::from_str_radix(token, 16).map_err(|_| format!("chunk 尺寸不是十六进制：{token}"))
+}
+
+fn parse_chunk_size(line: &str) -> Result<usize, String> {
+    let value = parse_chunk_size_raw(line)?;
+    if value > usize::MAX as u64 {
+        return Err(format!("chunk 尺寸溢出：{value}"));
+    }
+    let value = value as usize;
     if value > MAX_CHUNK {
         return Err(format!("单个 chunk 过大（{value} 字节）"));
     }
@@ -126,16 +134,19 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, cap: usize) -> Result<Vec<u8>, 
 }
 
 /// 流式转发 chunked 上游响应：逐块解码、逐块编码下发、及时 flush（SSE 不被缓冲）。
+/// 块大小以尺寸行声明为准、按声明长度分片拷贝，不整包进内存、不设请求侧的单块上限；
+/// 终止块（0）必须原样下发——只靠 EOF 收尾会被严格客户端判为提前截断（IncompleteRead）。
 fn stream_chunked_response<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<u64, String> {
     let mut total: u64 = 0;
     let mut line = String::new();
+    let mut buf = [0u8; 8192];
     loop {
         line.clear();
         let n = reader.read_line(&mut line).map_err(|e| format!("读上游 chunk 尺寸失败：{e}"))?;
         if n == 0 {
             return Err("上游 chunked 响应提前结束（EOF）".to_string());
         }
-        let size = parse_chunk_size(&line)?;
+        let size = parse_chunk_size_raw(&line)?;
         if size == 0 {
             loop {
                 line.clear();
@@ -144,18 +155,28 @@ fn stream_chunked_response<R: BufRead, W: Write>(reader: &mut R, writer: &mut W)
                     break;
                 }
             }
+            writer.write_all(b"0\r\n\r\n").map_err(|e| format!("写回客户端失败：{e}"))?;
+            writer.flush().map_err(|e| format!("刷回客户端失败：{e}"))?;
             return Ok(total);
         }
-        let mut buf = vec![0u8; size];
-        reader.read_exact(&mut buf).map_err(|e| format!("读上游 chunk 失败：{e}"))?;
-        consume_chunk_line_end(reader)?;
         writer
             .write_all(format!("{size:x}\r\n").as_bytes())
             .map_err(|e| format!("写回客户端失败：{e}"))?;
-        writer.write_all(&buf).map_err(|e| format!("写回客户端失败：{e}"))?;
+        let mut remaining = size;
+        while remaining > 0 {
+            let want = remaining.min(buf.len() as u64) as usize;
+            let read = reader.read(&mut buf[..want]).map_err(|e| format!("读上游 chunk 失败：{e}"))?;
+            if read == 0 {
+                return Err("上游 chunked 响应提前结束（EOF）".to_string());
+            }
+            writer.write_all(&buf[..read]).map_err(|e| format!("写回客户端失败：{e}"))?;
+            writer.flush().map_err(|e| format!("刷回客户端失败：{e}"))?;
+            remaining -= read as u64;
+        }
+        consume_chunk_line_end(reader)?;
         writer.write_all(b"\r\n").map_err(|e| format!("写回客户端失败：{e}"))?;
         writer.flush().map_err(|e| format!("刷回客户端失败：{e}"))?;
-        total += size as u64;
+        total = total.saturating_add(size);
     }
 }
 
@@ -486,7 +507,9 @@ fn handle_connection(stream: TcpStream, peer: std::net::SocketAddr, shared: Arc<
         if send_response_head(&mut writer, &status_line, &resp_headers, Framing::Chunked).is_err() {
             return;
         }
-        let _ = stream_chunked_response(&mut up_reader, &mut writer);
+        if let Err(e) = stream_chunked_response(&mut up_reader, &mut writer) {
+            log::throttled("forward-stream", &format!("转发响应流中断：{e}"), Duration::from_secs(60));
+        }
         return;
     }
     if let Some(len_text) = header_value(&resp_headers, "content-length") {
@@ -512,16 +535,45 @@ fn handle_connection(stream: TcpStream, peer: std::net::SocketAddr, shared: Arc<
     let _ = stream_until_eof_chunked(&mut up_reader, &mut writer);
 }
 
-/// 监听探针：能不能连上 127.0.0.1:port（300ms 超时）。只建连不发数据，对面 accept 后读到 EOF 即退出。
+/// 监听探针：确认是本插件进程在 127.0.0.1:port 上在听。只做 TCP 建连不够——
+/// 端口被别的进程占用时建连也会成功，那样网关路由会指向外来进程，把带
+/// Authorization 的请求送错地方。所以请求一次自检路径并校验返回体里的插件 id。
 pub fn listening(port: u32) -> bool {
     let port = port.min(65535) as u16;
-    match ("127.0.0.1", port).to_socket_addrs() {
+    let addr = match ("127.0.0.1", port).to_socket_addrs() {
         Ok(mut addrs) => match addrs.next() {
-            Some(addr) => TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok(),
-            None => false,
+            Some(a) => a,
+            None => return false,
         },
-        Err(_) => false,
+        Err(_) => return false,
+    };
+    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+    let request = format!("GET {HEALTH_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
     }
+    let mut raw: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if raw.len() >= 16384 {
+                    break;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let status_ok = text.lines().next().map(|l| l.contains(" 200 ")).unwrap_or(false);
+    status_ok && text.contains("\"plugin\"") && text.contains(crate::PLUGIN_ID)
 }
 
 /// 转发线程主循环：按当前配置维持监听（启用/端口变化即重绑），只绑 127.0.0.1。
@@ -614,6 +666,73 @@ mod tests {
         assert!(read_chunked_body(&mut big, 4).unwrap_err().contains("上限"));
         assert_eq!(parse_chunk_size("1f;foo=bar"), Ok(31));
         assert!(parse_chunk_size("zz").is_err());
+    }
+
+    #[test]
+    fn streamed_chunked_response_has_terminal_chunk() {
+        // 终止块必须下发：只靠连接 EOF 收尾会被严格客户端判为提前截断。
+        let mut input = Cursor::new(b"5\r\nhello\r\n0\r\nX-T: 1\r\n\r\n".to_vec());
+        let mut out: Vec<u8> = Vec::new();
+        let total = stream_chunked_response(&mut input, &mut out).unwrap();
+        assert_eq!(total, 5);
+        assert_eq!(out, b"5\r\nhello\r\n0\r\n\r\n".to_vec());
+    }
+
+    #[test]
+    fn streamed_chunked_response_handles_large_chunk() {
+        // 超过请求侧单块上限的大响应块（大图 base64 等）也必须完整透传、不截断。
+        let size = MAX_CHUNK + 5;
+        let mut input = format!("{size:x}\r\n").into_bytes();
+        input.extend(std::iter::repeat(b'a').take(size));
+        input.extend(b"\r\n0\r\n\r\n");
+        let expected = input.clone();
+        let mut reader = Cursor::new(input);
+        let mut out: Vec<u8> = Vec::new();
+        let total = stream_chunked_response(&mut reader, &mut out).unwrap();
+        assert_eq!(total as usize, size);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn parse_chunk_size_caps_request_side_only() {
+        assert!(parse_chunk_size(&format!("{:x}", MAX_CHUNK + 1)).is_err());
+        assert_eq!(parse_chunk_size_raw(&format!("{:x}", MAX_CHUNK + 1)).unwrap(), (MAX_CHUNK + 1) as u64);
+    }
+
+    #[test]
+    fn listening_verifies_plugin_health() {
+        use std::io::{Read as _, Write as _};
+        // 假进程占用端口回普通 200：建连成功但自检不通过，不能算本插件在监听。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port() as u32;
+        let agent = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            }
+        });
+        assert!(!listening(port));
+        let _ = agent.join();
+        // 本插件自检响应：校验通过。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port() as u32;
+        let body = format!("{{\"ok\":true,\"plugin\":\"{}\"}}", crate::PLUGIN_ID);
+        let agent = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        assert!(listening(port));
+        let _ = agent.join();
+        // 没人监听的端口：false。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port() as u32;
+        drop(listener);
+        assert!(!listening(port));
     }
 
     #[test]

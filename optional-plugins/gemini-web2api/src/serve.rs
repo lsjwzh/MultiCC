@@ -126,8 +126,11 @@ pub fn run(data_dir: &Path) -> i32 {
     std::thread::spawn(move || loop {
         if SIGNALLED.load(Ordering::SeqCst) {
             log::info("收到退出信号：结束监督循环后退出（容器保持现状）");
-            watch_shared.stopping.store(true, Ordering::SeqCst);
+            // 先投递 Shutdown 再置 stopping：顺序反了时监督循环可能先看到
+            // stopping=true 在循环顶部直接退出、还没排空队列，Shutdown 分支
+            // 里的路由注销被跳过（supervisor::run 收尾还会再兜底注销一次）。
             watch_shared.send(Action::Shutdown);
+            watch_shared.stopping.store(true, Ordering::SeqCst);
             return;
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -159,8 +162,8 @@ pub fn run(data_dir: &Path) -> i32 {
             }
         }
         log::info("标准输入已结束：结束监督循环后退出（容器保持现状）");
-        stdin_shared.stopping.store(true, Ordering::SeqCst);
         stdin_shared.send(Action::Shutdown);
+        stdin_shared.stopping.store(true, Ordering::SeqCst);
     });
 
     let _ = supervisor_thread.join();
