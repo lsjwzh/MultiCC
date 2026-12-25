@@ -311,7 +311,7 @@
       "migrationStrategy": "Owned by install-git.sh: a newer pinned release replaces the directory through a staged rename, and deleting the directory only means the next install or the one-click fix downloads it again.",
       "sources": [
         {
-          "file": "native/gateway/src/app/host_ops_routes/developer_tools.rs",
+          "file": "native/core/src/git_binary.rs",
           "anchor": "let dir = std::env::var_os(\"MULTICC_PORTABLE_GIT_DIR\")"
         }
       ]

@@ -5,6 +5,8 @@ All notable changes to MultiCC are documented in this file.
 ## v2.27.23 - Gemini Web2API plugin built-in HTTP forwarder (2026-12-24)
 
 - **Forward requests through the `gemini-web2api` plugin (0.2.0)**: the plugin now includes a built-in HTTP forwarder, so clients can reach the supervised Web2API service through the plugin port or the MultiCC service route. It also adds peer and supervisor improvements and a refreshed status UI.
+- Upgrade Android and iOS to **2.50.22 (build 226)** with refreshed CLI display names.
+- Fix the runtime-write inventory anchor for the portable Git directory after its logic moved into `multicc_core::git_binary`, and raise the generated i18n catalog line budget.
 
 ## v2.27.22 - Per-line stream idle timeout for Codex lanes and Gemini optional plugins (2026-12-23)
 
