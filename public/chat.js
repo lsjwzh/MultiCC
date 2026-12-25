@@ -1133,6 +1133,19 @@ function applyHistoryPlan(plan) {
       startTitleAnimation();
       updateUI();
     }
+  } else if (isStreaming) {
+    // system/init (is_streaming: true) or stream_start already told us a turn
+    // is actively running, even though the history page has no materialized
+    // assistant streaming tail yet (e.g. entering a newly created task before
+    // the first token/tool/progress arrives, or refreshing shell history
+    // mid-turn). Keep isStreaming intact so #cancel-btn stays visible and keep
+    // the thinking placeholder at the bottom of the transcript.
+    currentMsgEl = null;
+    currentTextContent = '';
+    currentToolCards = new Map();
+    showThinking();
+    startTitleAnimation();
+    updateUI();
   } else {
     isStreaming = false;
     currentMsgEl = null;
@@ -1155,7 +1168,7 @@ function applyHistoryPlan(plan) {
   setTimeout(() => autofillHistory(4), 0);
 }
 /* ── Thinking bubble ── */
-function showThinking() { return chatLiveUi.showThinking(); }
+function showThinking(label) { return chatLiveUi.showThinking(label); }
 function hideThinking() { return chatLiveUi.hideThinking(); }
 /* ── Composer compatibility surface ──
  * Message sending, attachments, keyboard/touch bindings and voice input are
