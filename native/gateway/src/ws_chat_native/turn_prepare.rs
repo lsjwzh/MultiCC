@@ -667,6 +667,7 @@ async fn build_initial_runner(
         let options = codex::Launch {
             cwd: state.stored.cwd.clone(),
             home: app.home_dir.clone(),
+            data_root: app.data_root.clone(),
             thread: (!thread.is_empty()).then(|| thread.clone()),
             model: optional_text(&state.stored.record, "model"),
             effort: optional_text(&state.stored.record, "effort"),

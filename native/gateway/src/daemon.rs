@@ -119,6 +119,13 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         })
         .await;
     }
+    match multicc_core::desktop_guard::install_and_shim_own_path(&app.data_root) {
+        Some(bin) => log(&format!(
+            "desktop guard active: {} precedes PATH for every session child",
+            bin.display()
+        )),
+        None => log("desktop guard unavailable: session PATH left untouched"),
+    }
     multicc_core::relay_observability::init(&app.data_root.join("logs"));
     // Pure-Rust mode owns the access token, shutdown flag, revision and
     // WS-ticket table locally. Without ACCESS_TOKEN the runtime runs in

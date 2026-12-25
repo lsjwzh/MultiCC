@@ -221,6 +221,9 @@ pub fn prepare(
             claude_settings: None,
             codex_configs: Vec::new(),
         };
+        if let Some(path) = crate::desktop_guard::session_path(&root) {
+            result.env.push(("PATH".into(), Some(path)));
+        }
         if input.cli == "claude" {
             // The launch owner holds the guard and retires any previous pane
             // before replacing the compatible per-session settings file.
