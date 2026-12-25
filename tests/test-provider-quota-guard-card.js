@@ -41,6 +41,25 @@ test('unified add-provider hub consolidates accounts, API keys, import, virtual,
   assert.match(SOURCE, /renderNative\(nativeFields, context\)/, 'ZCode / Kimi renders inside the unified dialog');
 });
 
+test('Global Smart badge opens an editor backed by /api/run-config/presets without clobbering user presets', () => {
+  assert.match(SOURCE, /id = 'air-global-smart-trigger'/);
+  assert.match(SOURCE, /id = 'air-global-smart-edit'/);
+  assert.match(SOURCE, /dialog\.id = 'air-global-smart-dialog'/);
+  for (const pref of ['quality', 'balanced', 'quota_saver']) {
+    assert.match(SOURCE, new RegExp(`data-smart-pref="${pref}"`));
+  }
+  assert.match(SOURCE, /context\.api\('\/api\/run-config\/presets'\)/);
+  assert.match(SOURCE, /context\.api\('\/api\/run-config\/presets', \{\s*presets: \[next, \.\.\.userPresets\],\s*\}, 'PUT'\)/);
+  const zh = JSON.parse(fs.readFileSync(path.join(ROOT, 'app', 'assets', 'i18n', 'zh.json'), 'utf8'));
+  const en = JSON.parse(fs.readFileSync(path.join(ROOT, 'app', 'assets', 'i18n', 'en.json'), 'utf8'));
+  const keys = [...new Set(SOURCE.match(/airGlobalSmart[A-Za-z]+/g))];
+  assert.ok(keys.length >= 10, `expected Global Smart keys, saw ${keys.join(', ')}`);
+  for (const key of keys) {
+    assert.ok(zh[key], `zh.json is missing ${key}`);
+    assert.ok(en[key], `en.json is missing ${key}`);
+  }
+});
+
 test('threshold inputs cannot express a value the API would refuse', () => {
   assert.match(SOURCE, /input\.min = '1'; input\.max = '100'/);
   for (const id of ['five-hour', 'weekly', 'monthly']) {
