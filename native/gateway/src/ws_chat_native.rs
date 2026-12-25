@@ -440,21 +440,29 @@ impl Host {
     /// never been restored. Maintenance holds this guard through its writes
     /// and workspace operations, then updates or invalidates the cache.
     pub(crate) async fn lock_lifecycle(&self, id: &str) -> OwnedMutexGuard<()> {
-        let lock = {
-            let mut locks = self
-                .lifecycle_locks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
-                lock
-            } else {
-                locks.retain(|_, lock| lock.strong_count() > 0);
-                let lock = Arc::new(Mutex::new(()));
-                locks.insert(id.to_owned(), Arc::downgrade(&lock));
-                lock
-            }
-        };
-        lock.lock_owned().await
+        self.lifecycle_mutex(id).lock_owned().await
+    }
+
+    /// Non-blocking lifecycle acquisition for best-effort background tasks
+    /// (such as opportunistic fast-forward worktree sync) that must never
+    /// queue behind turn admission or manual Git transactions.
+    pub(crate) fn try_lock_lifecycle(&self, id: &str) -> Option<OwnedMutexGuard<()>> {
+        self.lifecycle_mutex(id).try_lock_owned().ok()
+    }
+
+    fn lifecycle_mutex(&self, id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .lifecycle_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
+            lock
+        } else {
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            let lock = Arc::new(Mutex::new(()));
+            locks.insert(id.to_owned(), Arc::downgrade(&lock));
+            lock
+        }
     }
 
     async fn loaded(&self, id: &str) -> Option<Arc<Mutex<Session>>> {
@@ -475,6 +483,25 @@ impl Host {
         }
         runtime.clients = self.hub.client_count(id);
         runtime
+    }
+
+    /// Non-blocking runtime probe: returns `None` when the session mutex is
+    /// currently held by another task, letting callers conservatively treat
+    /// the session as busy without risking lock-order inversion.
+    pub(crate) async fn try_runtime(&self, id: &str) -> Option<SessionRuntime> {
+        let mut runtime = SessionRuntime::default();
+        if let Some(state) = self.loaded(id).await {
+            let state = state.try_lock().ok()?;
+            runtime.active_turn_id = state.active.as_ref().map(|turn| turn.id.clone());
+            runtime.shell_worker = state.shell_worker;
+            runtime.last_activity = state.last_activity;
+            runtime.resident_alive = state
+                .resident_claude
+                .as_ref()
+                .is_some_and(|resident| resident.lane.alive());
+        }
+        runtime.clients = self.hub.client_count(id);
+        Some(runtime)
     }
 
     #[allow(dead_code)]

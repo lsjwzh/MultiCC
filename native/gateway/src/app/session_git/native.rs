@@ -346,6 +346,8 @@ pub(super) async fn call(app: &Arc<App>, params: Value) -> Option<Value> {
         }
         "merge-state" => {
             let (row, dir) = target(app, &params).await?;
+            let single_session_view =
+                params["priority"] == true && params["taskId"].is_null() && sid.is_some();
             let value = if row.is_null() {
                 json!({"mergeReady":false,"dirty":false,"ahead":0,"reason":"no-worktree"})
             } else if params["refresh"] == true {
@@ -353,7 +355,28 @@ pub(super) async fn call(app: &Arc<App>, params: Value) -> Option<Value> {
                 if let Some(id) = field(&row, "id") {
                     app.session_merge.store(id, &next);
                 }
+                if single_session_view && super::auto_sync::should_trigger_background_ff(&next) {
+                    if let Some(session_id) = sid {
+                        super::auto_sync::spawn_background_ff_only(
+                            Arc::clone(app),
+                            session_id.to_owned(),
+                        );
+                    }
+                }
                 next
+            } else if single_session_view {
+                let session_id = sid.unwrap_or_default().to_owned();
+                let app_for_probe = Arc::clone(app);
+                let sid_for_probe = session_id.clone();
+                let cached = app.session_merge.get_and_then(&row, &dir, move |probed| {
+                    if super::auto_sync::should_trigger_background_ff(&probed) {
+                        super::auto_sync::spawn_background_ff_only(app_for_probe, sid_for_probe);
+                    }
+                });
+                if super::auto_sync::should_trigger_background_ff(&cached) {
+                    super::auto_sync::spawn_background_ff_only(Arc::clone(app), session_id);
+                }
+                cached
             } else {
                 app.session_merge.get(&row, &dir)
             };

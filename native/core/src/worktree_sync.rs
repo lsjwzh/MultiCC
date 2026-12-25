@@ -14,25 +14,47 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncMode {
+    FastForwardOnly,
+    FastForwardOrRebase,
+}
+
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncResult {
     pub ok: bool,
     pub action: &'static str,
     pub code: Option<&'static str>,
     pub backup_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    pub ahead: u64,
+    pub behind: u64,
+}
+
+impl SyncResult {
+    pub fn updated(&self) -> bool {
+        self.ok && matches!(self.action, "fast_forward" | "rebase")
+    }
 }
 
 fn outcome(
     action: &'static str,
     code: Option<&'static str>,
     backup_ref: Option<String>,
+    base_branch: Option<String>,
+    ahead: u64,
+    behind: u64,
 ) -> SyncResult {
     SyncResult {
         ok: code.is_none(),
         action,
         code,
         backup_ref,
+        base_branch,
+        ahead,
+        behind,
     }
 }
 
@@ -213,21 +235,65 @@ pub fn synchronize(
     branch: &str,
     base: Option<&str>,
 ) -> Result<SyncResult, String> {
-    let skip = |code| Ok(outcome("skipped", Some(code), None));
-    let top = read(worktree, &["rev-parse", "--show-toplevel"])?;
-    if fs::canonicalize(top).ok() != fs::canonicalize(worktree).ok()
+    synchronize_with_mode(
+        repo,
+        worktree,
+        branch,
+        base,
+        SyncMode::FastForwardOrRebase,
+        "wake-backups",
+    )
+}
+
+pub fn synchronize_with_mode(
+    repo: &Path,
+    worktree: &Path,
+    branch: &str,
+    base: Option<&str>,
+    mode: SyncMode,
+    backup_namespace: &str,
+) -> Result<SyncResult, String> {
+    let skip_plain = |code| Ok(outcome("skipped", Some(code), None, None, 0, 0));
+    let canonical_repo = fs::canonicalize(repo).ok();
+    let canonical_worktree = fs::canonicalize(worktree).ok();
+    if canonical_repo.is_some() && canonical_repo == canonical_worktree {
+        return skip_plain("wake_sync_main_repo");
+    }
+    let meta = read(
+        worktree,
+        &[
+            "rev-parse",
+            "--show-toplevel",
+            "--git-dir",
+            "--git-common-dir",
+            "HEAD",
+        ],
+    )?;
+    let meta_lines: Vec<&str> = meta.lines().collect();
+    if meta_lines.len() != 4 {
+        return Err("wake_sync_git_failed".into());
+    }
+    let (top, git_dir_raw, wt_common_raw, head) = (
+        meta_lines[0],
+        meta_lines[1],
+        meta_lines[2],
+        meta_lines[3].to_owned(),
+    );
+    if fs::canonicalize(top).ok() != canonical_worktree
         || read(worktree, &["symbolic-ref", "--quiet", "HEAD"]).ok()
             != Some(format!("refs/heads/{branch}"))
     {
-        return skip("wake_sync_branch_mismatch");
+        return skip_plain("wake_sync_branch_mismatch");
     }
-    let common = |cwd: &Path| -> Result<_, String> {
-        let path = read(cwd, &["rev-parse", "--git-common-dir"])?;
-        fs::canonicalize(cwd.join(path)).map_err(|_| "wake_sync_git_failed".into())
-    };
-    if common(repo)? != common(worktree)? {
-        return skip("wake_sync_branch_mismatch");
+    let repo_common_raw = read(repo, &["rev-parse", "--git-common-dir"])?;
+    let repo_common =
+        fs::canonicalize(repo.join(repo_common_raw)).map_err(|_| "wake_sync_git_failed")?;
+    let wt_common =
+        fs::canonicalize(worktree.join(wt_common_raw)).map_err(|_| "wake_sync_git_failed")?;
+    if repo_common != wt_common {
+        return skip_plain("wake_sync_branch_mismatch");
     }
+    let git_dir = worktree.join(git_dir_raw);
     for marker in [
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",
@@ -237,42 +303,39 @@ pub fn synchronize(
         "rebase-apply",
         "sequencer",
     ] {
-        let path = read(worktree, &["rev-parse", "--git-path", marker])?;
-        if worktree
-            .join(path)
+        if git_dir
+            .join(marker)
             .try_exists()
             .map_err(|_| "wake_sync_git_failed")?
         {
-            return skip("wake_sync_git_operation_active");
+            return skip_plain("wake_sync_git_operation_active");
         }
-    }
-    if !read(
-        worktree,
-        &[
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
-        ],
-    )?
-    .is_empty()
-    {
-        return skip("wake_sync_dirty");
     }
     let base = match base.filter(|name| !name.is_empty()) {
         Some(name) => name.to_owned(),
         None => read(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])
             .unwrap_or_else(|_| "main".into()),
     };
+    if base == branch {
+        return Ok(outcome("current", None, None, Some(base), 0, 0));
+    }
     let base_ref = format!("refs/heads/{base}");
     let base_oid = match read(
         worktree,
         &["rev-parse", "--verify", &format!("{base_ref}^{{commit}}")],
     ) {
         Ok(oid) => oid,
-        Err(_) => return skip("wake_sync_base_missing"),
+        Err(_) => {
+            return Ok(outcome(
+                "skipped",
+                Some("wake_sync_base_missing"),
+                None,
+                Some(base),
+                0,
+                0,
+            ))
+        }
     };
-    let head = read(worktree, &["rev-parse", "HEAD"])?;
     let counts = read(
         worktree,
         &[
@@ -286,34 +349,98 @@ pub fn synchronize(
     if counts.len() != 2 {
         return Err("wake_sync_git_failed".into());
     }
-    if counts[1] == "0" {
-        return Ok(outcome("current", None, None));
+    let ahead = counts[0]
+        .parse::<u64>()
+        .map_err(|_| "wake_sync_git_failed".to_owned())?;
+    let behind = counts[1]
+        .parse::<u64>()
+        .map_err(|_| "wake_sync_git_failed".to_owned())?;
+    if behind == 0 {
+        return Ok(outcome("current", None, None, Some(base), ahead, 0));
     }
-    if counts[0] == "0" {
+    if mode == SyncMode::FastForwardOnly && ahead > 0 {
+        return Ok(outcome(
+            "skipped",
+            Some("auto_sync_ahead_requires_rebase"),
+            None,
+            Some(base),
+            ahead,
+            behind,
+        ));
+    }
+    if !read(
+        worktree,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?
+    .is_empty()
+    {
+        return Ok(outcome(
+            "skipped",
+            Some("wake_sync_dirty"),
+            None,
+            Some(base),
+            ahead,
+            behind,
+        ));
+    }
+    if ahead == 0 {
         git(
             worktree,
             &["merge", "--ff-only", &base_oid],
             &BTreeMap::new(),
         )?;
         verify_synced(worktree, &base_oid)?;
-        return Ok(outcome("fast_forward", None, None));
+        return Ok(outcome("fast_forward", None, None, Some(base), 0, behind));
     }
     // A disconnected history is not a safe automatic replay target.
     if read(worktree, &["merge-base", "HEAD", &base_oid]).is_err() {
-        return skip("wake_sync_unrelated_history");
+        return Ok(outcome(
+            "skipped",
+            Some("wake_sync_unrelated_history"),
+            None,
+            Some(base),
+            ahead,
+            behind,
+        ));
     }
     // Never rewrite remote commits during an automatic rebase.
     let (all, local) = match git_history::count_range(worktree, &format!("{base_oid}..HEAD")) {
         Ok(counts) => counts,
-        Err(_) => return skip("wake_sync_git_failed"),
+        Err(_) => {
+            return Ok(outcome(
+                "skipped",
+                Some("wake_sync_git_failed"),
+                None,
+                Some(base),
+                ahead,
+                behind,
+            ))
+        }
     };
     // Rebase would rewrite remote commits that are not already in the base.
     // Leave them for an explicit history-preserving merge instead.
     if all != local {
-        return skip("wake_sync_remote_history");
+        return Ok(outcome(
+            "skipped",
+            Some("wake_sync_remote_history"),
+            None,
+            Some(base),
+            ahead,
+            behind,
+        ));
     }
     let env = BTreeMap::new();
-    let backup = format!("refs/multicc/wake-backups/{branch}/{head}");
+    let namespace = if backup_namespace.is_empty() {
+        "wake-backups"
+    } else {
+        backup_namespace
+    };
+    let backup = format!("refs/multicc/{namespace}/{branch}/{head}");
     read(worktree, &["update-ref", "--create-reflog", &backup, &head])?;
     let result = git(
         worktree,
@@ -349,8 +476,242 @@ pub fn synchronize(
                 "wake_sync_rebase_failed"
             }),
             Some(backup),
+            Some(base),
+            ahead,
+            behind,
         ));
     }
     verify_synced(worktree, &base_oid)?;
-    Ok(outcome("rebase", None, Some(backup)))
+    Ok(outcome(
+        "rebase",
+        None,
+        Some(backup),
+        Some(base),
+        ahead,
+        behind,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn git_ok(cwd: &Path, args: &[&str]) -> String {
+        let out = Command::new(crate::git_binary::git_program())
+            .current_dir(cwd)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgSign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn init_repo_with_worktree(tag: &str, branch: &str) -> (PathBuf, PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let repo = std::env::temp_dir().join(format!(
+            "multicc-worktree-sync-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&repo);
+        fs::create_dir_all(&repo).unwrap();
+        git_ok(&repo, &["init", "-b", "main"]);
+        git_ok(&repo, &["config", "user.name", "Test"]);
+        git_ok(&repo, &["config", "user.email", "test@example.com"]);
+        fs::write(repo.join("base.txt"), "v1\n").unwrap();
+        git_ok(&repo, &["add", "base.txt"]);
+        git_ok(&repo, &["commit", "-m", "initial"]);
+        let wt = repo.join(".multicc-worktrees").join("wt1");
+        fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        git_ok(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                wt.to_str().unwrap(),
+                "main",
+            ],
+        );
+        (repo.canonicalize().unwrap(), wt.canonicalize().unwrap())
+    }
+
+    #[test]
+    fn fast_forward_only_syncs_clean_behind_and_skips_ahead() {
+        let (repo, wt) = init_repo_with_worktree("ff-only", "multicc/ff");
+        fs::write(repo.join("base.txt"), "v2\n").unwrap();
+        git_ok(&repo, &["add", "base.txt"]);
+        git_ok(&repo, &["commit", "-m", "main v2"]);
+
+        let res = synchronize_with_mode(
+            &repo,
+            &wt,
+            "multicc/ff",
+            Some("main"),
+            SyncMode::FastForwardOnly,
+            "auto-sync-backups",
+        )
+        .unwrap();
+        assert!(res.updated());
+        assert_eq!(res.action, "fast_forward");
+        assert_eq!(res.base_branch.as_deref(), Some("main"));
+        assert_eq!(res.ahead, 0);
+        assert_eq!(res.behind, 1);
+        assert_eq!(fs::read_to_string(wt.join("base.txt")).unwrap(), "v2\n");
+
+        // Now diverge: 1 commit on wt, 1 commit on main.
+        fs::write(wt.join("feat.txt"), "feat\n").unwrap();
+        git_ok(&wt, &["add", "feat.txt"]);
+        git_ok(&wt, &["commit", "-m", "feat"]);
+        fs::write(repo.join("base.txt"), "v3\n").unwrap();
+        git_ok(&repo, &["add", "base.txt"]);
+        git_ok(&repo, &["commit", "-m", "main v3"]);
+
+        let skipped = synchronize_with_mode(
+            &repo,
+            &wt,
+            "multicc/ff",
+            Some("main"),
+            SyncMode::FastForwardOnly,
+            "auto-sync-backups",
+        )
+        .unwrap();
+        assert!(!skipped.ok);
+        assert_eq!(skipped.action, "skipped");
+        assert_eq!(skipped.code, Some("auto_sync_ahead_requires_rebase"));
+        assert_eq!(skipped.ahead, 1);
+        assert_eq!(skipped.behind, 1);
+        assert_eq!(fs::read_to_string(wt.join("base.txt")).unwrap(), "v2\n");
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn rebase_mode_rebases_cleanly_and_aborts_on_conflict() {
+        let (repo, wt) = init_repo_with_worktree("rebase", "multicc/rb");
+        fs::write(wt.join("feat.txt"), "feat\n").unwrap();
+        git_ok(&wt, &["add", "feat.txt"]);
+        git_ok(&wt, &["commit", "-m", "feat"]);
+
+        fs::write(repo.join("base.txt"), "v2\n").unwrap();
+        git_ok(&repo, &["add", "base.txt"]);
+        git_ok(&repo, &["commit", "-m", "main v2"]);
+        let main_head = git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        let rebased = synchronize_with_mode(
+            &repo,
+            &wt,
+            "multicc/rb",
+            Some("main"),
+            SyncMode::FastForwardOrRebase,
+            "auto-sync-backups",
+        )
+        .unwrap();
+        assert!(rebased.updated());
+        assert_eq!(rebased.action, "rebase");
+        assert_eq!(rebased.ahead, 1);
+        assert_eq!(rebased.behind, 1);
+        assert!(rebased
+            .backup_ref
+            .as_deref()
+            .is_some_and(|r| r.starts_with("refs/multicc/auto-sync-backups/multicc/rb/")));
+        git_ok(&wt, &["merge-base", "--is-ancestor", &main_head, "HEAD"]);
+        assert_eq!(fs::read_to_string(wt.join("base.txt")).unwrap(), "v2\n");
+        assert_eq!(fs::read_to_string(wt.join("feat.txt")).unwrap(), "feat\n");
+
+        // Now create a conflict on base.txt.
+        fs::write(wt.join("base.txt"), "wt-edit\n").unwrap();
+        git_ok(&wt, &["add", "base.txt"]);
+        git_ok(&wt, &["commit", "-m", "wt edit"]);
+        let wt_head_before = git_ok(&wt, &["rev-parse", "HEAD"]);
+
+        fs::write(repo.join("base.txt"), "main-edit\n").unwrap();
+        git_ok(&repo, &["add", "base.txt"]);
+        git_ok(&repo, &["commit", "-m", "main edit"]);
+
+        let conflicted = synchronize_with_mode(
+            &repo,
+            &wt,
+            "multicc/rb",
+            Some("main"),
+            SyncMode::FastForwardOrRebase,
+            "auto-sync-backups",
+        )
+        .unwrap();
+        assert!(!conflicted.ok);
+        assert_eq!(conflicted.action, "skipped");
+        assert_eq!(conflicted.code, Some("wake_sync_conflict"));
+        assert_eq!(git_ok(&wt, &["rev-parse", "HEAD"]), wt_head_before);
+        assert!(git_ok(&wt, &["status", "--porcelain"]).is_empty());
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn skips_dirty_and_main_repo_and_fast_paths_current() {
+        let (repo, wt) = init_repo_with_worktree("guards", "multicc/guards");
+
+        // Main repo guard.
+        let main_skip = synchronize_with_mode(
+            &repo,
+            &repo,
+            "main",
+            Some("main"),
+            SyncMode::FastForwardOrRebase,
+            "auto-sync-backups",
+        )
+        .unwrap();
+        assert_eq!(main_skip.code, Some("wake_sync_main_repo"));
+
+        // Dirty file while behind == 0 fast-paths to current without touching worktree.
+        fs::write(wt.join("untracked.tmp"), "scratch\n").unwrap();
+        let current = synchronize_with_mode(
+            &repo,
+            &wt,
+            "multicc/guards",
+            Some("main"),
+            SyncMode::FastForwardOrRebase,
+            "auto-sync-backups",
+        )
+        .unwrap();
+        assert!(current.ok);
+        assert_eq!(current.action, "current");
+        assert_eq!(current.behind, 0);
+
+        // Once main advances, dirty worktree is skipped.
+        fs::write(repo.join("base.txt"), "v2\n").unwrap();
+        git_ok(&repo, &["add", "base.txt"]);
+        git_ok(&repo, &["commit", "-m", "main v2"]);
+        let dirty_skip = synchronize_with_mode(
+            &repo,
+            &wt,
+            "multicc/guards",
+            Some("main"),
+            SyncMode::FastForwardOrRebase,
+            "auto-sync-backups",
+        )
+        .unwrap();
+        assert!(!dirty_skip.ok);
+        assert_eq!(dirty_skip.code, Some("wake_sync_dirty"));
+
+        let _ = fs::remove_dir_all(&repo);
+    }
 }

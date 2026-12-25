@@ -148,9 +148,19 @@ fn is_eligible_chat(session: &Value) -> bool {
 }
 
 /// Spawn a non-blocking post-turn auto-commit & merge task for `session_id`.
+///
+/// When `autoCommit` is disabled or the turn made no local file changes
+/// (`nothing_to_merge`), opportunistically fast-forward clean worktrees that
+/// have fallen behind their base branch.
 pub(crate) fn spawn_after_turn(app: Arc<App>, session_id: String) {
     tokio::spawn(async move {
-        let _ = run(app, session_id).await;
+        let result = run(Arc::clone(&app), session_id.clone()).await;
+        if matches!(
+            field(&result, "reason"),
+            Some("nothing_to_merge" | "auto_commit_off")
+        ) {
+            let _ = super::auto_sync::run_fast_forward_only_after_turn(app, session_id).await;
+        }
     });
 }
 

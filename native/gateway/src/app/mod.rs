@@ -250,6 +250,7 @@ pub struct App {
     /// classify state machine, so serialize them.
     pub(crate) session_merge: Arc<session_merge::Cache>,
     pub(crate) inflight_auto_commit: Mutex<std::collections::HashSet<String>>,
+    pub(crate) inflight_auto_sync: Mutex<std::collections::HashSet<String>>,
     pub(crate) channels: resident_channels::Registry,
     pub(crate) aux_jobs: std::sync::OnceLock<Arc<aux_runtime::Runtime>>,
     pub(crate) inflight_classify:
@@ -451,6 +452,7 @@ impl App {
             task_shell_write: tokio::sync::Mutex::new(()),
             session_merge: Default::default(),
             inflight_auto_commit: Default::default(),
+            inflight_auto_sync: Default::default(),
             channels: Default::default(),
             aux_jobs: Default::default(),
             inflight_classify: Default::default(),
