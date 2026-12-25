@@ -1374,7 +1374,19 @@
     const catalogSyncBtn = el(doc, 'button', 'rc-smart-catalog-sync', tt('runConfigCatalogSync', '同步 GitHub 智能表与规则'));
     catalogSyncBtn.type = 'button';
     catalogBar.append(catalogStatus, catalogSyncBtn);
-    smartBox.append(prefRow, evalRow, evalHint, rulesBox, reevalRow, aiNote, catalogBar);
+    // 小白友好分层（全局智能设置与聊天页「自动挑选 → 智能切换」共用同一组件）：
+    // 策略偏好放顶层直出，判定器 / JEV / 自定义规则 / 重评间隔 / 智能表统一收进可展开折页。
+    const advancedFold = el(doc, 'details', 'rc-smart-advanced');
+    const advancedSummary = el(doc, 'summary', 'rc-smart-advanced-summary');
+    const advancedBadge = el(doc, 'span', 'rc-smart-adv-badge', tt('airGlobalSmartAdvancedHint', '默认已配好，按需展开'));
+    advancedSummary.append(
+      el(doc, 'span', null, tt('airGlobalSmartAdvancedSummary', '进阶判定设置（判定模型 / JEV / 自定义规则 / 重评间隔 / 智能表）')),
+      advancedBadge,
+    );
+    const advancedBody = el(doc, 'div', 'rc-smart-advanced-body');
+    advancedBody.append(evalRow, evalHint, rulesBox, reevalRow, aiNote, catalogBar);
+    advancedFold.append(advancedSummary, advancedBody);
+    smartBox.append(prefRow, advancedFold);
 
     const poolModeBar = el(doc, 'div', 'rc-smart-pool-mode');
     poolModeBar.append(el(doc, 'span', 'rc-field-label', tt('runConfigSmartPoolModeLabel', '选线方式')));
@@ -1438,8 +1450,9 @@
       local: tt('runConfigSmartEvalLocalHint', '在本机按规则与智能水平表选型，无需调用外部模型。'),
     };
 
+    const DEFAULT_REEVAL_MS = 24 * 60 * 60 * 1000;
     return {
-      smartBox, reevalRow, poolModeBar,
+      smartBox, advancedFold, advancedBody, reevalRow, poolModeBar,
       sync({ visible, preference, evaluator, reevalIntervalMs, poolMode, customRules = '' }) {
         show(smartBox, visible);
         show(poolModeBar, visible);
@@ -1456,6 +1469,14 @@
         }
         reevalSelect.value = reevalValue;
         evalHint.textContent = evalHints[evaluator] || evalHints.aux;
+        const customized = evaluator !== 'aux'
+          || Boolean(String(customRules || '').trim())
+          || (Number.isFinite(Number(reevalIntervalMs)) && Number(reevalIntervalMs) !== DEFAULT_REEVAL_MS);
+        advancedBadge.textContent = customized
+          ? tt('airGlobalSmartAdvancedCustomized', '已自定义')
+          : tt('airGlobalSmartAdvancedHint', '默认已配好，按需展开');
+        advancedBadge.classList.toggle('is-custom', customized);
+        if (evaluator === 'jev') advancedFold.open = true;
         modeExclude.setAttribute('aria-checked', String(poolMode === 'exclude'));
         modeInclude.setAttribute('aria-checked', String(poolMode !== 'exclude'));
         modeExclude.classList.toggle('on', poolMode === 'exclude');
