@@ -113,6 +113,47 @@ test('every quota guard i18n key used by air-provider.js exists in both catalogs
   }
 });
 
+test('provider page organizes routes, terminal sync, and usage into 3 scene tabs with Simple/Expert view toggle', () => {
+  const localCliSource = fs.readFileSync(path.join(ROOT, 'public', 'air-provider-local-cli.js'), 'utf8');
+  assert.match(SOURCE, /dataset\.scenePanel = 'accounts'/);
+  assert.match(SOURCE, /dataset\.scenePanel = 'terminal'/);
+  assert.match(SOURCE, /dataset\.scenePanel = 'usage'/);
+  assert.match(localCliSource, /viewToggle\.id = 'air-provider-view-toggle'/);
+  assert.match(SOURCE, /is-expert-view/);
+  assert.match(SOURCE, /air-provider-card-details/, 'specs, subscription, and reset cards stay inside collapsible card details without dropping data');
+  assert.match(SOURCE, /id="air-global-smart-advanced"/, 'unified Global Smart dialog layers advanced evaluation controls in a collapsible fold');
+  assert.match(localCliSource, /air-provider-share-panel/, 'usage & sharing scene preserves share records and share-code import');
+  assert.match(SOURCE, /const renderedUsage = page\.querySelector\('\.air-usage'\)/, 'existing full MultiCCAirUsage panel mounts inside the usage scene');
+
+  assert.match(localCliSource, /air-local-cli-explainer/);
+  assert.match(localCliSource, /airLocalCliExplainerTitle/);
+  assert.match(localCliSource, /airLocalCliHintNative/);
+
+  const zh = JSON.parse(fs.readFileSync(path.join(ROOT, 'app', 'assets', 'i18n', 'zh.json'), 'utf8'));
+  const en = JSON.parse(fs.readFileSync(path.join(ROOT, 'app', 'assets', 'i18n', 'en.json'), 'utf8'));
+  const newKeys = [
+    'airProviderDefaultsQuestion',
+    'airProviderSceneAccounts',
+    'airProviderSceneTerminal',
+    'airProviderSceneUsage',
+    'airProviderViewSimple',
+    'airProviderViewExpert',
+    'airProviderFilterAll',
+    'airProviderFilterAccount',
+    'airProviderFilterApiKey',
+    'airProviderFilterVirtual',
+    'airProviderFilterAgy',
+    'airProviderCardSpecsSummary',
+    'airProviderCardSpecsAccountSummary',
+    'airGlobalSmartAdvancedSummary',
+    'airLocalCliExplainerTitle',
+  ];
+  for (const key of newKeys) {
+    assert.ok(zh[key], `zh.json is missing ${key}`);
+    assert.ok(en[key], `en.json is missing ${key}`);
+  }
+});
+
 test('the module still evaluates cleanly', () => {
   const context = vm.createContext({
     t: key => key,

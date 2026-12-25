@@ -74,13 +74,18 @@
   function renderPanel() {
     const panel = make('section', null, 'air-local-cli-panel');
     panel.id = 'air-local-cli-panel';
+    const explainer = make('div', null, 'air-local-cli-explainer');
+    explainer.append(
+      make('strong', t('airLocalCliExplainerTitle')),
+      make('p', t('airLocalCliExplainerBody')),
+    );
     const head = make('div', null, 'air-local-cli-head');
     const copy = make('div');
     copy.append(make('h3', t('airLocalCliTitle')), make('p', t('airLocalCliDesc')));
     head.append(copy);
     const grid = make('div', null, 'air-local-cli-grid');
     grid.id = 'air-local-cli-grid';
-    panel.append(head, grid);
+    panel.append(explainer, head, grid);
     return panel;
   }
 
@@ -193,9 +198,13 @@
         if (!ok) select.value = currentVal;
       };
 
+      const hintKey = state === 'provider'
+        ? (mode === 'local_proxy' ? 'airLocalCliHintProxy' : 'airLocalCliHintDirect')
+        : (state === 'unknown' ? 'airLocalCliHintCustom' : 'airLocalCliHintNative');
+      const hintLine = make('span', t(hintKey), 'air-local-cli-hint');
       const pathLine = make('span', localCliPath(localCli, cli), 'air-local-cli-path');
       pathLine.title = localCliPath(localCli, cli);
-      slot.append(head, select, pathLine);
+      slot.append(head, select, hintLine, pathLine);
       return slot;
     };
 
@@ -224,7 +233,10 @@
         if (select.value === '__local__') await onDeactivateAgy();
         else await onActivateAgy(select.value);
       };
-      slot.append(head, select, make('span', localCliPath(localCli, 'agy'), 'air-local-cli-path'));
+      const agyHint = make('span', t(activeId ? 'airLocalCliHintDirect' : 'airLocalCliHintNative'), 'air-local-cli-hint');
+      const agyPath = make('span', localCliPath(localCli, 'agy'), 'air-local-cli-path');
+      agyPath.title = localCliPath(localCli, 'agy');
+      slot.append(head, select, agyHint, agyPath);
       slots.push(slot);
     }
     slots.push(buildCliSlot('opencode', ['claude', 'codex']));
@@ -277,11 +289,122 @@
     }
   }
 
+  const SCENES = Object.freeze([
+    ['accounts', 'airProviderSceneAccounts'],
+    ['terminal', 'airProviderSceneTerminal'],
+    ['usage', 'airProviderSceneUsage'],
+  ]);
+
+  function countSyncedTerminalClis(localCli, agyState) {
+    let count = 0;
+    if (localCli) {
+      for (const cli of ['claude', 'codex', 'opencode', 'zcode', 'kimi']) {
+        if (localCli[cli]?.state === 'provider') count += 1;
+      }
+    }
+    if (agyState && agyState.active) count += 1;
+    return count;
+  }
+
+  function updateTerminalSceneBadge(localCli, agyState) {
+    const badge = document.getElementById('air-scene-terminal-count');
+    if (!badge) return;
+    const synced = countSyncedTerminalClis(localCli, agyState);
+    badge.textContent = synced > 0
+      ? t('airProviderSceneTerminalSynced', { count: synced })
+      : t('airProviderSceneTerminalAdvanced');
+    badge.classList.toggle('is-synced', synced > 0);
+  }
+
+  function renderSceneBar({ isExpertView, onSelectScene, onToggleViewMode }) {
+    const bar = make('div', null, 'air-provider-scene-bar');
+    const tabs = make('div', null, 'air-provider-scene-tabs');
+    tabs.setAttribute('role', 'tablist');
+    for (const [id, labelKey] of SCENES) {
+      const tab = button('', () => onSelectScene(id), 'air-provider-scene-tab');
+      tab.dataset.providerScene = id;
+      tab.setAttribute('role', 'tab');
+      tab.append(make('span', t(labelKey)));
+      if (id === 'accounts') {
+        const cnt = make('span', '0', 'air-provider-scene-badge');
+        cnt.id = 'air-scene-accounts-count';
+        tab.append(cnt);
+      } else if (id === 'terminal') {
+        const cnt = make('span', t('airProviderSceneTerminalAdvanced'), 'air-provider-scene-badge');
+        cnt.id = 'air-scene-terminal-count';
+        tab.append(cnt);
+      }
+      tabs.append(tab);
+    }
+    const expert = isExpertView();
+    const viewToggle = button('', () => onToggleViewMode(), `air-view-toggle${expert ? ' is-expert' : ''}`);
+    viewToggle.id = 'air-provider-view-toggle';
+    viewToggle.setAttribute('role', 'switch');
+    viewToggle.setAttribute('aria-checked', String(expert));
+    viewToggle.title = t('airProviderViewToggleHint');
+    const track = make('span', null, 'air-view-toggle-track');
+    track.append(make('span', null, 'air-view-toggle-knob'));
+    viewToggle.append(
+      make('span', t(expert ? 'airProviderViewExpert' : 'airProviderViewSimple'), 'air-view-toggle-label'),
+      track,
+    );
+    bar.append(tabs, viewToggle);
+    return bar;
+  }
+
+  function syncSceneSelection(activeScene) {
+    document.querySelectorAll('.air-provider-scene-tab').forEach(tab => {
+      const active = tab.dataset.providerScene === activeScene;
+      tab.classList.toggle('active', active);
+      tab.setAttribute('aria-selected', String(active));
+    });
+    document.querySelectorAll('.air-provider-scene-panel').forEach(panel => {
+      panel.hidden = panel.dataset.scenePanel !== activeScene;
+    });
+  }
+
+  function syncViewModeDom(expert) {
+    const page = document.querySelector('.air-provider-page');
+    if (page) page.classList.toggle('is-expert-view', expert);
+    const toggle = document.getElementById('air-provider-view-toggle');
+    if (toggle) {
+      toggle.classList.toggle('is-expert', expert);
+      toggle.setAttribute('aria-checked', String(expert));
+      const label = toggle.querySelector('.air-view-toggle-label');
+      if (label) label.textContent = t(expert ? 'airProviderViewExpert' : 'airProviderViewSimple');
+    }
+    document.querySelectorAll('.air-provider-card-details').forEach(item => {
+      item.open = expert;
+    });
+  }
+
+  function renderSharePanel({ onImport, onOpenRecords }) {
+    const sharePanel = make('section', null, 'admin-panel air-provider-share-panel');
+    const shareHead = make('div', null, 'admin-panel-head');
+    const shareCopy = make('div');
+    shareCopy.append(make('h3', t('airProviderShareCardTitle')), make('p', t('airProviderShareCardDesc')));
+    const shareActions = make('div', null, 'air-provider-share-actions');
+    shareActions.append(
+      button(t('airProviderImportShareCode'), onImport, 'air-provider-utility-btn'),
+      button(t('airProviderShareCardOpen'), onOpenRecords, 'primary'),
+    );
+    shareHead.append(shareCopy, shareActions);
+    sharePanel.append(shareHead);
+    return sharePanel;
+  }
+
   root.MultiCCAirProviderLocalCli = Object.freeze({
+    SCENES,
     providerRequiresLocalProxy,
     compatibleLocalClisFor,
     activeLocalClisFor,
     localCliPath,
+    countSyncedTerminalClis,
+    updateTerminalSceneBadge,
+    renderSceneBar,
+    syncSceneSelection,
+    syncViewModeDom,
+    renderSharePanel,
     renderPanel,
     renderApplyControl,
     renderBar,

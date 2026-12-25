@@ -9,11 +9,13 @@
   const displayName = provider => (catalogApi && catalogApi.providerDisplayName
     ? catalogApi.providerDisplayName(provider) : (provider && provider.name) || '');
   const protocols = [
-    ['all', t('airProviderProtocolAll')],
-    ['anthropic', 'Anthropic Messages'],
-    ['openai_responses', 'OpenAI Responses'],
-    ['agy', t('airProviderProtocolAgy')],
+    ['all', t('airProviderFilterAll')],
+    ['account', t('airProviderFilterAccount')],
+    ['apikey', t('airProviderFilterApiKey')],
+    ['virtual', t('airProviderFilterVirtual')],
+    ['agy', t('airProviderFilterAgy')],
   ];
+  const VIEW_MODE_KEY = 'multicc.providerViewMode.v1';
   // ── 模板（provider templates）────────────────────────────────────────────
   // 模板只预填表单（CLI / 协议 / Base URL / 模型 / 档位别名），永远不含 key。
   // 本地内置一份保证第一次打开就有内容；GitHub 上的
@@ -59,6 +61,13 @@
   // 终端当前在用的线路；接口不可用（旧服务端）时保持 null，卡片照常渲染。
   let localCli = null;
   let activeProtocol = 'all';
+  let activeScene = 'accounts';
+  let viewMode = (() => {
+    try {
+      return root.localStorage?.getItem(VIEW_MODE_KEY) === 'expert' ? 'expert' : 'simple';
+    } catch (_) { return 'simple'; }
+  })();
+  const isExpertView = () => viewMode === 'expert';
   // 「全局智能」（official:global-smart）预设状态：来自 GET /api/run-config/presets，
   // 与 Provider 选择窗口共用 run-config-controls.js 的智能切换/JEV/排除控件与覆盖层契约。
   const OFFICIAL_GLOBAL_SMART_ID = 'official:global-smart';
@@ -826,11 +835,23 @@
     const markGlyph = provider.virtual ? 'V' : (provider.appType === 'claude' ? 'C' : 'O');
     const markClass = `provider-cli-mark ${provider.virtual ? 'virtual' : provider.appType}`;
     title.append(make('span', markGlyph, markClass));
-    const copy = make('span'); copy.append(make('strong', displayName(provider)), make('small', `${cliName(provider.appType)} · ${protocolName(provider.apiFormat)}`));
+    const copy = make('span', null, 'air-provider-card-copy');
+    const humanSub = provider.virtual
+      ? t('airProviderCardSubVirtual', { cli: cliName(provider.appType) })
+      : (terminal
+        ? t('airProviderCardSubTerminal', { cli: cliName(provider.appType) })
+        : (account
+          ? t('airProviderCardSubAccount', { cli: cliName(provider.appType) })
+          : t('airProviderCardSubApiKey', { cli: cliName(provider.appType) })));
+    copy.append(
+      make('strong', displayName(provider)),
+      make('small', humanSub, 'air-provider-sub-human'),
+      make('small', `${cliName(provider.appType)} · ${protocolName(provider.apiFormat)}`, 'air-provider-sub-expert'),
+    );
     title.append(copy);
     const tags = make('div', null, 'air-provider-tags');
     if (disabled) tags.append(make('span', t('airProviderDisabled'), 'disabled-tag'));
-    if (terminal) tags.append(make('span', t('airProviderTerminalTag')));
+    if (terminal) tags.append(make('span', t('airProviderTerminalTag'), 'is-expert-tag'));
     else if (account) tags.append(make('span', t('airProviderAccountTag')));
     if (provider.hasToken) tags.append(make('span', t('airProviderKeyConfigured')));
     // 终端在用：本地各 CLI 配置文件指向这条线路（直连写盘或经 MultiCC 本机代理）。
@@ -863,14 +884,14 @@
           monthly: provider.quotaGuard.monthlyPercent,
         })));
       } else if (provider.isOfficial) {
-        tags.append(make('span', t('airProviderQuotaGuardOffTag')));
+        tags.append(make('span', t('airProviderQuotaGuardOffTag'), 'is-expert-tag'));
       }
     }
     head.append(title, tags);
     const endpointText = provider.baseUrl || (terminal
       ? t('airProviderTerminalRoute', { cli: cliName(provider.appType) })
       : t('airProviderAccountRoute'));
-    const endpoint = make('p', endpointText, 'air-provider-endpoint');
+    const endpoint = make('p', endpointText, `air-provider-endpoint${provider.virtual ? '' : ' is-expert-only'}`);
     endpoint.title = endpointText;
     card.append(head, endpoint);
     if (provider.virtual) {
@@ -893,40 +914,58 @@
     }
     // 实时余量与 24h 迷你走势提至关键视觉位，让用户先看健康度再看静态规格。
     const limitView = resolveLimit(provider);
-    if (limitView?.text) {
-      const limit = make('p', limitView.text, 'air-provider-limit');
-      limit.title = limitView.title;
-      limit.style.color = limitView.color;
-      card.append(limit);
-    }
     const trendEntry = trend ? root.MultiCCProviderTrend?.entryFor(trend, provider) : null;
     const openTrendDetail = () => openTrend(provider, trendEntry);
     const trendBlock = trendEntry
       ? root.MultiCCProviderTrend?.renderInline(provider, trendEntry, { onOpen: openTrendDetail })
       : null;
-    if (trendBlock) card.append(trendBlock);
+    if (limitView?.text || trendBlock) {
+      const health = make('div', null, 'air-provider-health');
+      if (limitView?.text) {
+        const limit = make('p', limitView.text, 'air-provider-limit');
+        limit.title = limitView.title;
+        limit.style.color = limitView.color;
+        health.append(limit);
+      }
+      if (trendBlock) health.append(trendBlock);
+      card.append(health);
+    }
+    const modelText = provider.model || t('airProviderModelFollowCatalog');
+    const usageText = providerStat(provider);
     const facts = make('div', null, 'air-provider-facts');
     facts.append(
-      fact(t('airProviderDefaultModel'), provider.model || t('airProviderModelFollowCatalog')),
+      fact(t('airProviderDefaultModel'), modelText),
       fact(t('airProviderOptionalModels'), provider.modelOptions.length ? t('airProviderModelCount', { count: provider.modelOptions.length }) : t('airProviderDynamicDiscovery')),
       fact(t('airProviderAvailableCli'), provider.compatibleClis.map(cliName).join(' / ') || cliName(provider.appType)),
-      fact(t('airProviderTotalUsage'), providerStat(provider)),
+      fact(t('airProviderTotalUsage'), usageText),
     );
-    card.append(facts);
+    const details = make('details', null, 'air-provider-card-details');
+    details.open = isExpertView();
+    const detailsSummary = make('summary');
+    const summaryLabel = (account || terminal) && !disabled
+      ? t('airProviderCardSpecsAccountSummary')
+      : t('airProviderCardSpecsSummary');
+    const summaryPreview = make('span', `${summaryLabel} · ${modelText}`, 'air-provider-details-preview');
+    const summaryChevron = make('span', `${t('airProviderCardSpecsToggle')} ▾`, 'air-provider-details-toggle');
+    detailsSummary.append(summaryPreview, summaryChevron);
+    const detailsBody = make('div', null, 'air-provider-card-details-body');
+    detailsBody.append(facts);
+    if ((account || terminal) && !disabled) {
+      const accountMeta = make('div', null, 'air-provider-account-meta');
+      const subscription = make('div', null, 'air-provider-subscription');
+      accountMeta.append(subscription, renderResetCards(provider));
+      detailsBody.append(accountMeta);
+      root.MultiCCProviderSubscription?.mount(subscription, { vendor: provider.appType,
+        accountId: provider.officialAccountId, subscription: provider.subscription, api: path => context.api(path) });
+    }
+    details.append(detailsSummary, detailsBody);
+    card.append(details);
     const actions = make('div', null, 'air-provider-card-actions');
     if (disabled) {
       actions.append(localLoginButton(provider.appType, disabled));
       actions.append(button(t('airProviderReassignAction'), () => openReassign(provider)));
       card.append(actions);
       return card;
-    }
-    if (account || terminal) {
-      const accountMeta = make('div', null, 'air-provider-account-meta');
-      const subscription = make('div', null, 'air-provider-subscription');
-      accountMeta.append(subscription, renderResetCards(provider));
-      card.append(accountMeta);
-      root.MultiCCProviderSubscription?.mount(subscription, { vendor: provider.appType,
-        accountId: provider.officialAccountId, subscription: provider.subscription, api: path => context.api(path) });
     }
     // 高频操作留在底栏直出：应用到终端 / 测速 / 编辑 / 重登（官方）/ 共享；低频维护操作收进「更多」。
     const apply = localCliApi()?.renderApplyControl(provider, activeClis, {
@@ -1255,11 +1294,6 @@
         <p class="air-provider-dialog-intro" style="margin:0">${t('airGlobalSmartIntro')}</p>
         <div id="air-global-smart-controls"></div>
         <div class="air-smart-section">
-          <span class="air-smart-section-label">${t('runConfigSmartExcludeLabel')}</span>
-          <p class="air-smart-hint">${t('airGlobalSmartExcludeHint')}</p>
-          <div id="air-global-smart-exclude-host" class="rc-exclude-host"></div>
-        </div>
-        <div class="air-smart-section">
           <span class="air-smart-section-label">${t('airGlobalSmartOptionsLabel')}</span>
           <div class="air-smart-toggles">
             <label class="air-smart-toggle-pill"><input type="checkbox" name="preferMaxQuota"><span>${t('airGlobalSmartPreferMaxQuota')}</span></label>
@@ -1267,6 +1301,18 @@
             <label class="air-smart-toggle-pill"><input type="checkbox" name="allowAutoEffort"><span>${t('airGlobalSmartAutoEffort')}</span></label>
           </div>
         </div>
+        <div class="air-smart-section">
+          <span class="air-smart-section-label">${t('runConfigSmartExcludeLabel')}</span>
+          <p class="air-smart-hint">${t('airGlobalSmartExcludeHint')}</p>
+          <div id="air-global-smart-exclude-host" class="rc-exclude-host"></div>
+        </div>
+        <details id="air-global-smart-advanced" class="air-smart-advanced-fold">
+          <summary>
+            <span>${t('airGlobalSmartAdvancedSummary')}</span>
+            <span id="air-global-smart-adv-badge" class="air-smart-adv-badge">${t('airGlobalSmartAdvancedHint')}</span>
+          </summary>
+          <div id="air-global-smart-advanced-host" class="air-smart-advanced-body"></div>
+        </details>
         <p id="air-global-smart-error" role="alert"></p>
         <div class="air-smart-dialog-foot">
           <button type="button" id="air-global-smart-reset">${t('chatWidthReset')}</button>
@@ -1315,8 +1361,17 @@
       })
       : null;
 
+    const advHost = el('air-global-smart-advanced-host');
+    const advFold = el('air-global-smart-advanced');
+    const advBadge = el('air-global-smart-adv-badge');
     if (smartSection) {
       smartSection.smartBox.insertBefore(jevHost, smartSection.reevalRow);
+      // 保留原有统一控件，但按小白认知分层：策略偏好留在最上方直出，
+      // 判定器 / JEV / 自定义规则 / 重评间隔 / 智能表同步整块收进可展开的进阶折页。
+      if (advHost && smartSection.smartBox.children.length > 1) {
+        const advChildren = [...smartSection.smartBox.children].slice(1);
+        for (const child of advChildren) advHost.append(child);
+      }
       controlsHost.append(smartSection.smartBox);
     }
 
@@ -1386,6 +1441,14 @@
         });
       }
       ensureJevPanel(forceRebuildJev);
+      if (advBadge) {
+        const customized = draft.evaluator !== 'aux'
+          || Boolean(String(draft.customRules || '').trim())
+          || draft.reevalIntervalMs !== GLOBAL_SMART_DEFAULT_REEVAL_MS;
+        advBadge.textContent = customized ? t('airGlobalSmartAdvancedCustomized') : t('airGlobalSmartAdvancedHint');
+        advBadge.classList.toggle('is-custom', customized);
+      }
+      if (advFold && draft.evaluator === 'jev') advFold.open = true;
       renderExcludeList();
     }
 
@@ -1546,6 +1609,14 @@
     );
   }
 
+  function routeCategoryOf(item) {
+    if (!item) return 'apikey';
+    if (item.virtual) return 'virtual';
+    const isTerminal = item.id === `${item.appType}-official` && !item.officialAccountId;
+    if (item.officialAccountId || isTerminal) return 'account';
+    return 'apikey';
+  }
+
   function syncProtocolVisibility() {
     const agyTab = document.querySelector('.air-provider-tab[data-protocol="agy"]');
     if (agyTab) agyTab.hidden = !agyState;
@@ -1556,16 +1627,20 @@
     const grid = el('air-provider-cards');
     if (grid) grid.hidden = activeProtocol === 'agy';
     const agyPanel = el('air-provider-agy-accounts');
-    if (agyPanel) agyPanel.hidden = !agyState || (activeProtocol !== 'all' && activeProtocol !== 'agy');
+    if (agyPanel) agyPanel.hidden = !agyState || (activeProtocol !== 'all' && activeProtocol !== 'account' && activeProtocol !== 'agy');
   }
 
   function updateTabCounts() {
     const cards = data ? [...data.providers, ...data.disabledProviders] : [];
     const agyCount = agyState ? (agyState.accounts.length + 1) : 0;
+    const accountCards = cards.filter(item => routeCategoryOf(item) === 'account').length;
+    const apikeyCards = cards.filter(item => routeCategoryOf(item) === 'apikey').length;
+    const virtualCards = cards.filter(item => routeCategoryOf(item) === 'virtual').length;
     const counts = {
-      all: cards.length,
-      anthropic: cards.filter(item => item.apiFormat === 'anthropic').length,
-      openai_responses: cards.filter(item => item.apiFormat === 'openai_responses').length,
+      all: cards.length + agyCount,
+      account: accountCards + agyCount,
+      apikey: apikeyCards,
+      virtual: virtualCards,
       agy: agyCount,
     };
     document.querySelectorAll('.air-provider-tab').forEach(tab => {
@@ -1573,6 +1648,8 @@
       const value = counts[tab.dataset.protocol];
       if (badge && Number.isFinite(value)) badge.textContent = String(value);
     });
+    const sceneCount = el('air-scene-accounts-count');
+    if (sceneCount) sceneCount.textContent = String(counts.all);
   }
 
   function renderCards() {
@@ -1586,9 +1663,11 @@
     syncProtocolVisibility();
     if (activeProtocol === 'agy') return;
     const cards = [...data.providers, ...data.disabledProviders];
-    const rows = activeProtocol === 'all' ? cards : cards.filter(item => item.apiFormat === activeProtocol);
+    const rows = activeProtocol === 'all' ? cards : cards.filter(item => routeCategoryOf(item) === activeProtocol);
     grid.replaceChildren(...rows.map(renderProviderCard));
-    if (!rows.length) grid.append(make('p', t('airProviderEmptyProtocol'), 'admin-empty'));
+    if (!rows.length && !(activeProtocol === 'account' && agyState)) {
+      grid.append(make('p', t('airProviderEmptyProtocol'), 'admin-empty'));
+    }
   }
 
   function setProtocol(value) {
@@ -1871,6 +1950,19 @@
     if (data) renderCards();
   }
 
+  function setScene(scene) {
+    activeScene = ['accounts', 'terminal', 'usage'].includes(scene) ? scene : 'accounts';
+    localCliApi()?.syncSceneSelection?.(activeScene);
+  }
+
+  function applyViewMode(nextMode, persist = false) {
+    viewMode = nextMode === 'expert' ? 'expert' : 'simple';
+    if (persist) {
+      try { root.localStorage?.setItem(VIEW_MODE_KEY, viewMode); } catch (_) {}
+    }
+    localCliApi()?.syncViewModeDom?.(isExpertView());
+  }
+
   function renderLocalCliBar() {
     localCliApi()?.renderBar(el('air-local-cli-grid'), {
       data,
@@ -1883,6 +1975,7 @@
       onActivateAgy: activateAgyAccount,
       onDeactivateAgy: deactivateAgyAccount,
     });
+    localCliApi()?.updateTerminalSceneBadge?.(localCli, agyState);
   }
 
   function resetLocalCli(cli, appType) {
@@ -1918,15 +2011,26 @@
 
   function renderShell() {
     bindMoreMenuCloser();
-    const page = make('div', null, 'air-provider-page');
+    const page = make('div', null, `air-provider-page${isExpertView() ? ' is-expert-view' : ''}`);
 
-    // Stage 1 · 默认路由条：一屏顶部直接回答「新任务默认走哪条线路」与当前总览数。
+    // 顶部分场景 Tab 栏 + 小白/专家视图切换开关（布局构造委托给 air-provider-local-cli.js）
+    const sceneBar = localCliApi()?.renderSceneBar?.({
+      isExpertView,
+      onSelectScene: setScene,
+      onToggleViewMode: () => applyViewMode(isExpertView() ? 'simple' : 'expert', true),
+    }) || make('div', null, 'air-provider-scene-bar');
+
+    // ── Scene 1：我的 AI 与线路 ────────────────────────────────────────────
+    const accountsScene = make('div', null, 'air-provider-scene-panel');
+    accountsScene.dataset.scenePanel = 'accounts';
+
+    // Stage 1 · 新对话默认怎么选 AI？（点击打开原有统一全局智能设置弹窗）
     const hero = make('section', null, 'air-provider-hero');
     const heroHead = make('div', null, 'air-provider-hero-head');
     const heroCopy = make('div', null, 'air-provider-hero-copy');
     heroCopy.append(
       make('span', t('airAdminPanelProvider'), 'eyebrow'),
-      make('h3', t('airProviderDefaultsTitle')),
+      make('h3', t('airProviderDefaultsQuestion')),
     );
     const count = make('strong', t('airProviderLoadingCount'), 'air-provider-count-pill');
     count.id = 'air-provider-count';
@@ -1935,21 +2039,12 @@
     defaultsBody.id = 'air-provider-defaults';
     hero.append(heroHead, defaultsBody);
 
-    // Stage 1B · 本机终端线路：cc-switch 风格按 CLI 槽位查看与切换，天然隔离不兼容协议。
-    const localCliPanel = localCliApi()?.renderPanel() || make('section', null, 'air-local-cli-panel');
-
-    // Stage 2 · 我的线路主舞台：按协议筛选 + 清晰可读的线路卡片；所有新建/导入/组合/独立 CLI
-    // 统一收进顶栏「＋ 添加线路」，工具栏只保留筛选与低干扰的「对外共享记录」。
+    // Stage 2 · 我的线路主舞台：按人话分类筛选 + 零功能丢失的清晰卡片
     const stage = make('section', null, 'air-provider-stage');
     const stageHead = make('div', null, 'air-provider-stage-head');
     const stageCopy = make('div', null, 'air-provider-stage-copy');
     stageCopy.append(make('h3', t('airProviderStageRoutesTitle')), make('p', t('airProviderStageRoutesDesc')));
-    const shareRecordsBtn = button(
-      t('airProviderShareRecordsBtn'),
-      () => root.MultiCCAirProviderAdvanced?.openShareRecords(context),
-      'air-provider-utility-btn',
-    );
-    stageHead.append(stageCopy, shareRecordsBtn);
+    stageHead.append(stageCopy);
     const toolbar = make('div', null, 'air-provider-toolbar');
     const tabs = make('div', null, 'air-provider-tabs');
     for (const [value, label] of protocols) {
@@ -1962,16 +2057,35 @@
     const cards = make('div', null, 'air-provider-cards'); cards.id = 'air-provider-cards';
     const agySection = agyAccountsPanel();
     stage.append(stageHead, toolbar, cards, agySection);
+    accountsScene.append(hero, stage);
 
-    page.append(hero, localCliPanel, stage);
+    // ── Scene 2：电脑终端同步（进阶） ──────────────────────────────────────
+    const terminalScene = make('div', null, 'air-provider-scene-panel');
+    terminalScene.dataset.scenePanel = 'terminal';
+    const localCliPanel = localCliApi()?.renderPanel() || make('section', null, 'air-local-cli-panel');
+    terminalScene.append(localCliPanel);
+
+    // ── Scene 3：用量与分享（保留原有完整用量面板 + 对外共享记录） ──────────
+    const usageScene = make('div', null, 'air-provider-scene-panel');
+    usageScene.dataset.scenePanel = 'usage';
+    const sharePanel = localCliApi()?.renderSharePanel?.({
+      onImport: () => root.MultiCCAirProviderAdvanced?.openImport(context),
+      onOpenRecords: () => root.MultiCCAirProviderAdvanced?.openShareRecords(context),
+    }) || make('section', null, 'admin-panel air-provider-share-panel');
+    usageScene.append(sharePanel);
+
+    page.append(sceneBar, accountsScene, terminalScene, usageScene);
     el('admin-content').replaceChildren(page);
     renderDefaults();
     renderLocalCliBar();
     void loadGlobalSmart();
     void loadAgyAccounts();
     setProtocol(activeProtocol);
-    // 用量统计挂在线路舞台下面：只读参考区，与上面的线路配置递进分层。
+    // 用量统计保持原 MultiCCAirUsage 完整口径，渲染后归位进「用量与分享」场景页。
     void root.MultiCCAirUsage?.render(page, context);
+    const renderedUsage = page.querySelector('.air-usage');
+    if (renderedUsage) usageScene.insertBefore(renderedUsage, sharePanel);
+    setScene(activeScene);
     if (pendingConnection) {
       const target = pendingConnection;
       pendingConnection = '';
