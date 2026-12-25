@@ -301,6 +301,11 @@ fn official_record(
         {
             row["egressBinding"] = binding.clone();
         }
+        if let Some(guard) =
+            crate::quota_guard::normalize_provider_quota_guard(saved.get("quotaGuard"))
+        {
+            row["quotaGuard"] = guard;
+        }
     }
     row
 }

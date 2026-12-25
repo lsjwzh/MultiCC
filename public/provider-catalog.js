@@ -684,6 +684,7 @@
       egressBinding: normalizeEgressBinding(value.egressBinding),
       egressIpAllowlist: Object.freeze((Array.isArray(value.egressIpAllowlist) ? value.egressIpAllowlist : [])
         .map(item => text(item, 64)).filter(Boolean)),
+      quotaGuard: normalizeQuotaGuard(value.quotaGuard),
       hasToken: value.hasToken === true,
       cliRelay: value.cliRelay === true,
       isOfficial: value.isOfficial === true,
@@ -705,6 +706,20 @@
     const pluginId = text(value.pluginId, 128);
     const profileId = text(value.profileId, 128);
     return pluginId && profileId ? Object.freeze({ pluginId, profileId }) : null;
+  }
+
+  function normalizeQuotaGuard(value) {
+    if (!value || typeof value !== 'object') return null;
+    const pct = (raw) => {
+      const n = Number(raw);
+      return Number.isFinite(n) && n >= 1 && n <= 100 ? n : 98;
+    };
+    return Object.freeze({
+      enabled: value.enabled !== false,
+      fiveHourPercent: pct(value.fiveHourPercent),
+      weeklyPercent: pct(value.weeklyPercent),
+      monthlyPercent: pct(value.monthlyPercent),
+    });
   }
 
   function normalizeProviderLimit(value) {

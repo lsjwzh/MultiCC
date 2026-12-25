@@ -381,6 +381,7 @@
         <details id="air-provider-aliases"><summary>${t('airProviderAliasSummary')}</summary><div class="provider-alias-grid"><span>${t('airProviderTierColumn')}</span><span>${t('airProviderDisplayNameColumn')}</span><span>${t('airProviderRealModelColumn')}</span></div></details>
         <details id="air-provider-egress-ip"><summary>${t('airProviderEgressIpSummary')}</summary><p>${t('airProviderEgressIpBody')}</p><textarea name="egressIpAllowlist" rows="3" placeholder="${t('airProviderEgressIpPlaceholder')}"></textarea></details>
         <details id="air-provider-egress-binding"><summary>${t('airProviderEgressBindingSummary')}</summary><p>${t('airProviderEgressBindingBody')}</p><p id="air-provider-egress-binding-hint" class="air-migration-note" hidden></p><label>${t('airProviderEgressBindingLabel')}<select name="egressBinding"><option value="">${t('airProviderEgressBindingOff')}</option></select></label></details>
+        <details id="air-provider-quota-guard"><summary>${t('airProviderQuotaGuardSummary')}</summary><p>${t('airQuotaGuardDesc')}</p><label class="air-provider-qg-toggle"><input type="checkbox" name="quotaGuardEnabled"><span>${t('airQuotaGuardEnabled')}</span></label><div class="form-row air-provider-qg-fields"><label><span>${t('airQuotaGuardFiveHour')}</span><input type="number" name="quotaGuardFiveHour" min="1" max="100" step="1"></label><label><span>${t('airQuotaGuardWeekly')}</span><input type="number" name="quotaGuardWeekly" min="1" max="100" step="1"></label><label><span>${t('airQuotaGuardMonthly')}</span><input type="number" name="quotaGuardMonthly" min="1" max="100" step="1"></label></div></details>
         <p id="air-provider-form-error" role="alert"></p>
         <div class="schedule-form-actions"><button type="button" id="air-provider-cancel">${t('airProviderCancel')}</button><button type="submit" id="air-provider-save" class="primary">${t('airProviderCreate')}</button></div>
         </div>
@@ -415,6 +416,7 @@
     form.elements.preset.onchange = () => applyPreset(form.elements.preset.value);
     form.elements.appType.onchange = changeDialogAppType;
     form.elements.baseUrl.addEventListener('input', syncCliRelayVisibility);
+    form.elements.quotaGuardEnabled.onchange = syncQuotaGuardFields;
     renderPresetOptions();
     renderPresetStatus();
     el('air-provider-preset-refresh').onclick = () => { void refreshPresets(true); };
@@ -608,6 +610,15 @@
     box.hidden = !relay;
   }
 
+  function syncQuotaGuardFields() {
+    const form = el('air-provider-form');
+    if (!form) return;
+    const disabled = !form.elements.quotaGuardEnabled.checked;
+    for (const name of ['quotaGuardFiveHour', 'quotaGuardWeekly', 'quotaGuardMonthly']) {
+      form.elements[name].disabled = disabled;
+    }
+  }
+
   function openEditor(provider = null, options = {}) {
     if (provider?.virtual) return root.MultiCCVirtualProvider?.open({ provider, providers: data.providers, api: context.api, onSaved: load });
     const dialog = ensureDialog();
@@ -635,6 +646,13 @@
     el('air-provider-egress-binding').open = !!(binding && binding.profileId);
     if (locked) void fillEgressBinding(binding);
     else form.dataset.egressBindingState = '';
+    const qg = provider?.quotaGuard || null;
+    form.elements.quotaGuardEnabled.checked = qg ? qg.enabled !== false : locked;
+    form.elements.quotaGuardFiveHour.value = String(qg?.fiveHourPercent ?? 98);
+    form.elements.quotaGuardWeekly.value = String(qg?.weeklyPercent ?? 98);
+    form.elements.quotaGuardMonthly.value = String(qg?.monthlyPercent ?? 98);
+    syncQuotaGuardFields();
+    el('air-provider-quota-guard').open = !!qg;
     syncDialogProtocol();
     // Official providers are OAuth-managed: identity/credential fields are read-only
     // here (login/account switching lives in the dedicated official-account flow),
@@ -671,10 +689,20 @@
     const appType = form.elements.appType.value;
     const egressIpAllowlist = form.elements.egressIpAllowlist.value
       .split(/[\n,]/).map(item => item.trim()).filter(Boolean);
+    const readPct = (name) => {
+      const n = Number(form.elements[name].value);
+      return Number.isFinite(n) && n >= 1 && n <= 100 ? n : 98;
+    };
+    const quotaGuard = {
+      enabled: !!form.elements.quotaGuardEnabled.checked,
+      fiveHourPercent: readPct('quotaGuardFiveHour'),
+      weeklyPercent: readPct('quotaGuardWeekly'),
+      monthlyPercent: readPct('quotaGuardMonthly'),
+    };
     let body;
     if (form.dataset.official === '1') {
       // OAuth-managed identity: only the advanced settings below are ours to write.
-      body = { egressIpAllowlist };
+      body = { egressIpAllowlist, quotaGuard };
       // 身份清单没读到（插件缺失/二进制不可用）就别提交绑定字段：PATCH 里缺省
       // 表示「不动」，提交一个空值反而会把已有绑定清掉。
       if (form.dataset.egressBindingState === 'ready') {
@@ -690,6 +718,7 @@
         models: catalogApi.normalizeModelOptions(form.elements.models.value, model),
         apiFormat: protocolForAppType(appType),
         egressIpAllowlist,
+        quotaGuard,
       };
       const token = form.elements.authToken.value.trim();
       if (!providerId || token) body.authToken = token;
@@ -817,6 +846,17 @@
       const tag = make('span', t('airProviderEgressBindingTag'));
       tag.title = provider.egressBinding.profileId;
       tags.append(tag);
+    }
+    if (provider.quotaGuard) {
+      if (provider.quotaGuard.enabled) {
+        tags.append(make('span', t('airProviderQuotaGuardTag', {
+          fiveHour: provider.quotaGuard.fiveHourPercent,
+          weekly: provider.quotaGuard.weeklyPercent,
+          monthly: provider.quotaGuard.monthlyPercent,
+        })));
+      } else if (provider.isOfficial) {
+        tags.append(make('span', t('airProviderQuotaGuardOffTag')));
+      }
     }
     head.append(title, tags);
     const endpointText = provider.baseUrl || (terminal
@@ -1687,121 +1727,6 @@
     finally { if (control) control.disabled = data?.ccSwitchStatus?.available === false; }
   }
 
-  // ── 官方账号额度保护 ────────────────────────────────────────────────────────
-  //
-  // 阈值落在数据根目录的 quota-guard.json（服务端闸门约 5 秒热读取），所以这里
-  // 只负责读写一份设置，不参与拦截本身。放在线路卡下面而不是设置中心：它守的
-  // 就是上面这些官方线路，摆在同一页才好对上号。
-
-  function quotaGuardField(id, labelKey) {
-    const label = make('label');
-    label.append(make('span', t(labelKey)));
-    const input = make('input');
-    input.type = 'number'; input.min = '1'; input.max = '100'; input.step = '1'; input.id = id;
-    label.append(input);
-    return label;
-  }
-
-  function quotaGuardCard() {
-    const panel = make('section', null, 'admin-panel');
-    panel.id = 'air-quota-guard-card';
-    const head = make('div', null, 'admin-panel-head');
-    const title = make('div');
-    title.append(
-      make('span', t('airQuotaGuardEyebrow'), 'eyebrow'),
-      make('h3', t('airQuotaGuardTitle')),
-      make('p', t('airQuotaGuardDesc'), 'air-quota-guard-desc'),
-    );
-    const enabledRow = make('label', null, 'air-quota-guard-toggle');
-    const enabled = make('input');
-    enabled.type = 'checkbox'; enabled.id = 'air-quota-guard-enabled';
-    enabledRow.append(enabled, make('span', t('airQuotaGuardEnabled')));
-    head.append(title, enabledRow);
-    const body = make('div', null, 'air-quota-guard-body');
-    const grid = make('div', null, 'air-quota-guard-grid');
-    const scopeLabel = make('label');
-    scopeLabel.append(make('span', t('airQuotaGuardScope')));
-    const scope = make('select'); scope.id = 'air-quota-guard-scope';
-    for (const [value, key] of [['official', 'airQuotaGuardScopeOfficial'], ['all', 'airQuotaGuardScopeAll']]) {
-      const option = make('option', t(key)); option.value = value; scope.append(option);
-    }
-    scopeLabel.append(scope);
-    const save = button(t('airQuotaGuardSave'), () => { void saveQuotaGuard(); }, 'primary air-quota-guard-save-btn');
-    save.id = 'air-quota-guard-save';
-    grid.append(
-      quotaGuardField('air-quota-guard-five-hour', 'airQuotaGuardFiveHour'),
-      quotaGuardField('air-quota-guard-weekly', 'airQuotaGuardWeekly'),
-      quotaGuardField('air-quota-guard-monthly', 'airQuotaGuardMonthly'),
-      scopeLabel,
-      save,
-    );
-    const note = make('p', '', 'admin-panel-note'); note.id = 'air-quota-guard-note'; note.hidden = true;
-    const foot = make('div', null, 'air-quota-guard-foot');
-    const status = make('span', '', 'status-text'); status.id = 'air-quota-guard-status';
-    foot.append(status);
-    body.append(grid, note, foot);
-    panel.append(head, body);
-    return panel;
-  }
-
-  function paintQuotaGuard(data) {
-    const config = (data && data.config) || {};
-    const enabled = el('air-quota-guard-enabled');
-    if (enabled) enabled.checked = config.enabled !== false;
-    const put = (id, value) => { const node = el(id); if (node) node.value = String(value == null ? '' : value); };
-    put('air-quota-guard-five-hour', config.fiveHourPercent);
-    put('air-quota-guard-weekly', config.weeklyPercent);
-    put('air-quota-guard-monthly', config.monthlyPercent);
-    const scope = el('air-quota-guard-scope');
-    if (scope) scope.value = config.scope === 'all' ? 'all' : 'official';
-    const note = el('air-quota-guard-note');
-    if (note) {
-      const overrides = data && Array.isArray(data.envOverrides) ? data.envOverrides : [];
-      note.textContent = overrides.length ? t('airQuotaGuardEnvNote', { keys: overrides.join(', ') }) : '';
-      note.hidden = !overrides.length;
-    }
-  }
-
-  async function loadQuotaGuard() {
-    const status = el('air-quota-guard-status');
-    if (status) { status.textContent = t('airQuotaGuardLoading'); status.className = 'status-text'; }
-    try {
-      paintQuotaGuard(await context.api('/api/settings/quota-guard'));
-      if (status) status.textContent = '';
-    } catch (error) {
-      if (status) {
-        status.textContent = t('airQuotaGuardLoadFailed', { message: error.message });
-        status.className = 'status-text err';
-      }
-    }
-  }
-
-  async function saveQuotaGuard() {
-    const save = el('air-quota-guard-save');
-    const status = el('air-quota-guard-status');
-    const read = (id) => { const node = el(id); return node ? node.value : ''; };
-    if (save) save.disabled = true;
-    if (status) { status.textContent = t('airQuotaGuardSaving'); status.className = 'status-text'; }
-    try {
-      const result = await context.api('/api/settings/quota-guard', {
-        enabled: !!el('air-quota-guard-enabled')?.checked,
-        fiveHourPercent: read('air-quota-guard-five-hour'),
-        weeklyPercent: read('air-quota-guard-weekly'),
-        monthlyPercent: read('air-quota-guard-monthly'),
-        scope: read('air-quota-guard-scope') || 'official',
-      }, 'PUT');
-      paintQuotaGuard(result);
-      if (status) { status.textContent = t('airQuotaGuardSaved'); status.className = 'status-text ok'; }
-    } catch (error) {
-      if (status) {
-        status.textContent = t('airQuotaGuardSaveFailed', { message: error.message });
-        status.className = 'status-text err';
-      }
-    } finally {
-      if (save) save.disabled = false;
-    }
-  }
-
   function renderShell() {
     bindMoreMenuCloser();
     const page = make('div', null, 'air-provider-page');
@@ -1846,18 +1771,13 @@
     const agySection = agyAccountsPanel();
     stage.append(stageHead, toolbar, cards, agySection);
 
-    // Stage 3 · 保护与用量：明确视觉分隔后的低频策略与只读统计区。
-    const divider = make('div', null, 'air-provider-section-divider');
-    divider.append(make('span', t('airProviderStagePolicyEyebrow')));
-
-    page.append(hero, stage, divider, quotaGuardCard());
+    page.append(hero, stage);
     el('admin-content').replaceChildren(page);
     renderDefaults();
     void loadGlobalSmart();
-    void loadQuotaGuard();
     void loadAgyAccounts();
     setProtocol(activeProtocol);
-    // 用量统计挂在线路与额度保护下面：只读参考区，与上面的线路配置递进分层。
+    // 用量统计挂在线路舞台下面：只读参考区，与上面的线路配置递进分层。
     void root.MultiCCAirUsage?.render(page, context);
     if (pendingConnection) {
       const target = pendingConnection;

@@ -309,6 +309,57 @@ pub fn applies_to(provider_id: &JsValue, config: &JsValue) -> bool {
         && (rest == "official" || rest.starts_with("official-"))
 }
 
+fn json_percent(number: f64) -> serde_json::Value {
+    if number.fract() == 0.0 && number >= 0.0 && number <= 100.0 {
+        serde_json::json!(number as u64)
+    } else {
+        serde_json::json!(number)
+    }
+}
+
+/// Normalizes a per-provider `quotaGuard` override stored on a provider record.
+/// Returns `None` when absent or `null` (meaning fall back to the default rule).
+pub fn normalize_provider_quota_guard(
+    value: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let obj = value.and_then(serde_json::Value::as_object)?;
+    let enabled = obj
+        .get("enabled")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let mut out = serde_json::Map::new();
+    out.insert("enabled".to_string(), serde_json::Value::Bool(enabled));
+    for key in PERCENT_KEYS {
+        let number = obj
+            .get(key)
+            .and_then(|v| match v {
+                serde_json::Value::Number(n) => n.as_f64(),
+                serde_json::Value::String(s) => s.trim().parse::<f64>().ok(),
+                _ => None,
+            })
+            .filter(|n| n.is_finite() && (1.0..=100.0).contains(n))
+            .unwrap_or(98.0);
+        out.insert(key.to_string(), json_percent(number));
+    }
+    Some(serde_json::Value::Object(out))
+}
+
+/// Resolves whether quota protection applies to `provider_id` and which config
+/// governs its verdict: a per-provider `quotaGuard` override takes precedence
+/// over the legacy global `base_config` (`quota-guard.json` + defaults).
+pub fn effective_provider_config(
+    provider_id: &JsValue,
+    provider_quota_guard: Option<&serde_json::Value>,
+    base_config: &JsValue,
+) -> (bool, JsValue) {
+    if let Some(override_cfg) = normalize_provider_quota_guard(provider_quota_guard) {
+        let enabled = override_cfg["enabled"] == true;
+        let merged = normalize_config(&merge(base_config, &crate::js::from_serde(&override_cfg)));
+        return (enabled, merged);
+    }
+    (applies_to(provider_id, base_config), base_config.clone())
+}
+
 /// Runtime-local file/config cache and refresh throttle. Files are tiny and
 /// consulted once per five seconds; expensive scans never run on the host.
 #[derive(Default)]
@@ -449,5 +500,45 @@ mod tests {
         assert!(!guard.should_refresh("a", 119_999.0));
         assert!(guard.should_refresh("a", 120_000.0));
         assert!(!guard.should_refresh("b", f64::NAN));
+    }
+
+    #[test]
+    fn per_provider_quota_guard_overrides_global_scope_and_thresholds() {
+        let base = defaults();
+        let now = 1_800_000_000_000.0;
+        let entry = from_serde(&json!({
+            "fetchedAt": now - 1000.0,
+            "summary": {"windows": [{"window": "5h", "usedPercent": 88, "resetMs": now + 60_000.0}]}
+        }));
+
+        // Official account with explicit enabled=false disables protection.
+        let off = json!({"enabled": false, "fiveHourPercent": 98, "weeklyPercent": 98, "monthlyPercent": 98});
+        let (applies, cfg) =
+            effective_provider_config(&"claude-official".into(), Some(&off), &base);
+        assert!(!applies);
+        assert_eq!(
+            to_serde(&guard_verdict(&entry, &cfg, now))["blocked"],
+            false
+        );
+
+        // Non-official custom provider with explicit enabled=true and custom 85% threshold blocks at 88%.
+        let custom = json!({"enabled": true, "fiveHourPercent": 85, "weeklyPercent": 95, "monthlyPercent": 98});
+        let (applies, cfg) =
+            effective_provider_config(&"custom-relay".into(), Some(&custom), &base);
+        assert!(applies);
+        let verdict = to_serde(&guard_verdict(&entry, &cfg, now));
+        assert_eq!(verdict["blocked"], true);
+        assert_eq!(verdict["threshold"], 85);
+
+        // Missing override falls back to base_config (official only at 98%).
+        let (applies_custom, _) = effective_provider_config(&"custom-relay".into(), None, &base);
+        assert!(!applies_custom);
+        let (applies_official, cfg_official) =
+            effective_provider_config(&"claude-official".into(), None, &base);
+        assert!(applies_official);
+        assert_eq!(
+            to_serde(&guard_verdict(&entry, &cfg_official, now))["blocked"],
+            false
+        );
     }
 }

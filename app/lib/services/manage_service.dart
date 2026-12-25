@@ -326,6 +326,7 @@ class ManageService {
     List<String> models = const [],
     Map<String, dynamic>? aliasMap,
     bool? cliRelay,
+    Map<String, dynamic>? quotaGuard,
   }) async {
     final res = await _send(
       'POST',
@@ -339,6 +340,7 @@ class ManageService {
         'models': models,
         if (aliasMap != null) 'aliasMap': aliasMap,
         if (cliRelay != null) 'cliRelay': cliRelay,
+        if (quotaGuard != null) 'quotaGuard': quotaGuard,
       }),
       timeout: const Duration(seconds: 15),
     );
@@ -596,6 +598,7 @@ class ManageService {
     List<String>? models,
     Map<String, dynamic>? aliasMap,
     bool? cliRelay,
+    Map<String, dynamic>? quotaGuard,
   }) async {
     final body = <String, dynamic>{};
     if (name != null) body['name'] = name;
@@ -607,6 +610,7 @@ class ManageService {
     if (models != null) body['models'] = models;
     if (aliasMap != null) body['aliasMap'] = aliasMap;
     if (cliRelay != null) body['cliRelay'] = cliRelay;
+    if (quotaGuard != null) body['quotaGuard'] = quotaGuard;
     final res = await http
         .patch(
           Uri.parse(_url('/api/providers/$appType/$id')),

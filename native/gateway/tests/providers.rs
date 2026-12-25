@@ -721,3 +721,123 @@ async fn local_cli_sync_rejects_oauth_lines_unknown_ids_and_bad_json() {
         "{broken"
     );
 }
+
+#[tokio::test]
+async fn per_provider_quota_guard_persists_for_custom_and_official_providers() {
+    let gateway = Gateway::start(|_, _| {}).await;
+
+    // 1. Custom provider can be created with its own quotaGuard and updated/cleared later.
+    let created = gateway
+        .send_json(
+            Method::POST,
+            "/api/providers",
+            &json!({
+                "appType": "claude",
+                "name": "Guarded Relay",
+                "baseUrl": "https://relay.example.test",
+                "authToken": "sk-test-123",
+                "quotaGuard": {
+                    "enabled": true,
+                    "fiveHourPercent": 85,
+                    "weeklyPercent": 90,
+                    "monthlyPercent": 95
+                }
+            }),
+        )
+        .await;
+    assert_eq!(created.status(), 200);
+    let created_json: Value = created.json().await.unwrap();
+    let custom_id = created_json["provider"]["id"]
+        .as_str()
+        .or_else(|| created_json["id"].as_str())
+        .expect("created provider id")
+        .to_owned();
+
+    // 2. Official provider accepts per-provider quotaGuard (e.g. disabling or custom thresholds)
+    //    without touching OAuth-managed identity fields.
+    let official_patch = gateway
+        .send_json(
+            Method::PATCH,
+            "/api/providers/claude/claude-official",
+            &json!({
+                "quotaGuard": {
+                    "enabled": false,
+                    "fiveHourPercent": 80,
+                    "weeklyPercent": 85,
+                    "monthlyPercent": 90
+                }
+            }),
+        )
+        .await;
+    assert_eq!(official_patch.status(), 200);
+
+    // 3. Invalid threshold is rejected with 400.
+    let invalid = gateway
+        .send_json(
+            Method::PATCH,
+            "/api/providers/claude/claude-official",
+            &json!({
+                "quotaGuard": { "enabled": true, "fiveHourPercent": 150 }
+            }),
+        )
+        .await;
+    assert_eq!(invalid.status(), 400);
+
+    // 4. GET /api/providers surfaces per-provider quotaGuard on both entries.
+    let listed: Value = gateway
+        .send(Method::GET, "/api/providers")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let providers = listed["providers"].as_array().expect("providers array");
+    let custom = providers
+        .iter()
+        .find(|p| p["id"] == custom_id)
+        .expect("custom provider in catalog");
+    assert_eq!(
+        custom["quotaGuard"],
+        json!({
+            "enabled": true,
+            "fiveHourPercent": 85,
+            "weeklyPercent": 90,
+            "monthlyPercent": 95
+        })
+    );
+    let official = providers
+        .iter()
+        .find(|p| p["id"] == "claude-official")
+        .expect("claude-official in catalog");
+    assert_eq!(
+        official["quotaGuard"],
+        json!({
+            "enabled": false,
+            "fiveHourPercent": 80,
+            "weeklyPercent": 85,
+            "monthlyPercent": 90
+        })
+    );
+
+    // 5. Clearing with null removes the override on official provider.
+    let cleared = gateway
+        .send_json(
+            Method::PATCH,
+            "/api/providers/claude/claude-official",
+            &json!({ "quotaGuard": null }),
+        )
+        .await;
+    assert_eq!(cleared.status(), 200);
+    let after_clear: Value = gateway
+        .send(Method::GET, "/api/providers")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let official_after = after_clear["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "claude-official")
+        .unwrap();
+    assert!(official_after["quotaGuard"].is_null());
+}

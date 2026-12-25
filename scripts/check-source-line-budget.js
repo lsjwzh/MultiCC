@@ -882,8 +882,9 @@ const REVIEWED_EXEMPTIONS = Object.freeze({
     // +2 双语键（airProviderDefaultsSmartBadge / airProviderDefaultsSmartHint）：新任务默认线路改用智能选择只读提示，实测 11524/754327。
     // +16 双语键（线路设置重构：阶段标题、统一添加弹窗分层、卡片「更多」菜单），实测 11552/756160。
     // +11 双语键（全局智能可点击设置弹窗：airGlobalSmart*），实测 11574/757776。
-    maxLines: 11574,
-    maxBytes: 757776,
+    // +3 双语键（airProviderQuotaGuardSummary / Tag / OffTag）并回填源词典缺失的 2 个 airPlugins* 键，实测 11584/758546。
+    maxLines: 11584,
+    maxBytes: 758546,
     reason: 'generated bilingual dictionary (scripts/generate-i18n.js) — data, not hand-written source',
   }),
   // 第一方文件，不是 vendored/生成物：macOS Agent 原生桥（desktop-agent / cdp-bridge

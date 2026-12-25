@@ -1507,6 +1507,16 @@ class _ProviderCardState extends State<_ProviderCard> {
     final source = p['source'] as String? ?? 'local';
     final relayImport = _isRelayImportProvider(p);
     final cliRelay = p['cliRelay'] == true;
+    final quotaGuard = (p['quotaGuard'] as Map?)?.cast<String, dynamic>();
+    final quotaGuardBadge = quotaGuard == null
+        ? null
+        : (quotaGuard['enabled'] != false
+            ? t('airProviderQuotaGuardTag', {
+                'fiveHour': '${quotaGuard['fiveHourPercent'] ?? 98}',
+                'weekly': '${quotaGuard['weeklyPercent'] ?? 98}',
+                'monthly': '${quotaGuard['monthlyPercent'] ?? 98}',
+              })
+            : (official ? t('airProviderQuotaGuardOffTag') : null));
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
@@ -1539,6 +1549,24 @@ class _ProviderCardState extends State<_ProviderCard> {
                       color: AppColors.accent,
                       fontSize: 10.5,
                       fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              if (quotaGuardBadge != null)
+                Container(
+                  margin: const EdgeInsets.only(right: 6),
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: AppColors.panel2,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: AppColors.line),
+                  ),
+                  child: Text(
+                    quotaGuardBadge,
+                    style: const TextStyle(
+                      color: AppColors.muted,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w500,
                     ),
                   ),
                 ),
@@ -1658,12 +1686,19 @@ class _ProviderCardState extends State<_ProviderCard> {
                   icon: const Icon(Icons.copy_rounded, size: 16, color: AppColors.muted),
                   label: const Text('复制分享码', style: TextStyle(color: AppColors.muted, fontSize: 13)),
                 ),
-              if (!official)
-                TextButton.icon(
-                  onPressed: widget.onEdit,
-                  icon: const Icon(Icons.edit_outlined, size: 17, color: AppColors.blue),
-                  label: const Text('编辑', style: TextStyle(color: AppColors.blue, fontSize: 13)),
+              TextButton.icon(
+                key: ValueKey('provider-edit-${p['id']}'),
+                onPressed: widget.onEdit,
+                icon: Icon(
+                  official ? Icons.tune_rounded : Icons.edit_outlined,
+                  size: 17,
+                  color: AppColors.blue,
                 ),
+                label: Text(
+                  official ? '设置' : '编辑',
+                  style: const TextStyle(color: AppColors.blue, fontSize: 13),
+                ),
+              ),
               if (widget.loginToggle != null) widget.loginToggle!,
               if (!terminal)
                 IconButton(
@@ -1705,16 +1740,22 @@ class _ProviderEditorState extends State<_ProviderEditor> {
   // 模型映射（分级覆盖，仅 claude）：tier → 模型 id / 显示名 输入框。
   late final Map<String, TextEditingController> _aliasModel;
   late final Map<String, TextEditingController> _aliasName;
+  late final TextEditingController _qgFiveHour;
+  late final TextEditingController _qgWeekly;
+  late final TextEditingController _qgMonthly;
+  bool _quotaGuardEnabled = false;
   bool _obscureKey = true;
   bool _saving = false;
   bool _cliRelay = false;
   String? _err;
 
+  bool get _isOfficial => widget.provider?['isOfficial'] == true;
+
   // 「远程 CLI」开关只对能落成借道线路的输入开放：类型是 claude/codex 且当前
   // Base URL 已是借道端点。直接看输入而不是已保存的 provider，新建时填完地址
   // 就能勾，编辑时换成借道地址也会即时出现/消失。
   bool get _showCliRelay =>
-      widget.provider?['isOfficial'] != true &&
+      !_isOfficial &&
       (_appType == 'claude' || _appType == 'codex') &&
       isRelayBaseUrl(_baseUrl.text.trim());
 
@@ -1748,6 +1789,11 @@ class _ProviderEditorState extends State<_ProviderEditor> {
         t: TextEditingController(
             text: (aliasMap[t] as Map?)?['name'] as String? ?? ''),
     };
+    final qg = (p?['quotaGuard'] as Map?)?.cast<String, dynamic>();
+    _quotaGuardEnabled = qg != null ? qg['enabled'] != false : _isOfficial;
+    _qgFiveHour = TextEditingController(text: '${qg?['fiveHourPercent'] ?? 98}');
+    _qgWeekly = TextEditingController(text: '${qg?['weeklyPercent'] ?? 98}');
+    _qgMonthly = TextEditingController(text: '${qg?['monthlyPercent'] ?? 98}');
   }
 
   void _onBaseUrlChanged() {
@@ -1767,6 +1813,9 @@ class _ProviderEditorState extends State<_ProviderEditor> {
     for (final c in _aliasName.values) {
       c.dispose();
     }
+    _qgFiveHour.dispose();
+    _qgWeekly.dispose();
+    _qgMonthly.dispose();
     super.dispose();
   }
 
@@ -1787,7 +1836,57 @@ class _ProviderEditorState extends State<_ProviderEditor> {
     return values.where((e) => e.isNotEmpty && seen.add(e)).toList();
   }
 
+  Map<String, dynamic>? _quotaGuardPayload() {
+    num? parsePercent(TextEditingController ctrl, String label) {
+      final raw = ctrl.text.trim();
+      if (raw.isEmpty) return 98;
+      final n = num.tryParse(raw);
+      if (n == null || n < 1 || n > 100) {
+        setState(() => _err = '$label 必须是 1–100 的数字');
+        return null;
+      }
+      return n;
+    }
+
+    final fiveHour = parsePercent(_qgFiveHour, t('airQuotaGuardFiveHour'));
+    if (fiveHour == null) return null;
+    final weekly = parsePercent(_qgWeekly, t('airQuotaGuardWeekly'));
+    if (weekly == null) return null;
+    final monthly = parsePercent(_qgMonthly, t('airQuotaGuardMonthly'));
+    if (monthly == null) return null;
+    return {
+      'enabled': _quotaGuardEnabled,
+      'fiveHourPercent': fiveHour,
+      'weeklyPercent': weekly,
+      'monthlyPercent': monthly,
+    };
+  }
+
   Future<void> _save() async {
+    final quotaGuard = _quotaGuardPayload();
+    if (quotaGuard == null) return;
+    if (_isOfficial) {
+      setState(() {
+        _saving = true;
+        _err = null;
+      });
+      try {
+        await widget.manage.updateProvider(
+          widget.provider!['appType'] as String,
+          widget.provider!['id'] as String,
+          quotaGuard: quotaGuard,
+        );
+        if (mounted) Navigator.pop(context, true);
+      } catch (e) {
+        if (mounted) {
+          setState(() {
+            _err = '$e';
+            _saving = false;
+          });
+        }
+      }
+      return;
+    }
     final name = _name.text.trim();
     if (name.isEmpty) return setState(() => _err = '名称不能为空');
     setState(() {
@@ -1806,6 +1905,7 @@ class _ProviderEditorState extends State<_ProviderEditor> {
           models: _modelList(),
           aliasMap: _appType == 'claude' ? _aliasMapPayload() : null,
           cliRelay: _showCliRelay ? _cliRelay : null,
+          quotaGuard: quotaGuard,
         );
       } else {
         await widget.manage.createProvider(
@@ -1817,6 +1917,7 @@ class _ProviderEditorState extends State<_ProviderEditor> {
           models: _modelList(),
           aliasMap: _appType == 'claude' ? _aliasMapPayload() : null,
           cliRelay: _showCliRelay ? _cliRelay : null,
+          quotaGuard: quotaGuard,
         );
       }
       if (mounted) Navigator.pop(context, true);
@@ -1850,9 +1951,19 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                 decoration: BoxDecoration(color: AppColors.line, borderRadius: BorderRadius.circular(2)),
               ),
             ),
-            Text(_isEdit ? '编辑 Provider' : '新建 Provider',
+            Text(
+                _isOfficial
+                    ? t('airProviderEditTitle', {'name': widget.provider?['name']?.toString() ?? ''})
+                    : (_isEdit ? '编辑 Provider' : '新建 Provider'),
                 style: const TextStyle(color: AppColors.textBright, fontSize: 16, fontWeight: FontWeight.w700)),
             const SizedBox(height: 16),
+            if (_isOfficial) ...[
+              Text(
+                t('airProviderOfficialLockedHint'),
+                style: const TextStyle(color: AppColors.faint, fontSize: 12, height: 1.45),
+              ),
+              const SizedBox(height: 14),
+            ] else ...[
             if (!_isEdit) ...[
               const _FieldLabel('类型'),
               Row(children: [
@@ -1928,6 +2039,71 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                 const SizedBox(height: 8),
               ],
             ],
+            const SizedBox(height: 14),
+            ],
+            Container(
+              key: const ValueKey('provider-editor-quota-guard'),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: AppColors.panel2,
+                border: Border.all(color: AppColors.line),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SwitchListTile.adaptive(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(
+                      t('airProviderQuotaGuardSummary'),
+                      style: const TextStyle(color: AppColors.textBright, fontSize: 13.5, fontWeight: FontWeight.w600),
+                    ),
+                    subtitle: Text(
+                      t('airQuotaGuardDesc'),
+                      style: const TextStyle(color: AppColors.faint, fontSize: 11.5, height: 1.35),
+                    ),
+                    value: _quotaGuardEnabled,
+                    onChanged: (v) => setState(() => _quotaGuardEnabled = v),
+                  ),
+                  if (_quotaGuardEnabled) ...[
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              _FieldLabel(t('airQuotaGuardFiveHour')),
+                              _input(_qgFiveHour, hint: '98', mono: true),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              _FieldLabel(t('airQuotaGuardWeekly')),
+                              _input(_qgWeekly, hint: '98', mono: true),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              _FieldLabel(t('airQuotaGuardMonthly')),
+                              _input(_qgMonthly, hint: '98', mono: true),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
             if (_err != null) ...[
               const SizedBox(height: 10),
               Text(_err!, style: const TextStyle(color: AppColors.danger, fontSize: 12.5)),

@@ -127,9 +127,16 @@ fn read(app: &App, filter: Option<(&str, &str)>) -> Result<Value, &'static str> 
             .config(&js::from_serde(&env.into()), now as f64);
         let mut candidates = catalog.providers.clone();
         for p in &mut candidates {
-            let active = quota_guard::applies_to(&js::from_serde(&p["id"]), &config);
-            let verdict =
-                quota_guard::guard_verdict(&js::from_serde(&limits[key(p)]), &config, now as f64);
+            let (active, effective) = quota_guard::effective_provider_config(
+                &js::from_serde(&p["id"]),
+                p.get("quotaGuard"),
+                &config,
+            );
+            let verdict = quota_guard::guard_verdict(
+                &js::from_serde(&limits[key(p)]),
+                &effective,
+                now as f64,
+            );
             p["virtualGateAllowed"] = json!(
                 p["egressIpAllowlist"].as_array().is_none_or(Vec::is_empty)
                     && !(active && js::to_serde(&verdict)["blocked"] == true)

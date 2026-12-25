@@ -190,6 +190,7 @@ fn project(
         "isDefaultOfficial":p["isDefaultOfficial"]==true,"quotaKind":p["quotaKind"],
         "egressIpAllowlist":provider_writes::normalize_egress_ip_allowlist(p.get("egressIpAllowlist")),
         "egressBinding":binding["pluginId"].as_str().zip(binding["profileId"].as_str()).map(|(plugin,profile)|json!({"pluginId":plugin,"profileId":profile})),
+        "quotaGuard":crate::quota_guard::normalize_provider_quota_guard(p.get("quotaGuard")),
         "source":p["source"].as_str().filter(|s|!s.is_empty()).unwrap_or("local"),"baseUrl":base,"model":model,
         "modelOptions":options,"aliasOnly":claude && !base.is_empty() && model.is_empty(),"aliasMap":aliases,
         "tokenMask":masked(token),"hasToken":!token.is_empty(),"isOfficial":official,"officialAccountId":account,

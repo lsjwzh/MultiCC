@@ -84,9 +84,13 @@ fn virtual_member(app: &App, provider: &Value, now: i64) -> Result<Value, String
     let mut summaries = provider_catalog_snapshot::read(&app.data_root, &app.home_dir)?.providers;
     for row in &mut summaries {
         let key = format!("{kind}:{}", row["id"].as_str().unwrap_or_default());
-        let applies = quota_guard::applies_to(&js::from_serde(&row["id"]), &config);
+        let (applies, effective) = quota_guard::effective_provider_config(
+            &js::from_serde(&row["id"]),
+            row.get("quotaGuard"),
+            &config,
+        );
         let verdict =
-            quota_guard::guard_verdict(&js::from_serde(&limits[key]), &config, now as f64);
+            quota_guard::guard_verdict(&js::from_serde(&limits[key]), &effective, now as f64);
         row["virtualGateAllowed"] = json!(
             row["egressIpAllowlist"]
                 .as_array()

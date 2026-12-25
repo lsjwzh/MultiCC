@@ -540,6 +540,62 @@ pub fn parse_egress_binding(body: Option<&Map<String, Value>>) -> Result<Option<
     }
 }
 
+/// `parseQuotaGuard`: absent leaves stored setting alone (`None`), `null`
+/// clears the per-provider override, and an object validates `enabled` + the
+/// three 1–100 percentage thresholds.
+pub fn parse_quota_guard(body: Option<&Map<String, Value>>) -> Result<Option<Value>, String> {
+    let value = body.and_then(|object| object.get("quotaGuard"));
+    match value {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(Value::Null)),
+        Some(Value::Object(object)) => {
+            let enabled = match object.get("enabled") {
+                Some(Value::Bool(flag)) => *flag,
+                _ => return Err("quotaGuard.enabled must be a boolean".to_string()),
+            };
+            let mut out = Map::new();
+            out.insert("enabled".into(), Value::Bool(enabled));
+            for key in crate::quota_guard::PERCENT_KEYS {
+                let raw = object.get(key);
+                let number = match raw {
+                    None | Some(Value::Null) => 98.0,
+                    Some(Value::Number(n)) => n.as_f64().ok_or_else(|| {
+                        format!("quotaGuard.{key} must be a number between 1 and 100")
+                    })?,
+                    Some(Value::String(s)) => {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            98.0
+                        } else {
+                            trimmed.parse::<f64>().map_err(|_| {
+                                format!("quotaGuard.{key} must be a number between 1 and 100")
+                            })?
+                        }
+                    }
+                    Some(_) => {
+                        return Err(format!(
+                            "quotaGuard.{key} must be a number between 1 and 100"
+                        ))
+                    }
+                };
+                if !number.is_finite() || !(1.0..=100.0).contains(&number) {
+                    return Err(format!(
+                        "quotaGuard.{key} must be a number between 1 and 100"
+                    ));
+                }
+                let json_num = if number.fract() == 0.0 {
+                    serde_json::json!(number as u64)
+                } else {
+                    serde_json::json!(number)
+                };
+                out.insert(key.into(), json_num);
+            }
+            Ok(Some(Value::Object(out)))
+        }
+        Some(_) => Err("quotaGuard must be an object or null".to_string()),
+    }
+}
+
 /// Both parsers in their original order: the allowlist is evaluated first, so
 /// an invalid IP wins over a malformed binding.
 pub fn validate_egress(body: Option<&Map<String, Value>>) -> Result<(), String> {
@@ -601,6 +657,9 @@ pub fn create_payload(input: Option<&Map<String, Value>>) -> Result<Map<String, 
     if let Some(binding) = binding {
         out.insert("egressBinding".into(), binding);
     }
+    if let Some(guard) = parse_quota_guard(Some(input))? {
+        out.insert("quotaGuard".into(), guard);
+    }
     Ok(out)
 }
 
@@ -611,6 +670,7 @@ pub fn update_payload(input: Option<&Map<String, Value>>) -> Result<Map<String, 
     let input = input.unwrap_or(&empty);
     let allowlist = parse_egress_ip_allowlist(Some(input))?;
     let binding = parse_egress_binding(Some(input))?;
+    let guard = parse_quota_guard(Some(input))?;
     let mut out = Map::new();
     for key in ["name", "baseUrl", "authToken", "model", "models"] {
         if let Some(value) = input.get(key) {
@@ -636,6 +696,9 @@ pub fn update_payload(input: Option<&Map<String, Value>>) -> Result<Map<String, 
     }
     if let Some(binding) = binding {
         out.insert("egressBinding".into(), binding);
+    }
+    if let Some(guard) = guard {
+        out.insert("quotaGuard".into(), guard);
     }
     Ok(out)
 }

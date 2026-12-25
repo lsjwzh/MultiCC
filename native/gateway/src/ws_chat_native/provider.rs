@@ -2905,6 +2905,49 @@ fn collect_agy_provider_info(home: &Path, record_json: &Value) -> (String, Vec<S
     (provider_name, models, is_official)
 }
 
+fn load_base_quota_guard_config(root: &Path, now_ms: f64) -> V {
+    let env: serde_json::Map<String, Value> = std::env::vars()
+        .filter(|(k, _)| k.starts_with("MULTICC_QUOTA_GUARD"))
+        .map(|(k, v)| (k, v.into()))
+        .collect();
+    multicc_core::quota_guard::Guard::new(Some(root.join("quota-guard.json")))
+        .config(&js::from_serde(&Value::Object(env)), now_ms)
+}
+
+fn quota_guard_blocked_reason(
+    base_config: &V,
+    stored_list: &[Value],
+    lane: &str,
+    provider_id: &str,
+    limit_entry: Option<&Value>,
+    now_ms: f64,
+) -> Option<String> {
+    let entry = limit_entry?;
+    let override_val = stored_list
+        .iter()
+        .find(|p| p["id"].as_str() == Some(provider_id) && p["appType"].as_str() == Some(lane))
+        .and_then(|p| p.get("quotaGuard"));
+    let (applies, effective) = multicc_core::quota_guard::effective_provider_config(
+        &js::from_serde(&json!(provider_id)),
+        override_val,
+        base_config,
+    );
+    if !applies {
+        return None;
+    }
+    let verdict = js::to_serde(&multicc_core::quota_guard::guard_verdict(
+        &js::from_serde(entry),
+        &effective,
+        now_ms,
+    ));
+    (verdict["blocked"] == true).then(|| {
+        verdict["reason"]
+            .as_str()
+            .unwrap_or("quota_guard")
+            .to_string()
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_smart_candidates_for_pool(
     root: &Path,
@@ -2921,6 +2964,7 @@ fn build_smart_candidates_for_pool(
     Vec<multicc_core::smart_routing::SmartCandidateInput>,
 ) {
     let now = auth_runtime::now_ms();
+    let base_guard_config = load_base_quota_guard_config(root, now as f64);
     let limits_file = root.join("provider-limit-cache.db");
     let snap_json = provider_limit_store::Store::open_existing(&limits_file)
         .ok()
@@ -3048,6 +3092,14 @@ fn build_smart_candidates_for_pool(
         };
         let key = format!("{lane}:{id}");
         let entry = snap_json.get("entries").and_then(|m| m.get(&key)).cloned();
+        let guard_blocked_reason = quota_guard_blocked_reason(
+            &base_guard_config,
+            &list,
+            &lane,
+            id,
+            entry.as_ref(),
+            now as f64,
+        );
         let route_health_sig =
             multicc_core::route_health::evaluate_route(Some(root), &lane, id, None, now);
         let mut pool_models: Vec<String> = model.iter().cloned().collect();
@@ -3068,7 +3120,7 @@ fn build_smart_candidates_for_pool(
             is_official,
             cli_available: true,
             limit_entry: entry,
-            guard_blocked_reason: None,
+            guard_blocked_reason,
             in_flight_turns: 0,
             claude_workflow: row["claudeWorkflow"].as_bool(),
             route_health: Some(route_health_sig),
@@ -3286,6 +3338,8 @@ fn choose(
     attempted: &[String],
 ) -> Result<Option<Provider>, String> {
     let list = stored_catalog(root)?.unwrap_or_default();
+    let now_for_guard = auth_runtime::now_ms() as f64;
+    let base_guard_config = load_base_quota_guard_config(root, now_for_guard);
     let limits_file = root.join("provider-limit-cache.db");
     let entries = if limits_file
         .try_exists()
@@ -3353,15 +3407,30 @@ fn choose(
         });
         let key = format!("claude:{id}");
         let entry = entries.get("entries").and_then(|entries| entries.get(&key));
-        let facts = json!({"entry":entry.map(js::to_serde),"model":resolved_model,"now":auth_runtime::now_ms()});
+        let entry_serde = entry.map(js::to_serde);
+        let facts =
+            json!({"entry":entry_serde,"model":resolved_model,"now":auth_runtime::now_ms()});
         let limit: Value =
             serde_json::from_str(&auto_provider_policy::limit_state(&facts.to_string())?)
                 .map_err(|_| "provider_limit_unavailable")?;
+        let guard_reason = quota_guard_blocked_reason(
+            &base_guard_config,
+            &list,
+            "claude",
+            id,
+            entry_serde.as_ref(),
+            now_for_guard,
+        );
         let mut candidate = row.clone();
         candidate["index"] = json!(index);
         candidate["model"] = json!(resolved_model);
-        candidate["limitState"] = limit["state"].clone();
-        candidate["limitReason"] = limit["reason"].clone();
+        if let Some(reason) = guard_reason {
+            candidate["limitState"] = json!("exhausted");
+            candidate["limitReason"] = json!(reason);
+        } else {
+            candidate["limitState"] = limit["state"].clone();
+            candidate["limitReason"] = limit["reason"].clone();
+        }
         candidate["usedPercent"] = limit["usedPercent"].clone();
         providers.push(provider_opt);
         provider_names_list.push(display_name);

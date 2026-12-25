@@ -1273,6 +1273,9 @@ button.admin-stat:hover { transform: translateY(-1px); }
 .air-provider-defaults { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
 .air-provider-defaults-badge { display: inline-flex; align-items: center; gap: 5px; padding: 5px 10px; border: 1px solid #bcd8f5; border-radius: 999px; background: #edf6ff; color: #176dc1; font-size: 11px; font-weight: 650; white-space: nowrap; }
 .air-provider-defaults-hint { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.55; }
+.air-provider-qg-toggle { display: flex !important; flex-direction: row !important; align-items: center; gap: 8px; margin: 8px 0; cursor: pointer; }
+.air-provider-qg-toggle input[type="checkbox"] { width: auto; margin: 0; }
+.air-provider-qg-fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .air-provider-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .air-provider-tabs { min-width: 0; display: flex; gap: 6px; overflow: auto; padding: 1px; }
 .air-provider-tab { flex: 0 0 auto; min-height: 32px; padding: 5px 10px; color: #617991; border-color: #d8e4ef; background: rgba(255, 255, 255, .72); font-size: 9px; }

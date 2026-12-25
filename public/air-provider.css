@@ -2,7 +2,7 @@
    按普通用户的认知递进分成三段：
    1. 默认路由条（当前默认走哪条线路）
    2. 我的线路（筛选 + 清晰可读的线路卡片）
-   3. 保护与用量（额度保护策略 + 只读 Token 用量）
+   3. 用量统计（只读 Token 用量；额度保护已收进每条线路的独立设置）
    所有新建、账号登录、分享码导入、cc-switch 同步、虚拟组合、ZCode/Kimi
    独立连接统一收进右上角「＋ 添加线路」弹窗。 */
 
@@ -779,131 +779,29 @@
   background: #fff7f6;
 }
 
-/* ── Stage 3：保护与用量分隔区 ─────────────────────────────────────────── */
-.air-provider-section-divider {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding-top: 6px;
-}
-
-.air-provider-section-divider::after {
-  content: "";
-  flex: 1;
-  height: 1px;
-  background: linear-gradient(90deg, #dbe6f2 0%, rgba(219, 230, 242, .25) 100%);
-}
-
-.air-provider-section-divider span {
-  color: #6b839b;
-  font-size: 11.5px;
-  font-weight: 680;
-  letter-spacing: 1px;
-  text-transform: uppercase;
-}
-
-/* ── 官方账号额度保护卡片 ──────────────────────────────────────────────── */
-#air-quota-guard-card {
-  display: grid;
-  gap: 16px;
-  padding: 20px 24px;
-}
-
-#air-quota-guard-card .admin-panel-head {
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 0;
-  flex-wrap: wrap;
-}
-
-#air-quota-guard-card .admin-panel-head h3 {
-  margin: 3px 0 4px;
-  color: #19314a;
-  font-size: 16px;
-  font-weight: 680;
-}
-
-.air-quota-guard-desc {
-  margin: 0;
-  max-width: 720px;
-  color: #6b8299;
-  font-size: 12.5px;
-  line-height: 1.55;
-}
-
-.air-quota-guard-toggle {
-  flex: 0 0 auto;
+/* ── 单线路编辑弹窗内的额度保护设置 ──────────────────────────────────────── */
+#air-provider-quota-guard .air-provider-qg-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 9px;
-  padding: 6px 12px;
-  border: 1px solid #dbe6f2;
-  border-radius: 999px;
-  background: #f7fbff;
+  gap: 8px;
+  margin: 8px 0 10px;
   color: #26435e;
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
-  user-select: none;
 }
 
-.air-quota-guard-toggle input {
+#air-provider-quota-guard .air-provider-qg-toggle input[type="checkbox"] {
   width: 16px;
   height: 16px;
   margin: 0;
   accent-color: #1678e8;
 }
 
-.air-quota-guard-body {
+#air-provider-quota-guard .air-provider-qg-fields {
   display: grid;
-  gap: 12px;
-}
-
-.air-quota-guard-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(150px, 1.25fr) auto;
-  align-items: end;
-  gap: 12px;
-}
-
-.air-quota-guard-grid label {
-  min-width: 0;
-  display: grid;
-  gap: 6px;
-  color: #516a83;
-  font-size: 12px;
-  font-weight: 550;
-}
-
-.air-quota-guard-grid input,
-.air-quota-guard-grid select {
-  margin: 0;
-  min-height: 39px;
-  padding: 7px 11px;
-  border: 1px solid #d2e0ee;
-  border-radius: 11px;
-  background: #fff;
-  color: #1f3954;
-  font-size: 13px;
-}
-
-.air-quota-guard-save-btn {
-  min-height: 39px;
-  padding: 0 20px;
-  font-size: 13px;
-  border-radius: 11px;
-}
-
-.air-quota-guard-foot {
-  display: flex;
-  align-items: center;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
-  min-height: 18px;
-}
-
-.air-quota-guard-foot:empty {
-  display: none;
 }
 
 /* ── 统一「添加线路」弹窗（Hub + API Key + ZCode/Kimi） ─────────────────── */
@@ -1432,13 +1330,6 @@
   .air-provider-page .air-provider-defaults {
     grid-template-columns: 1fr;
   }
-  .air-quota-guard-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .air-quota-guard-save-btn {
-    grid-column: 1 / -1;
-    justify-self: start;
-  }
 }
 
 @media (max-width: 760px) {
@@ -1446,7 +1337,6 @@
     gap: 20px;
   }
   .air-provider-hero,
-  #air-quota-guard-card,
   .air-agy-panel {
     padding: 16px;
   }
@@ -1457,7 +1347,7 @@
   .air-provider-page .air-provider-card {
     padding: 16px;
   }
-  .air-quota-guard-grid {
+  #air-provider-quota-guard .air-provider-qg-fields {
     grid-template-columns: 1fr;
   }
   #air-provider-dialog #air-provider-form,

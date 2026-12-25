@@ -254,6 +254,11 @@ pub fn assemble_create_record(
     if !allowlist.is_empty() {
         record.insert("egressIpAllowlist".to_string(), json!(allowlist));
     }
+    if let Some(guard) =
+        crate::quota_guard::normalize_provider_quota_guard(field(input, "quotaGuard"))
+    {
+        record.insert("quotaGuard".to_string(), guard);
+    }
     Ok(Some(Value::Object(record)))
 }
 
@@ -483,6 +488,15 @@ pub fn update_provider(
             record.insert("egressIpAllowlist".to_string(), json!(allowlist));
         }
     }
+    if present(input, "quotaGuard").is_some() {
+        if let Some(guard) =
+            crate::quota_guard::normalize_provider_quota_guard(field(input, "quotaGuard"))
+        {
+            record.insert("quotaGuard".to_string(), guard);
+        } else {
+            record.shift_remove("quotaGuard");
+        }
+    }
     list[index] = Value::Object(record);
     Ok(Commit::Save {
         records: Value::Array(list),
@@ -525,13 +539,17 @@ fn update_official_override(
     };
     let allowlist = normalize_egress_ip_allowlist(field(input, "egressIpAllowlist"));
     let binding = normalize_egress_binding(present(input, "egressBinding"))?;
+    let quota_guard =
+        crate::quota_guard::normalize_provider_quota_guard(field(input, "quotaGuard"));
 
     let mut list = records_of(records);
     let mut index = list
         .iter()
         .position(|record| record_matches(record, app_type, &target_id));
     if index.is_none()
-        && (!allowlist.is_empty() || matches!(&binding, Some(value) if truthy(value)))
+        && (!allowlist.is_empty()
+            || matches!(&binding, Some(value) if truthy(value))
+            || quota_guard.is_some())
     {
         list.push(json!({
             "id": target_id,
@@ -560,12 +578,20 @@ fn update_official_override(
             }
             _ => {}
         }
+        if present(input, "quotaGuard").is_some() {
+            if let Some(guard) = quota_guard {
+                record.insert("quotaGuard".to_string(), guard);
+            } else {
+                record.shift_remove("quotaGuard");
+            }
+        }
         // Drop the record only when it is a pure override stub; a record that
         // carries anything else (e.g. a legacy import with a name) keeps its
         // identity and just loses the settings.
         let is_stub = record.get("source").and_then(Value::as_str) == Some("builtin-override")
             && !record.get("egressIpAllowlist").is_some_and(truthy)
-            && !record.get("egressBinding").is_some_and(truthy);
+            && !record.get("egressBinding").is_some_and(truthy)
+            && !record.get("quotaGuard").is_some_and(truthy);
         if is_stub {
             list.remove(index);
         } else {

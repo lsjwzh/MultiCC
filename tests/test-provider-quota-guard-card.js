@@ -1,11 +1,10 @@
 'use strict';
 
-// Client-side guard for the 官方账号额度保护 card on the Provider page.
+// Client-side guard for per-provider quota protection in the Provider editor.
 //
-// The card is the only place a user changes the guard thresholds, and it is
-// deliberately on the Provider page (below the provider cards, above 更多连接方式):
-// it protects those lines, not some global preference. These assertions keep the
-// placement, the endpoint and the translation keys from drifting.
+// Quota guard is configured individually per provider (both official accounts
+// and custom providers) inside the provider settings dialog rather than as a
+// single global card on the Provider page.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -15,18 +14,12 @@ const vm = require('node:vm');
 
 const ROOT = path.join(__dirname, '..');
 const SOURCE = fs.readFileSync(path.join(ROOT, 'public', 'air-provider.js'), 'utf8');
+const CATALOG_SOURCE = fs.readFileSync(path.join(ROOT, 'public', 'provider-catalog.js'), 'utf8');
 
-test('the card saves through the settings endpoint and never to a second one', () => {
-  assert.match(SOURCE, /context\.api\('\/api\/settings\/quota-guard'\)/);
-  assert.match(SOURCE, /context\.api\('\/api\/settings\/quota-guard', \{[\s\S]*?\}, 'PUT'\)/);
-  assert.equal(SOURCE.match(/\/api\/settings\/quota-guard/g).length, 2);
-});
-
-test('the card sits below the provider routes stage in the lower policy section', () => {
-  const append = SOURCE.indexOf('page.append(hero, stage, divider, quotaGuardCard())');
-  assert.ok(append > 0, 'the card is part of the 3-stage shell below the routes stage');
-  const card = SOURCE.indexOf("panel.id = 'air-quota-guard-card'");
-  assert.ok(card > 0 && card < append);
+test('global quota-guard card and settings endpoint calls are removed from the Provider page', () => {
+  assert.doesNotMatch(SOURCE, /air-quota-guard-card/);
+  assert.doesNotMatch(SOURCE, /\/api\/settings\/quota-guard/);
+  assert.doesNotMatch(SOURCE, /quotaGuardCard\(/);
 });
 
 test('unified add-provider hub consolidates accounts, API keys, import, virtual, and ZCode/Kimi', () => {
@@ -60,30 +53,39 @@ test('Global Smart badge opens an editor backed by /api/run-config/presets witho
   }
 });
 
-test('threshold inputs cannot express a value the API would refuse', () => {
-  assert.match(SOURCE, /input\.min = '1'; input\.max = '100'/);
-  for (const id of ['five-hour', 'weekly', 'monthly']) {
-    assert.match(SOURCE, new RegExp(`quotaGuardField\\('air-quota-guard-${id}'`));
+test('per-provider quota guard controls live inside the provider editor dialog', () => {
+  assert.match(SOURCE, /<details id="air-provider-quota-guard">/);
+  assert.match(SOURCE, /name="quotaGuardEnabled"/);
+  for (const field of ['quotaGuardFiveHour', 'quotaGuardWeekly', 'quotaGuardMonthly']) {
+    assert.match(SOURCE, new RegExp(`name="${field}" min="1" max="100"`));
   }
+  assert.match(SOURCE, /body = \{ egressIpAllowlist, quotaGuard \};/);
+  assert.match(SOURCE, /egressIpAllowlist,\s*\n\s*quotaGuard,/);
 });
 
-test('an env override is surfaced instead of being silently outvoted', () => {
-  assert.match(SOURCE, /envOverrides/);
-  assert.match(SOURCE, /airQuotaGuardEnvNote/);
+test('provider cards surface per-provider quota guard tags and catalog preserves quotaGuard', () => {
+  assert.match(SOURCE, /airProviderQuotaGuardTag/);
+  assert.match(SOURCE, /airProviderQuotaGuardOffTag/);
+  assert.match(CATALOG_SOURCE, /quotaGuard: normalizeQuotaGuard\(value\.quotaGuard\)/);
 });
 
-test('every key the card asks for exists in both catalogs', () => {
+test('every quota guard i18n key used by air-provider.js exists in both catalogs', () => {
   const zh = JSON.parse(fs.readFileSync(path.join(ROOT, 'app', 'assets', 'i18n', 'zh.json'), 'utf8'));
   const en = JSON.parse(fs.readFileSync(path.join(ROOT, 'app', 'assets', 'i18n', 'en.json'), 'utf8'));
-  const keys = [...new Set(SOURCE.match(/airQuotaGuard[A-Za-z]+/g))];
-  assert.ok(keys.length >= 15, `expected the card's full key set, saw ${keys.join(', ')}`);
+  const keys = [
+    ...new Set([
+      ...(SOURCE.match(/airQuotaGuard[A-Za-z]+/g) || []),
+      ...(SOURCE.match(/airProviderQuotaGuard[A-Za-z]+/g) || []),
+    ]),
+  ];
+  assert.ok(keys.length >= 8, `expected per-provider quota guard keys, saw ${keys.join(', ')}`);
   for (const key of keys) {
     assert.ok(zh[key], `zh.json is missing ${key}`);
     assert.ok(en[key], `en.json is missing ${key}`);
   }
 });
 
-test('the module still evaluates cleanly with the card in it', () => {
+test('the module still evaluates cleanly', () => {
   const context = vm.createContext({
     t: key => key,
     window: {
