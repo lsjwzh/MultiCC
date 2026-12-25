@@ -242,7 +242,7 @@
             ? `✓ 已从 ${data.baseBranch || 'base'} 同步 ${data.commits} 个提交${data.committed ? '（已自动提交未保存改动）' : ''}`
             : (data.message || '已是最新'));
           await refreshMergeStatus();
-        } else if (res.status === 409) {
+        } else if (res.status === 409 || data.blocked === true) {
           const detail = Array.isArray(data.conflicts) && data.conflicts.length > 0
             ? data.conflicts.join(', ')
             : api.errorText(failure);

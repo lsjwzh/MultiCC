@@ -107,6 +107,7 @@ class WorktreeSyncCoordinator {
       final statusCode = res['statusCode'];
       final is409 =
           statusCode == 409 ||
+          res['blocked'] == true ||
           (statusCode == null &&
               (res['conflicts'] as List?)?.isNotEmpty == true);
       if (is409) {

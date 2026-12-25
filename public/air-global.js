@@ -16,6 +16,7 @@
 
   let context = null;
   let hostNode = null;
+  let ui = null;
   let powerState = null;
   let powerBusy = false;
   let pendingPowerAction = null;
@@ -24,6 +25,14 @@
 
   const permissions = () => root.MultiCCAirAgentPermissions;
   const checkAgentPermissions = autoOpen => permissions()?.show(context.api, autoOpen);
+
+  function findInHost(host, id) {
+    if (host && typeof host.querySelector === 'function') {
+      const found = host.querySelector(`#${id}`);
+      if (found) return found;
+    }
+    return el(id);
+  }
 
   function buildControls() {
     const localSetup = make('aside', null, 'air-global-local-setup');
@@ -99,41 +108,53 @@
     agentInstallFoot.append(agentReplace);
     agentInstall.append(agentInstallText, agentInstallFoot);
 
-    return { localSetup, unlockPanel, agentInstall };
+    return {
+      localSetup,
+      localAddress,
+      unlockPanel,
+      unlockBlock,
+      pwInput,
+      saveBtn,
+      cancel,
+      unlockStatus,
+      authorizeBtn,
+      change,
+      forget,
+      agentInstall,
+      agentInstallText,
+      agentReplace,
+    };
   }
 
   function ensureMounted(targetHost) {
     const host = targetHost || hostNode || el('settings-power-controls');
     if (!host) return false;
     hostNode = host;
-    const existingLocal = el('air-global-local-setup');
-    const existingUnlock = el('air-global-unlock-panel');
-    const existingAgent = el('air-global-agent-install');
-    const nodes = (existingLocal && existingUnlock && existingAgent)
-      ? { localSetup: existingLocal, unlockPanel: existingUnlock, agentInstall: existingAgent }
-      : buildControls();
+    // Keep a single owned control tree: AirMore.mount moves #settings-power-controls
+    // into a detached settings section before attaching it to the document, so
+    // document.getElementById cannot reliably detect already-inserted controls.
+    if (!ui) ui = buildControls();
 
-    if (typeof host.prepend === 'function' && nodes.localSetup.parentElement !== host) {
-      host.prepend(nodes.localSetup);
-    } else if (!nodes.localSetup.parentElement) {
-      host.append(nodes.localSetup);
+    if (ui.localSetup.parentElement !== host) {
+      if (typeof host.prepend === 'function') host.prepend(ui.localSetup);
+      else host.append(ui.localSetup);
     }
 
-    const unlockButton = el('air-auto-unlock');
+    const unlockButton = findInHost(host, 'air-auto-unlock');
     const unlockAnchor = unlockButton?.parentElement?.classList?.contains?.('power-setting-wrap')
       ? unlockButton.parentElement
       : unlockButton;
     if (unlockAnchor && typeof unlockAnchor.after === 'function') {
-      if (unlockAnchor.nextElementSibling !== nodes.unlockPanel) unlockAnchor.after(nodes.unlockPanel);
-    } else if (!nodes.unlockPanel.parentElement) {
-      host.append(nodes.unlockPanel);
+      if (unlockAnchor.nextElementSibling !== ui.unlockPanel) unlockAnchor.after(ui.unlockPanel);
+    } else if (ui.unlockPanel.parentElement !== host) {
+      host.append(ui.unlockPanel);
     }
 
-    const remoteButton = el('air-remote-control-settings');
+    const remoteButton = findInHost(host, 'air-remote-control-settings');
     if (remoteButton && typeof remoteButton.after === 'function') {
-      if (remoteButton.nextElementSibling !== nodes.agentInstall) remoteButton.after(nodes.agentInstall);
-    } else if (!nodes.agentInstall.parentElement) {
-      host.append(nodes.agentInstall);
+      if (remoteButton.nextElementSibling !== ui.agentInstall) remoteButton.after(ui.agentInstall);
+    } else if (ui.agentInstall.parentElement !== host) {
+      host.append(ui.agentInstall);
     }
 
     mounted = true;
@@ -142,9 +163,9 @@
 
   function setPowerBusy(busy) {
     powerBusy = busy;
-    for (const id of ['unlock-save', 'unlock-authorize', 'unlock-change', 'unlock-forget', 'unlock-cancel']) {
-      const node = el('air-global-' + id);
-      if (node) node.disabled = busy;
+    if (!ui) return;
+    for (const node of [ui.saveBtn, ui.authorizeBtn, ui.change, ui.forget, ui.cancel]) {
+      node.disabled = busy;
     }
     if (!busy && powerState) paintUnlock(powerState.unlockPassword);
   }
@@ -176,12 +197,11 @@
 
   async function loadAgentInstall() {
     if (!context || !ensureMounted()) return;
-    const box = el('air-global-agent-install');
-    if (!box) return;
+    const targetUi = ui;
     let data;
     try { data = await context.api('/api/system/agent-install'); }
-    catch (_) { box.hidden = true; return; }
-    if (box !== el('air-global-agent-install')) return;
+    catch (_) { targetUi.agentInstall.hidden = true; return; }
+    if (ui !== targetUi) return;
     const lines = [];
     const replaced = data.replaced || data.last?.replaced;
     if (replaced) lines.push(t('airGlobalAgentReplaced', { app: replaced.app }));
@@ -194,21 +214,21 @@
     for (const other of data.others || []) {
       if (other.legacyRules && !other.autoInstallDisabled) lines.push(t('airGlobalAgentLegacyDesktop', { version: other.version || '', app: other.app }));
     }
-    el('air-global-agent-install-text').replaceChildren(...lines.map(line => make('p', line, 'air-global-desc')));
-    el('air-global-agent-replace').hidden = !(plan.reason === 'other-owner' && data.local === true);
-    box.hidden = !lines.length || data.applicable === false;
+    targetUi.agentInstallText.replaceChildren(...lines.map(line => make('p', line, 'air-global-desc')));
+    targetUi.agentReplace.hidden = !(plan.reason === 'other-owner' && data.local === true);
+    targetUi.agentInstall.hidden = !lines.length || data.applicable === false;
   }
 
   async function replaceAgent() {
-    const button = el('air-global-agent-replace');
-    if (!button || button.disabled || !context) return;
+    if (!ui || ui.agentReplace.disabled || !context) return;
+    const button = ui.agentReplace;
     button.disabled = true;
     try {
       const data = await context.api('/api/system/agent-install/replace', {}, 'POST');
       if (!data.ok) throw new Error(data.error || data.reason || 'replace failed');
       await loadAgentInstall();
     } catch (error) {
-      el('air-global-agent-install-text').append(make('p', t('airGlobalAgentReplaceFailed', { message: error.message }), 'air-global-desc'));
+      ui.agentInstallText.append(make('p', t('airGlobalAgentReplaceFailed', { message: error.message }), 'air-global-desc'));
     } finally { button.disabled = false; }
   }
 
@@ -225,26 +245,21 @@
   };
 
   function paintAuthorization(authorization) {
+    if (!ui) return;
     const state = authorization?.state || 'unavailable';
     const restartFixesIt = !!RESTART_FIXES[authorization?.detail];
-    const status = el('air-global-unlock-status');
-    if (!status) return;
-    status.textContent = authorization?.message || t(RESTART_FIXES[authorization?.detail]
+    ui.unlockStatus.textContent = authorization?.message || t(RESTART_FIXES[authorization?.detail]
       || AUTHORIZATION_TEXT[state] || AUTHORIZATION_TEXT.unavailable);
-    status.className = 'air-global-status' + (state === 'authorized' ? ' ok' : ' err');
-    const authBtn = el('air-global-unlock-authorize');
-    if (authBtn) {
-      authBtn.hidden = state === 'authorized' || restartFixesIt
-        || powerState?.unlockPassword?.canEdit === false;
-    }
+    ui.unlockStatus.className = 'air-global-status' + (state === 'authorized' ? ' ok' : ' err');
+    ui.authorizeBtn.hidden = state === 'authorized' || restartFixesIt
+      || powerState?.unlockPassword?.canEdit === false;
   }
 
   function paintLocalSetup(visible) {
-    const box = el('air-global-local-setup');
-    const address = el('air-global-local-address');
-    if (!box || !address) return;
-    box.hidden = !visible;
-    if (!visible || address.textContent) return;
+    if (!ui) return;
+    ui.localSetup.hidden = !visible;
+    if (!visible || ui.localAddress.textContent) return;
+    const address = ui.localAddress;
     address.textContent = t('airGlobalUnlockLocalDefault');
     void context.api('/api/server-info').then(info => {
       const port = info?.port;
@@ -255,62 +270,59 @@
   }
 
   function paintUnlock(value) {
-    const panel = el('air-global-unlock-panel');
-    if (!panel) return;
+    if (!ui) return;
     const available = !!(powerState?.available && value?.available && !value.error);
     const showPanel = !!(powerState?.available && (value?.available || value?.error));
-    panel.hidden = !showPanel;
+    ui.unlockPanel.hidden = !showPanel;
     const required = !!powerState?.enabled;
     const local = value?.canEdit === true;
-    const block = el('air-global-unlock-block');
     paintLocalSetup(!!powerState?.available && value?.available === true && value.canEdit === false);
-    const status = el('air-global-unlock-status');
     if (!pendingPowerAction || !local) {
       let message = 'airGlobalUnlockOff';
       if (value?.error) message = 'airGlobalUnlockUnreadable';
       else if (available && !value.set) message = 'airGlobalUnlockNotStored';
       else if (required) message = 'airGlobalUnlockIncluded';
       else if (value?.enabled) message = 'airGlobalUnlockSaved';
-      status.className = 'air-global-status' + (value?.error ? ' err' : value?.enabled ? ' ok' : '');
-      status.textContent = t(message);
-      block.hidden = true;
+      ui.unlockStatus.className = 'air-global-status' + (value?.error ? ' err' : value?.enabled ? ' ok' : '');
+      ui.unlockStatus.textContent = t(message);
+      ui.unlockBlock.hidden = true;
     }
     if (value?.authorization) paintAuthorization(value.authorization);
-    const change = el('air-global-unlock-change');
-    change.textContent = t(value?.set ? 'airGlobalUnlockChange' : 'airGlobalUnlockSet');
-    change.hidden = !local || !available || !block.hidden;
-    el('air-global-unlock-forget').hidden = !local || !value?.set || required || !!value?.enabled;
+    ui.change.textContent = t(value?.set ? 'airGlobalUnlockChange' : 'airGlobalUnlockSet');
+    ui.change.hidden = !local || !available || !ui.unlockBlock.hidden;
+    ui.forget.hidden = !local || !value?.set || required || !!value?.enabled;
   }
 
   function requestPassword(action) {
+    if (!ui) return;
     if (powerState?.unlockPassword?.canEdit !== true) {
-      el('air-global-local-setup')?.focus();
+      ui.localSetup.focus();
       return;
     }
     pendingPowerAction = action;
-    el('air-global-unlock-block').hidden = false;
-    el('air-global-unlock-change').hidden = true;
-    el('air-global-unlock-authorize').hidden = !powerState?.unlockPassword?.set;
-    el('air-global-unlock-status').textContent = t('airGlobalUnlockNeedPassword');
-    el('air-global-unlock-password').focus();
+    ui.unlockBlock.hidden = false;
+    ui.change.hidden = true;
+    ui.authorizeBtn.hidden = !powerState?.unlockPassword?.set;
+    ui.unlockStatus.textContent = t('airGlobalUnlockNeedPassword');
+    ui.pwInput.focus();
   }
 
   function cancelPassword() {
-    if (powerBusy) return;
+    if (powerBusy || !ui) return;
     pendingPowerAction = null;
-    el('air-global-unlock-password').value = '';
-    el('air-global-unlock-authorize').hidden = true;
+    ui.pwInput.value = '';
+    ui.authorizeBtn.hidden = true;
     paintPower(powerState, false);
   }
 
   async function applyPower(action, enabled) {
-    if (powerBusy || !context) return;
+    if (powerBusy || !context || !ui) return;
     if (enabled && !powerState?.unlockPassword?.set) {
       requestPassword(action);
       return;
     }
     setPowerBusy(true);
-    el('air-global-unlock-status').textContent = t('airGlobalPowerWaiting');
+    ui.unlockStatus.textContent = t('airGlobalPowerWaiting');
     let failure = null;
     try {
       const path = action === 'lid' ? '/api/settings/power' : '/api/settings/power/auto-unlock';
@@ -327,10 +339,10 @@
     } finally { setPowerBusy(false); }
     if (failure) {
       const msg = t('airGlobalPowerFailed', { message: failure.message });
-      el('air-global-unlock-status').textContent = msg;
-      el('air-global-unlock-status').className = 'air-global-status err';
+      ui.unlockStatus.textContent = msg;
+      ui.unlockStatus.className = 'air-global-status err';
       context.notice?.(msg);
-      el('air-global-unlock-authorize').hidden = !pendingPowerAction || powerState?.unlockPassword?.canEdit === false;
+      ui.authorizeBtn.hidden = !pendingPowerAction || powerState?.unlockPassword?.canEdit === false;
       if (failure.code === 'unlock_permissions_required') await checkAgentPermissions(true);
     } else if (action === 'lid' && enabled && powerState?.enabled) {
       await checkAgentPermissions(true);
@@ -338,6 +350,7 @@
   }
 
   async function finishPasswordSetup(data) {
+    if (!ui) return;
     if (data?.authorization?.state !== 'authorized') {
       paintAuthorization(data?.authorization);
       if (data?.authorization?.state === 'permissions-required') await checkAgentPermissions(true);
@@ -345,49 +358,49 @@
     }
     const action = pendingPowerAction;
     pendingPowerAction = null;
-    el('air-global-unlock-block').hidden = true;
+    ui.unlockBlock.hidden = true;
     if (action && action !== 'change') await applyPower(action, true);
     else { await loadPower(); paintAuthorization(data.authorization); }
   }
 
   async function saveUnlockPassword() {
-    if (powerBusy || !context) return;
-    const input = el('air-global-unlock-password');
+    if (powerBusy || !context || !ui) return;
+    const input = ui.pwInput;
     if (!input.value) { input.focus(); return; }
     const password = input.value;
     input.value = ''; // Never retain the password in the DOM after submitting.
     setPowerBusy(true);
-    el('air-global-unlock-status').textContent = t('airGlobalPowerWaiting');
+    ui.unlockStatus.textContent = t('airGlobalPowerWaiting');
     let data;
     try {
       data = await context.api('/api/settings/power/unlock-password', { password }, 'POST');
       if (powerState?.unlockPassword) powerState.unlockPassword.set = !!data.set;
     } catch (error) {
-      el('air-global-unlock-status').textContent = t('airGlobalUnlockFailed', { message: error.message });
-      el('air-global-unlock-status').className = 'air-global-status err';
+      ui.unlockStatus.textContent = t('airGlobalUnlockFailed', { message: error.message });
+      ui.unlockStatus.className = 'air-global-status err';
     } finally { setPowerBusy(false); }
     if (data) await finishPasswordSetup(data);
   }
 
   async function authorizeUnlockPassword() {
-    if (powerBusy || !context) return;
+    if (powerBusy || !context || !ui) return;
     setPowerBusy(true);
     let data;
     try { data = await context.api('/api/settings/power/unlock-password/authorize', {}); }
-    catch (error) { el('air-global-unlock-status').textContent = t('airGlobalUnlockFailed', { message: error.message }); }
+    catch (error) { ui.unlockStatus.textContent = t('airGlobalUnlockFailed', { message: error.message }); }
     finally { setPowerBusy(false); }
     if (data) await finishPasswordSetup(data);
   }
 
   async function forgetPassword() {
-    if (powerBusy || !context) return;
+    if (powerBusy || !context || !ui) return;
     setPowerBusy(true);
     let error;
     try { await context.api('/api/settings/power/unlock-password', undefined, 'DELETE'); }
     catch (failure) { error = failure; }
     finally { setPowerBusy(false); }
     await loadPower();
-    if (error) el('air-global-unlock-status').textContent = t('airGlobalUnlockFailed', { message: error.message });
+    if (error) ui.unlockStatus.textContent = t('airGlobalUnlockFailed', { message: error.message });
   }
 
   function beginPowerSetup(action) {
