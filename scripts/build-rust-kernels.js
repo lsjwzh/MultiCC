@@ -71,7 +71,8 @@ function restartBinaryName(platform) {
 
 // --version 打印一行 `multicc-cdpd <协议版本> <crate 版本>`。调用方只和同协议的网关
 // 说话，编出一个对不上的二进制等于没编。这里必须与 native/cdpd/src/lib.rs 的 PROTOCOL_VERSION 一致。
-const CDPD_PROTOCOL = 2;
+// 3：Chrome 授权框改由 MultiCC Agent 点击；2 的常驻进程还会自己调 osascript，网关启动时换掉。
+const CDPD_PROTOCOL = 3;
 const CDPD_VERSION_PREFIX = `${CDPD_CRATE} ${CDPD_PROTOCOL} `;
 
 function probeCdpdVersion(file, { run = spawnSync } = {}) {
