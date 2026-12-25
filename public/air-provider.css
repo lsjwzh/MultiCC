@@ -151,6 +151,143 @@
   line-height: 1.55;
 }
 
+/* ── Stage 1B：本机终端线路（cc-switch 风格多 CLI 槽位切换） ────────────── */
+.air-local-cli-panel {
+  display: grid;
+  gap: 14px;
+  padding: 18px 22px 20px;
+  border: 1px solid #dbe6f2;
+  border-radius: 20px;
+  background: #fff;
+  box-shadow: var(--shadow-1);
+}
+
+.air-local-cli-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.air-local-cli-head h3 {
+  margin: 0 0 3px;
+  color: #19324b;
+  font-size: 15.5px;
+  font-weight: 680;
+}
+
+.air-local-cli-head p {
+  margin: 0;
+  color: #667e96;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.air-local-cli-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.air-local-cli-slot {
+  min-width: 0;
+  display: grid;
+  gap: 8px;
+  padding: 12px 13px;
+  border: 1px solid #e1ebf4;
+  border-radius: 14px;
+  background: #fafdff;
+  transition: border-color .15s ease, background .15s ease;
+}
+
+.air-local-cli-slot.is-direct {
+  border-color: #bfe4d3;
+  background: #f7fdf9;
+}
+
+.air-local-cli-slot.is-proxy {
+  border-color: #d3cdf7;
+  background: #f9f8ff;
+}
+
+.air-local-cli-slot-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.air-local-cli-slot-title {
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: #1d3650;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.air-local-cli-dot {
+  width: 9px;
+  height: 9px;
+  flex: 0 0 9px;
+  border-radius: 50%;
+  background: #5b89b8;
+}
+
+.air-local-cli-dot.claude { background: #c97841; }
+.air-local-cli-dot.codex { background: #2678d0; }
+.air-local-cli-dot.agy { background: #5a52d4; }
+.air-local-cli-dot.opencode { background: #1d8a63; }
+.air-local-cli-dot.zcode { background: #b86c1f; }
+.air-local-cli-dot.kimi { background: #3d638a; }
+
+.air-local-cli-badge {
+  flex: 0 0 auto;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: #eef3f8;
+  color: #5b728a;
+}
+
+.air-local-cli-badge.direct {
+  background: #e3f6ed;
+  color: #136d4a;
+}
+
+.air-local-cli-badge.proxy {
+  background: #eeecff;
+  color: #5245c4;
+}
+
+.air-local-cli-badge.custom {
+  background: #fdf2e0;
+  color: #935c1e;
+}
+
+.air-local-cli-slot select {
+  width: 100%;
+  min-height: 35px;
+  padding: 5px 10px;
+  margin: 0;
+  border: 1px solid #d2e0ee;
+  border-radius: 9px;
+  background: #fff;
+  color: #1f3954;
+  font-size: 12.5px;
+}
+
+.air-local-cli-path {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: #7c91a6;
+  font: 10.5px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
 /* ── Stage 2：我的线路主舞台 ───────────────────────────────────────────── */
 .air-provider-stage {
   display: grid;
@@ -380,6 +517,11 @@
   background: #e5f1ff;
 }
 
+.air-provider-page .air-provider-tags span.local-cli-proxy {
+  color: #5346c4;
+  background: #efedff;
+}
+
 .air-provider-page .air-provider-tags span.virtual-tag {
   color: #5346c4;
   background: #efedff;
@@ -577,6 +719,90 @@
 .air-provider-page .air-provider-card-actions > button:disabled {
   opacity: .52;
   cursor: not-allowed;
+}
+
+.air-provider-apply {
+  position: relative;
+}
+
+.air-provider-apply > summary {
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 31px;
+  padding: 5px 11px;
+  border: 1px solid #c9dff4;
+  border-radius: 9px;
+  background: #f2f8ff;
+  color: #1665be;
+  font-size: 12px;
+  font-weight: 580;
+  cursor: pointer;
+  user-select: none;
+}
+
+.air-provider-apply > summary::-webkit-details-marker {
+  display: none;
+}
+
+.air-provider-apply > summary:hover,
+.air-provider-apply[open] > summary {
+  border-color: #8fc0ee;
+  background: #e5f2ff;
+}
+
+.air-provider-apply-menu {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 32;
+  min-width: 210px;
+  display: grid;
+  gap: 3px;
+  padding: 6px;
+  border: 1px solid #d5e2ef;
+  border-radius: 13px;
+  background: #fff;
+  box-shadow: 0 14px 36px rgba(24, 48, 73, .16);
+}
+
+.air-provider-apply-menu button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #2f4b66;
+  font-size: 12.5px;
+  font-weight: 540;
+  text-align: left;
+  cursor: pointer;
+}
+
+.air-provider-apply-menu button:hover:not(:disabled) {
+  background: #eef6ff;
+  color: #1667be;
+}
+
+.air-provider-apply-menu button.is-active {
+  background: #eaf7f0;
+  color: #136d4a;
+  font-weight: 620;
+}
+
+.air-provider-apply-menu small {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #efedff;
+  color: #5245c4;
+  font-size: 10px;
+  font-weight: 600;
 }
 
 .air-provider-more {
@@ -1316,8 +1542,8 @@
 
 /* ── 响应式断点 ────────────────────────────────────────────────────────── */
 @media (max-width: 960px) {
-  .air-provider-page .air-provider-defaults {
-    grid-template-columns: 1fr;
+  .air-local-cli-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
@@ -1330,6 +1556,7 @@
     padding: 16px;
   }
   .air-provider-page .air-provider-cards,
+  .air-local-cli-grid,
   .air-hub-grid {
     grid-template-columns: 1fr;
   }

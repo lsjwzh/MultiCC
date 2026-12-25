@@ -1017,8 +1017,49 @@ pub async fn handle_inference(
     } else {
         "claude"
     };
-    let record = match lookup_provider_or_alias(&app, kind, &provider_id).await {
-        Ok(Some(row)) => row,
+    let (provider_id, record) = match lookup_provider_or_alias(&app, kind, &provider_id).await {
+        Ok(Some(row)) => {
+            if row.get("virtual").is_some_and(Value::is_object) {
+                let select_app = app.clone();
+                let virtual_row = row.clone();
+                let selected = tokio::task::spawn_blocking(move || {
+                    super::provider_balance::virtual_member(
+                        &select_app,
+                        &virtual_row,
+                        super::now_ms(),
+                    )
+                })
+                .await
+                .ok()
+                .and_then(Result::ok);
+                let Some(member_id) = selected
+                    .as_ref()
+                    .and_then(|v| v["member"]["id"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                else {
+                    return express::json(
+                        &ctx,
+                        503,
+                        &json!({"error": "虚拟组合暂无可用成员线路", "code": "VIRTUAL_NO_AVAILABLE_MEMBER"}),
+                        NO_STORE,
+                    );
+                };
+                match lookup_provider_or_alias(&app, kind, &member_id).await {
+                    Ok(Some(member_row)) => (member_id, member_row),
+                    _ => {
+                        return express::json(
+                            &ctx,
+                            503,
+                            &json!({"error": "虚拟组合成员线路不存在", "code": "VIRTUAL_MEMBER_MISSING"}),
+                            NO_STORE,
+                        );
+                    }
+                }
+            } else {
+                (provider_id, row)
+            }
+        }
         Ok(None) => {
             return express::json(
                 &ctx,

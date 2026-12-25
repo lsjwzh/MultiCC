@@ -349,8 +349,8 @@ test('an official Provider card still opens the editor, because the egress-IP al
   // entry yet, which is exactly the 401 case), so the gate is account || terminal.
   assert.match(provider, /if \(account \|\| terminal\) actions\.append\(button\(t\('airProviderRelogin'\)/,
     're-login stays, as an extra action next to edit');
-  // And the editor keeps its official mode: identity read-only, only the allowlist is written.
-  assert.match(provider, /if \(form\.dataset\.official === '1'\) \{[^}]*body = \{ egressIpAllowlist \};/s);
+  // And the editor keeps its official mode: identity read-only, only the allowlist/quotaGuard is written.
+  assert.match(provider, /if \(form\.dataset\.official === '1'\) \{[^}]*body = \{ egressIpAllowlist(?:, quotaGuard)? \};/s);
 });
 
 // 账号是在「加账号」这一步注册的：登录链接与换码都从这台机器发出，出口必须在这里

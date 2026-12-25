@@ -56,7 +56,7 @@ fn store(
     Ok(None)
 }
 
-fn virtual_member(app: &App, provider: &Value, now: i64) -> Result<Value, String> {
+pub(crate) fn virtual_member(app: &App, provider: &Value, now: i64) -> Result<Value, String> {
     let kind = provider["appType"]
         .as_str()
         .ok_or("invalid provider type")?;

@@ -1122,6 +1122,34 @@ async fn v1_providers(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
     express::json(ctx, 200, &meta, &[])
 }
 
+fn merged_local_sync_records(
+    root: &std::path::Path,
+    home: &std::path::Path,
+    store: Option<&Value>,
+) -> Vec<Value> {
+    let mut records = local_cli_sync::records_from_store(store);
+    if let Ok(catalog) = multicc_core::provider_catalog::list(root, home, "") {
+        for item in catalog {
+            let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+            let app_type = item
+                .get("appType")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if id.is_empty() || app_type.is_empty() {
+                continue;
+            }
+            let exists = records.iter().any(|existing| {
+                existing.get("id").and_then(Value::as_str) == Some(id)
+                    && existing.get("appType").and_then(Value::as_str) == Some(app_type)
+            });
+            if !exists {
+                records.push(item);
+            }
+        }
+    }
+    records
+}
+
 /// Answers one claimed route.
 /// `GET|HEAD /api/providers/local-cli`: which provider the user's own
 /// terminal currently points at. Never returns credentials.
@@ -1132,9 +1160,9 @@ async fn local_cli(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
         let store = multicc_core::provider_store::read(&root.join("providers.json"))
             .ok()
             .flatten();
-        let records = local_cli_sync::records_from_store(store.as_ref());
+        let records = merged_local_sync_records(&root, &home, store.as_ref());
         let paths = local_cli_sync::paths_from_env(&home);
-        local_cli_sync::local_state(&paths, &records)
+        local_cli_sync::local_state_in(&root, &paths, &records)
     })
     .await;
     match answered {
@@ -1144,8 +1172,8 @@ async fn local_cli(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
 }
 
 /// `POST /api/providers/:appType/:id/sync-local`: merge one provider into the
-/// user's own `~/.claude/settings.json` / `~/.codex/config.toml`.
-async fn sync_local(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
+/// user's own local CLI config (`claude`, `codex`, `opencode`, `zcode`, `kimi`).
+async fn sync_local(app: &Arc<App>, ctx: &RequestCtx, body: &Value) -> Response<Body> {
     let Some((app_type, id)) = provider_params(&ctx.path) else {
         return bad_param(ctx);
     };
@@ -1157,6 +1185,15 @@ async fn sync_local(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
             &[],
         );
     }
+    let target_cli = body
+        .get("targetCli")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let via_local_proxy = body.get("viaLocalProxy").and_then(Value::as_bool) == Some(true);
+    let reset = body.get("reset").and_then(Value::as_bool) == Some(true);
+    let proxy_port = Some(app.public_port());
     let _serialized = app.providers_write.lock().await;
     let root = app.data_root.clone();
     let home = app.home_dir.clone();
@@ -1167,7 +1204,7 @@ async fn sync_local(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
             multicc_core::provider_store::read(&root.join("providers.json")).map_err(|_| {
                 local_cli_sync::SyncError::new(500, "PROVIDERS_READ_FAILED", "读取供应商存储失败")
             })?;
-        let records = local_cli_sync::records_from_store(store.as_ref());
+        let records = merged_local_sync_records(&root, &home, store.as_ref());
         let paths = local_cli_sync::paths_from_env(&home);
         local_cli_sync::sync(&local_cli_sync::SyncRequest {
             data_root: &root,
@@ -1175,6 +1212,10 @@ async fn sync_local(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
             records: &records,
             app_type: &task_type,
             provider_id: &task_id,
+            target_cli: target_cli.as_deref(),
+            via_local_proxy,
+            reset,
+            local_proxy_port: proxy_port,
         })
     })
     .await;
@@ -1185,6 +1226,8 @@ async fn sync_local(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
             &json!({
                 "ok": true,
                 "appType": app_type,
+                "targetCli": report.target_cli,
+                "mode": report.mode,
                 "providerId": id,
                 "files": report
                     .files
@@ -1247,7 +1290,7 @@ pub async fn handle(
         Route::RelayShareDelete => relay_share_delete(app, ctx).await,
         Route::RelayShareCodeGet => relay_share_code(app, ctx).await,
         Route::LocalCliGet => local_cli(app, ctx).await,
-        Route::SyncLocalPost => sync_local(app, ctx).await,
+        Route::SyncLocalPost => sync_local(app, ctx, body).await,
         Route::DefaultsGet => defaults_get(app, ctx).await,
         Route::DefaultsPut => defaults_put(app, ctx, body).await,
         Route::SpeedtestPost => speedtest(app, ctx).await,
