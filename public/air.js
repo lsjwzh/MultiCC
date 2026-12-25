@@ -738,7 +738,7 @@
     const status = directoryGitView.status;
     const dirId = directoryId;
     if (!dirId) return;
-    const dirName = directory()?.name || '';
+    const dirName = data?.directories?.find(item => item.id === dirId)?.name || '';
     const reload = async () => { directoryGitView.fetchedAt = 0; await loadDirectoryGit(); };
     const onAskAi = prompt => {
       const input = $('quick-task-input');
@@ -851,7 +851,7 @@
     logButton.onclick = () => window.MultiCCGitManager?.open({ dirId: directoryId, api, t });
     actions.append(logButton);
     window.MultiCCAirGitPush?.enhanceActions?.({
-      dirId: directoryId, dirName: directory()?.name || '', status, actions, api, t, notice,
+      dirId: directoryId, dirName: data?.directories?.find(item => item.id === directoryId)?.name || '', status, actions, api, t, notice,
       reload: async () => { directoryGitView.fetchedAt = 0; await loadDirectoryGit(); },
       onAskAi: prompt => { const input = $('quick-task-input'); if (input) { input.value = prompt; input.focus(); } },
     });

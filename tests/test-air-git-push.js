@@ -44,3 +44,16 @@ test('air-admin.js and air.js register gitauth settings panel', () => {
   assert.ok(admin.includes("['secrets', 'gitauth', 'storage']"));
   assert.ok(air.includes('gitauth: [t('));
 });
+
+test('air.js does not call undefined directory() helper in git push/paint handlers', () => {
+  const air = fs.readFileSync(path.join(root, 'public', 'air.js'), 'utf8');
+  assert.equal(/\bdirectory\s*\(\)/.test(air), false, 'air.js must not call undefined directory()');
+  assert.ok(
+    air.includes('data?.directories?.find(item => item.id === directoryId)?.name'),
+    'paintDirectoryGit must resolve directory name from data.directories'
+  );
+  assert.ok(
+    air.includes('data?.directories?.find(item => item.id === dirId)?.name'),
+    'openPushRepoDialog must resolve directory name from data.directories'
+  );
+});

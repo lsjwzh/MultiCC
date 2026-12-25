@@ -378,10 +378,6 @@
     if (pageSizeTimer) { root.clearTimeout?.(pageSizeTimer); pageSizeTimer = null; }
     lastSizedH = 0;
     lastSizedCols = 0;
-    const pager = root.MultiCCAirTaskPager;
-    if (pager && typeof pager.setPageSize === 'function') {
-      pager.setPageSize(pager.PAGE_SIZE || 20, { notify: true });
-    }
     const empty = $('empty');
     const toolbar = doc.querySelector('.directory-toolbar');
     const stats = $('directory-stats');
@@ -403,6 +399,11 @@
       if (countEl && countEl.parentElement !== headingActions) headingActions.append(countEl);
     }
     if (gitPill) gitPill.hidden = true;
+
+    const pager = root.MultiCCAirTaskPager;
+    if (pager && typeof pager.setPageSize === 'function') {
+      pager.setPageSize(pager.PAGE_SIZE || 20, { notify: true });
+    }
   }
 
   function sync() {

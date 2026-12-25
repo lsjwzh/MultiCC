@@ -375,6 +375,48 @@ test('dynamic page size adapts to list height and column count, avoids jitter, a
   assert.equal(win.MultiCCAirTaskPager.pageSize(), 20);
 });
 
+test('air-directory-workbench restores DOM nodes even if pager callback throws during unmount', () => {
+  const { doc, els } = makeMiniDom();
+  const winListeners = new Map();
+  let desktop = true;
+  let shouldThrow = false;
+  const win = {
+    document: doc,
+    innerWidth: 1440,
+    matchMedia: () => ({ matches: desktop }),
+    localStorage: { getItem: () => null, setItem() {} },
+    MutationObserver: class { observe() {} },
+    requestAnimationFrame: fn => fn(),
+    addEventListener: (t, fn) => {
+      if (!winListeners.has(t)) winListeners.set(t, []);
+      winListeners.get(t).push(fn);
+    },
+    MultiCCAirTaskPager: {
+      PAGE_SIZE: 20,
+      setPageSize() {
+        if (shouldThrow) throw new Error('simulated render failure');
+      },
+    },
+  };
+
+  vm.runInNewContext(read('public/air-directory-workbench.js'), { window: win, document: doc });
+  assert.equal(doc.body.classList.contains('air-dir-workbench'), true);
+  assert.equal(els.toolbar.parentElement, els.header);
+  assert.equal(els.stats.parentElement, els.panelHead);
+
+  shouldThrow = true;
+  desktop = false;
+  assert.throws(() => {
+    for (const fn of winListeners.get('resize') || []) fn();
+  }, /simulated render failure/);
+
+  assert.equal(doc.body.classList.contains('air-dir-workbench'), false);
+  assert.equal(els.toolbar.parentElement, els.empty, 'toolbar must be restored before pager callback');
+  assert.equal(els.stats.parentElement, els.empty, 'stats must be restored before pager callback');
+  assert.equal(els.sortEl.parentElement, els.headingActions, 'sort control must be restored before pager callback');
+  assert.equal(els.countEl.parentElement, els.headingActions, 'count label must be restored before pager callback');
+});
+
 test('air-sync keeps previous cached rows while fetching a resized limit on the same page', async () => {
   const airSync = require(path.join(root, 'public/air-sync.js'));
   const resolvers = [];
