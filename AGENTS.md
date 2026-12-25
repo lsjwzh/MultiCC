@@ -39,3 +39,9 @@
 - 严禁使用 `launchctl submit` 提交任何一次性重启、升级、部署或自检脚本。macOS 的 `launchctl submit` 默认将作业作为常驻 `KeepAlive` 守护进程拉起，脚本退出后会被 `launchd` 每隔约 10 秒无限重新执行，导致 `com.multicc.server` 陷入重启死循环。
 - 需要脱离当前会话后台执行一次性重启（例如 `./multicc restart`）时，优先使用 Python `subprocess.Popen(..., start_new_session=True, stdin=DEVNULL, stdout=log, stderr=STDOUT, close_fds=True)` 或 `nohup ... </dev/null >log 2>&1 &`。
 - 若确需通过 `launchd` 脱离进程树，必须显式写入包含 `<key>KeepAlive</key><false/>` 和 `<key>RunAtLoad</key><true/>` 的临时 plist 并用 `launchctl bootstrap` 加载，同时在脚本的 `finally` 中调用 `launchctl bootout` 清理该临时任务及 plist。
+
+## Claude Agent SDK 升级与向后兼容
+
+- 每次升级 `@anthropic-ai/claude-agent-sdk` 及 Rust `claude_lane` 协议基线（`SDK_VERSION` / `SUPPORTED_CLI_VERSION`）时，必须保证至少向后兼容到距升级日期 **3 个月前** 的 Claude Code CLI 版本，不得只按最新单一版本硬切。
+- 升级前需对比目标版本与至少 3 个月前历史版本的 `sdk.mjs` / `sdk.d.ts`（CLI flag、环境变量、控制请求及 `control_response` 信封差异），同步维护 `native/core/src/claude_lane.rs` 中的 `MIN_SUPPORTED_CLI_VERSION` 与 `PeerProtocol` 运行时版本/能力协商降级（在 `initialize` 应答与 `system/init` 兜底中识别对端版本和 `capabilities`，对新字段与新控制请求做门控）。
+- 同步更新 `docs/claude-lane-protocol.md` 的兼容性复测记录，并补充覆盖 3 个月旧版 CLI 的 Rust 单元测试与 `claude_process` 集成测试。
