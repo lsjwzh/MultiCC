@@ -227,6 +227,22 @@ async fn standalone_task_shell_index_fork_and_delete_work_without_node() {
     assert_eq!(forked["ok"], json!(true));
     assert_eq!(forked["forkedFromTaskId"], json!(task_id));
     assert_eq!(forked["task"]["title"], json!("Forked Branch"));
+    let forked_task_id = forked["taskId"].as_str().expect("forked taskId").to_owned();
+    assert_eq!(forked_task_id, forked["task"]["id"].as_str().unwrap());
+    assert_eq!(forked["sessionId"], forked["session"]["id"]);
+    assert_eq!(forked["url"], json!(format!("/air?task={forked_task_id}")));
+
+    // Forked task is indexed into task_board.json immediately and visible in /api/air.
+    let air = gateway.send(Method::GET, "/api/air").await;
+    assert_eq!(air.status(), 200);
+    let air_body: Value = air.json().await.unwrap();
+    let air_tasks = air_body["tasks"].as_array().expect("air tasks array");
+    assert!(
+        air_tasks
+            .iter()
+            .any(|t| t["id"] == forked_task_id && t["title"] == "Forked Branch"),
+        "forked task {forked_task_id} missing from /api/air: {air_tasks:?}"
+    );
 
     // 3. DELETE /api/task-shells/:shellId
     let del = gateway

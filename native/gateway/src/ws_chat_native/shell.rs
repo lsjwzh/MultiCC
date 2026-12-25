@@ -315,8 +315,28 @@ pub(super) fn registry(
                 &json!({"op":"set","kind":"link","id":link_id,"body":json!({"shellId":new_shell_id,"taskId":new_task_id}).to_string()})
                     .to_string(),
             )?;
+            let board_file = root.join("task_board.json");
+            let mut board =
+                multicc_core::task_domain::repository::read_board_snapshot(&board_file)?;
+            if board.is_null() {
+                board = multicc_core::task_domain::normalize::empty();
+            }
+            let explicit_title = body["title"]
+                .as_str()
+                .or_else(|| body["label"].as_str())
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if explicit_title {
+                super::first_tasks::index_manual_title(&board_file, &mut board, &new_task)?;
+            } else {
+                super::first_tasks::index(&board_file, &mut board, &new_task)?;
+            }
+            tasks.mark_first_task_indexed(&new_task_id, &new_session_id)?;
             Ok(json!({
                 "ok": true,
+                "taskId": new_task_id,
+                "sessionId": new_session_id,
+                "url": format!("/air?task={new_task_id}"),
                 "task": new_task,
                 "shell": new_shell,
                 "session": new_record,

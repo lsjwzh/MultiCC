@@ -867,7 +867,11 @@ class SessionService {
       throw Exception(err ?? '${res.statusCode}');
     }
     final d = jsonDecode(res.body) as Map<String, dynamic>;
-    return d['sessionId'] as String;
+    final newId = (d['sessionId'] ?? d['id'])?.toString();
+    if (newId == null || newId.isEmpty) {
+      throw Exception('missing forked session id');
+    }
+    return newId;
   }
 
   Future<Map<String, dynamic>> createShare(

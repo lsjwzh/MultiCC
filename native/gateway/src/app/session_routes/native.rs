@@ -86,6 +86,19 @@ pub(super) async fn handle(
         Route::ImportPost => import_bundle(app, body).await,
         _ => return None,
     };
+    if result.is_ok()
+        && matches!(
+            route,
+            Route::DirectorySessionCreatePost
+                | Route::ForkPost
+                | Route::SessionPatch
+                | Route::SessionDelete
+                | Route::RelocatePost
+                | Route::ImportPost
+        )
+    {
+        let _ = crate::app::air_routes::native::refresh_after_write(app).await;
+    }
     let (status, value) = error_to_response(route, result);
     Some(express::json(ctx, status, &value, &[]))
 }
@@ -1102,6 +1115,7 @@ async fn create_record(
         let history_root = root.join("chat_history");
         let transcript = chat_history_file::transcript_path(&history_root, &id);
         let mut copied = None;
+        let has_fork = fork.is_some();
         if let Some(fork) = fork {
             let (encoded, _) = chat_history_file::encode_rows(&fork.history);
             let prepared = (|| {
@@ -1163,6 +1177,9 @@ async fn create_record(
                 }
             }
             return Err(error);
+        }
+        if has_fork {
+            multicc_core::chat_history_index_db::note_mutation();
         }
         Ok((record, directory))
     }).await
@@ -1939,6 +1956,7 @@ async fn fork(app: &App, id: &str, body: &Value) -> Result<Value, String> {
         multicc_core::quota_guard::set(row, "inherited", V::Bool(true));
         multicc_core::quota_guard::set(row, "inheritedFrom", inherited);
     }
+    let replayed_messages = history.len();
     history.insert(
         0,
         js::from_serde(&json!({
@@ -1974,8 +1992,30 @@ async fn fork(app: &App, id: &str, body: &Value) -> Result<Value, String> {
         history,
         memory_from,
     };
-    let (record, _) = create_record(app, dir, input, false, Some(fork)).await?;
-    Ok(
-        json!({"ok":true,"id":record["id"],"session":record,"url":format!("/?id={}",text(&record["id"]))}),
+    let (mut record, directory) = create_record(app, dir, input, false, Some(fork)).await?;
+    let new_id = text(&record["id"]).to_owned();
+    let task = owner::adopt_first_task(app, &new_id, directory).await?;
+    let task_id = task["id"].as_str().ok_or("missing task id")?;
+    let task_dir = task["dirId"].as_str().ok_or("missing task directory")?;
+    change_task_binding(
+        app,
+        TaskSessionBinding {
+            task_id,
+            session_id: &new_id,
+            dir_id: task_dir,
+        },
+        true,
     )
+    .await?;
+    record["taskBoundTaskId"] = task["id"].clone();
+    record["taskId"] = task["id"].clone();
+    Ok(json!({
+        "ok": true,
+        "id": record["id"],
+        "sessionId": record["id"],
+        "taskId": record["taskId"],
+        "replayedMessages": replayed_messages,
+        "session": record,
+        "url": format!("/?id={}", text(&record["id"])),
+    }))
 }
