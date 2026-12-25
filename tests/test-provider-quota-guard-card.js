@@ -34,13 +34,16 @@ test('unified add-provider hub consolidates accounts, API keys, import, virtual,
   assert.match(SOURCE, /renderNative\(nativeFields, context\)/, 'ZCode / Kimi renders inside the unified dialog');
 });
 
-test('Global Smart badge opens an editor backed by /api/run-config/presets without clobbering user presets', () => {
+test('Global Smart badge opens an editor reusing run-config smart/JEV/exclude controls without clobbering user presets', () => {
   assert.match(SOURCE, /id = 'air-global-smart-trigger'/);
   assert.match(SOURCE, /id = 'air-global-smart-edit'/);
   assert.match(SOURCE, /dialog\.id = 'air-global-smart-dialog'/);
-  for (const pref of ['quality', 'balanced', 'quota_saver']) {
-    assert.match(SOURCE, new RegExp(`data-smart-pref="${pref}"`));
-  }
+  assert.match(SOURCE, /controls\.createSmartSection\(/, 'reuses shared smart routing section');
+  assert.match(SOURCE, /controls\.createJevPanel\(/, 'reuses shared JEV connection panel');
+  assert.match(SOURCE, /controls\.createSmartExcludeList\(/, 'reuses shared exclude list control');
+  assert.match(SOURCE, /controls\.collectPrimarySmartLines\(/, 'reuses shared primary line collector');
+  assert.match(SOURCE, /controls\.createOfficialOverrideStore\(/, 'reuses shared official override cache store');
+  assert.match(SOURCE, /GLOBAL_SMART_EVALUATORS = Object\.freeze\(\['aux', 'jev', 'local'\]\)/, 'supports aux, jev, and local evaluators');
   assert.match(SOURCE, /context\.api\('\/api\/run-config\/presets'\)/);
   assert.match(SOURCE, /context\.api\('\/api\/run-config\/presets', \{\s*presets: \[next, \.\.\.userPresets\],\s*\}, 'PUT'\)/);
   const zh = JSON.parse(fs.readFileSync(path.join(ROOT, 'app', 'assets', 'i18n', 'zh.json'), 'utf8'));

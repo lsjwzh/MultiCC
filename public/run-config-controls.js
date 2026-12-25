@@ -1450,7 +1450,11 @@
         evalSelect.value = evaluator;
         if (rulesInput.value !== customRules) rulesInput.value = customRules;
         show(rulesBox, evaluator !== 'local');
-        reevalSelect.value = String(reevalIntervalMs);
+        const reevalValue = String(reevalIntervalMs);
+        if (![...reevalSelect.options].some(opt => opt.value === reevalValue)) {
+          reevalSelect.append(option(doc, reevalValue, `${Math.round(reevalIntervalMs / 3600000)} 小时后重评`));
+        }
+        reevalSelect.value = reevalValue;
         evalHint.textContent = evalHints[evaluator] || evalHints.aux;
         modeExclude.setAttribute('aria-checked', String(poolMode === 'exclude'));
         modeInclude.setAttribute('aria-checked', String(poolMode !== 'exclude'));
@@ -1600,8 +1604,39 @@
   // still reaches machines that already saved an override.
   const OFFICIAL_OVERRIDE_KEYS = Object.freeze([
     'customRules', 'excludedProviders', 'smartPreference', 'evaluator',
+    'jevGateway', 'jevEndpoint', 'jevModel', 'jevApiKeyName',
     'allowAutoEffort', 'preferMaxQuota', 'reevalIntervalMs', 'sticky', 'savedAt',
   ]);
+  const JEV_OVERRIDE_KEYS = Object.freeze(new Set(['jevGateway', 'jevEndpoint', 'jevModel', 'jevApiKeyName']));
+
+  function jevFieldsFromRouting(evaluator, routing) {
+    if (evaluator !== 'jev' || !routing || typeof routing !== 'object') return {};
+    const gw = String(routing.gateway || '').trim().toLowerCase();
+    const out = {};
+    if (['vercel', 'openrouter', 'typesafe', 'custom'].includes(gw)) out.jevGateway = gw;
+    const ep = String(routing.endpoint || '').trim();
+    if (out.jevGateway === 'custom' && ep) out.jevEndpoint = ep;
+    const model = String(routing.model || '').trim();
+    if (model) out.jevModel = model;
+    const keyName = String(routing.apiKeyName || '').trim();
+    if (keyName) out.jevApiKeyName = keyName;
+    return out;
+  }
+
+  function routingFromPresetJev(preset) {
+    if (!preset || typeof preset !== 'object') return null;
+    const gateway = String(preset.jevGateway || '').trim().toLowerCase();
+    const endpoint = String(preset.jevEndpoint || '').trim();
+    const model = String(preset.jevModel || '').trim();
+    const apiKeyName = String(preset.jevApiKeyName || '').trim();
+    if (!gateway && !endpoint && !model && !apiKeyName) return null;
+    return {
+      ...(gateway ? { gateway } : {}),
+      ...(endpoint ? { endpoint } : {}),
+      ...(model ? { model } : {}),
+      ...(apiKeyName ? { apiKeyName } : {}),
+    };
+  }
 
   function officialPresetBase(tt) {
     const label = typeof tt === 'function'
@@ -1641,7 +1676,9 @@
       || (Array.isArray(value) && value.length === 0);
     const out = {};
     let touched = false;
+    const keepJev = String(entry.evaluator || '').trim() === 'jev';
     for (const key of OFFICIAL_OVERRIDE_KEYS) {
+      if (JEV_OVERRIDE_KEYS.has(key) && !keepJev) continue;
       if (entry[key] === undefined) continue;
       if (blank(entry[key]) && blank(base[key])) continue;
       if (JSON.stringify(entry[key]) === JSON.stringify(base[key])) continue;
@@ -1820,5 +1857,5 @@
     return resolvedActiveId;
   }
 
-  return Object.freeze({ BORROWED_ONLY_CLIS, OFFICIAL_GLOBAL_SMART_PRESET_ID, collectPrimarySmartLines, createJevPanel, createAccountSection, createCatalogLoader, createGuideFlags, createModelCatalogSync, createOfficialOverrideStore, createPresetMatcher, createModelPicker, createPoolList, createSmartExcludeList, createSmartSection, createSubagentSummaries, effortChoiceLabel, isOfficialPreset, isOriginalProviderForCli, mergeWithOfficialPresets, officialOverrideOf, officialPresets, poolRows, pillText, routeLabel, reasoningValues, renderPresetBar, samePool, poolIsSubset, reasoningPreferences, renderEffortPicker, syncOptions });
+  return Object.freeze({ BORROWED_ONLY_CLIS, OFFICIAL_GLOBAL_SMART_PRESET_ID, collectPrimarySmartLines, createJevPanel, createAccountSection, createCatalogLoader, createGuideFlags, createModelCatalogSync, createOfficialOverrideStore, createPresetMatcher, createModelPicker, createPoolList, createSmartExcludeList, createSmartSection, createSubagentSummaries, effortChoiceLabel, isOfficialPreset, isOriginalProviderForCli, jevFieldsFromRouting, mergeWithOfficialPresets, officialOverrideOf, officialPresetBase, officialPresets, poolRows, pillText, routeLabel, routingFromPresetJev, reasoningValues, renderPresetBar, samePool, poolIsSubset, reasoningPreferences, renderEffortPicker, syncOptions });
 });

@@ -24,8 +24,26 @@ const PROTOCOLS: [&str; 2] = ["anthropic", "openai_responses"];
 const TIERS: [&str; 6] = ["t1", "t2", "t3", "t4", "t5", "t6"];
 const BORROWED_ONLY_CLIS: [&str; 2] = ["zcode", "kimi"];
 const ALLOWED_SMART_PREFERENCES: [&str; 3] = ["quality", "balanced", "quota_saver"];
-const ALLOWED_SMART_EVALUATORS: [&str; 2] = ["aux", "local"];
+const ALLOWED_SMART_EVALUATORS: [&str; 3] = ["aux", "jev", "local"];
+const ALLOWED_JEV_GATEWAYS: [&str; 4] = ["vercel", "openrouter", "typesafe", "custom"];
+const MAX_JEV_ENDPOINT: usize = 300;
+const MAX_JEV_KEY_NAME: usize = 128;
 pub const OFFICIAL_GLOBAL_SMART_ID: &str = "official:global-smart";
+
+fn default_jev_api_key_name(gateway: &str) -> &'static str {
+    match gateway {
+        "openrouter" => "OPENROUTER_API_KEY",
+        "typesafe" => "TYPESAFE_API_KEY",
+        "custom" => "JEV_CUSTOM_API_KEY",
+        _ => "VERCEL_API_KEY",
+    }
+}
+
+fn normalized_jev_gateway(value: Option<&Value>) -> Option<String> {
+    trimmed(value)
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| ALLOWED_JEV_GATEWAYS.contains(&s.as_str()))
+}
 pub const OFFICIAL_GLOBAL_SMART_NAME: &str = "全局智能";
 const DEFAULT_REEVAL_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_REEVAL_INTERVAL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
@@ -69,11 +87,15 @@ pub fn is_official_preset(value: &Value) -> bool {
 /// `official_global_smart_preset()`, so a later change to the built-in base
 /// still reaches machines that already saved an override, and a stored entry
 /// can never redefine what "全局智能" means.
-const OFFICIAL_OVERRIDE_KEYS: [&str; 9] = [
+const OFFICIAL_OVERRIDE_KEYS: [&str; 13] = [
     "customRules",
     "excludedProviders",
     "smartPreference",
     "evaluator",
+    "jevGateway",
+    "jevEndpoint",
+    "jevModel",
+    "jevApiKeyName",
     "allowAutoEffort",
     "preferMaxQuota",
     "reevalIntervalMs",
@@ -168,8 +190,6 @@ pub fn build_selection_from_preset(
         .map(str::to_ascii_lowercase)
         .filter(|value| ALLOWED_SMART_PREFERENCES.contains(&value.as_str()))
         .unwrap_or_else(|| "balanced".to_string());
-    // Presets also offer `jev`, which smart routing's built-in evaluator slot
-    // does not accept directly; fall back to `aux`.
     let evaluator = preset
         .get("evaluator")
         .and_then(Value::as_str)
@@ -177,6 +197,12 @@ pub fn build_selection_from_preset(
         .map(str::to_ascii_lowercase)
         .filter(|value| ALLOWED_SMART_EVALUATORS.contains(&value.as_str()))
         .unwrap_or_else(|| "aux".to_string());
+    let jev_gateway = normalized_jev_gateway(preset.get("jevGateway"));
+    let jev_endpoint =
+        trimmed(preset.get("jevEndpoint")).filter(|s| char_len(s) <= MAX_JEV_ENDPOINT);
+    let jev_model = trimmed(preset.get("jevModel")).filter(|s| char_len(s) <= MAX_MODEL);
+    let jev_api_key_name =
+        trimmed(preset.get("jevApiKeyName")).filter(|s| char_len(s) <= MAX_JEV_KEY_NAME);
     let allow_auto_effort = preset
         .get("allowAutoEffort")
         .and_then(Value::as_bool)
@@ -323,6 +349,21 @@ pub fn build_selection_from_preset(
     if let Some(rules) = custom_rules {
         selection["routing"]["customRules"] = json!(rules);
     }
+    if evaluator == "jev" {
+        let gw = jev_gateway.unwrap_or_else(|| "vercel".to_string());
+        let key_name =
+            jev_api_key_name.unwrap_or_else(|| default_jev_api_key_name(&gw).to_string());
+        selection["routing"]["gateway"] = json!(gw);
+        selection["routing"]["apiKeyName"] = json!(key_name);
+        if gw == "custom" {
+            if let Some(ep) = jev_endpoint {
+                selection["routing"]["endpoint"] = json!(ep);
+            }
+        }
+        if let Some(model) = jev_model {
+            selection["routing"]["model"] = json!(model);
+        }
+    }
     if !official {
         if let Some(pid) = trimmed(preset.get("id")) {
             selection["presetId"] = json!(pid);
@@ -411,19 +452,16 @@ pub fn merge_official_global_smart_selection(
         .and_then(Value::as_str)
         .map(str::trim)
         .map(str::to_ascii_lowercase);
-    let client_has_jev = selection["routing"]
-        .get("gateway")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty())
-        || selection["routing"]
-            .get("endpoint")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
     let evaluator = match raw_evaluator.as_deref() {
-        Some("jev") if client_has_jev => "jev".to_string(),
         Some(v) if ALLOWED_SMART_EVALUATORS.contains(&v) => v.to_string(),
         _ => "aux".to_string(),
     };
+    let preset_jev_gateway = normalized_jev_gateway(preset.get("jevGateway"));
+    let preset_jev_endpoint =
+        trimmed(preset.get("jevEndpoint")).filter(|s| char_len(s) <= MAX_JEV_ENDPOINT);
+    let preset_jev_model = trimmed(preset.get("jevModel")).filter(|s| char_len(s) <= MAX_MODEL);
+    let preset_jev_api_key_name =
+        trimmed(preset.get("jevApiKeyName")).filter(|s| char_len(s) <= MAX_JEV_KEY_NAME);
     let allow_auto_effort = preset
         .get("allowAutoEffort")
         .and_then(Value::as_bool)
@@ -487,8 +525,48 @@ pub fn merge_official_global_smart_selection(
     if routing.get("auxTimeoutMs").is_none() {
         routing.insert("auxTimeoutMs".into(), json!(DEFAULT_AUX_TIMEOUT_MS));
     }
-    if evaluator != "jev" && !client_has_jev {
-        // Drop legacy default `apiKeyName: "vercel-api-key"` sent by older App builds.
+    if evaluator == "jev" {
+        let client_gw = normalized_jev_gateway(routing.get("gateway"));
+        let gw = preset_jev_gateway
+            .clone()
+            .or_else(|| client_gw.clone())
+            .unwrap_or_else(|| "vercel".to_string());
+        let same_client_gw = client_gw.as_deref() == Some(gw.as_str());
+        let key_name = preset_jev_api_key_name
+            .or_else(|| {
+                same_client_gw
+                    .then(|| trimmed(routing.get("apiKeyName")))
+                    .flatten()
+                    .filter(|s| char_len(s) <= MAX_JEV_KEY_NAME)
+            })
+            .unwrap_or_else(|| default_jev_api_key_name(&gw).to_string());
+        routing.insert("gateway".into(), json!(gw));
+        routing.insert("apiKeyName".into(), json!(key_name));
+        if gw == "custom" {
+            if let Some(ep) = preset_jev_endpoint.or_else(|| {
+                trimmed(routing.get("endpoint")).filter(|s| char_len(s) <= MAX_JEV_ENDPOINT)
+            }) {
+                routing.insert("endpoint".into(), json!(ep));
+            }
+        } else {
+            routing.shift_remove("endpoint");
+        }
+        if let Some(model) = preset_jev_model.or_else(|| {
+            same_client_gw
+                .then(|| trimmed(routing.get("model")))
+                .flatten()
+                .filter(|s| char_len(s) <= MAX_MODEL)
+        }) {
+            routing.insert("model".into(), json!(model));
+        } else {
+            routing.shift_remove("model");
+        }
+    } else {
+        // Drop JEV fields (and legacy default `apiKeyName: "vercel-api-key"` sent
+        // by older App builds) whenever authoritative evaluator is not `jev`.
+        routing.shift_remove("gateway");
+        routing.shift_remove("endpoint");
+        routing.shift_remove("model");
         routing.shift_remove("apiKeyName");
     }
     if let Some(rules) = custom_rules {
@@ -795,6 +873,10 @@ struct Preset {
     tiering: String,
     smart_preference: String,
     evaluator: String,
+    jev_gateway: Option<String>,
+    jev_endpoint: Option<String>,
+    jev_model: Option<String>,
+    jev_api_key_name: Option<String>,
     custom_rules: Option<String>,
     pool_mode: Option<String>,
     excluded_providers: Vec<String>,
@@ -883,6 +965,26 @@ impl Preset {
             Some("jev") => "jev".to_owned(),
             _ => "aux".to_owned(),
         };
+        let jev_gateway = if evaluator == "jev" {
+            normalized_jev_gateway(object.get("jevGateway"))
+        } else {
+            None
+        };
+        let jev_endpoint = if evaluator == "jev" && jev_gateway.as_deref() == Some("custom") {
+            trimmed(object.get("jevEndpoint")).filter(|s| char_len(s) <= MAX_JEV_ENDPOINT)
+        } else {
+            None
+        };
+        let jev_model = if evaluator == "jev" {
+            trimmed(object.get("jevModel")).filter(|s| char_len(s) <= MAX_MODEL)
+        } else {
+            None
+        };
+        let jev_api_key_name = if evaluator == "jev" {
+            trimmed(object.get("jevApiKeyName")).filter(|s| char_len(s) <= MAX_JEV_KEY_NAME)
+        } else {
+            None
+        };
         let custom_rules = object
             .get("customRules")
             .and_then(Value::as_str)
@@ -951,6 +1053,10 @@ impl Preset {
             tiering,
             smart_preference,
             evaluator,
+            jev_gateway,
+            jev_endpoint,
+            jev_model,
+            jev_api_key_name,
             custom_rules,
             pool_mode,
             excluded_providers,
@@ -984,6 +1090,20 @@ impl Preset {
         }
         if self.evaluator != "aux" {
             object.insert("evaluator".into(), Value::String(self.evaluator.clone()));
+        }
+        if self.evaluator == "jev" {
+            if let Some(gw) = &self.jev_gateway {
+                object.insert("jevGateway".into(), Value::String(gw.clone()));
+            }
+            if let Some(ep) = &self.jev_endpoint {
+                object.insert("jevEndpoint".into(), Value::String(ep.clone()));
+            }
+            if let Some(model) = &self.jev_model {
+                object.insert("jevModel".into(), Value::String(model.clone()));
+            }
+            if let Some(key_name) = &self.jev_api_key_name {
+                object.insert("jevApiKeyName".into(), Value::String(key_name.clone()));
+            }
         }
         if let Some(rules) = &self.custom_rules {
             object.insert("customRules".into(), Value::String(rules.clone()));
@@ -1586,6 +1706,8 @@ mod tests {
             "reevalIntervalMs": 0,
             "preferMaxQuota": false,
             "evaluator": "jev",
+            "jevGateway": "openrouter",
+            "jevApiKeyName": "OPENROUTER_API_KEY",
         })));
         let providers = vec![
             json!({ "id": "off-claude", "appType": "claude", "isOfficial": true }),
@@ -1601,7 +1723,9 @@ mod tests {
         assert_eq!(sel["routing"]["customRules"], "优先用完中转站额度");
         assert_eq!(sel["routing"]["preference"], "quota_saver");
         assert_eq!(sel["routing"]["reevalIntervalMs"], 0);
-        assert_eq!(sel["routing"]["evaluator"], "aux");
+        assert_eq!(sel["routing"]["evaluator"], "jev");
+        assert_eq!(sel["routing"]["gateway"], "openrouter");
+        assert_eq!(sel["routing"]["apiKeyName"], "OPENROUTER_API_KEY");
         let cands = sel["candidates"].as_array().unwrap();
         let ids: Vec<&str> = cands
             .iter()
@@ -1741,5 +1865,63 @@ mod tests {
             ),
             custom_sel
         );
+    }
+
+    #[test]
+    fn official_global_smart_preserves_jev_gateway_through_normalize_and_merge() {
+        let input = json!({
+            "presets": [{
+                "id": OFFICIAL_GLOBAL_SMART_ID,
+                "name": OFFICIAL_GLOBAL_SMART_NAME,
+                "official": true,
+                "protocol": "anthropic",
+                "pick": "smart",
+                "poolMode": "exclude",
+                "evaluator": "jev",
+                "jevGateway": "custom",
+                "jevEndpoint": "https://jev.example.com/v1/eval",
+                "jevModel": "jev-pro",
+                "jevApiKeyName": "JEV_CUSTOM_API_KEY",
+                "savedAt": 99,
+                "candidates": []
+            }]
+        });
+        let out = norm(input);
+        let first = &out["presets"][0];
+        assert_eq!(first["evaluator"], "jev");
+        assert_eq!(first["jevGateway"], "custom");
+        assert_eq!(first["jevEndpoint"], "https://jev.example.com/v1/eval");
+        assert_eq!(first["jevModel"], "jev-pro");
+        assert_eq!(first["jevApiKeyName"], "JEV_CUSTOM_API_KEY");
+
+        let ov = official_override_of(first).expect("jev override");
+        let base_sel = json!({
+            "version": 1,
+            "mode": "auto",
+            "presetId": OFFICIAL_GLOBAL_SMART_ID,
+            "candidates": [
+                { "providerId": "p1", "cli": "claude", "priority": 1, "enabled": true },
+                { "providerId": "p2", "cli": "codex", "priority": 2, "enabled": true }
+            ],
+            "routing": { "version": 1, "provider": "smart", "tiering": "intelligence" }
+        });
+        let merged = merge_official_global_smart_selection(&base_sel, Some(&ov), &[]);
+        assert_eq!(merged["routing"]["evaluator"], "jev");
+        assert_eq!(merged["routing"]["gateway"], "custom");
+        assert_eq!(
+            merged["routing"]["endpoint"],
+            "https://jev.example.com/v1/eval"
+        );
+        assert_eq!(merged["routing"]["model"], "jev-pro");
+        assert_eq!(merged["routing"]["apiKeyName"], "JEV_CUSTOM_API_KEY");
+
+        // Switching officialOverride back to `aux` strips JEV target fields.
+        let aux_ov = json!({ "evaluator": "aux", "smartPreference": "quality" });
+        let reverted = merge_official_global_smart_selection(&merged, Some(&aux_ov), &[]);
+        assert_eq!(reverted["routing"]["evaluator"], "aux");
+        assert!(reverted["routing"].get("gateway").is_none());
+        assert!(reverted["routing"].get("endpoint").is_none());
+        assert!(reverted["routing"].get("model").is_none());
+        assert!(reverted["routing"].get("apiKeyName").is_none());
     }
 }

@@ -1141,86 +1141,6 @@
   font-weight: 640;
 }
 
-.air-smart-pref-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.air-smart-pref-card {
-  position: relative;
-  display: grid;
-  gap: 4px;
-  padding: 13px 14px;
-  border: 1px solid #d9e5f1;
-  border-radius: 14px;
-  background: #fafdff;
-  text-align: left;
-  cursor: pointer;
-  transition: border-color .15s ease, background .15s ease, box-shadow .15s ease;
-}
-
-.air-smart-pref-card:hover {
-  border-color: #a9cdf0;
-  background: #f2f8ff;
-}
-
-.air-smart-pref-card.active {
-  border-color: #1678e8;
-  background: #eef6ff;
-  box-shadow: 0 0 0 2px rgba(22, 120, 232, .14);
-}
-
-.air-smart-pref-card strong {
-  color: #19324b;
-  font-size: 13.5px;
-  font-weight: 660;
-}
-
-.air-smart-pref-card.active strong {
-  color: #125fb8;
-}
-
-.air-smart-pref-card small {
-  color: #677f96;
-  font-size: 11.5px;
-  line-height: 1.45;
-}
-
-.air-smart-two-col {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: start;
-  gap: 12px;
-}
-
-.air-smart-field {
-  min-width: 0;
-  display: grid;
-  gap: 6px;
-}
-
-.air-smart-field span {
-  color: #49637d;
-  font-size: 12px;
-  font-weight: 620;
-}
-
-.air-smart-field select,
-.air-smart-field textarea {
-  margin: 0;
-  padding: 8px 11px;
-  border: 1px solid #d2e0ee;
-  border-radius: 11px;
-  background: #fff;
-  color: #1f3954;
-  font-size: 13px;
-}
-
-.air-smart-field select {
-  min-height: 40px;
-}
-
 .air-smart-hint {
   margin: 0;
   color: #6b8299;
@@ -1228,48 +1148,117 @@
   line-height: 1.5;
 }
 
-.air-smart-exclude-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+/* 复用 run-config-controls.js 的 .rc-smart-box / .rc-jev / .rc-exclude-host 时
+   在全局智能弹窗里去掉外层多余上边距，并让 select/input 与弹框样式协调。 */
+#air-global-smart-controls .rc-smart-box {
+  margin-top: 0;
 }
 
-.air-smart-exclude-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 6px 11px;
-  border: 1px solid #dce7f2;
+#air-global-smart-controls .rc-tier-row {
+  margin-bottom: 0;
+}
+
+#air-global-smart-controls .rc-smart-rules {
+  margin: 0;
+}
+
+#air-global-smart-controls .rc-jev {
+  margin: 0;
+}
+
+#air-global-smart-controls .rc-select,
+#air-global-smart-controls .rc-smart-rules-input,
+#air-global-smart-controls .rc-field input,
+#air-global-smart-exclude-host .rc-search {
+  margin: 0;
+  padding: 7px 10px;
+  border: 1px solid #d2e0ee;
   border-radius: 10px;
   background: #fff;
-  color: #2f4b66;
-  font-size: 12px;
-  cursor: pointer;
-  user-select: none;
-  transition: border-color .14s ease, background .14s ease;
+  color: #1f3954;
+  font-size: 12.5px;
 }
 
-.air-smart-exclude-item:hover {
-  border-color: #b4d1ee;
-  background: #f5faff;
-}
-
-.air-smart-exclude-item.is-excluded {
-  border-color: #ebcdc8;
-  background: #fff6f5;
-  color: #9e3d34;
-}
-
-.air-smart-exclude-item input {
-  width: 15px;
-  height: 15px;
+#air-global-smart-controls .rc-fine {
   margin: 0;
-  accent-color: #d0453b;
+  color: #6b8299;
+  font-size: 11.5px;
+  line-height: 1.5;
 }
 
-.air-smart-exclude-item small {
-  color: #7c91a6;
-  font-size: 11px;
+#air-global-smart-controls .rc-field {
+  display: grid;
+  gap: 5px;
+}
+
+#air-global-smart-controls .rc-field > span {
+  color: #49637d;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+#air-global-smart-controls .rc-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #1678e8;
+  font-size: 12px;
+  font-weight: 560;
+  cursor: pointer;
+}
+
+#air-global-smart-controls .rc-link:hover {
+  text-decoration: underline;
+}
+
+#air-global-smart-controls .rc-jev-result {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: #49637d;
+}
+
+#air-global-smart-controls .rc-jev-result.good {
+  color: #1f7a4c;
+}
+
+#air-global-smart-controls .rc-jev-result.bad {
+  color: var(--danger);
+}
+
+#air-global-smart-controls .rc-jev-key-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+#air-global-smart-exclude-host .rc-picker-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  color: #49637d;
+  font-size: 11.5px;
+  font-weight: 620;
+}
+
+#air-global-smart-exclude-host .rc-picker-group:first-child {
+  margin-top: 0;
+}
+
+#air-global-smart-exclude-host .rc-picker-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #1f3954;
+  font-size: 12.5px;
+  font-weight: 540;
+}
+
+#air-global-smart-exclude-host .rc-faint {
+  margin: 0;
+  color: #6b8299;
+  font-size: 12px;
 }
 
 .air-smart-toggles {
@@ -1353,10 +1342,6 @@
   #air-provider-dialog #air-provider-form,
   #air-global-smart-form {
     padding: 18px;
-  }
-  .air-smart-pref-grid,
-  .air-smart-two-col {
-    grid-template-columns: 1fr;
   }
   .air-provider-smart-edit-btn {
     margin-left: 0;
