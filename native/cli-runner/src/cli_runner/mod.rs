@@ -552,6 +552,9 @@ impl Launch {
                 command.env(key, value);
             }
         }
+        if let Some(path) = multicc_core::desktop_guard::session_path(&self.data_root) {
+            command.env("PATH", path);
+        }
 
         #[cfg(unix)]
         {

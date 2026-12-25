@@ -5364,6 +5364,11 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("http://127.0.0.1:"));
+        let guard_bin = multicc_core::desktop_guard::bin_dir(&dir);
+        assert!(launch.env["PATH"]
+            .as_str()
+            .unwrap()
+            .starts_with(guard_bin.to_str().unwrap()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
