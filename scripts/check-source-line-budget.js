@@ -885,8 +885,9 @@ const REVIEWED_EXEMPTIONS = Object.freeze({
     // +3 双语键（airProviderQuotaGuardSummary / Tag / OffTag）并回填源词典缺失的 2 个 airPlugins* 键，实测 11584/758546。
     // +16 双语键（多 CLI 本机终端切换条与本机代理模式：airLocalCli*），实测 11616/761045。
     // +4 双语键（任务/目录卡片未合入标记：airWorktreeBadge* / airDirPendingWorktree），实测 11624/761417。
-    maxLines: 11624,
-    maxBytes: 761417,
+    // +33 双语键（模型线路小白友好重构：三场景 Tab、小白/专家视图开关、人话分类筛选、卡片折叠规格、终端同步白话说明与全局智能进阶折页），实测 11690/766208。
+    maxLines: 11690,
+    maxBytes: 766208,
     reason: 'generated bilingual dictionary (scripts/generate-i18n.js) — data, not hand-written source',
   }),
   // 第一方文件，不是 vendored/生成物：macOS Agent 原生桥（desktop-agent / cdp-bridge
