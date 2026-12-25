@@ -121,7 +121,9 @@ test('provider page organizes routes, terminal sync, and usage into 3 scene tabs
   assert.match(localCliSource, /viewToggle\.id = 'air-provider-view-toggle'/);
   assert.match(SOURCE, /is-expert-view/);
   assert.match(SOURCE, /air-provider-card-details/, 'specs, subscription, and reset cards stay inside collapsible card details without dropping data');
-  assert.match(SOURCE, /id="air-global-smart-advanced"/, 'unified Global Smart dialog layers advanced evaluation controls in a collapsible fold');
+  const controlsSource = fs.readFileSync(path.join(ROOT, 'public', 'run-config-controls.js'), 'utf8');
+  assert.match(controlsSource, /rc-smart-advanced/, 'shared createSmartSection layers advanced evaluation controls in a collapsible fold for both Global Smart and Auto-Pick');
+  assert.match(SOURCE, /smartSection\.advancedBody \|\| smartSection\.smartBox/, 'Global Smart mounts JEV inside the shared advanced fold');
   assert.match(localCliSource, /air-provider-share-panel/, 'usage & sharing scene preserves share records and share-code import');
   assert.match(SOURCE, /const renderedUsage = page\.querySelector\('\.air-usage'\)/, 'existing full MultiCCAirUsage panel mounts inside the usage scene');
 

@@ -1294,6 +1294,11 @@
         <p class="air-provider-dialog-intro" style="margin:0">${t('airGlobalSmartIntro')}</p>
         <div id="air-global-smart-controls"></div>
         <div class="air-smart-section">
+          <span class="air-smart-section-label">${t('runConfigSmartExcludeLabel')}</span>
+          <p class="air-smart-hint">${t('airGlobalSmartExcludeHint')}</p>
+          <div id="air-global-smart-exclude-host" class="rc-exclude-host"></div>
+        </div>
+        <div class="air-smart-section">
           <span class="air-smart-section-label">${t('airGlobalSmartOptionsLabel')}</span>
           <div class="air-smart-toggles">
             <label class="air-smart-toggle-pill"><input type="checkbox" name="preferMaxQuota"><span>${t('airGlobalSmartPreferMaxQuota')}</span></label>
@@ -1301,18 +1306,6 @@
             <label class="air-smart-toggle-pill"><input type="checkbox" name="allowAutoEffort"><span>${t('airGlobalSmartAutoEffort')}</span></label>
           </div>
         </div>
-        <div class="air-smart-section">
-          <span class="air-smart-section-label">${t('runConfigSmartExcludeLabel')}</span>
-          <p class="air-smart-hint">${t('airGlobalSmartExcludeHint')}</p>
-          <div id="air-global-smart-exclude-host" class="rc-exclude-host"></div>
-        </div>
-        <details id="air-global-smart-advanced" class="air-smart-advanced-fold">
-          <summary>
-            <span>${t('airGlobalSmartAdvancedSummary')}</span>
-            <span id="air-global-smart-adv-badge" class="air-smart-adv-badge">${t('airGlobalSmartAdvancedHint')}</span>
-          </summary>
-          <div id="air-global-smart-advanced-host" class="air-smart-advanced-body"></div>
-        </details>
         <p id="air-global-smart-error" role="alert"></p>
         <div class="air-smart-dialog-foot">
           <button type="button" id="air-global-smart-reset">${t('chatWidthReset')}</button>
@@ -1361,17 +1354,9 @@
       })
       : null;
 
-    const advHost = el('air-global-smart-advanced-host');
-    const advFold = el('air-global-smart-advanced');
-    const advBadge = el('air-global-smart-adv-badge');
     if (smartSection) {
-      smartSection.smartBox.insertBefore(jevHost, smartSection.reevalRow);
-      // 保留原有统一控件，但按小白认知分层：策略偏好留在最上方直出，
-      // 判定器 / JEV / 自定义规则 / 重评间隔 / 智能表同步整块收进可展开的进阶折页。
-      if (advHost && smartSection.smartBox.children.length > 1) {
-        const advChildren = [...smartSection.smartBox.children].slice(1);
-        for (const child of advChildren) advHost.append(child);
-      }
+      const jevTarget = smartSection.advancedBody || smartSection.smartBox;
+      jevTarget.insertBefore(jevHost, smartSection.reevalRow);
       controlsHost.append(smartSection.smartBox);
     }
 
@@ -1441,14 +1426,6 @@
         });
       }
       ensureJevPanel(forceRebuildJev);
-      if (advBadge) {
-        const customized = draft.evaluator !== 'aux'
-          || Boolean(String(draft.customRules || '').trim())
-          || draft.reevalIntervalMs !== GLOBAL_SMART_DEFAULT_REEVAL_MS;
-        advBadge.textContent = customized ? t('airGlobalSmartAdvancedCustomized') : t('airGlobalSmartAdvancedHint');
-        advBadge.classList.toggle('is-custom', customized);
-      }
-      if (advFold && draft.evaluator === 'jev') advFold.open = true;
       renderExcludeList();
     }
 

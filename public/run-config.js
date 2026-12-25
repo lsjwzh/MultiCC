@@ -1899,7 +1899,7 @@
       difficultyRow.node.setAttribute('aria-checked', String(isSmart || isLegacyManual));
       smartSection.sync({ visible: isSmart, preference: smartPreference, evaluator, reevalIntervalMs, poolMode: smartPoolMode, customRules });
       const useJev = isLegacyManual || (isSmart && evaluator === 'jev');
-      const jevContainer = isSmart ? smartSection.smartBox : autoSection;
+      const jevContainer = isSmart ? (smartSection.advancedBody || smartSection.smartBox) : autoSection;
       if (jevHost.parentNode !== jevContainer) jevContainer.insertBefore(jevHost, isSmart ? smartSection.reevalRow : tierRow);
       show(jevHost, useJev);
       show(tierRow, isLegacyManual);
