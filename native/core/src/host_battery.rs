@@ -68,6 +68,7 @@ pub async fn pmset_output() -> Option<String> {
         tokio::process::Command::new("/usr/bin/pmset")
             .args(["-g", "batt"])
             .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
             .output(),
     )

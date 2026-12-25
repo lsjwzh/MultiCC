@@ -31,12 +31,25 @@ struct HoldConfig {
     data: PathBuf,
 }
 
+fn read_hold_signal<R: Read>(mut reader: R) -> io::Result<Option<u8>> {
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => return Ok(None),
+            Ok(_) => return Ok(Some(byte[0])),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn hold_foreground(config: HoldConfig) -> io::Result<()> {
     // The caller owns the write end. EOF means its terminal/process is gone;
     // D disarms the guard after an explicit external stop.
-    let mut byte = [0u8; 1];
-    let count = io::stdin().read(&mut byte)?;
-    if count == 1 && byte[0] == b'D' {
+    if read_hold_signal(io::stdin().lock())? == Some(b'D') {
         return Ok(());
     }
     let status = Command::new(config.node)
@@ -509,10 +522,52 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::io;
+
+    struct ScriptedReader(VecDeque<io::Result<Option<u8>>>);
+
+    impl io::Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.0.pop_front().expect("read past final step")? {
+                Some(byte) => {
+                    buf[0] = byte;
+                    Ok(1)
+                }
+                None => Ok(0),
+            }
+        }
+    }
+
     #[test]
     fn launchd_output_requires_the_exact_pid_field() {
         assert_eq!(super::launchd_pid("{\n  \"PID\" = 123;\n}"), Some(123));
         assert_eq!(super::launchd_pid("{ \"OtherPID\" = 123; }"), None);
         assert_eq!(super::launchd_pid("{\n  \"PID\" = bad;\n}"), None);
+    }
+
+    #[test]
+    fn hold_signal_retries_transient_errors_before_disarm_or_eof() {
+        let disarm = ScriptedReader(VecDeque::from([
+            Err(io::Error::new(io::ErrorKind::Interrupted, "signal")),
+            Ok(Some(b'D')),
+        ]));
+        assert_eq!(super::read_hold_signal(disarm).unwrap(), Some(b'D'));
+
+        let eof = ScriptedReader(VecDeque::from([
+            Err(io::Error::new(io::ErrorKind::Interrupted, "signal")),
+            Err(io::Error::new(io::ErrorKind::WouldBlock, "non-blocking")),
+            Ok(None),
+        ]));
+        assert_eq!(super::read_hold_signal(eof).unwrap(), None);
+
+        let fatal = ScriptedReader(VecDeque::from([Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "broken",
+        ))]));
+        assert_eq!(
+            super::read_hold_signal(fatal).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
     }
 }

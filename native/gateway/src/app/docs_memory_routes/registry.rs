@@ -402,6 +402,7 @@ async fn probe_port(port: u16) -> bool {
 async fn listener_pid(port: u16) -> Option<u32> {
     let mut command = tokio::process::Command::new("lsof");
     command.args(["-nP", &format!("-tiTCP:{port}"), "-sTCP:LISTEN"]);
+    command.stdin(std::process::Stdio::null());
     command.kill_on_drop(true);
     let output = tokio::time::timeout(Duration::from_secs(3), command.output())
         .await

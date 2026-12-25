@@ -44,6 +44,7 @@ async fn tailscale(args: &[&str]) -> io::Result<Output> {
         Duration::from_secs(15),
         tokio::process::Command::new(program)
             .args(args)
+            .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
             .output(),
     )
