@@ -21,6 +21,25 @@
     return btn;
   };
 
+  /** Synchronously close and detach any open Git push/remote modal so
+   *  dialog-to-dialog transitions (e.g. Push -> Change Remote -> Push) are never
+   *  blocked by HTMLDialogElement's async `close` event. */
+  function dismissDialog(dialog) {
+    if (!dialog) return;
+    if (typeof dialog._cleanup === 'function') {
+      try { dialog._cleanup(); } catch (_) {}
+      dialog._cleanup = null;
+    }
+    if (dialog.open && typeof dialog.close === 'function') dialog.close();
+    dialog.remove();
+  }
+
+  function clearExistingDialogs() {
+    for (const existing of [...document.querySelectorAll('.git-push-dialog')]) {
+      dismissDialog(existing);
+    }
+  }
+
   function hostDisplay(remote) {
     if (!remote) return '';
     const repoSlug = [remote.owner, remote.repo].filter(Boolean).join('/');
@@ -204,13 +223,14 @@
 
   /** Upgraded Push Dialog with preflight remote status + structured error recovery. */
   async function openPushDialog({ dirId, dirName, status, api, t, notice, reload, onAskAi }) {
-    if (!dirId || document.querySelector('.git-push-dialog')) return;
+    if (!dirId) return;
+    clearExistingDialogs();
     const dialog = el('dialog', null, 'git-push-dialog');
     const shell = el('div', null, 'git-push-shell');
     const head = el('div', null, 'git-push-head');
     const titleWrap = el('div');
     titleWrap.append(el('span', dirName || t('airGitPushTitle'), 'eyebrow'), el('h2', t('airGitPushTitle')));
-    const closeBtn = button('×', () => dialog.close(), 'git-push-close');
+    const closeBtn = button('×', () => dismissDialog(dialog), 'git-push-close');
     closeBtn.setAttribute('aria-label', t('close'));
     head.append(titleWrap, closeBtn);
     const body = el('div', null, 'git-push-body');
@@ -219,10 +239,8 @@
     document.body.append(dialog);
 
     let stopDeviceFlow = null;
-    dialog.onclose = () => {
-      if (stopDeviceFlow) stopDeviceFlow();
-      dialog.remove();
-    };
+    dialog._cleanup = () => { if (stopDeviceFlow) { stopDeviceFlow(); stopDeviceFlow = null; } };
+    dialog.onclose = () => dismissDialog(dialog);
     dialog.showModal();
 
     let info = null;
@@ -236,7 +254,7 @@
 
     const pushState = info.pushState || {};
     if (pushState.hasRemote === false) {
-      dialog.close();
+      dismissDialog(dialog);
       return openRemoteDialog({ dirId, dirName, api, t, notice, reload, onAskAi });
     }
 
@@ -276,10 +294,10 @@
         const actions = el('div', null, 'git-push-actions');
         actions.append(
           button(t('airGitChangeRemote'), () => {
-            dialog.close();
+            dismissDialog(dialog);
             void openRemoteDialog({ dirId, dirName, api, t, notice, reload, onAskAi });
           }),
-          button(t('cancel'), () => dialog.close()),
+          button(t('cancel'), () => dismissDialog(dialog)),
           button(t('airGitPushConfirm', { n: ahead || 1 }), doPush, 'primary'),
         );
         body.append(actions);
@@ -413,7 +431,7 @@
         const actions = el('div', null, 'git-push-actions is-start');
         actions.append(
           button(t('airGitChangeRemote'), () => {
-            dialog.close();
+            dismissDialog(dialog);
             void openRemoteDialog({ dirId, dirName, api, t, notice, reload, onAskAi });
           }, 'primary'),
           button(t('retry'), doPush),
@@ -447,20 +465,21 @@
 
   /** Remote setup dialog: bind ANY Git URL OR create repo on connected GitHub/GitLab/Gitee. */
   async function openRemoteDialog({ dirId, dirName, api, t, notice, reload, onAskAi }) {
-    if (!dirId || document.querySelector('.git-push-dialog')) return;
+    if (!dirId) return;
+    clearExistingDialogs();
     const dialog = el('dialog', null, 'git-push-dialog');
     const shell = el('div', null, 'git-push-shell');
     const head = el('div', null, 'git-push-head');
     const titleWrap = el('div');
     titleWrap.append(el('span', dirName || t('airGitRemoteTitle'), 'eyebrow'), el('h2', t('airGitRemoteTitle')));
-    const closeBtn = button('×', () => dialog.close(), 'git-push-close');
+    const closeBtn = button('×', () => dismissDialog(dialog), 'git-push-close');
     closeBtn.setAttribute('aria-label', t('close'));
     head.append(titleWrap, closeBtn);
     const body = el('div', null, 'git-push-body');
     shell.append(head, body);
     dialog.append(shell);
     document.body.append(dialog);
-    dialog.onclose = () => dialog.remove();
+    dialog.onclose = () => dismissDialog(dialog);
     dialog.showModal();
 
     body.replaceChildren(el('p', t('airGitReading')));
@@ -519,10 +538,10 @@
             });
             if (reload) await reload();
             if (pushNow.checked) {
-              dialog.close();
+              dismissDialog(dialog);
               void openPushDialog({ dirId, dirName, status: null, api, t, notice, reload, onAskAi });
             } else {
-              dialog.close();
+              dismissDialog(dialog);
               notice(t('airGitRemoteSaved'));
             }
           } catch (err) {
@@ -616,7 +635,7 @@
               description: descInput.value.trim(),
             });
             if (reload) await reload();
-            dialog.close();
+            dismissDialog(dialog);
             void openPushDialog({ dirId, dirName, status: null, api, t, notice, reload, onAskAi });
           } catch (err) {
             statusLine.textContent = err.message || String(err);
