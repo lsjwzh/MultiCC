@@ -8,6 +8,8 @@ use std::{
 };
 
 pub const SV_DIR: &str = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17";
+/// Upstream HuggingFace repo omits `-int8` and hosts both `model.int8.onnx` and `tokens.txt`.
+pub const SV_HF_REPO: &str = "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17";
 pub struct Artifact {
     pub id: &'static str,
     pub file: &'static str,
@@ -46,12 +48,8 @@ impl Artifact {
             );
             [gh.clone(), format!("https://gh-proxy.com/{gh}")]
         } else {
-            ["huggingface.co", "hf-mirror.com"].map(|host| {
-                format!(
-                    "https://{host}/csukuangfj/{SV_DIR}/resolve/main/{}",
-                    self.file
-                )
-            })
+            ["huggingface.co", "hf-mirror.com"]
+                .map(|host| format!("https://{host}/{SV_HF_REPO}/resolve/main/{}", self.file))
         }
     }
 }
@@ -305,5 +303,30 @@ mod tests {
             response_plan(416, 6, None, Some("bytes */6")),
             Ok(ResponsePlan::Complete)
         ));
+    }
+
+    #[test]
+    fn sense_voice_sources_use_upstream_hf_repo_while_keeping_local_dir() {
+        let tokens = &ARTIFACTS[0];
+        let vad = &ARTIFACTS[1];
+        let recognizer = &ARTIFACTS[2];
+
+        assert_eq!(tokens.relative(), format!("{SV_DIR}/tokens.txt"));
+        assert_eq!(
+            tokens.sources(),
+            [
+                "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/tokens.txt".to_string(),
+                "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/tokens.txt".to_string(),
+            ]
+        );
+        assert_eq!(vad.relative(), "silero_vad.onnx");
+        assert_eq!(recognizer.relative(), format!("{SV_DIR}/model.int8.onnx"));
+        assert_eq!(
+            recognizer.sources(),
+            [
+                "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/model.int8.onnx".to_string(),
+                "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/model.int8.onnx".to_string(),
+            ]
+        );
     }
 }
