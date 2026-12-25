@@ -95,6 +95,278 @@ pub fn set_config(root: &Path, home: &Path, v: &Value) -> (u16, Value) {
     (200, cfg)
 }
 
+/// Resolved Aux provider endpoint, credentials, and egress policy.
+/// Reused across turns of a single `multicc-aux-agent` run so exit-IP checks
+/// and provider resolution happen once instead of on every tool turn.
+#[derive(Clone)]
+pub struct ResolvedAuxTarget {
+    pub protocol: String,
+    pub wire: String,
+    pub model: String,
+    pub official: bool,
+    pub codex_official: bool,
+    pub url: String,
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub binding: Option<multicc_core::egress_plugin::EgressBinding>,
+    pub allowed_ips: Vec<String>,
+}
+
+impl ResolvedAuxTarget {
+    pub fn meta_json(&self) -> Value {
+        json!({
+            "protocol": self.protocol,
+            "wireApi": self.wire,
+            "model": self.model,
+        })
+    }
+}
+
+/// Resolves the configured Aux provider from `<root>/aux-config.json` and
+/// prepares endpoint URL, auth headers, and egress policy for multi-turn use.
+pub fn resolve_target(root: &Path, home: &Path) -> Result<ResolvedAuxTarget, String> {
+    let cfg = config(root);
+    let protocol = text(&cfg["protocol"]).to_string();
+    let a = aux_provider(root, home, &protocol, text(&cfg["providerId"]))
+        .map_err(|e| format!("Aux Provider 不可用：{e}"))?;
+    let model = cfg["model"].as_str().unwrap_or(&a.model);
+    if model.is_empty() {
+        return Err("Aux Provider 没有可用模型".into());
+    }
+    resolve_target_from_provider(home, &protocol, &a, model)
+}
+
+fn resolve_target_from_provider(
+    home: &Path,
+    protocol: &str,
+    a: &AuxProvider,
+    model: &str,
+) -> Result<ResolvedAuxTarget, String> {
+    if !matches!(
+        a.wire.as_str(),
+        "messages" | "responses" | "chat_completions"
+    ) {
+        return Err("不支持的 Aux wire API".into());
+    }
+    let binding = multicc_core::egress_plugin::parse_egress_binding(a.record.get("egressBinding"))
+        .map_err(|_| "Aux Provider 专用出口配置无效")?;
+    let mut headers = std::collections::BTreeMap::new();
+    let mut resolved_model = model.to_string();
+    let account_id = text(&a.config["officialAccount"]["id"]);
+    if !account_id.is_empty() && !account::valid_account(account_id) {
+        return Err("官方账号标识无效".into());
+    }
+    let codex_official = a.wire != "messages" && a.official;
+    let url = if a.wire == "messages" {
+        let env = &a.config["env"];
+        headers.insert("anthropic-version".into(), "2023-06-01".into());
+        let base = if a.official {
+            let now = chrono::Utc::now().timestamp_millis();
+            let token = if account_id.is_empty() {
+                std::fs::read_to_string(account::cli_credentials_file(home))
+                    .ok()
+                    .and_then(|s| account::global_claude_token(&provider_credentials::cli(&s), now))
+            } else {
+                account::peek_claude_token(home, account_id, now)
+            }
+            .ok_or("Aux Provider 不可用：官方账号未登录")?;
+            headers.insert("authorization".into(), format!("Bearer {token}"));
+            headers.insert("anthropic-beta".into(), "oauth-2025-04-20".into());
+            "https://api.anthropic.com"
+        } else {
+            if let Some(token) = env["ANTHROPIC_AUTH_TOKEN"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
+                headers.insert("authorization".into(), format!("Bearer {token}"));
+            }
+            if let Some(key) = env["ANTHROPIC_API_KEY"].as_str().filter(|s| !s.is_empty()) {
+                headers.insert("x-api-key".into(), key.into());
+            }
+            for &(tier, key) in multicc_core::provider_settings_config::ALIAS_TIER_KEYS {
+                if model.eq_ignore_ascii_case(tier) {
+                    if let Some(mapped) = env[key].as_str().filter(|s| !s.is_empty()) {
+                        resolved_model = mapped.to_string();
+                    }
+                }
+            }
+            text(&env["ANTHROPIC_BASE_URL"])
+        };
+        format!("{}/v1/messages?beta=true", base.trim_end_matches('/'))
+    } else if a.official {
+        let auth = provider_store::read(&account::codex_auth_file(home, account_id))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let cred = provider_credentials::codex_credential(
+            &auth,
+            chrono::Utc::now().timestamp_millis() as f64,
+        );
+        if cred["ok"] != true {
+            return Err("Aux Provider 不可用：官方账号未登录".into());
+        }
+        multicc_cpr::codex_official::headers(
+            &mut headers,
+            text(&cred["accessToken"]),
+            text(&cred["accountId"]),
+        );
+        "https://chatgpt.com/backend-api/codex/responses".into()
+    } else {
+        headers.insert(
+            "authorization".into(),
+            format!("Bearer {}", text(&a.config["auth"]["OPENAI_API_KEY"])),
+        );
+        let suffix = if a.wire == "responses" {
+            "/responses"
+        } else {
+            "/chat/completions"
+        };
+        let base = a.base.trim_end_matches('/');
+        if base.ends_with(suffix) {
+            base.into()
+        } else {
+            format!("{base}{suffix}")
+        }
+    };
+    let u = url::Url::parse(&url).map_err(|_| "Aux Provider URL 无效")?;
+    if !matches!(u.scheme(), "http" | "https") || !u.username().is_empty() || u.password().is_some()
+    {
+        return Err("Aux Provider URL 无效".into());
+    }
+    Ok(ResolvedAuxTarget {
+        protocol: protocol.to_string(),
+        wire: a.wire.clone(),
+        model: resolved_model,
+        official: a.official,
+        codex_official,
+        url,
+        headers,
+        binding,
+        allowed_ips: multicc_core::provider_writes::normalize_egress_ip_allowlist(
+            a.record.get("egressIpAllowlist"),
+        ),
+    })
+}
+
+/// Reusable HTTP session for multi-turn Aux agent requests.
+/// Builds the client (direct or egress proxy) and verifies exit IP once on connect.
+pub struct AuxHttpSession {
+    client: reqwest::Client,
+    target: ResolvedAuxTarget,
+    secrets: Vec<String>,
+}
+
+impl AuxHttpSession {
+    pub async fn connect_from_config(
+        root: std::path::PathBuf,
+        home: std::path::PathBuf,
+    ) -> Result<Self, String> {
+        let target = tokio::task::spawn_blocking(move || resolve_target(&root, &home))
+            .await
+            .map_err(|_| "Aux transport unavailable".to_string())??;
+        Self::connect(target).await
+    }
+
+    pub async fn connect(target: ResolvedAuxTarget) -> Result<Self, String> {
+        let client = build_client(target.binding.as_ref()).await?;
+        verify_exit(
+            &client,
+            &target.allowed_ips,
+            &["https://checkip.amazonaws.com", "https://icanhazip.com"],
+        )
+        .await?;
+        let secrets = collect_secrets(&target.headers);
+        Ok(Self {
+            client,
+            target,
+            secrets,
+        })
+    }
+
+    pub fn target(&self) -> &ResolvedAuxTarget {
+        &self.target
+    }
+
+    pub async fn post_json(&self, body: &Value, timeout_ms: u64) -> Result<Value, String> {
+        let mut payload = body.clone();
+        if self.target.codex_official {
+            multicc_cpr::codex_official::body(&mut payload);
+        }
+        let started = Instant::now();
+        match send_raw_once(
+            &self.client,
+            &self.target.url,
+            &self.target.headers,
+            &payload,
+            &self.target.wire,
+            timeout_ms,
+            &self.secrets,
+        )
+        .await
+        {
+            Ok(v) => Ok(v),
+            Err((Some(code), err_msg))
+                if payload.get("thinking").is_some()
+                    && should_retry_without_thinking(code, &err_msg) =>
+            {
+                let elapsed = started.elapsed().as_millis() as u64;
+                let remaining = timeout_ms.saturating_sub(elapsed);
+                if remaining < 300 {
+                    return Err(err_msg);
+                }
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.remove("thinking");
+                }
+                send_raw_once(
+                    &self.client,
+                    &self.target.url,
+                    &self.target.headers,
+                    &payload,
+                    &self.target.wire,
+                    remaining,
+                    &self.secrets,
+                )
+                .await
+                .map_err(|(_, e)| e)
+            }
+            Err((_, err_msg)) => Err(err_msg),
+        }
+    }
+}
+
+async fn build_client(
+    binding: Option<&multicc_core::egress_plugin::EgressBinding>,
+) -> Result<reqwest::Client, String> {
+    if let Some(binding) = binding {
+        let mut builder = multicc_core::tls::apply_extra_ca_certs(
+            reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()),
+        );
+        let url = crate::egress_runtime::resolve_egress_proxy_url(binding)
+            .await
+            .map_err(|_| "Aux Provider 专用出口不可用")?;
+        let proxy = reqwest::Proxy::all(url).map_err(|_| "Aux Provider 专用出口配置无效")?;
+        builder = builder.proxy(proxy);
+        builder
+            .build()
+            .map_err(|_| "Aux transport unavailable".to_string())
+    } else {
+        direct_client()
+    }
+}
+
+fn collect_secrets(headers: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+    headers
+        .iter()
+        .filter(|(k, _)| {
+            matches!(
+                k.as_str(),
+                "authorization" | "x-api-key" | "chatgpt-account-id"
+            )
+        })
+        .map(|(_, v)| v.strip_prefix("Bearer ").unwrap_or(v).to_owned())
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
 struct Request {
     binding: Option<multicc_core::egress_plugin::EgressBinding>,
     allowed_ips: Vec<String>,
@@ -244,7 +516,7 @@ fn message(error: &Value, fallback: &str) -> String {
         .or(error["error"].as_str());
     sanitize_public_text(raw, fallback)
 }
-fn parse(wire: &str, sse: bool, data: &str) -> Result<String, String> {
+fn decode_wire_envelope(wire: &str, sse: bool, data: &str) -> Result<Value, String> {
     let v: Value = if wire == "responses" && sse {
         let mut completed = None;
         for payload in multicc_core::aux_http::payloads(&multicc_core::js::JsString::from(data)) {
@@ -273,6 +545,11 @@ fn parse(wire: &str, sse: bool, data: &str) -> Result<String, String> {
     if matches!(v["status"].as_str(), Some("failed" | "incomplete")) {
         return Err(format!("Aux response {}", text(&v["status"])));
     }
+    Ok(v)
+}
+
+fn parse(wire: &str, sse: bool, data: &str) -> Result<String, String> {
+    let v = decode_wire_envelope(wire, sse, data)?;
     let blocks = |v: &Value| v.as_array().cloned().unwrap_or_default();
     let out = match wire {
         "messages" => {
@@ -376,6 +653,77 @@ fn should_retry_without_thinking(status: u16, msg: &str) -> bool {
         || lower.contains("unsupported")
         || lower.contains("extra inputs")
         || lower.contains("invalid")
+}
+
+async fn send_raw_once(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &std::collections::BTreeMap<String, String>,
+    body: &Value,
+    wire: &str,
+    timeout: u64,
+    secrets: &[String],
+) -> Result<Value, (Option<u16>, String)> {
+    let mut req = client
+        .post(url)
+        .timeout(Duration::from_millis(timeout))
+        .header("content-type", "application/json")
+        .body(body.to_string());
+    for (k, v) in headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    let mut res = req.send().await.map_err(|e| {
+        if e.is_timeout() {
+            (None, "timeout".to_string())
+        } else {
+            (None, "Aux connection failed".to_string())
+        }
+    })?;
+    let status = res.status();
+    let sse = res
+        .headers()
+        .get("content-type")
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|s| s.contains("text/event-stream"));
+    let mut data = vec![];
+    while let Some(b) = res.chunk().await.map_err(|e| {
+        if e.is_timeout() {
+            (None, "timeout".to_string())
+        } else {
+            (
+                None,
+                "Aux response disconnected before completion".to_string(),
+            )
+        }
+    })? {
+        if data.len() + b.len() > 16 * 1024 * 1024 {
+            return Err((None, "Aux response exceeds size limit".to_string()));
+        }
+        data.extend_from_slice(&b);
+    }
+    let raw_body = String::from_utf8_lossy(&data);
+    let redact = |mut s: String| {
+        for secret in secrets {
+            s = s.replace(secret, "[REDACTED]");
+        }
+        s
+    };
+    if status.as_u16() >= 400 {
+        let code = status.as_u16();
+        let default = format!("HTTP {code}");
+        let msg = match serde_json::from_str::<Value>(&raw_body) {
+            Ok(v) => message(&v, &default),
+            Err(_) => sanitize_public_text(
+                Some(&redact(format!(
+                    "{default}: {}",
+                    raw_body.chars().take(200).collect::<String>()
+                ))),
+                &default,
+            ),
+        };
+        return Err((Some(code), redact(msg)));
+    }
+    decode_wire_envelope(wire, sse, &raw_body).map_err(|e| (None, redact(e)))
 }
 
 async fn send_once(

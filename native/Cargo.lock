@@ -1733,6 +1733,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "multicc-aux-agent"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "libc",
+ "multicc-cli-relay",
+ "multicc-core",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "multicc-cdpd"
 version = "0.4.1"
 dependencies = [
@@ -1885,6 +1899,7 @@ dependencies = [
  "hyper-util",
  "if-addrs",
  "libc",
+ "multicc-aux-agent",
  "multicc-cli-bridges",
  "multicc-cli-relay",
  "multicc-cli-runner",

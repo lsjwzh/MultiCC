@@ -1,0 +1,27 @@
+[package]
+name = "multicc-aux-agent"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "multicc_aux_agent"
+path = "src/lib.rs"
+
+[[bin]]
+name = "multicc-aux-agent"
+path = "src/bin/aux-agent.rs"
+
+[dependencies]
+chrono = "0.4"
+multicc-cli-relay = { path = "../cli-relay" }
+multicc-core = { path = "../core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "io-std", "signal", "fs", "process"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+axum = "0.8"

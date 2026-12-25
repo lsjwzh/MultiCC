@@ -207,18 +207,54 @@ impl Runtime {
                     let start = std::time::Instant::now();
                     let runtime = self.clone();
                     children.spawn(async move {
-                        let request = aux_transport::execute(root, home, job);
+                        let is_agent = multicc_aux_agent::is_agent_job(&job);
+                        let (agent_cancel_tx, agent_cancel_rx) = watch::channel(false);
+                        let events_tx = if is_agent {
+                            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                            let ws_events = runtime.events.clone();
+                            let task_for_ev = task.clone();
+                            tokio::spawn(async move {
+                                while let Some(ev) = rx.recv().await {
+                                    if ws_events.receiver_count() > 0 {
+                                        let _ = ws_events.send(json!({
+                                            "type": "aux_agent_event",
+                                            "task": task_for_ev,
+                                            "event": ev,
+                                        }));
+                                    }
+                                }
+                            });
+                            Some(tx)
+                        } else {
+                            None
+                        };
+                        let request = async move {
+                            if is_agent {
+                                multicc_aux_agent::run_aux_job(
+                                    root,
+                                    home,
+                                    job,
+                                    Some(agent_cancel_rx),
+                                    events_tx,
+                                )
+                                .await
+                            } else {
+                                aux_transport::execute(root, home, job).await
+                            }
+                        };
                         tokio::pin!(request);
                         loop {
                             tokio::select! {
                                 biased;
                                 change = cancellations.changed() => {
                                     if change.is_err() {
+                                        let _ = agent_cancel_tx.send(true);
                                         super::memory_auto::on_aux_job_cancelled(&task);
                                         return None;
                                     }
                                     let key = id.clone();
                                     if matches!(runtime.with_db(move |db| db.result(&key)).await, Ok(Some(_))) {
+                                        let _ = agent_cancel_tx.send(true);
                                         super::memory_auto::on_aux_job_cancelled(&task);
                                         return None;
                                     }
@@ -274,6 +310,9 @@ impl Runtime {
                                 frame["result"] = answer["result"].clone();
                             } else {
                                 frame["error"] = answer["error"].clone();
+                            }
+                            if meta["agent"].is_object() {
+                                frame["agent"] = meta["agent"].clone();
                             }
                             let _=self.events.send(frame);let _=self.events.send(json!({"type":"aux_health","health":status["health"]}));
                         }
