@@ -329,6 +329,14 @@ while IFS= read -r line; do
                 *'write-noauto-file'*)
                     printf 'uncommitted worktree content\n' > dirty_work.txt
                     ;;
+                *'advance-main-mid-turn'*)
+                    if [ -f "$HOME/main-repo-path.txt" ]; then
+                        main_repo=$(cat "$HOME/main-repo-path.txt")
+                        printf 'mid-turn main update\n' > "$main_repo/mid_turn.txt"
+                        git -C "$main_repo" add mid_turn.txt
+                        git -C "$main_repo" commit -m "mid-turn main advance" >/dev/null 2>&1
+                    fi
+                    ;;
             esac
             printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}'
             printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0,"usage":{}}'
@@ -387,6 +395,11 @@ done
             )
             .unwrap();
             fs::write(state.join("sessions.json"), "[]").unwrap();
+            fs::write(
+                state.join("main-repo-path.txt"),
+                repo.to_string_lossy().as_bytes(),
+            )
+            .unwrap();
 
             let binary = dir.join("claude-fixture");
             fs::write(&binary, FAKE_CLAUDE).unwrap();
@@ -407,6 +420,7 @@ done
                 .env("HOME", &state)
                 .env("MULTICC_DATA_DIR", &state)
                 .env("MULTICC_CLAUDE_BIN", &binary)
+                .env("TEST_MAIN_REPO", &repo)
                 .env("GIT_AUTHOR_NAME", "Test")
                 .env("GIT_AUTHOR_EMAIL", "test@example.com")
                 .env("GIT_COMMITTER_NAME", "Test")
@@ -489,6 +503,10 @@ done
         }
 
         fn create_chat_session(&self, auto_commit: bool) -> String {
+            self.create_chat_session_with_worktree(auto_commit).0
+        }
+
+        fn create_chat_session_with_worktree(&self, auto_commit: bool) -> (String, PathBuf) {
             let created = self.send_json(
                 "POST",
                 "/api/directories/dir-1/sessions",
@@ -503,6 +521,11 @@ done
                 .as_str()
                 .unwrap_or_else(|| panic!("expected session id: {created}"))
                 .to_owned();
+            let wt = PathBuf::from(
+                created["worktreePath"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("expected worktreePath: {created}")),
+            );
             if !auto_commit {
                 let patched = self.send_json(
                     "PATCH",
@@ -511,7 +534,7 @@ done
                 );
                 assert_eq!(patched["autoCommit"], json!(false), "{patched}");
             }
-            id
+            (id, wt)
         }
 
         fn get_json(&self, path: &str) -> Value {
@@ -757,5 +780,328 @@ done
         }
         assert_eq!(refreshed["dirty"], json!(true), "{refreshed}");
         assert_eq!(refreshed["mergeReady"], json!(true), "{refreshed}");
+    }
+
+    async fn materialize_session_worktree(
+        gw: &StandaloneGateway,
+        sid: &str,
+        wt: &Path,
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        seen: &mut Vec<Value>,
+    ) {
+        if wt.exists() {
+            return;
+        }
+        socket
+            .send(Message::Text(
+                json!({
+                    "type": "user_message",
+                    "taskShell": true,
+                    "text": "materialize-worktree",
+                    "clientMsgId": "materialize-1",
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            let frame = read_ws_json(gw, socket, seen).await;
+            if frame["type"] == "stream_end" {
+                break;
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let frame = read_ws_json(gw, socket, seen).await;
+            if frame["type"] == "session_queue" && frame["state"] == "idle" {
+                break;
+            }
+        }
+        assert!(
+            wt.exists(),
+            "expected worktree to materialize for {sid} at {}",
+            wt.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn standalone_merge_status_triggers_background_ff_only_and_skips_ahead() {
+        let gw = StandaloneGateway::start("auto-sync-ff");
+        let (sid, wt) = gw.create_chat_session_with_worktree(false);
+
+        let req = format!("ws://127.0.0.1:{}/ws/chat?session={sid}", gw.port)
+            .into_client_request()
+            .unwrap();
+        let (mut socket, _) = connect_async(req).await.expect("ws connect");
+        let mut seen = Vec::new();
+        loop {
+            let frame = read_ws_json(&gw, &mut socket, &mut seen).await;
+            if frame["type"] == "system" && frame["subtype"] == "init" {
+                break;
+            }
+        }
+        materialize_session_worktree(&gw, &sid, &wt, &mut socket, &mut seen).await;
+
+        // Advance main by 1 commit while worktree is clean and ahead == 0.
+        fs::write(gw.repo.join("main_v2.txt"), "from main\n").unwrap();
+        git_ok(&gw.repo, &["add", "main_v2.txt"]);
+        git_ok(&gw.repo, &["commit", "-m", "main v2"]);
+        let main_head = git_ok(&gw.repo, &["rev-parse", "HEAD"]);
+
+        // Single-session merge-status returns immediately and triggers background ff-only.
+        let _ = gw.get_json(&format!("/api/sessions/{sid}/merge-status?refresh=1"));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_synced_merge_status = false;
+        while Instant::now() < deadline && !saw_synced_merge_status {
+            let frame = read_ws_json(&gw, &mut socket, &mut seen).await;
+            assert!(
+                !(frame["type"] == "system" && frame["subtype"] == "auto_sync"),
+                "background ff-only must stay silent without chat spam: {frame}"
+            );
+            if frame["type"] == "merge_status" && frame["mergeState"]["behind"] == json!(0) {
+                saw_synced_merge_status = true;
+            }
+        }
+        assert!(
+            saw_synced_merge_status,
+            "expected merge_status broadcast with behind=0"
+        );
+        assert_eq!(git_ok(&wt, &["rev-parse", "HEAD"]), main_head);
+        assert_eq!(
+            fs::read_to_string(wt.join("main_v2.txt")).unwrap(),
+            "from main\n"
+        );
+
+        // Now diverge: 1 local commit on worktree and 1 new commit on main.
+        fs::write(wt.join("local.txt"), "local\n").unwrap();
+        git_ok(&wt, &["add", "local.txt"]);
+        git_ok(&wt, &["commit", "-m", "local work"]);
+        let wt_head_before = git_ok(&wt, &["rev-parse", "HEAD"]);
+
+        fs::write(gw.repo.join("main_v3.txt"), "v3\n").unwrap();
+        git_ok(&gw.repo, &["add", "main_v3.txt"]);
+        git_ok(&gw.repo, &["commit", "-m", "main v3"]);
+
+        let diverged = gw.get_json(&format!("/api/sessions/{sid}/merge-status?refresh=1"));
+        assert_eq!(diverged["ahead"], json!(1), "{diverged}");
+        assert_eq!(diverged["behind"], json!(1), "{diverged}");
+
+        // Viewing merge-status must NEVER rebase a branch with ahead > 0.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(git_ok(&wt, &["rev-parse", "HEAD"]), wt_head_before);
+        assert!(!wt.join("main_v3.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn standalone_turn_start_auto_rebases_clean_ahead_and_injects_notice() {
+        let gw = StandaloneGateway::start("auto-sync-rebase");
+        let (sid, wt) = gw.create_chat_session_with_worktree(false);
+
+        let req = format!("ws://127.0.0.1:{}/ws/chat?session={sid}", gw.port)
+            .into_client_request()
+            .unwrap();
+        let (mut socket, _) = connect_async(req).await.expect("ws connect");
+        let mut seen = Vec::new();
+        loop {
+            let frame = read_ws_json(&gw, &mut socket, &mut seen).await;
+            if frame["type"] == "system" && frame["subtype"] == "init" {
+                break;
+            }
+        }
+        materialize_session_worktree(&gw, &sid, &wt, &mut socket, &mut seen).await;
+
+        // Diverge cleanly: feature.txt in worktree, main_v2.txt on main.
+        fs::write(wt.join("feature.txt"), "feat\n").unwrap();
+        git_ok(&wt, &["add", "feature.txt"]);
+        git_ok(&wt, &["commit", "-m", "worktree feat"]);
+
+        fs::write(gw.repo.join("main_v2.txt"), "main v2\n").unwrap();
+        git_ok(&gw.repo, &["add", "main_v2.txt"]);
+        git_ok(&gw.repo, &["commit", "-m", "main v2"]);
+        let main_head = git_ok(&gw.repo, &["rev-parse", "HEAD"]);
+
+        socket
+            .send(Message::Text(
+                json!({
+                    "type": "user_message",
+                    "taskShell": true,
+                    "text": "hello-after-rebase",
+                    "clientMsgId": "as-rb-1",
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        let mut saw_stream_end = false;
+        let mut saw_merge_status = false;
+        let mut auto_sync_msg = None;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && (!saw_stream_end || auto_sync_msg.is_none()) {
+            let frame = read_ws_json(&gw, &mut socket, &mut seen).await;
+            if frame["type"] == "stream_end" {
+                saw_stream_end = true;
+            } else if frame["type"] == "merge_status" && frame["mergeState"]["behind"] == json!(0) {
+                saw_merge_status = true;
+            } else if frame["type"] == "system" && frame["subtype"] == "auto_sync" {
+                auto_sync_msg = frame["message"].as_str().map(str::to_owned);
+            }
+        }
+
+        assert!(saw_stream_end, "expected stream_end");
+        assert!(saw_merge_status, "expected merge_status behind=0");
+        let msg = auto_sync_msg.expect("expected auto_sync system message");
+        assert!(
+            msg.contains("已自动 rebase 到 main") && msg.contains("+1"),
+            "unexpected auto_sync notice: {msg}"
+        );
+
+        let received = fs::read_to_string(gw.state.join("received-prompts.jsonl")).unwrap();
+        assert!(
+            received.contains("[Worktree auto-sync]") && received.contains("rebase"),
+            "expected [Worktree auto-sync] context notice in prompt: {received}"
+        );
+        git_ok(&wt, &["merge-base", "--is-ancestor", &main_head, "HEAD"]);
+        assert_eq!(
+            fs::read_to_string(wt.join("main_v2.txt")).unwrap(),
+            "main v2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(wt.join("feature.txt")).unwrap(),
+            "feat\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn standalone_turn_start_conflict_rolls_back_and_completes_turn() {
+        let gw = StandaloneGateway::start("auto-sync-conflict");
+        let (sid, wt) = gw.create_chat_session_with_worktree(false);
+
+        let req = format!("ws://127.0.0.1:{}/ws/chat?session={sid}", gw.port)
+            .into_client_request()
+            .unwrap();
+        let (mut socket, _) = connect_async(req).await.expect("ws connect");
+        let mut seen = Vec::new();
+        loop {
+            let frame = read_ws_json(&gw, &mut socket, &mut seen).await;
+            if frame["type"] == "system" && frame["subtype"] == "init" {
+                break;
+            }
+        }
+        materialize_session_worktree(&gw, &sid, &wt, &mut socket, &mut seen).await;
+
+        // Conflicting edits on README.md.
+        fs::write(wt.join("README.md"), "worktree version\n").unwrap();
+        git_ok(&wt, &["add", "README.md"]);
+        git_ok(&wt, &["commit", "-m", "wt readme"]);
+        let wt_head_before = git_ok(&wt, &["rev-parse", "HEAD"]);
+
+        fs::write(gw.repo.join("README.md"), "main version\n").unwrap();
+        git_ok(&gw.repo, &["add", "README.md"]);
+        git_ok(&gw.repo, &["commit", "-m", "main readme"]);
+
+        socket
+            .send(Message::Text(
+                json!({
+                    "type": "user_message",
+                    "taskShell": true,
+                    "text": "hello-with-conflict",
+                    "clientMsgId": "as-cf-1",
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        let mut saw_stream_end = false;
+        let mut conflict_msg = None;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && (!saw_stream_end || conflict_msg.is_none()) {
+            let frame = read_ws_json(&gw, &mut socket, &mut seen).await;
+            if frame["type"] == "stream_end" {
+                saw_stream_end = true;
+            } else if frame["type"] == "system" && frame["subtype"] == "auto_sync" {
+                conflict_msg = frame["message"].as_str().map(str::to_owned);
+            }
+        }
+
+        assert!(
+            saw_stream_end,
+            "turn must not be blocked by rebase conflict"
+        );
+        let msg = conflict_msg.expect("expected conflict auto_sync system notice");
+        assert!(
+            msg.contains("发现冲突，已无损回滚"),
+            "unexpected conflict message: {msg}"
+        );
+        assert_eq!(git_ok(&wt, &["rev-parse", "HEAD"]), wt_head_before);
+        assert!(git_ok(&wt, &["status", "--porcelain"]).is_empty());
+        assert_eq!(
+            fs::read_to_string(wt.join("README.md")).unwrap(),
+            "worktree version\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn standalone_post_turn_noop_fast_forwards_when_main_advanced_mid_turn() {
+        let gw = StandaloneGateway::start("auto-sync-post-turn");
+        let (sid, wt) = gw.create_chat_session_with_worktree(false);
+
+        let req = format!("ws://127.0.0.1:{}/ws/chat?session={sid}", gw.port)
+            .into_client_request()
+            .unwrap();
+        let (mut socket, _) = connect_async(req).await.expect("ws connect");
+        let mut seen = Vec::new();
+        loop {
+            let frame = read_ws_json(&gw, &mut socket, &mut seen).await;
+            if frame["type"] == "system" && frame["subtype"] == "init" {
+                break;
+            }
+        }
+
+        socket
+            .send(Message::Text(
+                json!({
+                    "type": "user_message",
+                    "taskShell": true,
+                    "text": "advance-main-mid-turn",
+                    "clientMsgId": "as-pt-1",
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        let mut saw_stream_end = false;
+        let mut saw_synced_merge_status = false;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && (!saw_stream_end || !saw_synced_merge_status) {
+            let frame = read_ws_json(&gw, &mut socket, &mut seen).await;
+            if frame["type"] == "stream_end" {
+                saw_stream_end = true;
+            } else if frame["type"] == "merge_status" && frame["mergeState"]["behind"] == json!(0) {
+                saw_synced_merge_status = true;
+            }
+        }
+
+        assert!(saw_stream_end, "expected stream_end");
+        assert!(
+            saw_synced_merge_status,
+            "expected post-turn ff-only to publish merge_status behind=0"
+        );
+        let main_head = git_ok(&gw.repo, &["rev-parse", "HEAD"]);
+        assert_eq!(git_ok(&wt, &["rev-parse", "HEAD"]), main_head);
+        assert_eq!(
+            fs::read_to_string(wt.join("mid_turn.txt")).unwrap(),
+            "mid-turn main update\n"
+        );
     }
 }

@@ -120,6 +120,30 @@ impl Cache {
     }
 
     pub(crate) fn get(self: &Arc<Self>, session: &Value, dir: &Value) -> Value {
+        self.get_inner(session, dir, None)
+    }
+
+    /// Like `get`, but invokes `on_probe` when a newly spawned background probe
+    /// completes (used by single-session `GET /api/sessions/:id/merge-status`
+    /// to trigger an asynchronous fast-forward without blocking the response).
+    pub(crate) fn get_and_then<F>(
+        self: &Arc<Self>,
+        session: &Value,
+        dir: &Value,
+        on_probe: F,
+    ) -> Value
+    where
+        F: FnOnce(Value) + Send + 'static,
+    {
+        self.get_inner(session, dir, Some(Box::new(on_probe)))
+    }
+
+    fn get_inner(
+        self: &Arc<Self>,
+        session: &Value,
+        dir: &Value,
+        on_probe: Option<Box<dyn FnOnce(Value) + Send>>,
+    ) -> Value {
         let id = text(&session["id"]).to_owned();
         if id.is_empty()
             || dir.is_null()
@@ -157,6 +181,7 @@ impl Cache {
         handle.spawn(async move {
             let _permit = cache.permits.acquire().await;
             let next = probe(&dir, &session).await;
+            let probed = next.clone();
             let changed = {
                 let mut entries = cache.entries.lock().unwrap();
                 if let Some(entry) = entries.get_mut(&id).filter(|e| e.requested == requested) {
@@ -174,6 +199,9 @@ impl Cache {
             };
             if changed {
                 cache.notify_change();
+            }
+            if let Some(callback) = on_probe {
+                callback(probed);
             }
         });
         state

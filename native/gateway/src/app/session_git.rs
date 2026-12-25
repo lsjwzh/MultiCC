@@ -31,6 +31,7 @@ use crate::app::express::{self, RequestCtx};
 use crate::app::App;
 
 pub(crate) mod auto_commit;
+pub(crate) mod auto_sync;
 mod native;
 
 #[derive(Clone, Copy)]
@@ -583,7 +584,8 @@ async fn merge_status(ctx: &RequestCtx, backend: GitBackend<'_>) -> Response<Bod
         return response;
     }
     let refresh = q_is_one(ctx, "refresh") || q_is_one(ctx, "fresh");
-    match merge_state(backend, ctx, &id, refresh, true).await {
+    let priority = ctx.method == Method::GET;
+    match merge_state(backend, ctx, &id, refresh, priority).await {
         Ok(value) => express::json(ctx, 200, &value, &[]),
         Err(response) => response,
     }

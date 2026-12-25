@@ -430,6 +430,11 @@ pub(super) async fn prepare_turn(
         Ok(None) => {}
         Err(error) => eprintln!("[multicc/notes] deliver: {error}"),
     }
+    if !is_system_session {
+        if let Some(notice) = crate::app::session_git::auto_sync::sync_before_turn(app, id).await {
+            reference_seed.push_str(&notice);
+        }
+    }
     if question.notification != V::Null {
         host.publish(id, question.notification, false);
     }
