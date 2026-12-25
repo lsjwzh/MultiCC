@@ -48,6 +48,7 @@ class AirPaletteItem {
     this.taskId = '',
     this.scheduled = false,
     this.scheduleEnabled = true,
+    this.task,
   });
 
   final AirPaletteKind kind;
@@ -59,6 +60,7 @@ class AirPaletteItem {
   final String taskId;
   final bool scheduled;
   final bool scheduleEnabled;
+  final AirTask? task;
 
   String get kindLabel => kind == AirPaletteKind.task ? '任务' : '目录';
 }
@@ -105,6 +107,7 @@ List<AirPaletteItem> airPaletteCandidates(
         detail: '${nameOf(task.dirId)} · ${airTaskSpec(task).label}',
         scheduled: task.scheduled,
         scheduleEnabled: task.scheduleEnabled,
+        task: task,
       ),
     );
     if (tasks.length >= (needle.isEmpty ? 6 : 8)) break;
@@ -353,6 +356,10 @@ class _ItemRow extends StatelessWidget {
                     ],
                   ),
                 ),
+                if (task && item.task?.worktreeChanges?.pending == true) ...[
+                  const SizedBox(width: 6),
+                  AirWorktreeChangeBadge(task: item.task!),
+                ],
                 const SizedBox(width: 8),
                 Container(
                   padding: const EdgeInsets.symmetric(

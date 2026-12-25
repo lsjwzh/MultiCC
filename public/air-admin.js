@@ -248,26 +248,47 @@
     return badge;
   }
 
+  function worktreeChangeParts(task) {
+    const changes = task?.worktreeChanges;
+    if (!changes || typeof changes !== 'object') return null;
+    const dirty = changes.dirty === true;
+    const ahead = Math.max(0, Number.parseInt(changes.ahead, 10) || 0);
+    if (!dirty && !ahead) return null;
+    return { dirty, ahead };
+  }
+
   /**
    * 外层任务卡只标「还有改动没交付」：dirty 是未提交文件，ahead 是已经提交但尚未
    * 合回基分支。behind 代表需要同步基分支，不属于这枚图标的语义，客户端不推断它。
    */
   function worktreeChangeLabel(task) {
-    const changes = task?.worktreeChanges;
-    if (!changes || typeof changes !== 'object') return '';
-    const dirty = changes.dirty === true;
-    const ahead = Math.max(0, Number.parseInt(changes.ahead, 10) || 0);
-    if (dirty && ahead) return t('airWorktreePendingBoth', { n: ahead });
-    if (dirty) return t('airWorktreePendingDirty');
-    if (ahead) return t('airWorktreePendingAhead', { n: ahead });
-    return '';
+    const parts = worktreeChangeParts(task);
+    if (!parts) return '';
+    if (parts.dirty && parts.ahead) return t('airWorktreePendingBoth', { n: parts.ahead });
+    if (parts.dirty) return t('airWorktreePendingDirty');
+    return t('airWorktreePendingAhead', { n: parts.ahead });
   }
 
-  /** 静态的 worktree 待交付图标；tooltip 与无障碍名说清是哪一种改动。 */
-  function worktreeChangeBadge(task) {
+  function worktreeChangeText(task, { compact = false } = {}) {
+    const parts = worktreeChangeParts(task);
+    if (!parts) return '';
+    if (compact) {
+      if (parts.dirty && parts.ahead) return `●+${parts.ahead}`;
+      if (parts.dirty) return '●';
+      return `+${parts.ahead}`;
+    }
+    if (parts.dirty && parts.ahead) return t('airWorktreeBadgeBoth', { n: parts.ahead });
+    if (parts.dirty) return t('airWorktreeBadgeDirty');
+    return t('airWorktreeBadgeAhead', { n: parts.ahead });
+  }
+
+  /** 静态的 worktree 待交付胶囊；完整说明留在 tooltip 与 aria-label。 */
+  function worktreeChangeBadge(task, options = {}) {
     const label = worktreeChangeLabel(task);
     if (!label) return null;
-    const badge = make('span', '⎇', 'worktree-change-badge');
+    const compact = options?.compact === true;
+    const text = worktreeChangeText(task, { compact });
+    const badge = make('span', `⎇ ${text}`, compact ? 'worktree-change-badge is-compact' : 'worktree-change-badge');
     badge.title = label;
     badge.setAttribute('role', 'img');
     badge.setAttribute('aria-label', label);
@@ -837,12 +858,18 @@
       const needs = context.data.taskStats?.[directory.id]?.needs
         ?? todos.filter(task => task.dirId === directory.id).length;
       const needsBadge = needs ? [make('small', `${t('airNeedsMeFilter')} ${needs}`, 'directory-card-needs')] : [];
+      const pendingWorktree = context.data.taskStats?.[directory.id]?.pendingWorktree
+        ?? dirTasks.filter(task => task.status !== 'archived' && worktreeChangeLabel(task)).length;
+      const pendingBadge = pendingWorktree
+        ? [make('small', `⎇ ${t('airDirPendingWorktree', { n: pendingWorktree })}`, 'directory-card-unmerged')]
+        : [];
       button.append(make('strong', '▣ ' + (directory.name || directory.id)),
         make('small', directory.path || ''),
         make('small', activeCount
           ? t('airDirTaskCountActive', { total, active: activeCount })
           : t('airDirTaskCount', { total })),
         ...needsBadge,
+        ...pendingBadge,
         // 与目录库同一份 worktree 口径（air-worktrees.js 的 summary）。
         make('small', root.MultiCCAirWorktrees?.summary?.(directory)
           || t('airDirWorktreeCount', { n: directory.worktreeCount || 0 })));
@@ -898,7 +925,11 @@
         } else {
           heading.textContent = rawTitle;
         }
-        card.append(statusBadge(task), heading,
+        const priorityHead = make('div', null, 'console-priority-head');
+        priorityHead.append(statusBadge(task));
+        const worktreeBadge = worktreeChangeBadge(task);
+        if (worktreeBadge) priorityHead.append(worktreeBadge);
+        card.append(priorityHead, heading,
           make('p', t(error ? 'airFailureHint' : 'airWaitingHint')), meta, actions);
         return card;
       }));

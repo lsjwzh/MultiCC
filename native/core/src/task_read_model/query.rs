@@ -136,6 +136,16 @@ impl Snapshot {
                 || ["waiting", "error"].contains(&state(card).as_str())
                 || state(card) == "succeeded" && text(card, "goalState") == "interact")
     }
+    fn has_pending_worktree(card: &Value) -> bool {
+        text(card, "status") != "archived"
+            && card["worktreeChanges"].as_object().is_some_and(|changes| {
+                changes.get("dirty").and_then(Value::as_bool) == Some(true)
+                    || changes
+                        .get("ahead")
+                        .and_then(|v| number(v).ok())
+                        .is_some_and(|n| n > 0.0)
+            })
+    }
     pub fn stats(&mut self, day: f64) -> Value {
         let key = format!("stats:{day}");
         if let Some(hit) = self.memo.get(&key) {
@@ -144,6 +154,7 @@ impl Snapshot {
         let mut counts = serde_json::Map::new();
         for card in &self.cards {
             let status = state(card);
+            let pending_worktree = Self::has_pending_worktree(card);
             for key in [
                 "all",
                 card["dirId"]
@@ -182,6 +193,9 @@ impl Snapshot {
                     && number(&card["updatedAt"]).unwrap_or(0.0) >= day
                 {
                     c["today"] = json!(c["today"].as_u64().unwrap_or(0) + 1);
+                }
+                if pending_worktree {
+                    c["pendingWorktree"] = json!(c["pendingWorktree"].as_u64().unwrap_or(0) + 1);
                 }
             }
         }

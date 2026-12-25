@@ -351,19 +351,21 @@ pub fn overlay_parts(
         }
     }
     let m = merge;
-    card["worktreeChanges"] =
-        if !m.is_null() && m["reason"] != "loading" && m["worktreeMissing"] != true {
-            let raw = js_string(&m["ahead"]);
-            let digits = super::normalize::re(r"^[+-]?\d+")
-                .find(raw.trim())
-                .map(|m| m.as_str())
-                .unwrap_or("0");
-            let n = digits.parse::<f64>().unwrap_or(0.0);
-            let ahead = if n.is_finite() { n.max(0.0) } else { 0.0 };
-            json!({"dirty":m["dirty"]==true,"ahead":ahead})
-        } else {
-            Value::Null
-        };
+    card["worktreeChanges"] = if !m.is_null()
+        && m["reason"] != "loading"
+        && (m["worktreeMissing"] != true || m["reason"] == "hibernated")
+    {
+        let raw = js_string(&m["ahead"]);
+        let digits = super::normalize::re(r"^[+-]?\d+")
+            .find(raw.trim())
+            .map(|m| m.as_str())
+            .unwrap_or("0");
+        let n = digits.parse::<f64>().unwrap_or(0.0);
+        let ahead = if n.is_finite() { n.max(0.0) } else { 0.0 };
+        json!({"dirty":m["dirty"]==true,"ahead":ahead})
+    } else {
+        Value::Null
+    };
     if !capacity_reason.is_null() {
         card["resource"]["capacityReason"] = capacity_reason.clone();
     }
@@ -658,5 +660,72 @@ mod tests {
             "dirId": "d1"
         }));
         assert_eq!(fallback_ref["card"]["lastMessageAt"], json!(1500.0));
+    }
+
+    #[test]
+    fn overlay_parts_projects_worktree_changes_for_active_and_hibernated_merges() {
+        let task = json!({"id": "t1", "chatSessionId": "s1", "status": "active"});
+        let base_card =
+            base(&json!({"task": task, "record": {}, "workspace": null, "lease": null}))["card"]
+                .clone();
+
+        let ahead_card = overlay_parts(
+            &task,
+            &base_card,
+            &json!({}),
+            1000.0,
+            &json!({"dirty": false, "ahead": 1, "behind": 4, "mergeReady": true}),
+            &Value::Null,
+        );
+        assert_eq!(
+            ahead_card["worktreeChanges"],
+            json!({"dirty": false, "ahead": 1.0})
+        );
+
+        let dirty_and_ahead = overlay_parts(
+            &task,
+            &base_card,
+            &json!({}),
+            1000.0,
+            &json!({"dirty": true, "ahead": 2}),
+            &Value::Null,
+        );
+        assert_eq!(
+            dirty_and_ahead["worktreeChanges"],
+            json!({"dirty": true, "ahead": 2.0})
+        );
+
+        let loading = overlay_parts(
+            &task,
+            &base_card,
+            &json!({}),
+            1000.0,
+            &json!({"reason": "loading", "dirty": false, "ahead": 0}),
+            &Value::Null,
+        );
+        assert_eq!(loading["worktreeChanges"], Value::Null);
+
+        let missing = overlay_parts(
+            &task,
+            &base_card,
+            &json!({}),
+            1000.0,
+            &json!({"worktreeMissing": true, "dirty": false, "ahead": 2}),
+            &Value::Null,
+        );
+        assert_eq!(missing["worktreeChanges"], Value::Null);
+
+        let hibernated = overlay_parts(
+            &task,
+            &base_card,
+            &json!({}),
+            1000.0,
+            &json!({"worktreeMissing": true, "reason": "hibernated", "dirty": false, "ahead": 2}),
+            &Value::Null,
+        );
+        assert_eq!(
+            hibernated["worktreeChanges"],
+            json!({"dirty": false, "ahead": 2.0})
+        );
     }
 }

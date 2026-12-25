@@ -373,7 +373,8 @@
       for (const tk of taskPage.tasks) {
         const row = make('div', null, 'air-emp-item');
         row.style.cursor = 'pointer';
-        row.append(make('strong', tk.title || tk.id), make('small', tk.status || ''));
+        const wt = root.MultiCCAirAdmin?.worktreeChangeBadge?.(tk);
+        row.append(make('strong', tk.title || tk.id), ...(wt ? [wt] : []), make('small', tk.status || ''));
         row.onclick = () => contextRef.navigate?.(tk.dirId || contextRef.directoryId, tk.id);
         taskPanel.append(row);
       }

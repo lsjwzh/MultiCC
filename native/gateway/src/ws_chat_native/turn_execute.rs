@@ -1220,9 +1220,11 @@ pub(super) async fn run_turn(
             turn_runtime::remove_guard(app, guard).await;
         }
     }
-    if finalized && phase == "succeeded" && awaiting.is_none() {
+    if finalized {
         app.session_merge.invalidate(id);
-        crate::app::session_git::auto_commit::spawn_after_turn(Arc::clone(app), id.to_owned());
+        if phase == "succeeded" && awaiting.is_none() {
+            crate::app::session_git::auto_commit::spawn_after_turn(Arc::clone(app), id.to_owned());
+        }
     }
     let end = TurnEnd {
         id: launched.turn_id,

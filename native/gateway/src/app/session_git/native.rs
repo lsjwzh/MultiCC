@@ -255,6 +255,7 @@ async fn transaction(app: Arc<App>, params: Value) -> Result<Value, String> {
     app.git_push_states.invalidate(repo).await;
     if params["taskId"].is_null() && (result["ok"] == true || result["conflicts"].is_array()) {
         let merge_state = super::super::session_merge::probe(&dir, &row).await;
+        app.session_merge.store(id, &merge_state);
         crate::ws_chat_native::lifecycle::publish(
             &app,
             id,
@@ -263,6 +264,7 @@ async fn transaction(app: Arc<App>, params: Value) -> Result<Value, String> {
             }),
         );
     }
+    let _ = crate::app::air_routes::native::refresh_after_write(&app).await;
     Ok(json!({"result":result}))
 }
 
@@ -347,7 +349,11 @@ pub(super) async fn call(app: &Arc<App>, params: Value) -> Option<Value> {
             let value = if row.is_null() {
                 json!({"mergeReady":false,"dirty":false,"ahead":0,"reason":"no-worktree"})
             } else if params["refresh"] == true {
-                super::super::session_merge::probe(&dir, &row).await
+                let next = super::super::session_merge::probe(&dir, &row).await;
+                if let Some(id) = field(&row, "id") {
+                    app.session_merge.store(id, &next);
+                }
+                next
             } else {
                 app.session_merge.get(&row, &dir)
             };
