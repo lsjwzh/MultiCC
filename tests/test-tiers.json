@@ -1459,6 +1459,11 @@
       ]
     },
     {
+      "path": "tests/test-chat-turn-lifecycle.js",
+      "tier": "core",
+      "lane": "deterministic"
+    },
+    {
       "path": "tests/test-chat-turn-progress.js",
       "tier": "flow",
       "lane": "deterministic"

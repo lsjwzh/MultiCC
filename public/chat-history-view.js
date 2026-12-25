@@ -1637,6 +1637,7 @@
           streamingTail = Object.freeze({
             element,
             content: plan.streamingTail.content,
+            turnId: plan.streamingTail.turnId || (typeof message?.turnId === 'string' && message.turnId ? message.turnId : null),
             toolCards: hydrateStreamingTools(message, element),
           });
         }

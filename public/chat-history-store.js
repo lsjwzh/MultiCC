@@ -85,7 +85,11 @@
     const oldest = messages.find(message => messageId(message));
     const tail = messages[messages.length - 1];
     const streamingTail = tail && tail.role === 'assistant' && tail.streaming
-      ? Object.freeze({ id: messageId(tail), content: tail.content || '' })
+      ? Object.freeze({
+        id: messageId(tail),
+        content: tail.content || '',
+        turnId: typeof tail.turnId === 'string' && tail.turnId ? tail.turnId : null,
+      })
       : null;
     const mode = options.mode === 'reconcile' ? 'reconcile' : 'initial';
     const visibleIds = new Set(Array.isArray(options.visibleIds)

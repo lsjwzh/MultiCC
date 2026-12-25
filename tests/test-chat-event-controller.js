@@ -3000,15 +3000,32 @@ test('writer_stop_unverified 提示展示中文说明、去重，并在自愈/�
 
 test('新任务首轮刚启动就进入会话：无 streamingTail 的 chat_history 不得把 isStreaming 和中止按钮清掉', () => {
   const vm = require('vm');
+  const { createTurnLifecycle } = require('../public/chat-turn-lifecycle');
+  const historyStoreApi = require('../public/chat-history-store');
   const chatSource = fs.readFileSync(path.join(ROOT, 'public/chat.js'), 'utf8');
   const fnStart = chatSource.indexOf('function applyHistoryPlan(plan) {');
   const fnEnd = chatSource.indexOf('/* ── Thinking bubble ── */', fnStart);
   assert.ok(fnStart > 0 && fnEnd > fnStart, 'applyHistoryPlan function boundary must exist in public/chat.js');
   const applyHistoryPlanSrc = chatSource.slice(fnStart, fnEnd);
 
+  const turnLifecycle = createTurnLifecycle();
   let cancelShown = false;
   let titleAnimating = false;
   let fixture = null;
+  function syncTurnMirror() {
+    fixture.state.isStreaming = turnLifecycle.isStreaming();
+    fixture.state.pendingCancel = turnLifecycle.pendingCancel();
+  }
+  function applyTurnEffects(transition) {
+    syncTurnMirror();
+    if (!transition) return;
+    const { effects } = transition;
+    if (effects.thinking === 'show') fixture.liveUi.showThinking();
+    else if (effects.thinking === 'hide') fixture.liveUi.hideThinking();
+    if (effects.title === 'start') titleAnimating = true;
+    else if (effects.title === 'stop') titleAnimating = false;
+    if (effects.updateUI) cancelShown = turnLifecycle.isStreaming();
+  }
   const sandbox = {
     Map,
     setTimeout: () => 0,
@@ -3030,6 +3047,8 @@ test('新任务首轮刚启动就进入会话：无 streamingTail 的 chat_histo
         return { currentElement: null, lastUserElement: null, streamingTail: null };
       },
     },
+    turnLifecycle,
+    applyTurnEffects,
     chatEventController: null,
     chatEventState: { lastFinishedText: '' },
     _lastUserBubble: null,
@@ -3037,14 +3056,8 @@ test('新任务首轮刚启动就进入会话：无 streamingTail 的 chat_histo
     _turnUsage: null,
     _contextTrace: null,
     _requestUsage: null,
-    showThinking: label => fixture.liveUi.showThinking(label),
-    hideThinking: () => fixture.liveUi.hideThinking(),
-    startTitleAnimation: () => { titleAnimating = true; },
-    stopTitleAnimation: () => { titleAnimating = false; },
-    updateUI: () => { cancelShown = !!fixture.state.isStreaming; },
   };
   Object.defineProperties(sandbox, {
-    isStreaming: { get: () => fixture.state.isStreaming, set: v => { fixture.state.isStreaming = v; } },
     currentMsgEl: { get: () => fixture.state.currentMsgEl, set: v => { fixture.state.currentMsgEl = v; } },
     currentTextContent: { get: () => fixture.state.currentTextContent, set: v => { fixture.state.currentTextContent = v; } },
     currentToolCards: { get: () => fixture.state.currentToolCards, set: v => { fixture.state.currentToolCards = v; } },
@@ -3054,16 +3067,45 @@ test('新任务首轮刚启动就进入会话：无 streamingTail 的 chat_histo
 
   fixture = controllerFixture({
     applyHistoryPlan: plan => sandbox.applyHistoryPlan(plan),
+    onTurnStateChange: syncTurnMirror,
     startTitleAnimation: () => { titleAnimating = true; },
     stopTitleAnimation: () => { titleAnimating = false; },
-    updateUI: () => { cancelShown = !!fixture.state.isStreaming; },
+    updateUI: () => { syncTurnMirror(); cancelShown = turnLifecycle.isStreaming(); },
   });
-  sandbox.chatEventController = fixture.controller;
-  const gen = fixture.controller.beginGeneration();
+  // Share the exact same turnLifecycle instance with the controller, mirroring chat.js.
+  const sharedController = eventApi.createEventController({
+    state: fixture.state,
+    turnLifecycle,
+    liveUi: fixture.liveUi,
+    historyStore: historyStoreApi.createHistoryStore({ pageSize: 5 }),
+    historyView: {
+      visibleIds: () => [],
+      createAssistantBubble: () => fixture.bubble,
+      createToolCard: (name, id) => ({ name, id }),
+      appendToolCard() {},
+      updateToolInput() {},
+      addToolResult() {},
+      renderTurnProgress() {},
+      refreshToolSummary() {},
+      settleTurnProgress() {},
+    },
+    host: {
+      translate: key => (key === 'admissionProcessing' ? '正在处理…' : key),
+      applyHistoryPlan: plan => sandbox.applyHistoryPlan(plan),
+      onTurnStateChange: syncTurnMirror,
+      startTitleAnimation: () => { titleAnimating = true; },
+      stopTitleAnimation: () => { titleAnimating = false; },
+      updateUI: () => { syncTurnMirror(); cancelShown = turnLifecycle.isStreaming(); },
+      renderCurrentText() {},
+      maybeScrollToBottom() {},
+    },
+  });
+  sandbox.chatEventController = sharedController;
+  const gen = sharedController.beginGeneration();
 
   // 1) 刚建好新任务并立刻切进去：首帧 system/init 报告 is_streaming=true（如 agy 车道），
   //    此时模型还没吐出正文/工具/进度，紧接着的 chat_history 只有首条用户消息、没有 streamingTail。
-  fixture.controller.handleEvent({
+  sharedController.handleEvent({
     type: 'system',
     subtype: 'init',
     session_id: 'task-new-1',
@@ -3071,16 +3113,18 @@ test('新任务首轮刚启动就进入会话：无 streamingTail 的 chat_histo
     is_streaming: true,
     turnId: 'turn-1',
   }, gen);
+  assert.equal(turnLifecycle.phase(), 'running_waiting');
   assert.equal(fixture.state.isStreaming, true);
   assert.equal(cancelShown, true);
   assert.equal(titleAnimating, true);
 
-  fixture.controller.handleEvent({
+  sharedController.handleEvent({
     type: 'chat_history',
     messages: [{ id: 'm1', role: 'user', content: '分析个人知识库里的视频' }],
     hasMore: false,
   }, gen);
 
+  assert.equal(turnLifecycle.phase(), 'running_waiting');
   assert.equal(fixture.state.isStreaming, true, 'chat_history without streamingTail must not clear isStreaming when system/init is streaming');
   assert.equal(cancelShown, true, '#cancel-btn must remain visible');
   assert.equal(titleAnimating, true, 'title animation must stay active');
@@ -3090,38 +3134,43 @@ test('新任务首轮刚启动就进入会话：无 streamingTail 的 chat_histo
   assert.equal(fixture.messages.children[fixture.messages.children.length - 1], thinking, 'thinking placeholder stays at bottom after history append');
 
   // 2) 后续非 Claude 车道（如 agy）直接发 turn_progress + assistant（无 message_start），
-  //    整个执行过程中止按钮必须持续可见，直到 result/stream_end 结束。
-  fixture.controller.handleEvent({
+  //    状态机从 running_waiting 转入 running_streaming，整个执行过程中止按钮持续可见。
+  sharedController.handleEvent({
     type: 'turn_progress',
+    turnId: 'turn-1',
     stageLabel: '正在整理输出',
     activeSummary: '第 4 步',
   }, gen);
-  fixture.controller.handleEvent({
+  assert.equal(turnLifecycle.phase(), 'running_streaming');
+  sharedController.handleEvent({
     type: 'assistant',
+    turnId: 'turn-1',
     message: { content: [{ type: 'text', text: '我会先定位知识库里的视频条目。' }] },
   }, gen);
   assert.equal(fixture.state.isStreaming, true);
   assert.equal(cancelShown, true);
 
-  fixture.controller.handleEvent({ type: 'result', durationMs: 1200 }, gen);
-  fixture.controller.handleEvent({ type: 'stream_end' }, gen);
+  sharedController.handleEvent({ type: 'result', turnId: 'turn-1', durationMs: 1200 }, gen);
+  sharedController.handleEvent({ type: 'stream_end', turnId: 'turn-1' }, gen);
+  assert.equal(turnLifecycle.phase(), 'idle');
   assert.equal(fixture.state.isStreaming, false);
   assert.equal(cancelShown, false);
   assert.equal(titleAnimating, false);
 
   // 3) 断线期间已结束的重连：system/init(is_streaming=false) 先于 chat_history 到来，
-  //    会先把 isStreaming 置 false，随后 chat_history 走空闲收尾分支。
-  fixture.state.isStreaming = true;
+  //    会先把生命周期置 idle，随后 chat_history 走空闲收尾分支。
+  turnLifecycle.beginTurn({ source: 'stream_start', turnId: 'turn-2' });
+  syncTurnMirror();
   cancelShown = true;
   titleAnimating = true;
-  fixture.controller.handleEvent({
+  sharedController.handleEvent({
     type: 'system',
     subtype: 'init',
     session_id: 'task-new-1',
     cli: 'agy',
     is_streaming: false,
   }, gen);
-  fixture.controller.handleEvent({
+  sharedController.handleEvent({
     type: 'chat_history',
     messages: [
       { id: 'm1', role: 'user', content: '分析个人知识库里的视频' },
@@ -3129,6 +3178,7 @@ test('新任务首轮刚启动就进入会话：无 streamingTail 的 chat_histo
     ],
     hasMore: false,
   }, gen);
+  assert.equal(turnLifecycle.phase(), 'idle');
   assert.equal(fixture.state.isStreaming, false);
   assert.equal(cancelShown, false);
   assert.equal(titleAnimating, false);

@@ -361,6 +361,25 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 let isStreaming = false;
 let _pendingCancel = false; // cancel requested while WS was disconnected
+const turnLifecycle = window.MultiCCChatTurnLifecycle.createTurnLifecycle();
+function syncTurnMirror() {
+  isStreaming = turnLifecycle.isStreaming();
+  _pendingCancel = turnLifecycle.pendingCancel();
+}
+function applyTurnEffects(transition, options = {}) {
+  syncTurnMirror();
+  if (!transition) return;
+  const { effects } = transition;
+  if (effects.thinking === 'show') {
+    const label = options.thinkingLabel || (effects.thinkingLabel === 'processing' ? tt('admissionProcessing') : undefined);
+    showThinking(label);
+  } else if (effects.thinking === 'hide') {
+    hideThinking();
+  }
+  if (effects.title === 'start') startTitleAnimation();
+  else if (effects.title === 'stop') stopTitleAnimation();
+  if (effects.updateUI) updateUI();
+}
 
 // Context window tracking
 let _contextWindow = 1000000;
@@ -673,8 +692,7 @@ const chatTransport = window.MultiCCChatTransport.createTransport({
     _wasConnected = true;
     taskShellTransport.replayPending();
     // Show thinking while we wait for server's init message (which tells us real streaming state)
-    if (isStreaming) showThinking();
-    updateUI();
+    applyTurnEffects(turnLifecycle.onSocketOpen());
     return true;
   },
   onMessage({ data }) {
@@ -691,7 +709,9 @@ const chatTransport = window.MultiCCChatTransport.createTransport({
       if (routed.routeSessionId && routed.routeSessionId !== _sessionName) {
         // Keep this shell URL and its rendered history. Reconnect only the
         // execution transport; prepare() resolves the durable current task.
+        const reset = turnLifecycle.resetForRouteSwitch();
         finishStreaming();
+        applyTurnEffects(reset);
         chatTransport.forceReconnect('task execution changed');
         return;
       }
@@ -1122,40 +1142,22 @@ function applyHistoryPlan(plan) {
   _requestUsage = null;
   updateContextBar();
 
-  if (viewPlan.streamingTail) {
-    const tail = viewPlan.streamingTail;
-    if (tail.element) {
-      isStreaming = true;
-      currentMsgEl = tail.element;
-      currentTextContent = tail.content;
-      currentToolCards = tail.toolCards;
-      chatEventController?.adoptStreamingBubble?.(tail.element);
-      hideThinking();
-      startTitleAnimation();
-      updateUI();
-    }
-  } else if (isStreaming) {
-    // system/init (is_streaming: true) or stream_start already told us a turn
-    // is actively running, even though the history page has no materialized
-    // assistant streaming tail yet (e.g. entering a newly created task before
-    // the first token/tool/progress arrives, or refreshing shell history
-    // mid-turn). Keep isStreaming intact so #cancel-btn stays visible and keep
-    // the thinking placeholder at the bottom of the transcript.
+  const tail = viewPlan.streamingTail?.element ? viewPlan.streamingTail : null;
+  const historyTurn = turnLifecycle.reconcileHistory({
+    hasStreamingTail: Boolean(tail),
+    turnId: tail?.turnId || null,
+  });
+  if (historyTurn.effects.bubble === 'adopt_tail' && tail) {
+    currentMsgEl = tail.element;
+    currentTextContent = tail.content;
+    currentToolCards = tail.toolCards;
+    chatEventController?.adoptStreamingBubble?.(tail.element);
+  } else if (historyTurn.effects.bubble === 'clear') {
     currentMsgEl = null;
     currentTextContent = '';
     currentToolCards = new Map();
-    showThinking();
-    startTitleAnimation();
-    updateUI();
-  } else {
-    isStreaming = false;
-    currentMsgEl = null;
-    currentTextContent = '';
-    currentToolCards = new Map();
-    hideThinking();
-    stopTitleAnimation();
-    updateUI();
   }
+  applyTurnEffects(historyTurn);
 
   if (chatMessageFocus.shouldHoldBottom()) {
     chatMessageFocus.ensureFocused().then(found => {
@@ -1217,6 +1219,7 @@ function fetchRefined(raw) { return chatComposer?.fetchRefined(raw); }
 // 本轮正常结束（没有等待/故障）时由无人值守优先提交。这里只切换占位提示，
 // 不参与 updateUI 的 disabled 计算。
 function updateUI() {
+  syncTurnMirror();
   const connected = ws && ws.readyState === WebSocket.OPEN;
   // Always allow typing and sending — even during streaming (user may need to reply to a yes/no prompt)
   sendBtn.disabled = !connected;
@@ -2405,8 +2408,14 @@ const chatEventState = {};
 chatEventState.pendingUserInputRequestId = null;
 const eventStateBindings = {
   sessionId: [() => sessionId, value => { sessionId = value; }],
-  pendingCancel: [() => _pendingCancel, value => { _pendingCancel = value; }],
-  isStreaming: [() => isStreaming, value => { isStreaming = value; }],
+  pendingCancel: [
+    () => turnLifecycle.pendingCancel(),
+    value => { turnLifecycle.setPendingCancel(value); syncTurnMirror(); },
+  ],
+  isStreaming: [
+    () => turnLifecycle.isStreaming(),
+    value => { turnLifecycle.syncExternal({ isStreaming: value }); syncTurnMirror(); },
+  ],
   sessionEffort: [() => _sessionEffort, value => { _sessionEffort = value; }],
   sessionEffectiveEffort: [() => _sessionEffectiveEffort, value => { _sessionEffectiveEffort = value; }],
   sessionProvider: [() => _sessionProvider, value => { _sessionProvider = value; }],
@@ -2477,6 +2486,7 @@ function consumeUserInputRequestId(requestId) {
 }
 chatEventController = window.MultiCCChatEventController.createEventController({
   state: chatEventState,
+  turnLifecycle,
   liveUi: chatLiveUi,
   historyStore: chatHistoryStore,
   historyView: chatHistoryView,
@@ -2484,6 +2494,7 @@ chatEventController = window.MultiCCChatEventController.createEventController({
     debug: dbg,
     warn: (...args) => console.warn(...args),
     translate: tt,
+    onTurnStateChange: syncTurnMirror,
     getSessionName: () => _sessionName,
     refreshNotifyPreference,
     updateTabIdentity,
@@ -2650,35 +2661,29 @@ chatComposer = window.MultiCCChatComposer.createComposer({
   },
   debug: dbg,
   updateUi: updateUI,
-  getIsStreaming: () => isStreaming,
+  getIsStreaming: () => turnLifecycle.isStreaming(),
   getUserInputRequestId: () => chatUnattended?.isActive?.()
     ? null : chatEventState.pendingUserInputRequestId,
   consumeUserInputRequestId,
-  hasOpenTurn: () => isStreaming || !!currentMsgEl,
+  hasOpenTurn: () => turnLifecycle.isStreaming() || !!currentMsgEl,
   finishOpenTurn: () => {
-    hideThinking();
-    isStreaming = false;
+    const finished = turnLifecycle.completeTurn({ source: 'force_finish' });
     finishStreaming();
-    updateUI();
+    applyTurnEffects(finished);
   },
-  setPendingCancel: value => { _pendingCancel = value; },
+  setPendingCancel: value => { turnLifecycle.setPendingCancel(value); syncTurnMirror(); },
   onTurnStarted: () => {
     _turnStartMs = Date.now();
     _roleTokens = { main: null, sub: null, subByProvider: [] };
     _liveStreamUsage = null;
-    isStreaming = true;
-    showThinking();
-    startTitleAnimation();
     dismissNotifyToast();
-    updateUI();
+    applyTurnEffects(turnLifecycle.beginTurn({ source: 'user_send' }));
   },
   finishCancelledTurn: () => {
-    hideThinking();
-    isStreaming = false;
+    const cancelled = turnLifecycle.requestCancel({ connected: !!ws && ws.readyState === WebSocket.OPEN });
     finishStreaming();
-    stopTitleAnimation();
     addSystemMsg('正在取消…');
-    updateUI();
+    applyTurnEffects(cancelled);
   },
 });
 /* ── CWD Change Modal ── */
