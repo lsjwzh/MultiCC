@@ -6,6 +6,8 @@ version: 1.0.0
 
 # Find My (Apple)
 
+> **MultiCC 重要规则**：在 MultiCC 会话里操作 FindMy 时，必须先走 `multicc-computer-use`（`scripts/mcu.sh` / MultiCC Agent）。`mcu.sh backend` 输出 `agent` 时，禁止直接执行本文件中的裸 `screencapture`、`osascript` / `System Events` 命令，否则 macOS 会把屏幕录制和辅助功能权限弹窗归属到 `multicc-gateway`。
+
 Track Apple devices and AirTags via the FindMy.app on macOS. Since Apple doesn't
 provide a CLI for FindMy, this skill uses AppleScript to open the app and
 screen capture to read device locations.
