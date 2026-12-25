@@ -1093,3 +1093,17 @@ test('设置页（air-provider.js）不再包含独立的全局自动 Provider �
   assert.equal(src.includes('air-global-auto-card'), false);
   assert.equal(src.includes('/api/global-auto-provider'), false);
 });
+
+test('智能切换内置常用选线规则预置提示词，支持一键追加与取消且不破坏手写规则', () => {
+  const controls = require('../public/run-config-controls');
+  assert.ok(Array.isArray(controls.SMART_RULE_PRESETS) && controls.SMART_RULE_PRESETS.length >= 5);
+  const sub = controls.SMART_RULE_PRESETS.find(item => item.id === 'prefer_subscription');
+  const code = controls.SMART_RULE_PRESETS.find(item => item.id === 'coding_flagship');
+  assert.ok(sub && code);
+  const s1 = controls.toggleSmartRulePreset('', sub.promptFallback);
+  assert.equal(s1, sub.promptFallback);
+  const s2 = controls.toggleSmartRulePreset(s1, code.promptFallback);
+  assert.equal(s2, `${sub.promptFallback}\n${code.promptFallback}`);
+  const s3 = controls.toggleSmartRulePreset(`自定义规则\n${s2}`, sub.promptFallback);
+  assert.equal(s3, `自定义规则\n${code.promptFallback}`);
+});
