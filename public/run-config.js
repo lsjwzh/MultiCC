@@ -771,7 +771,7 @@
     let sticky = true;
     let activePresetId = '';
     let jev = null;
-    const configuredRouting = config.providerSelection?.routing;
+    let configuredRouting = config.providerSelection?.routing;
     let loading = false;
     let epoch = 0;
     let loginPolicy;
@@ -2158,6 +2158,7 @@
         sticky: sticky !== false,
         customRules: evaluator !== 'local' ? customRules.trim() : '',
         excludedProviders: smartPoolMode === POOL_MODE_EXCLUDE ? [...smartExcluded] : [],
+        ...controls.jevFieldsFromRouting(evaluator, jev ? jev.read() : configuredRouting),
       }));
       renderPresets();
       pushPresets();
@@ -2208,6 +2209,7 @@
         ...(isSmartMode() && evaluator !== 'local' && customRules.trim() ? { customRules: customRules.trim() } : {}),
         ...(isSmartMode() ? { poolMode: smartPoolMode } : {}),
         ...(isSmartMode() && smartPoolMode === POOL_MODE_EXCLUDE && smartExcluded.size ? { excludedProviders: [...smartExcluded] } : {}),
+        ...controls.jevFieldsFromRouting(evaluator, jev ? jev.read() : configuredRouting),
         maxAttempts: built.value.maxAttempts,
         sticky: sticky !== false, savedAt: Date.now(),
         candidates: built.value.candidates.map(candidate => ({
@@ -2462,6 +2464,8 @@
       }
       if (SMART_PREFERENCES.includes(preset.smartPreference)) smartPreference = preset.smartPreference;
       evaluator = SMART_EVALUATORS.includes(preset.evaluator) ? preset.evaluator : DEFAULT_EVALUATOR;
+      const presetJev = controls.routingFromPresetJev(preset);
+      if (presetJev) { configuredRouting = presetJev; if (jev) { jev.element.remove(); jev = null; } }
       customRules = typeof preset.customRules === 'string' ? preset.customRules : '';
       if (preset.allowAutoEffort != null) allowAutoEffort = preset.allowAutoEffort !== false;
       if (preset.preferMaxQuota != null) preferMaxQuota = preset.preferMaxQuota !== false;

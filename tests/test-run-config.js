@@ -1045,6 +1045,47 @@ test('官方预设「全局智能」可承载机器级覆盖层：自定义规�
   }
 });
 
+test('官方预设「全局智能」支持 JEV 网关配置并在切回非 JEV 时自动清理', () => {
+  const controls = require('../public/run-config-controls');
+  const [pristine] = run.officialPresets();
+  const jevFields = controls.jevFieldsFromRouting('jev', {
+    gateway: 'custom',
+    endpoint: 'https://jev.example.com/v1/eval',
+    model: 'jev-pro',
+    apiKeyName: 'JEV_CUSTOM_API_KEY',
+  });
+  assert.deepEqual(jevFields, {
+    jevGateway: 'custom',
+    jevEndpoint: 'https://jev.example.com/v1/eval',
+    jevModel: 'jev-pro',
+    jevApiKeyName: 'JEV_CUSTOM_API_KEY',
+  });
+  const jevOverride = run.officialOverrideOf({
+    ...pristine,
+    evaluator: 'jev',
+    ...jevFields,
+    savedAt: 11,
+  });
+  assert.deepEqual(jevOverride, {
+    evaluator: 'jev',
+    jevGateway: 'custom',
+    jevEndpoint: 'https://jev.example.com/v1/eval',
+    jevModel: 'jev-pro',
+    jevApiKeyName: 'JEV_CUSTOM_API_KEY',
+    savedAt: 11,
+  });
+  const [merged] = run.officialPresets(undefined, jevOverride);
+  assert.deepEqual(controls.routingFromPresetJev(merged), {
+    gateway: 'custom',
+    endpoint: 'https://jev.example.com/v1/eval',
+    model: 'jev-pro',
+    apiKeyName: 'JEV_CUSTOM_API_KEY',
+  });
+  // 切回 aux 时不再残留 JEV 网关覆盖字段。
+  assert.equal(run.officialOverrideOf({ ...merged, evaluator: 'aux', savedAt: 12 }), null);
+  assert.deepEqual(controls.jevFieldsFromRouting('aux', { gateway: 'openrouter' }), {});
+});
+
 test('设置页（air-provider.js）不再包含独立的全局自动 Provider 设置卡片', () => {
   const fs = require('node:fs');
   const path = require('node:path');

@@ -60,16 +60,18 @@
   let localCli = null;
   let activeProtocol = 'all';
   // 「全局智能」（official:global-smart）预设状态：来自 GET /api/run-config/presets，
-  // 用来在首屏展示当前策略偏好并在弹窗里直接编辑回写。
+  // 与 Provider 选择窗口共用 run-config-controls.js 的智能切换/JEV/排除控件与覆盖层契约。
   const OFFICIAL_GLOBAL_SMART_ID = 'official:global-smart';
-  const OFFICIAL_OVERRIDE_STORAGE_KEY = 'multicc.autoProvider.officialOverride.v1';
   const GLOBAL_SMART_DEFAULT_REEVAL_MS = 24 * 60 * 60 * 1000;
-  const GLOBAL_SMART_OVERRIDE_KEYS = [
-    'customRules', 'excludedProviders', 'smartPreference', 'evaluator',
-    'allowAutoEffort', 'preferMaxQuota', 'reevalIntervalMs', 'sticky', 'savedAt',
-  ];
+  const GLOBAL_SMART_EVALUATORS = Object.freeze(['aux', 'jev', 'local']);
+  const GLOBAL_SMART_JEV_GATEWAYS = Object.freeze(['vercel', 'openrouter', 'typesafe', 'custom']);
+  const GLOBAL_SMART_VENDOR_NATIVE_CLIS = Object.freeze(['qoder', 'codebuddy', 'pi', 'commandcode', 'dsh', 'grok', 'agy']);
+  const GLOBAL_SMART_VENDOR_NATIVE_SET = new Set(GLOBAL_SMART_VENDOR_NATIVE_CLIS);
   let globalSmartConfig = defaultGlobalSmart();
   let cachedUserPresets = [];
+  let smartAvailableClis = null;
+  let smartLoadingClis = false;
+  let smartDialogCtrl = null;
   // 官方账号的「专用出口」来自这个插件里的身份（每个身份一套隔离的代理出口）。
   const EGRESS_PLUGIN_ID = 'chrome-proxy-launcher';
   // 每次打开编辑框都自增：异步拉回来的身份清单只能填进「当前这一次」打开的框，
@@ -991,10 +993,33 @@
     return node;
   }
 
+  function controlsApi() { return root.MultiCCRunConfigControls || null; }
+  function editorApi() { return root.MultiCCAutoProviderEditor || null; }
+  function aiConfigApi() { return root.MultiCCChatAiConfig || null; }
+
+  function tt(key, fallback, params) {
+    const out = typeof root.t === 'function' ? root.t(key, params) : '';
+    if (out && out !== key) return out;
+    if (!params) return fallback;
+    return String(fallback).replace(/\{(\w+)\}/g, (match, name) => (
+      Object.prototype.hasOwnProperty.call(params, name) ? params[name] : match));
+  }
+
+  function smartOfficialStore() {
+    const controls = controlsApi();
+    return controls && typeof controls.createOfficialOverrideStore === 'function'
+      ? controls.createOfficialOverrideStore({ storage: () => root.localStorage, tt })
+      : null;
+  }
+
   function defaultGlobalSmart() {
+    const controls = controlsApi();
+    if (controls && typeof controls.officialPresetBase === 'function') {
+      return { ...controls.officialPresetBase(tt), customRules: '' };
+    }
     return {
       id: OFFICIAL_GLOBAL_SMART_ID,
-      name: t('runConfigOfficialGlobalSmart') !== 'runConfigOfficialGlobalSmart' ? t('runConfigOfficialGlobalSmart') : '全局智能',
+      name: tt('runConfigOfficialGlobalSmart', '全局智能'),
       official: true,
       protocol: 'anthropic',
       pick: 'smart',
@@ -1016,6 +1041,8 @@
   }
 
   function isOfficialGlobalSmartPreset(item) {
+    const controls = controlsApi();
+    if (controls && typeof controls.isOfficialPreset === 'function') return controls.isOfficialPreset(item);
     return !!(item && typeof item === 'object'
       && (item.official === true || String(item.id || '').trim() === OFFICIAL_GLOBAL_SMART_ID));
   }
@@ -1025,17 +1052,30 @@
     if (!entry || typeof entry !== 'object') return base;
     const pref = ['quality', 'balanced', 'quota_saver'].includes(entry.smartPreference)
       ? entry.smartPreference : base.smartPreference;
-    const evaluator = entry.evaluator === 'local' ? 'local' : 'aux';
+    const rawEval = String(entry.evaluator || '').trim().toLowerCase();
+    const evaluator = GLOBAL_SMART_EVALUATORS.includes(rawEval) ? rawEval : base.evaluator;
     const reevalRaw = Number(entry.reevalIntervalMs);
     const reevalIntervalMs = Number.isFinite(reevalRaw) && reevalRaw >= 0
       ? Math.trunc(reevalRaw) : base.reevalIntervalMs;
     const excludedProviders = Array.isArray(entry.excludedProviders)
       ? [...new Set(entry.excludedProviders.map(v => String(v || '').trim()).filter(Boolean))]
       : [];
+    const jevGateway = evaluator === 'jev'
+      ? (GLOBAL_SMART_JEV_GATEWAYS.includes(String(entry.jevGateway || '').trim().toLowerCase())
+        ? String(entry.jevGateway).trim().toLowerCase() : '')
+      : '';
+    const jevEndpoint = evaluator === 'jev' && jevGateway === 'custom'
+      ? String(entry.jevEndpoint || '').trim().slice(0, 300) : '';
+    const jevModel = evaluator === 'jev' ? String(entry.jevModel || '').trim().slice(0, 200) : '';
+    const jevApiKeyName = evaluator === 'jev' ? String(entry.jevApiKeyName || '').trim().slice(0, 128) : '';
     return {
       ...base,
       smartPreference: pref,
       evaluator,
+      ...(jevGateway ? { jevGateway } : {}),
+      ...(jevEndpoint ? { jevEndpoint } : {}),
+      ...(jevModel ? { jevModel } : {}),
+      ...(jevApiKeyName ? { jevApiKeyName } : {}),
       reevalIntervalMs,
       excludedProviders,
       customRules: typeof entry.customRules === 'string' ? entry.customRules.slice(0, 1000) : '',
@@ -1047,24 +1087,10 @@
   }
 
   function syncOfficialOverrideCache(entry) {
-    try {
-      if (!root.localStorage) return;
-      const base = defaultGlobalSmart();
-      const blank = v => v === undefined || v === null
-        || (typeof v === 'string' && v.trim() === '')
-        || (Array.isArray(v) && v.length === 0);
-      const override = {};
-      let touched = false;
-      for (const key of GLOBAL_SMART_OVERRIDE_KEYS) {
-        if (entry[key] === undefined) continue;
-        if (blank(entry[key]) && blank(base[key])) continue;
-        if (JSON.stringify(entry[key]) === JSON.stringify(base[key])) continue;
-        override[key] = entry[key];
-        if (key !== 'savedAt') touched = true;
-      }
-      if (touched) root.localStorage.setItem(OFFICIAL_OVERRIDE_STORAGE_KEY, JSON.stringify(override));
-      else root.localStorage.removeItem(OFFICIAL_OVERRIDE_STORAGE_KEY);
-    } catch (_) { /* best-effort local cache sync */ }
+    const controls = controlsApi();
+    const store = smartOfficialStore();
+    if (!controls || !store) return;
+    store.write(controls.officialOverrideOf(entry, tt));
   }
 
   async function loadGlobalSmart() {
@@ -1087,18 +1113,97 @@
     return t('runConfigSmartPrefBalanced');
   }
 
+  function smartEvaluatorLabel(value) {
+    if (value === 'local') return tt('runConfigSmartEvalLocal', '只用本地规则');
+    if (value === 'jev') return tt('runConfigSmartEvalJev', '用 JEV 专用判定服务');
+    return tt('runConfigSmartEvalAssistant', '用 AI 助手里的模型（默认）');
+  }
+
+  function smartCliMark(doc, cli, extra) {
+    const short = catalogApi && catalogApi.cliShortMark
+      ? catalogApi.cliShortMark(cli) : String(cli || '').slice(0, 2).toUpperCase();
+    const node = make('span', short, `air-cli-mark rc-mark${extra ? ` ${extra}` : ''}`);
+    node.dataset.cli = String(cli || '').trim();
+    return node;
+  }
+
+  function smartLimitBadge(provider) {
+    if (!provider || !catalogApi || typeof catalogApi.formatProviderQuotaBadge !== 'function') return null;
+    const info = catalogApi.formatProviderQuotaBadge(provider);
+    if (!info || !info.text) return null;
+    const badge = make('span', info.text, `rc-limit-badge${info.tone ? ` is-${info.tone}` : ''}`);
+    if (info.title) badge.title = info.title;
+    return badge;
+  }
+
+  function smartAvailableCliList() {
+    if (Array.isArray(smartAvailableClis) && smartAvailableClis.length) return smartAvailableClis;
+    return [
+      { cli: 'claude', ok: true },
+      { cli: 'codex', ok: true },
+      ...(agyState ? [{ cli: 'agy', ok: true }] : []),
+    ];
+  }
+
+  function collectGlobalSmartPrimaryLines() {
+    const controls = controlsApi();
+    const aiApi = aiConfigApi();
+    const nativePickerItems = () => (aiApi && typeof aiApi.openCodeNativeProviders === 'function'
+      ? aiApi.openCodeNativeProviders().map(item => ({
+        providerId: item.value, cli: 'opencode', model: '',
+        label: String(item.label || item.value).replace(/^OpenCode 原生 · /, ''),
+      }))
+      : []);
+    const vendorNativeProvidersFor = cli => (aiApi && typeof aiApi.vendorNativeProvidersFor === 'function'
+      ? aiApi.vendorNativeProvidersFor(cli) : []);
+    const providersOf = cli => (data && catalogApi && typeof catalogApi.providersForCli === 'function'
+      ? catalogApi.providersForCli(data, cli)
+      : (data?.providers || []).filter(p => !p.virtual && (!p.appType || p.appType === cli)));
+    if (controls && typeof controls.collectPrimarySmartLines === 'function') {
+      return controls.collectPrimarySmartLines({
+        availableClis: smartAvailableCliList(),
+        nativePickerItems,
+        vendorNativeSet: GLOBAL_SMART_VENDOR_NATIVE_SET,
+        vendorNativeProvidersFor,
+        providersOf,
+        cliChoiceLabel: cliName,
+      });
+    }
+    return (data?.providers || []).filter(p => !p.virtual).map(p => {
+      const cli = p.appType || 'claude';
+      const pid = String(p.id);
+      return { key: `${cli}:${pid}`, cli, cliLabel: cliName(cli), providerId: pid, label: displayName(p), model: p.model || '', provider: p };
+    });
+  }
+
+  function refreshSmartAvailableClis(onDone) {
+    if (!context || typeof context.api !== 'function') return;
+    smartLoadingClis = true;
+    const aiApi = aiConfigApi();
+    Promise.resolve(context.api('/api/cli/availability')).then(info => {
+      if (Array.isArray(info?.clis)) {
+        smartAvailableClis = info.clis.map(item => ({
+          cli: catalogApi?.cliCanonical ? catalogApi.cliCanonical(item.cli) : item.cli,
+          ok: item.ok === true,
+        }));
+      }
+      if (smartAvailableClis?.some(item => item.cli === 'opencode' && item.ok)
+        && aiApi && typeof aiApi.openCodeNativeProviders === 'function'
+        && !aiApi.openCodeNativeProviders().length
+        && typeof aiApi.refreshOpenCodeModels === 'function') {
+        aiApi.refreshOpenCodeModels(() => onDone?.());
+      }
+    }).catch(() => { /* fallback to local provider list */ }).finally(() => {
+      smartLoadingClis = false;
+      onDone?.();
+    });
+  }
+
   function ensureGlobalSmartDialog() {
-    if (el('air-global-smart-dialog')) return el('air-global-smart-dialog');
+    const existing = el('air-global-smart-dialog');
+    if (existing && smartDialogCtrl) return existing;
     const dialog = make('dialog', null, 'provider-dialog service-dialog');
     dialog.id = 'air-global-smart-dialog';
-    const reevalOptions = [
-      [24 * 60 * 60 * 1000, t('runConfigSmartReevalEveryDay')],
-      [12 * 60 * 60 * 1000, '12 小时'],
-      [6 * 60 * 60 * 1000, '6 小时'],
-      [60 * 60 * 1000, t('runConfigSmartReevalEveryHour')],
-      [0, t('runConfigSmartReevalEveryTurn')],
-      [7 * 24 * 60 * 60 * 1000, t('runConfigSmartReevalEveryWeek')],
-    ];
     dialog.innerHTML = `
       <form id="air-global-smart-form">
         <div class="section-heading">
@@ -1106,48 +1211,11 @@
           <button type="button" id="air-global-smart-close" aria-label="${t('airProviderClose')}">×</button>
         </div>
         <p class="air-provider-dialog-intro" style="margin:0">${t('airGlobalSmartIntro')}</p>
-        <div class="air-smart-section">
-          <span class="air-smart-section-label">${t('runConfigSmartPrefLabel')}</span>
-          <div class="air-smart-pref-grid" role="radiogroup" aria-label="${t('runConfigSmartPrefLabel')}">
-            <button type="button" class="air-smart-pref-card" data-smart-pref="quality" role="radio" aria-checked="false">
-              <strong>${t('runConfigSmartPrefQuality')}</strong>
-              <small>${t('runConfigSmartPrefQualityHint')}</small>
-            </button>
-            <button type="button" class="air-smart-pref-card" data-smart-pref="balanced" role="radio" aria-checked="true">
-              <strong>${t('runConfigSmartPrefBalanced')}</strong>
-              <small>${t('runConfigSmartPrefBalancedHint')}</small>
-            </button>
-            <button type="button" class="air-smart-pref-card" data-smart-pref="quota_saver" role="radio" aria-checked="false">
-              <strong>${t('runConfigSmartPrefSaver')}</strong>
-              <small>${t('runConfigSmartPrefSaverHint')}</small>
-            </button>
-          </div>
-        </div>
-        <div class="air-smart-two-col">
-          <label class="air-smart-field">
-            <span>${t('runConfigSmartEvalLabel')}</span>
-            <select name="evaluator">
-              <option value="aux">${t('runConfigSmartEvalAssistant')}</option>
-              <option value="local">${t('runConfigSmartEvalLocal')}</option>
-            </select>
-            <p class="air-smart-hint" id="air-global-smart-eval-hint"></p>
-          </label>
-          <label class="air-smart-field">
-            <span>${t('runConfigSmartReevalLabel')}</span>
-            <select name="reevalIntervalMs">
-              ${reevalOptions.map(([ms, label]) => `<option value="${ms}">${label}</option>`).join('')}
-            </select>
-          </label>
-        </div>
-        <label class="air-smart-field" id="air-global-smart-rules-wrap">
-          <span>${t('runConfigSmartRulesLabel')}</span>
-          <textarea name="customRules" rows="3" maxlength="1000" placeholder="${t('runConfigSmartRulesPlaceholder')}"></textarea>
-          <p class="air-smart-hint">${t('runConfigSmartRulesHint')}</p>
-        </label>
+        <div id="air-global-smart-controls"></div>
         <div class="air-smart-section">
           <span class="air-smart-section-label">${t('runConfigSmartExcludeLabel')}</span>
           <p class="air-smart-hint">${t('airGlobalSmartExcludeHint')}</p>
-          <div id="air-global-smart-exclude-list" class="air-smart-exclude-list"></div>
+          <div id="air-global-smart-exclude-host" class="rc-exclude-host"></div>
         </div>
         <div class="air-smart-section">
           <span class="air-smart-section-label">${t('airGlobalSmartOptionsLabel')}</span>
@@ -1167,76 +1235,198 @@
         </div>
       </form>`;
     document.body.append(dialog);
+
     const form = el('air-global-smart-form');
-    const syncEvalUi = () => {
-      const isLocal = form.elements.evaluator.value === 'local';
-      el('air-global-smart-eval-hint').textContent = t(isLocal ? 'runConfigSmartEvalLocalHint' : 'runConfigSmartEvalAssistantHint');
-      el('air-global-smart-rules-wrap').hidden = isLocal;
+    const controlsHost = el('air-global-smart-controls');
+    const excludeHost = el('air-global-smart-exclude-host');
+    const controls = controlsApi();
+    const dom = catalogApi && catalogApi.dom;
+    const smartRequest = (path, body, method) => context.api(path, body, method);
+
+    const draft = {
+      preference: 'balanced',
+      evaluator: 'aux',
+      reevalIntervalMs: GLOBAL_SMART_DEFAULT_REEVAL_MS,
+      customRules: '',
+      excluded: new Set(),
+      jevInitial: null,
     };
-    const setPref = pref => {
-      form.dataset.smartPreference = pref;
-      dialog.querySelectorAll('[data-smart-pref]').forEach(btn => {
-        const active = btn.dataset.smartPref === pref;
-        btn.classList.toggle('active', active);
-        btn.setAttribute('aria-checked', String(active));
-      });
-    };
-    dialog._setSmartPref = setPref;
-    dialog._syncEvalUi = syncEvalUi;
-    dialog.querySelectorAll('[data-smart-pref]').forEach(btn => {
-      btn.onclick = () => setPref(btn.dataset.smartPref);
-    });
-    form.elements.evaluator.onchange = syncEvalUi;
+    let jevPanel = null;
+    const jevHost = make('div', null, 'rc-jev-host');
+    jevHost.hidden = true;
+
+    const smartSection = controls && dom && typeof controls.createSmartSection === 'function'
+      ? controls.createSmartSection({
+        doc: document,
+        el: dom.el,
+        option: dom.option,
+        segment: dom.segment,
+        segButton: dom.segButton,
+        show: dom.show,
+        tt,
+        request: smartRequest,
+        isAlive: () => dialog.isConnected,
+        onPreference: value => { draft.preference = value; syncDialog(); },
+        onEvaluator: value => { draft.evaluator = value; syncDialog(); },
+        onReeval: value => { draft.reevalIntervalMs = value; syncDialog(); },
+        onCustomRules: value => { draft.customRules = value; },
+      })
+      : null;
+
+    if (smartSection) {
+      smartSection.smartBox.insertBefore(jevHost, smartSection.reevalRow);
+      controlsHost.append(smartSection.smartBox);
+    }
+
+    const isItemExcluded = item => draft.excluded.has(item.key) || draft.excluded.has(item.providerId);
+
+    const excludeControl = controls && dom && typeof controls.createSmartExcludeList === 'function'
+      ? controls.createSmartExcludeList({
+        host: excludeHost,
+        el: dom.el,
+        mark: smartCliMark,
+        tt,
+        onToggle: key => {
+          const item = collectGlobalSmartPrimaryLines().find(line => line.key === key);
+          if (draft.excluded.has(key) || (item && draft.excluded.has(item.providerId))) {
+            draft.excluded.delete(key);
+            if (item) draft.excluded.delete(item.providerId);
+          } else {
+            draft.excluded.add(key);
+          }
+          renderExcludeList();
+        },
+        onRestoreAll: () => {
+          draft.excluded.clear();
+          renderExcludeList();
+        },
+      })
+      : null;
+
+    function renderExcludeList() {
+      if (!excludeControl) return;
+      const items = collectGlobalSmartPrimaryLines().map(item => ({
+        ...item,
+        excluded: isItemExcluded(item),
+        badge: smartLimitBadge(item.provider),
+      }));
+      excludeControl.update({ items, loading: smartLoadingClis });
+    }
+
+    function ensureJevPanel(forceRebuild) {
+      if (forceRebuild && jevPanel) {
+        jevPanel.element.remove();
+        jevPanel = null;
+      }
+      const useJev = draft.evaluator === 'jev';
+      jevHost.hidden = !useJev;
+      if (useJev && !jevPanel && controls && dom && typeof controls.createJevPanel === 'function') {
+        jevPanel = controls.createJevPanel(document, {
+          dom,
+          tt,
+          editor: editorApi(),
+          initial: draft.jevInitial,
+          routingKey: aiConfigApi()?.routingKeyApi?.(smartRequest),
+        });
+        jevHost.append(jevPanel.element);
+      }
+    }
+
+    function syncDialog(forceRebuildJev = false) {
+      if (smartSection) {
+        smartSection.sync({
+          visible: true,
+          preference: draft.preference,
+          evaluator: draft.evaluator,
+          reevalIntervalMs: draft.reevalIntervalMs,
+          poolMode: 'exclude',
+          customRules: draft.customRules,
+        });
+      }
+      ensureJevPanel(forceRebuildJev);
+      renderExcludeList();
+    }
+
+    function loadIntoForm(config) {
+      const normalized = normalizeGlobalSmart(config);
+      draft.preference = normalized.smartPreference;
+      draft.evaluator = normalized.evaluator;
+      draft.reevalIntervalMs = normalized.reevalIntervalMs;
+      draft.customRules = normalized.customRules;
+      draft.excluded = new Set(normalized.excludedProviders);
+      draft.jevInitial = controls && typeof controls.routingFromPresetJev === 'function'
+        ? controls.routingFromPresetJev(normalized)
+        : null;
+      form.elements.preferMaxQuota.checked = normalized.preferMaxQuota;
+      form.elements.sticky.checked = normalized.sticky;
+      form.elements.allowAutoEffort.checked = normalized.allowAutoEffort;
+      syncDialog(true);
+    }
+
+    function readDraftForSave() {
+      const evaluator = GLOBAL_SMART_EVALUATORS.includes(draft.evaluator) ? draft.evaluator : 'aux';
+      let jevFields = {};
+      if (evaluator === 'jev') {
+        const routing = jevPanel ? jevPanel.read() : (draft.jevInitial || { gateway: 'vercel' });
+        if (routing.gateway === 'custom') {
+          const endpointErr = editorApi()?.customEndpointError?.(routing.endpoint);
+          if (endpointErr) return { error: endpointErr };
+        }
+        jevFields = controls && typeof controls.jevFieldsFromRouting === 'function'
+          ? controls.jevFieldsFromRouting(evaluator, routing)
+          : {};
+      }
+      // 规范化排除清单：命中本机原始线路的历史裸 id 统一升级成 `cli:providerId`，
+      // 其余跨机/未加载线路的排除项原样保留，避免误删。
+      const lines = collectGlobalSmartPrimaryLines();
+      const byBareId = new Map();
+      for (const line of lines) {
+        if (!byBareId.has(line.providerId)) byBareId.set(line.providerId, []);
+        byBareId.get(line.providerId).push(line.key);
+      }
+      const excludedSet = new Set();
+      for (const raw of draft.excluded) {
+        const token = String(raw || '').trim();
+        if (!token) continue;
+        if (token.includes(':')) {
+          excludedSet.add(token);
+        } else if (byBareId.has(token)) {
+          for (const composite of byBareId.get(token)) excludedSet.add(composite);
+        } else {
+          excludedSet.add(token);
+        }
+      }
+      return {
+        value: normalizeGlobalSmart({
+          smartPreference: draft.preference,
+          evaluator,
+          ...jevFields,
+          reevalIntervalMs: draft.reevalIntervalMs,
+          customRules: evaluator === 'local' ? '' : String(draft.customRules || '').trim(),
+          excludedProviders: [...excludedSet],
+          preferMaxQuota: !!form.elements.preferMaxQuota.checked,
+          sticky: !!form.elements.sticky.checked,
+          allowAutoEffort: !!form.elements.allowAutoEffort.checked,
+          savedAt: Date.now(),
+        }),
+      };
+    }
+
     el('air-global-smart-close').onclick = () => dialog.close();
     el('air-global-smart-cancel').onclick = () => dialog.close();
     el('air-global-smart-reset').onclick = () => {
-      paintGlobalSmartForm(defaultGlobalSmart());
+      loadIntoForm(defaultGlobalSmart());
       el('air-global-smart-error').textContent = '';
       context?.notice(t('airGlobalSmartResetDone'));
     };
     form.onsubmit = saveGlobalSmart;
+    smartDialogCtrl = { loadIntoForm, renderExcludeList, readDraftForSave };
     return dialog;
   }
 
   function paintGlobalSmartForm(config) {
-    const dialog = ensureGlobalSmartDialog();
-    const form = el('air-global-smart-form');
-    const normalized = normalizeGlobalSmart(config);
-    dialog._setSmartPref(normalized.smartPreference);
-    form.elements.evaluator.value = normalized.evaluator;
-    const reevalSel = form.elements.reevalIntervalMs;
-    const targetMs = String(normalized.reevalIntervalMs);
-    if (![...reevalSel.options].some(opt => opt.value === targetMs)) {
-      const custom = make('option', `${Math.round(normalized.reevalIntervalMs / 3600000)}h`);
-      custom.value = targetMs;
-      reevalSel.append(custom);
-    }
-    reevalSel.value = targetMs;
-    form.elements.customRules.value = normalized.customRules;
-    form.elements.preferMaxQuota.checked = normalized.preferMaxQuota;
-    form.elements.sticky.checked = normalized.sticky;
-    form.elements.allowAutoEffort.checked = normalized.allowAutoEffort;
-    dialog._syncEvalUi();
-
-    const excludeHost = el('air-global-smart-exclude-list');
-    const excludedSet = new Set(normalized.excludedProviders);
-    const primaryProviders = (data?.providers || []).filter(p => !p.virtual);
-    excludeHost.replaceChildren();
-    if (!primaryProviders.length) {
-      excludeHost.append(make('p', t('airProviderEmptyProtocol'), 'air-smart-hint'));
-    } else {
-      for (const provider of primaryProviders) {
-        const excluded = excludedSet.has(provider.id);
-        const item = make('label', null, `air-smart-exclude-item${excluded ? ' is-excluded' : ''}`);
-        const check = make('input');
-        check.type = 'checkbox';
-        check.value = provider.id;
-        check.checked = excluded;
-        check.onchange = () => item.classList.toggle('is-excluded', check.checked);
-        item.append(check, make('span', displayName(provider)), make('small', cliName(provider.appType)));
-        excludeHost.append(item);
-      }
-    }
+    ensureGlobalSmartDialog();
+    smartDialogCtrl?.loadIntoForm(config);
   }
 
   function openGlobalSmartEditor() {
@@ -1244,27 +1434,21 @@
     el('air-global-smart-error').textContent = '';
     paintGlobalSmartForm(globalSmartConfig);
     if (!dialog.open) dialog.showModal();
+    refreshSmartAvailableClis(() => {
+      if (dialog.open) smartDialogCtrl?.renderExcludeList();
+    });
   }
 
   async function saveGlobalSmart(event) {
     event.preventDefault();
-    const form = el('air-global-smart-form');
     const save = el('air-global-smart-save');
     const error = el('air-global-smart-error');
-    const excludedProviders = [...document.querySelectorAll('#air-global-smart-exclude-list input:checked')]
-      .map(input => input.value).filter(Boolean);
-    const evaluator = form.elements.evaluator.value === 'local' ? 'local' : 'aux';
-    const next = normalizeGlobalSmart({
-      smartPreference: form.dataset.smartPreference || 'balanced',
-      evaluator,
-      reevalIntervalMs: Number(form.elements.reevalIntervalMs.value),
-      customRules: evaluator === 'local' ? '' : form.elements.customRules.value.trim(),
-      excludedProviders,
-      preferMaxQuota: !!form.elements.preferMaxQuota.checked,
-      sticky: !!form.elements.sticky.checked,
-      allowAutoEffort: !!form.elements.allowAutoEffort.checked,
-      savedAt: Date.now(),
-    });
+    const draftResult = smartDialogCtrl ? smartDialogCtrl.readDraftForSave() : { value: defaultGlobalSmart() };
+    if (draftResult.error) {
+      error.textContent = draftResult.error;
+      return;
+    }
+    const next = draftResult.value;
     save.disabled = true;
     error.textContent = '';
     try {
@@ -1302,7 +1486,7 @@
     const chips = make('div', null, 'air-provider-smart-chips');
     chips.append(
       make('span', smartPreferenceLabel(globalSmartConfig.smartPreference), 'air-provider-smart-chip is-accent'),
-      make('span', globalSmartConfig.evaluator === 'local' ? t('runConfigSmartEvalLocal') : t('runConfigSmartEvalAssistant'), 'air-provider-smart-chip'),
+      make('span', smartEvaluatorLabel(globalSmartConfig.evaluator), 'air-provider-smart-chip'),
     );
     if (globalSmartConfig.excludedProviders.length) {
       chips.append(make('span', t('airGlobalSmartExcludeCount', { count: globalSmartConfig.excludedProviders.length }), 'air-provider-smart-chip is-warn'));
