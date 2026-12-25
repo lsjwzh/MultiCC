@@ -23,6 +23,9 @@ const EXECUTION_EFFICIENCY: &str = "\
 - Run non-interactive commands to completion in one call and return their structured final status instead of splitting execution into short-interval status-polling loops; return early only when user input, cancellation, or error intervention is needed.
 - Offload broad fan-out exploration, multi-file scans, or noisy test/log triage to read-only/Explore sub-agents (in parallel when independent) so raw search output does not bloat the main conversation prefix.";
 
+const DESKTOP_CAPTURE_GUARD: &str = "\
+[Desktop capture & control] Never run `screencapture`, `osascript`/System Events, cliclick or other capture/UI-automation binaries in Bash: macOS attributes them to multicc-gateway and re-prompts Screen Recording/Accessibility — the exact issue to eliminate. Screenshots, recording, clicks, typing, window queries go via the `multicc-computer-use` skill (`mcu.sh snap|record|click|type|scroll`, cdpd Agent channel); only if that channel is unavailable may you touch desktop tooling directly, and say so first.";
+
 const PLAN_FULL: &str = "\
 [Plan the work and report the outcome - every turn] The status system reads THIS conversation only; unreported results count as unfinished:
   (1) Decompose before you act: for multi-step work give 2-6 concrete steps, each with a verifiable outcome (file, command output, observed behaviour) covering the request.
@@ -160,6 +163,8 @@ pub fn host_system_hint(assist_root: &str, port: &str, user_input_lines: &[Strin
     ];
     lines.extend(human_assist_prompt(display_root));
     lines.push(String::new());
+    lines.push(DESKTOP_CAPTURE_GUARD.to_string());
+    lines.push(String::new());
     lines.extend(user_input_lines.iter().cloned());
     lines.extend([
         String::new(),
@@ -260,9 +265,12 @@ mod tests {
         assert!(hint.contains("Scope reads before opening files"));
         assert!(hint.contains("Merge edits per file"));
         assert!(hint.contains("Run non-interactive commands to completion"));
+        assert!(hint.contains("[Desktop capture & control]"));
+        assert!(hint.contains("screencapture"));
+        assert!(hint.contains("multicc-computer-use"));
         assert!(!hint.contains("Sub-agent provider configured"));
         assert!(
-            hint.len() < 7600,
+            hint.len() < 8000,
             "expected slimmed host hint, got {} chars",
             hint.len()
         );
