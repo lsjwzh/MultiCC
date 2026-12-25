@@ -1088,8 +1088,12 @@
     const ai = $('quick-ai-pill'), role = $('quick-role-pill');
     if (!ai || !role) return;
     const cli = quickCli();
+    const remoteMachine = window.MultiCCAirQuickMachine?.selected?.() || null;
     const nativeRoute = window.MultiCCProviderCatalog.nativeRouteLabel(cli); // 自持账号的 CLI 显示产品名（共享 CLI 目录出）
-    const route = nativeRoute || providerDisplayName(quickRuntime.providerName || quickRuntime.provider || '') || t('airQuickDefaultRoute');
+    const agyAccount = cli === 'agy'
+      ? (quickRuntime.agyAccountName || (!remoteMachine ? window.runConfigAgyAccountLabel?.(quickRuntime.cliAccounts?.agy, render) : '') || '')
+      : '';
+    const route = agyAccount || nativeRoute || providerDisplayName(quickRuntime.providerName || quickRuntime.provider || '') || t('airQuickDefaultRoute');
     const model = window.runConfigModelLabel(cli, quickRuntime.model, quickRuntime.effort, quickRuntime.cliAccounts?.agy, t('airQuickDefaultModel'), render);
     const pillApi = window.MultiCCRunConfig;
     const pillView = pillApi ? pillApi.pillModel({
@@ -1098,6 +1102,7 @@
       pending: false,
       currentRoute: route,
       currentModel: model,
+      skipLocalAgyCache: !!remoteMachine,
     }) : null;
     setPillText(ai, pillView ? pillApi.pillText(pillView) : [laneRouteLabel(cli, route), model].join(' · '));
     if (pillView) {
@@ -2470,7 +2475,10 @@
     // providerName（见 src/workspace/air-routes.js），名字就在这儿用，没有名字
     // 才退回 id —— 不然下一轮生效的那条线路在药丸上是一串 UUID。
     const nativeRoute = window.MultiCCProviderCatalog.nativeRouteLabel(shown?.cli);
-    const routeName = nativeRoute || (shown?.providerSelection?.mode === 'auto'
+    const agyAccount = shown?.cli === 'agy'
+      ? (shown.agyAccountName || window.runConfigAgyAccountLabel?.(shown.cliAccounts?.agy, render) || '')
+      : '';
+    const routeName = agyAccount || nativeRoute || (shown?.providerSelection?.mode === 'auto'
       ? `Auto ${shown.providerSelection.protocol}`
       : providerDisplayName((pending?.providerName || shown?.providerName || shown?.provider) || '') || t('airQuickDefaultRoute'));
     ai.hidden = !configEntry?.sessionId;
@@ -2794,7 +2802,7 @@
   window.MultiCCAirQuickMachine?.init?.({ api, notice, pill: $('quick-machine-pill'), select: $('quick-task-dialog-directory'),
     localEntries: () => data?.directories || [], localDirectoryId: () => directoryId, dialogOpen: () => $('quick-task-dialog').open });
   // 换目标电脑就清掉路由字段，回落到那台电脑的默认（子 agent 等非路由配置保留）。
-  window.addEventListener('air:quick-machine-changed', () => { for (const k of ['cli', 'provider', 'providerName', 'model', 'cliAccounts']) delete quickRuntime[k]; quickRuntimeDirty = false; tierNudge?.resetQuick(); renderQuickPills(); });
+  window.addEventListener('air:quick-machine-changed', () => { for (const k of ['cli', 'provider', 'providerName', 'agyAccountName', 'model', 'cliAccounts']) delete quickRuntime[k]; quickRuntimeDirty = false; tierNudge?.resetQuick(); renderQuickPills(); });
   $('quick-role-pill').onclick = openQuickRoles;
   $('quick-task-input').onkeydown = event => {
     if (!(window.MultiCCSendKey?.isSend(event) ?? (event.key === 'Enter' && !event.shiftKey && !event.isComposing))) return;

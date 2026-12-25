@@ -79,6 +79,7 @@ struct Inputs {
     records: Map<String, Value>,
     directories: Vec<Value>,
     provider_names: Arc<std::collections::HashMap<String, String>>,
+    agy_accounts: Arc<multicc_core::agy_accounts::AgyAccountNameIndex>,
     history_root: std::path::PathBuf,
 }
 
@@ -96,6 +97,9 @@ impl Inputs {
             &app.data_root,
             &app.home_dir,
         );
+        inputs.agy_accounts = Arc::new(multicc_core::agy_accounts::AgyAccountNameIndex::load(
+            &multicc_core::agy_accounts::effective_home(&app.home_dir),
+        ));
         Ok(inputs)
     }
 
@@ -121,8 +125,25 @@ impl Inputs {
             records,
             directories,
             provider_names: crate::ws_chat_native::provider::provider_names(root),
+            agy_accounts: Arc::new(multicc_core::agy_accounts::AgyAccountNameIndex::default()),
             history_root: root.join("chat_history"),
         })
+    }
+
+    fn agy_account_name(&self, record: &Value) -> Value {
+        let cli = text(&record["cli"]);
+        let pending_cli = text(&record["pendingConfiguration"]["cli"]);
+        let pinned = record["cliAccounts"]["agy"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if cli != "agy" && pending_cli != "agy" && pinned.is_none() {
+            return Value::Null;
+        }
+        self.agy_accounts
+            .resolve(pinned)
+            .map(|name| json!(name))
+            .unwrap_or(Value::Null)
     }
 
     fn provider_name(&self, record: &Value) -> Value {
@@ -298,7 +319,7 @@ fn first<'a>(left: &'a Value, right: &'a Value) -> &'a Value {
     }
 }
 
-fn runtime(record: &Value, open: bool, provider_name: Value) -> Value {
+fn runtime(record: &Value, open: bool, provider_name: Value, agy_account_name: Value) -> Value {
     let chosen_model = if record["providerSelection"]["mode"] == "auto" {
         first(&record["autoProviderLastRoute"]["model"], &record["model"])
     } else {
@@ -311,6 +332,7 @@ fn runtime(record: &Value, open: bool, provider_name: Value) -> Value {
         "providerName":provider_name,
         "providerSelection":record["providerSelection"],
         "cliAccounts":record["cliAccounts"],
+        "agyAccountName":agy_account_name,
         "subagent":record["subagent"],"pendingConfiguration":record["pendingConfiguration"],
         // 一次性升/降档提示：让胶囊按钮在下一轮重判前保持高亮，重判后被服务端清掉。
         "smartTierNudge":record["smartTierNudge"],
@@ -437,6 +459,11 @@ fn default_smart_runtime(data_root: &Path, home_dir: &Path, inputs: &Inputs) -> 
         .as_deref()
         .map(|id| inputs.provider_name(&json!({ "provider": id })))
         .unwrap_or(Value::Null);
+    let agy_account_name = if cli == "agy" {
+        inputs.agy_account_name(&json!({ "cli": cli }))
+    } else {
+        Value::Null
+    };
     Some(json!({
         "cli": cli,
         "provider": provider,
@@ -448,6 +475,7 @@ fn default_smart_runtime(data_root: &Path, home_dir: &Path, inputs: &Inputs) -> 
         "effort": Value::Null,
         "subagent": Value::Null,
         "cliAccounts": Value::Null,
+        "agyAccountName": agy_account_name,
     }))
 }
 
@@ -636,6 +664,7 @@ fn project(
                 "claudeWorkflow":r["claudeWorkflow"],"preferSubtasks":r["preferSubtasks"],
                 "effort":r["effort"],"subagent":r["subagent"],
                 "cliAccounts":r["cliAccounts"],
+                "agyAccountName":inputs.agy_account_name(r),
             })
         })
         .or(default_runtime);
@@ -728,6 +757,9 @@ impl Index {
                 &app.data_root,
                 &app.home_dir,
             );
+            inputs.agy_accounts = Arc::new(multicc_core::agy_accounts::AgyAccountNameIndex::load(
+                &multicc_core::agy_accounts::effective_home(&app.home_dir),
+            ));
             let has_prior_chat = inputs.records.values().any(|r| {
                 r["kind"] == "chat"
                     && r["taskExecutionSlot"] != true
@@ -1587,7 +1619,7 @@ fn detail(store: &mut TaskStore, inputs: &Inputs, q: &Value) -> Result<Value> {
         });
         return Ok(json!({
             "ok":true,"taskId":task_id,"readOnly":readonly,"sessionId":sid,"sourceSessionId":source_sid,
-            "configuration":allowed.then(||runtime(r,true,inputs.provider_name(r))),"roleBindings":roles,"session":session,
+            "configuration":allowed.then(||runtime(r,true,inputs.provider_name(r),inputs.agy_account_name(r))),"roleBindings":roles,"session":session,
         }));
     }
     let mut sessions = board::run_ids(&task);
@@ -1652,7 +1684,7 @@ fn detail(store: &mut TaskStore, inputs: &Inputs, q: &Value) -> Result<Value> {
     });
     Ok(json!({
         "ok":true,"task":task_dto,"execution":execution,"readOnly":readonly,"sessionId":sid,"sourceSessionId":source_sid,
-        "resource":card["resource"],"configuration":runtime(record,false,inputs.provider_name(record)),"roleBindings":roles,
+        "resource":card["resource"],"configuration":runtime(record,false,inputs.provider_name(record),inputs.agy_account_name(record)),"roleBindings":roles,
         "messageScope":{"sessionIds":sessions,"snapshotIds":snapshots,"streaming":[]},
     }))
 }

@@ -625,3 +625,50 @@ fn isolated_account_links_host_agents_skills_and_delete_preserves_host() {
     assert!(skill_md.is_file());
     let _ = fs::remove_dir_all(&home);
 }
+
+#[test]
+fn account_name_index_resolves_pinned_active_local_and_fallback() {
+    let home = temp_home("name-index");
+
+    // 1. 无隔离账号且无本机邮箱：不输出多余标签。
+    let empty = AgyAccountNameIndex::load(&home);
+    assert_eq!(empty.resolve(None), None);
+    assert_eq!(
+        empty.resolve(Some("abcdef1234567890")),
+        Some("账号 abcdef".to_owned())
+    );
+
+    // 2. 仅有本机 ~/.gemini 邮箱：回落本机邮箱。
+    write(
+        &home.join(".gemini/google_accounts.json"),
+        &json!({"active": "local@example.com"}),
+    );
+    let local_only = AgyAccountNameIndex::load(&home);
+    assert_eq!(
+        local_only.resolve(None),
+        Some("local@example.com".to_owned())
+    );
+
+    // 3. 新建两个隔离账号：显式绑定解析出对应 label；未设全局默认但无本机邮箱时显示「本机默认」。
+    let a = create_account(&home, "主力号", "created").unwrap();
+    let a_id = a["id"].as_str().unwrap();
+    let b = create_account(&home, "备用号", "created").unwrap();
+    let b_id = b["id"].as_str().unwrap();
+    let _ = fs::remove_file(home.join(".gemini/google_accounts.json"));
+    let multi = AgyAccountNameIndex::load(&home);
+    assert_eq!(multi.resolve(Some(a_id)), Some("主力号".to_owned()));
+    assert_eq!(multi.resolve(Some(b_id)), Some("备用号".to_owned()));
+    assert_eq!(multi.resolve(None), Some("本机默认".to_owned()));
+
+    // 4. 设置全局默认后，未绑定会话显示全局默认账号名。
+    set_active(&home, Some(b_id)).unwrap();
+    let with_active = AgyAccountNameIndex::load(&home);
+    assert_eq!(with_active.resolve(None), Some("备用号".to_owned()));
+    assert_eq!(with_active.resolve(Some(a_id)), Some("主力号".to_owned()));
+
+    // 5. metadata_watch_paths 包含 active.json 与账号元数据路径。
+    let watched = metadata_watch_paths(&home);
+    assert!(watched.contains(&active_file(&home)));
+    assert!(watched.contains(&meta_file(&home, a_id).unwrap()));
+    let _ = fs::remove_dir_all(&home);
+}

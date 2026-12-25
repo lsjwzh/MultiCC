@@ -154,9 +154,10 @@ void main() {
     final seeded = AirTaskRuntime.fromLast({
       'cli': 'agy',
       'cliAccounts': {'agy': sshRemoteId},
+      'agyAccountName': 'MacPro 反重力',
       'model': 'gemini-4-carbon',
       'effort': 'high',
-    })!.copyWith(agyAccountName: 'MacPro 反重力');
+    })!;
     expect(seeded.agyAccountId, sshRemoteId);
     expect(seeded.routeName, 'MacPro 反重力');
 

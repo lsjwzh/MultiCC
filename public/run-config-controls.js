@@ -380,7 +380,7 @@
   const AGY_ID_RE = /^[a-f0-9]{16}$/;
 
   function createAccountSection({
-    doc, el, option, show, tt, scope, request, entry, config, fixedStatus,
+    doc, el, option, show, tt, scope, request, isRemote = false, entry, config, fixedStatus,
     getCli, getProvider, isNativeLine, nativeLineId, providerless, cliLabel, onChanged, onModelCatalog, isAlive,
   }) {
     let accountPicks = { ...(config.cliAccounts || {}) };
@@ -493,6 +493,7 @@
         cli: (result && result.cli) || null,
       };
       accountLists.set('agy', list);
+      if (!isRemote) scope()?.updateAgyAccountsCache?.(result);
       return list;
     }
 
@@ -980,6 +981,33 @@
       draftPicks() {
         const picks = Object.fromEntries(Object.entries(accountPicks).filter(([, id]) => id));
         return Object.keys(picks).length ? picks : null;
+      },
+      agyChipLabel() {
+        const list = accountLists.get('agy');
+        const known = Array.isArray(list) ? list : [];
+        const format = account => {
+          if (!account) return '';
+          const id = String(account.id || '').trim();
+          const label = String(account.label || '').trim();
+          if (label && label !== id) return label;
+          const email = String(account.email || '').trim();
+          if (email) return email;
+          return id ? `账号 ${id.slice(0, 6)}` : '';
+        };
+        const pinned = String(accountPicks.agy || '').trim();
+        if (pinned) {
+          const hit = known.find(item => item.id === pinned);
+          return hit ? format(hit) : `账号 ${pinned.slice(0, 6)}`;
+        }
+        const activeId = agyMeta && agyMeta.active ? String(agyMeta.active).trim() : '';
+        if (activeId) {
+          const active = known.find(item => item.id === activeId);
+          return active ? format(active) : `账号 ${activeId.slice(0, 6)}`;
+        }
+        const localEmail = agyMeta && agyMeta.local && agyMeta.local.loggedIn && String(agyMeta.local.email || '').trim();
+        if (localEmail) return localEmail;
+        if (known.length > 0) return '本机默认';
+        return '';
       },
       boot() {
         if (accountPicksReady) return;

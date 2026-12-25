@@ -140,6 +140,7 @@ pub(super) struct Version {
     history: HistoryVersion,
     schedules: Option<(u64, i64)>,
     provider_config: [Option<(u64, i64)>; 3],
+    agy_accounts: Vec<(std::path::PathBuf, Option<(u64, i64)>)>,
     pub records: (Vec<Value>, Vec<Value>),
     pub lists: AirLists,
 }
@@ -187,6 +188,14 @@ impl Version {
                     .join(crate::app::run_config_presets::FILE_NAME),
             ),
         ];
+        let agy_home = multicc_core::agy_accounts::effective_home(&app.home_dir);
+        let agy_accounts = multicc_core::agy_accounts::metadata_watch_paths(&agy_home)
+            .into_iter()
+            .map(|path| {
+                let stamp = chat_history_index_db::path_stamp(&path);
+                (path, stamp)
+            })
+            .collect();
         let lists = AirLists::load(&app.data_root)?;
         Ok(Some(Self {
             board,
@@ -196,6 +205,7 @@ impl Version {
             history,
             schedules,
             provider_config,
+            agy_accounts,
             records,
             lists,
         }))

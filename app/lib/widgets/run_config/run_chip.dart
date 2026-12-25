@@ -311,8 +311,12 @@ class _RunChipState extends State<RunChip> {
     } else if (cli == SessionCli.agy) {
       final snap = AgyAccountsService.cachedFor(widget.settings);
       final acctId = runtime?.agyAccountId;
+      final hasNamedLocal = snap != null &&
+          ((snap.localLoggedIn && (snap.localEmail ?? '').isNotEmpty) ||
+              snap.accounts.isNotEmpty);
       if ((acctId != null && acctId.isNotEmpty) ||
-          (snap != null && (snap.activeId ?? '').isNotEmpty)) {
+          (snap != null && (snap.activeId ?? '').isNotEmpty) ||
+          hasNamedLocal) {
         parts.add((snap ?? const AgyAccountsSnapshot()).chipLabelFor(acctId));
       }
     }

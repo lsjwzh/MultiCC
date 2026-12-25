@@ -524,6 +524,77 @@
     const spec = providers?.agyAccountEfforts(accountId);
     return providers?.agyModelLabel(model, effort, spec?.concreteModels ? spec : (cached?.efforts?.agy ?? spec)) || model;
   };
+  let agyAccountsSnapshot = null;
+  let agyAccountsInflight = null;
+  let agyAccountsLoadedAt = 0;
+  const agyAccountsWaiters = new Set();
+  function normalizeAgyAccountsPayload(data) {
+    if (!data || !Array.isArray(data.accounts)) return null;
+    return {
+      accounts: data.accounts.filter(item => item && /^[a-f0-9]{16}$/.test(String(item.id || ''))),
+      active: data.active ? String(data.active).trim() : null,
+      local: data.local && typeof data.local === 'object' ? data.local : null,
+    };
+  }
+  function formatAgyAccountName(account) {
+    if (!account) return '';
+    const id = String(account.id || '').trim();
+    const label = String(account.label || '').trim();
+    if (label && label !== id) return label;
+    const email = String(account.email || '').trim();
+    if (email) return email;
+    return id ? `账号 ${id.slice(0, 6)}` : '';
+  }
+  function resolveAgyAccountFromSnapshot(snap, accountId) {
+    const pinned = String(accountId || '').trim();
+    if (!snap) return pinned ? `账号 ${pinned.slice(0, 6)}` : '';
+    const list = snap.accounts || [];
+    if (pinned) {
+      const hit = list.find(item => item.id === pinned);
+      return hit ? formatAgyAccountName(hit) : `账号 ${pinned.slice(0, 6)}`;
+    }
+    if (snap.active) {
+      const active = list.find(item => item.id === snap.active);
+      if (active) return formatAgyAccountName(active);
+      return `账号 ${snap.active.slice(0, 6)}`;
+    }
+    const localEmail = snap.local && snap.local.loggedIn && String(snap.local.email || '').trim();
+    if (localEmail) return localEmail;
+    if (list.length > 0) return '本机默认';
+    return '';
+  }
+  window.updateAgyAccountsCache = (payload) => {
+    const normalized = normalizeAgyAccountsPayload(payload);
+    if (!normalized) return;
+    agyAccountsSnapshot = normalized;
+    agyAccountsLoadedAt = Date.now();
+  };
+  window.runConfigAgyAccountLabel = (accountId, onReady) => {
+    const stale = !agyAccountsSnapshot || (Date.now() - agyAccountsLoadedAt) > 60 * 1000;
+    if (stale && typeof onReady === 'function') agyAccountsWaiters.add(onReady);
+    if (stale && !agyAccountsInflight && typeof window.fetch === 'function') {
+      agyAccountsInflight = window.fetch('/api/agy/accounts', { credentials: 'same-origin' })
+        .then(r => (r && r.ok ? r.json() : null))
+        .then(data => {
+          const normalized = normalizeAgyAccountsPayload(data);
+          if (normalized) {
+            agyAccountsSnapshot = normalized;
+            agyAccountsLoadedAt = Date.now();
+            const callbacks = [...agyAccountsWaiters];
+            agyAccountsWaiters.clear();
+            for (const fn of callbacks) {
+              try { fn(); } catch (_) {}
+            }
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          agyAccountsWaiters.clear();
+          agyAccountsInflight = null;
+        });
+    }
+    return resolveAgyAccountFromSnapshot(agyAccountsSnapshot, accountId);
+  };
   window.agyDefaultModelSuffix = (cli, onReady) => window.runConfigModelLabel(cli, '', '', null, '', onReady);
   window.readCodebuddyModelsSync = readCodebuddyModelsSync;
   window.loadCodexModels = loadCodexModels;

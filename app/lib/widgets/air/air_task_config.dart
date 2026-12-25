@@ -78,6 +78,7 @@ class AirTaskRuntime {
       provider: s('provider'),
       providerName: s('providerName'),
       agyAccountId: agyAcct,
+      agyAccountName: s('agyAccountName'),
       model: s('model'),
       effort: s('effort') == 'ultracode' ? 'xhigh' : s('effort'),
       claudeWorkflow: json['claudeWorkflow'] == true || s('effort') == 'ultracode',
