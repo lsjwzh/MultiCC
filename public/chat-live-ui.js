@@ -1372,11 +1372,22 @@
       if (changed) { refreshDanmakuMeta(); scheduleDanmakuHide(); }
     }
 
-    function showThinking(label = 'Thinking...') {
-      const text = typeof label === 'string' && label.trim() ? label.trim() : 'Thinking...';
+    function showThinking(label) {
+      const hasLabel = typeof label === 'string' && label.trim().length > 0;
+      const text = hasLabel ? label.trim() : 'Thinking...';
       if (thinkingEl) {
-        const currentLabel = thinkingEl.querySelector('.thinking-label');
-        if (currentLabel) currentLabel.textContent = text;
+        if (hasLabel) {
+          const currentLabel = thinkingEl.querySelector('.thinking-label');
+          if (currentLabel) currentLabel.textContent = text;
+        }
+        if (messagesEl) {
+          const children = messagesEl.children;
+          const last = children && children.length ? children[children.length - 1] : null;
+          if (thinkingEl.parentNode !== messagesEl || last !== thinkingEl) {
+            thinkingEl.remove?.();
+            messagesEl.appendChild(thinkingEl);
+          }
+        }
         debug('think', 'showThinking() — 更新阶段文案');
         maybeScroll();
         return;

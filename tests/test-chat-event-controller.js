@@ -2997,3 +2997,159 @@ test('writer_stop_unverified 提示展示中文说明、去重，并在自愈/�
   fixture.controller.handleEvent({ type: 'stream_end' }, gen);
   assert.equal(fixture.messages.children.filter(n => n.textContent === 'Error: upstream 500').length, 1);
 });
+
+test('新任务首轮刚启动就进入会话：无 streamingTail 的 chat_history 不得把 isStreaming 和中止按钮清掉', () => {
+  const vm = require('vm');
+  const chatSource = fs.readFileSync(path.join(ROOT, 'public/chat.js'), 'utf8');
+  const fnStart = chatSource.indexOf('function applyHistoryPlan(plan) {');
+  const fnEnd = chatSource.indexOf('/* ── Thinking bubble ── */', fnStart);
+  assert.ok(fnStart > 0 && fnEnd > fnStart, 'applyHistoryPlan function boundary must exist in public/chat.js');
+  const applyHistoryPlanSrc = chatSource.slice(fnStart, fnEnd);
+
+  let cancelShown = false;
+  let titleAnimating = false;
+  let fixture = null;
+  const sandbox = {
+    Map,
+    setTimeout: () => 0,
+    autofillHistory() {},
+    updateContextBar() {},
+    forceScrollToBottom() {},
+    scrollToBottom() {},
+    chatMessageFocus: { shouldHoldBottom: () => false },
+    chatScrollController: { isPinnedAway: () => false },
+    chatHistoryView: {
+      applyPlan(plan) {
+        for (const op of plan.operations || []) {
+          const node = new FakeElement('div');
+          node.className = `msg ${op.message?.role || 'user'}`;
+          node.dataset.msgId = op.id || '';
+          node.textContent = op.message?.content || '';
+          fixture.messages.appendChild(node);
+        }
+        return { currentElement: null, lastUserElement: null, streamingTail: null };
+      },
+    },
+    chatEventController: null,
+    chatEventState: { lastFinishedText: '' },
+    _lastUserBubble: null,
+    _sessionTokens: { input: 0, output: 0 },
+    _turnUsage: null,
+    _contextTrace: null,
+    _requestUsage: null,
+    showThinking: label => fixture.liveUi.showThinking(label),
+    hideThinking: () => fixture.liveUi.hideThinking(),
+    startTitleAnimation: () => { titleAnimating = true; },
+    stopTitleAnimation: () => { titleAnimating = false; },
+    updateUI: () => { cancelShown = !!fixture.state.isStreaming; },
+  };
+  Object.defineProperties(sandbox, {
+    isStreaming: { get: () => fixture.state.isStreaming, set: v => { fixture.state.isStreaming = v; } },
+    currentMsgEl: { get: () => fixture.state.currentMsgEl, set: v => { fixture.state.currentMsgEl = v; } },
+    currentTextContent: { get: () => fixture.state.currentTextContent, set: v => { fixture.state.currentTextContent = v; } },
+    currentToolCards: { get: () => fixture.state.currentToolCards, set: v => { fixture.state.currentToolCards = v; } },
+  });
+  vm.createContext(sandbox);
+  vm.runInContext(applyHistoryPlanSrc, sandbox);
+
+  fixture = controllerFixture({
+    applyHistoryPlan: plan => sandbox.applyHistoryPlan(plan),
+    startTitleAnimation: () => { titleAnimating = true; },
+    stopTitleAnimation: () => { titleAnimating = false; },
+    updateUI: () => { cancelShown = !!fixture.state.isStreaming; },
+  });
+  sandbox.chatEventController = fixture.controller;
+  const gen = fixture.controller.beginGeneration();
+
+  // 1) 刚建好新任务并立刻切进去：首帧 system/init 报告 is_streaming=true（如 agy 车道），
+  //    此时模型还没吐出正文/工具/进度，紧接着的 chat_history 只有首条用户消息、没有 streamingTail。
+  fixture.controller.handleEvent({
+    type: 'system',
+    subtype: 'init',
+    session_id: 'task-new-1',
+    cli: 'agy',
+    is_streaming: true,
+    turnId: 'turn-1',
+  }, gen);
+  assert.equal(fixture.state.isStreaming, true);
+  assert.equal(cancelShown, true);
+  assert.equal(titleAnimating, true);
+
+  fixture.controller.handleEvent({
+    type: 'chat_history',
+    messages: [{ id: 'm1', role: 'user', content: '分析个人知识库里的视频' }],
+    hasMore: false,
+  }, gen);
+
+  assert.equal(fixture.state.isStreaming, true, 'chat_history without streamingTail must not clear isStreaming when system/init is streaming');
+  assert.equal(cancelShown, true, '#cancel-btn must remain visible');
+  assert.equal(titleAnimating, true, 'title animation must stay active');
+  const thinking = fixture.liveUi.getThinkingElement();
+  assert.ok(thinking, 'thinking placeholder stays visible while waiting for first output');
+  assert.equal(thinking.querySelector('.thinking-label').textContent, '正在处理…', 'localized thinking label is preserved');
+  assert.equal(fixture.messages.children[fixture.messages.children.length - 1], thinking, 'thinking placeholder stays at bottom after history append');
+
+  // 2) 后续非 Claude 车道（如 agy）直接发 turn_progress + assistant（无 message_start），
+  //    整个执行过程中止按钮必须持续可见，直到 result/stream_end 结束。
+  fixture.controller.handleEvent({
+    type: 'turn_progress',
+    stageLabel: '正在整理输出',
+    activeSummary: '第 4 步',
+  }, gen);
+  fixture.controller.handleEvent({
+    type: 'assistant',
+    message: { content: [{ type: 'text', text: '我会先定位知识库里的视频条目。' }] },
+  }, gen);
+  assert.equal(fixture.state.isStreaming, true);
+  assert.equal(cancelShown, true);
+
+  fixture.controller.handleEvent({ type: 'result', durationMs: 1200 }, gen);
+  fixture.controller.handleEvent({ type: 'stream_end' }, gen);
+  assert.equal(fixture.state.isStreaming, false);
+  assert.equal(cancelShown, false);
+  assert.equal(titleAnimating, false);
+
+  // 3) 断线期间已结束的重连：system/init(is_streaming=false) 先于 chat_history 到来，
+  //    会先把 isStreaming 置 false，随后 chat_history 走空闲收尾分支。
+  fixture.state.isStreaming = true;
+  cancelShown = true;
+  titleAnimating = true;
+  fixture.controller.handleEvent({
+    type: 'system',
+    subtype: 'init',
+    session_id: 'task-new-1',
+    cli: 'agy',
+    is_streaming: false,
+  }, gen);
+  fixture.controller.handleEvent({
+    type: 'chat_history',
+    messages: [
+      { id: 'm1', role: 'user', content: '分析个人知识库里的视频' },
+      { id: 'm2', role: 'assistant', content: '已完成分析报告。' },
+    ],
+    hasMore: false,
+  }, gen);
+  assert.equal(fixture.state.isStreaming, false);
+  assert.equal(cancelShown, false);
+  assert.equal(titleAnimating, false);
+  assert.equal(fixture.liveUi.getThinkingElement(), null);
+});
+
+test('showThinking 无参重调保留已有阶段文案，并在 clearMessages 断链后重新挂回列表底部', () => {
+  const fixture = controllerFixture();
+  fixture.liveUi.showThinking('正在处理…');
+  const thinking = fixture.liveUi.getThinkingElement();
+  assert.ok(thinking);
+
+  // 模拟 refreshShellHistoryOnce 的 clearMessages + 追加新消息
+  fixture.messages.replaceChildren();
+  const userNode = new FakeElement('div');
+  userNode.className = 'msg user';
+  fixture.messages.appendChild(userNode);
+
+  fixture.liveUi.showThinking();
+  assert.equal(fixture.liveUi.getThinkingElement(), thinking);
+  assert.equal(thinking.querySelector('.thinking-label').textContent, '正在处理…');
+  assert.equal(thinking.parentNode, fixture.messages);
+  assert.equal(fixture.messages.children[fixture.messages.children.length - 1], thinking);
+});
