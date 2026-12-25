@@ -19,7 +19,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 /// Local IPC protocol version expected from `multicc-cdpd`
 /// (must match `native/cdpd/src/lib.rs::PROTOCOL_VERSION`).
-pub const PROTOCOL_VERSION: u32 = 2;
+///
+/// 3 is the first version whose daemon never calls `osascript`/System Events itself:
+/// protocol-2 daemons predate the MultiCC Agent delegation and make macOS attribute the
+/// accessibility request to `multicc-gateway`, so they must be retired at gateway boot.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 const PING_TIMEOUT: Duration = Duration::from_millis(1500);
 const START_WAIT: Duration = Duration::from_secs(2);
@@ -219,7 +223,7 @@ pub(crate) fn resolve_binary(
 
 /// Parse the protocol version from a `multicc-cdpd` ping response.
 ///
-/// Protocol v2 returns `{"ok": true, "protocol": 2, "version": "0.2.0", ...}`.
+/// Protocol v2+ returns `{"ok": true, "protocol": 3, "version": "0.4.1", ...}`.
 /// Legacy protocol v1 returned `{"ok": true, "version": 1}`.
 pub(crate) fn protocol_version_of(pong: &Value) -> Option<u32> {
     if pong.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -487,15 +491,17 @@ mod tests {
     }
 
     #[test]
-    fn protocol_version_parsing_handles_v2_v1_and_errors() {
+    fn protocol_version_parsing_handles_v3_v2_v1_and_errors() {
         assert_eq!(
-            protocol_version_of(&json!({"ok": true, "protocol": 2, "version": "0.2.0"})),
-            Some(2)
+            protocol_version_of(&json!({"ok": true, "protocol": PROTOCOL_VERSION})),
+            Some(PROTOCOL_VERSION)
         );
         assert!(is_healthy_pong(
-            &json!({"ok": true, "protocol": 2, "version": "0.2.0"})
+            &json!({"ok": true, "protocol": PROTOCOL_VERSION, "version": "0.4.1"})
         ));
-        assert!(is_healthy_pong(&json!({"ok": true, "protocol": 3})));
+        assert!(is_healthy_pong(
+            &json!({"ok": true, "protocol": PROTOCOL_VERSION + 1})
+        ));
 
         // Legacy protocol v1 pong had integer `version: 1` and no `protocol` field.
         assert_eq!(
@@ -515,6 +521,16 @@ mod tests {
             protocol_version_of(&json!({"ok": true, "version": "0.2.0"})),
             None
         );
+    }
+
+    /// A resident protocol-2 daemon still calls osascript itself, so macOS attributes the
+    /// accessibility request to `multicc-gateway`. It must be retired at gateway boot even
+    /// when its crate version is unchanged (the delegation shipped as 0.4.1 on both sides).
+    #[test]
+    fn pre_agent_daemon_is_outdated_even_at_same_crate_version() {
+        let pong = json!({"ok": true, "protocol": 2, "version": "0.4.1"});
+        assert_eq!(protocol_version_of(&pong), Some(2));
+        assert!(!is_healthy_pong(&pong));
     }
 
     #[test]

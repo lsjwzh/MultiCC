@@ -26,7 +26,12 @@ pub mod upstream;
 pub mod wire;
 
 /// 本地协议版本。不兼容的改动才加一；调用方与构建探针据此决定是否兼容或换掉旧进程。
-pub const PROTOCOL_VERSION: u32 = 2;
+///
+/// 常驻进程活得比网关久：凡是「旧进程不该继续这样跑」的行为改动都算不兼容，必须加一，
+/// 否则网关启动时 ping 到旧版本一样判健康、永不替换。3 = Chrome 授权框改由 MultiCC
+/// Agent 点击；2 的进程还会自己调 `osascript`/System Events，macOS 会把辅助功能权限
+/// 记到父服务 `multicc-gateway` 头上（见 [`approve`]）。
+pub const PROTOCOL_VERSION: u32 = 3;
 
 pub fn version_line() -> String {
     format!(

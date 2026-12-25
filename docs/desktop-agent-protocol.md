@@ -224,7 +224,7 @@ Chrome 不支持 `attachToBrowserTarget` 时 lane 退回 `shared` 模式（原�
 
 ```json
 → { "op": "cdp", "wsUrl": "ws://127.0.0.1:58142/devtools/browser/…", "lane": "job-7", "laneTtlMs": 600000 }
-← { "ok": true, "phase": "accepted", "protocol": 2, "version": "0.3.0", "wsUrl": "…" }
+← { "ok": true, "phase": "accepted", "protocol": 3, "version": "0.4.1", "wsUrl": "…" }
 ← { "ok": true, "phase": "ready", "wsUrl": "…", "lane": "job-7", "mode": "isolated" }   // 用户点了允许
 → { "id": 1, "method": "Target.createTarget", "params": { "url": "about:blank" } }
 ← { "id": 1, "result": { "targetId": "…" } }                                            // id 已还原
