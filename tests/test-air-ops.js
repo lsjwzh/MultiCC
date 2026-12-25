@@ -950,6 +950,76 @@ test('Mac power settings expose password setup locally and show the local addres
   }
 });
 
+test('Mac power inline controls are never duplicated when remounted while detached', async () => {
+  const source = fs.readFileSync(path.join(ROOT, 'public/air-global.js'), 'utf8');
+  const host = new FakeNode('section');
+  host.id = 'settings-power-controls';
+  const lidBtn = new FakeNode('button');
+  lidBtn.id = 'air-lid-sleep';
+  const unlockBtn = new FakeNode('button');
+  unlockBtn.id = 'air-auto-unlock';
+  const remoteBtn = new FakeNode('button');
+  remoteBtn.id = 'air-remote-control-settings';
+  host.prepend = node => {
+    node.parentElement = host;
+    host.children.unshift(node);
+  };
+  const wireAfter = anchor => {
+    anchor.after = node => {
+      node.parentElement = host;
+      const idx = host.children.indexOf(anchor);
+      host.children.splice(idx + 1, 0, node);
+    };
+  };
+  host.append(lidBtn, unlockBtn, remoteBtn);
+  wireAfter(unlockBtn);
+  wireAfter(remoteBtn);
+  let detached = false;
+  const listeners = new Map();
+  const document = {
+    getElementById: id => {
+      if (detached) return null;
+      return host.id === id ? host : host.descendants().find(node => node.id === id) || null;
+    },
+    createElement(tag) {
+      const node = new FakeNode(tag);
+      node.setAttribute = () => {};
+      node.focus = () => { this.activeElement = node; };
+      return node;
+    },
+  };
+  const window = {
+    document,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    dispatchEvent(event) {
+      for (const fn of listeners.get(event.type) || []) fn(event);
+    },
+  };
+  vm.runInNewContext(source, { window, t, CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } } });
+  const { MultiCCAirGlobal: global } = window;
+  global.attach({
+    host,
+    async api(route) {
+      if (route === '/api/system/agent-install') return { ok: false };
+      if (route === '/api/server-info') return { port: 3000 };
+      return { available: true, enabled: false, unlockPassword: { available: true, enabled: false, set: false, canEdit: false } };
+    },
+  });
+  // Simulate AirAdmin.renderSettings mounting #settings-power-controls into a detached section multiple times.
+  detached = true;
+  for (let i = 0; i < 4; i++) {
+    window.dispatchEvent({ type: 'multicc-more-opened' });
+    await settle();
+  }
+  const all = host.descendants();
+  assert.equal(all.filter(n => n.id === 'air-global-local-setup').length, 1);
+  assert.equal(all.filter(n => n.id === 'air-global-unlock-panel').length, 1);
+  assert.equal(all.filter(n => n.id === 'air-global-agent-install').length, 1);
+});
+
 // ── Timers ─────────────────────────────────────────────────────────────────
 test('the version row re-checks hourly and skips hidden tabs', async () => {
   const fetchImpl = scriptedFetch({
