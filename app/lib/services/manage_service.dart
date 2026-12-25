@@ -1513,4 +1513,52 @@ class ManageService {
     final decoded = jsonDecode(utf8.decode(res.bodyBytes)) as Map;
     return (decoded['value'] ?? '') as String;
   }
+
+  /// List saved multi-host Git remote credentials (metadata only — tokens never returned).
+  Future<Map<String, dynamic>> fetchGitCredentials() async {
+    final res = await _req('GET', Uri.parse(_url('/api/git/credentials')));
+    if (res.statusCode >= 400) _throw(res);
+    final decoded = jsonDecode(utf8.decode(res.bodyBytes));
+    return decoded is Map<String, dynamic>
+        ? decoded
+        : (decoded is Map ? decoded.cast<String, dynamic>() : <String, dynamic>{});
+  }
+
+  Future<void> saveGitCredential({
+    required String originKey,
+    required String username,
+    required String token,
+    String note = '',
+  }) async {
+    final res = await _req(
+      'POST',
+      Uri.parse(_url('/api/git/credentials')),
+      body: jsonEncode({
+        'originKey': originKey,
+        'username': username,
+        'token': token,
+        'note': note,
+      }),
+    );
+    if (res.statusCode >= 400) _throw(res);
+  }
+
+  Future<void> deleteGitCredential(String originKey) async {
+    final res = await _req(
+      'DELETE',
+      Uri.parse(
+        _url('/api/git/credentials?originKey=${Uri.encodeQueryComponent(originKey)}'),
+      ),
+    );
+    if (res.statusCode >= 400) _throw(res);
+  }
+
+  Future<void> saveGithubOAuthClientId(String clientId) async {
+    final res = await _req(
+      'PUT',
+      Uri.parse(_url('/api/git/auth/github/config')),
+      body: jsonEncode({'githubClientId': clientId}),
+    );
+    if (res.statusCode >= 400) _throw(res);
+  }
 }

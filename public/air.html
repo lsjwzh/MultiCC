@@ -19,6 +19,7 @@
        drives both, so dictation behaves identically here and in the chat. -->
   <link rel="stylesheet" href="voice-composer.css">
   <link rel="stylesheet" href="git-manager.css">
+  <link rel="stylesheet" href="air-git-push.css">
   <script src="/machine-scope.js"></script><script src="auth-client.js"></script>
   <!-- Send-key preference (localStorage, per device). Must precede every module
        that asks it on keydown: chat-composer/voice-composer in the chat frame,
@@ -890,6 +891,8 @@
        所以它必须活在 air.js 之外。排在 air.js 前面：air.js 启动时调它的 bind()。 -->
   <script src="air-task-pager.js"></script>
   <script src="git-manager.js"></script>
+  <script src="air-git-push.js"></script>
+  <script src="air-git-credentials.js"></script>
   <!-- Voice dictation for the quick-task composer. Same two modules the Chat
        page loads: voice-stream.js (VoiceStream over /ws/voice) and the shared
        public/voice-composer.js. auth-client.js (loaded at the top) already

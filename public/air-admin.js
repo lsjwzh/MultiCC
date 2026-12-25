@@ -22,6 +22,7 @@
     // 新加一栏 legacy 面板要同时去 air.js 的 adminHeadings 补同名页头，否则页头会把
     // mode 原样显示出来（显示成 secrets，而不是「敏感信息」）。
     secrets: [t('airAdminPanelSecrets'), t('secretsVaultShortHint'), 'SECRETS'],
+    gitauth: [t('airAdminPanelGitAuth'), t('airAdminPanelGitAuthDesc'), 'GIT'],
     docs: [t('airAdminPanelDocs'), t('airAdminPanelDocsDesc'), 'DOCS'],
     memory: [t('airAdminPanelMemory'), t('airAdminPanelMemoryDesc'), 'MEMORY'],
     taskgraph: [t('airAdminPanelTaskgraph'), t('airAdminPanelTaskgraphDesc'), 'TASKGRAPH'],
@@ -51,7 +52,7 @@
     ['airSettingsModels', ['provider', 'aux', 'goal', 'voice']],
     ['airSettingsMobile', ['push', 'tunnel', 'bridges']],
     ['airSettingsComputer', ['global']],
-    ['airSettingsData', ['secrets', 'storage']],
+    ['airSettingsData', ['secrets', 'gitauth', 'storage']],
     ['airSettingsAdvanced', ['workspaces', 'resources', 'skillsync']],
   ];
   let settingsCategory = 'airSettingsModels';
@@ -72,6 +73,7 @@
     skillsync: { module: 'MultiCCAirSkillsync' },
     storage: { module: 'MultiCCAirStorage' },
     workspaces: { module: 'MultiCCAirWorkspaces' },
+    gitauth: { module: 'MultiCCAirGitAuth' },
   };
   let activeMode = null;
   let currentContext = null;

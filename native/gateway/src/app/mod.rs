@@ -41,6 +41,7 @@ pub mod event_routes;
 pub mod express;
 pub mod external_workspaces;
 pub mod file_transfer;
+pub mod git_auth;
 mod host_battery;
 mod host_doctor;
 mod host_lifecycle;
@@ -200,6 +201,7 @@ pub struct App {
     pub allow_remote: bool,
     pub allow_legacy_token_query: bool,
     git_push_states: directory_list::PushStates,
+    pub git_credentials: Arc<multicc_core::git_credentials::GitCredentialStore>,
     pub(crate) ws_clients: repo_operations::Gauge,
     battery: host_battery::Reader,
     pub(crate) power: Arc<host_power::Power>,
@@ -399,6 +401,9 @@ impl App {
             &home_dir,
             policy.port,
         ));
+        let git_credentials = Arc::new(multicc_core::git_credentials::GitCredentialStore::new(
+            &data_root,
+        ));
         Self {
             public_dir: package_root.join("public"),
             data_root,
@@ -423,6 +428,7 @@ impl App {
             allow_remote: policy.allow_remote,
             allow_legacy_token_query: env_enabled(&env_text("MULTICC_ALLOW_LEGACY_TOKEN_QUERY")),
             git_push_states: directory_list::PushStates::default(),
+            git_credentials,
             ws_clients: Default::default(),
             battery: host_battery::Reader::default(),
             power: Arc::new(host_power::Power::new(&home_dir, &package_root)),

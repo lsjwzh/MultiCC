@@ -1256,11 +1256,163 @@ class SessionService {
   /// Push all of a directory's worktree branches (and the base branch) to the
   /// configured git remote. Returns the parsed server response: on success
   /// `{ok: true, pushed, before: {ahead, remote, remoteBranch}, ...}`. On HTTP
-  /// error sets `ok: false` + `error`.
+  /// error sets `ok: false` + `error` + structured `code` / `remote`.
   Future<Map<String, dynamic>> pushDirectory(String id) async {
     final res = await http
         .post(Uri.parse(_url('/api/directories/$id/push')), headers: _headers)
         .timeout(const Duration(seconds: 60));
+    final body = jsonDecode(res.body);
+    final map = body is Map<String, dynamic> ? body : <String, dynamic>{};
+    if (res.statusCode >= 400) {
+      map['ok'] = false;
+      map['error'] ??= _tryParseError(res.body) ?? '${res.statusCode}';
+    }
+    return map;
+  }
+
+  /// Fetch directory push preflight info (remote host, provider, saved credential status).
+  Future<Map<String, dynamic>> fetchDirectoryPushInfo(String id) async {
+    final res = await http
+        .get(
+          Uri.parse(_url('/api/directories/$id/push-info')),
+          headers: _headers,
+        )
+        .timeout(const Duration(seconds: 20));
+    final body = jsonDecode(res.body);
+    final map = body is Map<String, dynamic> ? body : <String, dynamic>{};
+    if (res.statusCode >= 400) {
+      map['ok'] = false;
+      map['error'] ??= _tryParseError(res.body) ?? '${res.statusCode}';
+    }
+    return map;
+  }
+
+  /// Sync (fetch + pull --rebase --autostash) a directory's base branch from remote.
+  Future<Map<String, dynamic>> syncDirectory(
+    String id, {
+    String mode = 'rebase',
+  }) async {
+    final res = await http
+        .post(
+          Uri.parse(_url('/api/directories/$id/sync')),
+          headers: _headers,
+          body: jsonEncode({'mode': mode}),
+        )
+        .timeout(const Duration(seconds: 90));
+    final body = jsonDecode(res.body);
+    final map = body is Map<String, dynamic> ? body : <String, dynamic>{};
+    if (res.statusCode >= 400) {
+      map['ok'] = false;
+      map['error'] ??= _tryParseError(res.body) ?? '${res.statusCode}';
+    }
+    return map;
+  }
+
+  /// Bind or update a directory's Git remote URL (any Git host: GitHub/GitLab/Gitee/custom).
+  Future<Map<String, dynamic>> setDirectoryRemote(
+    String id,
+    String url, {
+    String name = 'origin',
+  }) async {
+    final res = await http
+        .post(
+          Uri.parse(_url('/api/directories/$id/remote')),
+          headers: _headers,
+          body: jsonEncode({'action': 'set', 'name': name, 'url': url}),
+        )
+        .timeout(const Duration(seconds: 30));
+    final body = jsonDecode(res.body);
+    final map = body is Map<String, dynamic> ? body : <String, dynamic>{};
+    if (res.statusCode >= 400) {
+      map['ok'] = false;
+      map['error'] ??= _tryParseError(res.body) ?? '${res.statusCode}';
+    }
+    return map;
+  }
+
+  /// Create a remote repository on a connected GitHub/GitLab/Gitee host and bind it as origin.
+  Future<Map<String, dynamic>> createDirectoryRemote(
+    String id, {
+    required String originKey,
+    required String repoName,
+    bool isPrivate = true,
+    String description = '',
+  }) async {
+    final res = await http
+        .post(
+          Uri.parse(_url('/api/directories/$id/remote')),
+          headers: _headers,
+          body: jsonEncode({
+            'action': 'create',
+            'originKey': originKey,
+            'repoName': repoName,
+            'private': isPrivate,
+            'description': description,
+          }),
+        )
+        .timeout(const Duration(seconds: 40));
+    final body = jsonDecode(res.body);
+    final map = body is Map<String, dynamic> ? body : <String, dynamic>{};
+    if (res.statusCode >= 400) {
+      map['ok'] = false;
+      map['error'] ??= _tryParseError(res.body) ?? '${res.statusCode}';
+    }
+    return map;
+  }
+
+  /// Save encrypted Git remote credentials for any HTTP(S) Git host.
+  Future<Map<String, dynamic>> saveGitCredential({
+    required String originKey,
+    required String username,
+    required String token,
+    String note = '',
+  }) async {
+    final res = await http
+        .post(
+          Uri.parse(_url('/api/git/credentials')),
+          headers: _headers,
+          body: jsonEncode({
+            'originKey': originKey,
+            'username': username,
+            'token': token,
+            'note': note,
+          }),
+        )
+        .timeout(const Duration(seconds: 30));
+    final body = jsonDecode(res.body);
+    final map = body is Map<String, dynamic> ? body : <String, dynamic>{};
+    if (res.statusCode >= 400) {
+      map['ok'] = false;
+      map['error'] ??= _tryParseError(res.body) ?? '${res.statusCode}';
+    }
+    return map;
+  }
+
+  Future<Map<String, dynamic>> startGithubDeviceFlow() async {
+    final res = await http
+        .post(
+          Uri.parse(_url('/api/git/auth/github/device/start')),
+          headers: _headers,
+          body: jsonEncode({}),
+        )
+        .timeout(const Duration(seconds: 25));
+    final body = jsonDecode(res.body);
+    final map = body is Map<String, dynamic> ? body : <String, dynamic>{};
+    if (res.statusCode >= 400) {
+      map['ok'] = false;
+      map['error'] ??= _tryParseError(res.body) ?? '${res.statusCode}';
+    }
+    return map;
+  }
+
+  Future<Map<String, dynamic>> pollGithubDeviceFlow(String deviceCode) async {
+    final res = await http
+        .post(
+          Uri.parse(_url('/api/git/auth/github/device/poll')),
+          headers: _headers,
+          body: jsonEncode({'deviceCode': deviceCode}),
+        )
+        .timeout(const Duration(seconds: 25));
     final body = jsonDecode(res.body);
     final map = body is Map<String, dynamic> ? body : <String, dynamic>{};
     if (res.statusCode >= 400) {
