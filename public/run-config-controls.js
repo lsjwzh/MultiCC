@@ -1326,6 +1326,63 @@
     return false;
   }
 
+  const SMART_RULE_PRESETS = Object.freeze([
+    {
+      id: 'prefer_subscription',
+      labelKey: 'runConfigSmartPresetSubLabel',
+      labelFallback: '优先用包月订阅',
+      promptKey: 'runConfigSmartPresetSubPrompt',
+      promptFallback: '优先消耗官方包月订阅额度，订阅额度紧张或限流时再使用按量付费的 API Key 或中转站。',
+    },
+    {
+      id: 'relay_first',
+      labelKey: 'runConfigSmartPresetRelayLabel',
+      labelFallback: '先用中转 / 快到期额度',
+      promptKey: 'runConfigSmartPresetRelayPrompt',
+      promptFallback: '优先用完第三方中转站或即将到期的额度，把官方主力订阅额度留到后面用。',
+    },
+    {
+      id: 'coding_flagship',
+      labelKey: 'runConfigSmartPresetCodeLabel',
+      labelFallback: '写代码优先主力模型',
+      promptKey: 'runConfigSmartPresetCodePrompt',
+      promptFallback: '编写代码、排查 Bug 与架构设计优先选择高智能主力模型；普通问答与总结优先用更省额度的线路。',
+    },
+    {
+      id: 'save_on_simple',
+      labelKey: 'runConfigSmartPresetCheapLabel',
+      labelFallback: '简单问题省着用',
+      promptKey: 'runConfigSmartPresetCheapPrompt',
+      promptFallback: '简单查询、翻译和短回复尽量用轻量或低成本模型，把高配模型额度留给复杂多步骤任务。',
+    },
+    {
+      id: 'high_quota_first',
+      labelKey: 'runConfigSmartPresetQuotaLabel',
+      labelFallback: '优先余量充裕账号',
+      promptKey: 'runConfigSmartPresetQuotaPrompt',
+      promptFallback: '同类线路有多个时，优先挑选剩余额度高、距限流较远的账号，避免单一账号频繁触发限流。',
+    },
+  ]);
+
+  function smartRuleHasPreset(currentText, promptText) {
+    const target = String(promptText || '').trim();
+    if (!target) return false;
+    return String(currentText || '').includes(target);
+  }
+
+  function toggleSmartRulePreset(currentText, promptText, maxLen = 1000) {
+    const target = String(promptText || '').trim();
+    const raw = String(currentText || '');
+    if (!target) return raw;
+    if (raw.includes(target)) {
+      const lines = raw.split(/\r?\n/).map(line => line.trim()).filter(line => line && line !== target);
+      return lines.join('\n');
+    }
+    const base = raw.trim();
+    const combined = base ? `${base}\n${target}` : target;
+    return combined.slice(0, maxLen);
+  }
+
   function createSmartSection({ doc, el, option, segment, segButton, show, tt, request, isAlive, onPreference, onEvaluator, onReeval, onPoolMode, onCustomRules }) {
     const smartBox = el(doc, 'div', 'rc-smart-box');
     const prefRow = el(doc, 'div', 'rc-tier-row');
@@ -1374,8 +1431,24 @@
     const catalogSyncBtn = el(doc, 'button', 'rc-smart-catalog-sync', tt('runConfigCatalogSync', '同步 GitHub 智能表与规则'));
     catalogSyncBtn.type = 'button';
     catalogBar.append(catalogStatus, catalogSyncBtn);
+    // 预置常用选线提示词：小白不用自己绞尽脑汁写规则，点一下直接写入/移除 customRules。
+    const presetRow = el(doc, 'div', 'rc-smart-presets');
+    presetRow.append(el(doc, 'span', 'rc-smart-presets-label', tt('runConfigSmartPresetsLabel', '常用选线规则（点击一键启用）')));
+    const presetChipHost = el(doc, 'div', 'rc-smart-preset-chips');
+    const presetEntries = SMART_RULE_PRESETS.map(item => {
+      const prompt = tt(item.promptKey, item.promptFallback);
+      const chip = el(doc, 'button', 'rc-smart-preset-chip', tt(item.labelKey, item.labelFallback));
+      chip.type = 'button';
+      chip.dataset.smartRulePreset = item.id;
+      chip.title = prompt;
+      chip.setAttribute('aria-pressed', 'false');
+      presetChipHost.append(chip);
+      return { chip, prompt };
+    });
+    presetRow.append(presetChipHost);
+
     // 小白友好分层（全局智能设置与聊天页「自动挑选 → 智能切换」共用同一组件）：
-    // 策略偏好放顶层直出，判定器 / JEV / 自定义规则 / 重评间隔 / 智能表统一收进可展开折页。
+    // 策略偏好 + 常用预置规则放顶层直出，判定器 / JEV / 自定义规则文本框 / 重评间隔 / 智能表统一收进可展开折页。
     const advancedFold = el(doc, 'details', 'rc-smart-advanced');
     const advancedSummary = el(doc, 'summary', 'rc-smart-advanced-summary');
     const advancedBadge = el(doc, 'span', 'rc-smart-adv-badge', tt('airGlobalSmartAdvancedHint', '默认已配好，按需展开'));
@@ -1386,7 +1459,7 @@
     const advancedBody = el(doc, 'div', 'rc-smart-advanced-body');
     advancedBody.append(evalRow, evalHint, rulesBox, reevalRow, aiNote, catalogBar);
     advancedFold.append(advancedSummary, advancedBody);
-    smartBox.append(prefRow, advancedFold);
+    smartBox.append(prefRow, presetRow, advancedFold);
 
     const poolModeBar = el(doc, 'div', 'rc-smart-pool-mode');
     poolModeBar.append(el(doc, 'span', 'rc-field-label', tt('runConfigSmartPoolModeLabel', '选线方式')));
@@ -1435,11 +1508,44 @@
       );
     };
 
+    const DEFAULT_REEVAL_MS = 24 * 60 * 60 * 1000;
+    let lastEvaluator = 'aux';
+    let lastReevalMs = DEFAULT_REEVAL_MS;
+    function syncPresetChips(text) {
+      for (const { chip, prompt } of presetEntries) {
+        const active = smartRuleHasPreset(text, prompt);
+        chip.classList.toggle('is-active', active);
+        chip.setAttribute('aria-pressed', String(active));
+      }
+    }
+    function syncAdvancedBadge(text) {
+      const customized = lastEvaluator !== 'aux'
+        || Boolean(String(text || '').trim())
+        || (Number.isFinite(Number(lastReevalMs)) && Number(lastReevalMs) !== DEFAULT_REEVAL_MS);
+      advancedBadge.textContent = customized
+        ? tt('airGlobalSmartAdvancedCustomized', '已自定义')
+        : tt('airGlobalSmartAdvancedHint', '默认已配好，按需展开');
+      advancedBadge.classList.toggle('is-custom', customized);
+    }
+
     prefQuality.onclick = () => onPreference?.('quality');
     prefBalanced.onclick = () => onPreference?.('balanced');
     prefSaver.onclick = () => onPreference?.('quota_saver');
     evalSelect.onchange = () => onEvaluator?.(evalSelect.value);
-    rulesInput.oninput = () => onCustomRules?.(rulesInput.value);
+    rulesInput.oninput = () => {
+      syncPresetChips(rulesInput.value);
+      syncAdvancedBadge(rulesInput.value);
+      onCustomRules?.(rulesInput.value);
+    };
+    for (const { chip, prompt } of presetEntries) {
+      chip.onclick = () => {
+        const next = toggleSmartRulePreset(rulesInput.value, prompt, rulesInput.maxLength || 1000);
+        rulesInput.value = next;
+        syncPresetChips(next);
+        syncAdvancedBadge(next);
+        onCustomRules?.(next);
+      };
+    }
     reevalSelect.onchange = () => onReeval?.(Math.max(0, Number(reevalSelect.value) || 0));
     modeExclude.onclick = () => onPoolMode?.('exclude');
     modeInclude.onclick = () => onPoolMode?.('include');
@@ -1450,10 +1556,11 @@
       local: tt('runConfigSmartEvalLocalHint', '在本机按规则与智能水平表选型，无需调用外部模型。'),
     };
 
-    const DEFAULT_REEVAL_MS = 24 * 60 * 60 * 1000;
     return {
       smartBox, advancedFold, advancedBody, reevalRow, poolModeBar,
       sync({ visible, preference, evaluator, reevalIntervalMs, poolMode, customRules = '' }) {
+        lastEvaluator = evaluator;
+        lastReevalMs = reevalIntervalMs;
         show(smartBox, visible);
         show(poolModeBar, visible);
         if (visible) loadCatalogMeta();
@@ -1462,6 +1569,7 @@
         prefSaver.setAttribute('aria-checked', String(preference === 'quota_saver'));
         evalSelect.value = evaluator;
         if (rulesInput.value !== customRules) rulesInput.value = customRules;
+        show(presetRow, evaluator !== 'local');
         show(rulesBox, evaluator !== 'local');
         const reevalValue = String(reevalIntervalMs);
         if (![...reevalSelect.options].some(opt => opt.value === reevalValue)) {
@@ -1469,13 +1577,8 @@
         }
         reevalSelect.value = reevalValue;
         evalHint.textContent = evalHints[evaluator] || evalHints.aux;
-        const customized = evaluator !== 'aux'
-          || Boolean(String(customRules || '').trim())
-          || (Number.isFinite(Number(reevalIntervalMs)) && Number(reevalIntervalMs) !== DEFAULT_REEVAL_MS);
-        advancedBadge.textContent = customized
-          ? tt('airGlobalSmartAdvancedCustomized', '已自定义')
-          : tt('airGlobalSmartAdvancedHint', '默认已配好，按需展开');
-        advancedBadge.classList.toggle('is-custom', customized);
+        syncPresetChips(customRules);
+        syncAdvancedBadge(customRules);
         if (evaluator === 'jev') advancedFold.open = true;
         modeExclude.setAttribute('aria-checked', String(poolMode === 'exclude'));
         modeInclude.setAttribute('aria-checked', String(poolMode !== 'exclude'));
@@ -1878,5 +1981,5 @@
     return resolvedActiveId;
   }
 
-  return Object.freeze({ BORROWED_ONLY_CLIS, OFFICIAL_GLOBAL_SMART_PRESET_ID, collectPrimarySmartLines, createJevPanel, createAccountSection, createCatalogLoader, createGuideFlags, createModelCatalogSync, createOfficialOverrideStore, createPresetMatcher, createModelPicker, createPoolList, createSmartExcludeList, createSmartSection, createSubagentSummaries, effortChoiceLabel, isOfficialPreset, isOriginalProviderForCli, jevFieldsFromRouting, mergeWithOfficialPresets, officialOverrideOf, officialPresetBase, officialPresets, poolRows, pillText, routeLabel, routingFromPresetJev, reasoningValues, renderPresetBar, samePool, poolIsSubset, reasoningPreferences, renderEffortPicker, syncOptions });
+  return Object.freeze({ BORROWED_ONLY_CLIS, OFFICIAL_GLOBAL_SMART_PRESET_ID, SMART_RULE_PRESETS, toggleSmartRulePreset, collectPrimarySmartLines, createJevPanel, createAccountSection, createCatalogLoader, createGuideFlags, createModelCatalogSync, createOfficialOverrideStore, createPresetMatcher, createModelPicker, createPoolList, createSmartExcludeList, createSmartSection, createSubagentSummaries, effortChoiceLabel, isOfficialPreset, isOriginalProviderForCli, jevFieldsFromRouting, mergeWithOfficialPresets, officialOverrideOf, officialPresetBase, officialPresets, poolRows, pillText, routeLabel, routingFromPresetJev, reasoningValues, renderPresetBar, samePool, poolIsSubset, reasoningPreferences, renderEffortPicker, syncOptions });
 });
