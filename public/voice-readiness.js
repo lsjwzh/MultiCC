@@ -177,7 +177,7 @@
         cloud.className = 'primary';
       } else {
         desc.textContent = tr('voiceGuideMissing', 'Speech is recognised on this computer once the offline model ({size}) is downloaded — free and private. Or use a cloud service with your own key.', {
-          size: dl.totalBytes ? bytes(dl.totalBytes) : '229 MB',
+          size: dl.totalBytes ? bytes(dl.totalBytes) : '253 MB',
         });
         local.textContent = tr('voiceGuideDownload', 'Download offline model');
         local.dataset.action = 'download';

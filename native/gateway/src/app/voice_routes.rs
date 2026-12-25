@@ -426,11 +426,24 @@ async fn settings_get(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
 async fn asr_model(app: &Arc<App>, ctx: &RequestCtx, body: &Value) -> Response<Body> {
     let _serialized = app.voice_routes.lock().await;
     let action = rules::asr_action(body);
+    let model = rules::asr_model_id(body);
     if action == "cancel" {
         let answer = app.voice_native.cancel_asr_download();
         return match rules::asr_cancel_body(&answer) {
             Some(value) => express::json(ctx, 200, &value, &[]),
             None => unavailable(ctx),
+        };
+    }
+    if action == "select" {
+        let Some(model_id) = model.as_deref() else {
+            return express::json(ctx, 400, &json!({ "error": "缺少 model 参数" }), &[]);
+        };
+        return match app.voice_native.select_asr_model(model_id) {
+            Ok(answer) => match rules::asr_status_body(&answer) {
+                Some(value) => express::json(ctx, 200, &value, &[]),
+                None => unavailable(ctx),
+            },
+            Err(err) => express::json(ctx, 400, &json!({ "error": err }), &[]),
         };
     }
     if action != "download" {
@@ -442,7 +455,13 @@ async fn asr_model(app: &Arc<App>, ctx: &RequestCtx, body: &Value) -> Response<B
         );
     }
     let client = reqwest::Client::new();
-    let answer = app.voice_native.start_asr_download(client);
+    let answer = match app
+        .voice_native
+        .start_asr_download(model.as_deref(), client)
+    {
+        Ok(answer) => answer,
+        Err(err) => return express::json(ctx, 400, &json!({ "error": err }), &[]),
+    };
     match rules::asr_status_body(&answer) {
         Some(value) => express::json(ctx, 200, &value, &[]),
         None => unavailable(ctx),

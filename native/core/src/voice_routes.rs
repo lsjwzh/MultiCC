@@ -1193,6 +1193,20 @@ pub fn asr_action(body: &Value) -> String {
     }
 }
 
+/// Optional `req.body.model` selector for `POST /api/settings/voice/asr-model`.
+pub fn asr_model_id(body: &Value) -> Option<String> {
+    let value = body.as_object()?.get("model")?;
+    if !truthy(value) {
+        return None;
+    }
+    let trimmed = js_string(value).trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
 /// `{ ok:true, cancelled, status }` — keys the host did not carry stay
 /// omitted, like `JSON.stringify` on `undefined`.
 pub fn asr_cancel_body(answer: &Value) -> Option<Value> {

@@ -75,6 +75,17 @@
 .air-voice-bar[hidden] { display: none; }
 .air-voice-bar-fill { height: 100%; width: 0; border-radius: 999px; background: var(--accent); transition: width .3s ease; }
 .air-voice-bar-fill.err { background: #b34b34; }
+.air-voice-models { display: grid; gap: 8px; margin-top: 10px; }
+.air-voice-model-item { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px;
+  padding: 9px 11px; border-radius: 8px; border: 1px solid var(--hairline); background: var(--surface, transparent); }
+.air-voice-model-item.active { border-color: var(--accent); }
+.air-voice-model-info { flex: 1 1 240px; min-width: 0; }
+.air-voice-model-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12px; color: var(--text); }
+.air-voice-model-tag { font-size: 10px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+.air-voice-model-tag.active { border-color: var(--accent); color: var(--accent); }
+.air-voice-model-meta { margin: 2px 0 0; font-size: 10.5px; color: var(--muted); line-height: 1.45; }
+.air-voice-model-actions { display: flex; align-items: center; gap: 8px; }
+.air-voice-model-actions > button { width: auto; min-height: 28px; padding: 4px 10px; font-size: 11px; }
 /* 语音输入还用不了时顶在面板最上面的那条：说清缺什么、给一颗能直接动手的按钮。 */
 .air-voice-setup { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 12px 14px; border-radius: 10px;
   border: 1px solid var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); }
@@ -238,6 +249,68 @@
     return parts.join(' · ');
   }
 
+  const LOCAL_MODEL_META = {
+    'sense-voice-funasr-nano': {
+      name: 'airVoiceLocalModelSenseVoiceName',
+      desc: 'airVoiceLocalModelSenseVoiceDesc',
+    },
+    'funasr-nano': {
+      name: 'airVoiceLocalModelFunasrNanoName',
+      desc: 'airVoiceLocalModelFunasrNanoDesc',
+    },
+    'fire-red-asr2': {
+      name: 'airVoiceLocalModelFireRedAsr2Name',
+      desc: 'airVoiceLocalModelFireRedAsr2Desc',
+    },
+  };
+
+  function paintLocalModels(dl, state) {
+    const list = el('asr-local-models');
+    if (!list) return;
+    const models = Array.isArray(dl.models) ? dl.models : [];
+    const blocked = state === 'unsupported' || state === 'disabled';
+    list.hidden = !models.length || blocked;
+    if (list.hidden) return;
+    const downloadingAny = !!dl.downloadingModel || state === 'downloading';
+    list.replaceChildren(...models.map((m) => {
+      const meta = LOCAL_MODEL_META[m.id] || {};
+      const item = make('div', null, `air-voice-model-item${m.active ? ' active' : ''}`);
+      const info = make('div', null, 'air-voice-model-info');
+      const head = make('div', null, 'air-voice-model-head');
+      head.append(make('strong', meta.name ? t(meta.name) : m.id));
+      head.append(make('span', formatBytes(m.totalBytes || 0), 'air-voice-model-tag'));
+      if (m.isDefault) head.append(make('span', t('airVoiceLocalTagDefault'), 'air-voice-model-tag'));
+      if (m.active) head.append(make('span', t('airVoiceLocalTagActive'), 'air-voice-model-tag active'));
+      const descText = meta.desc ? t(meta.desc) : (m.dir || '');
+      const statusSuffix = m.state === 'downloading'
+        ? ` · ${localProgressText(m)}`
+        : m.state === 'failed'
+          ? ` · ${m.error || t('airVoiceLocalUnknownError')}`
+          : '';
+      const metaLine = make('p', `${descText}${statusSuffix}`, 'air-voice-model-meta');
+      if (m.state === 'failed') metaLine.style.color = '#b34b34';
+      info.append(head, metaLine);
+
+      const actions = make('div', null, 'air-voice-model-actions');
+      if (m.state === 'downloading') {
+        actions.append(button(t('airVoiceLocalCancel'), () => localModelAction('cancel', m.id)));
+      } else if (m.installed) {
+        if (!m.active) {
+          actions.append(button(t('airVoiceLocalUseModel'), () => localModelAction('select', m.id), 'primary'));
+        } else {
+          actions.append(make('span', t('airVoiceLocalBadgeReady'), 'air-voice-badge'));
+        }
+      } else {
+        const label = m.state === 'failed' ? t('airVoiceLocalRetry') : t('airVoiceLocalDownload');
+        const btn = button(label, () => localModelAction('download', m.id), m.active || m.isDefault ? 'primary' : '');
+        if (downloadingAny) btn.disabled = true;
+        actions.append(btn);
+      }
+      item.append(info, actions);
+      return item;
+    }));
+  }
+
   function paintLocalModel(dl) {
     if (!dl) return;
     const state = LOCAL_STATES[dl.state] ? dl.state : 'missing';
@@ -271,6 +344,7 @@
       action.dataset.action = spec.action || '';
       if (spec.action) action.textContent = t(spec.action === 'cancel' ? 'airVoiceLocalCancel' : (state === 'failed' ? 'airVoiceLocalRetry' : 'airVoiceLocalDownload'));
     }
+    paintLocalModels(dl, state);
     // 下载状态变了就播一条通知；轮询每次都会重画，只有真的跨过状态才说一次。
     if (state !== localLastState) {
       if (state === 'ready' && localLastState) context?.notice?.(t('airVoiceLocalReadyNotice'));
@@ -296,14 +370,16 @@
     localPoll = null;
   }
 
-  async function localModelAction(action) {
+  async function localModelAction(action, modelId = null) {
     const button_ = el('asr-local-action');
     if (button_) button_.disabled = true;
     try {
-      const result = await context.api('/api/settings/voice/asr-model', { action });
+      const payload = modelId ? { action, model: modelId } : { action };
+      const result = await context.api('/api/settings/voice/asr-model', payload);
       if (result && result.status) paintLocalModel(result.status);
       void load(); // the setup banner above follows the same state
       if (action === 'download') context?.notice?.(t('airVoiceLocalDownloadStarted'));
+      else if (action === 'select') context?.notice?.(t('airVoiceLocalSwitchedNotice'));
       else if (result && result.cancelled) context?.notice?.(t('airVoiceLocalCancelledNotice'));
     } catch (err) {
       setStatus([el('asr-local-status')], t('airVoiceLocalActionFailed', { error: err.message || String(err) }), 'err');
@@ -336,7 +412,10 @@
     action.id = 'asr-local-action';
     const footer = make('div', null, 'air-voice-save');
     footer.append(action, status);
-    group.append(head, desc, bar, footer);
+    const models = make('div', null, 'air-voice-models');
+    models.id = 'asr-local-models';
+    models.hidden = true;
+    group.append(head, desc, bar, footer, models);
     return group;
   }
 

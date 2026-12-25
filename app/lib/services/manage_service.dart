@@ -1220,11 +1220,19 @@ class ManageService {
         .cast<String, dynamic>();
   }
 
-  /// Start (`download`) or stop (`cancel`) the local speech model install.
+  /// Start (`download`), stop (`cancel`), or switch (`select`) a local speech model.
   /// Not a secret, so unlike keys it is fine to drive from the phone.
-  Future<Map<String, dynamic>> localAsrModelAction(String action) async {
-    final res = await _send('POST', '/api/settings/voice/asr-model',
-        body: jsonEncode({'action': action}));
+  Future<Map<String, dynamic>> localAsrModelAction(
+    String action, {
+    String? model,
+  }) async {
+    final payload = <String, dynamic>{'action': action};
+    if (model != null && model.isNotEmpty) payload['model'] = model;
+    final res = await _send(
+      'POST',
+      '/api/settings/voice/asr-model',
+      body: jsonEncode(payload),
+    );
     if (res.statusCode >= 400) _throw(res);
     return (jsonDecode(utf8.decode(res.bodyBytes)) as Map)
         .cast<String, dynamic>();
