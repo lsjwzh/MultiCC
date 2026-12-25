@@ -307,10 +307,16 @@ async fn standalone_role_workers_and_session_bundle_import_and_crud_work_without
         )
         .await;
     assert_eq!(forked.status(), 200);
-    let forked_id = forked.json::<Value>().await.unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let forked_body: Value = forked.json().await.unwrap();
+    let forked_id = forked_body["id"].as_str().unwrap().to_owned();
+    assert_eq!(forked_body["sessionId"], json!(forked_id));
+    let forked_task_id = forked_body["taskId"].as_str().unwrap().to_owned();
+    assert!(!forked_task_id.is_empty());
+    assert_eq!(
+        forked_body["session"]["taskBoundTaskId"],
+        json!(forked_task_id)
+    );
+    assert!(forked_body["replayedMessages"].is_u64());
 
     // Records that went through a deferred config change store `claudeWorkflow: null`;
     // using such a session as the fork configuration must not 400 with "invalid claudeWorkflow".
@@ -337,32 +343,50 @@ async fn standalone_role_workers_and_session_bundle_import_and_crud_work_without
     let null_fork_body: Value = null_fork.json().await.unwrap();
     assert_eq!(null_fork_status, 200, "{null_fork_body}");
     let null_fork_id = null_fork_body["id"].as_str().unwrap().to_owned();
+    let null_fork_task_id = null_fork_body["taskId"].as_str().unwrap().to_owned();
+    assert_eq!(null_fork_body["sessionId"], json!(null_fork_id));
 
-    // `nulled_id` is task-bound like `session_id`, so only the forks/import are deletable.
-    for sid in [forked_id, imported_id, null_fork_id] {
-        let del = gateway
-            .send(Method::DELETE, &format!("/api/sessions/{sid}?force=1"))
-            .await;
-        let del_status = del.status();
-        let del_text = del.text().await.unwrap();
-        assert_eq!(
-            del_status, 200,
-            "DELETE /api/sessions/{sid}?force=1 -> {del_text}"
-        );
-    }
+    // Forked chat sessions are adopted into task_board.json immediately and appear in /api/air
+    // without waiting for a server restart.
+    let air = gateway.send(Method::GET, "/api/air").await;
+    assert_eq!(air.status(), 200);
+    let air_body: Value = air.json().await.unwrap();
+    let air_tasks = air_body["tasks"].as_array().expect("air tasks array");
+    assert!(
+        air_tasks.iter().any(|t| t["id"] == forked_task_id),
+        "forked task {forked_task_id} missing from /api/air: {air_tasks:?}"
+    );
+    assert!(
+        air_tasks.iter().any(|t| t["id"] == null_fork_task_id),
+        "null-config forked task {null_fork_task_id} missing from /api/air: {air_tasks:?}"
+    );
 
-    // Deleting a session whose history is still referenced by a task is safely blocked with 409.
-    let blocked = gateway
+    // Imported session is unbound and directly deletable.
+    let del = gateway
         .send(
             Method::DELETE,
-            &format!("/api/sessions/{session_id}?force=1"),
+            &format!("/api/sessions/{imported_id}?force=1"),
         )
         .await;
-    assert_eq!(blocked.status(), 409);
+    let del_status = del.status();
+    let del_text = del.text().await.unwrap();
     assert_eq!(
-        blocked.json::<Value>().await.unwrap()["code"],
-        "TASK_HISTORY_REFERENCED"
+        del_status, 200,
+        "DELETE /api/sessions/{imported_id}?force=1 -> {del_text}"
     );
+
+    // Deleting a session whose history is still referenced by a task (including newly adopted forks)
+    // is safely blocked with 409.
+    for sid in [session_id, forked_id, null_fork_id] {
+        let blocked = gateway
+            .send(Method::DELETE, &format!("/api/sessions/{sid}?force=1"))
+            .await;
+        assert_eq!(blocked.status(), 409, "expected 409 for {sid}");
+        assert_eq!(
+            blocked.json::<Value>().await.unwrap()["code"],
+            "TASK_HISTORY_REFERENCED"
+        );
+    }
 }
 
 #[tokio::test]

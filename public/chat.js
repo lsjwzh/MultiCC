@@ -881,7 +881,8 @@ function attachForkButton(msgEl) {
       const d = await chatApi.json(withToken(`/api/sessions/${encodeURIComponent(owner.sessionId)}/fork`), {
         method: 'POST', json: { atMessageId: owner.messageId, configurationSessionId: _sessionName },
       });
-      const newId = d.sessionId;
+      const newId = d.sessionId || d.id;
+      if (!newId) throw new Error('missing forked session id');
       const n = d.replayedMessages || 0;
       // Open the forked session's chat page in a new tab; keep the original open.
       const url = `${location.pathname}?session=${encodeURIComponent(newId)}${location.hash}`;

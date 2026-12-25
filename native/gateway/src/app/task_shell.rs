@@ -755,15 +755,16 @@ async fn answer(ctx: &RequestCtx, route: Route, body: &Value, host: Backend<'_>)
                 Ok(value) => value,
                 Err(response) => return response,
             };
-            finish(
+            let outcome = call(
                 ctx,
-                call(
-                    ctx,
-                    host,
-                    payload("fork", vec![("taskId", json!(id)), ("body", body.clone())]),
-                )
-                .await,
+                host,
+                payload("fork", vec![("taskId", json!(id)), ("body", body.clone())]),
             )
+            .await;
+            if outcome.is_ok() {
+                let _ = super::air_routes::native::refresh_after_write(host.app).await;
+            }
+            finish(ctx, outcome)
         }
         Route::TaskMessagePost => {
             let id = match decoded(ctx, part(&parts, 1)) {
