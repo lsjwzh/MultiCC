@@ -150,7 +150,7 @@ pub fn evidence(pkg: &Path, data: Option<&Path>) -> V {
     };
     for root in &roots {
         for name in [".multicc_upgrade", "logs/.multicc_upgrade"] {
-            if let Some(v) = read_text(&root.join(name)).ok().and_then(&extract) {
+            if let Some(v) = read_text(&root.join(name)).ok().and_then(extract) {
                 return output(v, ".multicc_upgrade");
             }
         }
