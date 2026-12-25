@@ -48,6 +48,9 @@ MultiCC 实际使用的功能。所有 CLI→SDK 方向的形状来自三处：`
 `resolve_claude_bin`（`MULTICC_CLAUDE_BIN` / `CLAUDE_CMD` > `~/.local/bin` 等用户目录 >
 PATH）找用户自己装的 `claude`；npm 包里的二进制只给模型目录扫描和 relay 桥用。
 `SUPPORTED_CLI_VERSION` 是 CLI 面板的基线：装了更新的 CLI 会显示「超前」并提供对齐按钮。
+同时，`MIN_SUPPORTED_CLI_VERSION`（当前为 **2.1.273**，2026-09-15 发布，覆盖当前基线之前超 3 个月窗口）
+定义了 Rust 车道的向后兼容下界；`ClaudeProcess` 在 `initialize` 应答（以及 `system/init` 兜底）中
+协商对端 `claude_code_version` 与 `capabilities`，按版本/能力自动降级，避免旧版 CLI 收到不认识的字段或控制请求。
 
 ---
 
@@ -1358,5 +1361,20 @@ argv: --output-format stream-json --verbose --input-format stream-json
   - `--resume` 缺失会话补测：仅发一帧 `result/error_during_execution`（`num_turns: 0`、
     `startup_failure_reason: "resume_target_not_found"`）并以退出码 1 结束，与 2.1.346 一致。
 - 版本钉同步点：`package.json` / `package-lock.json`（主包 + 8 平台包）、
-  `native/core/src/claude_lane.rs` 的 `SDK_VERSION` 与 `SUPPORTED_CLI_VERSION`、
-  本文第 1 节与第 4.1 节。
+  `native/core/src/claude_lane.rs` 的 `SDK_VERSION`、`SUPPORTED_CLI_VERSION` 与
+  `MIN_SUPPORTED_CLI_VERSION`、本文第 1 节与第 4.1 节。
+- **近 3 个月向后兼容窗口（2.1.273 ～ 2.1.358，2026-09-15 ～ 2026-12-24）**：
+  抽样核对 `0.3.273`、`0.3.282`、`0.3.290`、`0.3.295`、`0.3.300`、`0.3.317`、`0.3.332`、
+  `0.3.346`、`0.3.358` 的 `sdk.mjs` 并对本机真实 `2.1.332` 二进制运行同款探针，确认车道发射的
+  全部 15 个 CLI flag 在 `2.1.273+` 全部存在，且已落地三处运行时协商降级（`claude_lane::PeerProtocol`
+  + `claude_process.rs`）：
+  1. `interrupt` 的 `cancel_queued`：当 `cancel_queued=false` 或对端 `capabilities` 未声明
+     `interrupt_cancel_queued_v1`（无 `capabilities` 时按 `< 2.1.273` 回退）时省略该字段，
+     只发 `{"subtype":"interrupt"}`。
+  2. 未实现控制请求的 `error_code: "unsupported_request"`：`0.3.273`～`0.3.317` 无此字段、
+     `0.3.332+` 新增；对 `< 2.1.332` 对端自动省略 `error_code`，保持旧版 error envelope。
+  3. `get_task_output` 控制请求：`0.3.273`～`0.3.282` 不存在、`0.3.290+` 引入；对 `< 2.1.290`
+     对端快速返回明确的版本不支持错误，不向旧版 CLI 发无效请求。
+  4. 新增环境变量（`CLAUDE_CODE_SDK_READS_SESSION_STATE` 0.3.290+、`CLAUDE_CODE_STARTUP_FAILURE_RESULTS`
+     0.3.282+、`BUN_ENABLE_CRASH_REPORTING` 0.3.332+）与新增入站帧/字段在旧版均属无害忽略项；
+     低于 `MIN_SUPPORTED_CLI_VERSION` 的更老 CLI 仍允许降级启动并打印诊断警告。
