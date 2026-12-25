@@ -564,6 +564,18 @@
     const pendingLabel = clean(input.pendingLabel) || '下一轮生效';
     const native = (catalog && catalog.nativeRouteLabel ? catalog.nativeRouteLabel(next.cli) : '')
       || openCodeRouteName(next.cli, next.provider, next.model);
+    const agyAccountRoute = (cfg, explicitRoute) => {
+      if (clean(cfg && cfg.cli) !== 'agy') return '';
+      const named = clean(cfg && cfg.agyAccountName);
+      if (named) return named;
+      const agyNative = (catalog && catalog.nativeRouteLabel ? catalog.nativeRouteLabel('agy') : '') || cliLabel('agy');
+      const hint = clean(explicitRoute);
+      if (hint && hint !== agyNative && hint !== cliLabel('agy')) return hint;
+      const id = clean(cfg && cfg.cliAccounts && cfg.cliAccounts.agy);
+      const cached = input.skipLocalAgyCache ? '' : clean(scope()?.runConfigAgyAccountLabel?.(id));
+      if (cached) return cached;
+      return id ? `账号 ${id.slice(0, 6)}` : '';
+    };
     if (auto) {
       const isSmart = !!(selection.routing && (selection.routing.provider === 'smart' || selection.routing.tiering === INTELLIGENCE_TIERING));
       const pickLabel = isSmart ? PICK_SMART : (selection.cliSwitch === 'routing' ? PICK_DIFFICULTY : PICK_ORDER);
@@ -571,15 +583,21 @@
       const currentAuto = current.providerSelection && current.providerSelection.mode === 'auto';
       const route = currentAuto ? '' : clean(input.currentRoute);
       const model = currentAuto ? '' : clean(input.currentModel);
+      const currentAgy = currentAuto ? '' : agyAccountRoute(current, '');
+      const turnRoute = currentAgy
+        ? laneRoute(cliLabel, current.cli, currentAgy)
+        : (route || (catalog && catalog.nativeRouteLabel ? catalog.nativeRouteLabel(current.cli) : ''));
       return {
         tone: 'auto',
         pending,
         mark: '⚡',
         text: [controlApi.routeLabel(({ [PICK_SMART]: '智能切换', [PICK_DIFFICULTY]: '按难度' })[pickLabel] || '按顺序', count, matchPresetName(selection)), pending ? pendingLabel : ''].filter(Boolean).join(' · '),
-        turn: route || model ? [route || (catalog && catalog.nativeRouteLabel ? catalog.nativeRouteLabel(current.cli) : ''), model].filter(Boolean).join(' · ') : '',
+        turn: route || model || currentAgy ? [turnRoute, model].filter(Boolean).join(' · ') : '',
       };
     }
-    const route = native || clean(input.currentRoute) || clean(next.routeName);
+    const route = clean(next.cli) === 'agy'
+      ? (agyAccountRoute(next, clean(input.currentRoute) || clean(next.routeName)) || native)
+      : (native || clean(input.currentRoute) || clean(next.routeName));
     const model = next.cli === 'agy' && catalog?.agyModelLabel
       ? catalog.agyModelLabel(next.model, next.effectiveEffort ?? next.effort, catalog.agyAccountEfforts(next.cliAccounts?.agy)) : next.model;
     return {
@@ -1081,7 +1099,7 @@
     fixedStatus.setAttribute('role', 'status');
     // 会话账户选择器（Command Code / OpenCode API Key + Antigravity HOME 隔离账号）归 run-config-controls.js 管理。
     const accounts = controls.createAccountSection({
-      doc, el, option, show, tt, scope, request, entry, config, fixedStatus,
+      doc, el, option, show, tt, scope, request, isRemote: !!requestOverride, entry, config, fixedStatus,
       getCli: () => currentCli,
       getProvider: () => providerValue,
       isNativeLine, nativeLineId, providerless, cliLabel,
@@ -2563,6 +2581,7 @@
           await onSaved({ cli: currentCli, provider: patch.value.provider, providerSelection: null,
             model: patch.value.model, effort: patch.value.effort, ...preferences.fields(!preferences.workflow.label.hidden), providerName, subagent,
             ...(subagentFollowsGlobal(subagent) ? { subagentInherited: true } : {}),
+            ...(currentCli === 'agy' ? { agyAccountName: accounts.agyChipLabel() || null } : {}),
             cliAccounts: accounts.draftPicks() });
           await finishSubagentSync();
           return;

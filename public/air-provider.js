@@ -2456,6 +2456,7 @@
       mutagen: payload.mutagen || agyState?.mutagen || null,
       cli: payload.cli || agyState?.cli || null,
     };
+    root.updateAgyAccountsCache?.(payload);
     renderAgyAccounts();
     return agyState;
   }

@@ -26,9 +26,9 @@ test('browser scripts load the extracted subagent summaries before run config', 
 function withCatalog(fn) {
   global.window = {
     MultiCCProviderCatalog: {
-      cliDisplayName: cli => ({ codex: 'Codex', 'codex-exp': 'Codex', opencode: 'OpenCode', codebuddy: 'WorkBuddy', zcode: 'ZCode' }[cli] || cli),
-      cliShortMark: cli => ({ codex: 'X', 'codex-exp': 'X', opencode: 'O', codebuddy: 'W', zcode: 'Z' }[cli] || cli.slice(0, 1).toUpperCase()),
-      nativeRouteLabel: cli => (cli === 'codebuddy' ? 'WorkBuddy' : ''),
+      cliDisplayName: cli => ({ codex: 'Codex', 'codex-exp': 'Codex', opencode: 'OpenCode', codebuddy: 'WorkBuddy', zcode: 'ZCode', agy: 'Antigravity' }[cli] || cli),
+      cliShortMark: cli => ({ codex: 'X', 'codex-exp': 'X', opencode: 'O', codebuddy: 'W', zcode: 'Z', agy: 'A' }[cli] || cli.slice(0, 1).toUpperCase()),
+      nativeRouteLabel: cli => ({ codebuddy: 'WorkBuddy', agy: 'Antigravity' }[cli] || ''),
     },
     // 原生线路名表在 chat-ai-config.js（OPENCODE_NATIVE_NAMES），这里给同一份。
     MultiCCChatAiConfig: {
@@ -394,6 +394,66 @@ test('pillModel（固定一条）：CLI · 线路 · 模型，跑线路名不重
     });
     assert.equal(buddy.text, 'WorkBuddy · 默认模型');
     assert.equal(buddy.mark, 'W');
+
+    // Antigravity 多账户：胶囊带上账号名；没账号名但绑定了 id 时兜底短 id；单本机无账号信息时不重复念产品名。
+    const agyNamed = run.pillModel({
+      current: { cli: 'agy', model: '默认模型 · Gemini Neon (High)', agyAccountName: '主力号', cliAccounts: { agy: 'b06e5a5d56ee047a' } },
+      next: { cli: 'agy', model: '默认模型 · Gemini Neon (High)', agyAccountName: '主力号', cliAccounts: { agy: 'b06e5a5d56ee047a' } },
+      currentRoute: 'Antigravity',
+    });
+    assert.equal(agyNamed.text, 'Antigravity · 主力号 · 默认模型 · Gemini Neon (High)');
+    assert.equal(agyNamed.mark, 'A');
+
+    const agyPinnedFallback = run.pillModel({
+      current: { cli: 'agy', model: '默认模型', cliAccounts: { agy: 'b06e5a5d56ee047a' } },
+      next: { cli: 'agy', model: '默认模型', cliAccounts: { agy: 'b06e5a5d56ee047a' } },
+      currentRoute: 'Antigravity',
+    });
+    assert.equal(agyPinnedFallback.text, 'Antigravity · 账号 b06e5a · 默认模型');
+
+    const agyBare = run.pillModel({
+      current: { cli: 'agy', model: '默认模型' },
+      next: { cli: 'agy', model: '默认模型' },
+      currentRoute: 'Antigravity',
+    });
+    assert.equal(agyBare.text, 'Antigravity · 默认模型');
+
+    // 缓存里有 agy 账号名时，即使没有服务端 agyAccountName 也能直接解析。
+    global.window.runConfigAgyAccountLabel = id => (id === 'b06e5a5d56ee047a' ? 'MacPro 反重力' : '默认号');
+    const agyFromCache = run.pillModel({
+      current: { cli: 'agy', model: '默认模型', cliAccounts: { agy: 'b06e5a5d56ee047a' } },
+      next: { cli: 'agy', model: '默认模型', cliAccounts: { agy: 'b06e5a5d56ee047a' } },
+      currentRoute: 'Antigravity',
+    });
+    assert.equal(agyFromCache.text, 'Antigravity · MacPro 反重力 · 默认模型');
+    const agyDefaultFromCache = run.pillModel({
+      current: { cli: 'agy', model: '默认模型' },
+      next: { cli: 'agy', model: '默认模型' },
+      currentRoute: 'Antigravity',
+    });
+    assert.equal(agyDefaultFromCache.text, 'Antigravity · 默认号 · 默认模型');
+
+    // 远程机器场景跳过本机 agy 账号缓存，避免把本机默认号误标成远程机器账号。
+    const agyRemoteNoLocalLeak = run.pillModel({
+      current: { cli: 'agy', model: '默认模型' },
+      next: { cli: 'agy', model: '默认模型' },
+      currentRoute: 'Antigravity',
+      skipLocalAgyCache: true,
+    });
+    assert.equal(agyRemoteNoLocalLeak.text, 'Antigravity · 默认模型');
+
+    // 本轮是 agy、下一轮切到自动挑选时，本轮后缀保留 agy 账号名，且不把 currentRoute 的 Auto 文案误认成账号名。
+    const agyToAuto = run.pillModel({
+      current: { cli: 'agy', agyAccountName: '主力号', cliAccounts: { agy: 'b06e5a5d56ee047a' } },
+      next: {
+        cli: 'claude',
+        providerSelection: { mode: 'auto', candidates: [{ cli: 'claude', providerId: 'a' }, { cli: 'claude', providerId: 'b' }] },
+      },
+      pending: true,
+      currentRoute: 'Auto anthropic',
+      currentModel: 'Gemini Neon (High)',
+    });
+    assert.equal(agyToAuto.turn, 'Antigravity · 主力号 · Gemini Neon (High)');
   });
 });
 

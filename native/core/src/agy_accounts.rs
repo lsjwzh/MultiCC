@@ -1418,6 +1418,158 @@ pub fn delete_account(home: &Path, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Resolve the home directory used to locate `~/.multicc/official-accounts/agy`.
+/// Honors `MULTICC_AGY_ACCOUNTS_HOME` before falling back to `fallback`.
+pub fn effective_home(fallback: &Path) -> PathBuf {
+    std::env::var_os("MULTICC_AGY_ACCOUNTS_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| fallback.to_path_buf())
+}
+
+fn read_google_active_email(target_home: &Path) -> Option<String> {
+    provider_store::read(&target_home.join(".gemini").join("google_accounts.json"))
+        .ok()
+        .flatten()
+        .and_then(|value| {
+            value
+                .get("active")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|mail| !mail.is_empty())
+                .map(str::to_owned)
+        })
+}
+
+fn short_account_fallback(id: &str) -> String {
+    let prefix: String = id.chars().take(6).collect();
+    format!("账号 {prefix}")
+}
+
+/// Lightweight read-only index of Antigravity account display names.
+///
+/// Built solely from JSON files on disk (never spawns `security` or CLI tools),
+/// making it safe for hot snapshot endpoints such as `GET /api/air`.
+#[derive(Debug, Clone, Default)]
+pub struct AgyAccountNameIndex {
+    accounts: std::collections::HashMap<String, String>,
+    active_id: Option<String>,
+    local_email: Option<String>,
+}
+
+impl AgyAccountNameIndex {
+    pub fn load(home: &Path) -> Self {
+        let active_id = active_id(home);
+        let local_email = read_google_active_email(home);
+        let mut accounts = std::collections::HashMap::new();
+        if let Ok(entries) = fs::read_dir(account_root(home)) {
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                    continue;
+                }
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                let Some(id) = name.strip_suffix(META_SUFFIX) else {
+                    continue;
+                };
+                if !valid_account(id) {
+                    continue;
+                }
+                let meta = provider_store::read(&entry.path())
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| json!({}));
+                let label = meta
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty() && *value != id)
+                    .map(str::to_owned);
+                let email = meta
+                    .get("remoteEmail")
+                    .or_else(|| meta.get("loginEmail"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        account_home(home, id).and_then(|dir| read_google_active_email(&dir))
+                    });
+                let display = label
+                    .or(email)
+                    .unwrap_or_else(|| short_account_fallback(id));
+                accounts.insert(id.to_owned(), display);
+            }
+        }
+        Self {
+            accounts,
+            active_id,
+            local_email,
+        }
+    }
+
+    /// Resolve the pill display name for an `agy` session:
+    /// - Explicit `account_id`: matched account name, or `"账号 <6-char>"` fallback.
+    /// - Unpinned (`None` / empty): global active account name → machine `~/.gemini`
+    ///   email → `"本机默认"` when multiple accounts exist → `None` otherwise.
+    pub fn resolve(&self, account_id: Option<&str>) -> Option<String> {
+        let pinned = account_id.map(str::trim).filter(|id| !id.is_empty());
+        if let Some(id) = pinned {
+            return Some(
+                self.accounts
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| short_account_fallback(id)),
+            );
+        }
+        if let Some(active) = self.active_id.as_deref() {
+            if let Some(name) = self.accounts.get(active) {
+                return Some(name.clone());
+            }
+        }
+        if let Some(email) = self.local_email.as_ref() {
+            return Some(email.clone());
+        }
+        if !self.accounts.is_empty() {
+            return Some("本机默认".to_owned());
+        }
+        None
+    }
+}
+
+/// Paths whose mtime/size changes invalidate cached [`AgyAccountNameIndex`] views.
+pub fn metadata_watch_paths(home: &Path) -> Vec<PathBuf> {
+    let root = account_root(home);
+    let mut paths = vec![
+        root.clone(),
+        active_file(home),
+        home.join(".gemini").join("google_accounts.json"),
+    ];
+    if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Some(id) = name.strip_suffix(META_SUFFIX) else {
+                continue;
+            };
+            if !valid_account(id) {
+                continue;
+            }
+            paths.push(entry.path());
+            if let Some(dir) = account_home(home, id) {
+                paths.push(dir.join(".gemini").join("google_accounts.json"));
+            }
+        }
+    }
+    paths.sort();
+    paths
+}
+
 fn copy_file(from: &Path, to: &Path) -> Result<(), String> {
     match fs::read(from) {
         Ok(bytes) => {
