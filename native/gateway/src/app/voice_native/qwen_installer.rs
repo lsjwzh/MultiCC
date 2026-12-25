@@ -382,6 +382,7 @@ impl QwenAudioInstaller {
             .arg("--strip-components=1")
             .arg("-C")
             .arg(&node_dir)
+            .stdin(std::process::Stdio::null())
             .output()
             .await
             .map_err(|_| InstallerError::from_code("archive_extract_failed"))?;
@@ -428,6 +429,7 @@ impl QwenAudioInstaller {
             .arg(cache_dir)
             .current_dir(&app_dir)
             .env("PATH", &path_env)
+            .stdin(std::process::Stdio::null())
             .output()
             .await
             .map_err(|_| InstallerError::from_code("package_install_failed"))?;
@@ -464,6 +466,7 @@ impl QwenAudioInstaller {
             .arg("--help")
             .current_dir(&app_dir)
             .env("PATH", &path_env)
+            .stdin(std::process::Stdio::null())
             .output()
             .await
             .map_err(|_| InstallerError::from_code("runtime_smoke_test_failed"))?;

@@ -98,6 +98,7 @@ async fn claude_agent() -> Option<String> {
         Duration::from_secs(5),
         tokio::process::Command::new(binary)
             .arg("--version")
+            .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
             .output(),
     )
