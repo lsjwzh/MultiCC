@@ -18,7 +18,14 @@ use multicc_core::{
 };
 pub(crate) use relocation::relocate_task;
 use serde_json::{json, Map, Value};
-use std::{collections::HashSet, path::Path, sync::Arc};
+use std::{
+    collections::HashSet,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 use tokio::sync::watch;
 
 #[derive(Default)]
@@ -27,6 +34,7 @@ pub(crate) struct Index {
     opened: bool,
     checked_at: Option<i64>,
     version: Option<sources::Version>,
+    merge_generation: u64,
     task_store: Option<sources::ResidentStore>,
     transcript_ts_cache: LastMessageTsCache,
     run_state_deadline: Option<f64>,
@@ -443,6 +451,31 @@ fn default_smart_runtime(data_root: &Path, home_dir: &Path, inputs: &Inputs) -> 
     }))
 }
 
+fn worktree_session_record<'a>(inputs: &'a Inputs, task: &Value) -> &'a Value {
+    let primary = inputs.record(session_id(task));
+    let candidate = if primary.is_object()
+        && (!text(&primary["worktreePath"]).is_empty()
+            || !text(&primary["workspaceOwnerSessionId"]).is_empty())
+    {
+        primary
+    } else {
+        let ev = inputs.record(event_session(task));
+        if ev.is_object() {
+            ev
+        } else {
+            primary
+        }
+    };
+    let owner = text(&candidate["workspaceOwnerSessionId"]);
+    if !owner.is_empty() {
+        let resolved = inputs.record(&json!(owner));
+        if resolved.is_object() {
+            return resolved;
+        }
+    }
+    candidate
+}
+
 #[allow(clippy::too_many_arguments)]
 fn project(
     history_root: &Path,
@@ -451,9 +484,15 @@ fn project(
     inputs: &Inputs,
     lists: &sources::AirLists,
     schedules: &std::collections::HashMap<String, crate::app::cron_list::TaskScheduleMeta>,
+    merge_cache: Option<&Arc<crate::app::session_merge::Cache>>,
     default_runtime: Option<Value>,
     at: f64,
 ) -> Result<(Value, Option<f64>)> {
+    let dir_by_id: std::collections::HashMap<&str, &Value> = inputs
+        .directories
+        .iter()
+        .filter_map(|dir| dir["id"].as_str().map(|id| (id, dir)))
+        .collect();
     let records = records_map(inputs);
     let facts = run_facts(&inputs.records);
     let admission = admission(store)?;
@@ -529,7 +568,31 @@ fn project(
         if !card["updatedAt"].is_number() {
             card["updatedAt"] = millis(&card["updatedAt"]);
         }
-        card = cards::overlay_parts(task, &card, &facts, at, &Value::Null, &Value::Null);
+        let merge = if let Some(cache) = merge_cache {
+            let residency = text(&card["resource"]["residency"]);
+            if text(&task["status"]) != "archived"
+                && matches!(residency, "resident" | "retained" | "hibernated")
+            {
+                let ws_record = worktree_session_record(inputs, task);
+                if ws_record.is_object()
+                    && !text(&ws_record["worktreePath"]).is_empty()
+                    && !text(&ws_record["branch"]).is_empty()
+                {
+                    let dir_id = text(first(&ws_record["dirId"], &card["dirId"]));
+                    dir_by_id
+                        .get(dir_id)
+                        .map(|dir| cache.get(ws_record, dir))
+                        .unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                }
+            } else {
+                Value::Null
+            }
+        } else {
+            Value::Null
+        };
+        card = cards::overlay_parts(task, &card, &facts, at, &merge, &Value::Null);
         let unattended = &inputs.record(event_session(task))["unattended"];
         if unattended.is_object() {
             card["unattended"] = json!({
@@ -641,8 +704,10 @@ impl Index {
             let Some(version) = sources::Version::capture(app, store)? else {
                 continue;
             };
+            let merge_gen = app.session_merge.generation();
             let now = shared::now();
             if self.version.as_ref() == Some(&version)
+                && self.merge_generation == merge_gen
                 && self.checked_at.is_some_and(|checked| now >= checked)
                 && self
                     .run_state_deadline
@@ -683,6 +748,7 @@ impl Index {
                 &inputs,
                 &version.lists,
                 &schedules,
+                Some(&app.session_merge),
                 default_runtime,
                 now as f64,
             )?;
@@ -706,6 +772,7 @@ impl Index {
             let event =
                 self.command(json!({"op":"apply","snapshot":snapshot,"idOrder":id_order}))?;
             self.version = Some(version);
+            self.merge_generation = merge_gen;
             self.run_state_deadline = deadline;
             self.checked_at = Some(now);
             return Ok(!event.is_null());
@@ -729,10 +796,38 @@ impl Index {
     }
 }
 
+fn ensure_merge_observer(app: &Arc<App>) {
+    if app.session_merge.has_observer() {
+        return;
+    }
+    let weak = Arc::downgrade(app);
+    let scheduled = Arc::new(AtomicBool::new(false));
+    app.session_merge.set_observer(Arc::new(move || {
+        if scheduled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Some(app) = weak.upgrade() else {
+            scheduled.store(false, Ordering::Release);
+            return;
+        };
+        let scheduled_task = Arc::clone(&scheduled);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                scheduled_task.store(false, Ordering::Release);
+                let _ = refresh_after_write(&app).await;
+            });
+        } else {
+            scheduled.store(false, Ordering::Release);
+        }
+    }));
+}
+
 async fn with_index<T: Send + 'static>(
     app: &Arc<App>,
     operation: impl FnOnce(&App, &mut Index) -> Result<T> + Send + 'static,
 ) -> std::result::Result<T, String> {
+    ensure_merge_observer(app);
     let app = app.clone();
     tokio::task::spawn_blocking(move || {
         let mut index = app
@@ -851,7 +946,8 @@ fn csv(value: &Value) -> Value {
         .collect::<Vec<_>>())
 }
 
-fn read_model(app: &App, request: &Value) -> Result<Value> {
+fn read_model(app: &Arc<App>, request: &Value) -> Result<Value> {
+    ensure_merge_observer(app);
     // Take the index lock before assembly so an older capture cannot publish
     // after a newer one. All filesystem and SQLite work is off the async worker.
     let mut index = app
@@ -1693,6 +1789,7 @@ mod tests {
             &lists,
             &no_schedules,
             None,
+            None,
             4000.0,
         )
         .unwrap();
@@ -1725,6 +1822,7 @@ mod tests {
             &inputs,
             &lists,
             &no_schedules,
+            None,
             None,
             5000.0,
         )
@@ -1810,6 +1908,7 @@ mod tests {
             &lists,
             &schedules,
             None,
+            None,
             5000.0,
         )
         .unwrap();
@@ -1876,6 +1975,7 @@ mod tests {
             &empty_inputs,
             &lists,
             &schedules,
+            None,
             Some(default_rt.clone()),
             5000.0,
         )
@@ -1915,6 +2015,7 @@ mod tests {
             &prior_inputs,
             &lists,
             &schedules,
+            None,
             Some(default_rt),
             6000.0,
         )
@@ -1926,5 +2027,139 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn air_projection_populates_worktree_changes_from_session_merge_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-air-worktree-changes-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let history_root = dir.join("chat_history");
+        std::fs::create_dir_all(&history_root).unwrap();
+
+        let board = json!({
+            "version": 1,
+            "revision": 1,
+            "modules": {
+                "mod_1": {"id": "mod_1", "name": "待归类", "source": "classify", "dirId": "dir_1"}
+            },
+            "tasks": {
+                "tsk_ahead": {
+                    "id": "tsk_ahead",
+                    "moduleId": "mod_1",
+                    "title": "默认线路功能修改",
+                    "status": "active",
+                    "chatSessionId": "sess_ahead",
+                    "createdAt": 1000,
+                    "updatedAt": 1000
+                },
+                "tsk_owned": {
+                    "id": "tsk_owned",
+                    "moduleId": "mod_1",
+                    "title": "共享工作区任务",
+                    "status": "active",
+                    "chatSessionId": "sess_child",
+                    "createdAt": 2000,
+                    "updatedAt": 2000
+                },
+                "tsk_archived": {
+                    "id": "tsk_archived",
+                    "moduleId": "mod_1",
+                    "title": "已归档任务",
+                    "status": "archived",
+                    "chatSessionId": "sess_archived",
+                    "createdAt": 3000,
+                    "updatedAt": 3000
+                }
+            }
+        });
+        let sessions = vec![
+            json!({
+                "id": "sess_ahead",
+                "dirId": "dir_1",
+                "kind": "chat",
+                "cli": "claude",
+                "worktreePath": "/tmp/wt-ahead",
+                "branch": "multicc/sess_ahead"
+            }),
+            json!({
+                "id": "sess_owner",
+                "dirId": "dir_1",
+                "kind": "chat",
+                "cli": "claude",
+                "worktreePath": "/tmp/wt-owner",
+                "branch": "multicc/sess_owner"
+            }),
+            json!({
+                "id": "sess_child",
+                "dirId": "dir_1",
+                "kind": "chat",
+                "cli": "claude",
+                "workspaceOwnerSessionId": "sess_owner"
+            }),
+            json!({
+                "id": "sess_archived",
+                "dirId": "dir_1",
+                "kind": "chat",
+                "cli": "claude",
+                "worktreePath": "/tmp/wt-archived",
+                "branch": "multicc/sess_archived"
+            }),
+        ];
+        let directories =
+            vec![json!({"id": "dir_1", "name": "MultiCC", "path": dir.to_string_lossy()})];
+        let mut store = shared::store(&dir).unwrap();
+        let inputs = Inputs::from_snapshot(&dir, board, sessions, directories, &mut store).unwrap();
+        let lists = sources::AirLists {
+            pins: vec![],
+            todos: vec![],
+            ignores: vec![],
+        };
+        let schedules = std::collections::HashMap::new();
+        let mut ts_cache = LastMessageTsCache::default();
+        let merge_cache = Arc::new(crate::app::session_merge::Cache::default());
+        merge_cache.store(
+            "sess_ahead",
+            &json!({"mergeReady": true, "dirty": false, "ahead": 1, "behind": 4}),
+        );
+        merge_cache.store(
+            "sess_owner",
+            &json!({"mergeReady": true, "dirty": true, "ahead": 2, "behind": 0}),
+        );
+        merge_cache.store(
+            "sess_archived",
+            &json!({"mergeReady": true, "dirty": false, "ahead": 3, "behind": 0}),
+        );
+
+        let (snap, _) = project(
+            &history_root,
+            &mut ts_cache,
+            &mut store,
+            &inputs,
+            &lists,
+            &schedules,
+            Some(&merge_cache),
+            None,
+            7000.0,
+        )
+        .unwrap();
+        let tasks = snap["tasks"].as_array().unwrap();
+        let ahead = tasks.iter().find(|t| t["id"] == "tsk_ahead").unwrap();
+        let owned = tasks.iter().find(|t| t["id"] == "tsk_owned").unwrap();
+        let archived = tasks.iter().find(|t| t["id"] == "tsk_archived").unwrap();
+
+        assert_eq!(
+            ahead["worktreeChanges"],
+            json!({"dirty": false, "ahead": 1.0})
+        );
+        assert_eq!(
+            owned["worktreeChanges"],
+            json!({"dirty": true, "ahead": 2.0})
+        );
+        assert_eq!(archived["worktreeChanges"], Value::Null);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

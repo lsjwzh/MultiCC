@@ -205,6 +205,14 @@ class _DirectoryCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final active = counts?['open'] ?? tasks.where((t) => !t.closed).length;
+    final pendingWorktree =
+        counts?['pendingWorktree'] ??
+        tasks
+            .where(
+              (t) =>
+                  t.status != 'archived' && t.worktreeChanges?.pending == true,
+            )
+            .length;
     return Material(
       color: AppColors.panel,
       borderRadius: BorderRadius.circular(AppColors.radiusCard),
@@ -283,6 +291,19 @@ class _DirectoryCard extends StatelessWidget {
                         fontSize: 11.5,
                       ),
                     ),
+                    if (!directory.external && pendingWorktree > 0) ...[
+                      const SizedBox(height: 3),
+                      Text(
+                        '⎇ ${t('airDirPendingWorktree', {'n': '$pendingWorktree'})}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Color(0xff98630c),
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),

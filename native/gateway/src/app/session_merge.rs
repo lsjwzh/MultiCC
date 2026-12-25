@@ -5,10 +5,15 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
+
+type ChangeObserver = Arc<dyn Fn() + Send + Sync>;
 
 struct Entry {
     requested: Instant,
@@ -18,21 +23,111 @@ struct Entry {
 pub(crate) struct Cache {
     entries: Mutex<HashMap<String, Entry>>,
     permits: Semaphore,
+    generation: AtomicU64,
+    observer: Mutex<Option<ChangeObserver>>,
 }
 impl Default for Cache {
     fn default() -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
             permits: Semaphore::new(2),
+            generation: AtomicU64::new(0),
+            observer: Mutex::new(None),
         }
     }
 }
-impl Cache {
-    pub(crate) fn invalidate(&self, id: &str) {
-        self.entries.lock().unwrap().remove(id);
+
+fn card_change_signature(state: &Value) -> (bool, u64) {
+    if state.is_null()
+        || state["reason"] == "loading"
+        || (state["worktreeMissing"] == true && state["reason"] != "hibernated")
+    {
+        return (false, 0);
     }
+    let dirty = state["dirty"] == true;
+    let ahead = state["ahead"]
+        .as_u64()
+        .or_else(|| {
+            state["ahead"]
+                .as_f64()
+                .filter(|n| n.is_finite() && *n > 0.0)
+                .map(|n| n as u64)
+        })
+        .unwrap_or(0);
+    (dirty, ahead)
+}
+
+impl Cache {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn has_observer(&self) -> bool {
+        self.observer.lock().unwrap().is_some()
+    }
+
+    pub(crate) fn set_observer(&self, observer: ChangeObserver) {
+        let mut slot = self.observer.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(observer);
+        }
+    }
+
+    fn notify_change(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let observer = self.observer.lock().unwrap().clone();
+        if let Some(observer) = observer {
+            observer();
+        }
+    }
+
+    pub(crate) fn invalidate(&self, id: &str) {
+        let removed = self.entries.lock().unwrap().remove(id);
+        if removed.is_some() {
+            self.notify_change();
+        } else {
+            // Even on an uncached session, a turn/merge mutation can turn a
+            // previously-clean worktree dirty or ahead; bump generation so Air
+            // triggers a fresh probe on its next sync.
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn store(&self, id: &str, state: &Value) {
+        if id.is_empty() {
+            return;
+        }
+        let changed = {
+            let mut entries = self.entries.lock().unwrap();
+            let prev_sig = entries
+                .get(id)
+                .map(|e| card_change_signature(&e.state))
+                .unwrap_or((false, 0));
+            let next_sig = card_change_signature(state);
+            entries.insert(
+                id.to_owned(),
+                Entry {
+                    requested: Instant::now(),
+                    state: state.clone(),
+                    pending: false,
+                },
+            );
+            prev_sig != next_sig
+        };
+        if changed {
+            self.notify_change();
+        }
+    }
+
     pub(crate) fn get(self: &Arc<Self>, session: &Value, dir: &Value) -> Value {
         let id = text(&session["id"]).to_owned();
+        if id.is_empty()
+            || dir.is_null()
+            || text(&session["worktreePath"]).is_empty()
+            || text(&session["branch"]).is_empty()
+        {
+            return json!({"mergeReady":false,"dirty":false,"ahead":0,"behind":0,"reason":"no-worktree"});
+        }
         let mut entries = self.entries.lock().unwrap();
         entries.retain(|_, v| v.pending || v.requested.elapsed() < Duration::from_secs(300));
         if let Some(e) = entries.get(&id) {
@@ -44,6 +139,9 @@ impl Cache {
             .get(&id)
             .map(|e| e.state.clone())
             .unwrap_or_else(loading_merge_state);
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return state;
+        };
         let requested = Instant::now();
         entries.insert(
             id.clone(),
@@ -56,16 +154,26 @@ impl Cache {
         let cache = self.clone();
         let dir = dir.clone();
         let session = session.clone();
-        tokio::spawn(async move {
+        handle.spawn(async move {
             let _permit = cache.permits.acquire().await;
             let next = probe(&dir, &session).await;
-            let mut entries = cache.entries.lock().unwrap();
-            if let Some(entry) = entries.get_mut(&id).filter(|e| e.requested == requested) {
-                *entry = Entry {
-                    requested: Instant::now(),
-                    state: next,
-                    pending: false,
-                };
+            let changed = {
+                let mut entries = cache.entries.lock().unwrap();
+                if let Some(entry) = entries.get_mut(&id).filter(|e| e.requested == requested) {
+                    let prev_sig = card_change_signature(&entry.state);
+                    let next_sig = card_change_signature(&next);
+                    *entry = Entry {
+                        requested: Instant::now(),
+                        state: next,
+                        pending: false,
+                    };
+                    prev_sig != next_sig
+                } else {
+                    false
+                }
+            };
+            if changed {
+                cache.notify_change();
             }
         });
         state
@@ -97,6 +205,23 @@ pub(super) async fn probe(d: &Value, s: &Value) -> Value {
     if !tree.exists() {
         if s["workspaceState"] == "hibernated" {
             state["reason"] = "hibernated".into();
+            let range = format!("refs/heads/{base}...refs/heads/{branch}");
+            let counts = git(repo, &["rev-list", "--left-right", "--count", &range, "--"])
+                .await
+                .unwrap_or_default();
+            let mut parts = counts
+                .split_whitespace()
+                .filter_map(|n| n.parse::<u64>().ok());
+            let behind = parts.next().unwrap_or(0);
+            let ahead = parts.next().unwrap_or(0);
+            let content = ahead > 0
+                && git(repo, &["diff", "--quiet", &range, "--"])
+                    .await
+                    .is_none();
+            state["behind"] = json!(behind);
+            if content {
+                state["ahead"] = json!(ahead);
+            }
         }
         state["worktreeMissing"] = true.into();
         return state;

@@ -10,6 +10,7 @@ library;
 
 import 'package:flutter/material.dart';
 
+import '../../i18n.dart';
 import '../../services/air_service.dart';
 import '../../utils/status_presentation.dart';
 
@@ -216,8 +217,18 @@ String airWorktreeChangeLabel(AirTask task) {
   return 'Worktree 有 ${changes.ahead} 个提交尚未合并';
 }
 
-/// Web `.worktree-change-badge` 的 App 对位件：静态琥珀色分支图标，tooltip 与
-/// 无障碍名区分「未提交」和「已提交但未合回」。不做常驻动画。
+String airWorktreeChangeShortText(AirTask task) {
+  final changes = task.worktreeChanges;
+  if (changes == null || !changes.pending) return '';
+  if (changes.dirty && changes.ahead > 0) {
+    return t('airWorktreeBadgeBoth', {'n': '${changes.ahead}'});
+  }
+  if (changes.dirty) return t('airWorktreeBadgeDirty');
+  return t('airWorktreeBadgeAhead', {'n': '${changes.ahead}'});
+}
+
+/// Web `.worktree-change-badge` 的 App 对位件：静态琥珀色分支胶囊，自带简短文字
+/// （未提交 / N 未合入），tooltip 与无障碍名补充完整说明。不做常驻动画。
 class AirWorktreeChangeBadge extends StatelessWidget {
   const AirWorktreeChangeBadge({super.key, required this.task});
 
@@ -227,6 +238,7 @@ class AirWorktreeChangeBadge extends StatelessWidget {
   Widget build(BuildContext context) {
     final label = airWorktreeChangeLabel(task);
     if (label.isEmpty) return const SizedBox.shrink();
+    final shortText = airWorktreeChangeShortText(task);
     return Tooltip(
       message: label,
       child: Semantics(
@@ -234,17 +246,33 @@ class AirWorktreeChangeBadge extends StatelessWidget {
         image: true,
         child: Container(
           key: ValueKey('air-worktree-change-${task.id}'),
-          width: 18,
-          height: 18,
+          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
           decoration: BoxDecoration(
-            color: const Color(0xfffff7df),
-            border: Border.all(color: const Color(0xffe8c982)),
-            borderRadius: BorderRadius.circular(6),
+            color: const Color(0xfffff4d6),
+            border: Border.all(color: const Color(0xffe6c273)),
+            borderRadius: BorderRadius.circular(999),
           ),
-          child: const Icon(
-            Icons.merge_type_rounded,
-            size: 13,
-            color: Color(0xff98630c),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.merge_type_rounded,
+                size: 12,
+                color: Color(0xff98630c),
+              ),
+              if (shortText.isNotEmpty) ...[
+                const SizedBox(width: 2),
+                Text(
+                  shortText,
+                  style: const TextStyle(
+                    color: Color(0xff98630c),
+                    fontSize: 10,
+                    fontWeight: FontWeight.w600,
+                    height: 1.1,
+                  ),
+                ),
+              ],
+            ],
           ),
         ),
       ),

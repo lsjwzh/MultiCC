@@ -1540,14 +1540,24 @@ class _StreamTaskRow extends StatelessWidget {
                         fontWeight: FontWeight.w600,
                       ),
                     ),
-                    Text(
-                      '$directoryName · ${spec.airLabel}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: AppColors.faint,
-                        fontSize: 10.5,
-                      ),
+                    Row(
+                      children: [
+                        if (task.worktreeChanges?.pending == true) ...[
+                          AirWorktreeChangeBadge(task: task),
+                          const SizedBox(width: 6),
+                        ],
+                        Expanded(
+                          child: Text(
+                            '$directoryName · ${spec.airLabel}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: AppColors.faint,
+                              fontSize: 10.5,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),
@@ -2420,6 +2430,14 @@ class _DirectoryRow extends StatelessWidget {
         .toList();
     final executing =
         counts?['running'] ?? unfinished.where(airTaskRunning).length;
+    final pendingWorktree =
+        counts?['pendingWorktree'] ??
+        tasks
+            .where(
+              (t) =>
+                  t.status != 'archived' && t.worktreeChanges?.pending == true,
+            )
+            .length;
     return Material(
       color: Colors.transparent,
       child: InkWell(
@@ -2464,6 +2482,20 @@ class _DirectoryRow extends StatelessWidget {
                         fontSize: 10.5,
                       ),
                     ),
+                    if (pendingWorktree > 0)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Text(
+                          '⎇ ${t('airDirPendingWorktree', {'n': '$pendingWorktree'})}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Color(0xff98630c),
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
                   ],
                 ),
               ),

@@ -377,8 +377,7 @@
         title: task.title || t('airUntitledTask'),
         scheduled: isScheduledTask(task),
         scheduleEnabled: task.scheduleEnabled,
-        // 命中片段优先：它就答了「为什么搜出这条」。没有片段（本地筛选、目录命中）
-        // 才回到「目录 · 状态」。
+        worktreeChanges: task.worktreeChanges || null,
         detail: hits.get(task.id)?.text || `${directoryName(task.dirId)} · ${label(taskStatus(task))}`,
       });
       if (tasks.length >= (needle ? 8 : 6)) break;
@@ -392,8 +391,11 @@
       const button = node('button', null, index === paletteIndex ? 'active' : '');
       button.type = 'button';
       const copy = node('span', null, 'palette-copy');
-      copy.append(item.kind === 'task' ? taskTitleNode('strong', item, item.title) : node('strong', item.title), node('small', item.detail));
+      const titleEl = item.kind === 'task' ? taskTitleNode('strong', item, item.title) : node('strong', item.title);
+      const wt = item.kind === 'task' ? window.MultiCCAirAdmin?.worktreeChangeBadge?.(item) : null;
+      copy.append(titleEl, node('small', item.detail));
       button.append(node('span', item.kind === 'task' ? '◆' : '▣', 'palette-mark'), copy,
+        ...(wt ? [wt] : []),
         node('span', item.kind === 'task' ? t('airKindTask') : t('airKindDirectory'), 'palette-kind'));
       button.onclick = () => choosePalette(index);
       return button;
@@ -524,12 +526,13 @@
       const button = node('button');
       const taskCount = data.taskStats?.[directory.id]?.total ?? data.tasks.filter(task => task.dirId === directory.id).length;
       const activeCount = data.taskStats?.[directory.id]?.running ?? data.tasks.filter(task => task.dirId === directory.id && isRunningTask(task)).length;
+      const pendingWt = data.taskStats?.[directory.id]?.pendingWorktree
+        ?? data.tasks.filter(task => task.dirId === directory.id && task.status !== 'archived' && window.MultiCCAirAdmin?.worktreeChangeLabel?.(task)).length;
       button.append(node('strong', '▣ ' + directory.name), node('small', directory.path),
         node('small', activeCount
           ? t('airDirTaskCountActive', { total: taskCount, active: activeCount })
           : t('airDirTaskCount', { total: taskCount })),
-        // 这一行不只有「几个」，还有「本地留着几个、睡下几个、还欠几个」：口径与
-        // 拼法都在 air-worktrees.js（目录首页那块面板用的是同一份）。
+        ...(pendingWt ? [node('small', `⎇ ${t('airDirPendingWorktree', { n: pendingWt })}`, 'directory-card-unmerged')] : []),
         node('small', window.MultiCCAirWorktrees?.summary?.(directory)
           || t('airDirWorktreeCount', { n: directory.worktreeCount || 0 })));
       button.onclick = () => navigate(directory.id);
@@ -1251,10 +1254,7 @@
   function renderSidebarTasks() {
     const tasks = sidebarTasks();
     const list = $('tasks');
-    // 重画不该顺手把人挪走：这一列自己会滚（任务带吃掉侧栏剩下的高度），滚到中下部
-    // 再点一条任务、或者轮询/开控制台顺手重画一遍，都不该被顶回顶部。清空再填的写法
-    // 在列表变短、或中间真落了一次重排时会把 scrollTop 夹小 —— 与其赌浏览器什么时候
-    // 夹，不如画完自己回填一次（真短了，浏览器随后照旧夹到新的上限）。
+    // 重画不该顺手把人挪走：保留当前 scrollTop（真短了浏览器会夹到上限）。
     const scrollTop = list.scrollTop;
     $('task-list-title').textContent = t('airRecentTasks');
     $('task-count').textContent = tasks.length;
@@ -1264,23 +1264,23 @@
       const button = node('button', null, [task.id === taskId ? 'selected' : '', elsewhere ? 'elsewhere' : '', unseenKind === 'error' ? 'unseen unseen-error' : unseenKind ? 'unseen' : ''].filter(Boolean).join(' '));
       button.dataset.task = task.id;
       applyRing(button, isRunningTask(task), task.id);
-      // 卡片只留一层头行：状态缩成一枚图标放在标题最前面（词收进 tooltip/aria，悬停
-      // 仍读得到），标题最多折两行，目录跟在标题后面。provider 不进侧栏卡片 —— 那一格
-      // 信息量低还占地方；阶段/资源只在徽标没说过、且确实有话要说时才落到下面那行小字。
       const head = node('span', null, 'task-head');
       head.append(statusBadge(task, { showLabel: false }));
       const title = taskTitleNode('strong', task, t('airUntitledTask'));
       if (isPinned(task.id)) title.append(node('span', '📌', 'task-pin'));
-      const worktreeBadge = window.MultiCCAirAdmin?.worktreeChangeBadge?.(task);
-      if (worktreeBadge) title.append(worktreeBadge);
       title.append(node('em', directoryName(task.dirId), 'task-dir'));
       head.append(title);
       const stage = task.recordType === 'planned' ? t('airSidebarPlanned', { stage: label(task.workflowStage || task.status) }) : '';
-      // 徽标已经说过的词不在这里再说一遍（「执行中 · 执行中」不是更多信息）。
       const badgeText = taskBadgeWord(task);
       const extra = [stage, holdText(task.resource)].filter(part => part && !badgeText.includes(part)).join(' · ');
+      const worktreeBadge = window.MultiCCAirAdmin?.worktreeChangeBadge?.(task);
       button.append(head);
-      if (extra) button.append(node('small', extra, 'task-note'));
+      if (extra || worktreeBadge) {
+        const foot = node('span', null, 'task-foot');
+        if (extra) foot.append(node('small', extra, 'task-note'));
+        if (worktreeBadge) foot.append(worktreeBadge);
+        button.append(foot);
+      }
       button.onclick = () => openSidebarTask(task);
       return button;
     }));
@@ -1392,7 +1392,7 @@
     if (phoneLayout() || !taskPins.length) { container.replaceChildren(); container.hidden = true; pinSignature = ''; return; }
     // 15 秒一次的轮询不许拆掉悬停中的卡：内容没变就不重建（悬停不改内容）。
     const tasks = pinnedTasks();
-    const signature = tasks.map(task => [task.id, task.title, isScheduledTask(task), task.scheduleEnabled !== false, taskStatus(task), isRunningTask(task), directoryName(task.dirId), task.workflowStage || ''].join('\u0001')).join('\u0002');
+    const signature = tasks.map(task => [task.id, task.title, isScheduledTask(task), task.scheduleEnabled !== false, taskStatus(task), isRunningTask(task), directoryName(task.dirId), task.workflowStage || '', window.MultiCCAirAdmin?.worktreeChangeLabel?.(task) || ''].join('\u0001')).join('\u0002');
     container.hidden = false;
     if (signature === pinSignature) return;
     pinSignature = signature;
@@ -1403,14 +1403,15 @@
       const open = node('button', null, 'pin-open');
       open.type = 'button';
       const stage = label(task.workflowStage || task.status);
-      open.title = `${task.title || t('airUntitledTask')} · ${directoryName(task.dirId)}${stage ? ` · ${stage}` : ''}`;
+      const wtLabel = window.MultiCCAirAdmin?.worktreeChangeLabel?.(task) || '';
+      open.title = `${task.title || t('airUntitledTask')} · ${directoryName(task.dirId)}${stage ? ` · ${stage}` : ''}${wtLabel ? ` · ${wtLabel}` : ''}`;
       open.setAttribute('aria-label', t('airPinExpandAria', { title: task.title || t('airUntitledTask') }));
-      // 缩略态只有「状态图标 + 标题」，完整标题、目录、阶段、状态全在下面那张卡片里。
-      // 胶囊宽度不动 —— 伸长会把旁边几个 pin 一起推着挪（用户说的「晃眼」），卡片绝对定位，别人一步不动。
       const panel = node('div', null, 'pin-panel');
       panel.id = `pin-panel-${task.id}`;
       const panelMeta = node('div', null, 'pin-panel-meta');
       panelMeta.append(statusBadge(task), node('em', directoryName(task.dirId), 'task-dir'));
+      const panelWt = window.MultiCCAirAdmin?.worktreeChangeBadge?.(task);
+      if (panelWt) panelMeta.append(panelWt);
       if (stage) panelMeta.append(node('span', stage));
       const go = node('button', t('airOpenTask'), 'pin-panel-open');
       go.type = 'button';
@@ -1420,9 +1421,10 @@
       open.setAttribute('aria-controls', panel.id);
       const status = node('span', null, 'pin-status');
       status.append(statusBadge(task));
+      const compactWt = window.MultiCCAirAdmin?.worktreeChangeBadge?.(task, { compact: true });
       const copy = node('span', null, 'pin-copy');
       copy.append(taskTitleNode('strong', task, t('airUntitledTask'), 'pin-title'));
-      open.append(status, copy);
+      open.append(status, copy, ...(compactWt ? [compactWt] : []));
       open.onclick = () => setPinPanelOpen(tab, !tab.classList.contains('is-open'));
       const remove = node('button', '×', 'pin-x');
       remove.type = 'button';

@@ -74,6 +74,7 @@
 .console-priority .admin-panel-head button { border: 0; background: transparent; color: var(--accent); }
 .console-priority-grid { display: grid; grid-template-columns: 1fr; gap: 16px; }
 .console-priority-card { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 18px 20px; border: 1px solid var(--hairline); border-left: 4px solid var(--warning); border-radius: 16px; background: var(--panel); box-shadow: var(--shadow-1); }
+.console-priority-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .console-priority-card.error { border-left-color: var(--danger); }
 .console-priority-card h3 { font-size: 16px; overflow-wrap: anywhere; }
 .console-priority-card p { color: var(--muted); font-size: 13px; }
@@ -138,6 +139,7 @@
 .console-task-panel .admin-task-controls .admin-panel-note { margin-left: auto; }
 .console-task-more { align-self: center; min-width: 160px; }
 .console-directory-grid small.directory-card-needs { color: var(--warning); font-weight: 600; }
+.console-directory-grid small.directory-card-unmerged { color: #98630c; font-weight: 600; }
 /* 从控制台点开的目录页 = 盖在控制台上的一层（air-navigation.js 的 renderLayer）：
    升起来、关掉时落下去。位移只在动画那一下存在 —— 平时 #task-layout 不能带 transform，
    否则展开态的对话浮层（position: fixed）会被它困在这一格里。 */

@@ -296,6 +296,7 @@ pub(crate) async fn run(app: Arc<App>, requested_session_id: String) -> Value {
     app.git_push_states.invalidate(repo).await;
 
     let merge_state = session_merge::probe(&current_dir, &current).await;
+    app.session_merge.store(&owner_id, &merge_state);
     publish_targets(
         &app,
         &owner_id,
