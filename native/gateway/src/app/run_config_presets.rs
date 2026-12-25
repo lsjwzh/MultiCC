@@ -221,6 +221,29 @@ pub(crate) fn enrich_official_global_smart_selection(
     )
 }
 
+/// Builds the default `official:global-smart` selection for brand-new tasks
+/// when no prior `lastRuntime` or explicit provider choice exists. Returns
+/// `None` when fewer than two usable primary providers are available so the
+/// caller can fall back to the single available route.
+pub(crate) fn build_default_smart_selection(
+    data_root: &Path,
+    home_dir: &Path,
+    home_cli: &str,
+) -> Option<Value> {
+    let official_override = read_official_override(data_root);
+    let preset = run_config_presets::official_preset_with_override(official_override.as_ref());
+    let primary_providers =
+        multicc_core::provider_catalog::list(data_root, home_dir, "").unwrap_or_default();
+    let mut selection =
+        run_config_presets::build_selection_from_preset(&preset, &primary_providers, home_cli)?;
+    selection["presetId"] = json!(run_config_presets::OFFICIAL_GLOBAL_SMART_ID);
+    Some(run_config_presets::merge_official_global_smart_selection(
+        &selection,
+        official_override.as_ref(),
+        &primary_providers,
+    ))
+}
+
 /// `GET /api/run-config/presets`.
 pub fn get(data_root: &Path) -> (u16, Value) {
     let (stored, override_value) = read_file(&data_root.join(FILE_NAME));
@@ -483,5 +506,68 @@ mod tests {
             )
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn build_default_smart_selection_uses_official_global_smart_and_honors_override() {
+        let dir = temp("default-smart");
+        let home = temp("default-smart-home");
+        // Default catalog has both claude-official and codex-official (>= 2 usable providers).
+        let selection = build_default_smart_selection(&dir, &home, "claude")
+            .expect("smart selection with two official providers");
+        assert_eq!(selection["mode"], "auto");
+        assert_eq!(
+            selection["presetId"],
+            run_config_presets::OFFICIAL_GLOBAL_SMART_ID
+        );
+        assert_eq!(selection["routing"]["provider"], "smart");
+        let ids: Vec<&str> = selection["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["providerId"].as_str())
+            .collect();
+        assert!(ids.contains(&"claude-official"));
+        assert!(ids.contains(&"codex-official"));
+
+        // Official override rules and excludedProviders are respected; excluding down to 1 line returns None.
+        let mut override_entry = edited_official("simple -> fast", &["codex-official"], 100);
+        override_entry["smartPreference"] = json!("quality");
+        let (status, _) = put(&dir, &json!({ "presets": [override_entry] }));
+        assert_eq!(status, 200);
+        assert!(
+            build_default_smart_selection(&dir, &home, "claude").is_none(),
+            "fewer than 2 usable providers should return None so callers fall back"
+        );
+
+        // Adding a custom provider brings usable lines back to 2 and carries the override rules.
+        std::fs::write(
+            dir.join("providers.json"),
+            json!([{
+                "id": "custom-claude",
+                "name": "Custom Claude",
+                "appType": "claude",
+                "apiFormat": "anthropic",
+                "settingsConfig": { "env": { "ANTHROPIC_AUTH_TOKEN": "sk-test", "ANTHROPIC_BASE_URL": "https://example.test" } }
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let with_custom = build_default_smart_selection(&dir, &home, "claude")
+            .expect("smart selection with custom provider + claude-official");
+        assert_eq!(with_custom["routing"]["customRules"], "simple -> fast");
+        assert_eq!(with_custom["routing"]["preference"], "quality");
+        let ids: Vec<&str> = with_custom["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["providerId"].as_str())
+            .collect();
+        assert!(ids.contains(&"claude-official"));
+        assert!(ids.contains(&"custom-claude"));
+        assert!(!ids.contains(&"codex-official"));
+
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(home);
     }
 }

@@ -121,10 +121,44 @@ fn planned_record(app: &App, task: &Value, dir: &Value) -> Result<Value> {
     let row = record
         .as_object_mut()
         .ok_or_else(|| "invalid task runtime".to_owned())?;
+    let mut effective_cli = cli.to_owned();
     if row.get("provider").is_none_or(|value| !truth(value))
+        && row
+            .get("providerSelection")
+            .is_none_or(|value| !truth(value))
         && matches!(cli, "claude" | "claude-exp" | "codex" | "codex-exp")
     {
-        if let Some(family) = provider_registry::app_type_for_cli(cli) {
+        if let Some(selection) = crate::app::run_config_presets::build_default_smart_selection(
+            &app.data_root,
+            &app.home_dir,
+            cli,
+        ) {
+            let target_cli = cli_capability::name_of(cli);
+            let primary = selection["candidates"].as_array().and_then(|rows| {
+                rows.iter()
+                    .find(|candidate| {
+                        candidate["cli"]
+                            .as_str()
+                            .map(cli_capability::name_of)
+                            .as_deref()
+                            == Some(target_cli.as_str())
+                    })
+                    .or_else(|| rows.first())
+            });
+            if let Some(primary) = primary {
+                if let Some(pid) = primary["providerId"].as_str().filter(|s| !s.is_empty()) {
+                    row.insert("provider".into(), json!(pid));
+                }
+                if let Some(primary_cli) = primary["cli"].as_str().filter(|s| !s.is_empty()) {
+                    let canonical = cli_capability::name_of(primary_cli);
+                    if canonical != target_cli {
+                        row.insert("cli".into(), json!(canonical));
+                        effective_cli = canonical;
+                    }
+                }
+            }
+            row.insert("providerSelection".into(), selection);
+        } else if let Some(family) = provider_registry::app_type_for_cli(cli) {
             let defaults =
                 ProviderDefaultsStore::open(app.data_root.join("provider-defaults.json"));
             defaults.assert_readable().map_err(str::to_owned)?;
@@ -140,12 +174,12 @@ fn planned_record(app: &App, task: &Value, dir: &Value) -> Result<Value> {
             );
         }
     }
-    if cli_capability::is_providerless(cli) {
+    if cli_capability::is_providerless(&effective_cli) {
         row.insert("provider".into(), Value::Null);
     }
     let defaults = json!({
         "id":id,"dirId":dir["id"],"kind":"chat","cliSessionId":null,"label":task["title"],
-        "autoCommit":true,"streaming":cli_capability::is_resident(cli),"autoContinue":true,"createdAt":at,
+        "autoCommit":true,"streaming":cli_capability::is_resident(&effective_cli),"autoContinue":true,"createdAt":at,
         "workspaceState":"planned","workspaceBaseCommit":null,"lastWorkAt":at,
         "worktreePath":path.join(".multicc-worktrees").join(id),
         "branch":format!("multicc/{id}"),"workspaceOwnerSessionId":null,
@@ -164,10 +198,10 @@ fn planned_record(app: &App, task: &Value, dir: &Value) -> Result<Value> {
     let active = cli_switch::active_state(
         &record,
         &json!(shared::now()),
-        cli_capability::is_providerless(cli),
+        cli_capability::is_providerless(&effective_cli),
         &[],
     )?;
-    record["cliStates"][cli] = active;
+    record["cliStates"][effective_cli.as_str()] = active;
     Ok(record)
 }
 

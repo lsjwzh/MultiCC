@@ -668,7 +668,6 @@
     const copy = make('span'); copy.append(make('strong', displayName(provider)), make('small', `${cliName(provider.appType)} · ${protocolName(provider.apiFormat)}`));
     title.append(copy);
     const tags = make('div', null, 'air-provider-tags');
-    if (data.defaults[provider.appType] === provider.id) tags.append(make('span', t('airProviderGlobalDefault'), 'default'));
     const disabled = terminal && data.disabledLocalLogins[provider.appType];
     if (disabled) tags.append(make('span', t('airProviderDisabled')));
     if (terminal) tags.append(make('span', t('airProviderTerminalTag')));
@@ -848,28 +847,11 @@
 
   function renderDefaults() {
     const panel = el('air-provider-defaults');
-    if (!panel || !data) return;
-    panel.replaceChildren();
-    for (const cli of ['claude', 'codex']) {
-      const label = make('label');
-      label.append(make('span', t('airProviderDefaultRoute', { cli: cliName(cli) })));
-      const select = make('select'); select.dataset.cli = cli;
-      const available = data.providers.filter(item => item.appType === cli);
-      if (data.disabledLocalLogins[cli] && !data.defaults[cli]) {
-        const placeholder = make('option', t(available.length ? 'airProviderSelectDefault' : 'runConfigNoLines'));
-        placeholder.value = '';
-        placeholder.disabled = true;
-        select.append(placeholder);
-      }
-      select.disabled = !available.length;
-      for (const provider of available) {
-        const option = make('option', `${displayName(provider)} · ${protocolName(provider.apiFormat)}${provider.model ? ` · ${provider.model}` : ''}`);
-        option.value = provider.id; select.append(option);
-      }
-      select.value = data.defaults[cli] || (data.disabledLocalLogins[cli] ? '' : `${cli}-official`);
-      label.append(select); panel.append(label);
-    }
-    panel.append(button(t('airProviderSaveDefaults'), saveDefaults, 'primary'));
+    if (!panel) return;
+    panel.replaceChildren(
+      make('span', `⚡ ${t('airProviderDefaultsSmartBadge')}`, 'air-provider-defaults-badge'),
+      make('p', t('airProviderDefaultsSmartHint'), 'air-provider-defaults-hint'),
+    );
   }
 
   function syncProtocolVisibility() {
@@ -905,18 +887,6 @@
     document.querySelectorAll('.air-provider-tab').forEach(item => item.classList.toggle('active', item.dataset.protocol === value));
     syncProtocolVisibility();
     renderCards();
-  }
-
-  async function saveDefaults() {
-    const body = {};
-    document.querySelectorAll('#air-provider-defaults select').forEach(select => {
-      if (select.value) body[select.dataset.cli] = select.value;
-    });
-    try {
-      await context.api('/api/provider-defaults', body, 'PUT');
-      await load();
-      context.notice(t('airProviderDefaultsSaved'));
-    } catch (error) { context.notice(error.message); }
   }
 
   async function speedTest(provider, control) {
@@ -1369,6 +1339,7 @@
     advanced.append(note, advancedBody);
     page.append(intro, defaults, toolbar, cards, agySection, quotaGuardCard(), advanced);
     el('admin-content').replaceChildren(page);
+    renderDefaults();
     void loadQuotaGuard();
     void loadAgyAccounts();
     setProtocol(activeProtocol);
