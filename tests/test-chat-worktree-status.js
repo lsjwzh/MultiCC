@@ -388,6 +388,43 @@ test('behind worktree 409 conflict automatically falls back to AI rebase, blocks
   assert.ok(host.notices.includes('worktreeForceSyncSentQueued'));
 });
 
+test('blocked sync refusal (unmerged / dirty) automatically falls back to AI rebase even on legacy 400 status', async () => {
+  const host = loadHarness();
+  const status = createStatus(host);
+  host.window.fetch = async url => {
+    if (url.endsWith('/sync')) {
+      return {
+        ok: false,
+        status: 400,
+        json: async () => ({
+          ok: false,
+          skipped: true,
+          blocked: true,
+          reasons: ['unmerged'],
+          error: 'sync/rebase refused: unmerged',
+        }),
+      };
+    }
+    if (url.includes('/merge-status')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ branch: 'multicc/task-1', baseBranch: 'main', behind: 2, ahead: 1 }),
+      };
+    }
+    throw new Error(`unexpected url: ${url}`);
+  };
+
+  status.apply({ branch: 'multicc/task-1', baseBranch: 'main', behind: 2, ahead: 1, mergeReady: false });
+  const btn = host.document.getElementById('worktree-force-sync-btn');
+  await btn.onclick();
+
+  const aiPosts = host.aiRequests.filter(r => r.url.endsWith('/messages'));
+  assert.equal(aiPosts.length, 1, 'blocked sync automatically hands off to AI rebase');
+  assert.match(aiPosts[0].options.json.text, /rebase/);
+  assert.ok(host.notices.some(n => n.includes('unmerged') && n.includes('AI')));
+});
+
 test('non-409 sync failure reports error without sending an AI message', async () => {
   const host = loadHarness();
   const status = createStatus(host);

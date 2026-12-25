@@ -408,9 +408,9 @@ pub fn merge_failure_status(result: &Value) -> u16 {
     }
 }
 
-/// `/api/sessions/:id/sync` and `.../rebase`: `409` with conflicts, else `400`.
+/// `/api/sessions/:id/sync` and `.../rebase`: `409` with conflicts or safety block, else `400`.
 pub fn sync_failure_status(result: &Value) -> u16 {
-    if conflicts_len(result) > 0 {
+    if conflicts_len(result) > 0 || result.get("blocked").and_then(Value::as_bool) == Some(true) {
         409
     } else {
         400
@@ -719,6 +719,10 @@ mod tests {
         );
         assert_eq!(
             sync_failure_status(&json!({"ok":false,"conflicts":["a"]})),
+            409
+        );
+        assert_eq!(
+            sync_failure_status(&json!({"ok":false,"blocked":true,"reasons":["unmerged"]})),
             409
         );
         assert_eq!(sync_failure_status(&json!({"ok":false})), 400);
