@@ -114,12 +114,18 @@ case "$cmd" in
   snap)
     OUT="${1:?output path required}"
     case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
-    if is_agent; then agent_call snap "$OUT" >/dev/null; else need screencapture; screencapture -x "$OUT"; fi
-    # Resize pixels -> logical points so the model's coordinates are directly
-    # clickable. Logical width comes from the desktop bounds (main display).
+    PW=""; PH=""; LW=""
+    if is_agent; then
+      SNAP_JSON=$(agent_call snap "$OUT")
+      LW=$(printf '%s' "$SNAP_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); w=d.get("width"); print(int(w) if isinstance(w,(int,float)) and w>0 else "")' 2>/dev/null || true)
+    else
+      need screencapture; screencapture -x "$OUT"
+      LW=$(osascript -e 'tell application "Finder" to get item 3 of (get bounds of window of desktop)' 2>/dev/null || true)
+    fi
+    # Resize pixels -> logical points so the model's coordinates are directly clickable.
     PW=$(sips -g pixelWidth "$OUT" | awk '/pixelWidth/{print $2}')
     PH=$(sips -g pixelHeight "$OUT" | awk '/pixelHeight/{print $2}')
-    LW=$(osascript -e 'tell application "Finder" to get item 3 of (get bounds of window of desktop)' 2>/dev/null || echo "$PW")
+    [ -n "$LW" ] || LW="$PW"
     LH=$(( PH * LW / PW ))
     [ "$LW" = "$PW" ] || sips -z "$LH" "$LW" "$OUT" --out "$OUT" >/dev/null
     if [ -n "${2:-}" ]; then

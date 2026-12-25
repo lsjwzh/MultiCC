@@ -110,7 +110,7 @@ $MCU snap-hires /absolute/assist/detail.png 400 240 100 80
 
 ```
 1. $MCU see <App>（首选）或 $MCU snap 截图 → Read（优先裁剪）
-2. 选目标：元素编号 > AX 元素名（osascript）> 截图坐标
+2. 选目标：元素编号（`$MCU see`）> 截图坐标；Agent 可用时禁止裸调 `osascript` / `System Events`
 3. 执行一次操作，读回复的 outcome
 4. sleep 0.3~1.5s 等渲染 → 再 see / snap 确认
 5. 重复直到完成
@@ -160,7 +160,7 @@ cliclick kp:return   kp:esc   kp:tab   kp:delete   kp:arrow-down   kp:page-down
 
 ---
 
-## 激活应用
+## 激活应用（仅 legacy，Agent 可用时勿裸调 `osascript`）
 
 ```bash
 osascript -e 'tell application "Feishu" to activate'
@@ -176,7 +176,7 @@ sleep 0.8
 
 ---
 
-## 点击 UI 元素（比坐标更准）
+## 点击 UI 元素（仅 legacy，Agent 下优先 `$MCU see` + `click-el`）
 
 比截图估坐标更可靠的方式：通过 Accessibility 元素名直接点击。
 
@@ -190,7 +190,7 @@ osascript -e 'tell application "System Events" to tell process "App" to get ever
 
 ---
 
-## 等待窗口就绪
+## 等待窗口就绪（仅 legacy，Agent 下用 `$MCU see` 轮询）
 
 ```bash
 osascript << 'EOF'
