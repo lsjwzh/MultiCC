@@ -67,27 +67,87 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px 14px;
+  gap: 10px 12px;
 }
 
 .air-provider-page .air-provider-defaults-badge {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 13px;
-  border: 1px solid #c2dcf7;
+  min-height: 34px;
+  padding: 6px 14px;
+  border: 1px solid #b9d7f6;
   border-radius: 999px;
   background: #edf6ff;
-  color: #1668c4;
+  color: #1463bd;
   font-size: 12.5px;
-  font-weight: 640;
+  font-weight: 650;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color .15s ease, background .15s ease, box-shadow .15s ease;
+}
+
+.air-provider-page .air-provider-defaults-badge:hover {
+  border-color: #7eb5ee;
+  background: #e2f0ff;
+  box-shadow: 0 3px 10px rgba(22, 120, 232, .12);
+}
+
+.air-provider-smart-chips {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.air-provider-smart-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  padding: 2px 10px;
+  border: 1px solid #dde7f2;
+  border-radius: 999px;
+  background: #f6f9fd;
+  color: #425e78;
+  font-size: 11.5px;
+  font-weight: 560;
   white-space: nowrap;
 }
 
-.air-provider-page .air-provider-defaults-hint {
-  margin: 0;
-  color: #5b748d;
+.air-provider-smart-chip.is-accent {
+  border-color: #cde3fb;
+  background: #f2f8ff;
+  color: #1665be;
+}
+
+.air-provider-smart-chip.is-warn {
+  border-color: #efdcb9;
+  background: #fff9ed;
+  color: #935c1e;
+}
+
+.air-provider-smart-edit-btn {
+  margin-left: auto;
+  min-height: 34px;
+  padding: 6px 14px;
+  border: 1px solid #c9dff4;
+  border-radius: 10px;
+  background: #fff;
+  color: #1667be;
   font-size: 12.5px;
+  font-weight: 580;
+}
+
+.air-provider-smart-edit-btn:hover {
+  border-color: #8fc0ee;
+  background: #eef6ff;
+}
+
+.air-provider-page .air-provider-defaults-hint {
+  flex: 1 0 100%;
+  margin: 0;
+  color: #627a92;
+  font-size: 12px;
   line-height: 1.55;
 }
 
@@ -1135,6 +1195,238 @@
   color: #1a334c;
 }
 
+/* ── 全局智能设置弹窗 ──────────────────────────────────────────────────── */
+#air-global-smart-dialog.provider-dialog {
+  width: min(680px, 94vw);
+  max-width: 680px;
+  max-height: 90dvh;
+  overflow: auto;
+  padding: 0;
+}
+
+#air-global-smart-form {
+  display: grid;
+  gap: 18px;
+  padding: 24px 26px 26px;
+}
+
+#air-global-smart-form .section-heading {
+  align-items: flex-start;
+  margin-bottom: 0;
+}
+
+#air-global-smart-form .section-heading h2 {
+  margin: 3px 0 0;
+  color: #183049;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -.3px;
+}
+
+#air-global-smart-close {
+  min-width: 38px;
+  padding: 4px;
+  color: #718398;
+  border-color: transparent;
+  background: transparent;
+  font-size: 23px;
+}
+
+.air-smart-section {
+  display: grid;
+  gap: 8px;
+}
+
+.air-smart-section-label {
+  color: #49637d;
+  font-size: 12px;
+  font-weight: 640;
+}
+
+.air-smart-pref-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.air-smart-pref-card {
+  position: relative;
+  display: grid;
+  gap: 4px;
+  padding: 13px 14px;
+  border: 1px solid #d9e5f1;
+  border-radius: 14px;
+  background: #fafdff;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color .15s ease, background .15s ease, box-shadow .15s ease;
+}
+
+.air-smart-pref-card:hover {
+  border-color: #a9cdf0;
+  background: #f2f8ff;
+}
+
+.air-smart-pref-card.active {
+  border-color: #1678e8;
+  background: #eef6ff;
+  box-shadow: 0 0 0 2px rgba(22, 120, 232, .14);
+}
+
+.air-smart-pref-card strong {
+  color: #19324b;
+  font-size: 13.5px;
+  font-weight: 660;
+}
+
+.air-smart-pref-card.active strong {
+  color: #125fb8;
+}
+
+.air-smart-pref-card small {
+  color: #677f96;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.air-smart-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 12px;
+}
+
+.air-smart-field {
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.air-smart-field span {
+  color: #49637d;
+  font-size: 12px;
+  font-weight: 620;
+}
+
+.air-smart-field select,
+.air-smart-field textarea {
+  margin: 0;
+  padding: 8px 11px;
+  border: 1px solid #d2e0ee;
+  border-radius: 11px;
+  background: #fff;
+  color: #1f3954;
+  font-size: 13px;
+}
+
+.air-smart-field select {
+  min-height: 40px;
+}
+
+.air-smart-hint {
+  margin: 0;
+  color: #6b8299;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.air-smart-exclude-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.air-smart-exclude-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 11px;
+  border: 1px solid #dce7f2;
+  border-radius: 10px;
+  background: #fff;
+  color: #2f4b66;
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color .14s ease, background .14s ease;
+}
+
+.air-smart-exclude-item:hover {
+  border-color: #b4d1ee;
+  background: #f5faff;
+}
+
+.air-smart-exclude-item.is-excluded {
+  border-color: #ebcdc8;
+  background: #fff6f5;
+  color: #9e3d34;
+}
+
+.air-smart-exclude-item input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: #d0453b;
+}
+
+.air-smart-exclude-item small {
+  color: #7c91a6;
+  font-size: 11px;
+}
+
+.air-smart-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.air-smart-toggle-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 12px;
+  border: 1px solid #dce7f2;
+  border-radius: 10px;
+  background: #fafdff;
+  color: #2b4762;
+  font-size: 12.5px;
+  font-weight: 540;
+  cursor: pointer;
+  user-select: none;
+}
+
+.air-smart-toggle-pill input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: #1678e8;
+}
+
+.air-smart-dialog-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid #ebf1f7;
+}
+
+.air-smart-dialog-foot-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+#air-global-smart-error {
+  margin: 0;
+  color: var(--danger);
+  font-size: 12px;
+}
+
+#air-global-smart-error:empty {
+  display: none;
+}
+
 /* ── 响应式断点 ────────────────────────────────────────────────────────── */
 @media (max-width: 960px) {
   .air-provider-page .air-provider-defaults {
@@ -1168,7 +1460,15 @@
   .air-quota-guard-grid {
     grid-template-columns: 1fr;
   }
-  #air-provider-dialog #air-provider-form {
+  #air-provider-dialog #air-provider-form,
+  #air-global-smart-form {
     padding: 18px;
+  }
+  .air-smart-pref-grid,
+  .air-smart-two-col {
+    grid-template-columns: 1fr;
+  }
+  .air-provider-smart-edit-btn {
+    margin-left: 0;
   }
 }
