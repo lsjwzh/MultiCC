@@ -235,6 +235,45 @@
     const liveUi = opts.liveUi;
     const historyStore = opts.historyStore;
     const historyView = opts.historyView;
+    const turnLifecycleApi = global.MultiCCChatTurnLifecycle
+      || (typeof require === 'function' ? require('./chat-turn-lifecycle.js') : null);
+    const hasSharedLifecycle = !!opts.turnLifecycle;
+    const turnLifecycle = opts.turnLifecycle
+      || (turnLifecycleApi ? turnLifecycleApi.createTurnLifecycle({
+        isStreaming: state.isStreaming === true,
+        pendingCancel: state.pendingCancel === true,
+      }) : null);
+
+    function runTurnTransition(transitionFn) {
+      if (!turnLifecycle) return null;
+      if (!hasSharedLifecycle) {
+        turnLifecycle.syncExternal({
+          isStreaming: state.isStreaming === true,
+          pendingCancel: state.pendingCancel === true,
+        });
+      }
+      const result = transitionFn(turnLifecycle);
+      if (!hasSharedLifecycle) {
+        state.isStreaming = result.state.isStreaming;
+        state.pendingCancel = result.state.pendingCancel;
+      }
+      host.onTurnStateChange?.(result.state);
+      return result;
+    }
+
+    function applyLifecycleUi(result) {
+      if (!result) return;
+      const { effects } = result;
+      if (effects.thinking === 'show') {
+        const key = effects.thinkingLabel && ADMISSION_PROGRESS_LABELS[effects.thinkingLabel];
+        liveUi.showThinking(key ? tr(key) : undefined);
+      } else if (effects.thinking === 'hide') {
+        liveUi.hideThinking();
+      }
+      if (effects.title === 'start') host.startTitleAnimation?.();
+      else if (effects.title === 'stop') host.stopTitleAnimation?.();
+      if (effects.updateUI) host.updateUI?.();
+    }
     let generation = 0;
     let activeProgressTurnId = null;
     let providerRouteProtocolVersion = 0;
@@ -500,22 +539,25 @@
         host.updateProviderBtn?.();
       }
       global.MultiCCChatRateLimit?.refreshProviderLimit?.(true);
-      if (message.is_streaming && state.pendingCancel) {
-        state.pendingCancel = false;
-        host.transportSend?.({ type: 'cancel' });
-      } else if (message.is_streaming && !state.isStreaming) {
-        state.isStreaming = true;
-        liveUi.showThinking(tr(ADMISSION_PROGRESS_LABELS.processing));
-        host.startTitleAnimation?.();
-        host.updateUI?.();
-      } else if (!message.is_streaming && state.isStreaming) {
-        state.isStreaming = false;
-        liveUi.hideThinking();
-        finishStreaming();
-        host.stopTitleAnimation?.();
-        host.addSystemMsg?.('⚠️ Response completed while disconnected. Check history above.');
-        host.updateUI?.();
-        finishTurnProgress('done', 'turnProgressDone');
+      const initTurn = runTurnTransition(lc => lc.reconcileInit({
+        isStreaming: message.is_streaming === true,
+        turnId: message.turnId,
+      }));
+      if (initTurn) {
+        const { effects } = initTurn;
+        if (effects.sendCancel) host.transportSend?.({ type: 'cancel' });
+        if (effects.bubble === 'clear') {
+          state.currentMsgEl = null;
+          state.currentTextContent = '';
+          state.currentToolCards = new Map();
+        } else if (effects.bubble === 'finish') {
+          finishStreaming();
+        }
+        if (effects.completedWhileDisconnected) {
+          host.addSystemMsg?.('⚠️ Response completed while disconnected. Check history above.');
+        }
+        applyLifecycleUi(initTurn);
+        if (effects.finishTurnProgress) finishTurnProgress(effects.finishTurnProgress, 'turnProgressDone');
       }
       if (message.providerId !== undefined) state.providerId = message.providerId;
       if (message.providerName !== undefined) state.providerName = message.providerName;
@@ -546,7 +588,7 @@
     }
 
     function handleResult(message) {
-      state.isStreaming = false;
+      runTurnTransition(lc => lc.completeTurn({ source: 'result', turnId: message.turnId }));
       state.contextTrace = message.contextTrace && typeof message.contextTrace === 'object'
         ? message.contextTrace
         : null;
@@ -813,11 +855,11 @@
           break;
         case 'stream_event':
           clearWriterFenceError();
-          handleStreamEvent(message.event, expectedGeneration);
+          handleStreamEvent(message.event, expectedGeneration, message.turnId);
           break;
         case 'assistant':
           applyAssistantProviderModel(message);
-          finalizeAssistantMsg(message.message);
+          finalizeAssistantMsg(message.message, message.turnId);
           break;
         case 'reasoning': handleReasoningFrame(message); break;
         case 'turn_progress': handleTurnProgress(message); break;
@@ -1095,39 +1137,44 @@
           );
           break;
         }
-        case 'stream_start':
+        case 'stream_start': {
           clearWriterFenceError();
           // Server-broadcast turn begin (all CLIs; adapter CLIs like opencode
           // have no native message_start, so without this their isStreaming
           // stayed false all turn and isStreaming-gated guards misfired).
           // A new turn supersedes any stale upstream-error bar; if the turn
           // fails again a fresh api_error_policy event re-shows it.
+          const started = runTurnTransition(lc => lc.beginTurn({
+            source: 'stream_start',
+            turnId: message.turnId,
+          }));
+          if (started?.effects.wasCancelling) break;
           liveUi.clearApiError?.();
           pendingAdmissionIds.clear();
-          state.isStreaming = true;
           state.roleTokens = { main: null, sub: null, subByProvider: [], mainByProvider: [] };
           state.liveStreamUsage = null;
           state.lastFinishedText = '';
           state.lastFinishedToolIds = null;
-          liveUi.showThinking(tr(ADMISSION_PROGRESS_LABELS.processing));
-          host.startTitleAnimation?.();
-          host.updateUI?.();
+          applyLifecycleUi(started);
           break;
-        case 'stream_end':
+        }
+        case 'stream_end': {
           clearWriterFenceError();
-          if (state.isStreaming) {
-            state.isStreaming = false;
+          const ended = runTurnTransition(lc => lc.completeTurn({
+            source: 'stream_end',
+            turnId: message.turnId,
+          }));
+          if (ended?.effects.bubble === 'finish') {
             finishStreaming();
-            host.stopTitleAnimation?.();
-            host.updateUI?.();
           }
+          applyLifecycleUi(ended);
           liveUi.settleTurnScopedDanmaku?.();
           finishTurnProgress('done', 'turnProgressDone');
           // Refresh OpenCode Go quota after every turn end (debounced 60s
           // inside refreshOpenCodeQuota on error, no-op under non-opencode CLIs).
-          // Skip when streaming was cancelled (pendingCancel) to avoid spurious
-          // fetches right after the user aborts a turn.
-          if (!state.pendingCancel) {
+          // Skip when streaming was cancelled to avoid spurious fetches right
+          // after the user aborts a turn.
+          if (!ended?.effects.wasPendingCancel && !ended?.effects.wasCancelling) {
             global.MultiCCChatRateLimit?.refreshAgyQuota?.();
             global.MultiCCChatRateLimit?.refreshOpenCodeQuota?.();
             global.MultiCCChatRateLimit?.refreshQoderQuota?.();
@@ -1136,6 +1183,7 @@
             global.MultiCCChatRateLimit?.refreshKimiQuota?.();
           }
           break;
+        }
         case 'notify': {
           // A frame carries the classify LETTER when the server had one; the
           // coarse state (succeeded/waiting/error) otherwise. Both resolve
@@ -1197,10 +1245,12 @@
             }
             host.offerDoctor?.(errorLine);
           }
-          state.isStreaming = false;
+          const failed = runTurnTransition(lc => lc.completeTurn({
+            source: 'error',
+            turnId: message.turnId,
+          }));
           finishStreaming();
-          host.stopTitleAnimation?.();
-          host.updateUI?.();
+          applyLifecycleUi(failed);
           liveUi.settleTurnScopedDanmaku?.();
           finishTurnProgress('fail', 'turnProgressFailed');
           break;
@@ -1277,19 +1327,21 @@
       return bubble;
     }
 
-    function handleStreamEvent(event, expectedGeneration) {
+    function handleStreamEvent(event, expectedGeneration, frameTurnId) {
       if (!event || !isOwned(expectedGeneration)) return false;
       switch (event.type) {
-        case 'message_start':
-          state.isStreaming = true;
+        case 'message_start': {
+          const started = runTurnTransition(lc => lc.onLiveOutput({
+            source: 'message_start',
+            turnId: frameTurnId,
+          }));
+          if (started?.effects.wasCancelling) break;
           state.hasTurnProgress = false;
           state.lastFinishedText = '';
           state.lastFinishedToolIds = null;
-          liveUi.hideThinking();
           if (!state.currentMsgEl) state.currentMsgEl = createAssistantBubble();
           else if (state.currentTextContent && !state.currentTextContent.endsWith('\n\n')) state.currentTextContent += '\n\n';
-          host.startTitleAnimation?.();
-          host.updateUI?.();
+          applyLifecycleUi(started);
           host.tokenRate?.noteRequest();
           if (event.message?.usage) {
             // One request's own prompt accounting — the exact context size.
@@ -1299,12 +1351,19 @@
               ? state.roleTokens : { main: state.liveStreamUsage, sub: null, subByProvider: [] });
           }
           break;
-        case 'content_block_start':
+        }
+        case 'content_block_start': {
           state.activeContentIndex = event.index;
           host.tokenRate?.noteBlock(/thinking/.test(event.content_block?.type || '') ? 'thinking' : 'output');
           if (event.content_block?.type === 'text') state.activeContentType = 'text';
           else if (event.content_block?.type === 'tool_use') {
             state.activeContentType = 'tool_use';
+            const live = runTurnTransition(lc => lc.onLiveOutput({
+              source: 'live_stream',
+              turnId: frameTurnId,
+            }));
+            if (live?.effects.wasCancelling) break;
+            applyLifecycleUi(live);
             // Out-of-order/replayed frames can deliver tool_use before
             // message_start created the bubble - without this the querySelector
             // below is a TypeError that kills the whole event switch.
@@ -1318,10 +1377,17 @@
             noteToolActivity(state.currentToolCards.get(event.index));
           }
           break;
+        }
         case 'content_block_delta':
           if (event.delta?.type === 'text_delta' && event.delta.text) {
+            const live = runTurnTransition(lc => lc.onLiveOutput({
+              source: 'live_stream',
+              turnId: frameTurnId,
+            }));
+            if (live?.effects.wasCancelling) break;
             if (!state.currentMsgEl) state.currentMsgEl = createAssistantBubble();
             liveUi.hideThinking?.();
+            applyLifecycleUi(live);
             settleThinkingCards();
             state.currentTextContent += event.delta.text;
             host.renderCurrentText?.();
@@ -1441,8 +1507,14 @@
 
     function handleTurnProgress(message) {
       if (!message || typeof message !== 'object') return;
+      const live = runTurnTransition(lc => lc.onLiveOutput({
+        source: 'live_stream',
+        turnId: message.turnId,
+      }));
+      if (live?.effects.wasCancelling) return;
       if (!state.currentMsgEl) state.currentMsgEl = createAssistantBubble();
       liveUi.hideThinking?.();
+      applyLifecycleUi(live);
       const contentEl = state.currentMsgEl.querySelector?.('.msg-content');
       if (!contentEl) return;
       state.hasTurnProgress = true;
@@ -1458,8 +1530,14 @@
     function handleReasoningFrame(message) {
       const text = typeof message?.text === 'string' ? message.text : '';
       if (!text) return;
+      const live = runTurnTransition(lc => lc.onLiveOutput({
+        source: 'live_stream',
+        turnId: message.turnId,
+      }));
+      if (live?.effects.wasCancelling) return;
       if (!state.currentMsgEl) state.currentMsgEl = createAssistantBubble();
       liveUi.hideThinking?.();
+      applyLifecycleUi(live);
       const rid = String(message.id || 'cli-reasoning');
       let tool = state.currentToolCards.get(`id:${rid}`);
       if (!tool) {
@@ -1510,9 +1588,15 @@
       return null;
     }
 
-    function finalizeAssistantMsg(message) {
+    function finalizeAssistantMsg(message, frameTurnId) {
       if (!message?.content) return;
+      const live = runTurnTransition(lc => lc.onLiveOutput({
+        source: 'assistant_snapshot',
+        turnId: frameTurnId,
+      }));
+      if (live?.effects.wasCancelling) return;
       liveUi.hideThinking();
+      applyLifecycleUi(live);
       const blocks = Array.isArray(message.content) ? message.content : [];
       const lateFinishedTextSnapshot = !state.currentMsgEl && !state.isStreaming
         && message.textSnapshot === true && !!state.lastFinishedText
@@ -1595,8 +1679,14 @@
       if (state.currentCli === 'claude') return;
       const d = message && message.delta;
       if (!d) return;
+      const live = runTurnTransition(lc => lc.onLiveOutput({
+        source: 'live_stream',
+        turnId: message.turnId,
+      }));
+      if (live?.effects.wasCancelling) return;
       if (!state.currentMsgEl) state.currentMsgEl = createAssistantBubble();
       liveUi.hideThinking?.();
+      applyLifecycleUi(live);
       if (d.type === 'text' && d.text) {
         settleThinkingCards();
         state.currentTextContent = (state.currentTextContent || '') + d.text;
