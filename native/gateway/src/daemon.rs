@@ -613,22 +613,38 @@ fn bind_public(host: &str, port: u16) -> io::Result<TcpListener> {
         .unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no address to bind")))
 }
 
-/// `--stdin-lifeline`: a blocking reader thread that reports EOF (or a read
-/// error) once. The bytes themselves mean nothing.
+/// `--stdin-lifeline`: a blocking reader thread that reports EOF once. The
+/// bytes themselves mean nothing.
 fn watch_stdin() -> tokio::sync::oneshot::Receiver<()> {
     let (gone, receiver) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        use std::io::Read;
-        let mut stdin = io::stdin();
-        let mut buffer = [0u8; 256];
-        while let Ok(read) = stdin.read(&mut buffer) {
-            if read == 0 {
-                break;
-            }
-        }
+        let stdin = io::stdin();
+        wait_for_stdin_eof(stdin.lock());
         let _ = gone.send(());
     });
     receiver
+}
+
+/// Block until the stdin lifeline actually reaches EOF.
+///
+/// A read can fail transiently: `Interrupted` when a signal is delivered while
+/// the thread is blocked in `read(2)`, or `WouldBlock` if the descriptor was
+/// switched to non-blocking mode. Treating those as EOF makes the gateway exit
+/// cleanly while its parent is still alive, which the desktop shell then
+/// mistakes for a requested restart. Only `Ok(0)` proves the parent is gone.
+fn wait_for_stdin_eof<R: io::Read>(mut reader: R) {
+    let mut buffer = [0u8; 256];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(_) => return,
+        }
+    }
 }
 
 async fn parent_gone(lifeline: &mut Option<tokio::sync::oneshot::Receiver<()>>) {
@@ -688,5 +704,72 @@ impl Signals {
     pub async fn next(&mut self) -> GatewaySignal {
         let _ = tokio::signal::ctrl_c().await;
         GatewaySignal::Interrupt
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct ScriptedReader {
+        steps: Arc<Mutex<VecDeque<io::Result<usize>>>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl io::Read for ScriptedReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.steps
+                .lock()
+                .expect("steps lock")
+                .pop_front()
+                .expect("read past final step")
+        }
+    }
+
+    fn scripted(
+        steps: impl IntoIterator<Item = io::Result<usize>>,
+    ) -> (ScriptedReader, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        (
+            ScriptedReader {
+                steps: Arc::new(Mutex::new(steps.into_iter().collect())),
+                calls: Arc::clone(&calls),
+            },
+            calls,
+        )
+    }
+
+    #[test]
+    fn stdin_lifeline_ignores_interrupted_and_wouldblock_until_eof() {
+        let (reader, calls) = scripted([
+            Ok(1),
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "signal interrupted read",
+            )),
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "pipe is non-blocking",
+            )),
+            Ok(0),
+        ]);
+
+        wait_for_stdin_eof(reader);
+
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn stdin_lifeline_stops_on_other_read_errors() {
+        let (reader, calls) =
+            scripted([Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))]);
+
+        wait_for_stdin_eof(reader);
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
