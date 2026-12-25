@@ -889,8 +889,9 @@ const REVIEWED_EXEMPTIONS = Object.freeze({
     // +11 双语键（智能切换常用选线规则预置提示词：优先用包月订阅、先用中转/快到期额度、写代码优先主力模型、简单问题省着用、优先余量充裕账号），实测 11712/768681。
     // +10 双语键（本地离线 ASR 多模型选择与切换：SenseVoice FunASR Nano 默认基准 + FunASR Nano / FireRedASR2 可选模型），实测 11732/770530。
     // +90 双语键（多平台 Git 推送向导、错误分类引导、远端绑定/一键建仓、远端同步与 Git 远程认证管理面板），实测 11912/784603。
-    maxLines: 11912,
-    maxBytes: 784603,
+    // -12 双语键（移除已掏空的「全局配置」二级页专属键，解锁密码与 Agent 状态内联进「电脑与电源」），实测 11888/783386。
+    maxLines: 11888,
+    maxBytes: 783386,
     reason: 'generated bilingual dictionary (scripts/generate-i18n.js) — data, not hand-written source',
   }),
   // 第一方文件，不是 vendored/生成物：macOS Agent 原生桥（desktop-agent / cdp-bridge

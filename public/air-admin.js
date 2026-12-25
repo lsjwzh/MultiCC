@@ -39,7 +39,6 @@
     voice: [t('airAdminPanelVoice'), t('airAdminPanelVoiceDesc'), 'VOICE'],
     goal: [t('airAdminPanelGoal'), t('airAdminPanelGoalDesc'), 'GOAL'],
     provider: [t('airAdminPanelProvider'), t('airAdminPanelProviderDesc'), 'PROVIDERS'],
-    global: [t('airAdminPanelGlobal'), t('airAdminPanelGlobalDesc'), 'SETTINGS'],
     push: [t('airAdminPanelPush'), t('airAdminPanelPushDesc'), 'NOTIFICATIONS'],
     tunnel: [t('airAdminPanelTunnel'), t('airAdminPanelTunnelDesc'), 'NETWORK'],
     bridges: [t('airAdminPanelBridges'), t('airAdminPanelBridgesDesc'), 'BRIDGES'],
@@ -51,7 +50,7 @@
   const settingGroups = [
     ['airSettingsModels', ['provider', 'aux', 'goal', 'voice']],
     ['airSettingsMobile', ['push', 'tunnel', 'bridges']],
-    ['airSettingsComputer', ['global']],
+    ['airSettingsComputer', []],
     ['airSettingsData', ['secrets', 'gitauth', 'storage']],
     ['airSettingsAdvanced', ['workspaces', 'resources', 'skillsync']],
   ];
@@ -63,7 +62,6 @@
     taskgraph: { module: 'MultiCCAirTaskgraph' },
     voice: { module: 'MultiCCAirVoice' },
     goal: { module: 'MultiCCAirGoal' },
-    global: { module: 'MultiCCAirGlobal' },
     push: { module: 'MultiCCAirPush' },
     bridges: { module: 'MultiCCAirBridges' },
     resources: { module: 'MultiCCAirResources' },
@@ -110,6 +108,10 @@
     if (params.get('view') === 'recent') {
       params.set('view', 'overview');
       root.history.replaceState(root.history.state, '', `${root.location.pathname}?${params}${root.location.hash}`);
+    } else if (params.get('view') === 'global') {
+      params.set('view', 'settings');
+      params.set('category', 'airSettingsComputer');
+      root.history.replaceState({ ...root.history.state, airSettingsCategory: 'airSettingsComputer' }, '', `${root.location.pathname}?${params}${root.location.hash}`);
     }
   }
   // 控制台两种看法，顶上一道 tab 直接切：tasks = 以任务为主（待办流 + 目录 + 更多，
@@ -1630,17 +1632,22 @@
     settingsRoute = location.search;
     const narrow = matchMedia('(max-width: 760px)').matches;
     const categoryPage = new URLSearchParams(location.search).get('category');
-    if (settingGroups.some(([key]) => key === history.state?.airSettingsCategory)) settingsCategory = history.state.airSettingsCategory;
+    if (settingGroups.some(([key]) => key === categoryPage)) settingsCategory = categoryPage;
+    else if (settingGroups.some(([key]) => key === history.state?.airSettingsCategory)) settingsCategory = history.state.airSettingsCategory;
     const layout = make('div', null, 'air-settings-layout');
     const categories = make('nav', null, 'air-settings-categories');
     categories.setAttribute('aria-label', t('airSettingsCenter'));
     const groups = make('div', null, 'air-settings-groups');
-    const icons = { provider: '✦', aux: '◎', goal: '◇', voice: '♪', push: '◔', tunnel: '⌁', bridges: '⇄', global: '⚙', secrets: '♧', storage: '⇧', workspaces: '▣', resources: '⬢', skillsync: '⇅' };
+    const icons = { provider: '✦', aux: '◎', goal: '◇', voice: '♪', push: '◔', tunnel: '⌁', bridges: '⇄', secrets: '♧', gitauth: '🔑', storage: '⇧', workspaces: '▣', resources: '⬢', skillsync: '⇅' };
     for (const [title, modes] of settingGroups) {
       const tab = action(t(title), () => {
+        const url = new URL(location.href);
         if (narrow) {
-          const url = new URL(location.href); url.searchParams.set('category', title);
+          url.searchParams.set('category', title);
           root.MultiCCAirNavigation.write(url.pathname + url.search);
+        } else if (url.searchParams.has('category')) {
+          url.searchParams.set('category', title);
+          history.replaceState({ ...history.state, airSettingsCategory: title }, '', url.pathname + url.search + url.hash);
         }
         settingsCategory = title;
         history.replaceState({ ...history.state, airSettingsCategory: title }, '');

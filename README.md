@@ -506,7 +506,7 @@ keeps the full output and offers a force retry.
 
 ## Keep working with the Mac lid closed
 
-On a supported Mac, open **Settings → General → Mac power and unlock** and enable **Run with lid closed**. Complete first-time setup on that Mac: save the login password in its local keychain, grant the agent permissions and confirm read access. macOS may also request administrator approval. This setting includes automatic unlock when computer tools need the desktop.
+On a supported Mac, open **Settings → Computer and power** and enable **Run with lid closed**. Complete first-time setup on that Mac: save the login password in its local keychain, grant the agent permissions and confirm read access. macOS may also request administrator approval. This setting includes automatic unlock when computer tools need the desktop.
 
 Keep the Mac and MultiCC service running, connected to the network, and adequately powered and ventilated. Your phone opens the same task through an authenticated reachable address. Closing the browser does not stop the task; shutting down, losing host connectivity, or a battery-guard sleep stops remote availability.
 

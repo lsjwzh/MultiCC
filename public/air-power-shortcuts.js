@@ -21,8 +21,11 @@
     }
     async function refresh() {
       if (busy) return;
-      try { paint(await api('/api/settings/power')); }
-      catch (_) { lid.disabled = true; unlock.disabled = true; }
+      try {
+        const value = await api('/api/settings/power');
+        paint(value);
+        root.dispatchEvent(new CustomEvent('multicc-power-changed', { detail: value }));
+      } catch (_) { lid.disabled = true; unlock.disabled = true; }
     }
     async function toggle(action) {
       if (busy || !state) return;
@@ -57,7 +60,7 @@
     }
     lid.onclick = () => { void toggle('lid'); };
     unlock.onclick = () => { void toggle('unlock'); };
-    root.addEventListener('multicc-power-changed', event => paint(event.detail));
+    root.addEventListener('multicc-power-changed', event => { if (event.detail && event.detail !== state) paint(event.detail); });
     root.addEventListener('multicc-more-opened', () => { void refresh(); });
     return { refresh };
   } };

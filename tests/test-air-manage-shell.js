@@ -46,20 +46,23 @@ test('every former panel has one home in settings or sidebar resources', () => {
   const html = read('public/air.html');
   const admin = read('public/air-admin.js');
   const table = admin.slice(admin.indexOf('const settingGroups'), admin.indexOf('let settingsCategory'));
-  const groups = [...table.matchAll(/\['(airSettings\w+)', \[([^\]]+)\]\]/g)];
+  const groups = [...table.matchAll(/\['(airSettings\w+)', \[([^\]]*)\]\]/g)];
   assert.equal(groups.length, 5);
   const settings = groups.flatMap(group => [...group[2].matchAll(/'([a-z]+)'/g)].map(item => item[1]));
   const resources = [...html.slice(html.indexOf('id="sidebar-resources"'), html.indexOf('class="side-bottom"')).matchAll(/data-air-view="([a-z]+)"/g)].map(item => item[1]);
   const all = settings.concat(resources);
   assert.equal(new Set(all).size, all.length, 'no duplicated panel entry');
-  assert.deepEqual(all.sort(), ['aux', 'bridges', 'docs', 'global', 'goal', 'memory', 'plugins', 'provider', 'push', 'resources', 'secrets', 'skillsync', 'storage', 'taskgraph', 'tunnel', 'voice', 'workspaces']);
+  assert.deepEqual(all.sort(), ['aux', 'bridges', 'docs', 'gitauth', 'goal', 'memory', 'plugins', 'provider', 'push', 'resources', 'secrets', 'skillsync', 'storage', 'taskgraph', 'tunnel', 'voice', 'workspaces']);
+  assert.match(admin, /params\.get\('view'\) === 'global'/);
+  assert.match(admin, /params\.set\('category', 'airSettingsComputer'\)/);
 });
 
 test('native Air registry and compatibility panels preserve every former manage child', () => {
   const admin = read('public/air-admin.js');
-  for (const view of ['memory', 'voice', 'goal', 'provider', 'global', 'push', 'tunnel', 'bridges', 'resources', 'skillsync', 'storage']) {
+  for (const view of ['memory', 'voice', 'goal', 'provider', 'push', 'tunnel', 'bridges', 'resources', 'skillsync', 'storage']) {
     assert.match(admin, new RegExp(`${view}: \\[`), `${view} should remain reachable inside Air`);
   }
+  assert.doesNotMatch(admin, /global: \[/);
   assert.doesNotMatch(admin, /planner: \[/);
   assert.match(admin, /api\/docs-registry/);
   assert.match(admin, /MultiCCAirProvider/);
@@ -68,7 +71,7 @@ test('native Air registry and compatibility panels preserve every former manage 
   assert.doesNotMatch(admin, /embed=air/);
   assert.doesNotMatch(admin, /createElement\('iframe'\)|<iframe/);
   assert.doesNotMatch(admin, /manage\.html\?/);
-  assert.match(admin, /\['airSettingsData', \['secrets', 'storage'\]\]/);
+  assert.match(admin, /\['airSettingsData', \['secrets', 'gitauth', 'storage'\]\]/);
   assertLocalized(admin, 'public/air-admin.js', 'airSettingsModels', '模型与线路', "make\\('h3', t\\(title\\)\\)");
   // 兼容皮肤（manage-air-embed.css）随旧页一起退场，public/ 下不该再有它。
   assert.equal(fs.existsSync(path.join(root, 'public', 'manage-air-embed.css')), false);

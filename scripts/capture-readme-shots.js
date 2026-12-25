@@ -410,10 +410,10 @@ const SHOTS = {
   'air-power': {
     routes: () => ({ ...staticRoutes(), ...apiRoutes({ auxConfig: auxConfig(true) }) }),
     async capture(page) {
-      await openPage(page, `?dir=${DEMO_DIR.id}&view=global`);
-      await page.waitFor(`document.querySelector('#air-global-power-card:not([hidden])')`);
-      await page.waitFor(`!document.querySelector('#air-global-power-toggle').disabled`);
-      await page.evaluate(`document.querySelector('#air-global-power-card').scrollIntoView({block:'center'})`);
+      await openPage(page, `?dir=${DEMO_DIR.id}&view=settings&category=airSettingsComputer`);
+      await page.waitFor(`document.querySelector('#air-lid-sleep:not([hidden])')`);
+      await page.waitFor(`!document.querySelector('#air-lid-sleep').disabled`);
+      await page.evaluate(`document.querySelector('#settings-power-controls').scrollIntoView({block:'center'})`);
       await settle(page);
       return shoot(page, 'air-power.png');
     },

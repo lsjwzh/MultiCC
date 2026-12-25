@@ -184,7 +184,21 @@
 .air-setting-copy strong, .air-setting-copy small { display: block; }
 .air-setting-copy small { font-size: 12px; margin-top: 3px; overflow-wrap: anywhere; }
 #settings-input-controls, #settings-power-controls, #settings-host-controls { padding: 10px 20px; border-top: 1px solid var(--hairline); }
-#settings-input-controls button, #settings-power-controls button { width: 100%; }
+#settings-input-controls button, #settings-power-controls .sidebar-setting-row { width: 100%; }
+.air-global-local-setup { display: grid; gap: 5px; margin-bottom: 10px; padding: 11px 13px; border: 1px solid var(--hairline);
+  border-radius: 10px; background: #eef5ff; color: #274561; font-size: 12px; line-height: 1.5; }
+.air-global-local-setup code { font: 12px var(--mono, monospace); overflow-wrap: anywhere; user-select: all; }
+.air-global-unlock-panel { display: grid; gap: 8px; padding: 4px 0 10px 28px; }
+.air-global-block { display: grid; gap: 7px; }
+.air-global-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.air-global-foot button { width: auto; min-height: 30px; padding: 4px 11px; font-size: 12px; }
+#air-global-unlock-password { width: auto; min-width: 0; flex: 1 1 220px; }
+.air-global-status { min-width: 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.air-global-status.ok { color: #2f7d52; }
+.air-global-status.err { color: #b34b34; }
+.air-global-desc { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.55; }
+.air-global-agent-install { display: grid; gap: 8px; margin-top: 8px; padding: 11px 13px; border: 1px solid var(--hairline);
+  border-radius: 10px; background: #f7fafd; }
 #settings-host-controls .ops-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 #setup-card { display: block; max-width: 720px; margin: 0 auto 24px; padding: 12px 0 24px; background: transparent; border: 0; box-shadow: none; }
 .setup-intro { margin-bottom: 20px; }

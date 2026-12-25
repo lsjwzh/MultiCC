@@ -854,9 +854,30 @@ test('the module stays inert on a page without the ops region', async () => {
 test('Mac power settings expose password setup locally and show the local address remotely', async () => {
   const source = fs.readFileSync(path.join(ROOT, 'public/air-global.js'), 'utf8');
   for (const { canEdit, port } of [{ canEdit: true }, { canEdit: false, port: 4312 }, { canEdit: false }]) {
-    const host = new FakeNode('main');
+    const host = new FakeNode('section');
+    host.id = 'settings-power-controls';
+    const lidBtn = new FakeNode('button');
+    lidBtn.id = 'air-lid-sleep';
+    const unlockBtn = new FakeNode('button');
+    unlockBtn.id = 'air-auto-unlock';
+    const remoteBtn = new FakeNode('button');
+    remoteBtn.id = 'air-remote-control-settings';
+    host.prepend = node => {
+      node.parentElement = host;
+      host.children.unshift(node);
+    };
+    const wireAfter = anchor => {
+      anchor.after = node => {
+        node.parentElement = host;
+        const idx = host.children.indexOf(anchor);
+        host.children.splice(idx + 1, 0, node);
+      };
+    };
+    host.append(lidBtn, unlockBtn, remoteBtn);
+    wireAfter(unlockBtn);
+    wireAfter(remoteBtn);
     const document = {
-      getElementById: id => host.descendants().find(node => node.id === id) || null,
+      getElementById: id => (host.id === id ? host : host.descendants().find(node => node.id === id) || null),
       createElement(tag) {
         const node = new FakeNode(tag);
         node.setAttribute = () => {};
@@ -869,34 +890,42 @@ test('Mac power settings expose password setup locally and show the local addres
     const { MultiCCAirGlobal: global } = window;
     const requests = [];
     let set = false;
-    await global.render(host, { async api(route, body, method) {
-      requests.push({ route, body, method });
-      if (route === '/api/system/agent-install') return { ok: false };
-      if (route === '/api/server-info') {
-        if (!port) throw new Error('listener details unavailable');
-        return { port };
-      }
-      if (route === '/api/settings/power/unlock-password' && method === 'POST') {
-        set = true;
-        return { ok: true, set, authorization: { state: 'authorized' } };
-      }
-      assert.equal(route, '/api/settings/power');
-      return { available: true, enabled: false, unlockPassword: { available: true, enabled: false, set, canEdit } };
-    } });
+    global.attach({
+      host,
+      async api(route, body, method) {
+        requests.push({ route, body, method });
+        if (route === '/api/system/agent-install') return { ok: false };
+        if (route === '/api/server-info') {
+          if (!port) throw new Error('listener details unavailable');
+          return { port };
+        }
+        if (route === '/api/settings/power/unlock-password' && method === 'POST') {
+          set = true;
+          return { ok: true, set, authorization: { state: 'authorized' } };
+        }
+        assert.equal(route, '/api/settings/power');
+        return { available: true, enabled: false, unlockPassword: { available: true, enabled: false, set, canEdit } };
+      },
+    });
+    await global.refresh();
     const get = id => document.getElementById(`air-global-${id}`);
     const button = get('unlock-change');
     const form = get('unlock-block');
     const input = get('unlock-password');
     const localSetup = get('local-setup');
+    const unlockPanel = get('unlock-panel');
+    assert.equal(unlockPanel.hidden, false);
     assert.equal(form.hidden, true);
     assert.equal(button.hidden, !canEdit);
     assert.equal(localSetup.hidden, canEdit);
     if (!canEdit) {
-      const children = get('power-card').descendants();
-      assert.ok(children.indexOf(localSetup) < children.indexOf(get('power-toggle')));
-      assert.equal(get('local-address').textContent, port ? `http://127.0.0.1:${port}/air?view=global` : t('airGlobalUnlockLocalDefault'));
-      get('power-toggle').checked = true;
-      get('power-toggle').onchange();
+      const children = host.descendants();
+      assert.ok(children.indexOf(localSetup) < children.indexOf(lidBtn));
+      assert.equal(
+        get('local-address').textContent,
+        port ? `http://127.0.0.1:${port}/air?view=settings&category=airSettingsComputer` : t('airGlobalUnlockLocalDefault'),
+      );
+      global.prepareSetup('lid');
       assert.equal(form.hidden, true);
       assert.equal(document.activeElement, localSetup);
       assert.equal(requests.length, 3);
@@ -904,9 +933,8 @@ test('Mac power settings expose password setup locally and show the local addres
     }
 
     assert.equal(button.textContent, t('airGlobalUnlockSet'));
-    // Older Safari does not provide Element.checkVisibility().
-    get('power-card').getClientRects = () => [{}];
     global.prepareSetup('lid');
+    assert.equal(form.hidden, false);
     assert.equal(document.activeElement, input);
     get('unlock-cancel').onclick();
     button.onclick();

@@ -1,7 +1,8 @@
 'use strict';
 
-// Native global settings. Password setup is shared by both macOS switches;
-// only server-confirmed state is displayed, and credentials are kept on disable.
+// Inline macOS unlock-password setup and shared Agent install status inside
+// Settings -> Computer and power (#settings-power-controls). Only server-confirmed
+// state is displayed, and saved credentials survive disabling either switch.
 (function initAirGlobal(root) {
   if (!root || !root.document) return;
   const document = root.document;
@@ -13,70 +14,18 @@
     return value;
   };
 
-  // render(host, context) 每进一次面板就重建 DOM，回调里要用的 context 只能存在模块上
-  // （同 air-secrets.js）：它由 air.js 每次渲染递进来。
   let context = null;
-  let setupFromShortcut = null;
+  let hostNode = null;
+  let powerState = null;
+  let powerBusy = false;
+  let pendingPowerAction = null;
+  let pendingSetup = null;
+  let mounted = false;
+
   const permissions = () => root.MultiCCAirAgentPermissions;
-  const checkAgentPermissions = autoOpen => permissions().show(context.api, autoOpen);
-  let styleNode = null;
+  const checkAgentPermissions = autoOpen => permissions()?.show(context.api, autoOpen);
 
-  // 样式跟模块走：这页是后加的，不去动 air.css（那份是外壳和各面板共用的）。
-  // 颜色只用 Air v2 的词表（--hairline / --muted / --faint / --shadow-1）。
-  function injectStyle(host) {
-    if (!styleNode) {
-      styleNode = document.createElement('style');
-      styleNode.textContent = `
-        .air-global-hint { padding: 13px 15px; text-align: left; line-height: 1.6; }
-        .air-global-card { display: grid; gap: 11px; }
-        .air-global-local-setup { display: grid; gap: 5px; padding: 11px 13px; border: 1px solid var(--hairline);
-          border-radius: 8px; background: #eef5ff; color: #274561; font-size: 12px; line-height: 1.5; }
-        .air-global-local-setup code { font: 12px var(--mono, monospace); overflow-wrap: anywhere; user-select: all; }
-        /* 风险告知是这一页唯一一段长正文，也是唯一必须被读完的一段：
-           字号压到跟注释同级、行距放到 1.65，但颜色不能淡到看不见。 */
-        .air-global-risk { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.65; white-space: pre-line; }
-        .air-global-risk code { padding: 1px 4px; border: 1px solid var(--hairline); border-radius: 5px;
-          background: #f7fafd; font-family: var(--mono, monospace); font-size: 10px; }
-        .air-global-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-        .air-global-toggle { display: inline-flex; align-items: center; gap: 8px; color: #2f536f;
-          font-size: 12px; font-weight: 650; cursor: pointer; }
-        .air-global-toggle input { width: auto; margin: 0; }
-        .air-global-toggle:has(input:disabled) { color: var(--faint); cursor: default; }
-        .air-global-desc { margin: 0; color: var(--faint); font-size: 10.5px; line-height: 1.6; }
-        .air-global-foot { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-        .air-global-foot button { min-height: 32px; padding: 5px 11px; font-size: 11px; }
-        .air-global-status { min-width: 0; color: var(--faint); font-size: 10.5px; overflow-wrap: anywhere; }
-        .air-global-status.ok { color: #2f7d52; }
-        .air-global-status.err { color: #b34b34; }
-        /* 两条设置之间只隔一条细线：允许自动解锁是同一张卡里的第二件事，那张卡的抬头
-           （MACOS）同时罩着两条，所以它不该再画一张自己的卡。 */
-        .air-global-sep { padding-top: 4px; border-top: 1px solid var(--hairline); }
-        .air-global-block { display: grid; gap: 7px; }
-        #air-global-unlock-password { width: auto; min-width: 0; flex: 1 1 240px; }
-      `;
-    }
-    host.append(styleNode); // replaceChildren 会把它一起清掉，每次重绘都挂回去
-  }
-
-  // 抬头那一行的右侧格子永远留着：两块卡各自的「实时状态」都写在这里（OAuth 写
-  // 已开启/已关闭，关盖运行写平台标），值由 load 填。
-  function card(eyebrow, titleText, noteText) {
-    const head = make('div', null, 'admin-panel-head');
-    const title = make('div');
-    title.append(make('span', eyebrow, 'eyebrow'), make('h3', titleText));
-    const note = make('span', noteText == null ? '' : noteText, 'admin-panel-note');
-    head.append(title, note);
-    return { head, note };
-  }
-
-  // ── 电源：只有两条对外设置（关盖运行、允许自动解锁） ──────────────────────
-  function powerCard() {
-    const panel = make('section', null, 'admin-panel air-global-card');
-    panel.id = 'air-global-power-card';
-    // 先藏起来：非 macOS 上这张卡根本不该出现，而 available 只有服务端说得清。
-    panel.hidden = true;
-    const { head, note } = card('MACOS', t('airGlobalPowerTitle'), t('airGlobalPowerPlatform'));
-    note.id = 'air-global-power-platform';
+  function buildControls() {
     const localSetup = make('aside', null, 'air-global-local-setup');
     localSetup.id = 'air-global-local-setup';
     localSetup.hidden = true;
@@ -85,56 +34,9 @@
     localAddress.id = 'air-global-local-address';
     localSetup.append(make('strong', t('airGlobalUnlockLocalTitle')), localAddress);
 
-    const toggle = make('input');
-    toggle.type = 'checkbox';
-    toggle.id = 'air-global-power-toggle';
-    toggle.disabled = true;
-    toggle.onchange = () => { void togglePower(); };
-    const label = make('label', null, 'air-global-toggle');
-    label.append(toggle, make('span', t('airGlobalPowerToggle')));
-
-    const refresh = make('button', t('airGlobalPowerRefresh'));
-    refresh.type = 'button';
-    refresh.id = 'air-global-power-refresh';
-    refresh.onclick = () => { void loadPower(); };
-    const status = make('span', '', 'air-global-status');
-    status.id = 'air-global-power-status';
-    const foot = make('div', null, 'air-global-foot');
-    foot.append(refresh, status);
-    const permissionButton = make('button', t('airGlobalPermissionsButton'));
-    permissionButton.type = 'button';
-    permissionButton.id = 'air-global-permissions-button';
-    permissionButton.onclick = () => { void checkAgentPermissions(false); };
-    const permissionRestartDirect = make('button', t('airGlobalPermissionsRestart'));
-    permissionRestartDirect.type = 'button';
-    permissionRestartDirect.id = 'air-global-permission-restart-direct';
-    permissionRestartDirect.onclick = () => { void permissions().restartFromCard(context.api, permissionRestartDirect); };
-    const permissionTools = make('div', null, 'air-global-foot');
-    permissionTools.append(permissionButton, permissionRestartDirect);
-    // 一台 Mac 只有一个 Agent，几份 MultiCC（桌面版 / 独立包 / 源码）共用它：
-    // 谁装的、有没有被别的 MultiCC 换掉、哪份还在用旧规则，都在这里说清楚。
-    const agentInstall = make('div');
-    agentInstall.id = 'air-global-agent-install';
-    agentInstall.hidden = true;
-    const agentInstallText = make('div');
-    agentInstallText.id = 'air-global-agent-install-text';
-    const agentReplace = make('button', t('airGlobalAgentReplace'));
-    agentReplace.type = 'button';
-    agentReplace.id = 'air-global-agent-replace';
-    agentReplace.hidden = true;
-    agentReplace.onclick = () => { void replaceAgent(); };
-    const agentInstallFoot = make('div', null, 'air-global-foot');
-    agentInstallFoot.append(agentReplace);
-    agentInstall.append(agentInstallText, agentInstallFoot);
-
-    // Password setup is shared by both switches; saved credentials survive disabling.
-    const unlockToggle = make('input');
-    unlockToggle.type = 'checkbox';
-    unlockToggle.id = 'air-global-unlock-toggle';
-    unlockToggle.disabled = true;
-    unlockToggle.onchange = () => { void toggleUnlock(); };
-    const unlockLabel = make('label', null, 'air-global-toggle');
-    unlockLabel.append(unlockToggle, make('span', t('airGlobalUnlockToggle')));
+    const unlockPanel = make('div', null, 'air-global-unlock-panel');
+    unlockPanel.id = 'air-global-unlock-panel';
+    unlockPanel.hidden = true;
 
     const unlockBlock = make('div', null, 'air-global-block');
     unlockBlock.id = 'air-global-unlock-block';
@@ -150,23 +52,22 @@
     saveBtn.type = 'button';
     saveBtn.id = 'air-global-unlock-save';
     saveBtn.onclick = () => { void saveUnlockPassword(); };
-    // 授权那一次没点上（人没看见框，或者点晚了）时的重试：条目已经在钥匙串里，所以
-    // **不用重输密码** —— 再问一次就是把那个系统框再弹一次。
-    const authorizeBtn = make('button', t('airGlobalUnlockAuthorize'));
-    authorizeBtn.type = 'button';
-    authorizeBtn.id = 'air-global-unlock-authorize';
-    authorizeBtn.onclick = () => { void authorizeUnlockPassword(); };
-    const unlockStatus = make('span', '', 'air-global-status');
-    unlockStatus.id = 'air-global-unlock-status';
-    unlockStatus.setAttribute('role', 'status');
-    const unlockRow = make('div', null, 'air-global-foot');
     const cancel = make('button', t('airGlobalUnlockCancel'));
     cancel.type = 'button';
     cancel.id = 'air-global-unlock-cancel';
     cancel.onclick = cancelPassword;
+    const unlockRow = make('div', null, 'air-global-foot');
     unlockRow.append(pwInput, saveBtn, cancel);
     unlockBlock.append(unlockRow);
+
+    const unlockStatus = make('span', '', 'air-global-status');
+    unlockStatus.id = 'air-global-unlock-status';
+    unlockStatus.setAttribute('role', 'status');
+    const authorizeBtn = make('button', t('airGlobalUnlockAuthorize'));
+    authorizeBtn.type = 'button';
+    authorizeBtn.id = 'air-global-unlock-authorize';
     authorizeBtn.hidden = true;
+    authorizeBtn.onclick = () => { void authorizeUnlockPassword(); };
     const change = make('button');
     change.type = 'button';
     change.id = 'air-global-unlock-change';
@@ -176,34 +77,72 @@
     const forget = make('button', t('airGlobalUnlockForget'));
     forget.type = 'button';
     forget.id = 'air-global-unlock-forget';
+    forget.hidden = true;
     forget.onclick = () => { void forgetPassword(); };
     const unlockFoot = make('div', null, 'air-global-foot');
     unlockFoot.append(unlockStatus, authorizeBtn, change, forget);
+    unlockPanel.append(unlockBlock, unlockFoot);
 
-    panel.append(
-      head,
-      localSetup,
-      label,
-      make('p', t('airGlobalPowerDesc'), 'air-global-desc'),
-      foot,
-      permissionTools,
-      agentInstall,
-      make('div', null, 'air-global-sep'),
-      unlockLabel,
-      make('p', t('airGlobalUnlockDesc'), 'air-global-desc'),
-      unlockBlock,
-      unlockFoot,
-    );
-    return panel;
+    // Multiple MultiCC copies on the same Mac share one Agent: surface ownership,
+    // replacement, or legacy-installer warnings here only when applicable.
+    const agentInstall = make('div', null, 'air-global-agent-install');
+    agentInstall.id = 'air-global-agent-install';
+    agentInstall.hidden = true;
+    const agentInstallText = make('div');
+    agentInstallText.id = 'air-global-agent-install-text';
+    const agentReplace = make('button', t('airGlobalAgentReplace'));
+    agentReplace.type = 'button';
+    agentReplace.id = 'air-global-agent-replace';
+    agentReplace.hidden = true;
+    agentReplace.onclick = () => { void replaceAgent(); };
+    const agentInstallFoot = make('div', null, 'air-global-foot');
+    agentInstallFoot.append(agentReplace);
+    agentInstall.append(agentInstallText, agentInstallFoot);
+
+    return { localSetup, unlockPanel, agentInstall };
   }
 
-  let powerState = null;
-  let powerBusy = false;
-  let pendingPowerAction = null;
+  function ensureMounted(targetHost) {
+    const host = targetHost || hostNode || el('settings-power-controls');
+    if (!host) return false;
+    hostNode = host;
+    const existingLocal = el('air-global-local-setup');
+    const existingUnlock = el('air-global-unlock-panel');
+    const existingAgent = el('air-global-agent-install');
+    const nodes = (existingLocal && existingUnlock && existingAgent)
+      ? { localSetup: existingLocal, unlockPanel: existingUnlock, agentInstall: existingAgent }
+      : buildControls();
+
+    if (typeof host.prepend === 'function' && nodes.localSetup.parentElement !== host) {
+      host.prepend(nodes.localSetup);
+    } else if (!nodes.localSetup.parentElement) {
+      host.append(nodes.localSetup);
+    }
+
+    const unlockButton = el('air-auto-unlock');
+    const unlockAnchor = unlockButton?.parentElement?.classList?.contains?.('power-setting-wrap')
+      ? unlockButton.parentElement
+      : unlockButton;
+    if (unlockAnchor && typeof unlockAnchor.after === 'function') {
+      if (unlockAnchor.nextElementSibling !== nodes.unlockPanel) unlockAnchor.after(nodes.unlockPanel);
+    } else if (!nodes.unlockPanel.parentElement) {
+      host.append(nodes.unlockPanel);
+    }
+
+    const remoteButton = el('air-remote-control-settings');
+    if (remoteButton && typeof remoteButton.after === 'function') {
+      if (remoteButton.nextElementSibling !== nodes.agentInstall) remoteButton.after(nodes.agentInstall);
+    } else if (!nodes.agentInstall.parentElement) {
+      host.append(nodes.agentInstall);
+    }
+
+    mounted = true;
+    return true;
+  }
 
   function setPowerBusy(busy) {
     powerBusy = busy;
-    for (const id of ['power-toggle', 'unlock-toggle', 'power-refresh', 'unlock-save', 'unlock-authorize', 'unlock-change', 'unlock-forget', 'unlock-cancel']) {
+    for (const id of ['unlock-save', 'unlock-authorize', 'unlock-change', 'unlock-forget', 'unlock-cancel']) {
       const node = el('air-global-' + id);
       if (node) node.disabled = busy;
     }
@@ -212,29 +151,20 @@
 
   function paintPower(data, broadcast = true) {
     powerState = data;
-    if (broadcast) root.dispatchEvent(new CustomEvent("multicc-power-changed", { detail: data }));
-    const panel = el('air-global-power-card');
-    panel.hidden = data.available === false;
-    const toggle = el('air-global-power-toggle');
-    toggle.checked = !!data.enabled;
-    toggle.disabled = powerBusy || !!data.error;
-    const status = el('air-global-power-status');
-    status.textContent = data.error ? t('airGlobalPowerReadFailed', { message: data.error }) : t(data.enabled ? 'airGlobalPowerOn' : 'airGlobalPowerOff');
-    if (!data.error && !data.enabled && data.systemSleepDisabled) status.textContent = t('airGlobalPowerExternal');
-    status.className = 'air-global-status' + (data.error ? ' err' : data.enabled ? ' ok' : '');
-    paintUnlock(data.unlockPassword);
+    if (broadcast) root.dispatchEvent(new CustomEvent('multicc-power-changed', { detail: data }));
+    if (!ensureMounted()) return;
+    paintUnlock(data?.unlockPassword);
+    if (pendingSetup) {
+      const action = pendingSetup;
+      pendingSetup = null;
+      beginPowerSetup(action);
+    }
   }
 
   async function loadPower() {
-    if (powerBusy) return;
+    if (powerBusy || !context) return;
     try { paintPower(await context.api('/api/settings/power')); }
-    catch (error) {
-      const panel = el('air-global-power-card');
-      panel.hidden = false;
-      el('air-global-power-toggle').disabled = true;
-      el('air-global-unlock-toggle').disabled = true;
-      el('air-global-power-status').textContent = t('airGlobalPowerReadFailed', { message: error.message });
-    }
+    catch (_) { /* switch controls report power read errors */ }
   }
 
   function agentOwnerText(owner) {
@@ -245,6 +175,7 @@
   }
 
   async function loadAgentInstall() {
+    if (!context || !ensureMounted()) return;
     const box = el('air-global-agent-install');
     if (!box) return;
     let data;
@@ -270,7 +201,7 @@
 
   async function replaceAgent() {
     const button = el('air-global-agent-replace');
-    if (!button || button.disabled) return;
+    if (!button || button.disabled || !context) return;
     button.disabled = true;
     try {
       const data = await context.api('/api/system/agent-install/replace', {}, 'POST');
@@ -287,46 +218,52 @@
     'no-password': 'airGlobalUnlockNotStored',
     unavailable: 'airGlobalUnlockProbeUnknown',
   };
-  // Agent 自身坏了（没执行权限 / 没装 / 版本老）时，点多少次「检查授权」都不会好，
-  // 指引必须换成「重启 MultiCC 会自动修」——否则用户会在这个按钮上一直打转。
   const RESTART_FIXES = {
     'agent-not-executable': 'airGlobalUnlockAgentBroken',
     'agent-not-installed': 'airGlobalUnlockAgentMissing',
     'agent-update-required': 'airGlobalUnlockAgentOutdated',
   };
+
   function paintAuthorization(authorization) {
     const state = authorization?.state || 'unavailable';
     const restartFixesIt = !!RESTART_FIXES[authorization?.detail];
     const status = el('air-global-unlock-status');
+    if (!status) return;
     status.textContent = authorization?.message || t(RESTART_FIXES[authorization?.detail]
       || AUTHORIZATION_TEXT[state] || AUTHORIZATION_TEXT.unavailable);
     status.className = 'air-global-status' + (state === 'authorized' ? ' ok' : ' err');
-    el('air-global-unlock-authorize').hidden = state === 'authorized' || restartFixesIt
-      || powerState?.unlockPassword?.canEdit === false;
+    const authBtn = el('air-global-unlock-authorize');
+    if (authBtn) {
+      authBtn.hidden = state === 'authorized' || restartFixesIt
+        || powerState?.unlockPassword?.canEdit === false;
+    }
   }
 
   function paintLocalSetup(visible) {
-    el('air-global-local-setup').hidden = !visible;
+    const box = el('air-global-local-setup');
     const address = el('air-global-local-address');
+    if (!box || !address) return;
+    box.hidden = !visible;
     if (!visible || address.textContent) return;
     address.textContent = t('airGlobalUnlockLocalDefault');
     void context.api('/api/server-info').then(info => {
       const port = info?.port;
       if (Number.isInteger(port) && port > 0 && port <= 65535) {
-        address.textContent = `http://127.0.0.1:${port}/air?view=global`;
+        address.textContent = `http://127.0.0.1:${port}/air?view=settings&category=airSettingsComputer`;
       }
     }).catch(() => {});
   }
 
   function paintUnlock(value) {
-    const toggle = el('air-global-unlock-toggle');
+    const panel = el('air-global-unlock-panel');
+    if (!panel) return;
+    const available = !!(powerState?.available && value?.available && !value.error);
+    const showPanel = !!(powerState?.available && (value?.available || value?.error));
+    panel.hidden = !showPanel;
     const required = !!powerState?.enabled;
-    const available = value?.available && !value.error;
     const local = value?.canEdit === true;
     const block = el('air-global-unlock-block');
-    toggle.checked = !!value?.enabled;
-    toggle.disabled = powerBusy || !available || required;
-    paintLocalSetup(value?.available === true && value.canEdit === false);
+    paintLocalSetup(!!powerState?.available && value?.available === true && value.canEdit === false);
     const status = el('air-global-unlock-status');
     if (!pendingPowerAction || !local) {
       let message = 'airGlobalUnlockOff';
@@ -347,7 +284,7 @@
 
   function requestPassword(action) {
     if (powerState?.unlockPassword?.canEdit !== true) {
-      el('air-global-local-setup').focus();
+      el('air-global-local-setup')?.focus();
       return;
     }
     pendingPowerAction = action;
@@ -363,44 +300,41 @@
     pendingPowerAction = null;
     el('air-global-unlock-password').value = '';
     el('air-global-unlock-authorize').hidden = true;
-    paintPower(powerState);
+    paintPower(powerState, false);
   }
 
   async function applyPower(action, enabled) {
-    if (powerBusy) return;
+    if (powerBusy || !context) return;
     if (enabled && !powerState?.unlockPassword?.set) {
-      paintPower(powerState); // Neither switch is on until setup finishes.
       requestPassword(action);
       return;
     }
     setPowerBusy(true);
-    el('air-global-power-status').textContent = t('airGlobalPowerWaiting');
+    el('air-global-unlock-status').textContent = t('airGlobalPowerWaiting');
     let failure = null;
     try {
       const path = action === 'lid' ? '/api/settings/power' : '/api/settings/power/auto-unlock';
-      paintPower(await context.api(path, { enabled }));
+      const result = await context.api(path, { enabled });
+      paintPower(result);
       pendingPowerAction = null;
+      context.notice?.(t(action === 'lid'
+        ? (result.enabled ? 'airLidSleepOn' : result.systemSleepDisabled ? 'airGlobalPowerExternal' : 'airLidSleepOff')
+        : (result.unlockPassword?.enabled ? 'airGlobalUnlockSaved' : 'airGlobalUnlockOff')));
     } catch (error) {
-      // A timeout may follow a successful change: re-read instead of guessing.
       try { paintPower(await context.api('/api/settings/power')); } catch (_) { /* keep last known state */ }
       failure = error;
       pendingPowerAction = enabled && error.code === 'unlock_authorization_required' ? action : null;
     } finally { setPowerBusy(false); }
     if (failure) {
-      el('air-global-power-status').textContent = t('airGlobalPowerFailed', { message: failure.message });
-      el('air-global-power-status').className = 'air-global-status err';
+      const msg = t('airGlobalPowerFailed', { message: failure.message });
+      el('air-global-unlock-status').textContent = msg;
+      el('air-global-unlock-status').className = 'air-global-status err';
+      context.notice?.(msg);
       el('air-global-unlock-authorize').hidden = !pendingPowerAction || powerState?.unlockPassword?.canEdit === false;
       if (failure.code === 'unlock_permissions_required') await checkAgentPermissions(true);
     } else if (action === 'lid' && enabled && powerState?.enabled) {
       await checkAgentPermissions(true);
     }
-  }
-
-  async function togglePower() {
-    await applyPower('lid', el('air-global-power-toggle').checked);
-  }
-  async function toggleUnlock() {
-    await applyPower('unlock', el('air-global-unlock-toggle').checked);
   }
 
   async function finishPasswordSetup(data) {
@@ -417,7 +351,7 @@
   }
 
   async function saveUnlockPassword() {
-    if (powerBusy) return;
+    if (powerBusy || !context) return;
     const input = el('air-global-unlock-password');
     if (!input.value) { input.focus(); return; }
     const password = input.value;
@@ -427,7 +361,7 @@
     let data;
     try {
       data = await context.api('/api/settings/power/unlock-password', { password }, 'POST');
-      powerState.unlockPassword.set = !!data.set;
+      if (powerState?.unlockPassword) powerState.unlockPassword.set = !!data.set;
     } catch (error) {
       el('air-global-unlock-status').textContent = t('airGlobalUnlockFailed', { message: error.message });
       el('air-global-unlock-status').className = 'air-global-status err';
@@ -436,7 +370,7 @@
   }
 
   async function authorizeUnlockPassword() {
-    if (powerBusy) return;
+    if (powerBusy || !context) return;
     setPowerBusy(true);
     let data;
     try { data = await context.api('/api/settings/power/unlock-password/authorize', {}); }
@@ -446,7 +380,7 @@
   }
 
   async function forgetPassword() {
-    if (powerBusy) return;
+    if (powerBusy || !context) return;
     setPowerBusy(true);
     let error;
     try { await context.api('/api/settings/power/unlock-password', undefined, 'DELETE'); }
@@ -456,13 +390,10 @@
     if (error) el('air-global-unlock-status').textContent = t('airGlobalUnlockFailed', { message: error.message });
   }
 
-  function load() {
-    return Promise.all([loadPower(), loadAgentInstall()]);
-  }
-
   function beginPowerSetup(action) {
-    if (!action || !powerState) return;
+    if (!action) return;
     if (action === 'permissions') { void checkAgentPermissions(true); return; }
+    if (!powerState) { pendingSetup = action; void loadPower(); return; }
     if (!powerState.unlockPassword?.set) requestPassword(action);
     else {
       pendingPowerAction = action;
@@ -470,27 +401,37 @@
     }
   }
 
-  function render(host, ctx) {
+  function refresh() {
+    if (!context || !ensureMounted()) return Promise.resolve();
+    return Promise.all([loadPower(), loadAgentInstall()]);
+  }
+
+  function attach(ctx) {
     context = ctx;
     pendingPowerAction = null;
+    pendingSetup = null;
     powerState = null;
     powerBusy = false;
-    // 安装包（APK / iOS OTA）不在这页重复第二遍 —— 见文件头。这里只留一句指路。
-    const install = make('section', null, 'admin-panel');
-    install.append(make('p', t('airGlobalInstallHint'), 'admin-empty air-global-hint'));
-    host.replaceChildren(install, powerCard());
-    injectStyle(host);
-    const action = setupFromShortcut;
-    setupFromShortcut = null;
-    return load().then(() => beginPowerSetup(action));
+    hostNode = ctx?.host || el('settings-power-controls');
+    ensureMounted(hostNode);
+    return { refresh };
   }
 
   root.addEventListener('multicc-power-changed', event => {
-    if (el('air-global-power-card') && !powerBusy && event.detail !== powerState) paintPower(event.detail, false);
+    if (mounted && !powerBusy && event.detail && event.detail !== powerState) {
+      paintPower(event.detail, false);
+    }
+  });
+  root.addEventListener('multicc-more-opened', () => {
+    if (!context) return;
+    ensureMounted();
+    void loadAgentInstall();
+    if (!powerState) void loadPower();
   });
 
-  root.MultiCCAirGlobal = Object.freeze({ render, refresh: () => load(), prepareSetup: action => {
-    if (el('air-global-power-card')?.getClientRects().length && powerState) beginPowerSetup(action);
-    else setupFromShortcut = action;
-  } });
+  root.MultiCCAirGlobal = Object.freeze({
+    attach,
+    refresh,
+    prepareSetup: action => beginPowerSetup(action),
+  });
 })(typeof window !== 'undefined' ? window : null);

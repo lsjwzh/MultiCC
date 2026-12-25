@@ -1464,7 +1464,6 @@
       goal: [t('airCrumbSettings'), t('airAdminGoal'), t('airAdminGoalHint')],
       provider: [t('airCrumbSettings'), t('airAdminProvider'), t('airAdminProviderHint')],
       aux: [t('airCrumbSettings'), t('airAdminAux'), t('airAdminAuxHint')],
-      global: [t('airCrumbSettings'), t('airAdminGlobal'), t('airAdminGlobalHint')],
       push: [t('airCrumbSettings'), t('airAdminPush'), t('airAdminPushHint')],
       tunnel: [t('airCrumbSettings'), t('airTunnel'), t('airAdminTunnelHint')],
       bridges: [t('airCrumbSettings'), t('airBridges'), t('airAdminBridgesHint')],
@@ -2684,8 +2683,12 @@
   $('schedules').onclick = () => setMode('schedules');
   document.querySelectorAll('[data-air-view]').forEach(button => { button.onclick = () => setMode(button.dataset.airView); });
 
+  window.MultiCCAirGlobal?.attach?.({ api, notice });
   const powerShortcuts = window.MultiCCAirPowerShortcuts.attach({
-    api, notice, openSetup: action => { window.MultiCCAirGlobal.prepareSetup(action); setMode('global'); },
+    api, notice, openSetup: action => {
+      if (action === 'permissions') { window.MultiCCAirAgentPermissions?.show(api, true); return; }
+      window.MultiCCAirGlobal?.prepareSetup?.(action);
+    },
   });
   $('directory-search').oninput = renderDirectories;
   // Refreshing means reloading what the page is showing. The conversation lives
