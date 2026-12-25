@@ -70,7 +70,8 @@
       return ['device', 'native'].includes(value) ? value : '';
     } catch (_) { return ''; }
   })();
-  let advancedOpen = !!requestedConnection;
+  let pendingConnection = requestedConnection;
+  let moreMenuCloserBound = false;
   const latency = new Map();
   const resetCardResults = new Map();
   const el = id => document.getElementById(id);
@@ -247,6 +248,35 @@
   const cachedPresets = readPresetCache();
   if (cachedPresets) applyRemoteCatalog(cachedPresets.catalog, cachedPresets.fetchedAt);
 
+  function setDialogView(view, highlightImport = false) {
+    const hub = el('air-provider-create-choice');
+    const apiFields = el('air-provider-api-fields');
+    const nativeFields = el('air-provider-native-fields');
+    const backBar = el('air-provider-hub-back');
+    const intro = el('air-provider-dialog-intro');
+    const isEditing = !!el('air-provider-form')?.elements?.providerId?.value;
+    if (hub) hub.hidden = view !== 'hub';
+    if (apiFields) apiFields.hidden = view !== 'api';
+    if (nativeFields) nativeFields.hidden = view !== 'native';
+    if (backBar) backBar.hidden = view === 'hub' || isEditing;
+    if (intro) intro.hidden = isEditing || view === 'native';
+    const importCard = el('air-provider-hub-import');
+    if (importCard) importCard.classList.toggle('is-highlighted', view === 'hub' && !!highlightImport);
+    if (view === 'native' && nativeFields) {
+      root.MultiCCAirProviderAdvanced?.renderNative(nativeFields, context);
+    }
+  }
+
+  function syncHubAvailability() {
+    const agyBtn = document.querySelector('[data-provider-account="agy"]');
+    if (agyBtn) agyBtn.hidden = !agyState;
+    const importBtn = el('air-provider-import');
+    if (importBtn && data) {
+      importBtn.disabled = !data.ccSwitchStatus.available;
+      importBtn.title = data.ccSwitchStatus.available ? t('airProviderImportTitle') : (data.ccSwitchStatus.message || t('airProviderImportUnavailable'));
+    }
+  }
+
   function ensureDialog() {
     if (el('air-provider-dialog')) return el('air-provider-dialog');
     const dialog = make('dialog', null, 'provider-dialog service-dialog');
@@ -254,11 +284,72 @@
     dialog.innerHTML = `
       <form id="air-provider-form">
         <div class="section-heading"><div><span class="eyebrow">${t('airAdminPanelProvider')}</span><h2 id="air-provider-form-title">${t('airProviderFormTitleNew')}</h2></div><button type="button" id="air-provider-close" aria-label="${t('airProviderClose')}">×</button></div>
-        <p>${t('airProviderFormIntro')}</p>
-        <div id="air-provider-create-choice" class="air-provider-create-choice">
-          <section><strong>${t('airProviderAddByKey')}</strong><span>${t('airProviderAddByKeyDesc')}</span><div><button type="button" data-provider-key="claude">Claude · Anthropic</button><button type="button" data-provider-key="codex">Codex · OpenAI</button></div></section>
-          <section><strong>${t('airProviderAddAccount')}</strong><span>${t('airProviderAddAccountDesc')}</span><div><button type="button" data-provider-account="claude">Claude</button><button type="button" data-provider-account="codex">Codex</button></div></section>
-          <section><strong>${t('airProviderVirtual')}</strong><span>${t('airProviderVirtualDesc')}</span><div><button type="button" data-provider-virtual>${t('airProviderVirtualCreate')}</button></div></section>
+        <p id="air-provider-dialog-intro" class="air-provider-dialog-intro">${t('airProviderFormIntro')}</p>
+        <div id="air-provider-hub-back" class="air-hub-back-bar" hidden><button type="button" class="air-hub-back-btn" id="air-provider-hub-back-btn">${t('airProviderHubBack')}</button></div>
+        <div id="air-provider-create-choice" class="air-provider-hub">
+          <div class="air-hub-tier">
+            <span class="air-hub-tier-label">${t('airProviderHubPrimaryGroup')}</span>
+            <div class="air-hub-grid">
+              <section class="air-hub-card">
+                <div class="air-hub-card-head">
+                  <span class="air-hub-icon account" aria-hidden="true">◎</span>
+                  <div class="air-hub-card-copy"><strong>${t('airProviderAddAccount')}</strong><span>${t('airProviderAddAccountDesc')}</span></div>
+                </div>
+                <div class="air-hub-actions">
+                  <button type="button" data-provider-account="claude">Claude</button>
+                  <button type="button" data-provider-account="codex">Codex</button>
+                  <button type="button" data-provider-account="agy" hidden>${t('airProviderProtocolAgy')}</button>
+                </div>
+              </section>
+              <section class="air-hub-card">
+                <div class="air-hub-card-head">
+                  <span class="air-hub-icon" aria-hidden="true">⌘</span>
+                  <div class="air-hub-card-copy"><strong>${t('airProviderAddByKey')}</strong><span>${t('airProviderAddByKeyDesc')}</span></div>
+                </div>
+                <div class="air-hub-actions">
+                  <button type="button" data-provider-key="claude">Claude · Anthropic</button>
+                  <button type="button" data-provider-key="codex">Codex · OpenAI</button>
+                </div>
+              </section>
+            </div>
+          </div>
+          <div class="air-hub-tier">
+            <div class="air-hub-tier-head">
+              <span class="air-hub-tier-label">${t('airProviderHubImportGroup')}</span>
+              <button type="button" class="air-hub-tier-link" data-provider-share-records>${t('airProviderShareRecordsBtn')} ↗</button>
+            </div>
+            <div class="air-hub-grid">
+              <section class="air-hub-card" id="air-provider-hub-import">
+                <div class="air-hub-card-head">
+                  <span class="air-hub-icon import" aria-hidden="true">⇄</span>
+                  <div class="air-hub-card-copy"><strong>${t('airProviderImportCardTitle')}</strong><span>${t('airProviderImportCardDesc')}</span></div>
+                </div>
+                <div class="air-hub-actions">
+                  <button type="button" data-provider-import-code>${t('airProviderImportShareCode')}</button>
+                  <button type="button" id="air-provider-import">${t('airProviderImportFromCcSwitch')}</button>
+                </div>
+              </section>
+              <section class="air-hub-card">
+                <div class="air-hub-card-head">
+                  <span class="air-hub-icon virtual" aria-hidden="true">❖</span>
+                  <div class="air-hub-card-copy"><strong>${t('airProviderVirtual')}</strong><span>${t('airProviderVirtualDesc')}</span></div>
+                </div>
+                <div class="air-hub-actions">
+                  <button type="button" data-provider-virtual>${t('airProviderVirtualCreate')}</button>
+                </div>
+              </section>
+            </div>
+          </div>
+          <div class="air-hub-tier">
+            <span class="air-hub-tier-label">${t('airProviderHubOtherGroup')}</span>
+            <div class="air-hub-strip">
+              <div class="air-hub-strip-copy">
+                <span class="air-hub-icon native" aria-hidden="true">›_</span>
+                <div class="air-hub-card-copy"><strong>${t('airProviderHubNativeTitle')}</strong><span>${t('airProviderHubNativeDesc')}</span></div>
+              </div>
+              <button type="button" data-provider-native>${t('airProviderHubNativeOpen')}</button>
+            </div>
+          </div>
         </div>
         <div id="air-provider-api-fields">
         <p id="air-provider-official-hint" class="air-migration-note" hidden>${t('airProviderOfficialLockedHint')}</p>
@@ -282,6 +373,7 @@
         <p id="air-provider-form-error" role="alert"></p>
         <div class="schedule-form-actions"><button type="button" id="air-provider-cancel">${t('airProviderCancel')}</button><button type="submit" id="air-provider-save" class="primary">${t('airProviderCreate')}</button></div>
         </div>
+        <div id="air-provider-native-fields" hidden></div>
       </form>`;
     const aliases = dialog.querySelector('#air-provider-aliases');
     for (const tier of ['opus', 'sonnet', 'haiku', 'fable']) {
@@ -294,9 +386,20 @@
     document.body.append(dialog);
     const form = el('air-provider-form');
     el('air-provider-close').onclick = () => dialog.close();
+    el('air-provider-hub-back-btn').onclick = () => setDialogView('hub');
     dialog.querySelector('[data-provider-virtual]').onclick = () => {
       dialog.close(); root.MultiCCVirtualProvider?.open({ providers: data?.providers || [], api: context.api, onSaved: load });
     };
+    dialog.querySelector('[data-provider-import-code]').onclick = () => {
+      dialog.close();
+      root.MultiCCAirProviderAdvanced?.openImport(context);
+    };
+    dialog.querySelector('[data-provider-share-records]').onclick = () => {
+      dialog.close();
+      root.MultiCCAirProviderAdvanced?.openShareRecords(context);
+    };
+    el('air-provider-import').onclick = () => { void importProviders(true); };
+    dialog.querySelector('[data-provider-native]').onclick = () => setDialogView('native');
     el('air-provider-cancel').onclick = () => dialog.close();
     form.elements.preset.onchange = () => applyPreset(form.elements.preset.value);
     form.elements.appType.onchange = changeDialogAppType;
@@ -308,8 +411,7 @@
     dialog.querySelectorAll('[data-provider-key]').forEach(control => {
       control.onclick = () => {
         form.elements.appType.value = control.dataset.providerKey;
-        el('air-provider-create-choice').hidden = true;
-        el('air-provider-api-fields').hidden = false;
+        setDialogView('api');
         syncDialogProtocol();
         syncCliRelayVisibility();
         form.elements.preset.focus();
@@ -318,7 +420,8 @@
     dialog.querySelectorAll('[data-provider-account]').forEach(control => {
       control.onclick = () => {
         dialog.close();
-        root.MultiCCOfficialAccounts?.add(control.dataset.providerAccount);
+        if (control.dataset.providerAccount === 'agy') void loginOwnAgyAccount();
+        else root.MultiCCOfficialAccounts?.add(control.dataset.providerAccount);
       };
     });
     return dialog;
@@ -494,13 +597,11 @@
     box.hidden = !relay;
   }
 
-  function openEditor(provider = null) {
+  function openEditor(provider = null, options = {}) {
     if (provider?.virtual) return root.MultiCCVirtualProvider?.open({ provider, providers: data.providers, api: context.api, onSaved: load });
     const dialog = ensureDialog();
     const form = el('air-provider-form');
     form.reset();
-    el('air-provider-create-choice').hidden = !!provider;
-    el('air-provider-api-fields').hidden = !provider;
     const locked = !!provider?.isOfficial;
     form.elements.providerId.value = provider?.id || '';
     form.elements.appType.value = provider?.appType || 'claude';
@@ -542,9 +643,12 @@
     el('air-provider-form-title').textContent = provider ? t('airProviderEditTitle', { name: displayName(provider) }) : t('airProviderFormTitleNew');
     el('air-provider-save').textContent = provider ? t('airProviderSave') : t('airProviderCreate');
     el('air-provider-form-error').textContent = '';
+    syncHubAvailability();
+    const targetView = provider ? 'api' : (options.view === 'native' ? 'native' : 'hub');
+    setDialogView(targetView, !provider && options.view === 'device');
     // 模板只用于新建线路；编辑已有 Provider 时不打扰远端。
     if (!provider) maybeRefreshPresets();
-    dialog.showModal();
+    if (!dialog.open) dialog.showModal();
   }
 
   async function saveEditor(event) {
@@ -605,10 +709,8 @@
 
   function renderResetCards(provider) {
     const host = make('div', null, 'air-provider-reset-cards');
-    host.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:12px;color:var(--muted);line-height:1.6';
     const label = make('span');
     const refresh = button(t('airProviderResetCardsQuery'), () => void loadCards());
-    refresh.style.cssText = 'font:inherit;color:inherit;background:transparent;border:1px solid var(--border);border-radius:6px;padding:2px 8px;cursor:pointer';
     host.append(label, refresh);
     const key = `${provider.appType}:${provider.id}`;
     function paint() {
@@ -657,19 +759,33 @@
     return control;
   }
 
+  function bindMoreMenuCloser() {
+    if (moreMenuCloserBound || typeof document.addEventListener !== 'function') return;
+    moreMenuCloserBound = true;
+    document.addEventListener('click', event => {
+      const target = event.target;
+      document.querySelectorAll('.air-provider-more[open]').forEach(menu => {
+        if (!target || typeof menu.contains !== 'function' || !menu.contains(target)) menu.open = false;
+      });
+    });
+  }
+
   function renderProviderCard(provider) {
     const terminal = provider.id === `${provider.appType}-official` && !provider.officialAccountId;
     const account = !!provider.officialAccountId;
+    const disabled = terminal && data.disabledLocalLogins[provider.appType];
     const card = make('article', null, 'air-provider-card');
+    if (disabled) card.classList.add('is-disabled');
     card.dataset.providerId = provider.id;
     const head = make('div', null, 'air-provider-card-head');
     const title = make('div');
-    title.append(make('span', provider.appType === 'claude' ? 'C' : 'O', `provider-cli-mark ${provider.appType}`));
+    const markGlyph = provider.virtual ? 'V' : (provider.appType === 'claude' ? 'C' : 'O');
+    const markClass = `provider-cli-mark ${provider.virtual ? 'virtual' : provider.appType}`;
+    title.append(make('span', markGlyph, markClass));
     const copy = make('span'); copy.append(make('strong', displayName(provider)), make('small', `${cliName(provider.appType)} · ${protocolName(provider.apiFormat)}`));
     title.append(copy);
     const tags = make('div', null, 'air-provider-tags');
-    const disabled = terminal && data.disabledLocalLogins[provider.appType];
-    if (disabled) tags.append(make('span', t('airProviderDisabled')));
+    if (disabled) tags.append(make('span', t('airProviderDisabled'), 'disabled-tag'));
     if (terminal) tags.append(make('span', t('airProviderTerminalTag')));
     else if (account) tags.append(make('span', t('airProviderAccountTag')));
     if (provider.hasToken) tags.append(make('span', t('airProviderKeyConfigured')));
@@ -679,7 +795,7 @@
       (terminalInUse.state === 'official' && terminal)
       || (terminalInUse.state === 'provider' && terminalInUse.providerId === provider.id));
     if (inUse) tags.append(make('span', t('airProviderLocalCliActive'), 'local-cli'));
-    if (provider.virtual) tags.append(make('span', '虚拟组合'));
+    if (provider.virtual) tags.append(make('span', t('airProviderVirtual'), 'virtual-tag'));
     if (provider.cliRelay) {
       const tag = make('span', t('airProviderCliRelayTag'), 'local-cli');
       tag.title = t('airProviderCliRelayHint');
@@ -692,30 +808,31 @@
       tags.append(tag);
     }
     head.append(title, tags);
-    const endpoint = make('p', provider.baseUrl || (terminal
+    const endpointText = provider.baseUrl || (terminal
       ? t('airProviderTerminalRoute', { cli: cliName(provider.appType) })
-      : t('airProviderAccountRoute')), 'air-provider-endpoint');
-    const facts = make('div', null, 'air-provider-facts');
-    facts.append(
-      fact(t('airProviderDefaultModel'), provider.model || t('airProviderModelFollowCatalog')),
-      fact(t('airProviderOptionalModels'), provider.modelOptions.length ? t('airProviderModelCount', { count: provider.modelOptions.length }) : t('airProviderDynamicDiscovery')),
-      fact(t('airProviderAvailableCli'), provider.compatibleClis.map(cliName).join(' / ') || cliName(provider.appType)),
-      fact(t('airProviderTotalUsage'), providerStat(provider)),
-    );
-    card.append(head, endpoint, facts);
+      : t('airProviderAccountRoute'));
+    const endpoint = make('p', endpointText, 'air-provider-endpoint');
+    endpoint.title = endpointText;
+    card.append(head, endpoint);
     if (provider.virtual) {
       endpoint.textContent = `同 ${cliName(provider.appType)} 的 ${provider.virtual.members.length} 条线路 · ${provider.virtual.strategy === 'ordered' ? '按顺序使用' : '优先使用即将到期线路'}`;
+      endpoint.title = endpoint.textContent;
       const state = provider.virtualStatus;
       const status = make('p', state?.error || `可用 ${state?.availableCount ?? '—'} 条 · 当前 ${state?.members?.find(p => p.id === state.selectedId)?.name || '暂无可用成员'}`, 'air-provider-limit');
       card.append(status);
-      for (const member of state?.members || []) {
-        const reasons = { expired: '已到期', exhausted: '余量耗尽', cooldown: '暂不可用', missing: '成员已删除', login: '需要登录', model: '模型不兼容', guard: '出口或额度保护暂停' };
-        const info = make('p', `${member.name || member.id} · ${reasons[member.reason] || '可用'} · ${member.limit?.summaryText || '余量未知'}`);
-        if (member.expiresAt) info.append(document.createTextNode(` · 到期 ${new Date(member.expiresAt).toLocaleString()}`));
-        if (member.subscription?.nextBillingAt) info.append(document.createTextNode(` · 下次续费 ${new Date(member.subscription.nextBillingAt).toLocaleDateString()}`));
-        card.append(info);
+      if (state?.members?.length) {
+        const list = make('div', null, 'air-provider-virtual-members');
+        for (const member of state.members) {
+          const reasons = { expired: '已到期', exhausted: '余量耗尽', cooldown: '暂不可用', missing: '成员已删除', login: '需要登录', model: '模型不兼容', guard: '出口或额度保护暂停' };
+          const info = make('p', `${member.name || member.id} · ${reasons[member.reason] || '可用'} · ${member.limit?.summaryText || '余量未知'}`, 'air-provider-virtual-member');
+          if (member.expiresAt) info.append(document.createTextNode(` · 到期 ${new Date(member.expiresAt).toLocaleString()}`));
+          if (member.subscription?.nextBillingAt) info.append(document.createTextNode(` · 下次续费 ${new Date(member.subscription.nextBillingAt).toLocaleDateString()}`));
+          list.append(info);
+        }
+        card.append(list);
       }
     }
+    // 实时余量与 24h 迷你走势提至关键视觉位，让用户先看健康度再看静态规格。
     const limitView = resolveLimit(provider);
     if (limitView?.text) {
       const limit = make('p', limitView.text, 'air-provider-limit');
@@ -723,53 +840,39 @@
       limit.style.color = limitView.color;
       card.append(limit);
     }
-    // 余量走势：服务端采样点画成迷你曲线；点卡片展开详情（弹层里画大图）。
     const trendEntry = trend ? root.MultiCCProviderTrend?.entryFor(trend, provider) : null;
     const openTrendDetail = () => openTrend(provider, trendEntry);
     const trendBlock = trendEntry
       ? root.MultiCCProviderTrend?.renderInline(provider, trendEntry, { onOpen: openTrendDetail })
       : null;
     if (trendBlock) card.append(trendBlock);
+    const facts = make('div', null, 'air-provider-facts');
+    facts.append(
+      fact(t('airProviderDefaultModel'), provider.model || t('airProviderModelFollowCatalog')),
+      fact(t('airProviderOptionalModels'), provider.modelOptions.length ? t('airProviderModelCount', { count: provider.modelOptions.length }) : t('airProviderDynamicDiscovery')),
+      fact(t('airProviderAvailableCli'), provider.compatibleClis.map(cliName).join(' / ') || cliName(provider.appType)),
+      fact(t('airProviderTotalUsage'), providerStat(provider)),
+    );
+    card.append(facts);
     const actions = make('div', null, 'air-provider-card-actions');
-    if (terminal) actions.append(localLoginButton(provider.appType, disabled));
     if (disabled) {
+      actions.append(localLoginButton(provider.appType, disabled));
       actions.append(button(t('airProviderReassignAction'), () => openReassign(provider)));
       card.append(actions);
       return card;
     }
     if (account || terminal) {
+      const accountMeta = make('div', null, 'air-provider-account-meta');
       const subscription = make('div', null, 'air-provider-subscription');
-      card.append(subscription, renderResetCards(provider));
+      accountMeta.append(subscription, renderResetCards(provider));
+      card.append(accountMeta);
       root.MultiCCProviderSubscription?.mount(subscription, { vendor: provider.appType,
         accountId: provider.officialAccountId, subscription: provider.subscription, api: path => context.api(path) });
     }
+    // 高频操作留在底栏直出：测速 / 编辑 / 重登（官方）/ 共享；低频维护操作收进「更多」。
     const speed = button(latency.has(provider.id) ? latency.get(provider.id) : t('airProviderSpeedTest'), () => speedTest(provider, speed));
     actions.append(speed);
-    // 同步到本地终端：把这条线路写进用户自己的 ~/.claude/settings.json /
-    // ~/.codex/config.toml，普通终端里新开的 CLI 就会走它。账号类 OAuth 线路
-    // 不能复制（刷新令牌会互相作废），禁用而不是隐藏，免得用户以为是功能缺失。
-    if (!provider.virtual) {
-      const accountLine = !terminal && !provider.baseUrl && !provider.hasToken;
-      const sync = button(t('airProviderSyncToTerminal'), () => syncToTerminal(provider));
-      if (accountLine) {
-        sync.disabled = true;
-        sync.title = t('airProviderSyncToTerminalAccountHint');
-      } else if (provider.cliRelay) {
-        sync.disabled = true;
-        sync.title = t('airProviderSyncToTerminalCliRelayHint');
-      }
-      actions.append(sync);
-    }
-    // 批量迁移：把「主线路绑在这条线路上的所有会话」一次搬到另一条兼容线路上。
-    // 每个会话走的仍是 AI 配置弹窗那条 PATCH（src/provider-reassign.js），所以
-    // 模型替换 / Auto 会话跳过 / 忙会话下一轮生效这些口径都一致。
-    actions.append(button(t('airProviderReassignAction'), () => openReassign(provider)));
-    // 官方线路也要有「编辑」：登录身份由 OAuth 管，对话框对它们只放开「限定出口 IP」
-    // （openEditor 的 locked 分支，服务端 updateProvider 的官方分支同样只收这一项）。
-    // 去掉它，官方线路就再也够不到出口 IP 白名单 —— 而官方账号恰恰是最需要它的。
     actions.append(button(t('airProviderEdit'), () => openEditor(provider)));
-    // 终端登录的内置官方线路（无账号库条目）同样要能重登：401 时最常见的就是这一条，
-    // 用 'global' 走 /api/<vendor>/oauth/login，开出终端会话完成 CLI 登录。
     if (account || terminal) actions.append(button(t('airProviderRelogin'), () => root.MultiCCOfficialAccounts?.relogin(provider.appType, account ? provider.officialAccountId : 'global')));
     // 生成一份带独立令牌的借道分享码（manage-provider-relay.js，弹层自带样式）。
     // 官方 Provider 同样可借道：出借方在本机用官方登录 / OAuth 凭证代发请求，
@@ -780,35 +883,67 @@
       root.MultiCCAirProviderAdvanced?.prepare(context);
       root.shareRelayProvider?.(provider.appType, provider.id);
     }));
+    const more = make('details', null, 'air-provider-more');
+    const moreSummary = make('summary', `${t('airProviderMoreActions')} ▾`);
+    const moreMenu = make('div', null, 'air-provider-more-menu');
+    const menuItem = (text, handler, className = '') => button(text, event => {
+      more.open = false;
+      handler(event);
+    }, className);
+    // 同步到本地终端：把这条线路写进用户自己的 ~/.claude/settings.json /
+    // ~/.codex/config.toml，普通终端里新开的 CLI 就会走它。账号类 OAuth 线路
+    // 不能复制（刷新令牌会互相作废），禁用而不是隐藏，免得用户以为是功能缺失。
+    if (!provider.virtual) {
+      const accountLine = !terminal && !provider.baseUrl && !provider.hasToken;
+      const sync = menuItem(t('airProviderSyncToTerminal'), () => syncToTerminal(provider));
+      if (accountLine) {
+        sync.disabled = true;
+        sync.title = t('airProviderSyncToTerminalAccountHint');
+      } else if (provider.cliRelay) {
+        sync.disabled = true;
+        sync.title = t('airProviderSyncToTerminalCliRelayHint');
+      }
+      moreMenu.append(sync);
+    }
+    // 批量迁移：把「主线路绑在这条线路上的所有会话」一次搬到另一条兼容线路上。
+    moreMenu.append(menuItem(t('airProviderReassignAction'), () => openReassign(provider)));
     // 通过分享码导入的线路：支持一键切换「本地命令回调模式」（CLI 级借道），
     // 以及把原始导入信息再复制出来，转给别人时不必回到出借方重新生成。
     if (root.isRelayImportProvider?.(provider)) {
-      const cliRelayBtn = button(
+      const cliRelayBtn = menuItem(
         provider.cliRelay ? t('airProviderCliRelayDisable') : t('airProviderCliRelayEnable'),
         () => toggleCliRelay(provider, cliRelayBtn),
       );
       cliRelayBtn.dataset.cliRelayToggle = provider.id;
       cliRelayBtn.title = t('airProviderCliRelayHint');
-      actions.append(cliRelayBtn);
+      moreMenu.append(cliRelayBtn);
       // 与「共享到其他设备」同一前置：Air 不加载 manage.js，弹层要的 providerApi / showToast
       // 等裸全局靠 prepare 补。漏掉它，点下去就是静默的 ReferenceError（无弹层、无剪贴板）。
-      actions.append(button(t('airProviderRelayCopyImport'), () => {
+      moreMenu.append(menuItem(t('airProviderRelayCopyImport'), () => {
         root.MultiCCAirProviderAdvanced?.prepare(context);
         root.copyRelayImportInfo?.(provider.appType, provider.id);
       }));
     }
-    if (!terminal) {
-      actions.append(button(t('airProviderDelete'), () => removeProvider(provider), 'danger'));
+    if (terminal) {
+      const toggleLogin = localLoginButton(provider.appType, disabled);
+      const origClick = toggleLogin.onclick;
+      toggleLogin.onclick = event => { more.open = false; origClick?.(event); };
+      moreMenu.append(toggleLogin);
     }
+    if (!terminal) {
+      moreMenu.append(menuItem(t('airProviderDelete'), () => removeProvider(provider), 'danger'));
+    }
+    more.append(moreSummary, moreMenu);
+    actions.append(more);
     card.append(actions);
-    // 点卡片展开余量详情。卡片里有测速/编辑/删除等按钮，点到它们不能顺带弹层；
+    // 点卡片展开余量详情。卡片里有测速/编辑/删除/更多菜单等控件，点到它们不能顺带弹层；
     // 趋势块自己接管点击（并 stopPropagation），键盘焦点也落在趋势块上。
     if (provider.limit || trendEntry) {
       card.classList.add('air-provider-card-expandable');
       card.onclick = event => {
         const target = event.target;
         if (target && typeof target.closest === 'function'
-          && target.closest('button, a, input, select, textarea, label, dialog')) return;
+          && target.closest('button, a, input, select, textarea, label, dialog, details, summary')) return;
         openTrendDetail();
       };
     }
@@ -867,6 +1002,22 @@
     if (agyPanel) agyPanel.hidden = !agyState || (activeProtocol !== 'all' && activeProtocol !== 'agy');
   }
 
+  function updateTabCounts() {
+    const cards = data ? [...data.providers, ...data.disabledProviders] : [];
+    const agyCount = agyState ? (agyState.accounts.length + 1) : 0;
+    const counts = {
+      all: cards.length,
+      anthropic: cards.filter(item => item.apiFormat === 'anthropic').length,
+      openai_responses: cards.filter(item => item.apiFormat === 'openai_responses').length,
+      agy: agyCount,
+    };
+    document.querySelectorAll('.air-provider-tab').forEach(tab => {
+      const badge = tab.querySelector('.air-provider-tab-count');
+      const value = counts[tab.dataset.protocol];
+      if (badge && Number.isFinite(value)) badge.textContent = String(value);
+    });
+  }
+
   function renderCards() {
     const grid = el('air-provider-cards');
     if (!grid || !data) return;
@@ -874,6 +1025,7 @@
       routes: data.providers.length,
       credentials: data.providers.filter(item => item.hasToken || item.isOfficial).length,
     });
+    updateTabCounts();
     syncProtocolVisibility();
     if (activeProtocol === 'agy') return;
     const cards = [...data.providers, ...data.disabledProviders];
@@ -1192,15 +1344,16 @@
     await load();
   }
 
-  async function importProviders() {
+  async function importProviders(closeDialogOnDone = false) {
     const control = el('air-provider-import');
-    control.disabled = true;
+    if (control) control.disabled = true;
     try {
       const result = await context.api('/api/providers/import', {}, 'POST');
+      if (closeDialogOnDone) el('air-provider-dialog')?.close();
       context.notice(t('airProviderSyncDone', { imported: result.imported, updated: result.updated }));
       await load();
     } catch (error) { context.notice(error.message); }
-    finally { control.disabled = data?.ccSwitchStatus?.available === false; }
+    finally { if (control) control.disabled = data?.ccSwitchStatus?.available === false; }
   }
 
   // ── 官方账号额度保护 ────────────────────────────────────────────────────────
@@ -1223,20 +1376,18 @@
     panel.id = 'air-quota-guard-card';
     const head = make('div', null, 'admin-panel-head');
     const title = make('div');
-    title.append(make('span', t('airQuotaGuardEyebrow'), 'eyebrow'), make('h3', t('airQuotaGuardTitle')));
-    head.append(title, make('span', t('airQuotaGuardDesc'), 'admin-panel-note'));
-    const body = make('div', null, 'air-quota-guard-body');
+    title.append(
+      make('span', t('airQuotaGuardEyebrow'), 'eyebrow'),
+      make('h3', t('airQuotaGuardTitle')),
+      make('p', t('airQuotaGuardDesc'), 'air-quota-guard-desc'),
+    );
     const enabledRow = make('label', null, 'air-quota-guard-toggle');
     const enabled = make('input');
     enabled.type = 'checkbox'; enabled.id = 'air-quota-guard-enabled';
     enabledRow.append(enabled, make('span', t('airQuotaGuardEnabled')));
-    const fields = make('div', null, 'form-row');
-    fields.append(
-      quotaGuardField('air-quota-guard-five-hour', 'airQuotaGuardFiveHour'),
-      quotaGuardField('air-quota-guard-weekly', 'airQuotaGuardWeekly'),
-      quotaGuardField('air-quota-guard-monthly', 'airQuotaGuardMonthly'),
-    );
-    const scopeRow = make('div', null, 'form-row');
+    head.append(title, enabledRow);
+    const body = make('div', null, 'air-quota-guard-body');
+    const grid = make('div', null, 'air-quota-guard-grid');
     const scopeLabel = make('label');
     scopeLabel.append(make('span', t('airQuotaGuardScope')));
     const scope = make('select'); scope.id = 'air-quota-guard-scope';
@@ -1244,14 +1395,20 @@
       const option = make('option', t(key)); option.value = value; scope.append(option);
     }
     scopeLabel.append(scope);
-    scopeRow.append(scopeLabel);
-    const note = make('p', '', 'admin-panel-note'); note.id = 'air-quota-guard-note'; note.hidden = true;
-    const foot = make('div', null, 'form-row');
-    const save = button(t('airQuotaGuardSave'), () => { void saveQuotaGuard(); }, 'btn btn-green');
+    const save = button(t('airQuotaGuardSave'), () => { void saveQuotaGuard(); }, 'primary air-quota-guard-save-btn');
     save.id = 'air-quota-guard-save';
+    grid.append(
+      quotaGuardField('air-quota-guard-five-hour', 'airQuotaGuardFiveHour'),
+      quotaGuardField('air-quota-guard-weekly', 'airQuotaGuardWeekly'),
+      quotaGuardField('air-quota-guard-monthly', 'airQuotaGuardMonthly'),
+      scopeLabel,
+      save,
+    );
+    const note = make('p', '', 'admin-panel-note'); note.id = 'air-quota-guard-note'; note.hidden = true;
+    const foot = make('div', null, 'air-quota-guard-foot');
     const status = make('span', '', 'status-text'); status.id = 'air-quota-guard-status';
-    foot.append(save, status);
-    body.append(enabledRow, fields, scopeRow, note, foot);
+    foot.append(status);
+    body.append(grid, note, foot);
     panel.append(head, body);
     return panel;
   }
@@ -1315,41 +1472,66 @@
   }
 
   function renderShell() {
+    bindMoreMenuCloser();
     const page = make('div', null, 'air-provider-page');
-    const intro = make('section', null, 'admin-panel air-provider-intro');
-    const introCopy = make('div');
-    introCopy.append(make('span', t('airAdminPanelProvider'), 'eyebrow'), make('h3', t('airProviderIntroTitle')), make('p', t('airProviderIntroBody')));
-    const count = make('strong', t('airProviderLoadingCount')); count.id = 'air-provider-count'; intro.append(introCopy, count);
-    const defaults = make('section', null, 'admin-panel');
-    const defaultsHead = make('div', null, 'admin-panel-head'); defaultsHead.append(make('h3', t('airProviderDefaultsTitle')));
-    const defaultsBody = make('div', null, 'air-provider-defaults'); defaultsBody.id = 'air-provider-defaults'; defaults.append(defaultsHead, defaultsBody);
+
+    // Stage 1 · 默认路由条：一屏顶部直接回答「新任务默认走哪条线路」与当前总览数。
+    const hero = make('section', null, 'air-provider-hero');
+    const heroHead = make('div', null, 'air-provider-hero-head');
+    const heroCopy = make('div', null, 'air-provider-hero-copy');
+    heroCopy.append(
+      make('span', t('airAdminPanelProvider'), 'eyebrow'),
+      make('h3', t('airProviderDefaultsTitle')),
+    );
+    const count = make('strong', t('airProviderLoadingCount'), 'air-provider-count-pill');
+    count.id = 'air-provider-count';
+    heroHead.append(heroCopy, count);
+    const defaultsBody = make('div', null, 'air-provider-defaults');
+    defaultsBody.id = 'air-provider-defaults';
+    hero.append(heroHead, defaultsBody);
+
+    // Stage 2 · 我的线路主舞台：按协议筛选 + 清晰可读的线路卡片；所有新建/导入/组合/独立 CLI
+    // 统一收进顶栏「＋ 添加线路」，工具栏只保留筛选与低干扰的「对外共享记录」。
+    const stage = make('section', null, 'air-provider-stage');
+    const stageHead = make('div', null, 'air-provider-stage-head');
+    const stageCopy = make('div', null, 'air-provider-stage-copy');
+    stageCopy.append(make('h3', t('airProviderStageRoutesTitle')), make('p', t('airProviderStageRoutesDesc')));
+    const shareRecordsBtn = button(
+      t('airProviderShareRecordsBtn'),
+      () => root.MultiCCAirProviderAdvanced?.openShareRecords(context),
+      'air-provider-utility-btn',
+    );
+    stageHead.append(stageCopy, shareRecordsBtn);
     const toolbar = make('div', null, 'air-provider-toolbar');
     const tabs = make('div', null, 'air-provider-tabs');
-    for (const [value, label] of protocols) { const tab = button(label, () => setProtocol(value), 'air-provider-tab'); tab.dataset.protocol = value; tabs.append(tab); }
-    const importButton = button(t('airProviderImportFromCcSwitch'), importProviders); importButton.id = 'air-provider-import';
-    toolbar.append(tabs, importButton);
-    toolbar.append(button(`＋ ${t('airProviderVirtual')}`, () => root.MultiCCVirtualProvider?.open({ providers: data?.providers || [], api: context.api, onSaved: load })));
+    for (const [value, label] of protocols) {
+      const tab = button('', () => setProtocol(value), 'air-provider-tab');
+      tab.dataset.protocol = value;
+      tab.append(make('span', label), make('span', '0', 'air-provider-tab-count'));
+      tabs.append(tab);
+    }
+    toolbar.append(tabs);
     const cards = make('div', null, 'air-provider-cards'); cards.id = 'air-provider-cards';
     const agySection = agyAccountsPanel();
-    const advanced = make('section', null, 'air-provider-advanced'); advanced.id = 'air-provider-advanced'; advanced.hidden = !advancedOpen;
-    const note = make('div', null, 'air-migration-note'); note.append(make('strong', t('airProviderAdvancedTitle')), make('span', t('airProviderAdvancedBody')));
-    // 官方多账号 / 借道 / ZCode / Kimi 那四块正文由 air-provider-advanced.js 画进这个空壳，
-    // 而且要等真正展开才画：它开四个接口，默认折叠的那一格不该替用户付这笔。
-    const advancedBody = make('div'); advancedBody.id = 'air-provider-advanced-body';
-    advanced.append(note, advancedBody);
-    page.append(intro, defaults, toolbar, cards, agySection, quotaGuardCard(), advanced);
+    stage.append(stageHead, toolbar, cards, agySection);
+
+    // Stage 3 · 保护与用量：明确视觉分隔后的低频策略与只读统计区。
+    const divider = make('div', null, 'air-provider-section-divider');
+    divider.append(make('span', t('airProviderStagePolicyEyebrow')));
+
+    page.append(hero, stage, divider, quotaGuardCard());
     el('admin-content').replaceChildren(page);
     renderDefaults();
     void loadQuotaGuard();
     void loadAgyAccounts();
     setProtocol(activeProtocol);
-    if (advancedOpen) {
-      root.MultiCCAirProviderAdvanced?.render(advancedBody, context);
-      if (requestedConnection) root.MultiCCAirProviderAdvanced?.select(requestedConnection);
-    }
-    // 用量统计挂在线路下面：它说的是「这台机器的 CLI 到底烧了多少」，和上面
-    // 那些线路卡是两回事，但同属 Provider 页（旧页里也是 Provider 的一个子页）。
+    // 用量统计挂在线路与额度保护下面：只读参考区，与上面的线路配置递进分层。
     void root.MultiCCAirUsage?.render(page, context);
+    if (pendingConnection) {
+      const target = pendingConnection;
+      pendingConnection = '';
+      openEditor(null, { view: target });
+    }
   }
 
   async function load() {
@@ -1359,13 +1541,9 @@
       data = catalogApi.normalizeCatalog(await context.api('/api/providers'));
       root._providerData = data; // manage-provider-relay.js 的 shareRelayProvider 只认这个裸全局
       renderDefaults(); renderCards();
+      syncHubAvailability();
       void loadLocalCli();
       void loadTrend();
-      const control = el('air-provider-import');
-      if (control) {
-        control.disabled = !data.ccSwitchStatus.available;
-        control.title = data.ccSwitchStatus.available ? t('airProviderImportTitle') : (data.ccSwitchStatus.message || t('airProviderImportUnavailable'));
-      }
     } catch (error) {
       if (grid) grid.replaceChildren(make('p', t('airProviderLoadFailed', { message: error.message }), 'admin-empty error'));
     }
@@ -1389,19 +1567,9 @@
     void load();
   }
 
-  function toggleAdvanced() {
-    advancedOpen = !advancedOpen;
-    const advanced = el('air-provider-advanced');
-    if (!advanced) return;
-    advanced.hidden = !advancedOpen;
-    const host = el('air-provider-advanced-body');
-    // 第一次展开才建那四块；之后每次展开只复读一遍状态（账号可能刚在终端里登录过），
-    // 不重建 DOM —— 重建会把用户填到一半的 API Key 表单清掉。
-    if (advancedOpen && host) {
-      if (host.childElementCount) root.MultiCCAirProviderAdvanced?.refresh();
-      else root.MultiCCAirProviderAdvanced?.render(host, context);
-    }
-    if (advancedOpen) advanced.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  // 兼容旧入口与深链：原先的「更多连接方式」已统一收进「新增 Provider」弹窗。
+  function toggleAdvanced(section) {
+    openEditor(null, { view: section === 'device' ? 'device' : 'native' });
   }
 
   // ── Antigravity (agy) 多账号管理面板 ────────────────────────────────────────
@@ -1410,26 +1578,22 @@
   let agyState = null;
 
   function agyAccountsPanel() {
-    const panel = make('section', null, 'admin-panel');
+    const panel = make('section', null, 'admin-panel air-agy-panel');
     panel.id = 'air-provider-agy-accounts';
     panel.hidden = true;
     const head = make('div', null, 'admin-panel-head');
     const titleWrap = make('div');
     titleWrap.append(make('h3', t('airOfficialAcctAgySection')), make('p', t('airOfficialAcctAgySectionHint')));
-    const actions = make('div', null, 'air-provider-card-actions');
+    const actions = make('div', null, 'air-agy-head-actions');
     actions.id = 'air-provider-agy-actions';
-    actions.style.flexWrap = 'wrap';
-    actions.style.alignItems = 'stretch';
-    // 顶部收敛为三个核心入口：登录/添加账号、分享给其他设备、导入分享码（自动识别 Remote MCP / Mutagen）。
     actions.append(
       button(t('airOfficialAcctAgyLoginOwn'), () => void loginOwnAgyAccount(), 'primary'),
       button(t('airOfficialAcctAgyShareOut'), () => void shareOwnAgyAccount('choose')),
       button(t('airOfficialAcctAgyImportCode'), () => openAgyCodeImport('')),
     );
     head.append(titleWrap, actions);
-    const list = make('div');
+    const list = make('div', null, 'air-agy-list');
     list.id = 'air-provider-agy-list';
-    list.style.cssText = 'display:flex;flex-direction:column;gap:8px;margin-top:8px';
     panel.append(head, list);
     return panel;
   }
@@ -1437,6 +1601,8 @@
   function renderAgyAccounts() {
     const panel = el('air-provider-agy-accounts');
     const host = el('air-provider-agy-list');
+    syncHubAvailability();
+    updateTabCounts();
     if (!panel || !host) return;
     syncProtocolVisibility();
     if (!agyState) return;
@@ -1460,17 +1626,15 @@
     }
     const local = agyState.local || { loggedIn: false };
     const localInUse = !agyState.active && !local.disabled;
-    const localRow = make('div');
+    const localRow = make('div', null, 'air-agy-row is-local');
     localRow.dataset.agyAccount = 'local';
-    localRow.style.cssText = 'border:1px dashed var(--line, #d8e5f2);border-radius:10px;padding:10px 12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap';
     localRow.append(make('strong', t('airOfficialAcctAgyLocal')));
     localRow.append(make('span', local.loggedIn
       ? (local.email ? `${t('airOfficialAcctSignedIn')} · ${local.email}` : t('airOfficialAcctSignedIn'))
       : `${t('airOfficialAcctSignedOut')} · ${t('airOfficialAcctAgyNoLocal')}`));
     if (local.disabled) localRow.append(make('span', t('airProviderDisabled')));
     else if (localInUse) localRow.append(make('span', t('airOfficialAcctAgyLocalActive'), 'default'));
-    const localOps = make('div', null, 'air-provider-card-actions');
-    localOps.style.marginLeft = 'auto';
+    const localOps = make('div', null, 'air-agy-ops');
     localOps.append(localLoginButton('agy', local.disabled === true));
     if (!localInUse && !local.disabled) localOps.append(button(t('airOfficialAcctAgyUseLocal'), () => void deactivateAgyAccount()));
     if (localOps.childElementCount) localRow.append(localOps);
@@ -1480,9 +1644,8 @@
     }
     for (const account of agyState.accounts) {
       const isRemote = account.kind === 'remote' && account.remote;
-      const row = make('div');
+      const row = make('div', null, 'air-agy-row');
       row.dataset.agyAccount = account.id;
-      row.style.cssText = 'border:1px solid var(--line, #d8e5f2);border-radius:10px;padding:10px 12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap';
       const label = account.label || t('airOfficialAcctAgyAccount', { id: account.id.slice(0, 6) });
       row.append(make('strong', label));
       const isRelay = isRemote && account.remote.transport === 'relay';
@@ -1513,8 +1676,7 @@
         }
       }
       if (account.active) row.append(make('span', t('airOfficialAcctActive'), 'default'));
-      const ops = make('div', null, 'air-provider-card-actions');
-      ops.style.marginLeft = 'auto';
+      const ops = make('div', null, 'air-agy-ops');
       if (!account.active) ops.append(button(t('airOfficialAcctActivate'), () => void activateAgyAccount(account.id)));
       if (isRelay) {
         ops.append(

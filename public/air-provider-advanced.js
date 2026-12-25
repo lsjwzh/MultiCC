@@ -62,21 +62,22 @@
     // 弹层不在面板里，所以这几条只能是全局规则 —— air.css 自己没有 .btn，不会打架。
     styleNode.textContent = `
       :root { --border: #d8e5f2; --muted: #4e6379; --danger: #d0453b; --warn: #b47512; }
-      .btn { padding: 4px 12px; border: 1px solid #cfe0f1; border-radius: 8px; background: #fff; color: #2f4459; font-size: 12px; cursor: pointer; }
-      .btn:hover { border-color: #9cc4e8; }
+      .btn { padding: 6px 13px; border: 1px solid #cfe0f1; border-radius: 10px; background: #fff; color: #2f4459; font-size: 12.5px; font-weight: 540; cursor: pointer; }
+      .btn:hover { border-color: #9cc4e8; background: #f4f9ff; color: #1667be; }
       .btn:disabled { opacity: .55; cursor: default; }
-      .btn-green { border-color: #2071bf; background: #2071bf; color: #fff; }
-      .status-text { color: var(--faint); font-size: 11px; }
-      .status-text.ok { color: #2f7d4f; }
+      .btn-green { border-color: #1678e8; background: #1678e8; color: #fff; }
+      .btn-green:hover { border-color: #1267c9; background: #1267c9; color: #fff; }
+      .status-text { color: var(--faint); font-size: 12px; }
+      .status-text.ok { color: #187a4e; }
       .status-text.err { color: var(--danger); }
       .air-prov-adv-body { display: flex; flex-direction: column; gap: 10px; }
-      .air-prov-adv-body p { margin: 0; color: var(--faint); font-size: 11px; line-height: 1.6; }
+      .air-prov-adv-body p { margin: 0; color: #677f96; font-size: 12px; line-height: 1.6; }
       .air-prov-adv-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-      .air-prov-adv-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-      .air-prov-adv-row label { color: var(--muted); font-size: 11px; min-width: 96px; }
-      .air-prov-adv-row input, .air-prov-adv-row select { flex: 1; min-width: 200px; padding: 6px 9px; border: 1px solid #cfe0f1; border-radius: 8px; font-size: 12px; }
-      .air-prov-adv-form { display: none; flex-direction: column; gap: 6px; padding: 6px 0; }
-      .air-prov-adv-status { font-size: 12px; color: var(--muted); word-break: break-word; }
+      .air-prov-adv-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+      .air-prov-adv-row label { color: #4d667f; font-size: 12px; font-weight: 550; min-width: 96px; }
+      .air-prov-adv-row input, .air-prov-adv-row select { flex: 1; min-width: 200px; padding: 7px 11px; border: 1px solid #cfe0f1; border-radius: 10px; font-size: 12.5px; background: #fff; }
+      .air-prov-adv-form { display: none; flex-direction: column; gap: 8px; padding: 8px 0 4px; }
+      .air-prov-adv-status { font-size: 12.5px; color: #425d78; word-break: break-word; line-height: 1.5; }
       .air-prov-adv-picker { display: grid; gap: 8px; }
       .air-prov-adv-picker > strong { color: #294760; font-size: 12px; }
       .air-prov-adv-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
@@ -105,13 +106,25 @@
   }
 
   // ── 借道分享 / 导入（复用 manage-provider-relay.js 的三个全局）────────────────
+  function openImport(nextContext) {
+    prepare(nextContext);
+    injectStyle();
+    root.importRelayProvider?.();
+  }
+
+  function openShareRecords(nextContext) {
+    prepare(nextContext);
+    injectStyle();
+    root.manageRelayShares?.();
+  }
+
   function relayCard() {
     const body = make('div', null, 'air-prov-adv-body');
     body.append(make('p', t('airProviderAdvRelayDesc')));
     const foot = make('div', null, 'air-prov-adv-foot');
-    const importButton = button(t('airProviderAdvRelayImport'), () => root.importRelayProvider?.());
+    const importButton = button(t('airProviderAdvRelayImport'), () => openImport(context));
     importButton.title = t('airProviderAdvRelayImportHint');
-    foot.append(importButton, button(t('airProviderAdvRelayRecords'), () => root.manageRelayShares?.()));
+    foot.append(importButton, button(t('airProviderAdvRelayRecords'), () => openShareRecords(context)));
     return card(t('airProviderAdvRelayTitle'), body, foot);
   }
 
@@ -367,13 +380,40 @@
     if (activeSection) showSection(activeSection);
   }
 
+  // 嵌入「新增 Provider」弹窗里的 ZCode / Kimi 独立连接视图：首次打开时才建卡片，
+  // 之后复用 DOM 只刷新状态，免得用户填到一半的 API Key 被清空。
+  function renderNative(host, nextContext) {
+    if (!host) return;
+    context = nextContext || context;
+    ensureGlobals();
+    injectStyle();
+    if (!host.childElementCount) {
+      const stack = make('div', null, 'air-provider-native-stack');
+      stack.append(zcodeCard(), kimiCard());
+      host.replaceChildren(stack);
+    }
+    void loadZcodeAuth();
+    void loadKimiAuth();
+  }
+
   function refresh() {
-    if (activeSection === 'native') { void loadZcodeAuth(); void loadKimiAuth(); }
+    if (activeSection === 'native' || el('air-prov-zcode-status')) {
+      void loadZcodeAuth();
+      void loadKimiAuth();
+    }
   }
 
   // prepare 单独露出来：线路卡上的「借道分享」不经过这一格，但那个弹层同样吃
   // escapeHtml / providerApi 这几个裸全局，没补就是点一下抛 ReferenceError。
-  function prepare(nextContext) { context = nextContext || context; ensureGlobals(); }
+  function prepare(nextContext) { context = nextContext || context; ensureGlobals(); injectStyle(); }
 
-  root.MultiCCAirProviderAdvanced = Object.freeze({ render, refresh, prepare, select: showSection });
+  root.MultiCCAirProviderAdvanced = Object.freeze({
+    render,
+    renderNative,
+    refresh,
+    prepare,
+    openImport,
+    openShareRecords,
+    select: showSection,
+  });
 })(typeof window !== 'undefined' ? window : null);

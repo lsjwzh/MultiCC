@@ -1670,7 +1670,6 @@
   function renderProvider(context) {
     const provider = root.MultiCCAirProvider;
     setActions([
-      action(t('airAdminAdvancedAccounts'), () => provider?.toggleAdvanced(), '', panelIcon('⋯')),
       action(t('airAdminRefresh'), () => provider?.refresh(), '', keepsGlyph('↻')),
       action(t('airAdminAddProvider'), () => provider?.openEditor(), 'primary', keepsGlyph('＋')),
     ]);
