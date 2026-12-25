@@ -22,11 +22,23 @@ test('the card saves through the settings endpoint and never to a second one', (
   assert.equal(SOURCE.match(/\/api\/settings\/quota-guard/g).length, 2);
 });
 
-test('the card sits below the provider cards and above 更多连接方式', () => {
-  const append = SOURCE.indexOf('page.append(intro, defaults, toolbar, cards, agySection, quotaGuardCard(), advanced)');
-  assert.ok(append > 0, 'the card is part of the shell in that order');
+test('the card sits below the provider routes stage in the lower policy section', () => {
+  const append = SOURCE.indexOf('page.append(hero, stage, divider, quotaGuardCard())');
+  assert.ok(append > 0, 'the card is part of the 3-stage shell below the routes stage');
   const card = SOURCE.indexOf("panel.id = 'air-quota-guard-card'");
   assert.ok(card > 0 && card < append);
+});
+
+test('unified add-provider hub consolidates accounts, API keys, import, virtual, and ZCode/Kimi', () => {
+  const admin = fs.readFileSync(path.join(ROOT, 'public', 'air-admin.js'), 'utf8');
+  const renderProviderBody = admin.slice(admin.indexOf('function renderProvider(context)'), admin.indexOf('function renderSecrets(context)'));
+  assert.doesNotMatch(renderProviderBody, /airAdminAdvancedAccounts|toggleAdvanced/, 'top header drops redundant More Connections button');
+  assert.match(SOURCE, /id="air-provider-hub-import"/, 'import lives inside the Add Provider hub');
+  assert.match(SOURCE, /data-provider-import-code/, 'share code import lives inside the Add Provider hub');
+  assert.match(SOURCE, /id="air-provider-import"/, 'cc-switch sync lives inside the Add Provider hub');
+  assert.match(SOURCE, /data-provider-virtual/, 'virtual provider creation lives inside the Add Provider hub');
+  assert.match(SOURCE, /data-provider-native/, 'ZCode / Kimi standalone connection lives inside the Add Provider hub');
+  assert.match(SOURCE, /renderNative\(nativeFields, context\)/, 'ZCode / Kimi renders inside the unified dialog');
 });
 
 test('threshold inputs cannot express a value the API would refuse', () => {

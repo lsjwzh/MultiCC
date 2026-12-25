@@ -1,0 +1,1174 @@
+/* ── 模型线路（Provider）页面专属排版与设计系统 ─────────────────────────────
+   按普通用户的认知递进分成三段：
+   1. 默认路由条（当前默认走哪条线路）
+   2. 我的线路（筛选 + 清晰可读的线路卡片）
+   3. 保护与用量（额度保护策略 + 只读 Token 用量）
+   所有新建、账号登录、分享码导入、cc-switch 同步、虚拟组合、ZCode/Kimi
+   独立连接统一收进右上角「＋ 添加线路」弹窗。 */
+
+.air-provider-page {
+  width: 100%;
+  max-width: 1180px;
+  margin: 0 auto;
+  display: grid;
+  gap: 26px;
+}
+
+/* ── Stage 1：默认路由条 ───────────────────────────────────────────────── */
+.air-provider-hero {
+  display: grid;
+  gap: 16px;
+  padding: 20px 24px;
+  border: 1px solid #dbe6f2;
+  border-radius: 20px;
+  background: linear-gradient(180deg, #ffffff 0%, #fafdff 100%);
+  box-shadow: var(--shadow-1);
+}
+
+.air-provider-hero-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.air-provider-hero-copy h3 {
+  margin: 3px 0 4px;
+  color: #19324b;
+  font-size: 16px;
+  font-weight: 680;
+  letter-spacing: -.2px;
+}
+
+.air-provider-hero-copy p {
+  margin: 0;
+  color: #667e96;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.air-provider-count-pill {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 4px 12px;
+  border: 1px solid #d5e7fa;
+  border-radius: 999px;
+  background: #eff6ff;
+  color: #1c65b8;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.air-provider-page .air-provider-defaults {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+}
+
+.air-provider-page .air-provider-defaults-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 13px;
+  border: 1px solid #c2dcf7;
+  border-radius: 999px;
+  background: #edf6ff;
+  color: #1668c4;
+  font-size: 12.5px;
+  font-weight: 640;
+  white-space: nowrap;
+}
+
+.air-provider-page .air-provider-defaults-hint {
+  margin: 0;
+  color: #5b748d;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+/* ── Stage 2：我的线路主舞台 ───────────────────────────────────────────── */
+.air-provider-stage {
+  display: grid;
+  gap: 14px;
+}
+
+.air-provider-stage-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.air-provider-stage-copy h3 {
+  margin: 0 0 3px;
+  color: #19324b;
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -.25px;
+}
+
+.air-provider-stage-copy p {
+  margin: 0;
+  color: #6b8299;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.air-provider-page .air-provider-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.air-provider-page .air-provider-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid #dde8f3;
+  border-radius: 13px;
+  background: #f0f5fb;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.air-provider-page .air-provider-tab {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 5px 12px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: #556e87;
+  font-size: 12.5px;
+  font-weight: 540;
+  transition: background .15s ease, color .15s ease, box-shadow .15s ease;
+}
+
+.air-provider-page .air-provider-tab:hover {
+  color: #1e4266;
+  background: rgba(255, 255, 255, .6);
+}
+
+.air-provider-page .air-provider-tab.active {
+  color: #1668c4;
+  border-color: #d6e6f7;
+  background: #fff;
+  font-weight: 640;
+  box-shadow: 0 2px 6px rgba(24, 52, 82, .08);
+}
+
+.air-provider-tab-count {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(85, 110, 135, .1);
+  color: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.air-provider-tab.active .air-provider-tab-count {
+  background: #e8f2ff;
+  color: #1668c4;
+}
+
+.air-provider-utility-btn {
+  min-height: 34px;
+  padding: 6px 13px;
+  border: 1px solid #d5e2ef;
+  border-radius: 10px;
+  background: #fff;
+  color: #486480;
+  font-size: 12px;
+  font-weight: 540;
+}
+
+.air-provider-utility-btn:hover {
+  border-color: #b4d1ee;
+  background: #f5faff;
+  color: #1767be;
+}
+
+/* ── 线路卡片 ──────────────────────────────────────────────────────────── */
+.air-provider-page .air-provider-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.air-provider-page .air-provider-card {
+  position: relative;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+  padding: 20px;
+  border: 1px solid #dce7f3;
+  border-radius: 20px;
+  background: #fff;
+  box-shadow: 0 2px 12px rgba(28, 56, 86, .04);
+  transition: border-color .16s ease, box-shadow .16s ease, transform .16s ease;
+}
+
+.air-provider-page .air-provider-card.is-default {
+  border-color: #b7e3cf;
+  box-shadow: 0 4px 18px rgba(22, 113, 78, .07);
+}
+
+.air-provider-page .air-provider-card.is-disabled {
+  background: #f9fbfd;
+  border-style: dashed;
+  opacity: .84;
+}
+
+.air-provider-page .air-provider-card-expandable:hover {
+  border-color: #b6d3f1;
+  box-shadow: 0 10px 28px rgba(28, 69, 114, .08);
+}
+
+.air-provider-page .air-provider-card-head {
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.air-provider-page .air-provider-card-head > div:first-child {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.air-provider-page .air-provider-card-head strong {
+  color: #19314a;
+  font-size: 15px;
+  font-weight: 660;
+  line-height: 1.3;
+}
+
+.air-provider-page .air-provider-card-head small {
+  margin-top: 3px;
+  color: #6c839a;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.air-provider-page .provider-cli-mark {
+  width: 38px;
+  height: 38px;
+  flex: 0 0 38px;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  border-radius: 12px;
+  background: linear-gradient(145deg, #de935c, #b76530);
+  font-size: 14px;
+  font-weight: 760;
+  box-shadow: 0 4px 10px rgba(183, 101, 48, .22);
+}
+
+.air-provider-page .provider-cli-mark.codex {
+  background: linear-gradient(145deg, #4b9cf0, #1f6cc4);
+  box-shadow: 0 4px 10px rgba(31, 108, 196, .22);
+}
+
+.air-provider-page .provider-cli-mark.virtual {
+  background: linear-gradient(145deg, #7a7af0, #524cc8);
+  box-shadow: 0 4px 10px rgba(82, 76, 200, .22);
+}
+
+.air-provider-page .air-provider-tags {
+  flex: 0 1 auto;
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.air-provider-page .air-provider-tags span {
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: #f0f5fa;
+  color: #526a82;
+  font-size: 11px;
+  font-weight: 560;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.air-provider-page .air-provider-tags span.default {
+  color: #136d4a;
+  background: #e4f7ee;
+}
+
+.air-provider-page .air-provider-tags span.local-cli {
+  color: #0e5db6;
+  background: #e5f1ff;
+}
+
+.air-provider-page .air-provider-tags span.virtual-tag {
+  color: #5346c4;
+  background: #efedff;
+}
+
+.air-provider-page .air-provider-tags span.disabled-tag {
+  color: #935c1e;
+  background: #fdf2e0;
+}
+
+.air-provider-page .air-provider-endpoint {
+  margin: 0;
+  padding: 7px 11px;
+  border-radius: 10px;
+  background: #f6f9fd;
+  border: 1px solid #edf3f9;
+  color: #4a6682;
+  font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* 规格四格 → 紧凑可读的统一信息条 */
+.air-provider-page .air-provider-facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 14px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  border: 1px solid #ebf1f7;
+  background: #f9fbfd;
+}
+
+.air-provider-page .air-provider-facts > span {
+  min-width: 0;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.air-provider-page .air-provider-facts small {
+  color: #7c91a6;
+  font-size: 10.5px;
+  font-weight: 520;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.air-provider-page .air-provider-facts strong {
+  margin-top: 2px;
+  color: #274460;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.air-provider-page .air-provider-limit {
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: 11px;
+  background: #f4f8fd;
+  border: 1px solid #e6eff8;
+  color: #4f6780;
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.45;
+}
+
+.air-provider-page .air-provider-trend {
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid #e6eff8;
+  background: #f6faff;
+}
+
+.air-provider-page .air-provider-trend-title {
+  color: #6f869c;
+  font-size: 10.5px;
+  letter-spacing: .2px;
+}
+
+.air-provider-page .air-provider-trend-chip {
+  color: #355370;
+  font-size: 11.5px;
+  font-weight: 580;
+}
+
+/* 虚拟组合的成员列表 */
+.air-provider-virtual-members {
+  display: grid;
+  gap: 6px;
+}
+
+.air-provider-virtual-member {
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: #f8fafd;
+  border: 1px solid #edf2f8;
+  color: #46617a;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+/* 官方账号订阅与重置卡 */
+.air-provider-account-meta {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: #f8fbfe;
+  border: 1px solid #ebf2f8;
+}
+
+.air-provider-account-meta:empty {
+  display: none;
+}
+
+.air-provider-subscription:not(:empty) + .air-provider-reset-cards {
+  padding-top: 8px;
+  border-top: 1px solid #e7eff7;
+}
+
+.air-provider-reset-cards {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: #5b748c;
+  line-height: 1.5;
+}
+
+.air-provider-reset-cards button {
+  min-height: 26px;
+  padding: 2px 9px;
+  border: 1px solid #d3e1ef;
+  border-radius: 7px;
+  background: #fff;
+  color: #43607c;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.air-provider-reset-cards button:hover {
+  border-color: #a9ccf0;
+  color: #1668c4;
+}
+
+/* 卡片底栏：高频操作 + 「更多」收纳菜单 */
+.air-provider-page .air-provider-card-actions {
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid #ebf1f7;
+}
+
+.air-provider-page .air-provider-card-actions > button {
+  min-height: 31px;
+  padding: 5px 11px;
+  border: 1px solid #e1ebf4;
+  border-radius: 9px;
+  background: #f9fbfd;
+  color: #395570;
+  font-size: 12px;
+  font-weight: 540;
+  transition: border-color .14s ease, background .14s ease, color .14s ease;
+}
+
+.air-provider-page .air-provider-card-actions > button:hover:not(:disabled) {
+  border-color: #b7d4f1;
+  background: #eef6ff;
+  color: #1667be;
+}
+
+.air-provider-page .air-provider-card-actions > button.primary {
+  border-color: #1678e8;
+  background: #1678e8;
+  color: #fff;
+  box-shadow: none;
+}
+
+.air-provider-page .air-provider-card-actions > button.danger {
+  color: #b34338;
+  border-color: #f0d0cc;
+  background: #fff7f6;
+}
+
+.air-provider-page .air-provider-card-actions > button:disabled {
+  opacity: .52;
+  cursor: not-allowed;
+}
+
+.air-provider-more {
+  position: relative;
+  margin-left: auto;
+}
+
+.air-provider-more > summary {
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 31px;
+  padding: 5px 11px;
+  border: 1px solid #e1ebf4;
+  border-radius: 9px;
+  background: #fff;
+  color: #4f6982;
+  font-size: 12px;
+  font-weight: 540;
+  cursor: pointer;
+  user-select: none;
+}
+
+.air-provider-more > summary::-webkit-details-marker {
+  display: none;
+}
+
+.air-provider-more > summary:hover,
+.air-provider-more[open] > summary {
+  border-color: #b7d4f1;
+  background: #eef6ff;
+  color: #1667be;
+}
+
+.air-provider-more-menu {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 6px);
+  z-index: 30;
+  min-width: 184px;
+  display: grid;
+  gap: 3px;
+  padding: 6px;
+  border: 1px solid #d5e2ef;
+  border-radius: 13px;
+  background: #fff;
+  box-shadow: 0 14px 36px rgba(24, 48, 73, .16);
+}
+
+.air-provider-more-menu button {
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #34506b;
+  font-size: 12.5px;
+  font-weight: 520;
+  text-align: left;
+  cursor: pointer;
+}
+
+.air-provider-more-menu button:hover:not(:disabled) {
+  background: #eef6ff;
+  color: #1667be;
+}
+
+.air-provider-more-menu button:disabled {
+  opacity: .48;
+  cursor: not-allowed;
+}
+
+.air-provider-more-menu button.danger {
+  color: #b34338;
+  margin-top: 3px;
+  padding-top: 8px;
+  border-top: 1px solid #eef2f7;
+  border-radius: 0 0 8px 8px;
+}
+
+.air-provider-more-menu button.danger:hover {
+  background: #fff1ef;
+  color: #a13026;
+}
+
+/* ── Antigravity (AGY) 账号面板 ────────────────────────────────────────── */
+.air-agy-panel {
+  display: grid;
+  gap: 14px;
+  padding: 20px 22px;
+}
+
+.air-agy-panel .admin-panel-head {
+  align-items: flex-start;
+  flex-wrap: wrap;
+  margin-bottom: 0;
+}
+
+.air-agy-panel .admin-panel-head h3 {
+  margin: 0 0 4px;
+  font-size: 16px;
+  color: #19314a;
+}
+
+.air-agy-panel .admin-panel-head p {
+  margin: 0;
+  color: #6b8299;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.air-agy-head-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.air-agy-head-actions button {
+  min-height: 34px;
+  padding: 6px 13px;
+  font-size: 12.5px;
+  border-radius: 10px;
+}
+
+.air-agy-list {
+  display: grid;
+  gap: 10px;
+}
+
+.air-agy-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+  padding: 13px 15px;
+  border: 1px solid #dfe9f3;
+  border-radius: 14px;
+  background: #fafdff;
+  font-size: 12.5px;
+  color: #46617a;
+}
+
+.air-agy-row.is-local {
+  border-style: dashed;
+  background: #f7fafd;
+}
+
+.air-agy-row strong {
+  color: #1a334c;
+  font-size: 13.5px;
+  font-weight: 640;
+}
+
+.air-agy-row .default {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #e4f7ee;
+  color: #136d4a;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.air-agy-ops {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.air-agy-ops button {
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid #d9e5f1;
+  border-radius: 9px;
+  background: #fff;
+  color: #3a5772;
+  font-size: 12px;
+}
+
+.air-agy-ops button:hover {
+  border-color: #b4d1ee;
+  background: #eef6ff;
+  color: #1667be;
+}
+
+.air-agy-ops button.primary {
+  border-color: #1678e8;
+  background: #1678e8;
+  color: #fff;
+  box-shadow: none;
+}
+
+.air-agy-ops button.danger {
+  color: #b34338;
+  border-color: #f0d0cc;
+  background: #fff7f6;
+}
+
+/* ── Stage 3：保护与用量分隔区 ─────────────────────────────────────────── */
+.air-provider-section-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-top: 6px;
+}
+
+.air-provider-section-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, #dbe6f2 0%, rgba(219, 230, 242, .25) 100%);
+}
+
+.air-provider-section-divider span {
+  color: #6b839b;
+  font-size: 11.5px;
+  font-weight: 680;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+}
+
+/* ── 官方账号额度保护卡片 ──────────────────────────────────────────────── */
+#air-quota-guard-card {
+  display: grid;
+  gap: 16px;
+  padding: 20px 24px;
+}
+
+#air-quota-guard-card .admin-panel-head {
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 0;
+  flex-wrap: wrap;
+}
+
+#air-quota-guard-card .admin-panel-head h3 {
+  margin: 3px 0 4px;
+  color: #19314a;
+  font-size: 16px;
+  font-weight: 680;
+}
+
+.air-quota-guard-desc {
+  margin: 0;
+  max-width: 720px;
+  color: #6b8299;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.air-quota-guard-toggle {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 12px;
+  border: 1px solid #dbe6f2;
+  border-radius: 999px;
+  background: #f7fbff;
+  color: #26435e;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+}
+
+.air-quota-guard-toggle input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: #1678e8;
+}
+
+.air-quota-guard-body {
+  display: grid;
+  gap: 12px;
+}
+
+.air-quota-guard-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(150px, 1.25fr) auto;
+  align-items: end;
+  gap: 12px;
+}
+
+.air-quota-guard-grid label {
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+  color: #516a83;
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.air-quota-guard-grid input,
+.air-quota-guard-grid select {
+  margin: 0;
+  min-height: 39px;
+  padding: 7px 11px;
+  border: 1px solid #d2e0ee;
+  border-radius: 11px;
+  background: #fff;
+  color: #1f3954;
+  font-size: 13px;
+}
+
+.air-quota-guard-save-btn {
+  min-height: 39px;
+  padding: 0 20px;
+  font-size: 13px;
+  border-radius: 11px;
+}
+
+.air-quota-guard-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 18px;
+}
+
+.air-quota-guard-foot:empty {
+  display: none;
+}
+
+/* ── 统一「添加线路」弹窗（Hub + API Key + ZCode/Kimi） ─────────────────── */
+#air-provider-dialog.provider-dialog {
+  width: min(720px, 94vw);
+  max-width: 720px;
+  max-height: 90dvh;
+  overflow: auto;
+  padding: 0;
+}
+
+#air-provider-dialog #air-provider-form {
+  padding: 24px 26px 26px;
+}
+
+#air-provider-dialog .section-heading {
+  align-items: flex-start;
+  margin-bottom: 6px;
+}
+
+#air-provider-dialog .section-heading h2 {
+  margin: 3px 0 0;
+  color: #183049;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -.3px;
+}
+
+#air-provider-dialog .air-provider-protocol-hint {
+  margin: 6px 0 12px;
+  color: #6b8299;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.air-hub-tier-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.air-hub-tier-link {
+  min-height: 24px;
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #4f6f8f;
+  font-size: 12px;
+  font-weight: 540;
+}
+
+.air-hub-tier-link:hover {
+  background: #eef6ff;
+  color: #1667be;
+}
+
+.air-provider-dialog-intro {
+  margin: 0 0 18px;
+  color: #667e96;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.air-provider-hub {
+  display: grid;
+  gap: 18px;
+}
+
+.air-hub-tier {
+  display: grid;
+  gap: 10px;
+}
+
+.air-hub-tier-label {
+  color: #70879e;
+  font-size: 11.5px;
+  font-weight: 680;
+  letter-spacing: .6px;
+  text-transform: uppercase;
+}
+
+.air-hub-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.air-hub-card {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 17px;
+  border: 1px solid #dae6f2;
+  border-radius: 16px;
+  background: #fafdff;
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+
+.air-hub-card:hover {
+  border-color: #b7d4f1;
+  box-shadow: 0 6px 20px rgba(24, 62, 104, .06);
+}
+
+.air-hub-card.is-highlighted {
+  border-color: #79b4ee;
+  background: #f2f8ff;
+  box-shadow: 0 0 0 3px rgba(22, 120, 232, .12);
+}
+
+.air-hub-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+}
+
+.air-hub-icon {
+  width: 36px;
+  height: 36px;
+  flex: 0 0 36px;
+  display: grid;
+  place-items: center;
+  border-radius: 11px;
+  background: #e9f3ff;
+  color: #1667be;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.air-hub-icon.account { background: #e8f7ef; color: #16734d; }
+.air-hub-icon.import { background: #fff4e5; color: #b56614; }
+.air-hub-icon.virtual { background: #efedff; color: #5447c4; }
+.air-hub-icon.native { background: #eef3f8; color: #445f7a; }
+
+.air-hub-card-copy {
+  min-width: 0;
+}
+
+.air-hub-card-copy strong {
+  display: block;
+  color: #1a334c;
+  font-size: 14px;
+  font-weight: 660;
+  line-height: 1.35;
+}
+
+.air-hub-card-copy span {
+  display: block;
+  margin-top: 3px;
+  color: #677f96;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.air-hub-actions {
+  margin-top: auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.air-hub-actions button {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 34px;
+  padding: 6px 12px;
+  border: 1px solid #c9dff4;
+  border-radius: 10px;
+  background: #fff;
+  color: #1667be;
+  font-size: 12.5px;
+  font-weight: 580;
+}
+
+.air-hub-actions button:hover:not(:disabled) {
+  border-color: #8fc0ee;
+  background: #eef6ff;
+}
+
+.air-hub-actions button:disabled {
+  opacity: .52;
+  cursor: not-allowed;
+  color: #7c90a4;
+  border-color: #dce5ef;
+}
+
+.air-hub-actions button.subtle {
+  flex: 0 0 auto;
+  border-color: transparent;
+  background: transparent;
+  color: #5c758e;
+  font-weight: 520;
+  padding-inline: 8px;
+}
+
+.air-hub-actions button.subtle:hover {
+  background: #edf4fb;
+  color: #1667be;
+}
+
+.air-hub-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 13px 16px;
+  border: 1px solid #e1ebf4;
+  border-radius: 14px;
+  background: #f8fbfe;
+}
+
+.air-hub-strip-copy {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.air-hub-strip button {
+  flex: 0 0 auto;
+  min-height: 34px;
+  padding: 6px 14px;
+  border: 1px solid #cddff1;
+  border-radius: 10px;
+  background: #fff;
+  color: #2f5170;
+  font-size: 12.5px;
+  font-weight: 580;
+}
+
+.air-hub-strip button:hover {
+  border-color: #8fc0ee;
+  background: #eef6ff;
+  color: #1667be;
+}
+
+.air-hub-back-bar {
+  display: flex;
+  align-items: center;
+  margin: -4px 0 14px;
+}
+
+.air-hub-back-btn {
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid #dce7f2;
+  border-radius: 9px;
+  background: #f7fbff;
+  color: #3d5d7a;
+  font-size: 12px;
+  font-weight: 560;
+}
+
+.air-hub-back-btn:hover {
+  border-color: #b4d1ee;
+  background: #ebf5ff;
+  color: #1667be;
+}
+
+#air-provider-native-fields[hidden],
+#air-provider-hub-back[hidden] {
+  display: none;
+}
+
+/* 弹窗内的 ZCode / Kimi 独立连接卡片 */
+.air-provider-native-stack {
+  display: grid;
+  gap: 14px;
+}
+
+.air-provider-native-stack .admin-panel {
+  padding: 16px 18px;
+  border-radius: 16px;
+  box-shadow: none;
+  background: #fafdff;
+}
+
+.air-provider-native-stack .admin-panel-head {
+  margin-bottom: 8px;
+}
+
+.air-provider-native-stack .admin-panel-head h3 {
+  margin: 0;
+  font-size: 14.5px;
+  color: #1a334c;
+}
+
+/* ── 响应式断点 ────────────────────────────────────────────────────────── */
+@media (max-width: 960px) {
+  .air-provider-page .air-provider-defaults {
+    grid-template-columns: 1fr;
+  }
+  .air-quota-guard-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .air-quota-guard-save-btn {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
+}
+
+@media (max-width: 760px) {
+  .air-provider-page {
+    gap: 20px;
+  }
+  .air-provider-hero,
+  #air-quota-guard-card,
+  .air-agy-panel {
+    padding: 16px;
+  }
+  .air-provider-page .air-provider-cards,
+  .air-hub-grid {
+    grid-template-columns: 1fr;
+  }
+  .air-provider-page .air-provider-card {
+    padding: 16px;
+  }
+  .air-quota-guard-grid {
+    grid-template-columns: 1fr;
+  }
+  #air-provider-dialog #air-provider-form {
+    padding: 18px;
+  }
+}
