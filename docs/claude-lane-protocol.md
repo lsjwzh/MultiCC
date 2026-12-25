@@ -1,4 +1,4 @@
-# Claude 车道 stdio 协议规范（@anthropic-ai/claude-agent-sdk 0.3.346）
+# Claude 车道 stdio 协议规范（@anthropic-ai/claude-agent-sdk 0.3.358）
 
 本文是「用 Rust 取代 JS SDK、驱动原生 `claude` 二进制」的协议规范，范围只覆盖
 MultiCC 实际使用的功能。所有 CLI→SDK 方向的形状来自三处：`sdk.mjs` 源码、
@@ -11,7 +11,7 @@ MultiCC 实际使用的功能。所有 CLI→SDK 方向的形状来自三处：`
 ## 0. 取证方式与产物
 
 - SDK 源码：`.../multicc/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs`
-  （0.3.346；`.d.ts` 落后于 `.mjs` 时以 `.mjs` 为准）。
+  （0.3.358；`.d.ts` 落后于 `.mjs` 时以 `.mjs` 为准）。
 - 实测：`createSdkStream`（真实 MultiCC 驱动）+ `processOptions`（真实选项物化）
   跑在主仓 node_modules 上，`spawnClaudeCodeProcess` 被替换成启动
   `/tmp/claude-lane-capture/scripts/fake-claude.mjs`。假 CLI 只读写 stdin/stdout，
@@ -32,17 +32,17 @@ MultiCC 实际使用的功能。所有 CLI→SDK 方向的形状来自三处：`
 
 | 项 | 值 |
 |---|---|
-| SDK 包 | `@anthropic-ai/claude-agent-sdk` **0.3.346** |
-| 原生包 | `@anthropic-ai/claude-agent-sdk-darwin-arm64` **0.3.346** |
-| 二进制 | `/Users/Zhuanz/Downloads/gapasea-all-in-one/code/claudecode/multicc/node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64/claude` |
-| 大小 | 319,535,184 bytes |
-| sha256 | `65f4f3b6c732e4207d2aec33a56242f7d56174de531c76ac7ac5af402dc62136` |
-| 其它平台 | 可选依赖 `claude-agent-sdk-{linux-x64,linux-arm64,linux-x64-musl,linux-arm64-musl,darwin-x64,win32-x64,win32-arm64}` 同版本 0.3.346 |
+| SDK 包 | `@anthropic-ai/claude-agent-sdk` **0.3.358** |
+| 原生包（实测 darwin-x64） | `@anthropic-ai/claude-agent-sdk-darwin-x64` **0.3.358** |
+| 大小（darwin-x64） | 318,247,952 bytes |
+| sha256（darwin-x64） | `eecc86ad5372e942031159798bd6a37d2652a57fc750fabde95469ee72310870` |
+| darwin-arm64（manifest） | 339,743,312 bytes / `82c0947e258f28cc8531d6d37fb367f06f2731c9bc06368a54038250c34b8d89` |
+| 其它平台 | 可选依赖 `claude-agent-sdk-{linux-x64,linux-arm64,linux-x64-musl,linux-arm64-musl,darwin-x64,darwin-arm64,win32-x64,win32-arm64}` 同版本 0.3.358 |
 
 `system/init.claude_code_version` 是运行期才能知道的 CLI 版本，本文不写死；
-2026-12-14 升级轮已运行真实二进制：`--version` = **2.1.346**（大小与 sha256 同上表，
-并与主包 `manifest.json` 的 darwin-arm64 条目一致），兼容性复测记录见附录 U
-（上一轮 0.3.332 见附录 T，0.3.325 见附录 S）。上一钉版 0.3.317 的抓包结论保留在附录 R（历史记录，未改）。
+2026-12-24 升级轮已运行真实 `darwin-x64` 二进制：`--version` = **2.1.358**（大小与 sha256 同上表，
+并与主包 `manifest.json` 的 darwin-x64 条目一致），兼容性复测记录见附录 V
+（此前 0.3.346 见附录 U、0.3.332 见附录 T、0.3.325 见附录 S）。上一钉版 0.3.317 的抓包结论保留在附录 R（历史记录，未改）。
 
 注意聊天车道**不执行** npm 包里的二进制：常驻网关用 `cli_bin.rs` 的
 `resolve_claude_bin`（`MULTICC_CLAUDE_BIN` / `CLAUDE_CMD` > `~/.local/bin` 等用户目录 >
@@ -183,14 +183,14 @@ MultiCC 不设置；它的语义是「插件经 initialize 下发」，与用户
 
 ### 4.1 SDK 自身强设（子进程 env）
 
-`sdk.mjs` 在 `query()` 里先改 `process.env.CLAUDE_AGENT_SDK_VERSION="0.3.346"`，
+`sdk.mjs` 在 `query()` 里先改 `process.env.CLAUDE_AGENT_SDK_VERSION="0.3.358"`，
 再按以下规则生成子进程 env（**注意：`options.env` 一旦提供，就完全不继承
 `process.env`**，只有不提供时才 `{...process.env}`）：
 
 | 变量 | 值 | 条件 |
 |---|---|---|
 | `CLAUDE_CODE_ENTRYPOINT` | `sdk-ts` | 未设置时 |
-| `CLAUDE_AGENT_SDK_VERSION` | `0.3.346` | 未设置时 |
+| `CLAUDE_AGENT_SDK_VERSION` | `0.3.358` | 未设置时 |
 | `CLAUDE_CODE_SDK_READS_SESSION_STATE` | `1` | 键不存在时（大小写不敏感判断）→ **总是** |
 | `CLAUDE_CODE_SDK_READS_STARTUP_MARKS` | `1` | 仅 readsStartupMarks 场景 |
 | `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING` | `true` | 仅 `enableFileCheckpointing` |
@@ -1320,6 +1320,43 @@ argv: --output-format stream-json --verbose --input-format stream-json
     计数各累加一次（按代码阅读，未运行验证）。
   - 后台任务跟踪不看 `background_tasks_changed` 全量快照；后台任务活跃时
     `Hold::tick` 没有硬上限（未运行验证）。
+- 版本钉同步点：`package.json` / `package-lock.json`（主包 + 8 平台包）、
+  `native/core/src/claude_lane.rs` 的 `SDK_VERSION` 与 `SUPPORTED_CLI_VERSION`、
+  本文第 1 节与第 4.1 节。
+
+## 附录 V：0.3.358 兼容性复测（2026-12-24）
+
+升级 `@anthropic-ai/claude-agent-sdk` 0.3.346 → 0.3.358（对应 CLI 2.1.346 → 2.1.358，
+共 12 个补丁版）时做的接入面回归。结论：**Rust 车道线协议无需任何改动，同步版本钉即可**。
+
+- **静态面对比**（两版 `sdk.mjs` / `sdk.d.ts`）：
+  - CLI flag：61 → 61，零增减；transport 构造 argv 规则与 `query()` 子进程 env 规则逐条不变
+    （`CLAUDE_CODE_ENTRYPOINT`、`CLAUDE_AGENT_SDK_VERSION`、`CLAUDE_CODE_SDK_READS_SESSION_STATE`、
+    删 `NODE_OPTIONS`、`DEBUG`、`BUN_ENABLE_CRASH_REPORTING`）；仅在 Linux 下新增针对
+    `LD_LIBRARY_PATH` 首尾/连续分隔符的防御性清洗，不影响线协议。
+  - 公开 `Options`（72 → 72）与 `Query` 方法集合（30 → 30）均无增减；车道用到的 6 类控制请求
+    （`initialize`、`interrupt`、`set_model`、`mcp_set_servers`、`get_task_output`、`stop_task`）
+    线格式逐字节一致。
+  - `handleControlRequest`：四类 `remote_*` 保持不回、`elicitation` 回 `{"action":"decline"}`、
+    未实现子类型回 `error_code: "unsupported_request"` 均无变化；仅在 `can_use_tool` /
+    `oauth_token_refresh` 回调入参上新增可选字段（车道不注册这两类回调）。
+  - 读取循环与类型定义：`keep_alive` / `transcript_mirror` / `sdk_host_only` 吞帧规则不变；
+    `StartupFailureReason` 与 `HookEvent` 无变化；`TerminalReason` 新增 `conversation_ended`；
+    `SDKAPIRetryMessage` 新增可选 `usage_limit`，`SDKControlInterruptResponse` 新增可选
+    `liveReply`，`SDKResultError` 读取侧新增记录 `apiError` / `apiErrorCode` /
+    `resume_failed` / `session_stopped`。
+- **动态面探针**（真实 `darwin-x64` 0.3.358 二进制，大小与 sha256 见第 1 节，与 `manifest.json`
+  完全一致；按车道完整 argv + `initialize`（`hooks.UserPromptSubmit` + `appendSystemPrompt`）+
+  `user` 消息，临时 HOME，假 `ANTHROPIC_BASE_URL=http://127.0.0.1:9`）：
+  - 常驻启动 → API 失败路径：帧序列 `control_response/success` → `system/session_state_changed` →
+    `control_request/hook_callback` → `system/init`（`claude_code_version: "2.1.358"`）→
+    `system/status` → `system/api_retry`×N，与 2.1.346 一致；`initialize` 应答 27 个键、
+    `system/init` 33 个键均无删减或改名。
+  - `interrupt` 补测：`system/status` 后发送 `interrupt(cancel_queued: true)`，51 ms 收到应答
+    `{"still_queued":[],"cancelled":[]}`，终局 `result/error_during_execution`、
+    `terminal_reason: "aborted_streaming"`，与 Rust 取消判定一致。
+  - `--resume` 缺失会话补测：仅发一帧 `result/error_during_execution`（`num_turns: 0`、
+    `startup_failure_reason: "resume_target_not_found"`）并以退出码 1 结束，与 2.1.346 一致。
 - 版本钉同步点：`package.json` / `package-lock.json`（主包 + 8 平台包）、
   `native/core/src/claude_lane.rs` 的 `SDK_VERSION` 与 `SUPPORTED_CLI_VERSION`、
   本文第 1 节与第 4.1 节。
