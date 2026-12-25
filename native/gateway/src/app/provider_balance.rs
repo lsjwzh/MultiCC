@@ -95,6 +95,7 @@ pub fn claim(method: &Method, path: &str) -> Option<Route> {
 #[path = "provider_balance_store.rs"]
 mod store;
 pub(super) use store::call as facts;
+pub(super) use store::virtual_member;
 
 fn text(value: &Value) -> &str {
     value.as_str().unwrap_or("")

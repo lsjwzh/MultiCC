@@ -841,3 +841,51 @@ async fn per_provider_quota_guard_persists_for_custom_and_official_providers() {
         .unwrap();
     assert!(official_after["quotaGuard"].is_null());
 }
+
+#[tokio::test]
+async fn local_cli_sync_supports_local_proxy_and_opencode_zcode_kimi() {
+    let gateway = Gateway::start(|root, data| {
+        write_local_sync_fixture(root, data, "{}", "");
+    })
+    .await;
+
+    // 1. OAuth account synced to Claude terminal via MultiCC local proxy
+    let via_proxy = gateway
+        .send_json(
+            Method::POST,
+            "/api/providers/claude/claude-account/sync-local",
+            &json!({ "targetCli": "claude", "viaLocalProxy": true }),
+        )
+        .await;
+    assert_eq!(via_proxy.status(), 200);
+    let proxy_json: Value = via_proxy.json().await.unwrap();
+    assert_eq!(proxy_json["mode"], "local_proxy");
+    assert_eq!(proxy_json["targetCli"], "claude");
+
+    // 2. Sync Claude provider to OpenCode, Codex provider to ZCode, Claude provider to Kimi
+    for (path, target_cli) in [
+        ("/api/providers/claude/claude-work/sync-local", "opencode"),
+        ("/api/providers/codex/codex-work/sync-local", "zcode"),
+        ("/api/providers/claude/claude-work/sync-local", "kimi"),
+    ] {
+        let resp = gateway
+            .send_json(Method::POST, path, &json!({ "targetCli": target_cli }))
+            .await;
+        assert_eq!(resp.status(), 200, "sync {target_cli} failed");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["targetCli"], target_cli);
+        assert_eq!(body["mode"], "direct");
+    }
+
+    let state: Value = gateway
+        .send(Method::GET, "/api/providers/local-cli")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(state["claude"]["providerId"], "claude-account");
+    assert_eq!(state["claude"]["mode"], "local_proxy");
+    assert_eq!(state["opencode"]["providerId"], "claude-work");
+    assert_eq!(state["zcode"]["providerId"], "codex-work");
+    assert_eq!(state["kimi"]["providerId"], "claude-work");
+}

@@ -22,6 +22,31 @@ test('global quota-guard card and settings endpoint calls are removed from the P
   assert.doesNotMatch(SOURCE, /quotaGuardCard\(/);
 });
 
+test('local terminal switcher covers Claude, Codex, AGY, OpenCode, ZCode, Kimi and supports local proxy mode', () => {
+  const localCliSource = fs.readFileSync(path.join(ROOT, 'public', 'air-provider-local-cli.js'), 'utf8');
+  const html = fs.readFileSync(path.join(ROOT, 'public', 'air.html'), 'utf8');
+  assert.ok(
+    html.indexOf('src="air-provider-local-cli.js"') > 0
+      && html.indexOf('src="air-provider-local-cli.js"') < html.indexOf('src="air-provider.js"'),
+    'air.html loads air-provider-local-cli.js before air-provider.js',
+  );
+  assert.match(localCliSource, /panel\.id = 'air-local-cli-panel'/);
+  for (const cli of ['claude', 'codex', 'agy', 'opencode', 'zcode', 'kimi']) {
+    assert.match(localCliSource, new RegExp(`'${cli}'`), `local CLI switcher references ${cli}`);
+  }
+  assert.match(localCliSource, /viaLocalProxy: true/);
+  assert.match(localCliSource, /air-provider-apply/);
+  const zh = JSON.parse(fs.readFileSync(path.join(ROOT, 'app', 'assets', 'i18n', 'zh.json'), 'utf8'));
+  const en = JSON.parse(fs.readFileSync(path.join(ROOT, 'app', 'assets', 'i18n', 'en.json'), 'utf8'));
+  const combined = `${SOURCE}\n${localCliSource}`;
+  const keys = [...new Set(combined.match(/airLocalCli[A-Za-z]+/g))];
+  assert.ok(keys.length >= 14, `expected Local CLI keys, saw ${keys.join(', ')}`);
+  for (const key of keys) {
+    assert.ok(zh[key], `zh.json is missing ${key}`);
+    assert.ok(en[key], `en.json is missing ${key}`);
+  }
+});
+
 test('unified add-provider hub consolidates accounts, API keys, import, virtual, and ZCode/Kimi', () => {
   const admin = fs.readFileSync(path.join(ROOT, 'public', 'air-admin.js'), 'utf8');
   const renderProviderBody = admin.slice(admin.indexOf('function renderProvider(context)'), admin.indexOf('function renderSecrets(context)'));

@@ -53,6 +53,9 @@ const BACKUP_KEEP: usize = 20;
 const OAUTH_MESSAGE: &str = "账号类线路的 OAuth 凭据不能复制到终端（刷新令牌会互相作废）";
 const CLI_RELAY_MESSAGE: &str =
     "远程 CLI 模式由远端运行 CLI，不支持同步到本地终端配置（关闭远程 CLI 后可同步 HTTP 中转配置）";
+const LOCAL_PROXY_PORT_MISSING: &str = "当前无法确定本机 MultiCC 代理端口，暂不支持本机代理同步";
+pub const LOCAL_PROXY_TOKEN: &str = "multicc-local-proxy";
+const VENDOR_PROVIDER_KEY: &str = "multicc_sync";
 
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 
@@ -89,17 +92,31 @@ impl SyncError {
     }
 }
 
-/// Where the two CLI config files live.
+/// Where each supported local CLI stores its user-level config file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paths {
     pub claude: PathBuf,
     pub codex: PathBuf,
     pub codex_home: PathBuf,
+    pub opencode: PathBuf,
+    pub zcode_cli: PathBuf,
+    pub zcode_v2: PathBuf,
+    pub kimi_cred: PathBuf,
 }
 
 /// `CLAUDE_CONFIG_DIR` replaces `~/.claude` and `CODEX_HOME` replaces
 /// `~/.codex`, exactly like the CLIs themselves. Empty values fall back.
 pub fn paths(home: &Path, claude_config_dir: Option<&Path>, codex_home: Option<&Path>) -> Paths {
+    paths_all(home, claude_config_dir, codex_home, None, None)
+}
+
+pub fn paths_all(
+    home: &Path,
+    claude_config_dir: Option<&Path>,
+    codex_home: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+    kimi_code_home: Option<&Path>,
+) -> Paths {
     let claude_dir = claude_config_dir
         .filter(|path| !path.as_os_str().is_empty())
         .map(Path::to_path_buf)
@@ -108,10 +125,22 @@ pub fn paths(home: &Path, claude_config_dir: Option<&Path>, codex_home: Option<&
         .filter(|path| !path.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| home.join(".codex"));
+    let config_home = xdg_config_home
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join(".config"));
+    let kimi_home = kimi_code_home
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join(".kimi-code"));
     Paths {
         claude: claude_dir.join("settings.json"),
         codex: codex_home.join("config.toml"),
         codex_home,
+        opencode: config_home.join("opencode").join("opencode.json"),
+        zcode_cli: home.join(".zcode").join("cli").join("config.json"),
+        zcode_v2: home.join(".zcode").join("v2").join("provider_config.json"),
+        kimi_cred: kimi_home.join("credentials").join("manual.json"),
     }
 }
 
@@ -124,7 +153,15 @@ fn env_path(name: &str) -> Option<PathBuf> {
 pub fn paths_from_env(home: &Path) -> Paths {
     let claude = env_path("CLAUDE_CONFIG_DIR");
     let codex = env_path("CODEX_HOME");
-    paths(home, claude.as_deref(), codex.as_deref())
+    let xdg = env_path("XDG_CONFIG_HOME");
+    let kimi = env_path("KIMI_CODE_HOME");
+    paths_all(
+        home,
+        claude.as_deref(),
+        codex.as_deref(),
+        xdg.as_deref(),
+        kimi.as_deref(),
+    )
 }
 
 /// `provider_store::records` is crate-private; callers outside the crate (the
@@ -213,6 +250,330 @@ fn claude_credentials(env: &Map<String, Value>) -> (String, String) {
 
 fn normalized_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_string()
+}
+
+fn sdk_base(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.to_ascii_lowercase().ends_with("/v1") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/v1")
+    }
+}
+
+fn encode_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
+fn decode_segment(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            let val = u8::from_str_radix(hex, 16).ok()?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Build the loopback MultiCC proxy URL for a provider so standalone OAuth
+/// accounts and virtual pools can also serve a plain local terminal.
+pub fn local_proxy_url(app_type: &str, provider_id: &str, port: u16) -> String {
+    let encoded = encode_segment(provider_id);
+    if app_type == "codex" {
+        format!("http://127.0.0.1:{port}/codex-proxy/{encoded}")
+    } else {
+        format!("http://127.0.0.1:{port}/claude-proxy/{encoded}/remote")
+    }
+}
+
+/// Parse a loopback MultiCC proxy URL back into `(app_type, provider_id)`.
+/// Non-loopback URLs (remote relay shares) return `None`.
+pub fn parse_local_proxy_url(raw: &str) -> Option<(String, String)> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    let host = parsed.host_str()?;
+    if !matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]") {
+        return None;
+    }
+    let path = parsed.path().trim_end_matches('/');
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    match parts.as_slice() {
+        [prefix, id, remote] | [prefix, id, remote, "v1"]
+            if prefix.eq_ignore_ascii_case("claude-proxy")
+                && remote.eq_ignore_ascii_case("remote")
+                && !id.is_empty() =>
+        {
+            Some(("claude".to_string(), decode_segment(id)?))
+        }
+        [prefix, id] | [prefix, id, "v1"]
+            if prefix.eq_ignore_ascii_case("codex-proxy") && !id.is_empty() =>
+        {
+            Some(("codex".to_string(), decode_segment(id)?))
+        }
+        _ => None,
+    }
+}
+
+fn find_provider_record<'a>(
+    records: &'a [Value],
+    app_type: &str,
+    provider_id: &str,
+) -> Option<&'a Value> {
+    records
+        .iter()
+        .find(|record| record_id(record) == provider_id && record_app_type(record) == app_type)
+}
+
+fn is_virtual_record(record: &Value) -> bool {
+    record.get("virtual").is_some_and(Value::is_object)
+}
+
+fn provider_name_of(record: &Value, fallback: &str) -> String {
+    record
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+fn provider_models_of(record: &Value, app_type: &str) -> (String, Vec<String>) {
+    let config = settings_config(record);
+    let mut primary = record
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if primary.is_empty() {
+        if app_type == "claude" {
+            let env = string_env(&object_of(config.get("env")));
+            primary = env_text(&env, "ANTHROPIC_MODEL");
+        } else if let Some(toml) = config.get("config").and_then(Value::as_str) {
+            if let Ok(doc) = toml.parse::<DocumentMut>() {
+                primary = doc
+                    .get("model")
+                    .and_then(Item::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+            }
+        }
+    }
+    let mut models = Vec::new();
+    let mut push = |m: &str| {
+        let m = m.trim();
+        if !m.is_empty() && !models.iter().any(|existing: &String| existing == m) {
+            models.push(m.to_string());
+        }
+    };
+    push(&primary);
+    for key in ["modelOptions", "models"] {
+        if let Some(arr) = record.get(key).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    push(s);
+                }
+            }
+        }
+    }
+    if primary.is_empty() {
+        if let Some(first) = models.first() {
+            primary = first.clone();
+        }
+    }
+    (primary, models)
+}
+
+struct ResolvedEndpoint {
+    app_type: String,
+    provider_id: String,
+    name: String,
+    base_url: String,
+    api_key: String,
+    model: String,
+    models: Vec<String>,
+    mode: &'static str,
+}
+
+fn resolve_endpoint(
+    records: &[Value],
+    app_type: &str,
+    provider_id: &str,
+    via_local_proxy: bool,
+    local_proxy_port: Option<u16>,
+) -> Result<ResolvedEndpoint, SyncError> {
+    let record =
+        find_provider_record(records, app_type, provider_id).ok_or_else(SyncError::not_found)?;
+    let config = settings_config(record);
+    if is_cli_relay(&config) {
+        return Err(SyncError::cli_relay());
+    }
+    let name = provider_name_of(record, provider_id);
+    let (model, models) = provider_models_of(record, app_type);
+    if via_local_proxy {
+        let port = local_proxy_port.filter(|&p| p > 0).ok_or_else(|| {
+            SyncError::new(503, "LOCAL_PROXY_UNAVAILABLE", LOCAL_PROXY_PORT_MISSING)
+        })?;
+        return Ok(ResolvedEndpoint {
+            app_type: app_type.to_string(),
+            provider_id: provider_id.to_string(),
+            name,
+            base_url: local_proxy_url(app_type, provider_id, port),
+            api_key: LOCAL_PROXY_TOKEN.to_string(),
+            model,
+            models,
+            mode: "local_proxy",
+        });
+    }
+    if is_virtual_record(record) {
+        return Err(SyncError::new(
+            422,
+            "PROVIDER_UNSUPPORTED",
+            "虚拟组合线路需要经 MultiCC 本机代理同步到终端",
+        ));
+    }
+    if app_type == "claude" {
+        let env = string_env(&object_of(config.get("env")));
+        let (base, token) = claude_credentials(&env);
+        if base.is_empty() && token.is_empty() {
+            return Err(SyncError::oauth());
+        }
+        let base_url = if base.is_empty() {
+            "https://api.anthropic.com".to_string()
+        } else {
+            base
+        };
+        Ok(ResolvedEndpoint {
+            app_type: "claude".to_string(),
+            provider_id: provider_id.to_string(),
+            name,
+            base_url,
+            api_key: token,
+            model,
+            models,
+            mode: "direct",
+        })
+    } else if app_type == "codex" {
+        let toml = config
+            .get("config")
+            .filter(|value| value.is_string())
+            .map(js_string)
+            .unwrap_or_default();
+        let auth = object_of(config.get("auth"));
+        let api_key = auth
+            .get("OPENAI_API_KEY")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let base_url = toml
+            .parse::<DocumentMut>()
+            .ok()
+            .and_then(|doc| provider_table(&doc))
+            .and_then(|item| {
+                item.as_table()
+                    .and_then(|t| t.get("base_url"))
+                    .and_then(Item::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if base_url.is_empty() && api_key.is_empty() {
+            return Err(SyncError::oauth());
+        }
+        let base_url = if base_url.is_empty() {
+            "https://api.openai.com/v1".to_string()
+        } else {
+            base_url
+        };
+        Ok(ResolvedEndpoint {
+            app_type: "codex".to_string(),
+            provider_id: provider_id.to_string(),
+            name,
+            base_url,
+            api_key,
+            model,
+            models,
+            mode: "direct",
+        })
+    } else {
+        Err(SyncError::not_found())
+    }
+}
+
+fn claude_local_proxy_env(
+    endpoint: &ResolvedEndpoint,
+    record: Option<&Value>,
+) -> Map<String, Value> {
+    let mut additions = Map::new();
+    additions.insert(
+        "ANTHROPIC_BASE_URL".into(),
+        Value::String(endpoint.base_url.clone()),
+    );
+    additions.insert(
+        "ANTHROPIC_AUTH_TOKEN".into(),
+        Value::String(endpoint.api_key.clone()),
+    );
+    if !endpoint.model.is_empty() {
+        additions.insert(
+            "ANTHROPIC_MODEL".into(),
+            Value::String(endpoint.model.clone()),
+        );
+    }
+    if let Some(rec) = record {
+        let env = claude_env(rec);
+        for key in [
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "ANTHROPIC_SMALL_FAST_MODEL",
+        ] {
+            let val = env_text(&env, key);
+            if !val.is_empty() {
+                additions.insert(key.into(), Value::String(val));
+            }
+        }
+    }
+    additions
+}
+
+fn codex_local_proxy_toml(endpoint: &ResolvedEndpoint) -> String {
+    let mut doc = DocumentMut::new();
+    if !endpoint.model.is_empty() {
+        doc["model"] = toml_edit::value(endpoint.model.clone());
+    }
+    doc["model_provider"] = toml_edit::value(CODEX_TABLE);
+    let mut providers = Table::new();
+    providers.set_implicit(true);
+    let mut table = Table::new();
+    table["name"] = toml_edit::value(format!("MultiCC · {}", endpoint.name));
+    table["base_url"] = toml_edit::value(endpoint.base_url.clone());
+    table["wire_api"] = toml_edit::value("responses");
+    table["requires_openai_auth"] = toml_edit::value(false);
+    providers.insert(CODEX_TABLE, Item::Table(table));
+    doc["model_providers"] = Item::Table(providers);
+    doc.to_string()
 }
 
 fn credentials_match(
@@ -616,6 +977,15 @@ fn claude_status(path: &Path, records: &[Value]) -> Value {
         out.insert("state".into(), json!("official"));
         return Value::Object(out);
     }
+    if let Some((proxy_type, proxy_id)) = parse_local_proxy_url(&base) {
+        if proxy_type == "claude" {
+            out.insert("providerId".into(), json!(proxy_id));
+            out.insert("state".into(), json!("provider"));
+            out.insert("mode".into(), json!("local_proxy"));
+            out.insert("baseUrl".into(), json!(base));
+            return Value::Object(out);
+        }
+    }
     let local = (base.as_str(), token.as_str());
     let matched = records.iter().find_map(|record| {
         if record_app_type(record) != "claude" {
@@ -636,6 +1006,7 @@ fn claude_status(path: &Path, records: &[Value]) -> Value {
         Some(id) => {
             out.insert("providerId".into(), json!(id));
             out.insert("state".into(), json!("provider"));
+            out.insert("mode".into(), json!("direct"));
         }
         None => {
             out.insert("providerId".into(), Value::Null);
@@ -690,6 +1061,15 @@ fn codex_status(path: &Path, records: &[Value]) -> Value {
         .unwrap_or_default()
         .trim()
         .to_string();
+    if let Some((proxy_type, proxy_id)) = parse_local_proxy_url(&base) {
+        if proxy_type == "codex" {
+            out.insert("providerId".into(), json!(proxy_id));
+            out.insert("state".into(), json!("provider"));
+            out.insert("mode".into(), json!("local_proxy"));
+            out.insert("baseUrl".into(), json!(base));
+            return Value::Object(out);
+        }
+    }
     let matched = records.iter().find_map(|record| {
         if record_app_type(record) != "codex" {
             return None;
@@ -719,6 +1099,224 @@ fn codex_status(path: &Path, records: &[Value]) -> Value {
         Some(id) => {
             out.insert("providerId".into(), json!(id));
             out.insert("state".into(), json!("provider"));
+            out.insert("mode".into(), json!("direct"));
+        }
+        None => {
+            out.insert("providerId".into(), Value::Null);
+            out.insert("state".into(), json!("unknown"));
+        }
+    }
+    if !base.is_empty() {
+        out.insert("baseUrl".into(), json!(base));
+    }
+    Value::Object(out)
+}
+
+fn vendor_state_match(
+    state_entry: Option<&Map<String, Value>>,
+    base_url: &str,
+    records: &[Value],
+) -> Option<(String, String, &'static str)> {
+    if let Some((proxy_type, proxy_id)) = parse_local_proxy_url(base_url) {
+        return Some((proxy_id, proxy_type, "local_proxy"));
+    }
+    if let Some(entry) = state_entry {
+        let saved_base = entry
+            .get("baseUrl")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let saved_id = entry
+            .get("providerId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let saved_type = entry
+            .get("appType")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let saved_mode = if entry.get("mode").and_then(Value::as_str) == Some("local_proxy") {
+            "local_proxy"
+        } else {
+            "direct"
+        };
+        if !saved_id.is_empty()
+            && !saved_base.is_empty()
+            && normalized_url(saved_base) == normalized_url(base_url)
+        {
+            return Some((saved_id.to_string(), saved_type.to_string(), saved_mode));
+        }
+    }
+    let norm = normalized_url(base_url);
+    if norm.is_empty() {
+        return None;
+    }
+    for record in records {
+        let app_type = record_app_type(record);
+        if app_type == "claude" {
+            let env = claude_env(record);
+            let (base, _) = claude_credentials(&env);
+            if !base.is_empty()
+                && (normalized_url(&base) == norm || normalized_url(&sdk_base(&base)) == norm)
+            {
+                return Some((
+                    record_id(record).to_string(),
+                    "claude".to_string(),
+                    "direct",
+                ));
+            }
+        } else if app_type == "codex" {
+            let cfg = settings_config(record);
+            if let Some(toml) = cfg.get("config").and_then(Value::as_str) {
+                if let Some(base) = toml
+                    .parse::<DocumentMut>()
+                    .ok()
+                    .and_then(|doc| provider_table(&doc))
+                    .and_then(|item| {
+                        item.as_table()
+                            .and_then(|t| t.get("base_url"))
+                            .and_then(Item::as_str)
+                            .map(str::to_string)
+                    })
+                {
+                    if !base.is_empty() && normalized_url(&base) == norm {
+                        return Some((
+                            record_id(record).to_string(),
+                            "codex".to_string(),
+                            "direct",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn opencode_status(path: &Path, records: &[Value], state: &Map<String, Value>) -> Value {
+    let mut out = Map::new();
+    out.insert("configPath".into(), json!(path.to_string_lossy()));
+    let Some(text) = read_text(path) else {
+        out.insert("providerId".into(), Value::Null);
+        out.insert("state".into(), json!("official"));
+        return Value::Object(out);
+    };
+    let Ok(Value::Object(root)) = crate::json_lenient::from_str::<Value>(&text) else {
+        out.insert("providerId".into(), Value::Null);
+        out.insert("state".into(), json!("unknown"));
+        return Value::Object(out);
+    };
+    let synced = root
+        .get("provider")
+        .and_then(Value::as_object)
+        .and_then(|p| p.get(VENDOR_PROVIDER_KEY))
+        .and_then(Value::as_object);
+    let Some(synced) = synced else {
+        out.insert("providerId".into(), Value::Null);
+        out.insert("state".into(), json!("official"));
+        return Value::Object(out);
+    };
+    let base = synced
+        .get("options")
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("baseURL"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let entry = state.get("opencode").and_then(Value::as_object);
+    match vendor_state_match(entry, &base, records) {
+        Some((id, app_type, mode)) => {
+            out.insert("providerId".into(), json!(id));
+            out.insert("providerAppType".into(), json!(app_type));
+            out.insert("state".into(), json!("provider"));
+            out.insert("mode".into(), json!(mode));
+        }
+        None => {
+            out.insert("providerId".into(), Value::Null);
+            out.insert("state".into(), json!("unknown"));
+        }
+    }
+    if !base.is_empty() {
+        out.insert("baseUrl".into(), json!(base));
+    }
+    Value::Object(out)
+}
+
+fn zcode_status(path: &Path, records: &[Value], state: &Map<String, Value>) -> Value {
+    let mut out = Map::new();
+    out.insert("configPath".into(), json!(path.to_string_lossy()));
+    let Some(text) = read_text(path) else {
+        out.insert("providerId".into(), Value::Null);
+        out.insert("state".into(), json!("official"));
+        return Value::Object(out);
+    };
+    let Ok(Value::Object(root)) = crate::json_lenient::from_str::<Value>(&text) else {
+        out.insert("providerId".into(), Value::Null);
+        out.insert("state".into(), json!("unknown"));
+        return Value::Object(out);
+    };
+    let synced = root
+        .get("provider")
+        .and_then(Value::as_object)
+        .and_then(|p| p.get(VENDOR_PROVIDER_KEY))
+        .and_then(Value::as_object);
+    let Some(synced) = synced else {
+        out.insert("providerId".into(), Value::Null);
+        out.insert("state".into(), json!("official"));
+        return Value::Object(out);
+    };
+    let base = synced
+        .get("options")
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("baseURL"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let entry = state.get("zcode").and_then(Value::as_object);
+    match vendor_state_match(entry, &base, records) {
+        Some((id, app_type, mode)) => {
+            out.insert("providerId".into(), json!(id));
+            out.insert("providerAppType".into(), json!(app_type));
+            out.insert("state".into(), json!("provider"));
+            out.insert("mode".into(), json!(mode));
+        }
+        None => {
+            out.insert("providerId".into(), Value::Null);
+            out.insert("state".into(), json!("unknown"));
+        }
+    }
+    if !base.is_empty() {
+        out.insert("baseUrl".into(), json!(base));
+    }
+    Value::Object(out)
+}
+
+fn kimi_status(path: &Path, records: &[Value], state: &Map<String, Value>) -> Value {
+    let mut out = Map::new();
+    out.insert("configPath".into(), json!(path.to_string_lossy()));
+    let Some(text) = read_text(path) else {
+        out.insert("providerId".into(), Value::Null);
+        out.insert("state".into(), json!("official"));
+        return Value::Object(out);
+    };
+    let Ok(Value::Object(root)) = crate::json_lenient::from_str::<Value>(&text) else {
+        out.insert("providerId".into(), Value::Null);
+        out.insert("state".into(), json!("unknown"));
+        return Value::Object(out);
+    };
+    let base = root
+        .get("baseURL")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let entry = state.get("kimi").and_then(Value::as_object);
+    match vendor_state_match(entry, &base, records) {
+        Some((id, app_type, mode)) => {
+            out.insert("providerId".into(), json!(id));
+            out.insert("providerAppType".into(), json!(app_type));
+            out.insert("state".into(), json!("provider"));
+            out.insert("mode".into(), json!(mode));
         }
         None => {
             out.insert("providerId".into(), Value::Null);
@@ -733,9 +1331,22 @@ fn codex_status(path: &Path, records: &[Value]) -> Value {
 
 /// `GET /api/providers/local-cli`. Never returns credentials.
 pub fn local_state(paths: &Paths, records: &[Value]) -> Value {
+    let empty = Map::new();
+    local_state_with_state(paths, records, &empty)
+}
+
+pub fn local_state_in(data_root: &Path, paths: &Paths, records: &[Value]) -> Value {
+    let state = read_state(data_root);
+    local_state_with_state(paths, records, &state)
+}
+
+fn local_state_with_state(paths: &Paths, records: &[Value], state: &Map<String, Value>) -> Value {
     json!({
         "claude": claude_status(&paths.claude, records),
         "codex": codex_status(&paths.codex, records),
+        "opencode": opencode_status(&paths.opencode, records, state),
+        "zcode": zcode_status(&paths.zcode_cli, records, state),
+        "kimi": kimi_status(&paths.kimi_cred, records, state),
     })
 }
 
@@ -747,15 +1358,20 @@ pub struct SyncRequest<'a> {
     pub records: &'a [Value],
     pub app_type: &'a str,
     pub provider_id: &'a str,
+    pub target_cli: Option<&'a str>,
+    pub via_local_proxy: bool,
+    pub reset: bool,
+    pub local_proxy_port: Option<u16>,
 }
 
 #[derive(Debug)]
 pub struct SyncReport {
-    /// Target config files (always one today). These are the files the caller
-    /// should show to the user; `changed` says whether bytes were replaced.
+    /// Target config files written or removed.
     pub files: Vec<PathBuf>,
     pub backup_dir: Option<PathBuf>,
     pub changed: bool,
+    pub target_cli: String,
+    pub mode: &'static str,
 }
 
 fn now_stamp() -> String {
@@ -859,20 +1475,505 @@ fn write_private(path: &Path, text: &str) -> Result<(), SyncError> {
         .map_err(|error| SyncError::io("写入本地配置", &error))
 }
 
+fn parse_json_object(text: &str, cli_label: &str) -> Result<Map<String, Value>, SyncError> {
+    match crate::json_lenient::from_str::<Value>(text) {
+        Ok(Value::Object(map)) => Ok(map),
+        _ => Err(SyncError::new(
+            409,
+            "LOCAL_CONFIG_INVALID",
+            format!("本地 {cli_label} 配置不是有效的 JSON 对象，已停止同步（不会覆盖）"),
+        )),
+    }
+}
+
+fn restore_json_model(root: &mut Map<String, Value>, entry: Option<&Map<String, Value>>) {
+    let Some(entry) = entry else { return };
+    let applied = entry.get("appliedModel").and_then(Value::as_str);
+    let current = root.get("model").and_then(Value::as_str);
+    if applied.is_some() && applied == current {
+        match entry.get("previousModel").and_then(Value::as_str) {
+            Some(prev) if !prev.is_empty() => {
+                root.insert("model".into(), Value::String(prev.to_string()));
+            }
+            _ => {
+                root.remove("model");
+            }
+        }
+    }
+}
+
+fn sync_opencode(request: &SyncRequest<'_>) -> Result<SyncReport, SyncError> {
+    let path = &request.paths.opencode;
+    let existing = read_optional(path)?;
+    let mut root = match existing.as_deref() {
+        Some(text) if !text.trim().is_empty() => parse_json_object(text, "OpenCode")?,
+        _ => Map::new(),
+    };
+    let original_state = read_state(request.data_root);
+    let mut state = original_state.clone();
+    let is_reset = request.reset
+        || matches!(
+            request.provider_id,
+            "claude-official" | "codex-official" | "native"
+        );
+    let mode = if is_reset {
+        let prev_entry = state.get("opencode").and_then(Value::as_object).cloned();
+        restore_json_model(&mut root, prev_entry.as_ref());
+        if let Some(providers) = root.get_mut("provider").and_then(Value::as_object_mut) {
+            providers.remove(VENDOR_PROVIDER_KEY);
+            if providers.is_empty() {
+                root.remove("provider");
+            }
+        }
+        if let Some(enabled) = root
+            .get_mut("enabled_providers")
+            .and_then(Value::as_array_mut)
+        {
+            enabled.retain(|v| v.as_str() != Some(VENDOR_PROVIDER_KEY));
+            if enabled.is_empty() {
+                root.remove("enabled_providers");
+            }
+        }
+        state.remove("opencode");
+        "official"
+    } else {
+        let ep = resolve_endpoint(
+            request.records,
+            request.app_type,
+            request.provider_id,
+            request.via_local_proxy,
+            request.local_proxy_port,
+        )?;
+        let anthropic = ep.app_type == "claude";
+        let base_url = if anthropic {
+            sdk_base(&ep.base_url)
+        } else {
+            ep.base_url.clone()
+        };
+        let mut options = Map::new();
+        options.insert("baseURL".into(), json!(base_url));
+        if !ep.api_key.is_empty() {
+            options.insert("apiKey".into(), json!(ep.api_key));
+        }
+        let mut models = Map::new();
+        for m in &ep.models {
+            models.insert(m.clone(), json!({ "name": m }));
+        }
+        let mut entry_obj = Map::new();
+        entry_obj.insert(
+            "npm".into(),
+            json!(if anthropic {
+                "@ai-sdk/anthropic"
+            } else {
+                "@ai-sdk/openai"
+            }),
+        );
+        entry_obj.insert("name".into(), json!(ep.name));
+        entry_obj.insert("options".into(), Value::Object(options));
+        if !models.is_empty() {
+            entry_obj.insert("models".into(), Value::Object(models));
+        }
+        let mut providers = object_of(root.get("provider"));
+        providers.insert(VENDOR_PROVIDER_KEY.into(), Value::Object(entry_obj));
+        root.insert("provider".into(), Value::Object(providers));
+        if let Some(enabled) = root
+            .get_mut("enabled_providers")
+            .and_then(Value::as_array_mut)
+        {
+            if !enabled
+                .iter()
+                .any(|v| v.as_str() == Some(VENDOR_PROVIDER_KEY))
+            {
+                enabled.push(json!(VENDOR_PROVIDER_KEY));
+            }
+        }
+        let prev_entry = state.get("opencode").and_then(Value::as_object).cloned();
+        let prev_model = prev_entry
+            .as_ref()
+            .and_then(|e| e.get("previousModel").cloned())
+            .unwrap_or_else(|| root.get("model").cloned().unwrap_or(Value::Null));
+        let applied_model = if !ep.model.is_empty() {
+            let qualified = format!("{VENDOR_PROVIDER_KEY}/{}", ep.model);
+            root.insert("model".into(), json!(qualified));
+            json!(qualified)
+        } else {
+            Value::Null
+        };
+        state.insert(
+            "opencode".into(),
+            json!({
+                "providerId": ep.provider_id,
+                "appType": ep.app_type,
+                "mode": ep.mode,
+                "baseUrl": base_url,
+                "previousModel": prev_model,
+                "appliedModel": applied_model,
+            }),
+        );
+        ep.mode
+    };
+    let mut next = serde_json::to_string_pretty(&Value::Object(root))
+        .map_err(|_| SyncError::new(500, "LOCAL_CLI_SYNC_FAILED", "生成 OpenCode 配置失败"))?;
+    next.push('\n');
+    let changed = existing.as_deref() != Some(next.as_str());
+    let files = vec![path.clone()];
+    let backup_dir = if changed {
+        let b = create_backup(request.data_root, "opencode", &files)?;
+        write_private(path, &next)?;
+        Some(b)
+    } else {
+        None
+    };
+    if state != original_state {
+        write_state(request.data_root, &state)?;
+    }
+    Ok(SyncReport {
+        files,
+        backup_dir,
+        changed,
+        target_cli: "opencode".to_string(),
+        mode,
+    })
+}
+
+fn sync_zcode(request: &SyncRequest<'_>) -> Result<SyncReport, SyncError> {
+    let cli_path = &request.paths.zcode_cli;
+    let v2_path = &request.paths.zcode_v2;
+    let cli_existing = read_optional(cli_path)?;
+    let v2_existing = read_optional(v2_path)?;
+    let mut cli_root = match cli_existing.as_deref() {
+        Some(text) if !text.trim().is_empty() => parse_json_object(text, "ZCode")?,
+        _ => Map::new(),
+    };
+    let mut v2_root = match v2_existing.as_deref() {
+        Some(text) if !text.trim().is_empty() => parse_json_object(text, "ZCode v2")?,
+        _ => Map::new(),
+    };
+    let original_state = read_state(request.data_root);
+    let mut state = original_state.clone();
+    let is_reset = request.reset
+        || matches!(
+            request.provider_id,
+            "claude-official" | "codex-official" | "native"
+        );
+    let mode = if is_reset {
+        let prev_entry = state.get("zcode").and_then(Value::as_object).cloned();
+        restore_json_model(&mut cli_root, prev_entry.as_ref());
+        if let Some(providers) = cli_root.get_mut("provider").and_then(Value::as_object_mut) {
+            providers.remove(VENDOR_PROVIDER_KEY);
+            if providers.is_empty() {
+                cli_root.remove("provider");
+            }
+        }
+        if let Some(rules) = v2_root
+            .get_mut("config")
+            .and_then(Value::as_object_mut)
+            .and_then(|c| c.get_mut("providerConfigRules"))
+            .and_then(Value::as_object_mut)
+            .and_then(|p| p.get_mut("providerRules"))
+            .and_then(Value::as_array_mut)
+        {
+            rules.retain(|r| {
+                r.get("providerId").and_then(Value::as_str) != Some(VENDOR_PROVIDER_KEY)
+            });
+        }
+        state.remove("zcode");
+        "official"
+    } else {
+        let ep = resolve_endpoint(
+            request.records,
+            request.app_type,
+            request.provider_id,
+            request.via_local_proxy,
+            request.local_proxy_port,
+        )?;
+        let anthropic = ep.app_type == "claude";
+        let base_url = if anthropic {
+            sdk_base(&ep.base_url)
+        } else {
+            ep.base_url.clone()
+        };
+        let mut opts = Map::new();
+        opts.insert("baseURL".into(), json!(base_url));
+        if !ep.api_key.is_empty() {
+            opts.insert("apiKey".into(), json!(ep.api_key));
+        }
+        let mut defs = Map::new();
+        for m in &ep.models {
+            defs.insert(m.clone(), json!({ "id": m }));
+        }
+        let mut providers = object_of(cli_root.get("provider"));
+        providers.insert(
+            VENDOR_PROVIDER_KEY.into(),
+            json!({
+                "kind": if anthropic { "anthropic" } else { "openai" },
+                "options": Value::Object(opts),
+                "models": Value::Object(defs),
+            }),
+        );
+        cli_root.insert("provider".into(), Value::Object(providers));
+        let prev_entry = state.get("zcode").and_then(Value::as_object).cloned();
+        let prev_model = prev_entry
+            .as_ref()
+            .and_then(|e| e.get("previousModel").cloned())
+            .unwrap_or_else(|| cli_root.get("model").cloned().unwrap_or(Value::Null));
+        let applied_model = if !ep.model.is_empty() {
+            let qualified = format!("{VENDOR_PROVIDER_KEY}/{}", ep.model);
+            cli_root.insert("model".into(), json!(qualified));
+            json!(qualified)
+        } else {
+            Value::Null
+        };
+
+        // Merge into v2/provider_config.json without clobbering other rules.
+        if !v2_root.contains_key("schemaVersion") {
+            v2_root.insert("schemaVersion".into(), json!(1));
+        }
+        let mut v2_cfg = object_of(v2_root.get("config"));
+        let mut pcr = object_of(v2_cfg.get("providerConfigRules"));
+        let mut rules = pcr
+            .get("providerRules")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        rules.retain(|r| r.get("providerId").and_then(Value::as_str) != Some(VENDOR_PROVIDER_KEY));
+        let mut rule = json!({
+            "providerId": VENDOR_PROVIDER_KEY,
+            "providerName": ep.name,
+            "enabled": true,
+            "config": {
+                "group": "standard-personal",
+                "access": { "type": "api-key", "apiKey": ep.api_key },
+                "api": { "type": if anthropic { "anthropic-messages" } else { "openai-responses" }, "baseUrl": base_url },
+            }
+        });
+        if !ep.models.is_empty() {
+            rule["config"]["personalModelIds"] = json!(ep.models);
+        }
+        rules.push(rule);
+        pcr.insert("providerRules".into(), Value::Array(rules));
+        v2_cfg.insert("providerConfigRules".into(), Value::Object(pcr));
+        if !v2_cfg.contains_key("modelConfigRules") {
+            v2_cfg.insert(
+                "modelConfigRules".into(),
+                json!({ "providerModelRules": [], "manualProviderModelRules": [] }),
+            );
+        }
+        v2_root.insert("config".into(), Value::Object(v2_cfg));
+
+        state.insert(
+            "zcode".into(),
+            json!({
+                "providerId": ep.provider_id,
+                "appType": ep.app_type,
+                "mode": ep.mode,
+                "baseUrl": base_url,
+                "previousModel": prev_model,
+                "appliedModel": applied_model,
+            }),
+        );
+        ep.mode
+    };
+    let mut cli_next = serde_json::to_string_pretty(&Value::Object(cli_root))
+        .map_err(|_| SyncError::new(500, "LOCAL_CLI_SYNC_FAILED", "生成 ZCode 配置失败"))?;
+    cli_next.push('\n');
+    let mut v2_next = serde_json::to_string_pretty(&Value::Object(v2_root))
+        .map_err(|_| SyncError::new(500, "LOCAL_CLI_SYNC_FAILED", "生成 ZCode v2 配置失败"))?;
+    v2_next.push('\n');
+    let cli_changed = cli_existing.as_deref() != Some(cli_next.as_str());
+    let v2_changed =
+        (!is_reset || v2_existing.is_some()) && v2_existing.as_deref() != Some(v2_next.as_str());
+    let changed = cli_changed || v2_changed;
+    let mut files = vec![cli_path.clone()];
+    if !is_reset || v2_existing.is_some() {
+        files.push(v2_path.clone());
+    }
+    let backup_dir = if changed {
+        let b = create_backup(request.data_root, "zcode", &files)?;
+        if cli_changed {
+            write_private(cli_path, &cli_next)?;
+        }
+        if v2_changed {
+            write_private(v2_path, &v2_next)?;
+        }
+        Some(b)
+    } else {
+        None
+    };
+    if state != original_state {
+        write_state(request.data_root, &state)?;
+    }
+    Ok(SyncReport {
+        files,
+        backup_dir,
+        changed,
+        target_cli: "zcode".to_string(),
+        mode,
+    })
+}
+
+fn sync_kimi(request: &SyncRequest<'_>) -> Result<SyncReport, SyncError> {
+    let path = &request.paths.kimi_cred;
+    let existing = read_optional(path)?;
+    let original_state = read_state(request.data_root);
+    let mut state = original_state.clone();
+    let is_reset = request.reset
+        || matches!(
+            request.provider_id,
+            "claude-official" | "codex-official" | "native"
+        );
+    let files = vec![path.clone()];
+    if is_reset {
+        state.remove("kimi");
+        let changed = existing.is_some();
+        let backup_dir = if changed {
+            let b = create_backup(request.data_root, "kimi", &files)?;
+            let _ = fs::remove_file(path);
+            Some(b)
+        } else {
+            None
+        };
+        if state != original_state {
+            write_state(request.data_root, &state)?;
+        }
+        return Ok(SyncReport {
+            files,
+            backup_dir,
+            changed,
+            target_cli: "kimi".to_string(),
+            mode: "official",
+        });
+    }
+    let ep = resolve_endpoint(
+        request.records,
+        request.app_type,
+        request.provider_id,
+        request.via_local_proxy,
+        request.local_proxy_port,
+    )?;
+    if ep.api_key.is_empty() {
+        return Err(SyncError::new(
+            422,
+            "PROVIDER_UNSUPPORTED",
+            "该线路缺少 API Key，无法直接写入 Kimi Code（可改用本机代理模式）",
+        ));
+    }
+    let mut payload = Map::new();
+    payload.insert("apiKey".into(), json!(ep.api_key));
+    if !ep.base_url.is_empty() {
+        payload.insert("baseURL".into(), json!(ep.base_url));
+    }
+    let mut next = serde_json::to_string_pretty(&Value::Object(payload))
+        .map_err(|_| SyncError::new(500, "LOCAL_CLI_SYNC_FAILED", "生成 Kimi 配置失败"))?;
+    next.push('\n');
+    state.insert(
+        "kimi".into(),
+        json!({
+            "providerId": ep.provider_id,
+            "appType": ep.app_type,
+            "mode": ep.mode,
+            "baseUrl": ep.base_url,
+        }),
+    );
+    let changed = existing.as_deref() != Some(next.as_str());
+    let backup_dir = if changed {
+        let b = create_backup(request.data_root, "kimi", &files)?;
+        write_private(path, &next)?;
+        Some(b)
+    } else {
+        None
+    };
+    if state != original_state {
+        write_state(request.data_root, &state)?;
+    }
+    Ok(SyncReport {
+        files,
+        backup_dir,
+        changed,
+        target_cli: "kimi".to_string(),
+        mode: ep.mode,
+    })
+}
+
 /// `POST /api/providers/:appType/:id/sync-local`.
 pub fn sync(request: &SyncRequest<'_>) -> Result<SyncReport, SyncError> {
+    let target_cli = request.target_cli.unwrap_or(request.app_type);
+    match target_cli {
+        "opencode" => return sync_opencode(request),
+        "zcode" => return sync_zcode(request),
+        "kimi" => return sync_kimi(request),
+        "claude" if request.app_type != "claude" => {
+            return Err(SyncError::new(
+                422,
+                "PROVIDER_UNSUPPORTED",
+                "Claude 终端只支持 Anthropic 协议线路",
+            ));
+        }
+        "codex" if request.app_type != "codex" => {
+            return Err(SyncError::new(
+                422,
+                "PROVIDER_UNSUPPORTED",
+                "Codex 终端只支持 OpenAI Responses 协议线路",
+            ));
+        }
+        "claude" | "codex" => {}
+        _ => return Err(SyncError::not_found()),
+    }
     let paths = request.paths;
-    let (path, next) = match request.app_type {
+    let (path, next, mode) = match target_cli {
         "claude" => {
-            let target = claude_target(request.records, request.provider_id)?;
+            let (target, mode) = if request.reset || request.provider_id == "claude-official" {
+                (ClaudeTarget::Official, "official")
+            } else if request.via_local_proxy {
+                let ep = resolve_endpoint(
+                    request.records,
+                    "claude",
+                    request.provider_id,
+                    true,
+                    request.local_proxy_port,
+                )?;
+                let rec = find_provider_record(request.records, "claude", request.provider_id);
+                (
+                    ClaudeTarget::Env(claude_local_proxy_env(&ep, rec)),
+                    "local_proxy",
+                )
+            } else {
+                (
+                    claude_target(request.records, request.provider_id)?,
+                    "direct",
+                )
+            };
             let existing = read_optional(&paths.claude)?;
             (
                 paths.claude.clone(),
                 merge_claude_settings(existing.as_deref(), &target)?,
+                mode,
             )
         }
         "codex" => {
-            let target = codex_target(request.records, request.provider_id)?;
+            let (target, mode) = if request.reset || request.provider_id == "codex-official" {
+                (CodexTarget::Official, "official")
+            } else if request.via_local_proxy {
+                let ep = resolve_endpoint(
+                    request.records,
+                    "codex",
+                    request.provider_id,
+                    true,
+                    request.local_proxy_port,
+                )?;
+                (
+                    CodexTarget::Provider {
+                        toml: codex_local_proxy_toml(&ep),
+                        api_key: ep.api_key,
+                    },
+                    "local_proxy",
+                )
+            } else {
+                (
+                    codex_target(request.records, request.provider_id)?,
+                    "direct",
+                )
+            };
             let existing = read_optional(&paths.codex)?;
             (
                 paths.codex.clone(),
@@ -883,6 +1984,7 @@ pub fn sync(request: &SyncRequest<'_>) -> Result<SyncReport, SyncError> {
                     &paths.codex_home,
                     request.data_root,
                 )?,
+                mode,
             )
         }
         _ => return Err(SyncError::not_found()),
@@ -894,14 +1996,18 @@ pub fn sync(request: &SyncRequest<'_>) -> Result<SyncReport, SyncError> {
             files,
             backup_dir: None,
             changed: false,
+            target_cli: target_cli.to_string(),
+            mode,
         });
     }
-    let backup_dir = create_backup(request.data_root, request.app_type, &files)?;
+    let backup_dir = create_backup(request.data_root, target_cli, &files)?;
     write_private(&path, &next)?;
     Ok(SyncReport {
         files,
         backup_dir: Some(backup_dir),
         changed: true,
+        target_cli: target_cli.to_string(),
+        mode,
     })
 }
 
@@ -1227,6 +2333,10 @@ mod tests {
             records: &records,
             app_type: "claude",
             provider_id: "p1",
+            target_cli: None,
+            via_local_proxy: false,
+            reset: false,
+            local_proxy_port: None,
         };
         let report = sync_at(&request).unwrap();
         assert!(report.changed);
@@ -1254,17 +2364,17 @@ mod tests {
         fs::create_dir_all(&data).unwrap();
         fs::create_dir_all(&home).unwrap();
         let records = vec![claude_record("p1", "https://relay", "tok")];
-        let paths = Paths {
-            claude: home.join("settings.json"),
-            codex: home.join("config.toml"),
-            codex_home: home.to_path_buf(),
-        };
+        let paths = paths(&home, Some(&home), Some(&home));
         let request = SyncRequest {
             data_root: &data,
             paths: &paths,
             records: &records,
             app_type: "claude",
             provider_id: "p1",
+            target_cli: None,
+            via_local_proxy: false,
+            reset: false,
+            local_proxy_port: None,
         };
         assert!(sync_at(&request).unwrap().changed);
         let second = sync_at(&request).unwrap();
@@ -1292,6 +2402,18 @@ mod tests {
             PathBuf::from("/home/u/.claude/settings.json")
         );
         assert_eq!(defaults.codex, PathBuf::from("/home/u/.codex/config.toml"));
+        assert_eq!(
+            defaults.opencode,
+            PathBuf::from("/home/u/.config/opencode/opencode.json")
+        );
+        assert_eq!(
+            defaults.zcode_cli,
+            PathBuf::from("/home/u/.zcode/cli/config.json")
+        );
+        assert_eq!(
+            defaults.kimi_cred,
+            PathBuf::from("/home/u/.kimi-code/credentials/manual.json")
+        );
     }
 
     #[test]
@@ -1317,17 +2439,17 @@ mod tests {
             }
         });
         let records = vec![claude, codex];
-        let paths = Paths {
-            claude: home.join("settings.json"),
-            codex: home.join("config.toml"),
-            codex_home: home.to_path_buf(),
-        };
+        let paths = paths(&home, Some(&home), Some(&home));
         let claude_err = sync_at(&SyncRequest {
             data_root: &data,
             paths: &paths,
             records: &records,
             app_type: "claude",
             provider_id: "c-relay",
+            target_cli: None,
+            via_local_proxy: false,
+            reset: false,
+            local_proxy_port: None,
         })
         .unwrap_err();
         assert_eq!(claude_err.status, 422);
@@ -1339,6 +2461,10 @@ mod tests {
             records: &records,
             app_type: "codex",
             provider_id: "x-relay",
+            target_cli: None,
+            via_local_proxy: false,
+            reset: false,
+            local_proxy_port: None,
         })
         .unwrap_err();
         assert_eq!(codex_err.status, 422);
@@ -1352,6 +2478,213 @@ mod tests {
         let state = local_state(&paths, &records);
         assert_eq!(state["claude"]["state"], "unknown");
         assert!(state["claude"]["providerId"].is_null());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn local_proxy_sync_supports_oauth_accounts_and_virtual_pools() {
+        let dir = temp("local-proxy");
+        let data = dir.join("data");
+        let home = dir.join("home");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let oauth_claude = json!({
+            "id": "claude-official-0123456789abcdef",
+            "appType": "claude",
+            "name": "Claude Work",
+            "officialAccountId": "0123456789abcdef",
+            "isOfficial": true,
+            "model": "claude-opus-4-6"
+        });
+        let virtual_codex = json!({
+            "id": "virtual-codex-pool",
+            "appType": "codex",
+            "name": "Team Codex Pool",
+            "virtual": { "strategy": "expiry", "members": [{ "id": "codex-official" }] },
+            "model": "gpt-5.4"
+        });
+        let records = vec![oauth_claude, virtual_codex];
+        let paths = paths(&home, None, None);
+
+        let claude_rep = sync(&SyncRequest {
+            data_root: &data,
+            paths: &paths,
+            records: &records,
+            app_type: "claude",
+            provider_id: "claude-official-0123456789abcdef",
+            target_cli: Some("claude"),
+            via_local_proxy: true,
+            reset: false,
+            local_proxy_port: Some(3789),
+        })
+        .unwrap();
+        assert!(claude_rep.changed);
+        assert_eq!(claude_rep.mode, "local_proxy");
+
+        let codex_rep = sync(&SyncRequest {
+            data_root: &data,
+            paths: &paths,
+            records: &records,
+            app_type: "codex",
+            provider_id: "virtual-codex-pool",
+            target_cli: Some("codex"),
+            via_local_proxy: true,
+            reset: false,
+            local_proxy_port: Some(3789),
+        })
+        .unwrap();
+        assert!(codex_rep.changed);
+        assert_eq!(codex_rep.mode, "local_proxy");
+
+        let state = local_state_in(&data, &paths, &records);
+        assert_eq!(state["claude"]["state"], "provider");
+        assert_eq!(
+            state["claude"]["providerId"],
+            "claude-official-0123456789abcdef"
+        );
+        assert_eq!(state["claude"]["mode"], "local_proxy");
+        assert_eq!(state["codex"]["state"], "provider");
+        assert_eq!(state["codex"]["providerId"], "virtual-codex-pool");
+        assert_eq!(state["codex"]["mode"], "local_proxy");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opencode_zcode_and_kimi_sync_and_reset_cleanly() {
+        let dir = temp("vendors");
+        let data = dir.join("data");
+        let home = dir.join("home");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let records = vec![
+            claude_record("ds-claude", "https://api.deepseek.com/anthropic", "sk-ds"),
+            codex_record("ds-codex", "https://api.deepseek.com/v1", "sk-ds-oai"),
+        ];
+        let paths = paths(&home, None, None);
+
+        // OpenCode sync (preserves unrelated settings) -> state -> reset
+        fs::create_dir_all(paths.opencode.parent().unwrap()).unwrap();
+        fs::write(
+            &paths.opencode,
+            r#"{"theme":"light","model":"existing/model"}"#,
+        )
+        .unwrap();
+        let oc = sync(&SyncRequest {
+            data_root: &data,
+            paths: &paths,
+            records: &records,
+            app_type: "claude",
+            provider_id: "ds-claude",
+            target_cli: Some("opencode"),
+            via_local_proxy: false,
+            reset: false,
+            local_proxy_port: Some(3000),
+        })
+        .unwrap();
+        assert!(oc.changed);
+        let oc_doc: Value =
+            serde_json::from_str(&fs::read_to_string(&paths.opencode).unwrap()).unwrap();
+        assert_eq!(oc_doc["theme"], "light");
+        assert_eq!(
+            oc_doc["provider"]["multicc_sync"]["npm"],
+            "@ai-sdk/anthropic"
+        );
+        assert_eq!(
+            oc_doc["provider"]["multicc_sync"]["options"]["baseURL"],
+            "https://api.deepseek.com/anthropic/v1"
+        );
+        assert_eq!(oc_doc["model"], "multicc_sync/claude-sonnet-5");
+
+        let state = local_state_in(&data, &paths, &records);
+        assert_eq!(state["opencode"]["state"], "provider");
+        assert_eq!(state["opencode"]["providerId"], "ds-claude");
+        assert_eq!(state["opencode"]["providerAppType"], "claude");
+
+        sync(&SyncRequest {
+            data_root: &data,
+            paths: &paths,
+            records: &records,
+            app_type: "claude",
+            provider_id: "claude-official",
+            target_cli: Some("opencode"),
+            via_local_proxy: false,
+            reset: true,
+            local_proxy_port: Some(3000),
+        })
+        .unwrap();
+        let oc_after: Value =
+            serde_json::from_str(&fs::read_to_string(&paths.opencode).unwrap()).unwrap();
+        assert_eq!(oc_after["model"], "existing/model");
+        assert!(oc_after.get("provider").is_none());
+
+        // ZCode sync + reset
+        let zc = sync(&SyncRequest {
+            data_root: &data,
+            paths: &paths,
+            records: &records,
+            app_type: "codex",
+            provider_id: "ds-codex",
+            target_cli: Some("zcode"),
+            via_local_proxy: false,
+            reset: false,
+            local_proxy_port: Some(3000),
+        })
+        .unwrap();
+        assert!(zc.changed);
+        assert!(paths.zcode_cli.is_file());
+        assert!(paths.zcode_v2.is_file());
+        let state = local_state_in(&data, &paths, &records);
+        assert_eq!(state["zcode"]["state"], "provider");
+        assert_eq!(state["zcode"]["providerId"], "ds-codex");
+
+        sync(&SyncRequest {
+            data_root: &data,
+            paths: &paths,
+            records: &records,
+            app_type: "codex",
+            provider_id: "codex-official",
+            target_cli: Some("zcode"),
+            via_local_proxy: false,
+            reset: true,
+            local_proxy_port: Some(3000),
+        })
+        .unwrap();
+        let state = local_state_in(&data, &paths, &records);
+        assert_eq!(state["zcode"]["state"], "official");
+
+        // Kimi Code sync + reset
+        let km = sync(&SyncRequest {
+            data_root: &data,
+            paths: &paths,
+            records: &records,
+            app_type: "claude",
+            provider_id: "ds-claude",
+            target_cli: Some("kimi"),
+            via_local_proxy: false,
+            reset: false,
+            local_proxy_port: Some(3000),
+        })
+        .unwrap();
+        assert!(km.changed);
+        let state = local_state_in(&data, &paths, &records);
+        assert_eq!(state["kimi"]["state"], "provider");
+        assert_eq!(state["kimi"]["providerId"], "ds-claude");
+
+        sync(&SyncRequest {
+            data_root: &data,
+            paths: &paths,
+            records: &records,
+            app_type: "claude",
+            provider_id: "claude-official",
+            target_cli: Some("kimi"),
+            via_local_proxy: false,
+            reset: true,
+            local_proxy_port: Some(3000),
+        })
+        .unwrap();
+        assert!(!paths.kimi_cred.exists());
+        let state = local_state_in(&data, &paths, &records);
+        assert_eq!(state["kimi"]["state"], "official");
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -806,11 +806,13 @@
     moreMenuCloserBound = true;
     document.addEventListener('click', event => {
       const target = event.target;
-      document.querySelectorAll('.air-provider-more[open]').forEach(menu => {
+      document.querySelectorAll('.air-provider-more[open], .air-provider-apply[open]').forEach(menu => {
         if (!target || typeof menu.contains !== 'function' || !menu.contains(target)) menu.open = false;
       });
     });
   }
+
+  const localCliApi = () => root.MultiCCAirProviderLocalCli;
 
   function renderProviderCard(provider) {
     const terminal = provider.id === `${provider.appType}-official` && !provider.officialAccountId;
@@ -831,12 +833,16 @@
     if (terminal) tags.append(make('span', t('airProviderTerminalTag')));
     else if (account) tags.append(make('span', t('airProviderAccountTag')));
     if (provider.hasToken) tags.append(make('span', t('airProviderKeyConfigured')));
-    // 终端在用：本地 ~/.claude/settings.json / ~/.codex/config.toml 指向这条线路。
-    const terminalInUse = localCli && localCli[provider.appType];
-    const inUse = !provider.cliRelay && terminalInUse && (
-      (terminalInUse.state === 'official' && terminal)
-      || (terminalInUse.state === 'provider' && terminalInUse.providerId === provider.id));
-    if (inUse) tags.append(make('span', t('airProviderLocalCliActive'), 'local-cli'));
+    // 终端在用：本地各 CLI 配置文件指向这条线路（直连写盘或经 MultiCC 本机代理）。
+    const activeClis = localCliApi()?.activeLocalClisFor(localCli, provider) || { direct: [], proxy: [] };
+    if (activeClis.direct.length) {
+      tags.append(make('span', t('airLocalCliCardActive', { clis: activeClis.direct.map(cliName).join(' / ') }), 'local-cli'));
+    }
+    if (activeClis.proxy.length) {
+      const tag = make('span', t('airLocalCliCardProxyActive', { clis: activeClis.proxy.map(cliName).join(' / ') }), 'local-cli-proxy');
+      tag.title = t('airLocalCliProxyHint');
+      tags.append(tag);
+    }
     if (provider.virtual) tags.append(make('span', t('airProviderVirtual'), 'virtual-tag'));
     if (provider.cliRelay) {
       const tag = make('span', t('airProviderCliRelayTag'), 'local-cli');
@@ -922,7 +928,12 @@
       root.MultiCCProviderSubscription?.mount(subscription, { vendor: provider.appType,
         accountId: provider.officialAccountId, subscription: provider.subscription, api: path => context.api(path) });
     }
-    // 高频操作留在底栏直出：测速 / 编辑 / 重登（官方）/ 共享；低频维护操作收进「更多」。
+    // 高频操作留在底栏直出：应用到终端 / 测速 / 编辑 / 重登（官方）/ 共享；低频维护操作收进「更多」。
+    const apply = localCliApi()?.renderApplyControl(provider, activeClis, {
+      cliName,
+      onSync: syncToTerminal,
+    });
+    if (apply) actions.append(apply);
     const speed = button(latency.has(provider.id) ? latency.get(provider.id) : t('airProviderSpeedTest'), () => speedTest(provider, speed));
     actions.append(speed);
     actions.append(button(t('airProviderEdit'), () => openEditor(provider)));
@@ -943,20 +954,11 @@
       more.open = false;
       handler(event);
     }, className);
-    // 同步到本地终端：把这条线路写进用户自己的 ~/.claude/settings.json /
-    // ~/.codex/config.toml，普通终端里新开的 CLI 就会走它。账号类 OAuth 线路
-    // 不能复制（刷新令牌会互相作废），禁用而不是隐藏，免得用户以为是功能缺失。
-    if (!provider.virtual) {
-      const accountLine = !terminal && !provider.baseUrl && !provider.hasToken;
-      const sync = menuItem(t('airProviderSyncToTerminal'), () => syncToTerminal(provider));
-      if (accountLine) {
-        sync.disabled = true;
-        sync.title = t('airProviderSyncToTerminalAccountHint');
-      } else if (provider.cliRelay) {
-        sync.disabled = true;
-        sync.title = t('airProviderSyncToTerminalCliRelayHint');
-      }
-      moreMenu.append(sync);
+    if (provider.cliRelay) {
+      const syncDisabled = menuItem(t('airProviderSyncToTerminal'), () => {});
+      syncDisabled.disabled = true;
+      syncDisabled.title = t('airProviderSyncToTerminalCliRelayHint');
+      moreMenu.append(syncDisabled);
     }
     // 批量迁移：把「主线路绑在这条线路上的所有会话」一次搬到另一条兼容线路上。
     moreMenu.append(menuItem(t('airProviderReassignAction'), () => openReassign(provider)));
@@ -1858,45 +1860,48 @@
       });
   }
 
-  // ── 同步到本地终端 ────────────────────────────────────────────────────────
-  //
-  // POST /api/providers/:appType/:id/sync-local：服务端在写入前把目标文件备份到
-  // 数据目录的 local-cli-sync-backups/ 下，再原子替换。这里只负责确认、提示和
-  // 刷新卡片上的「终端在用」标记。
+  // ── 同步到本地终端（委托给 public/air-provider-local-cli.js） ────────────────
   async function loadLocalCli() {
     try {
       localCli = await context.api('/api/providers/local-cli');
     } catch (_) {
       localCli = null;
     }
+    renderLocalCliBar();
     if (data) renderCards();
   }
 
-  function localCliPath(appType) {
-    const state = localCli && localCli[appType];
-    return (state && state.configPath) || (appType === 'codex' ? '~/.codex/config.toml' : '~/.claude/settings.json');
+  function renderLocalCliBar() {
+    localCliApi()?.renderBar(el('air-local-cli-grid'), {
+      data,
+      localCli,
+      agyState,
+      cliName,
+      displayName,
+      onReset: resetLocalCli,
+      onSync: syncToTerminal,
+      onActivateAgy: activateAgyAccount,
+      onDeactivateAgy: deactivateAgyAccount,
+    });
   }
 
-  async function syncToTerminal(provider) {
-    const path = localCliPath(provider.appType);
-    if (!confirm(t('airProviderSyncToTerminalConfirm', {
-      name: displayName(provider),
-      cli: cliName(provider.appType),
-      path,
-    }))) return;
-    try {
-      const result = await context.api(
-        `/api/providers/${encodeURIComponent(provider.appType)}/${encodeURIComponent(provider.id)}/sync-local`,
-        {},
-        'POST',
-      );
-      const written = result && Array.isArray(result.files) && result.files.length
-        ? result.files[0] : path;
-      context.notice(t('airProviderSyncToTerminalDone', { path: written }));
-    } catch (error) {
-      context.notice(t('airProviderSyncToTerminalFailed', { message: error.message }));
-    }
-    await load();
+  function resetLocalCli(cli, appType) {
+    return localCliApi()?.resetLocalCli(cli, appType, {
+      context,
+      localCli,
+      cliName,
+      reload: loadLocalCli,
+    });
+  }
+
+  function syncToTerminal(provider, options = {}) {
+    return localCliApi()?.syncToTerminal(provider, options, {
+      context,
+      localCli,
+      cliName,
+      displayName,
+      reload: loadLocalCli,
+    });
   }
 
   async function importProviders(closeDialogOnDone = false) {
@@ -1930,6 +1935,9 @@
     defaultsBody.id = 'air-provider-defaults';
     hero.append(heroHead, defaultsBody);
 
+    // Stage 1B · 本机终端线路：cc-switch 风格按 CLI 槽位查看与切换，天然隔离不兼容协议。
+    const localCliPanel = localCliApi()?.renderPanel() || make('section', null, 'air-local-cli-panel');
+
     // Stage 2 · 我的线路主舞台：按协议筛选 + 清晰可读的线路卡片；所有新建/导入/组合/独立 CLI
     // 统一收进顶栏「＋ 添加线路」，工具栏只保留筛选与低干扰的「对外共享记录」。
     const stage = make('section', null, 'air-provider-stage');
@@ -1955,9 +1963,10 @@
     const agySection = agyAccountsPanel();
     stage.append(stageHead, toolbar, cards, agySection);
 
-    page.append(hero, stage);
+    page.append(hero, localCliPanel, stage);
     el('admin-content').replaceChildren(page);
     renderDefaults();
+    renderLocalCliBar();
     void loadGlobalSmart();
     void loadAgyAccounts();
     setProtocol(activeProtocol);
@@ -2039,6 +2048,7 @@
     const host = el('air-provider-agy-list');
     syncHubAvailability();
     updateTabCounts();
+    renderLocalCliBar();
     if (!panel || !host) return;
     syncProtocolVisibility();
     if (!agyState) return;

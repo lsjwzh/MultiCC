@@ -883,8 +883,9 @@ const REVIEWED_EXEMPTIONS = Object.freeze({
     // +16 双语键（线路设置重构：阶段标题、统一添加弹窗分层、卡片「更多」菜单），实测 11552/756160。
     // +11 双语键（全局智能可点击设置弹窗：airGlobalSmart*），实测 11574/757776。
     // +3 双语键（airProviderQuotaGuardSummary / Tag / OffTag）并回填源词典缺失的 2 个 airPlugins* 键，实测 11584/758546。
-    maxLines: 11584,
-    maxBytes: 758546,
+    // +16 双语键（多 CLI 本机终端切换条与本机代理模式：airLocalCli*），实测 11616/761045。
+    maxLines: 11616,
+    maxBytes: 761045,
     reason: 'generated bilingual dictionary (scripts/generate-i18n.js) — data, not hand-written source',
   }),
   // 第一方文件，不是 vendored/生成物：macOS Agent 原生桥（desktop-agent / cdp-bridge
