@@ -1270,10 +1270,9 @@ button.admin-stat:hover { transform: translateY(-1px); }
 .air-provider-intro h3 { margin: 4px 0; color: #294760; font-size: 17px; }
 .air-provider-intro p { max-width: 720px; color: var(--muted); font-size: 11px; line-height: 1.6; }
 .air-provider-intro > strong { flex: 0 0 auto; padding: 7px 10px; color: #2c70ae; border-radius: 10px; background: #edf6ff; font-size: 10px; }
-.air-provider-defaults { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) auto; align-items: end; gap: 12px; }
-.air-provider-defaults label { min-width: 0; color: #61768b; font-size: 10px; }
-.air-provider-defaults select { margin-top: 5px; }
-.air-provider-defaults button { min-height: 39px; }
+.air-provider-defaults { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
+.air-provider-defaults-badge { display: inline-flex; align-items: center; gap: 5px; padding: 5px 10px; border: 1px solid #bcd8f5; border-radius: 999px; background: #edf6ff; color: #176dc1; font-size: 11px; font-weight: 650; white-space: nowrap; }
+.air-provider-defaults-hint { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.55; }
 .air-provider-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .air-provider-tabs { min-width: 0; display: flex; gap: 6px; overflow: auto; padding: 1px; }
 .air-provider-tab { flex: 0 0 auto; min-height: 32px; padding: 5px 10px; color: #617991; border-color: #d8e4ef; background: rgba(255, 255, 255, .72); font-size: 9px; }
@@ -2192,8 +2191,7 @@ dialog { border-color: var(--hairline); border-radius: 22px; box-shadow: var(--s
   .air-docs-meta { align-items: flex-start; flex-direction: column; }
   .air-doc-actions { padding-left: 0; }
   .air-provider-intro, .air-provider-toolbar { align-items: flex-start; flex-direction: column; }
-  .air-provider-defaults { grid-template-columns: 1fr; }
-  .air-provider-defaults button, #air-provider-import { width: 100%; }
+  #air-provider-import { width: 100%; }
   .air-provider-tabs { width: 100%; }
   .air-provider-card-head { display: grid; }
   .air-usage-table th, .air-usage-table td { padding: 4px 5px; }

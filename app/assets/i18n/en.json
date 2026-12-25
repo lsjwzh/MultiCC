@@ -2416,6 +2416,8 @@
   "airProviderDefaultNative": "{cli} official login / subscription (no override)",
   "airProviderDefaultRoute": "{cli} default route",
   "airProviderDefaultsSaved": "Global default Provider saved.",
+  "airProviderDefaultsSmartBadge": "Smart Routing (Global Smart)",
+  "airProviderDefaultsSmartHint": "New tasks default to Smart Routing automatically with no manual selection required; subsequent tasks continue using the last successfully configured route.",
   "airProviderDefaultsTitle": "Default route for new tasks",
   "airProviderDelete": "Delete",
   "airProviderDeleteConfirm": "Delete route “{name}”? If it is still in use, you will see where first. This removes the MultiCC copy. A future CC-Switch sync may import it again.",

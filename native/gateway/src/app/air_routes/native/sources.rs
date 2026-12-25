@@ -139,6 +139,7 @@ pub(super) struct Version {
     orchestration_revision: u64,
     history: HistoryVersion,
     schedules: Option<(u64, i64)>,
+    provider_config: [Option<(u64, i64)>; 3],
     pub records: (Vec<Value>, Vec<Value>),
     pub lists: AirLists,
 }
@@ -176,6 +177,16 @@ impl Version {
             &app.data_root,
             &app.package_root,
         ));
+        let provider_config = [
+            chat_history_index_db::path_stamp(&app.data_root.join("providers.json")),
+            chat_history_index_db::path_stamp(
+                &app.data_root.join("official-provider-selection.json"),
+            ),
+            chat_history_index_db::path_stamp(
+                &app.data_root
+                    .join(crate::app::run_config_presets::FILE_NAME),
+            ),
+        ];
         let lists = AirLists::load(&app.data_root)?;
         Ok(Some(Self {
             board,
@@ -184,6 +195,7 @@ impl Version {
             orchestration_revision,
             history,
             schedules,
+            provider_config,
             records,
             lists,
         }))

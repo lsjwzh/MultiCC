@@ -77,7 +77,15 @@ test('native Air registry and compatibility panels preserve every former manage 
 test('global CLI and Provider settings are native in Air', () => {
   const provider = read('public/air-provider.js');
   assert.match(provider, /api\/providers/);
-  assert.match(provider, /api\/provider-defaults/);
+  assert.doesNotMatch(provider, /api\/provider-defaults/);
+  assert.match(provider, /air-provider-defaults-badge/);
+  assertLocalized(provider, 'public/air-provider.js', 'airProviderDefaultsSmartBadge', '智能选择（全局智能）');
+  assertLocalized(
+    provider,
+    'public/air-provider.js',
+    'airProviderDefaultsSmartHint',
+    '首次新建任务默认使用智能选择，无需手动指定；后续新任务继续沿用上一次设置成功的线路。',
+  );
   assert.match(provider, /speedtest/);
   assertLocalized(provider, 'public/air-provider.js', 'airProviderCreated', 'Provider 已创建。');
   assert.match(provider, /air-provider-card/);

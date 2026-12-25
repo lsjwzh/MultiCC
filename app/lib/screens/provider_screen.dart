@@ -8,7 +8,6 @@ import '../widgets/named_back_button.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../i18n.dart';
-import '../models/provider_limit_label.dart';
 import '../models/vendor_quota.dart';
 import '../services/agy_accounts_service.dart';
 import '../services/manage_service.dart';
@@ -16,7 +15,6 @@ import '../services/settings_service.dart';
 import '../theme.dart';
 import '../utils/cli_display.dart' show cliDisplayName;
 import '../widgets/import_share_code_sheet.dart';
-import '../widgets/provider_option.dart';
 import '../widgets/provider_reassign_dialog.dart';
 import '../widgets/provider_share_dialogs.dart';
 import '../widgets/provider_subscription.dart';
@@ -62,7 +60,6 @@ class _ProviderScreenState extends State<ProviderScreen> {
   List<Map<String, dynamic>> _providers = [];
   List<Map<String, dynamic>> _disabledProviders = [];
   final _changingLogins = <String>{};
-  Map<String, dynamic> _defaults = {'claude': null, 'codex': null};
   Map<String, dynamic> _ccSwitchStatus = const {};
   bool _ccSwitchAvailable = false;
   AgyAccountsSnapshot? _agySnapshot;
@@ -107,7 +104,6 @@ class _ProviderScreenState extends State<ProviderScreen> {
         _providers = (d['providers'] as List? ?? [])
             .map((e) => (e as Map).cast<String, dynamic>())
             .toList();
-        _defaults = (d['defaults'] as Map?)?.cast<String, dynamic>() ?? {'claude': null, 'codex': null};
         _ccSwitchStatus = ccSwitchStatus;
         _ccSwitchAvailable = ccSwitchStatus['available'] == true;
         _agySnapshot = agySnap;
@@ -476,19 +472,6 @@ class _ProviderScreenState extends State<ProviderScreen> {
       _snack('导入失败：$e');
     } finally {
       if (mounted) setState(() => _importing = false);
-    }
-  }
-
-  Future<void> _setDefault(String cli, String? id) async {
-    try {
-      await _manage.setProviderDefaults(
-        claude: cli == 'claude' ? (id ?? '') : null,
-        codex: cli == 'codex' ? (id ?? '') : null,
-      );
-      setState(() => _defaults[cli] = id);
-      _snack('已设置 $cli 默认线路');
-    } catch (e) {
-      _snack('设置失败：$e');
     }
   }
 
@@ -1099,6 +1082,7 @@ class _ProviderScreenState extends State<ProviderScreen> {
 
   Widget _defaultsCard() {
     return Container(
+      key: const ValueKey('provider-defaults-card'),
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: AppColors.panel,
@@ -1108,59 +1092,51 @@ class _ProviderScreenState extends State<ProviderScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const Text('新任务默认线路',
-              style: TextStyle(color: AppColors.textBright, fontSize: 14, fontWeight: FontWeight.w700)),
-          const SizedBox(height: 4),
-          const Text('新建会话自动套用；“同终端”表示跟随本机 Claude / Codex 终端的登录状态。',
-              style: TextStyle(color: AppColors.faint, fontSize: 12)),
-          const SizedBox(height: 12),
-          _defaultRow('claude', 'Claude'),
-          const SizedBox(height: 10),
-          _defaultRow('codex', 'Codex'),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  t('airProviderDefaultsTitle'),
+                  style: const TextStyle(
+                    color: AppColors.textBright,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              Container(
+                key: const ValueKey('provider-defaults-smart-badge'),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: AppColors.accent.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: AppColors.accent.withValues(alpha: 0.35)),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.bolt_rounded, size: 14, color: AppColors.accent),
+                    const SizedBox(width: 4),
+                    Text(
+                      t('airProviderDefaultsSmartBadge'),
+                      style: const TextStyle(
+                        color: AppColors.accent,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            t('airProviderDefaultsSmartHint'),
+            style: const TextStyle(color: AppColors.faint, fontSize: 12, height: 1.45),
+          ),
         ],
       ),
-    );
-  }
-
-  Widget _defaultRow(String cli, String label) {
-    final list = _byType(cli);
-    final cur = _defaults[cli] as String? ?? '$cli-official';
-    final value = list.any((p) => p['id'] == cur)
-        ? cur
-        : (list.any((p) => p['id'] == '$cli-official') ? '$cli-official' : null);
-    return Row(
-      children: [
-        SizedBox(width: 64, child: Text(label, style: const TextStyle(color: AppColors.text, fontSize: 14))),
-        Expanded(
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            decoration: BoxDecoration(
-              color: AppColors.panel2,
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: AppColors.line),
-            ),
-            child: DropdownButtonHideUnderline(
-              child: DropdownButton<String?>(
-                value: value,
-                hint: Text(list.isEmpty ? '没有可用线路' : t('airProviderSelectDefault')),
-                isExpanded: true,
-                dropdownColor: AppColors.panel2,
-                style: const TextStyle(color: AppColors.text, fontSize: 13.5),
-                items: [
-                  ...list.map((p) => DropdownMenuItem<String?>(
-                        value: p['id'] as String,
-                        child: ProviderOption(
-                          main: _providerLabel(p),
-                          detail: providerLimitDetail(p),
-                        ),
-                      )),
-                ],
-                onChanged: (v) => _setDefault(cli, v),
-              ),
-            ),
-          ),
-        ),
-      ],
     );
   }
 
@@ -1388,14 +1364,6 @@ String _agyAccountSubtitle(AgyAccount account) {
               : '已登录'))
       : '未登录';
   return '$kindText · $statusText';
-}
-
-String _providerLabel(Map<String, dynamic> p) {
-  final bits = <String>[p['name'] as String? ?? ''];
-  if (p['isOfficial'] != true && (p['baseUrl'] as String? ?? '').isNotEmpty) {
-    bits.add('· ${(p['baseUrl'] as String).replaceFirst(RegExp(r'^https?://'), '')}');
-  }
-  return bits.join(' ');
 }
 
 bool _isTerminalProvider(Map<String, dynamic> p) =>

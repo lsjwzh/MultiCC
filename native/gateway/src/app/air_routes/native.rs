@@ -415,6 +415,35 @@ fn card_base(
     cards::base(&payload)["card"].clone()
 }
 
+fn default_smart_runtime(data_root: &Path, home_dir: &Path, inputs: &Inputs) -> Option<Value> {
+    let selection = crate::app::run_config_presets::build_default_smart_selection(
+        data_root, home_dir, "claude",
+    )?;
+    let primary = selection["candidates"].as_array()?.first()?;
+    let cli = multicc_core::cli_capability::name_of(primary["cli"].as_str().unwrap_or("claude"));
+    let provider = primary["providerId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    let provider_name = provider
+        .as_deref()
+        .map(|id| inputs.provider_name(&json!({ "provider": id })))
+        .unwrap_or(Value::Null);
+    Some(json!({
+        "cli": cli,
+        "provider": provider,
+        "providerName": provider_name,
+        "providerSelection": selection,
+        "model": Value::Null,
+        "claudeWorkflow": Value::Null,
+        "preferSubtasks": Value::Null,
+        "effort": Value::Null,
+        "subagent": Value::Null,
+        "cliAccounts": Value::Null,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn project(
     history_root: &Path,
     ts_cache: &mut LastMessageTsCache,
@@ -422,6 +451,7 @@ fn project(
     inputs: &Inputs,
     lists: &sources::AirLists,
     schedules: &std::collections::HashMap<String, crate::app::cron_list::TaskScheduleMeta>,
+    default_runtime: Option<Value>,
     at: f64,
 ) -> Result<(Value, Option<f64>)> {
     let records = records_map(inputs);
@@ -534,16 +564,18 @@ fn project(
                 && !matches!(text(&r["type"]), "aux" | "gateway")
         })
         .max_by_key(|r| text(first(&r["lastWorkAt"], &r["createdAt"])));
-    let last = last.map(|r| {
-        json!({
-            "cli":r["cli"],"provider":r["provider"],
-            "providerName":inputs.provider_name(r),
-            "providerSelection":r["providerSelection"],"model":r["model"],
-            "claudeWorkflow":r["claudeWorkflow"],"preferSubtasks":r["preferSubtasks"],
-            "effort":r["effort"],"subagent":r["subagent"],
-            "cliAccounts":r["cliAccounts"],
+    let last = last
+        .map(|r| {
+            json!({
+                "cli":r["cli"],"provider":r["provider"],
+                "providerName":inputs.provider_name(r),
+                "providerSelection":r["providerSelection"],"model":r["model"],
+                "claudeWorkflow":r["claudeWorkflow"],"preferSubtasks":r["preferSubtasks"],
+                "effort":r["effort"],"subagent":r["subagent"],
+                "cliAccounts":r["cliAccounts"],
+            })
         })
-    });
+        .or(default_runtime);
     let known = visible
         .iter()
         .filter_map(|t| t["id"].as_str())
@@ -620,13 +652,27 @@ impl Index {
                 return Ok(false);
             }
             let (sessions, directories) = &version.records;
-            let inputs = Inputs::from_snapshot(
+            let mut inputs = Inputs::from_snapshot(
                 &app.data_root,
                 version.board(&app.data_root)?,
                 sessions.clone(),
                 directories.clone(),
                 &mut store.db,
             )?;
+            inputs.provider_names = crate::ws_chat_native::provider::provider_names_with_home(
+                &app.data_root,
+                &app.home_dir,
+            );
+            let has_prior_chat = inputs.records.values().any(|r| {
+                r["kind"] == "chat"
+                    && r["taskExecutionSlot"] != true
+                    && !matches!(text(&r["type"]), "aux" | "gateway")
+            });
+            let default_runtime = if has_prior_chat {
+                None
+            } else {
+                default_smart_runtime(&app.data_root, &app.home_dir, &inputs)
+            };
             let history_root = app.data_root.join("chat_history");
             let schedules =
                 crate::app::cron_list::bound_task_schedules(&app.data_root, &app.package_root);
@@ -637,6 +683,7 @@ impl Index {
                 &inputs,
                 &version.lists,
                 &schedules,
+                default_runtime,
                 now as f64,
             )?;
             if sources::Version::capture(app, store)?.as_ref() != Some(&version) {
@@ -1645,6 +1692,7 @@ mod tests {
             &inputs,
             &lists,
             &no_schedules,
+            None,
             4000.0,
         )
         .unwrap();
@@ -1677,6 +1725,7 @@ mod tests {
             &inputs,
             &lists,
             &no_schedules,
+            None,
             5000.0,
         )
         .unwrap();
@@ -1760,6 +1809,7 @@ mod tests {
             &inputs,
             &lists,
             &schedules,
+            None,
             5000.0,
         )
         .unwrap();
@@ -1774,5 +1824,107 @@ mod tests {
         assert!(task_b.get("cronJobId").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn air_projection_uses_smart_default_runtime_when_empty_and_keeps_prior_runtime_when_present() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-air-default-smart-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let home = std::env::temp_dir().join(format!(
+            "multicc-air-default-smart-home-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let history_root = dir.join("chat_history");
+        std::fs::create_dir_all(&history_root).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let board = json!({
+            "version": 1,
+            "revision": 1,
+            "modules": {
+                "mod_1": {"id": "mod_1", "name": "待归类", "source": "classify", "dirId": "dir_1"}
+            },
+            "tasks": {}
+        });
+        let directories =
+            vec![json!({"id": "dir_1", "name": "repo", "path": dir.to_string_lossy()})];
+        let mut store = shared::store(&dir).unwrap();
+        let lists = sources::AirLists {
+            pins: vec![],
+            todos: vec![],
+            ignores: vec![],
+        };
+        let schedules = std::collections::HashMap::new();
+        let mut ts_cache = LastMessageTsCache::default();
+
+        // 1. No prior chat sessions -> falls back to default_smart_runtime (official:global-smart).
+        let mut empty_inputs =
+            Inputs::from_snapshot(&dir, board.clone(), vec![], directories.clone(), &mut store)
+                .unwrap();
+        empty_inputs.provider_names =
+            crate::ws_chat_native::provider::provider_names_with_home(&dir, &home);
+        let default_rt = default_smart_runtime(&dir, &home, &empty_inputs)
+            .expect("default_smart_runtime with two official providers");
+        let (empty_snap, _) = project(
+            &history_root,
+            &mut ts_cache,
+            &mut store,
+            &empty_inputs,
+            &lists,
+            &schedules,
+            Some(default_rt.clone()),
+            5000.0,
+        )
+        .unwrap();
+        assert_eq!(
+            empty_snap["lastRuntime"]["providerSelection"]["mode"],
+            "auto"
+        );
+        assert_eq!(
+            empty_snap["lastRuntime"]["providerSelection"]["presetId"],
+            multicc_core::run_config_presets::OFFICIAL_GLOBAL_SMART_ID
+        );
+        assert_eq!(
+            empty_snap["lastRuntime"]["providerSelection"]["routing"]["provider"],
+            "smart"
+        );
+
+        // 2. Prior chat session exists -> keeps the last configured session's runtime instead of default_rt.
+        let prior_sessions = vec![json!({
+            "id": "sess_prev",
+            "dirId": "dir_1",
+            "kind": "chat",
+            "cli": "codex",
+            "provider": "codex-official",
+            "model": "gpt-5.4",
+            "effort": "high",
+            "lastWorkAt": "2026-12-24T10:00:00Z"
+        })];
+        let mut prior_inputs =
+            Inputs::from_snapshot(&dir, board, prior_sessions, directories, &mut store).unwrap();
+        prior_inputs.provider_names =
+            crate::ws_chat_native::provider::provider_names_with_home(&dir, &home);
+        let (prior_snap, _) = project(
+            &history_root,
+            &mut ts_cache,
+            &mut store,
+            &prior_inputs,
+            &lists,
+            &schedules,
+            Some(default_rt),
+            6000.0,
+        )
+        .unwrap();
+        assert_eq!(prior_snap["lastRuntime"]["cli"], "codex");
+        assert_eq!(prior_snap["lastRuntime"]["provider"], "codex-official");
+        assert_eq!(prior_snap["lastRuntime"]["model"], "gpt-5.4");
+        assert!(prior_snap["lastRuntime"]["providerSelection"].is_null());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

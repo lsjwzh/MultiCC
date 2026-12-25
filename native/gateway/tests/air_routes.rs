@@ -302,3 +302,97 @@ async fn air_routes_options_and_head() {
     assert_eq!(head.status(), 200);
     assert_eq!(head.bytes().await.unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn air_new_task_defaults_to_smart_routing_then_follows_last_runtime() {
+    let gateway = Gateway::start().await;
+    let repo = gateway.root.join("repo-smart-default");
+    init_git_repo(&repo);
+
+    let dir = gateway
+        .post_json(
+            "/api/directories",
+            &json!({ "name": "Smart Default Repo", "path": repo.to_string_lossy() }),
+        )
+        .await;
+    assert_eq!(dir.status(), 200);
+    let dir_id = dir.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Fresh workspace with no prior chat tasks: GET /api/air returns official:global-smart.
+    let initial_snap = gateway
+        .send(Method::GET, "/api/air")
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        initial_snap["lastRuntime"]["providerSelection"]["mode"],
+        "auto"
+    );
+    assert_eq!(
+        initial_snap["lastRuntime"]["providerSelection"]["presetId"],
+        "official:global-smart"
+    );
+    assert_eq!(
+        initial_snap["lastRuntime"]["providerSelection"]["routing"]["provider"],
+        "smart"
+    );
+
+    // 2. Creating a task without explicit provider/providerSelection defaults to official:global-smart.
+    let first = gateway
+        .post_json(
+            "/api/air/tasks",
+            &json!({
+                "dirId": dir_id,
+                "title": "First Smart Task",
+                "clientMsgId": "smart-default-1",
+                "cli": "claude",
+            }),
+        )
+        .await;
+    assert_eq!(first.status(), 200);
+    let first_id = first.json::<Value>().await.unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let first_detail = gateway
+        .send(Method::GET, &format!("/api/air/tasks/{first_id}"))
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        first_detail["configuration"]["providerSelection"]["presetId"],
+        "official:global-smart"
+    );
+
+    // 3. A subsequent task with an explicit route becomes lastRuntime for future tasks.
+    let second = gateway
+        .post_json(
+            "/api/air/tasks",
+            &json!({
+                "dirId": dir_id,
+                "title": "Explicit Route Task",
+                "clientMsgId": "smart-default-2",
+                "cli": "codex",
+                "provider": "codex-official",
+                "model": "gpt-5.4",
+            }),
+        )
+        .await;
+    assert_eq!(second.status(), 200);
+
+    let after_snap = gateway
+        .send(Method::GET, "/api/air")
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(after_snap["lastRuntime"]["cli"], "codex");
+    assert_eq!(after_snap["lastRuntime"]["provider"], "codex-official");
+    assert_eq!(after_snap["lastRuntime"]["model"], "gpt-5.4");
+    assert!(after_snap["lastRuntime"]["providerSelection"].is_null());
+}
