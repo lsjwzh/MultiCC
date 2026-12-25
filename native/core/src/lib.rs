@@ -278,6 +278,7 @@ pub mod air_routes;
 pub mod api_contract;
 pub mod claude_quota;
 pub mod cli_upstream_version;
+pub mod desktop_guard;
 pub mod desktop_release;
 pub mod homebrew_takeover;
 pub mod limit_cache_recorder;

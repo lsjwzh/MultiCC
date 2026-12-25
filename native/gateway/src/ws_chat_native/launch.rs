@@ -60,6 +60,12 @@ pub(super) fn apply_claude_settings_override(
     for key in CLAUDE_BLANK_WHEN_ABSENT_KEYS {
         launch.env.entry(key).or_insert_with(|| json!(""));
     }
+    if let Some(path) = multicc_core::desktop_guard::session_path(data_root) {
+        launch.env.insert(
+            "PATH".into(),
+            Value::String(path.to_string_lossy().into_owned()),
+        );
+    }
     launch.settings_path = claude_settings_override_path(data_root, session_id);
 }
 

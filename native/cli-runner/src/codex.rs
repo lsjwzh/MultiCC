@@ -33,6 +33,7 @@ pub const DEFAULT_PROVIDER_NAME: &str = "同 Codex 终端";
 pub struct Launch {
     pub cwd: PathBuf,
     pub home: PathBuf,
+    pub data_root: PathBuf,
     pub thread: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -199,6 +200,9 @@ impl Launch {
             if let Some(value) = std::env::var_os(key) {
                 command.env(key, value);
             }
+        }
+        if let Some(path) = multicc_core::desktop_guard::session_path(&self.data_root) {
+            command.env("PATH", path);
         }
         if let Some(model) = &self.model {
             command.arg("--model").arg(model);
