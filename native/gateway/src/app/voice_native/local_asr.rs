@@ -18,16 +18,18 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
+use multicc_core::asr_model_installer::{
+    default_model, find_model, LocalAsrModelKind, LocalAsrModelSpec, SV_DIR,
+};
 use serde_json::{json, Value};
 
 use super::asr_installer::AsrInstaller;
 use super::settings::VoiceSettingsStore;
 
-pub const SENSE_VOICE_DIR_NAME: &str = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17";
+pub const SENSE_VOICE_DIR_NAME: &str = SV_DIR;
 pub const SENSE_VOICE_MODEL_FILE: &str = "model.int8.onnx";
 pub const SENSE_VOICE_TOKENS_FILE: &str = "tokens.txt";
 pub const LOCAL_ASR_SAMPLE_RATE: u32 = 16_000;
-const MODEL_DISPLAY_NAME: &str = "sense-voice-small-int8";
 const TRIM_FRAME_MS: usize = 20;
 const TRIM_PAD_MS: usize = 100;
 const TRIM_MIN_VOICED_MS: usize = 160;
@@ -272,8 +274,8 @@ unsafe impl Sync for SherpaApi {}
 struct LoadedRecognizer {
     ptr: *const c_void,
     destroy: FnDestroyOfflineRecognizer,
-    model_path: PathBuf,
-    tokens_path: PathBuf,
+    model_id: &'static str,
+    model_dir: PathBuf,
     language: String,
     num_threads: i32,
     load_ms: u64,
@@ -369,6 +371,13 @@ impl LocalAsrEngine {
             .unwrap_or_else(|| asr_installer.root().to_path_buf())
     }
 
+    pub fn active_model(&self, settings: &VoiceSettingsStore) -> &'static LocalAsrModelSpec {
+        settings
+            .effective_env("ASR_LOCAL_MODEL")
+            .and_then(|v| find_model(&v))
+            .unwrap_or_else(default_model)
+    }
+
     pub fn sense_voice_paths(&self, model_dir: &Path) -> (PathBuf, PathBuf) {
         let dir = model_dir.join(SENSE_VOICE_DIR_NAME);
         (
@@ -378,8 +387,31 @@ impl LocalAsrEngine {
     }
 
     pub fn models_present(&self, model_dir: &Path) -> bool {
-        let (model_path, tokens_path) = self.sense_voice_paths(model_dir);
-        is_nonempty_file(&model_path) && is_nonempty_file(&tokens_path)
+        self.models_present_for(model_dir, default_model())
+    }
+
+    pub fn models_present_for(&self, model_dir: &Path, model: &LocalAsrModelSpec) -> bool {
+        let dir = model_dir.join(model.dir);
+        match model.kind {
+            LocalAsrModelKind::SenseVoice => {
+                is_nonempty_file(&dir.join("model.int8.onnx"))
+                    && is_nonempty_file(&dir.join("tokens.txt"))
+            }
+            LocalAsrModelKind::FunAsrNano => {
+                let tok = dir.join("Qwen3-0.6B");
+                is_nonempty_file(&dir.join("encoder_adaptor.int8.onnx"))
+                    && is_nonempty_file(&dir.join("embedding.int8.onnx"))
+                    && is_nonempty_file(&dir.join("llm.int8.onnx"))
+                    && is_nonempty_file(&tok.join("tokenizer.json"))
+                    && is_nonempty_file(&tok.join("vocab.json"))
+                    && is_nonempty_file(&tok.join("merges.txt"))
+            }
+            LocalAsrModelKind::FireRedAsr => {
+                is_nonempty_file(&dir.join("encoder.int8.onnx"))
+                    && is_nonempty_file(&dir.join("decoder.int8.onnx"))
+                    && is_nonempty_file(&dir.join("tokens.txt"))
+            }
+        }
     }
 
     fn is_disabled(&self, settings: &VoiceSettingsStore) -> bool {
@@ -484,7 +516,8 @@ impl LocalAsrEngine {
             return false;
         }
         let model_dir = self.model_dir(settings, asr_installer);
-        if !self.models_present(&model_dir) {
+        let active = self.active_model(settings);
+        if !self.models_present_for(&model_dir, active) {
             return false;
         }
         if let Some(loaded) = self.api.get() {
@@ -499,16 +532,22 @@ impl LocalAsrEngine {
         asr_installer: &AsrInstaller,
     ) -> Value {
         let model_dir = self.model_dir(settings, asr_installer);
-        let models_present = self.models_present(&model_dir);
+        let active = self.active_model(settings);
+        let models_present = self.models_present_for(&model_dir, active);
         let disabled = self.is_disabled(settings);
         let lib_path = self.find_library_path();
-        let download = asr_installer.status();
+        let download = asr_installer.status_for(active);
 
         let (loaded, load_ms) = self
             .recognizer
             .lock()
             .ok()
-            .and_then(|guard| guard.as_ref().map(|r| (true, Some(r.load_ms))))
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .filter(|r| r.model_id == active.id)
+                    .map(|r| (true, Some(r.load_ms)))
+            })
             .unwrap_or((false, None));
 
         let api_error = self
@@ -538,7 +577,9 @@ impl LocalAsrEngine {
         let mut obj = json!({
             "ready": ready,
             "loaded": loaded,
-            "model": MODEL_DISPLAY_NAME,
+            "model": active.id,
+            "activeModel": active.id,
+            "modelKind": active.kind.as_str(),
             "sampleRate": LOCAL_ASR_SAMPLE_RATE,
             "modelsPresent": models_present,
             "modelDir": model_dir.to_string_lossy(),
@@ -591,15 +632,16 @@ impl LocalAsrEngine {
         &self,
         api: &SherpaApi,
         guard: &mut Option<LoadedRecognizer>,
-        model_path: &Path,
-        tokens_path: &Path,
+        model: &'static LocalAsrModelSpec,
+        model_root: &Path,
         language: &str,
         num_threads: i32,
     ) -> Result<(), String> {
+        let model_dir = model_root.join(model.dir);
         let needs_create = match guard.as_ref() {
             Some(rec) => {
-                rec.model_path != model_path
-                    || rec.tokens_path != tokens_path
+                rec.model_id != model.id
+                    || rec.model_dir != model_dir
                     || rec.language != language
                     || rec.num_threads != num_threads
             }
@@ -609,18 +651,18 @@ impl LocalAsrEngine {
         if needs_create {
             *guard = None;
             let load_start = Instant::now();
-            let ptr =
-                create_sense_voice_recognizer(api, model_path, tokens_path, language, num_threads)?;
+            let ptr = create_offline_recognizer(api, model, &model_dir, language, num_threads)?;
             let load_ms = load_start.elapsed().as_millis() as u64;
             eprintln!(
-                "[multicc/local-asr] SenseVoice loaded in {load_ms}ms (lib={}, lang={language}, threads={num_threads})",
+                "[multicc/local-asr] {} loaded in {load_ms}ms (lib={}, lang={language}, threads={num_threads})",
+                model.id,
                 api.lib_path.display()
             );
             *guard = Some(LoadedRecognizer {
                 ptr,
                 destroy: api.destroy_offline_recognizer,
-                model_path: model_path.to_path_buf(),
-                tokens_path: tokens_path.to_path_buf(),
+                model_id: model.id,
+                model_dir,
                 language: language.to_string(),
                 num_threads,
                 load_ms,
@@ -630,10 +672,6 @@ impl LocalAsrEngine {
         Ok(())
     }
 
-    /// Eagerly load the `sherpa-onnx` native library and initialize the
-    /// SenseVoice recognizer if local ASR is available. Intended to run on a
-    /// blocking thread during gateway boot so the first dictation avoids the
-    /// ~500ms cold model load. Never panics or fails boot if anything is missing.
     pub fn warmup_blocking(
         &self,
         settings: &VoiceSettingsStore,
@@ -643,8 +681,8 @@ impl LocalAsrEngine {
             return false;
         }
         let model_dir = self.model_dir(settings, asr_installer);
-        let (model_path, tokens_path) = self.sense_voice_paths(&model_dir);
-        if !is_nonempty_file(&model_path) || !is_nonempty_file(&tokens_path) {
+        let active = self.active_model(settings);
+        if !self.models_present_for(&model_dir, active) {
             return false;
         }
         let language = self.effective_language(settings);
@@ -670,8 +708,8 @@ impl LocalAsrEngine {
         if let Err(err) = self.ensure_recognizer_loaded(
             api,
             &mut guard,
-            &model_path,
-            &tokens_path,
+            active,
+            &model_dir,
             &language,
             num_threads,
         ) {
@@ -719,10 +757,11 @@ impl LocalAsrEngine {
             return Err("本地离线 ASR 已禁用（ASR_LOCAL=off）".to_string());
         }
         let model_dir = self.model_dir(settings, asr_installer);
-        let (model_path, tokens_path) = self.sense_voice_paths(&model_dir);
-        if !is_nonempty_file(&model_path) || !is_nonempty_file(&tokens_path) {
+        let active = self.active_model(settings);
+        if !self.models_present_for(&model_dir, active) {
             return Err(format!(
-                "本地 SenseVoice 模型文件不完整（目录: {}）",
+                "本地离线识别模型 {} 文件不完整（目录: {}）",
+                active.id,
                 model_dir.display()
             ));
         }
@@ -730,11 +769,11 @@ impl LocalAsrEngine {
         let language = self.effective_language(settings);
         let num_threads = self.effective_num_threads(settings);
 
-        self.transcribe_pcm16_with_paths_inner(
+        self.transcribe_pcm16_for_model_inner(
             pcm16,
             sample_rate,
-            &model_path,
-            &tokens_path,
+            active,
+            &model_dir,
             &language,
             num_threads,
             t0,
@@ -748,16 +787,20 @@ impl LocalAsrEngine {
         pcm16: &[u8],
         sample_rate: u32,
         model_path: &Path,
-        tokens_path: &Path,
+        _tokens_path: &Path,
         language: &str,
         num_threads: i32,
         t0: Instant,
     ) -> Result<LocalTranscribeResult, String> {
-        self.transcribe_pcm16_with_paths_inner(
+        let model_root = model_path
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new("."));
+        self.transcribe_pcm16_for_model_inner(
             pcm16,
             sample_rate,
-            model_path,
-            tokens_path,
+            default_model(),
+            model_root,
             language,
             num_threads,
             t0,
@@ -766,12 +809,12 @@ impl LocalAsrEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn transcribe_pcm16_with_paths_inner(
+    fn transcribe_pcm16_for_model_inner(
         &self,
         pcm16: &[u8],
         sample_rate: u32,
-        model_path: &Path,
-        tokens_path: &Path,
+        model: &'static LocalAsrModelSpec,
+        model_root: &Path,
         language: &str,
         num_threads: i32,
         t0: Instant,
@@ -812,14 +855,7 @@ impl LocalAsrEngine {
             .lock()
             .map_err(|_| "本地 ASR 锁状态异常".to_string())?;
 
-        self.ensure_recognizer_loaded(
-            api,
-            &mut guard,
-            model_path,
-            tokens_path,
-            language,
-            num_threads,
-        )?;
+        self.ensure_recognizer_loaded(api, &mut guard, model, model_root, language, num_threads)?;
 
         let rec = guard
             .as_ref()
@@ -908,16 +944,13 @@ impl LocalAsrEngine {
     }
 }
 
-fn create_sense_voice_recognizer(
+fn create_offline_recognizer(
     api: &SherpaApi,
-    model_path: &Path,
-    tokens_path: &Path,
+    model: &'static LocalAsrModelSpec,
+    model_dir: &Path,
     language: &str,
     num_threads: i32,
 ) -> Result<*const c_void, String> {
-    let c_model = path_to_cstring(model_path)?;
-    let c_tokens = path_to_cstring(tokens_path)?;
-    let c_lang = CString::new(language).map_err(|e| format!("无效语言参数: {e}"))?;
     let c_provider = CString::new("cpu").unwrap();
     let c_decoding = CString::new("greedy_search").unwrap();
     let c_empty = CString::new("").unwrap();
@@ -926,7 +959,6 @@ fn create_sense_voice_recognizer(
     cfg.feat_config.sample_rate = LOCAL_ASR_SAMPLE_RATE as i32;
     cfg.feat_config.feature_dim = 80;
 
-    cfg.model_config.tokens = c_tokens.as_ptr();
     cfg.model_config.num_threads = num_threads;
     cfg.model_config.debug = 0;
     cfg.model_config.provider = c_provider.as_ptr();
@@ -935,18 +967,61 @@ fn create_sense_voice_recognizer(
     cfg.model_config.bpe_vocab = c_empty.as_ptr();
     cfg.model_config.telespeech_ctc = c_empty.as_ptr();
 
-    cfg.model_config.sense_voice.model = c_model.as_ptr();
-    cfg.model_config.sense_voice.language = c_lang.as_ptr();
-    cfg.model_config.sense_voice.use_itn = 1;
-
     cfg.decoding_method = c_decoding.as_ptr();
     cfg.max_active_paths = 4;
 
+    // Keep owned CStrings alive across the C FFI call.
+    let mut owned: Vec<CString> = Vec::new();
+    let mut push = |c: CString| -> *const c_char {
+        let ptr = c.as_ptr();
+        owned.push(c);
+        ptr
+    };
+
+    match model.kind {
+        LocalAsrModelKind::SenseVoice => {
+            let c_model = path_to_cstring(&model_dir.join(SENSE_VOICE_MODEL_FILE))?;
+            let c_tokens = path_to_cstring(&model_dir.join(SENSE_VOICE_TOKENS_FILE))?;
+            let c_lang = CString::new(language).map_err(|e| format!("无效语言参数: {e}"))?;
+            cfg.model_config.tokens = push(c_tokens);
+            cfg.model_config.sense_voice.model = push(c_model);
+            cfg.model_config.sense_voice.language = push(c_lang);
+            cfg.model_config.sense_voice.use_itn = 1;
+        }
+        LocalAsrModelKind::FunAsrNano => {
+            let c_enc = path_to_cstring(&model_dir.join("encoder_adaptor.int8.onnx"))?;
+            let c_emb = path_to_cstring(&model_dir.join("embedding.int8.onnx"))?;
+            let c_llm = path_to_cstring(&model_dir.join("llm.int8.onnx"))?;
+            let c_tok = path_to_cstring(&model_dir.join("Qwen3-0.6B"))?;
+            cfg.model_config.funasr_nano.encoder_adaptor = push(c_enc);
+            cfg.model_config.funasr_nano.embedding = push(c_emb);
+            cfg.model_config.funasr_nano.llm = push(c_llm);
+            cfg.model_config.funasr_nano.tokenizer = push(c_tok);
+            cfg.model_config.funasr_nano.itn = 1;
+            let trimmed_lang = language.trim();
+            if !trimmed_lang.is_empty() && !trimmed_lang.eq_ignore_ascii_case("auto") {
+                let c_lang =
+                    CString::new(trimmed_lang).map_err(|e| format!("无效语言参数: {e}"))?;
+                cfg.model_config.funasr_nano.language = push(c_lang);
+            }
+        }
+        LocalAsrModelKind::FireRedAsr => {
+            let c_enc = path_to_cstring(&model_dir.join("encoder.int8.onnx"))?;
+            let c_dec = path_to_cstring(&model_dir.join("decoder.int8.onnx"))?;
+            let c_tokens = path_to_cstring(&model_dir.join("tokens.txt"))?;
+            cfg.model_config.tokens = push(c_tokens);
+            cfg.model_config.fire_red_asr.encoder = push(c_enc);
+            cfg.model_config.fire_red_asr.decoder = push(c_dec);
+        }
+    }
+
     let ptr = unsafe { (api.create_offline_recognizer)(&cfg) };
+    drop(owned);
     if ptr.is_null() {
         return Err(format!(
-            "SherpaOnnxCreateOfflineRecognizer 初始化失败（model={}）",
-            model_path.display()
+            "SherpaOnnxCreateOfflineRecognizer 初始化失败（model={}, dir={}）",
+            model.id,
+            model_dir.display()
         ));
     }
     Ok(ptr)
@@ -1621,6 +1696,70 @@ mod tests {
             .expect("single-byte trimmed slice succeeds");
         assert!(res_odd.text.is_empty());
         assert_eq!(res_odd.audio_sec, 0.0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn multi_model_selection_and_presence_checks() {
+        let tmp = std::env::temp_dir().join(format!(
+            "multicc-local-asr-multimodel-test-{}-{}",
+            std::process::id(),
+            crate::app::now_ms()
+        ));
+        let model_dir = tmp.join(".multicc").join("asr-models");
+        std::fs::create_dir_all(&model_dir).unwrap();
+
+        let engine = LocalAsrEngine::new(&tmp, &tmp);
+        let settings = VoiceSettingsStore::new(&tmp, &tmp);
+        let installer = AsrInstaller::new(&tmp);
+
+        // Default baseline is sense-voice-funasr-nano.
+        assert_eq!(engine.active_model(&settings).id, "sense-voice-funasr-nano");
+        let status = installer.status_for(engine.active_model(&settings));
+        assert_eq!(status["activeModel"], "sense-voice-funasr-nano");
+        assert_eq!(status["models"].as_array().unwrap().len(), 3);
+
+        // Install fake funasr-nano files and select it.
+        let funasr_dir = model_dir.join("sherpa-onnx-funasr-nano-int8-2025-12-30");
+        let tok_dir = funasr_dir.join("Qwen3-0.6B");
+        std::fs::create_dir_all(&tok_dir).unwrap();
+        std::fs::write(model_dir.join("silero_vad.onnx"), b"vad").unwrap();
+        std::fs::write(funasr_dir.join("encoder_adaptor.int8.onnx"), b"enc").unwrap();
+        std::fs::write(funasr_dir.join("embedding.int8.onnx"), b"emb").unwrap();
+        std::fs::write(funasr_dir.join("llm.int8.onnx"), b"llm").unwrap();
+        std::fs::write(tok_dir.join("tokenizer.json"), b"tok").unwrap();
+        std::fs::write(tok_dir.join("vocab.json"), b"voc").unwrap();
+        std::fs::write(tok_dir.join("merges.txt"), b"mrg").unwrap();
+
+        let mut updates = serde_json::Map::new();
+        updates.insert(
+            "ASR_LOCAL_MODEL".to_string(),
+            Value::String("funasr-nano".to_string()),
+        );
+        settings.apply_settings(&updates).unwrap();
+        let active = engine.active_model(&settings);
+        assert_eq!(active.id, "funasr-nano");
+        assert!(engine.models_present_for(&model_dir, active));
+        assert!(installer.models_present_for(active));
+
+        // Install fake fire-red-asr2 files and select it.
+        let fr_dir = model_dir.join("sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26");
+        std::fs::create_dir_all(&fr_dir).unwrap();
+        std::fs::write(fr_dir.join("encoder.int8.onnx"), b"enc").unwrap();
+        std::fs::write(fr_dir.join("decoder.int8.onnx"), b"dec").unwrap();
+        std::fs::write(fr_dir.join("tokens.txt"), b"tok").unwrap();
+
+        let mut updates2 = serde_json::Map::new();
+        updates2.insert(
+            "ASR_LOCAL_MODEL".to_string(),
+            Value::String("fire-red-asr2".to_string()),
+        );
+        settings.apply_settings(&updates2).unwrap();
+        let active2 = engine.active_model(&settings);
+        assert_eq!(active2.id, "fire-red-asr2");
+        assert!(engine.models_present_for(&model_dir, active2));
+        assert!(installer.models_present_for(active2));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

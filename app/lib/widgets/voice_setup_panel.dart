@@ -86,13 +86,13 @@ class _VoiceSetupPanelState extends State<VoiceSetupPanel> {
     }
   }
 
-  Future<void> _act(String action) async {
+  Future<void> _act(String action, {String? model}) async {
     setState(() {
       _busy = true;
       _actionError = null;
     });
     try {
-      await widget.manage.localAsrModelAction(action);
+      await widget.manage.localAsrModelAction(action, model: model);
     } catch (e) {
       if (mounted) {
         setState(
@@ -175,7 +175,7 @@ class _VoiceSetupPanelState extends State<VoiceSetupPanel> {
             ? (dl['totalBytes'] as num).round()
             : 0;
         desc = t('voiceGuideMissing', {
-          'size': total > 0 ? formatBytes(total) : '229 MB',
+          'size': total > 0 ? formatBytes(total) : '253 MB',
         });
         actionLabel = t('voiceGuideDownload');
         action = 'download';
@@ -268,6 +268,20 @@ class _VoiceSetupPanelState extends State<VoiceSetupPanel> {
               ],
             ),
           ],
+          if (dl['models'] is List &&
+              (dl['models'] as List).isNotEmpty &&
+              reason != 'unsupported' &&
+              reason != 'disabled') ...[
+            const SizedBox(height: 12),
+            ..._buildModelRows(
+              (dl['models'] as List)
+                  .whereType<Map>()
+                  .map((e) => e.cast<String, dynamic>())
+                  .toList(),
+              downloadingAny:
+                  reason == 'downloading' || dl['downloadingModel'] != null,
+            ),
+          ],
           if (!_ready) ...[
             const SizedBox(height: 8),
             Text(
@@ -278,6 +292,99 @@ class _VoiceSetupPanelState extends State<VoiceSetupPanel> {
         ],
       ),
     );
+  }
+
+  List<Widget> _buildModelRows(
+    List<Map<String, dynamic>> models, {
+    required bool downloadingAny,
+  }) {
+    String labelFor(String id) {
+      switch (id) {
+        case 'sense-voice-funasr-nano':
+          return t('airVoiceLocalModelSenseVoiceName');
+        case 'funasr-nano':
+          return t('airVoiceLocalModelFunasrNanoName');
+        case 'fire-red-asr2':
+          return t('airVoiceLocalModelFireRedAsr2Name');
+        default:
+          return id;
+      }
+    }
+
+    return models.map((m) {
+      final id = (m['id'] ?? '').toString();
+      final state = (m['state'] ?? 'missing').toString();
+      final installed = m['installed'] == true;
+      final active = m['active'] == true;
+      final total = (m['totalBytes'] is num)
+          ? (m['totalBytes'] as num).round()
+          : 0;
+      return Container(
+        margin: const EdgeInsets.only(bottom: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: active ? AppColors.accent : AppColors.line,
+          ),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    labelFor(id),
+                    style: const TextStyle(
+                      color: AppColors.textBright,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    '${formatBytes(total)}${active ? ' · ${t('airVoiceLocalTagActive')}' : ''}',
+                    style: const TextStyle(
+                      color: AppColors.muted,
+                      fontSize: 11,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            if (state == 'downloading')
+              OutlinedButton(
+                onPressed: _busy ? null : () => _act('cancel', model: id),
+                child: Text(t('airVoiceLocalCancel')),
+              )
+            else if (installed)
+              if (!active)
+                TextButton(
+                  onPressed: _busy ? null : () => _act('select', model: id),
+                  child: Text(t('airVoiceLocalUseModel')),
+                )
+              else
+                Text(
+                  t('airVoiceLocalBadgeReady'),
+                  style: const TextStyle(color: AppColors.accent, fontSize: 11.5),
+                )
+            else
+              OutlinedButton(
+                onPressed: (_busy || downloadingAny)
+                    ? null
+                    : () => _act('download', model: id),
+                child: Text(
+                  state == 'failed'
+                      ? t('airVoiceLocalRetry')
+                      : t('airVoiceLocalDownload'),
+                ),
+              ),
+          ],
+        ),
+      );
+    }).toList();
   }
 }
 

@@ -112,20 +112,47 @@ impl VoiceNativeRuntime {
         Ok(())
     }
 
-    pub fn start_asr_download(&self, client: reqwest::Client) -> Value {
+    pub fn start_asr_download(
+        &self,
+        model_id: Option<&str>,
+        client: reqwest::Client,
+    ) -> Result<Value, String> {
+        let selected = self.local_asr.active_model(&self.settings);
+        let target = match model_id {
+            Some(id) => multicc_core::asr_model_installer::find_model(id)
+                .ok_or_else(|| format!("未知离线模型: {id}"))?,
+            None => selected,
+        };
         self.local_asr.invalidate_library_cache();
         let local_asr = Arc::clone(&self.local_asr);
         let on_done: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             local_asr.invalidate_library_cache();
         });
-        let status = self
-            .asr_installer
-            .start_download_with_callback(client, Some(on_done));
-        json!({ "status": status })
+        let status =
+            self.asr_installer
+                .start_download_for_model(target, selected, client, Some(on_done));
+        Ok(json!({ "status": status }))
+    }
+
+    pub fn select_asr_model(&self, model_id: &str) -> Result<Value, String> {
+        let model = multicc_core::asr_model_installer::find_model(model_id)
+            .ok_or_else(|| format!("未知离线模型: {model_id}"))?;
+        let mut updates = Map::new();
+        updates.insert(
+            "ASR_LOCAL_MODEL".to_string(),
+            Value::String(model.id.to_string()),
+        );
+        self.settings
+            .apply_settings(&updates)
+            .map_err(|e| format!("保存本地离线模型选择失败: {e}"))?;
+        self.local_asr.invalidate_library_cache();
+        let status = self.asr_installer.status_for(model);
+        Ok(json!({ "status": status }))
     }
 
     pub fn cancel_asr_download(&self) -> Value {
-        let (cancelled, status) = self.asr_installer.cancel_download();
+        let selected = self.local_asr.active_model(&self.settings);
+        let (cancelled, status) = self.asr_installer.cancel_download_for(selected);
         json!({ "cancelled": cancelled, "status": status })
     }
 

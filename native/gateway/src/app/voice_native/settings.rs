@@ -239,7 +239,8 @@ impl VoiceSettingsStore {
     ) -> Value {
         let local_available = local_asr.is_available(self, asr_installer);
         let streaming = self.streaming_status(asr_installer, local_asr);
-        let download = asr_installer.status();
+        let active_model = local_asr.active_model(self);
+        let download = asr_installer.status_for(active_model);
         let whisper_key = self.effective_env("WHISPER_API_KEY").unwrap_or_default();
         let openrouter_key = self.effective_env("OPENROUTER_API_KEY").unwrap_or_default();
         json!({

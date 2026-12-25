@@ -1,6 +1,7 @@
 //! Pure-Rust resumable downloader for local offline ASR models
 //! (`~/.multicc/asr-models`), built on `multicc_core::asr_model_installer`.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use multicc_core::asr_model_installer::{
-    response_plan, total_bytes, DownloadLock, Progress, ResponsePlan, ARTIFACTS,
+    default_model, response_plan, DownloadLock, LocalAsrModelSpec, Progress, ResponsePlan, MODELS,
 };
 use serde_json::{json, Value};
 use tokio::sync::Notify;
@@ -17,6 +18,8 @@ use tokio::sync::Notify;
 struct State {
     progress: Progress,
     active: bool,
+    active_model: Option<&'static LocalAsrModelSpec>,
+    last_errors: BTreeMap<&'static str, String>,
     cancelled: bool,
     cancel_notify: Option<Arc<Notify>>,
 }
@@ -39,6 +42,8 @@ impl AsrInstaller {
             state: Arc::new(Mutex::new(State {
                 progress: Progress::default(),
                 active: false,
+                active_model: None,
+                last_errors: BTreeMap::new(),
                 cancelled: false,
                 cancel_notify: None,
             })),
@@ -50,7 +55,11 @@ impl AsrInstaller {
     }
 
     pub fn models_present(&self) -> bool {
-        ARTIFACTS.iter().all(|artifact| {
+        self.models_present_for(default_model())
+    }
+
+    pub fn models_present_for(&self, model: &LocalAsrModelSpec) -> bool {
+        model.artifacts.iter().all(|artifact| {
             let path = self.root.join(artifact.relative());
             fs::metadata(&path)
                 .map(|m| m.is_file() && m.len() > 0)
@@ -59,17 +68,119 @@ impl AsrInstaller {
     }
 
     pub fn status(&self) -> Value {
+        self.status_for(default_model())
+    }
+
+    pub fn status_for(&self, selected_model: &'static LocalAsrModelSpec) -> Value {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let p = &guard.progress;
-        let state = if guard.active {
-            "downloading"
-        } else if self.models_present() {
-            "ready"
+        let downloading_model = if guard.active {
+            guard.active_model
         } else {
-            p.phase
+            None
         };
-        let total = if p.total > 0 { p.total } else { total_bytes() };
-        let done = if state == "ready" { total } else { p.done };
+
+        let models_json: Vec<Value> = MODELS
+            .iter()
+            .map(|m| {
+                let installed = self.models_present_for(m);
+                let is_downloading = downloading_model.is_some_and(|dm| dm.id == m.id);
+                let last_err = if installed {
+                    None
+                } else {
+                    guard.last_errors.get(m.id).cloned()
+                };
+                let state = if is_downloading {
+                    "downloading"
+                } else if installed {
+                    "ready"
+                } else if last_err.is_some() {
+                    "failed"
+                } else {
+                    "missing"
+                };
+                let total = if is_downloading && p.total > 0 {
+                    p.total
+                } else {
+                    m.total_bytes()
+                };
+                let done = if is_downloading {
+                    p.done
+                } else if installed {
+                    total
+                } else {
+                    0
+                };
+                let percent = if total > 0 {
+                    ((done as f64 / total as f64) * 100.0)
+                        .clamp(0.0, 100.0)
+                        .round() as u64
+                } else {
+                    0
+                };
+                let current_file = if is_downloading {
+                    p.current_file()
+                        .map(|f| Value::String(f.to_string()))
+                        .unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                };
+                let remaining = total.saturating_sub(done);
+                let eta_sec = if is_downloading && p.rate > 1.0 {
+                    Some((remaining as f64 / p.rate).ceil() as u64)
+                } else {
+                    None
+                };
+                json!({
+                    "id": m.id,
+                    "dir": m.dir,
+                    "kind": m.kind.as_str(),
+                    "isDefault": m.is_default,
+                    "installed": installed,
+                    "active": m.id == selected_model.id,
+                    "state": state,
+                    "percent": percent,
+                    "doneBytes": done,
+                    "totalBytes": total,
+                    "bytesPerSec": if is_downloading { p.rate.round() as u64 } else { 0 },
+                    "etaSec": eta_sec,
+                    "currentFile": current_file,
+                    "error": last_err,
+                })
+            })
+            .collect();
+
+        // Top-level fields stay backwards-compatible with existing readiness/UI consumers:
+        // when any download is active, report its live progress; otherwise report the
+        // currently selected local model's state.
+        let focus = downloading_model.unwrap_or(selected_model);
+        let focus_installed = self.models_present_for(focus);
+        let focus_error = if focus_installed || downloading_model.is_some() {
+            None
+        } else {
+            guard.last_errors.get(focus.id).cloned()
+        };
+        let state = if downloading_model.is_some() {
+            "downloading"
+        } else if focus_installed {
+            "ready"
+        } else if focus_error.is_some() {
+            "failed"
+        } else {
+            "missing"
+        };
+        let total = if downloading_model.is_some() && p.total > 0 {
+            p.total
+        } else {
+            focus.total_bytes()
+        };
+        let done = if downloading_model.is_some() {
+            p.done
+        } else if state == "ready" {
+            total
+        } else {
+            0
+        };
         let percent = if total > 0 {
             ((done as f64 / total as f64) * 100.0)
                 .clamp(0.0, 100.0)
@@ -77,11 +188,13 @@ impl AsrInstaller {
         } else {
             0
         };
-        let current_file = p
-            .current
-            .and_then(|idx| ARTIFACTS.get(idx))
-            .map(|a| Value::String(a.file.to_string()))
-            .unwrap_or(Value::Null);
+        let current_file = if downloading_model.is_some() {
+            p.current_file()
+                .map(|f| Value::String(f.to_string()))
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
         let remaining_bytes = total.saturating_sub(done);
         let eta_sec = if state == "downloading" && p.rate > 1.0 {
             Some((remaining_bytes as f64 / p.rate).ceil() as u64)
@@ -93,16 +206,19 @@ impl AsrInstaller {
             "percent": percent,
             "doneBytes": done,
             "totalBytes": total,
-            "bytesPerSec": p.rate.round() as u64,
+            "bytesPerSec": if downloading_model.is_some() { p.rate.round() as u64 } else { 0 },
             "etaSec": eta_sec,
             "currentFile": current_file,
-            "error": p.error,
+            "error": focus_error,
             "dir": self.root.to_string_lossy(),
+            "activeModel": selected_model.id,
+            "downloadingModel": downloading_model.map(|m| m.id),
+            "models": models_json,
         })
     }
 
     pub fn start_download(&self, client: reqwest::Client) -> Value {
-        self.start_download_with_callback(client, None)
+        self.start_download_for_model(default_model(), default_model(), client, None)
     }
 
     pub fn start_download_with_callback(
@@ -110,27 +226,45 @@ impl AsrInstaller {
         client: reqwest::Client,
         on_done: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Value {
+        self.start_download_for_model(default_model(), default_model(), client, on_done)
+    }
+
+    pub fn start_download_for_model(
+        &self,
+        target_model: &'static LocalAsrModelSpec,
+        selected_model: &'static LocalAsrModelSpec,
+        client: reqwest::Client,
+        on_done: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Value {
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.active || self.models_present() {
+            if guard.active || self.models_present_for(target_model) {
                 drop(guard);
-                return self.status();
+                return self.status_for(selected_model);
             }
             let notify = Arc::new(Notify::new());
             guard.active = true;
+            guard.active_model = Some(target_model);
+            guard.last_errors.remove(target_model.id);
             guard.cancelled = false;
             guard.cancel_notify = Some(notify.clone());
-            guard.progress.begin(crate::app::now_ms() as f64);
+            guard
+                .progress
+                .begin_for(crate::app::now_ms() as f64, target_model);
             let root = self.root.clone();
             let state = Arc::clone(&self.state);
             tokio::spawn(async move {
-                run_download(root, state, notify, client, on_done).await;
+                run_download(root, target_model, state, notify, client, on_done).await;
             });
         }
-        self.status()
+        self.status_for(selected_model)
     }
 
     pub fn cancel_download(&self) -> (bool, Value) {
+        self.cancel_download_for(default_model())
+    }
+
+    pub fn cancel_download_for(&self, selected_model: &'static LocalAsrModelSpec) -> (bool, Value) {
         let cancelled = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.active {
@@ -143,12 +277,13 @@ impl AsrInstaller {
                 false
             }
         };
-        (cancelled, self.status())
+        (cancelled, self.status_for(selected_model))
     }
 }
 
 async fn run_download(
     root: PathBuf,
+    model: &'static LocalAsrModelSpec,
     state: Arc<Mutex<State>>,
     cancel: Arc<Notify>,
     client: reqwest::Client,
@@ -159,23 +294,27 @@ async fn run_download(
         Ok(None) => {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
             guard.active = false;
+            guard.active_model = None;
             guard.cancel_notify = None;
-            guard
-                .progress
-                .fail("已有另一个模型下载任务正在进行".to_string());
+            let msg = "已有另一个模型下载任务正在进行".to_string();
+            guard.last_errors.insert(model.id, msg.clone());
+            guard.progress.fail(msg);
             return;
         }
         Err(error) => {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
             guard.active = false;
+            guard.active_model = None;
             guard.cancel_notify = None;
-            guard.progress.fail(format!("无法创建模型目录锁: {error}"));
+            let msg = format!("无法创建模型目录锁: {error}");
+            guard.last_errors.insert(model.id, msg.clone());
+            guard.progress.fail(msg);
             return;
         }
     };
 
     let result: Result<(), String> = async {
-        for (index, artifact) in ARTIFACTS.iter().enumerate() {
+        for (index, artifact) in model.artifacts.iter().enumerate() {
             {
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.cancelled {
@@ -223,7 +362,7 @@ async fn run_download(
     .await;
 
     drop(lock);
-    let ready = ARTIFACTS.iter().all(|artifact| {
+    let ready = model.artifacts.iter().all(|artifact| {
         let path = root.join(artifact.relative());
         fs::metadata(&path)
             .map(|m| m.is_file() && m.len() > 0)
@@ -231,13 +370,25 @@ async fn run_download(
     });
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
     guard.active = false;
+    guard.active_model = None;
     guard.cancel_notify = None;
     match result {
-        Ok(()) => guard.progress.finish(crate::app::now_ms() as f64, ready),
+        Ok(()) => {
+            if ready {
+                guard.last_errors.remove(model.id);
+            } else {
+                guard
+                    .last_errors
+                    .insert(model.id, "下载完成但模型文件校验失败".to_string());
+            }
+            guard.progress.finish(crate::app::now_ms() as f64, ready);
+        }
         Err(err) => {
             if guard.cancelled {
-                guard.progress = Progress::default();
+                guard.last_errors.remove(model.id);
+                guard.progress = Progress::for_model(model);
             } else {
+                guard.last_errors.insert(model.id, err.clone());
                 guard.progress.fail(err);
             }
         }

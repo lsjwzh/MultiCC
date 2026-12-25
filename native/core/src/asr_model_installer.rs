@@ -7,39 +7,54 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-pub const SV_DIR: &str = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17";
-/// Upstream HuggingFace repo omits `-int8` and hosts both `model.int8.onnx` and `tokens.txt`.
-pub const SV_HF_REPO: &str = "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17";
+pub const DEFAULT_MODEL_ID: &str = "sense-voice-funasr-nano";
+pub const SV_DIR: &str = "sherpa-onnx-sense-voice-funasr-nano-int8-2025-12-17";
+pub const SV_HF_REPO: &str = "csukuangfj/sherpa-onnx-sense-voice-funasr-nano-int8-2025-12-17";
+
+pub const FUNASR_NANO_ID: &str = "funasr-nano";
+pub const FUNASR_NANO_DIR: &str = "sherpa-onnx-funasr-nano-int8-2025-12-30";
+pub const FUNASR_NANO_HF_REPO: &str = "csukuangfj/sherpa-onnx-funasr-nano-int8-2025-12-30";
+
+pub const FIRE_RED_ASR2_ID: &str = "fire-red-asr2";
+pub const FIRE_RED_ASR2_DIR: &str = "sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26";
+pub const FIRE_RED_ASR2_HF_REPO: &str =
+    "csukuangfj2/sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalAsrModelKind {
+    SenseVoice,
+    FunAsrNano,
+    FireRedAsr,
+}
+
+impl LocalAsrModelKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::SenseVoice => "sense-voice",
+            Self::FunAsrNano => "funasr-nano",
+            Self::FireRedAsr => "fire-red-asr",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct Artifact {
     pub id: &'static str,
+    pub dir: &'static str,
+    pub hf_repo: &'static str,
     pub file: &'static str,
     pub bytes: u64,
 }
-pub const ARTIFACTS: [Artifact; 3] = [
-    Artifact {
-        id: "tokens",
-        file: "tokens.txt",
-        bytes: 315894,
-    },
-    Artifact {
-        id: "vad",
-        file: "silero_vad.onnx",
-        bytes: 643854,
-    },
-    Artifact {
-        id: "recognizer",
-        file: "model.int8.onnx",
-        bytes: 239233841,
-    },
-];
+
 impl Artifact {
     pub fn relative(&self) -> String {
         if self.id == "vad" {
             self.file.into()
         } else {
-            format!("{SV_DIR}/{}", self.file)
+            format!("{}/{}", self.dir, self.file)
         }
     }
+
     pub fn sources(&self) -> [String; 2] {
         if self.id == "vad" {
             let gh = format!(
@@ -49,12 +64,170 @@ impl Artifact {
             [gh.clone(), format!("https://gh-proxy.com/{gh}")]
         } else {
             ["huggingface.co", "hf-mirror.com"]
-                .map(|host| format!("https://{host}/{SV_HF_REPO}/resolve/main/{}", self.file))
+                .map(|host| format!("https://{host}/{}/resolve/main/{}", self.hf_repo, self.file))
         }
     }
 }
+
+const VAD_ARTIFACT: Artifact = Artifact {
+    id: "vad",
+    dir: "",
+    hf_repo: "",
+    file: "silero_vad.onnx",
+    bytes: 643_854,
+};
+
+pub const SENSE_VOICE_ARTIFACTS: [Artifact; 3] = [
+    VAD_ARTIFACT,
+    Artifact {
+        id: "tokens",
+        dir: SV_DIR,
+        hf_repo: SV_HF_REPO,
+        file: "tokens.txt",
+        bytes: 939_815,
+    },
+    Artifact {
+        id: "recognizer",
+        dir: SV_DIR,
+        hf_repo: SV_HF_REPO,
+        file: "model.int8.onnx",
+        bytes: 263_531_902,
+    },
+];
+
+pub const FUNASR_NANO_ARTIFACTS: [Artifact; 7] = [
+    VAD_ARTIFACT,
+    Artifact {
+        id: "merges",
+        dir: FUNASR_NANO_DIR,
+        hf_repo: FUNASR_NANO_HF_REPO,
+        file: "Qwen3-0.6B/merges.txt",
+        bytes: 1_671_853,
+    },
+    Artifact {
+        id: "vocab",
+        dir: FUNASR_NANO_DIR,
+        hf_repo: FUNASR_NANO_HF_REPO,
+        file: "Qwen3-0.6B/vocab.json",
+        bytes: 2_776_833,
+    },
+    Artifact {
+        id: "tokenizer",
+        dir: FUNASR_NANO_DIR,
+        hf_repo: FUNASR_NANO_HF_REPO,
+        file: "Qwen3-0.6B/tokenizer.json",
+        bytes: 11_422_654,
+    },
+    Artifact {
+        id: "embedding",
+        dir: FUNASR_NANO_DIR,
+        hf_repo: FUNASR_NANO_HF_REPO,
+        file: "embedding.int8.onnx",
+        bytes: 155_584_380,
+    },
+    Artifact {
+        id: "encoder_adaptor",
+        dir: FUNASR_NANO_DIR,
+        hf_repo: FUNASR_NANO_HF_REPO,
+        file: "encoder_adaptor.int8.onnx",
+        bytes: 237_792_748,
+    },
+    Artifact {
+        id: "llm",
+        dir: FUNASR_NANO_DIR,
+        hf_repo: FUNASR_NANO_HF_REPO,
+        file: "llm.int8.onnx",
+        bytes: 600_356_593,
+    },
+];
+
+pub const FIRE_RED_ASR2_ARTIFACTS: [Artifact; 4] = [
+    VAD_ARTIFACT,
+    Artifact {
+        id: "tokens",
+        dir: FIRE_RED_ASR2_DIR,
+        hf_repo: FIRE_RED_ASR2_HF_REPO,
+        file: "tokens.txt",
+        bytes: 79_172,
+    },
+    Artifact {
+        id: "decoder",
+        dir: FIRE_RED_ASR2_DIR,
+        hf_repo: FIRE_RED_ASR2_HF_REPO,
+        file: "decoder.int8.onnx",
+        bytes: 417_291_928,
+    },
+    Artifact {
+        id: "encoder",
+        dir: FIRE_RED_ASR2_DIR,
+        hf_repo: FIRE_RED_ASR2_HF_REPO,
+        file: "encoder.int8.onnx",
+        bytes: 817_286_833,
+    },
+];
+
+/// Back-compatible alias for the default baseline model's artifacts.
+pub const ARTIFACTS: [Artifact; 3] = SENSE_VOICE_ARTIFACTS;
+
+#[derive(Debug, Clone, Copy)]
+pub struct LocalAsrModelSpec {
+    pub id: &'static str,
+    pub dir: &'static str,
+    pub hf_repo: &'static str,
+    pub kind: LocalAsrModelKind,
+    pub is_default: bool,
+    pub artifacts: &'static [Artifact],
+}
+
+impl LocalAsrModelSpec {
+    pub fn total_bytes(&self) -> u64 {
+        self.artifacts.iter().map(|a| a.bytes).sum()
+    }
+}
+
+pub const MODELS: [LocalAsrModelSpec; 3] = [
+    LocalAsrModelSpec {
+        id: DEFAULT_MODEL_ID,
+        dir: SV_DIR,
+        hf_repo: SV_HF_REPO,
+        kind: LocalAsrModelKind::SenseVoice,
+        is_default: true,
+        artifacts: &SENSE_VOICE_ARTIFACTS,
+    },
+    LocalAsrModelSpec {
+        id: FUNASR_NANO_ID,
+        dir: FUNASR_NANO_DIR,
+        hf_repo: FUNASR_NANO_HF_REPO,
+        kind: LocalAsrModelKind::FunAsrNano,
+        is_default: false,
+        artifacts: &FUNASR_NANO_ARTIFACTS,
+    },
+    LocalAsrModelSpec {
+        id: FIRE_RED_ASR2_ID,
+        dir: FIRE_RED_ASR2_DIR,
+        hf_repo: FIRE_RED_ASR2_HF_REPO,
+        kind: LocalAsrModelKind::FireRedAsr,
+        is_default: false,
+        artifacts: &FIRE_RED_ASR2_ARTIFACTS,
+    },
+];
+
+pub fn default_model() -> &'static LocalAsrModelSpec {
+    &MODELS[0]
+}
+
+pub fn find_model(id_or_dir: &str) -> Option<&'static LocalAsrModelSpec> {
+    let trimmed = id_or_dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    MODELS
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(trimmed) || m.dir.eq_ignore_ascii_case(trimmed))
+}
+
 pub fn total_bytes() -> u64 {
-    ARTIFACTS.iter().map(|a| a.bytes).sum()
+    default_model().total_bytes()
 }
 
 pub struct DownloadLock {
@@ -202,12 +375,18 @@ pub struct Progress {
     pub rate: f64,
     pub done: u64,
     pub total: u64,
+    artifacts: &'static [Artifact],
     base: u64,
     last_at: f64,
     last_bytes: u64,
 }
 impl Default for Progress {
     fn default() -> Self {
+        Self::for_model(default_model())
+    }
+}
+impl Progress {
+    pub fn for_model(model: &'static LocalAsrModelSpec) -> Self {
         Self {
             phase: "missing",
             error: None,
@@ -216,20 +395,27 @@ impl Default for Progress {
             finished: 0.,
             rate: 0.,
             done: 0,
-            total: total_bytes(),
+            total: model.total_bytes(),
+            artifacts: model.artifacts,
             base: 0,
             last_at: 0.,
             last_bytes: 0,
         }
     }
-}
-impl Progress {
     pub fn begin(&mut self, at: f64) {
+        self.begin_for(at, default_model());
+    }
+    pub fn begin_for(&mut self, at: f64, model: &'static LocalAsrModelSpec) {
         *self = Self {
             phase: "downloading",
             started: at,
-            ..Self::default()
+            ..Self::for_model(model)
         };
+    }
+    pub fn current_file(&self) -> Option<&'static str> {
+        self.current
+            .and_then(|idx| self.artifacts.get(idx))
+            .map(|a| a.file)
     }
     pub fn fail(&mut self, error: String) {
         self.phase = "failed";
@@ -237,14 +423,17 @@ impl Progress {
     }
     pub fn artifact(&mut self, index: usize) {
         self.current = Some(index);
-        self.base = ARTIFACTS[..index].iter().map(|a| a.bytes).sum();
+        self.base = self.artifacts[..index].iter().map(|a| a.bytes).sum();
         self.done = self.base;
     }
     pub fn update(&mut self, at: f64, received: u64, expected: Option<u64>) {
         let i = self.current.expect("download in progress");
         self.done = self.base.saturating_add(received);
+        let baseline_total: u64 = self.artifacts.iter().map(|a| a.bytes).sum();
         if let Some(expected) = expected.filter(|n| *n > 0) {
-            self.total = (total_bytes() - ARTIFACTS[i].bytes).saturating_add(expected);
+            self.total = baseline_total
+                .saturating_sub(self.artifacts[i].bytes)
+                .saturating_add(expected);
         }
         if self.last_at != 0. {
             let elapsed = at - self.last_at;
@@ -306,27 +495,45 @@ mod tests {
     }
 
     #[test]
-    fn sense_voice_sources_use_upstream_hf_repo_while_keeping_local_dir() {
-        let tokens = &ARTIFACTS[0];
-        let vad = &ARTIFACTS[1];
-        let recognizer = &ARTIFACTS[2];
-
-        assert_eq!(tokens.relative(), format!("{SV_DIR}/tokens.txt"));
+    fn catalog_contains_default_baseline_and_optional_models() {
+        assert_eq!(default_model().id, "sense-voice-funasr-nano");
         assert_eq!(
-            tokens.sources(),
+            default_model().dir,
+            "sherpa-onnx-sense-voice-funasr-nano-int8-2025-12-17"
+        );
+        assert_eq!(MODELS.len(), 3);
+        assert!(find_model("sense-voice-funasr-nano").is_some());
+        assert!(find_model("sherpa-onnx-sense-voice-funasr-nano-int8-2025-12-17").is_some());
+        assert!(find_model("funasr-nano").is_some());
+        assert!(find_model("sherpa-onnx-funasr-nano-int8-2025-12-30").is_some());
+        assert!(find_model("fire-red-asr2").is_some());
+        assert!(find_model("sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26").is_some());
+        assert!(find_model("unknown-model").is_none());
+
+        let sv = find_model("sense-voice-funasr-nano").unwrap();
+        assert_eq!(sv.artifacts[0].relative(), "silero_vad.onnx");
+        assert_eq!(
+            sv.artifacts[2].sources(),
             [
-                "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/tokens.txt".to_string(),
-                "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/tokens.txt".to_string(),
+                "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-funasr-nano-int8-2025-12-17/resolve/main/model.int8.onnx".to_string(),
+                "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-funasr-nano-int8-2025-12-17/resolve/main/model.int8.onnx".to_string(),
             ]
         );
-        assert_eq!(vad.relative(), "silero_vad.onnx");
-        assert_eq!(recognizer.relative(), format!("{SV_DIR}/model.int8.onnx"));
+
+        let funasr = find_model("funasr-nano").unwrap();
         assert_eq!(
-            recognizer.sources(),
-            [
-                "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/model.int8.onnx".to_string(),
-                "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/model.int8.onnx".to_string(),
-            ]
+            funasr.artifacts[1].relative(),
+            "sherpa-onnx-funasr-nano-int8-2025-12-30/Qwen3-0.6B/merges.txt"
+        );
+        assert_eq!(
+            funasr.artifacts[6].sources()[0],
+            "https://huggingface.co/csukuangfj/sherpa-onnx-funasr-nano-int8-2025-12-30/resolve/main/llm.int8.onnx"
+        );
+
+        let firered = find_model("fire-red-asr2").unwrap();
+        assert_eq!(
+            firered.artifacts[3].sources()[0],
+            "https://huggingface.co/csukuangfj2/sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26/resolve/main/encoder.int8.onnx"
         );
     }
 }
