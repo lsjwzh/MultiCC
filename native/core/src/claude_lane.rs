@@ -15,10 +15,175 @@ use std::collections::HashMap;
 pub const SDK_VERSION: &str = "0.3.358";
 /// Claude Code CLI version verified against [`SDK_VERSION`] (see `docs/claude-lane-protocol.md`).
 pub const SUPPORTED_CLI_VERSION: &str = "2.1.358";
+/// Oldest Claude Code CLI version covered by the lane's backward-compatibility
+/// window (released 2026-09-15, >3 months before [`SUPPORTED_CLI_VERSION`]).
+pub const MIN_SUPPORTED_CLI_VERSION: &str = "2.1.273";
+/// First Claude Code / SDK release that supports the `get_task_output` control
+/// request (absent in 0.3.273–0.3.282, present from 0.3.290 onward).
+pub const GET_TASK_OUTPUT_MIN_CLI_VERSION: &str = "2.1.290";
+/// First Claude Code / SDK release whose unsupported-control-request responses
+/// carry `error_code: "unsupported_request"` (absent in 0.3.273–0.3.317,
+/// present from 0.3.332 onward).
+pub const CONTROL_ERROR_CODE_MIN_CLI_VERSION: &str = "2.1.332";
+/// Capability string advertised by the CLI when `interrupt` supports
+/// `cancel_queued: true`.
+pub const INTERRUPT_CANCEL_QUEUED_CAP: &str = "interrupt_cancel_queued_v1";
 /// `CLAUDE_AGENT_SDK_CLIENT_APP` is set by `src/chat/claude-sdk-config.js` today.
 pub const CLIENT_APP: &str = "multicc-claude-exp/1.0";
 /// Matcher callback id MultiCC registers for `UserPromptSubmit`.
 pub const HOOK_CALLBACK_ID: &str = "hook_0";
+
+// ── CLI version & negotiated capability compatibility ────────────────────────
+
+/// Parse `major.minor.patch` from a CLI version string (ignoring an optional
+/// leading `v` and trailing `-prerelease`/`+build` metadata).
+pub fn parse_semver_core(version: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = version.trim();
+    let trimmed = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let core = trimmed.split(['-', '+', ' ']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Returns `Some(true)` when `version >= min`, `Some(false)` when `version < min`,
+/// and `None` if either version cannot be parsed.
+pub fn cli_version_at_least(version: &str, min: &str) -> Option<bool> {
+    Some(parse_semver_core(version)? >= parse_semver_core(min)?)
+}
+
+/// Compatibility classification of a local/peer Claude Code CLI against this
+/// lane's verified window (`MIN_SUPPORTED_CLI_VERSION..=SUPPORTED_CLI_VERSION`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliCompatStatus {
+    /// Exact match with [`SUPPORTED_CLI_VERSION`].
+    Matched,
+    /// Older than [`SUPPORTED_CLI_VERSION`] but still within the supported
+    /// backward-compatibility window (`>= MIN_SUPPORTED_CLI_VERSION`).
+    Compatible,
+    /// Older than [`MIN_SUPPORTED_CLI_VERSION`]; runs in degraded compatibility
+    /// mode and should be upgraded.
+    TooOld,
+    /// Newer than [`SUPPORTED_CLI_VERSION`].
+    Ahead,
+    /// Version is missing or unparseable.
+    Unknown,
+}
+
+impl CliCompatStatus {
+    pub fn is_within_window(self) -> bool {
+        matches!(self, Self::Matched | Self::Compatible)
+    }
+}
+
+pub fn cli_compat_status(version: Option<&str>) -> CliCompatStatus {
+    let Some(parsed) = version.and_then(parse_semver_core) else {
+        return CliCompatStatus::Unknown;
+    };
+    let Some(target) = parse_semver_core(SUPPORTED_CLI_VERSION) else {
+        return CliCompatStatus::Unknown;
+    };
+    let Some(min) = parse_semver_core(MIN_SUPPORTED_CLI_VERSION) else {
+        return CliCompatStatus::Unknown;
+    };
+    if parsed == target {
+        CliCompatStatus::Matched
+    } else if parsed > target {
+        CliCompatStatus::Ahead
+    } else if parsed >= min {
+        CliCompatStatus::Compatible
+    } else {
+        CliCompatStatus::TooOld
+    }
+}
+
+/// Runtime protocol profile negotiated from the child CLI's `initialize`
+/// response (and backfilled from `system/init` when `initialize` omits fields).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerProtocol {
+    pub cli_version: Option<String>,
+    pub capabilities: Vec<String>,
+}
+
+impl PeerProtocol {
+    pub fn from_init_payload(payload: &Value) -> Self {
+        let mut peer = Self::default();
+        peer.merge_from_frame(payload);
+        peer
+    }
+
+    pub fn merge_from_frame(&mut self, frame: &Value) {
+        if self.cli_version.is_none() {
+            if let Some(version) = frame
+                .get("claude_code_version")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                self.cli_version = Some(version.to_string());
+            }
+        }
+        if self.capabilities.is_empty() {
+            if let Some(items) = frame.get("capabilities").and_then(Value::as_array) {
+                self.capabilities = items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+            }
+        }
+    }
+
+    pub fn has_capability(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|item| item == capability)
+    }
+
+    pub fn compat_status(&self) -> CliCompatStatus {
+        cli_compat_status(self.cli_version.as_deref())
+    }
+
+    /// Whether the peer CLI accepts `cancel_queued: true` on `interrupt`.
+    /// When the peer advertises `capabilities`, trust `interrupt_cancel_queued_v1`;
+    /// otherwise fall back to `cli_version >= MIN_SUPPORTED_CLI_VERSION` (and
+    /// default to `true` when the peer reports neither, e.g. test fixtures).
+    pub fn supports_interrupt_cancel_queued(&self) -> bool {
+        if !self.capabilities.is_empty() {
+            return self.has_capability(INTERRUPT_CANCEL_QUEUED_CAP);
+        }
+        match self.cli_version.as_deref() {
+            Some(version) => {
+                cli_version_at_least(version, MIN_SUPPORTED_CLI_VERSION).unwrap_or(true)
+            }
+            None => true,
+        }
+    }
+
+    /// Whether the peer CLI implements the `get_task_output` control request.
+    pub fn supports_get_task_output(&self) -> bool {
+        match self.cli_version.as_deref() {
+            Some(version) => {
+                cli_version_at_least(version, GET_TASK_OUTPUT_MIN_CLI_VERSION).unwrap_or(true)
+            }
+            None => true,
+        }
+    }
+
+    /// Whether the peer CLI expects `error_code: "unsupported_request"` on
+    /// unsupported `control_request` error responses.
+    pub fn supports_control_error_code(&self) -> bool {
+        match self.cli_version.as_deref() {
+            Some(version) => {
+                cli_version_at_least(version, CONTROL_ERROR_CODE_MIN_CLI_VERSION).unwrap_or(true)
+            }
+            None => true,
+        }
+    }
+}
 
 // ── launch materialization ────────────────────────────────────────────────────
 
@@ -339,6 +504,7 @@ pub struct LaneState {
     pending: HashMap<String, PendingKind>,
     pub initialized: bool,
     pub initialize_request: Option<String>,
+    pub peer: PeerProtocol,
 }
 
 impl LaneState {
@@ -384,6 +550,11 @@ impl LaneState {
         if let Some(id) = self.initialize_request.clone() {
             self.pending.remove(&id);
         }
+    }
+
+    pub fn mark_initialized_with(&mut self, payload: &Value) {
+        self.peer.merge_from_frame(payload);
+        self.mark_initialized();
     }
 
     pub fn fail_all(&mut self) -> Vec<String> {
@@ -632,12 +803,26 @@ pub fn initialize_line(
 }
 
 pub fn interrupt_line(request_id: &str, cancel_queued: bool) -> String {
+    let mut request = Map::new();
+    request.insert("subtype".into(), json!("interrupt"));
+    if cancel_queued {
+        request.insert("cancel_queued".into(), json!(true));
+    }
     json!({
         "request_id": request_id,
         "type": "control_request",
-        "request": { "subtype": "interrupt", "cancel_queued": cancel_queued },
+        "request": request,
     })
     .to_string()
+}
+
+/// Build an `interrupt` control request adapted to the negotiated peer CLI:
+/// `cancel_queued` is omitted when the peer does not advertise support for it.
+pub fn interrupt_line_for(peer: &PeerProtocol, request_id: &str, cancel_queued: bool) -> String {
+    interrupt_line(
+        request_id,
+        cancel_queued && peer.supports_interrupt_cancel_queued(),
+    )
 }
 
 pub fn set_model_line(request_id: &str, model: Option<&str>) -> String {
@@ -765,6 +950,16 @@ pub fn control_request_answer(subtype: &str) -> ControlAnswer {
 /// The line to write for a control request the host does not implement, or
 /// `None` when it must stay unanswered.
 pub fn control_request_answer_line(request_id: &str, subtype: &str) -> Option<String> {
+    control_request_answer_line_for(&PeerProtocol::default(), request_id, subtype)
+}
+
+/// Like [`control_request_answer_line`], adapting the error envelope for older
+/// CLIs (`< CONTROL_ERROR_CODE_MIN_CLI_VERSION`) that predate `error_code`.
+pub fn control_request_answer_line_for(
+    peer: &PeerProtocol,
+    request_id: &str,
+    subtype: &str,
+) -> Option<String> {
     match control_request_answer(subtype) {
         ControlAnswer::Unanswered => None,
         ControlAnswer::Decline => Some(control_response_line(
@@ -774,7 +969,8 @@ pub fn control_request_answer_line(request_id: &str, subtype: &str) -> Option<St
         ControlAnswer::Unsupported => Some(control_response_error_line(
             request_id,
             &format!("Unsupported control request subtype: {subtype}"),
-            Some("unsupported_request"),
+            peer.supports_control_error_code()
+                .then_some("unsupported_request"),
         )),
         ControlAnswer::Refused => Some(control_response_error_line(
             request_id,
@@ -1356,6 +1552,80 @@ mod tests {
                 "stream-json",
                 "--session-id=853caea9-a074-4b21-929b-f7ef15395852",
             ]
+        );
+    }
+
+    #[test]
+    fn cli_compat_window_covers_three_months_of_older_releases() {
+        assert_eq!(
+            cli_compat_status(Some(SUPPORTED_CLI_VERSION)),
+            CliCompatStatus::Matched
+        );
+        assert!(cli_compat_status(Some(SUPPORTED_CLI_VERSION)).is_within_window());
+        assert_eq!(
+            cli_compat_status(Some(MIN_SUPPORTED_CLI_VERSION)),
+            CliCompatStatus::Compatible
+        );
+        assert!(cli_compat_status(Some(MIN_SUPPORTED_CLI_VERSION)).is_within_window());
+        assert_eq!(
+            cli_compat_status(Some("2.1.282")),
+            CliCompatStatus::Compatible
+        );
+        assert_eq!(
+            cli_compat_status(Some("v2.1.332-beta.1")),
+            CliCompatStatus::Compatible
+        );
+        assert_eq!(cli_compat_status(Some("2.1.272")), CliCompatStatus::TooOld);
+        assert!(!cli_compat_status(Some("2.1.272")).is_within_window());
+        assert_eq!(cli_compat_status(Some("2.1.399")), CliCompatStatus::Ahead);
+        assert_eq!(cli_compat_status(None), CliCompatStatus::Unknown);
+        assert_eq!(cli_compat_status(Some("bad")), CliCompatStatus::Unknown);
+    }
+
+    #[test]
+    fn peer_protocol_adapts_control_frames_across_older_and_newer_clis() {
+        let old_273 = PeerProtocol::from_init_payload(&json!({
+            "claude_code_version": "2.1.273",
+            "capabilities": ["msg_lifecycle_v1"],
+        }));
+        assert_eq!(old_273.compat_status(), CliCompatStatus::Compatible);
+        assert!(!old_273.supports_interrupt_cancel_queued());
+        assert!(!old_273.supports_get_task_output());
+        assert!(!old_273.supports_control_error_code());
+        let intr_old: Value =
+            serde_json::from_str(&interrupt_line_for(&old_273, "i1", true)).unwrap();
+        assert!(intr_old["request"].get("cancel_queued").is_none());
+        let err_old: Value =
+            serde_json::from_str(&control_request_answer_line_for(&old_273, "r1", "x").unwrap())
+                .unwrap();
+        assert!(err_old["response"].get("error_code").is_none());
+
+        let mid_300 = PeerProtocol::from_init_payload(&json!({
+            "claude_code_version": "2.1.300",
+            "capabilities": ["interrupt_cancel_queued_v1"],
+        }));
+        assert!(mid_300.supports_interrupt_cancel_queued());
+        assert!(mid_300.supports_get_task_output());
+        assert!(!mid_300.supports_control_error_code());
+        let intr_mid: Value =
+            serde_json::from_str(&interrupt_line_for(&mid_300, "i2", true)).unwrap();
+        assert_eq!(intr_mid["request"]["cancel_queued"], json!(true));
+        let intr_false: Value = serde_json::from_str(&interrupt_line("i3", false)).unwrap();
+        assert!(intr_false["request"].get("cancel_queued").is_none());
+
+        let latest = PeerProtocol::from_init_payload(&json!({
+            "claude_code_version": SUPPORTED_CLI_VERSION,
+            "capabilities": ["interrupt_cancel_queued_v1"],
+        }));
+        assert!(latest.supports_interrupt_cancel_queued());
+        assert!(latest.supports_get_task_output());
+        assert!(latest.supports_control_error_code());
+        let err_latest: Value =
+            serde_json::from_str(&control_request_answer_line_for(&latest, "r2", "x").unwrap())
+                .unwrap();
+        assert_eq!(
+            err_latest["response"]["error_code"],
+            json!("unsupported_request")
         );
     }
 }

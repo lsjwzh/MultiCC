@@ -171,12 +171,16 @@ class _MachineCliScreenState extends State<MachineCliScreen> {
     if (compat != null && compatCli != null) {
       final engine = (compat['engine'] ?? 'Claude Agent SDK').toString();
       final sdkVer = compat['sdkVersion']?.toString();
+      final minCli = compat['minCliVersion']?.toString();
       final label = sdkVer != null && sdkVer.isNotEmpty
           ? '$engine v$sdkVer'
           : engine;
+      final cliRange = !compatAhead && minCli != null && minCli.isNotEmpty && minCli != compatCli
+          ? '$minCli–$compatCli'
+          : compatCli;
       compatLine = t(
         compatAhead ? 'airCliUpdateCompatAhead' : 'airCliUpdateCompat',
-        {'engine': label, 'cliVersion': compatCli},
+        {'engine': label, 'cliVersion': cliRange},
       );
     }
     final showAction = !available || updateAvailable || compatAhead;

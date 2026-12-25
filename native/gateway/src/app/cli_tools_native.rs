@@ -685,6 +685,7 @@ fn claude_protocol_compat() -> Value {
             "engine": "Claude Agent SDK",
             "sdkVersion": claude_lane::SDK_VERSION,
             "cliVersion": claude_lane::SUPPORTED_CLI_VERSION,
+            "minCliVersion": claude_lane::MIN_SUPPORTED_CLI_VERSION,
         }
     })
 }

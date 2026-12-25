@@ -3,7 +3,8 @@
 //! 中断、管道排空及退出顺序均由此所有者统一处理。
 use crate::{
     claude_lane::{
-        self, Classified, ControlResponse, LaneState, LaunchInput, LineFramer, PendingKind,
+        self, Classified, CliCompatStatus, ControlResponse, LaneState, LaunchInput, LineFramer,
+        PeerProtocol, PendingKind,
     },
     js::buffer::Utf8Decoder,
 };
@@ -373,10 +374,18 @@ impl Inner {
                 };
                 if initialize {
                     if response.success {
-                        self.state
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .mark_initialized();
+                        let peer = {
+                            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            state.mark_initialized_with(&response.payload);
+                            state.peer.clone()
+                        };
+                        if peer.compat_status() == CliCompatStatus::TooOld {
+                            eprintln!(
+                                "[multicc-claude-process] Claude Code {} is older than MIN_SUPPORTED_CLI_VERSION ({}); running in degraded compatibility mode",
+                                peer.cli_version.as_deref().unwrap_or("unknown"),
+                                claude_lane::MIN_SUPPORTED_CLI_VERSION,
+                            );
+                        }
                         self.mark_initialized();
                     } else {
                         let message = response
@@ -412,18 +421,33 @@ impl Inner {
             } => {
                 // Answer exactly like the SDK without the matching callback:
                 // the four `remote_*` requests stay unanswered because the
-                // session tool service owns them.
-                if let Some(line) = claude_lane::control_request_answer_line(&request_id, &subtype)
+                // session tool service owns them, and older CLIs (< 2.1.332)
+                // receive the pre-error_code envelope.
+                let peer = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .peer
+                    .clone();
+                if let Some(line) =
+                    claude_lane::control_request_answer_line_for(&peer, &request_id, &subtype)
                 {
                     let _ = self.write(line);
                 }
             }
             Classified::Stream(text) => {
-                self.emit_async(ChannelEvent::Message {
-                    raw: text,
-                    parsed: parsed.unwrap_or(Value::Null),
-                })
-                .await;
+                let parsed = parsed.unwrap_or(Value::Null);
+                if parsed.get("type").and_then(Value::as_str) == Some("system")
+                    && parsed.get("subtype").and_then(Value::as_str) == Some("init")
+                {
+                    self.state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .peer
+                        .merge_from_frame(&parsed);
+                }
+                self.emit_async(ChannelEvent::Message { raw: text, parsed })
+                    .await;
             }
         }
     }
@@ -474,6 +498,15 @@ impl ClaudeProcess {
 
     pub fn alive(&self) -> bool {
         self.inner.alive.load(Ordering::SeqCst)
+    }
+
+    pub fn peer_protocol(&self) -> PeerProtocol {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peer
+            .clone()
     }
 
     pub fn stderr_tail(&self) -> String {
@@ -690,8 +723,9 @@ impl ClaudeProcess {
     }
 
     pub async fn interrupt(&self) -> Result<()> {
+        let peer = self.peer_protocol();
         let id = self.inner.next_id();
-        let line = claude_lane::interrupt_line(&id, true);
+        let line = claude_lane::interrupt_line_for(&peer, &id, true);
         self.inner
             .control(PendingKind::Interrupt, line, self.inner.control_timeout())
             .await?;
@@ -736,6 +770,14 @@ impl ClaudeProcess {
     }
 
     pub async fn get_task_output(&self, task_id: String) -> Result<String> {
+        let peer = self.peer_protocol();
+        if !peer.supports_get_task_output() {
+            return Err(error(format!(
+                "Claude Code {} does not support get_task_output (requires >= {})",
+                peer.cli_version.as_deref().unwrap_or("unknown"),
+                claude_lane::GET_TASK_OUTPUT_MIN_CLI_VERSION,
+            )));
+        }
         let id = self.inner.next_id();
         let line = claude_lane::get_task_output_line(&id, &task_id);
         self.inner
@@ -1258,6 +1300,145 @@ done
                 other => panic!("the fixture must exit cleanly: {other:?}"),
             }
             assert!(!lane.alive());
+        })
+        .await
+        .expect("shell fixture did not finish");
+    }
+
+    /// A 3-month-old CLI (e.g. 2.1.273) inside the compatibility window does
+    /// not support `get_task_output`, predates `error_code` on control error
+    /// responses, and may omit `interrupt_cancel_queued_v1` in capabilities.
+    /// Verify the lane negotiates its peer profile and adapts every wire call.
+    #[tokio::test]
+    async fn older_cli_within_compat_window_adapts_interrupt_error_code_and_task_output() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let script = r#"
+while IFS= read -r line; do
+    case "$line" in
+        *'"subtype":"initialize"'*)
+            id=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"claude_code_version":"2.1.273","capabilities":["msg_lifecycle_v1"]}}}\n' "$id"
+            ;;
+        *'"subtype":"interrupt"'*)
+            id=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+            printf '{"type":"stream_event","event":{"interrupt_seen":%s}}\n' "$line"
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id"
+            ;;
+        *'"type":"user"'*)
+            printf '{"type":"control_request","request_id":"u1","request":{"subtype":"mystery_old"}}\n'
+            ;;
+        *'"type":"control_response"'*)
+            printf '{"type":"stream_event","event":{"answer_seen":%s}}\n' "$line"
+            ;;
+    esac
+done
+"#;
+            let (events, mut receive) = mpsc::unbounded_channel();
+            let lane = ClaudeProcess::new(move |event| {
+                let _ = events.send(event);
+            });
+            lane.start(&fixture_input(script)).await.unwrap();
+            lane.send_user(r#"{"type":"user","message":"hi"}"#.into())
+                .await
+                .unwrap();
+
+            let peer = lane.peer_protocol();
+            assert_eq!(peer.cli_version.as_deref(), Some("2.1.273"));
+            assert_eq!(peer.compat_status(), CliCompatStatus::Compatible);
+            assert!(!peer.supports_interrupt_cancel_queued());
+            assert!(!peer.supports_control_error_code());
+            assert!(!peer.supports_get_task_output());
+
+            // 1. Unknown control_request answered WITHOUT `error_code`.
+            let answer_line = match tokio::time::timeout(Duration::from_secs(5), receive.recv())
+                .await
+            {
+                Ok(Some(Event::Message(line))) => line,
+                other => panic!("expected echoed control_response: {other:?}"),
+            };
+            let answer = serde_json::from_str::<Value>(&answer_line).unwrap()["event"]
+                ["answer_seen"]["response"]
+                .clone();
+            assert_eq!(answer["subtype"], json!("error"));
+            assert!(
+                answer.get("error_code").is_none(),
+                "older CLI (< 2.1.332) must not receive error_code: {answer}"
+            );
+
+            // 2. interrupt() omits `cancel_queued` when capability is absent.
+            lane.interrupt().await.unwrap();
+            let intr_line = match tokio::time::timeout(Duration::from_secs(5), receive.recv()).await
+            {
+                Ok(Some(Event::Message(line))) => line,
+                other => panic!("expected echoed interrupt: {other:?}"),
+            };
+            let intr = serde_json::from_str::<Value>(&intr_line).unwrap()["event"]
+                ["interrupt_seen"]["request"]
+                .clone();
+            assert_eq!(intr["subtype"], json!("interrupt"));
+            assert!(
+                intr.get("cancel_queued").is_none(),
+                "interrupt must omit cancel_queued when peer lacks capability: {intr}"
+            );
+
+            // 3. get_task_output() fails fast with a clear version error.
+            let err = lane
+                .get_task_output("task-1".into())
+                .await
+                .expect_err("2.1.273 does not support get_task_output");
+            assert!(err.to_string().contains("2.1.273"), "{err}");
+            assert!(err.to_string().contains("2.1.290"), "{err}");
+
+            lane.close_input();
+            assert!(matches!(
+                receive.recv().await,
+                Some(Event::Exit { code: Some(0), .. })
+            ));
+        })
+        .await
+        .expect("shell fixture did not finish");
+    }
+
+    /// Older CLIs that return an empty `initialize` payload still emit
+    /// `claude_code_version` in `system/init`; the lane backfills its peer
+    /// profile from that frame.
+    #[tokio::test]
+    async fn system_init_backfills_peer_protocol_when_initialize_payload_is_empty() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let script = r#"
+while IFS= read -r line; do
+    case "$line" in
+        *'"subtype":"initialize"'*)
+            id=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id"
+            ;;
+        *'"type":"user"'*)
+            printf '{"type":"system","subtype":"init","claude_code_version":"2.1.282","capabilities":["interrupt_cancel_queued_v1"]}\n'
+            ;;
+    esac
+done
+"#;
+            let (events, mut receive) = mpsc::unbounded_channel();
+            let lane = ClaudeProcess::new(move |event| {
+                let _ = events.send(event);
+            });
+            lane.start(&fixture_input(script)).await.unwrap();
+            lane.send_user(r#"{"type":"user","message":"hi"}"#.into())
+                .await
+                .unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(5), receive.recv())
+                .await
+                .unwrap();
+
+            let peer = lane.peer_protocol();
+            assert_eq!(peer.cli_version.as_deref(), Some("2.1.282"));
+            assert_eq!(peer.compat_status(), CliCompatStatus::Compatible);
+            assert!(peer.supports_interrupt_cancel_queued());
+            assert!(!peer.supports_get_task_output());
+            assert!(!peer.supports_control_error_code());
+
+            lane.close_input();
+            let _ = receive.recv().await;
         })
         .await
         .expect("shell fixture did not finish");

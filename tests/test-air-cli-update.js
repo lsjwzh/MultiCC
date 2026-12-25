@@ -644,3 +644,51 @@ test('Rust 复刻协议基线：落后时提示兼容版本并升级到指定基
   const alignCall = aheadFetch.calls.find(c => c.method === 'POST' && c.path === '/api/cli/claude/upgrade');
   assert.deepEqual(alignCall && alignCall.body, { version: '2.1.332' });
 });
+
+test('Rust 复刻协议基线携带 minCliVersion 时展示兼容版本区间且升级目标保持 cliVersion', async () => {
+  const rangeFetch = createFetch({
+    '/api/cli/versions': versionsBody({
+      claude: entry({
+        version: '2.1.282', latest: '2.1.358', updateAvailable: true, updateSource: 'multiCC',
+        bundled: [],
+        protocolCompat: {
+          engine: 'Claude Agent SDK',
+          sdkVersion: '0.3.358',
+          cliVersion: '2.1.358',
+          minCliVersion: '2.1.273',
+          status: 'behind',
+          compatible: true,
+          tooOld: false,
+        },
+      }),
+    }, 1),
+    'POST /api/cli/claude/upgrade': { status: 202, body: { ok: true, jobId: 'job_range_1', cli: 'claude' } },
+    '/api/cli/install-status/job_range_1': {
+      ok: true, body: { ok: true, job: { id: 'job_range_1', cli: 'claude', status: 'done', logTail: 'ok' } },
+    },
+    '/api/cli/versions?refresh=1': versionsBody({
+      claude: entry({
+        version: '2.1.358', latest: '2.1.358', updateAvailable: false, updateSource: 'multiCC',
+        bundled: [],
+        protocolCompat: {
+          engine: 'Claude Agent SDK',
+          sdkVersion: '0.3.358',
+          cliVersion: '2.1.358',
+          minCliVersion: '2.1.273',
+          status: 'matched',
+          compatible: true,
+          tooOld: false,
+        },
+      }),
+    }, 0),
+  });
+  const ctx = buildContext({ fetchImpl: rangeFetch, confirmResult: true });
+  await settle();
+  openPopover(ctx.registry);
+  const row = rowTexts(ctx.registry)[0];
+  assert.match(row, /v2\.1\.273–2\.1\.358/);
+  rowButtons(ctx.registry)[0].onclick();
+  await settle();
+  const upgradeCall = rangeFetch.calls.find(c => c.method === 'POST' && c.path === '/api/cli/claude/upgrade');
+  assert.deepEqual(upgradeCall && upgradeCall.body, { version: '2.1.358' });
+});

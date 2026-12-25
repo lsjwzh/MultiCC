@@ -137,8 +137,11 @@
   function compatLine(compat) {
     if (!compat || !compat.cliVersion) return null;
     const label = `${compat.engine || 'Claude Agent SDK'}${compat.sdkVersion ? ` v${compat.sdkVersion}` : ''}`;
-    const key = compat.status === 'ahead' ? 'airCliUpdateCompatAhead' : 'airCliUpdateCompat';
-    return t(key, { engine: label, cliVersion: compat.cliVersion });
+    const ahead = compat.status === 'ahead';
+    const range = !ahead && compat.minCliVersion && compat.minCliVersion !== compat.cliVersion
+      ? `${compat.minCliVersion}–${compat.cliVersion}`
+      : compat.cliVersion;
+    return t(ahead ? 'airCliUpdateCompatAhead' : 'airCliUpdateCompat', { engine: label, cliVersion: range });
   }
 
   // 随 MultiCC 走的引擎（服务端 bundled 列）的说明行。它不是一条可升级的车道：

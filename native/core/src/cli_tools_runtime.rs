@@ -717,6 +717,11 @@ impl Runtime {
                         .filter(|v| truthy(v))
                         .unwrap_or(&published),
                 );
+                let compat_min = compat
+                    .get("minCliVersion")
+                    .filter(|v| truthy(v))
+                    .map(normalized_version)
+                    .unwrap_or(Value::Null);
                 let status = if truthy(&current) && truthy(&compat_target) {
                     match compare(&current, &compat_target) {
                         c if c < 0 => "behind",
@@ -727,6 +732,15 @@ impl Runtime {
                     "unknown"
                 };
                 meta.insert("status".into(), Value::String(status.into()));
+                if truthy(&compat_min) {
+                    let too_old = truthy(&current) && compare(&current, &compat_min) < 0;
+                    let compatible = truthy(&current)
+                        && truthy(&compat_target)
+                        && !too_old
+                        && compare(&current, &compat_target) <= 0;
+                    meta.insert("compatible".into(), Value::Bool(compatible));
+                    meta.insert("tooOld".into(), Value::Bool(too_old));
+                }
                 entry["protocolCompat"] = Value::Object(meta);
             }
             entry["latest"] = published;
@@ -1175,8 +1189,9 @@ mod tests {
         let compat = json!({
             "claude": {
                 "engine": "Claude Agent SDK",
-                "sdkVersion": "0.3.332",
-                "cliVersion": "2.1.332"
+                "sdkVersion": "0.3.358",
+                "cliVersion": "2.1.358",
+                "minCliVersion": "2.1.273"
             }
         });
         let run_versions = |rt: &mut Runtime, version: Option<&str>| {
@@ -1193,7 +1208,7 @@ mod tests {
                 &json!({
                     "local": {"cached":false,"at":10.0,"versions":{"claude":local_entry}},
                     "upstream": {"cached":false,"at":10.0,"latest":{"claude":null},"registry":{"claude":null}},
-                    "baseline": "2.1.332",
+                    "baseline": "2.1.358",
                     "protocolCompat": compat,
                     "active": [],
                     "pins": {},
@@ -1203,11 +1218,25 @@ mod tests {
             )
         };
 
-        let behind = run_versions(&mut rt, Some("2.1.325"));
+        let too_old = run_versions(&mut rt, Some("2.1.260"));
+        assert_eq!(
+            too_old["response"]["body"]["versions"]["claude"]["protocolCompat"]["status"],
+            "behind"
+        );
+        assert_eq!(
+            too_old["response"]["body"]["versions"]["claude"]["protocolCompat"]["compatible"],
+            false
+        );
+        assert_eq!(
+            too_old["response"]["body"]["versions"]["claude"]["protocolCompat"]["tooOld"],
+            true
+        );
+
+        let behind = run_versions(&mut rt, Some("2.1.282"));
         assert_eq!(behind["response"]["body"]["updateCount"], 1);
         assert_eq!(
             behind["response"]["body"]["versions"]["claude"]["latest"],
-            "2.1.332"
+            "2.1.358"
         );
         assert_eq!(
             behind["response"]["body"]["versions"]["claude"]["updateAvailable"],
@@ -1218,11 +1247,19 @@ mod tests {
             "behind"
         );
         assert_eq!(
+            behind["response"]["body"]["versions"]["claude"]["protocolCompat"]["compatible"],
+            true
+        );
+        assert_eq!(
+            behind["response"]["body"]["versions"]["claude"]["protocolCompat"]["tooOld"],
+            false
+        );
+        assert_eq!(
             behind["response"]["body"]["versions"]["claude"]["protocolCompat"]["sdkVersion"],
-            "0.3.332"
+            "0.3.358"
         );
 
-        let matched = run_versions(&mut rt, Some("2.1.332"));
+        let matched = run_versions(&mut rt, Some("2.1.358"));
         assert_eq!(matched["response"]["body"]["updateCount"], 0);
         assert_eq!(
             matched["response"]["body"]["versions"]["claude"]["updateAvailable"],
@@ -1232,8 +1269,12 @@ mod tests {
             matched["response"]["body"]["versions"]["claude"]["protocolCompat"]["status"],
             "matched"
         );
+        assert_eq!(
+            matched["response"]["body"]["versions"]["claude"]["protocolCompat"]["compatible"],
+            true
+        );
 
-        let ahead = run_versions(&mut rt, Some("2.1.337"));
+        let ahead = run_versions(&mut rt, Some("2.1.365"));
         assert_eq!(ahead["response"]["body"]["updateCount"], 0);
         assert_eq!(
             ahead["response"]["body"]["versions"]["claude"]["updateAvailable"],
@@ -1243,6 +1284,10 @@ mod tests {
             ahead["response"]["body"]["versions"]["claude"]["protocolCompat"]["status"],
             "ahead"
         );
+        assert_eq!(
+            ahead["response"]["body"]["versions"]["claude"]["protocolCompat"]["compatible"],
+            false
+        );
 
         let missing = run_versions(&mut rt, None);
         assert_eq!(missing["response"]["body"]["updateCount"], 0);
@@ -1251,14 +1296,14 @@ mod tests {
             "unknown"
         );
 
-        // Aligning from ahead (2.1.337 -> 2.1.332) must trigger post-install verification.
+        // Aligning from ahead (2.1.365 -> 2.1.358) must trigger post-install verification.
         rt.local = Cache {
             at: 10.0,
-            value: Some(json!({"claude": {"version": "2.1.337"}})),
+            value: Some(json!({"claude": {"version": "2.1.365"}})),
         };
         rt.data_request(
             "launch",
-            &json!({"id":"align-1","cli":"claude","at":"start","expectedVersion":"2.1.332"}),
+            &json!({"id":"align-1","cli":"claude","at":"start","expectedVersion":"2.1.358"}),
         );
         rt.data_request(
             "jobEvent",
