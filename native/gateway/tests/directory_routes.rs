@@ -1446,3 +1446,133 @@ fn cross_repo_task_relocation_requires_clean_worktree_and_uses_target_base_branc
     assert_eq!(saved["workspaceBaseCommit"], target_main);
     assert_eq!(saved["hibernateSnapshot"], Value::Null);
 }
+
+#[test]
+fn git_credentials_and_push_sync_recovery_work_across_hosts() {
+    let gateway = Gateway::start("git-auth-sync");
+    let repo = gateway.mkdir("work");
+    gateway.git(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("file.txt"), "v1\n").unwrap();
+    gateway.git(&repo, &["add", "file.txt"]);
+    gateway.git(&repo, &["commit", "-m", "init"]);
+    let dir = gateway.register(&repo, "Work");
+    let id = dir["id"].as_str().unwrap();
+
+    // 1. Multi-host credentials CRUD (GitHub + self-hosted GitLab + custom LAN Gitea)
+    let initial = gateway.get("/api/git/credentials").json(200);
+    assert_eq!(initial["ok"], true);
+    assert_eq!(initial["credentials"].as_array().unwrap().len(), 0);
+    assert!(initial["presets"].as_array().unwrap().len() >= 6);
+
+    let saved_gl = gateway
+        .post(
+            "/api/git/credentials",
+            json!({
+                "originKey": "https://gitlab.corp.local:8443/team/app.git",
+                "username": "",
+                "token": "glpat-secret-xyz",
+                "note": "Corp GitLab"
+            }),
+        )
+        .json(200);
+    assert_eq!(saved_gl["ok"], true);
+    assert_eq!(
+        saved_gl["credential"]["originKey"],
+        "https://gitlab.corp.local:8443"
+    );
+    assert_eq!(saved_gl["credential"]["username"], "oauth2");
+    assert_eq!(saved_gl["credential"]["supportsRepoCreate"], true);
+    assert!(saved_gl["credential"].get("token").is_none());
+
+    let saved_lan = gateway
+        .post(
+            "/api/git/credentials",
+            json!({
+                "originKey": "http://192.168.1.99:3000",
+                "username": "alice",
+                "token": "gitea-tok-123",
+                "note": "LAN Gitea"
+            }),
+        )
+        .json(200);
+    assert_eq!(saved_lan["credential"]["provider"], "custom");
+    assert_eq!(
+        saved_lan["credential"]["originKey"],
+        "http://192.168.1.99:3000"
+    );
+
+    // 2. Bind HTTPS remote via /remote and check /push-info picks up saved credential
+    let set_remote = gateway
+        .post(
+            &format!("/api/directories/{id}/remote"),
+            json!({"action": "set", "url": "https://gitlab.corp.local:8443/team/app.git"}),
+        )
+        .json(200);
+    assert_eq!(set_remote["ok"], true);
+    assert_eq!(set_remote["remote"]["provider"], "gitlab");
+    assert_eq!(set_remote["remote"]["hasSavedCredential"], true);
+
+    let push_info = gateway
+        .get(&format!("/api/directories/{id}/push-info"))
+        .json(200);
+    assert_eq!(
+        push_info["remote"]["originKey"],
+        "https://gitlab.corp.local:8443"
+    );
+    assert_eq!(push_info["remote"]["hasSavedCredential"], true);
+    assert_eq!(push_info["creatableHosts"].as_array().unwrap().len(), 1);
+
+    // Delete credential and verify metadata updates
+    let del = gateway
+        .request(
+            "DELETE",
+            "/api/git/credentials?originKey=https%3A%2F%2Fgitlab.corp.local%3A8443",
+            None,
+        )
+        .json(200);
+    assert_eq!(del["removed"], true);
+    let after_del = gateway
+        .get(&format!("/api/directories/{id}/push-info"))
+        .json(200);
+    assert_eq!(after_del["remote"]["hasSavedCredential"], false);
+
+    // 3. Real bare remote non-fast-forward -> git_remote_ahead -> /sync -> push succeeds
+    let bare = gateway.mkdir("bare");
+    gateway.git(&bare, &["init", "--bare", "-b", "main"]);
+    gateway.git(&repo, &["remote", "set-url", "origin", path_text(&bare)]);
+    gateway.git(&repo, &["push", "-u", "origin", "main"]);
+
+    // Simulate another collaborator pushing a non-conflicting commit to bare
+    let peer = gateway.mkdir("peer");
+    gateway.git(&peer, &["clone", path_text(&bare), "."]);
+    fs::write(peer.join("peer.txt"), "from peer\n").unwrap();
+    gateway.git(&peer, &["add", "peer.txt"]);
+    gateway.git(&peer, &["commit", "-m", "peer commit"]);
+    gateway.git(&peer, &["push", "origin", "main"]);
+
+    // Local commit on repo -> push must fail with structured code git_remote_ahead
+    fs::write(repo.join("local.txt"), "from local\n").unwrap();
+    gateway.git(&repo, &["add", "local.txt"]);
+    gateway.git(&repo, &["commit", "-m", "local commit"]);
+
+    let rejected = gateway
+        .post(&format!("/api/directories/{id}/push"), json!({}))
+        .json(400);
+    assert_eq!(rejected["ok"], false);
+    assert_eq!(rejected["code"], "git_remote_ahead");
+
+    // /sync fetches + rebases cleanly, then /push succeeds
+    let synced = gateway
+        .post(&format!("/api/directories/{id}/sync"), json!({}))
+        .json(200);
+    assert_eq!(synced["ok"], true);
+    assert_eq!(synced["synced"], true);
+
+    let pushed = gateway
+        .post(&format!("/api/directories/{id}/push"), json!({}))
+        .json(200);
+    assert_eq!(pushed["ok"], true);
+    assert_eq!(pushed["pushed"], true);
+    assert!(repo.join("peer.txt").exists());
+    assert!(repo.join("local.txt").exists());
+}

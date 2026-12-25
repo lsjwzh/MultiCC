@@ -734,57 +734,19 @@
     paintDirectoryGit();
   }
 
-  /** 「↑ N 个提交未推送」那颗胶囊点开的确认框：确认后把主检出推到上游。
-   *  只推已经提交的内容（push 不改工作区），所以这里是「确认一次」而不是
-   *  「选一堆选项」；失败留在框里说原因，成功了收框 + 立刻重读一次状态。 */
   async function openPushRepoDialog() {
     const status = directoryGitView.status;
     const dirId = directoryId;
-    if (!status || !dirId || document.querySelector('.push-repo-dialog')) return;
-    if (!status.upstream) { notice(t('airGitNoUpstream')); return; }
-    if (!status.ahead) { notice(t('airGitNoPendingPush')); return; }
-    const ahead = status.ahead;
-    const branch = status.branch || t('airGitCurrentBranch');
-    const dialog = node('dialog', null, 'push-repo-dialog');
-    const form = node('form');
-    form.append(node('span', t('airGitPushTitle'), 'eyebrow'), node('h2', t('airGitPushTitle')));
-    form.append(node('p', t('airGitPushBody', { branch, ahead, upstream: status.upstream })));
-    const error = node('p', '', 'push-repo-error');
-    error.setAttribute('role', 'alert');
-    const footer = node('div', null, 'push-repo-footer');
-    const cancel = node('button', t('cancel'));
-    cancel.type = 'button';
-    cancel.onclick = () => dialog.close();
-    const confirm = node('button', t('airGitPushConfirm', { n: ahead }));
-    confirm.type = 'submit';
-    confirm.classList.add('primary');
-    footer.append(cancel, confirm);
-    form.append(error, footer);
-    form.onsubmit = async event => {
-      event.preventDefault();
-      cancel.disabled = true;
-      confirm.disabled = true;
-      error.textContent = '';
-      try {
-        const result = await api(`/api/directories/${encodeURIComponent(dirId)}/push`, {});
-        dialog.close();
-        notice(result.pushed
-          ? t('airGitPushed', { n: result.before?.ahead ?? ahead, upstream: status.upstream })
-          : t('airGitNoPendingPush'));
-        // 推完这一颗就该变成「已与上游同步」：作废时间戳，让下一笔重新读。
-        directoryGitView.fetchedAt = 0;
-        await loadDirectoryGit();
-      } catch (cause) {
-        error.textContent = t('airGitPushFailed', { msg: cause.message });
-        cancel.disabled = false;
-        confirm.disabled = false;
-      }
+    if (!dirId) return;
+    const dirName = directory()?.name || '';
+    const reload = async () => { directoryGitView.fetchedAt = 0; await loadDirectoryGit(); };
+    const onAskAi = prompt => {
+      const input = $('quick-task-input');
+      if (input) { input.value = prompt; input.focus(); input.scrollIntoView({ block: 'nearest' }); }
     };
-    dialog.onclose = () => dialog.remove();
-    dialog.append(form);
-    document.body.append(dialog);
-    dialog.showModal();
-    confirm.focus();
+    if (window.MultiCCAirGitPush?.openPushDialog) {
+      return window.MultiCCAirGitPush.openPushDialog({ dirId, dirName, status, api, t, notice, reload, onAskAi });
+    }
   }
 
   function paintDirectoryGit() {
@@ -888,6 +850,11 @@
     logButton.type = 'button';
     logButton.onclick = () => window.MultiCCGitManager?.open({ dirId: directoryId, api, t });
     actions.append(logButton);
+    window.MultiCCAirGitPush?.enhanceActions?.({
+      dirId: directoryId, dirName: directory()?.name || '', status, actions, api, t, notice,
+      reload: async () => { directoryGitView.fetchedAt = 0; await loadDirectoryGit(); },
+      onAskAi: prompt => { const input = $('quick-task-input'); if (input) { input.value = prompt; input.focus(); } },
+    });
     brief.replaceChildren(chips, actions);
     if (files) brief.append(files);
     if (note) note.textContent = status.upstream ? t('airGitUpstreamNote', { upstream: status.upstream }) : t('airGitNoUpstreamNote');
@@ -1485,6 +1452,7 @@
       // 「待办」完整清单（控制台只放最近几条）。
       attention: [t('airCrumbConsole'), t('airAdminAttention'), t('airAdminAttentionHint')],
       secrets: [t('airCrumbSettings'), t('airAdminPanelSecrets'), t('secretsVaultShortHint')],
+      gitauth: [t('airCrumbSettings'), t('airAdminPanelGitAuth'), t('airAdminPanelGitAuthDesc')],
       docs: [t('airCrumbTools'), t('airDocs'), t('airAdminDocsHint')],
       memory: [t('airCrumbTools'), t('airMemoryGraph'), t('airAdminMemoryHint')],
       taskgraph: [t('airCrumbTools'), t('airTaskGraph'), t('airAdminTaskGraphHint')],

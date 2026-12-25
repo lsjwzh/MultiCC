@@ -10,6 +10,7 @@ import 'agent_resources_screen.dart';
 import 'aux_screen.dart';
 import 'bridge_settings_screen.dart';
 import 'events_screen.dart';
+import 'git_credentials_screen.dart';
 import 'provider_screen.dart';
 import 'push_settings_screen.dart';
 import 'secrets_screen.dart';
@@ -211,6 +212,12 @@ class AirSettingsScreen extends StatelessWidget {
             t('secretsVaultHint'),
             Icons.key_outlined,
             SecretsScreen(settings: settings),
+          ),
+          detail(
+            t('airAdminPanelGitAuth'),
+            t('airAdminPanelGitAuthDesc'),
+            Icons.vpn_key_outlined,
+            GitCredentialsScreen(settings: settings),
           ),
           detail(
             '数据与存储',

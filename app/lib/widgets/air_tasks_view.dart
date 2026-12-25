@@ -33,6 +33,7 @@ import 'air/air_directory_schedules.dart';
 import 'air/air_directory_search.dart';
 import 'air/air_directory_task_panel.dart';
 import 'air/air_destinations.dart';
+import 'air/air_git_push_sheet.dart';
 import 'air/air_dirty_files_sheet.dart';
 import 'air/air_fleet_sharing.dart';
 import 'air/air_new_task_sheet.dart';
@@ -937,14 +938,21 @@ class _AirTasksViewState extends State<AirTasksView>
       final result = await mgr.service.pushDirectory(directory.id);
       if (!mounted) return;
       final failed = result['ok'] == false;
-      _snack(
-        failed
-            ? '推送失败：${result['error'] ?? ''}'
-            : result['pushed'] == false
-            ? '没有待推送的提交。'
-            : '已推送。',
-        danger: failed,
-      );
+      if (failed) {
+        final resolved = await showAirGitPushSheet(
+          context,
+          dirId: directory.id,
+          dirName: directory.name,
+          service: mgr.service,
+          initialResult: result,
+        );
+        if (!mounted) return;
+        if (resolved) {
+          _snack('已推送。');
+        }
+      } else {
+        _snack(result['pushed'] == false ? '没有待推送的提交。' : '已推送。');
+      }
       await mgr.loadDashboard();
     } catch (e) {
       if (mounted) _snack('推送失败：$e', danger: true);

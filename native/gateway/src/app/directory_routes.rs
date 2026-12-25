@@ -50,6 +50,7 @@ use serde_json::{json, Value};
 use tokio::fs;
 
 use super::directory_list::{self, base_branch, directory_json, git_run, push_state};
+use super::git_auth;
 use crate::app::express::{self, RequestCtx};
 use crate::app::App;
 
@@ -75,6 +76,9 @@ pub enum Route {
     DirUpdate,
     DirDelete,
     DirPush,
+    DirPushInfo,
+    DirSync,
+    DirRemote,
     DirUncommitted,
     DirCommit,
     LayoutGet,
@@ -142,6 +146,21 @@ static LAYERS: &[Layer] = &[
         segs: &[Lit("directories"), Param, Lit("push")],
         method: "POST",
         kind: Route::DirPush,
+    },
+    Layer {
+        segs: &[Lit("directories"), Param, Lit("push-info")],
+        method: "GET",
+        kind: Route::DirPushInfo,
+    },
+    Layer {
+        segs: &[Lit("directories"), Param, Lit("sync")],
+        method: "POST",
+        kind: Route::DirSync,
+    },
+    Layer {
+        segs: &[Lit("directories"), Param, Lit("remote")],
+        method: "POST",
+        kind: Route::DirRemote,
     },
     Layer {
         segs: &[Lit("directories"), Param, Lit("uncommitted")],
@@ -534,6 +553,7 @@ pub async fn handle(
         Route::Options { .. }
             | Route::FsList
             | Route::DirsList
+            | Route::DirPushInfo
             | Route::DirUncommitted
             | Route::LayoutGet
     ) {
@@ -575,9 +595,12 @@ pub async fn handle(
             };
             match route {
                 Route::DirUpdate => dir_update(app, ctx, body, rows, index).await,
-                Route::DirPush | Route::DirUncommitted | Route::DirCommit => {
-                    dir_git(app, ctx, route, &rows[index], body).await
-                }
+                Route::DirPush
+                | Route::DirPushInfo
+                | Route::DirSync
+                | Route::DirRemote
+                | Route::DirUncommitted
+                | Route::DirCommit => dir_git(app, ctx, route, &rows[index], body).await,
                 _ => unreachable!(),
             }
         }
@@ -1277,6 +1300,200 @@ async fn dir_git(
         None => base_branch(path).await,
     };
     let mut before = push_state(path, &branch).await;
+    if route == Route::DirPushInfo {
+        let remote_name = before["remote"].as_str();
+        let inspected = git_auth::inspect_repo_remote(app, path, remote_name).await;
+        let remote_json = inspected
+            .as_ref()
+            .map(|(info, saved)| git_auth::remote_info_json(app, info, saved.as_ref()))
+            .unwrap_or(Value::Null);
+        let credentials = app.git_credentials.list_public().unwrap_or_default();
+        let creatable_hosts: Vec<Value> = credentials
+            .iter()
+            .filter(|item| item["supportsRepoCreate"] == true)
+            .cloned()
+            .collect();
+        return ok(
+            ctx,
+            json!({
+                "ok": true,
+                "pushState": before,
+                "remote": remote_json,
+                "githubDeviceFlowAvailable": app.git_credentials.github_oauth_client_id().is_some(),
+                "creatableHosts": creatable_hosts,
+                "presets": multicc_core::git_remote::provider_presets(),
+            }),
+        );
+    }
+    if route == Route::DirRemote {
+        let action = trimmed_input(body.get("action"));
+        let remote_name = {
+            let requested = trimmed_input(body.get("name"));
+            if requested.is_empty() {
+                "origin".to_owned()
+            } else {
+                requested
+            }
+        };
+        if !remote_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return error("remote 名称格式无效".into());
+        }
+        let (target_url, created_web_url) = if action == "create" {
+            let origin_key = trimmed_input(body.get("originKey"));
+            let repo_name = trimmed_input(body.get("repoName"));
+            let private = body.get("private").and_then(Value::as_bool).unwrap_or(true);
+            let description = trimmed_input(body.get("description"));
+            match git_auth::create_remote_repo(app, &origin_key, &repo_name, private, &description)
+                .await
+            {
+                Ok(pair) => pair,
+                Err(err) => return error(err),
+            }
+        } else {
+            let raw_url = trimmed_input(body.get("url"));
+            match multicc_core::git_remote::validate_remote_url(&raw_url) {
+                Ok(url) => (url, None),
+                Err(err) => return error(err),
+            }
+        };
+        let existing = git_run(path, &["remote"]).await.unwrap_or_default();
+        let exists = existing.lines().any(|line| line.trim() == remote_name);
+        let set_res = if exists {
+            git_run(
+                path,
+                &["remote", "set-url", "--", &remote_name, &target_url],
+            )
+            .await
+        } else {
+            git_run(path, &["remote", "add", "--", &remote_name, &target_url]).await
+        };
+        if let Err(err) = set_res {
+            return error(err);
+        }
+        app.git_push_states.invalidate(path).await;
+        let after = push_state(path, &branch).await;
+        let inspected = git_auth::inspect_repo_remote(app, path, Some(&remote_name)).await;
+        let remote_json = inspected
+            .as_ref()
+            .map(|(info, saved)| git_auth::remote_info_json(app, info, saved.as_ref()))
+            .unwrap_or(Value::Null);
+        directory_event(
+            app,
+            dir,
+            "remote_updated",
+            format!(
+                "{remote_name} → {}",
+                multicc_core::git_remote::redact_remote_url(&target_url)
+            ),
+        )
+        .await;
+        return ok(
+            ctx,
+            json!({
+                "ok": true,
+                "remote": remote_json,
+                "webUrl": created_web_url,
+                "pushState": after,
+            }),
+        );
+    }
+    if route == Route::DirSync {
+        if before["available"] != true {
+            return error("当前目录没有可同步的分支".into());
+        }
+        if before["hasRemote"] != true {
+            return error("未设置 remote".into());
+        }
+        let remote = before["remote"].as_str().unwrap_or("origin");
+        let remote_branch = before["remoteBranch"].as_str().unwrap_or(&branch);
+        let inspected = git_auth::inspect_repo_remote(app, path, Some(remote)).await;
+        let remote_url = inspected.as_ref().map(|(info, _)| info.url.as_str());
+        let remote_pair = inspected
+            .as_ref()
+            .map(|(info, saved)| (info, saved.as_ref()));
+        if let Err(err) = git_auth::git_run_for_remote(
+            app,
+            path,
+            remote_url,
+            &["fetch", "--", remote, remote_branch],
+        )
+        .await
+        {
+            return git_auth::structured_git_error(app, ctx, &err, remote_pair, None);
+        }
+        let use_merge = trimmed_input(body.get("mode")) == "merge";
+        let pull_res = if use_merge {
+            git_auth::git_run_for_remote(
+                app,
+                path,
+                remote_url,
+                &["pull", "--no-rebase", "--", remote, remote_branch],
+            )
+            .await
+        } else {
+            git_auth::git_run_for_remote(
+                app,
+                path,
+                remote_url,
+                &[
+                    "pull",
+                    "--rebase",
+                    "--autostash",
+                    "--",
+                    remote,
+                    remote_branch,
+                ],
+            )
+            .await
+        };
+        if let Err(err) = pull_res {
+            let conflicts: Vec<String> = git_run(path, &["diff", "--name-only", "--diff-filter=U"])
+                .await
+                .unwrap_or_default()
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let kind = multicc_core::git_remote::classify_git_error(
+                &err,
+                inspected.as_ref().map(|(i, _)| i.protocol.as_str()),
+            );
+            if !conflicts.is_empty()
+                || kind == multicc_core::git_remote::GitErrorKind::GitSyncConflict
+            {
+                if use_merge {
+                    let _ = git_run(path, &["merge", "--abort"]).await;
+                } else {
+                    let _ = git_run(path, &["rebase", "--abort"]).await;
+                }
+                return git_auth::structured_git_error(
+                    app,
+                    ctx,
+                    &err,
+                    remote_pair,
+                    Some(&conflicts),
+                );
+            }
+            return git_auth::structured_git_error(app, ctx, &err, remote_pair, None);
+        }
+        app.git_push_states.invalidate(path).await;
+        let after = push_state(path, &branch).await;
+        directory_event(
+            app,
+            dir,
+            "synced",
+            format!("同步远端 {remote}/{remote_branch}"),
+        )
+        .await;
+        return ok(
+            ctx,
+            json!({"ok": true, "synced": true, "before": before, "after": after}),
+        );
+    }
     let status = if route == Route::DirCommit {
         match git_run(path, &["status", "--porcelain"]).await {
             Ok(status) => {
@@ -1299,22 +1516,31 @@ async fn dir_git(
         let after = if ahead > 0 {
             let remote = before["remote"].as_str().unwrap_or_default();
             let remote_branch = before["remoteBranch"].as_str().unwrap_or_default();
+            let inspected = git_auth::inspect_repo_remote(app, path, Some(remote)).await;
+            let remote_url = inspected.as_ref().map(|(info, _)| info.url.as_str());
+            let remote_pair = inspected
+                .as_ref()
+                .map(|(info, saved)| (info, saved.as_ref()));
             let result = if before["upstreamConfigured"] == true {
-                git_run(
+                let refspec = format!("refs/heads/{branch}:refs/heads/{remote_branch}");
+                git_auth::git_run_for_remote(
+                    app,
                     path,
-                    &[
-                        "push",
-                        "--",
-                        remote,
-                        &format!("refs/heads/{branch}:refs/heads/{remote_branch}"),
-                    ],
+                    remote_url,
+                    &["push", "--", remote, &refspec],
                 )
                 .await
             } else {
-                git_run(path, &["push", "--set-upstream", "--", remote, &branch]).await
+                git_auth::git_run_for_remote(
+                    app,
+                    path,
+                    remote_url,
+                    &["push", "--set-upstream", "--", remote, &branch],
+                )
+                .await
             };
             if let Err(err) = result {
-                return error(err);
+                return git_auth::structured_git_error(app, ctx, &err, remote_pair, None);
             }
             app.git_push_states.invalidate(path).await;
             push_state(path, &branch).await

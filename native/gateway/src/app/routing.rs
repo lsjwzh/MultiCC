@@ -101,6 +101,7 @@ pub enum Route {
     SecretsOptionsRename,
     SecretsOptionsItem,
     SecretsOptionsValue,
+    GitAuth(git_auth::Route),
     HostReadGet(host_read::Route),
     HostReadOptions(host_read::Route),
     HostOps(host_ops_routes::Route),
@@ -370,6 +371,9 @@ pub fn claim(method: &Method, path: &str) -> Option<Route> {
     }
     if matches!(*method, Method::GET | Method::HEAD) && crate::ws_codex_relay::claims_ping(path) {
         return Some(Route::CodexCliRelayPing);
+    }
+    if let Some(route) = git_auth::claim(method, path) {
+        return Some(Route::GitAuth(route));
     }
     if let Some(route) = session_git::claim(method, path) {
         return Some(Route::SessionGit(route));
