@@ -32,7 +32,7 @@ bash <skill_dir>/scripts/setup.sh   # skill_dir 即本技能所在目录
 
 告知用户：需要为清单里的每个二进制点「+」添加，**点「+」后的 Touch ID / 密码验证无法自动化，必须由用户手动完成**。
 
-用户完成 Touch ID、文件选择框弹出后，可以全自动完成剩下的（2026-09-18 实测通过的序列）：
+仅限 `mcu.sh backend` 不是 `agent` 的 legacy 链（`agent` 可用时禁止裸调 `System Events` / `cliclick`，以免触发归属到 `multicc-gateway` 的 TCC 弹窗）。用户完成 Touch ID、文件选择框弹出后，可按以下序列完成：
 
 ```bash
 # 检测文件选择框弹出（调用进程链已授权时 System Events 可用；macOS 11/12 把 "System Settings" 换成 "System Preferences"）
