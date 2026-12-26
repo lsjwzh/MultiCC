@@ -887,7 +887,7 @@ async fn send_once(
         return Err((Some(code), redact(msg)));
     }
     parse(wire, sse, &raw_body)
-        .map(&redact)
+        .map(redact)
         .map_err(|e| (None, redact(e)))
 }
 
