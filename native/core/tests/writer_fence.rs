@@ -146,6 +146,21 @@ fn late_writer_cleanup_is_idempotent_after_workspace_reassignment() {
 }
 
 #[test]
+fn released_workspace_transition_is_idempotent_for_same_lease() {
+    let mut f = Fixture::new();
+    let input = json!({
+        "op":"workspaceTransition", "workspaceId":"w", "leaseId":"lease",
+        "epoch":"e", "state":"released", "now":2
+    });
+    call(&mut f.store, input.clone()).unwrap();
+    call(&mut f.store, input).unwrap();
+    assert_eq!(
+        read(&mut f.store, "workspace:lease", "w")["state"],
+        "released"
+    );
+}
+
+#[test]
 fn parking_rejects_a_foreign_or_concurrent_writer_without_finalizing() {
     let mut f = Fixture::new();
     let mut writer = identity("writerLeaseAcquire");
