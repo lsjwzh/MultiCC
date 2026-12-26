@@ -401,9 +401,7 @@ pub async fn handle(
     } else {
         None
     };
-    let visit = matches!(ctx.method, Method::GET | Method::HEAD)
-        && matches!(route, Route::TaskOpenGet | Route::TaskDetailGet);
-    let board_write = if write || visit {
+    let board_write = if write {
         Some(app.task_routes_write.lock().await)
     } else {
         None
@@ -411,18 +409,9 @@ pub async fn handle(
     let response = answer(app, ctx, route, body).await;
     drop(board_write);
     drop(serialized);
-    if (write || visit) && response.status().is_success() {
-        if write {
-            if let Err(error) = native::refresh_after_write(app).await {
-                eprintln!("[multicc/air] refresh after write: {error}");
-            }
-        } else {
-            let app = app.clone();
-            tokio::spawn(async move {
-                if let Err(error) = native::refresh_after_write(&app).await {
-                    eprintln!("[multicc/air] refresh after visit: {error}");
-                }
-            });
+    if write && response.status().is_success() {
+        if let Err(error) = native::refresh_after_write(app).await {
+            eprintln!("[multicc/air] refresh after write: {error}");
         }
     }
     response

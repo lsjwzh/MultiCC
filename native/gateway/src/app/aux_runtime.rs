@@ -44,6 +44,10 @@ impl Runtime {
     pub(crate) fn clients(&self) -> usize {
         self.events.receiver_count()
     }
+    pub(crate) async fn run_maintenance(self: &Arc<Self>) -> Result<(usize, usize), String> {
+        self.with_db(|db| db.prune_done(200, 2000, 14 * 86_400_000, 500))
+            .await
+    }
     pub(crate) async fn serve_socket<S>(
         self: &Arc<Self>,
         root: &Path,
@@ -156,10 +160,7 @@ impl Runtime {
             }
             if db.enqueue(&key, &job, interactive)? {
                 runtime.wake.notify_one();
-                let depth = db
-                    .status()
-                    .map(|status| status["queueDepth"].clone())
-                    .unwrap_or_default();
+                let depth = db.queue_depth().unwrap_or(0);
                 let _ = runtime.events.send(
                     json!({"type":"aux_event","status":"queued","task":task,"queueDepth":depth}),
                 );

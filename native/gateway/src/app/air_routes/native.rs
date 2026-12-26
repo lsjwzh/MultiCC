@@ -34,7 +34,7 @@ pub(crate) struct Index {
     model: ReadModel,
     opened: bool,
     checked_at: Option<i64>,
-    version: Option<sources::Version>,
+    cheap: Option<sources::CheapStamp>,
     merge_generation: u64,
     task_store: Option<sources::ResidentStore>,
     transcript_ts_cache: LastMessageTsCache,
@@ -729,6 +729,7 @@ impl Index {
         // The index guard lives on the blocking thread. A source may change
         // through another route during assembly, so publish only a stable capture.
         // Link resolution can remove a stale index row and rebuild it on the next pass.
+        let mut last_projection: Option<(Value, Option<f64>, u64, i64)> = None;
         for _ in 0..3 {
             let store = sources::task_store(app, &mut self.task_store)?;
             let Some(cheap) = sources::CheapStamp::capture(app, store)? else {
@@ -736,7 +737,7 @@ impl Index {
             };
             let merge_gen = app.session_merge.generation();
             let now = shared::now();
-            if self.version.as_ref().is_some_and(|v| v.cheap == cheap)
+            if self.cheap.as_ref() == Some(&cheap)
                 && self.merge_generation == merge_gen
                 && self.checked_at.is_some_and(|checked| now >= checked)
                 && self
@@ -746,13 +747,13 @@ impl Index {
                 self.checked_at = Some(now);
                 return Ok(false);
             }
-            let version = sources::Version::capture_from_cheap(app, cheap)?;
-            let (sessions, directories) = &version.records;
+            let (sessions, directories) = shared::records(app)?;
+            let lists = sources::AirLists::load(&app.data_root)?;
             let mut inputs = Inputs::from_snapshot(
                 &app.data_root,
-                version.board(&app.data_root)?,
-                sessions.clone(),
-                directories.clone(),
+                cheap.board(&app.data_root)?,
+                sessions,
+                directories,
                 &mut store.db,
             )?;
             inputs.provider_names = crate::ws_chat_native::provider::provider_names_with_home(
@@ -780,13 +781,16 @@ impl Index {
                 &mut self.transcript_ts_cache,
                 &mut store.db,
                 &inputs,
-                &version.lists,
+                &lists,
                 &schedules,
                 Some(&app.session_merge),
                 default_runtime,
                 now as f64,
             )?;
-            if sources::Version::capture(app, store)?.as_ref() != Some(&version) {
+            let stable = sources::CheapStamp::capture(app, store)?.as_ref() == Some(&cheap)
+                && app.session_merge.generation() == merge_gen;
+            if !stable {
+                last_projection = Some((snapshot, deadline, merge_gen, now));
                 continue;
             }
             if !self.opened {
@@ -805,7 +809,33 @@ impl Index {
             id_order.sort();
             let event =
                 self.command(json!({"op":"apply","snapshot":snapshot,"idOrder":id_order}))?;
-            self.version = Some(version);
+            self.cheap = Some(cheap);
+            self.merge_generation = merge_gen;
+            self.run_state_deadline = deadline;
+            self.checked_at = Some(now);
+            return Ok(!event.is_null());
+        }
+        // Sources kept mutating during all 3 attempts. Publish the most recent
+        // computed snapshot without caching `self.cheap` so the next call
+        // immediately re-validates instead of failing the request with HTTP 500.
+        if let Some((snapshot, deadline, merge_gen, now)) = last_projection {
+            if !self.opened {
+                let epoch = random_uuid_v4().map_err(|e| e.to_string())?;
+                self.command(json!({"op":"open","epoch":epoch}))?;
+                self.opened = true;
+            }
+            let mut id_order: Vec<String> = snapshot["tasks"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            id_order.sort();
+            let event =
+                self.command(json!({"op":"apply","snapshot":snapshot,"idOrder":id_order}))?;
+            self.cheap = None;
             self.merge_generation = merge_gen;
             self.run_state_deadline = deadline;
             self.checked_at = Some(now);
@@ -1471,42 +1501,65 @@ pub(super) async fn call(app: &Arc<App>, request: Value) -> Result<Value> {
             return Ok(fast);
         }
     }
+    let needs_board_write_lock = matches!(text(&request["op"]), "task-open" | "task-detail-scope");
+    let is_task_open_fallback = request["op"] == "task-open";
+    let board_guard = if needs_board_write_lock {
+        Some(app.task_routes_write.lock().await)
+    } else {
+        None
+    };
     let live = if request["op"] == "archive-inactive" {
         shared::busy_sessions(app).await?
     } else {
         HashSet::new()
     };
-    let app = app.clone();
-    tokio::task::spawn_blocking(move || {
+    let app_clone = app.clone();
+    let result = tokio::task::spawn_blocking(move || {
         let op = text(&request["op"]);
         if matches!(op, "snapshot" | "sync" | "page") {
-            return read_model(&app, &request);
+            return read_model(&app_clone, &request);
         }
-        let mut store = shared::store(&app.data_root)?;
-        let mut inputs = Inputs::load(&app, &mut store)?;
+        let mut store = shared::store(&app_clone.data_root)?;
+        let mut inputs = Inputs::load(&app_clone, &mut store)?;
         match op {
-            "archive-inactive" => archive_inactive(&app.data_root, &mut store, &mut inputs, &live),
+            "archive-inactive" => {
+                archive_inactive(&app_clone.data_root, &mut store, &mut inputs, &live)
+            }
             "resolve" => resolve(&mut store, &inputs, &request),
             "task-detail-scope" | "task-open" => {
-                if creation::bind(&app, &mut store, &inputs, text(&request["taskId"]))?.is_some() {
-                    inputs = Inputs::load(&app, &mut store)?;
+                if creation::bind(&app_clone, &mut store, &inputs, text(&request["taskId"]))?
+                    .is_some()
+                {
+                    inputs = Inputs::load(&app_clone, &mut store)?;
                 }
                 let detail = detail(&mut store, &inputs, &request)?;
                 if op == "task-open" {
-                    if let Err(error) =
-                        mark_seen(&app.data_root, &mut inputs.board, text(&detail["taskId"]))
-                    {
+                    if let Err(error) = mark_seen(
+                        &app_clone.data_root,
+                        &mut inputs.board,
+                        text(&detail["taskId"]),
+                    ) {
                         eprintln!("[multicc/air] mark seen: {error}");
                     }
                 }
                 Ok(detail)
             }
             "roles" => detail(&mut store, &inputs, &request),
-            _ => lists(&app.data_root, &request, &inputs),
+            _ => lists(&app_clone.data_root, &request, &inputs),
         }
     })
     .await
-    .map_err(|err| err.to_string())?
+    .map_err(|err| err.to_string())?;
+    drop(board_guard);
+    if is_task_open_fallback && result.is_ok() {
+        let app = app.clone();
+        tokio::spawn(async move {
+            if let Err(error) = refresh_after_write(&app).await {
+                eprintln!("[multicc/air] refresh after fallback open: {error}");
+            }
+        });
+    }
+    result
 }
 
 fn mark_seen(root: &Path, state: &mut Value, id: &str) -> std::result::Result<(), String> {

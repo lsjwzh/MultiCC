@@ -117,7 +117,11 @@ fn read(app: &App, filter: Option<(&str, &str)>) -> Result<Value, &'static str> 
             multicc_core::provider_catalog::normalize_default(root, home, k, &defaults[k])?;
     }
     facts["defaults"] = defaults;
-    facts["stats"] = super::provider_catalog_stats::read(root, &catalog.providers);
+    facts["stats"] = super::provider_catalog_stats::read_with_records(
+        root,
+        &catalog.providers,
+        app.session_records().ok().as_deref(),
+    );
     if catalog.providers.iter().any(|p| p["virtual"].is_object()) {
         let env: serde_json::Map<String, Value> = std::env::vars()
             .filter(|(k, _)| k.starts_with("MULTICC_QUOTA_GUARD"))

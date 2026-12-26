@@ -2,18 +2,98 @@
 use super::{lifecycle, store, Host};
 use crate::app::App;
 use multicc_core::{
-    auth_runtime, chat_history_file, cli_capability, cli_switch, cli_switch_runtime,
+    auth_runtime, chat_history_file, chat_history_index_db, cli_capability, cli_switch,
+    cli_switch_runtime,
     js::{self, serde::truthy, JsString, JsValue},
     model_default, provider_store, session_admin,
-    session_records::{self, SessionRecords},
+    session_records::{self, RecordRevision, SessionRecords},
 };
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::SystemTime,
 };
+
+#[derive(PartialEq)]
+struct ListStamp {
+    data_root: PathBuf,
+    sessions_rev: RecordRevision,
+    dirs_rev: RecordRevision,
+    merge_generation: u64,
+    task_shells: [Option<(u64, i64)>; 2],
+    history: [Option<(u64, i64)>; 2],
+    configs: [Option<(u64, i64)>; 5],
+    active: Vec<(String, bool, Option<u64>)>,
+    aux_clients: usize,
+    aux_status: Option<Value>,
+}
+
+struct CachedList {
+    stamp: ListStamp,
+    targets: Vec<String>,
+    client_counts: Vec<usize>,
+    bytes: Arc<Vec<u8>>,
+    etag: String,
+}
+
+fn list_cache() -> &'static Mutex<Option<CachedList>> {
+    static CACHE: OnceLock<Mutex<Option<CachedList>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn capture_stamp(
+    app: &App,
+    owner: &SessionRecords,
+    active_map: &HashMap<String, (bool, Option<u64>)>,
+    aux_clients: usize,
+    aux_status: Option<Value>,
+) -> Result<ListStamp, String> {
+    let (sessions_rev, dirs_rev) =
+        owner.read(|tables| (tables.sessions.revision(), tables.directories.revision()))?;
+    let mut active: Vec<(String, bool, Option<u64>)> = active_map
+        .iter()
+        .map(|(k, &(busy, ts))| (k.clone(), busy, ts))
+        .collect();
+    active.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let history_root = app.data_root.join("chat_history");
+    let task_shells_path = app.data_root.join("task-shells.sqlite");
+    Ok(ListStamp {
+        data_root: app.data_root.clone(),
+        sessions_rev,
+        dirs_rev,
+        merge_generation: app.session_merge.generation(),
+        task_shells: [
+            chat_history_index_db::path_stamp(&task_shells_path),
+            chat_history_index_db::path_stamp(&app.data_root.join("task-shells.sqlite-wal")),
+        ],
+        history: [
+            chat_history_index_db::path_stamp(&history_root),
+            chat_history_index_db::path_stamp(&history_root.join("index.sqlite-wal")),
+        ],
+        configs: [
+            chat_history_index_db::path_stamp(&app.data_root.join("providers.json")),
+            chat_history_index_db::path_stamp(&app.data_root.join("claude-models-cache.json")),
+            chat_history_index_db::path_stamp(&app.home_dir.join(".codex/models_cache.json")),
+            chat_history_index_db::path_stamp(&app.home_dir.join(".claude/settings.local.json")),
+            chat_history_index_db::path_stamp(&app.home_dir.join(".claude/settings.json")),
+        ],
+        active,
+        aux_clients,
+        aux_status,
+    })
+}
+
+fn client_counts_match(host: &Host, targets: &[String], expected: &[usize]) -> bool {
+    if targets.len() != expected.len() {
+        return false;
+    }
+    targets
+        .iter()
+        .zip(expected.iter())
+        .all(|(target, &count)| host.hub.client_count(target) == count)
+}
 
 #[derive(Default)]
 pub(super) struct HistoryTimes(Mutex<HashMap<PathBuf, (SystemTime, u64, f64)>>);
@@ -253,14 +333,47 @@ pub(crate) fn normalize_provider(record: &mut Value) {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) async fn list(app: &Arc<App>) -> Result<Value, String> {
+    let (bytes, _) = list_bytes(app).await?;
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+pub(crate) async fn list_bytes(app: &Arc<App>) -> Result<(Arc<Vec<u8>>, String), String> {
     let app = app.clone();
     let host = app.native_chat.clone();
     let active = host.activity().await;
     let owner = app.session_records()?;
-    tokio::task::spawn_blocking(move || snapshot(&app, &owner, &host, active))
-        .await
-        .map_err(|e| e.to_string())?
+    let aux_clients = app.aux_jobs.get().map_or(0, |rt| rt.clients());
+    tokio::task::spawn_blocking(move || {
+        let aux_status = app.aux_jobs.get().and_then(|rt| rt.status().ok());
+        let stamp = capture_stamp(&app, &owner, &active, aux_clients, aux_status)?;
+        if let Ok(guard) = list_cache().lock() {
+            if let Some(cached) = guard.as_ref() {
+                if cached.stamp == stamp
+                    && client_counts_match(&host, &cached.targets, &cached.client_counts)
+                {
+                    return Ok((Arc::clone(&cached.bytes), cached.etag.clone()));
+                }
+            }
+        }
+        let (value, targets, client_counts) = snapshot(&app, &owner, &host, active)?;
+        let raw = js::serde::js_json_stringify(&value).into_bytes();
+        let etag = crate::app::express::weak_etag(&raw);
+        let bytes = Arc::new(raw);
+        if let Ok(mut guard) = list_cache().lock() {
+            *guard = Some(CachedList {
+                stamp,
+                targets,
+                client_counts,
+                bytes: Arc::clone(&bytes),
+                etag: etag.clone(),
+            });
+        }
+        Ok((bytes, etag))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn snapshot(
@@ -268,7 +381,7 @@ fn snapshot(
     owner: &SessionRecords,
     host: &Host,
     active: HashMap<String, (bool, Option<u64>)>,
-) -> Result<Value, String> {
+) -> Result<(Value, Vec<String>, Vec<usize>), String> {
     let (dirs, sessions) = owner.read(|tables| {
         let dirs = tables
             .directories
@@ -392,6 +505,8 @@ fn snapshot(
         },
     ];
     let born = auth_runtime::now_ms() as i64 - app.started.elapsed().as_millis() as i64;
+    let mut cached_targets = Vec::new();
+    let mut cached_client_counts = Vec::new();
     for (id, r) in all {
         if !crate::app::session_admin::context_visible(&r, false, false) || id == "__aux__" {
             continue;
@@ -442,6 +557,8 @@ fn snapshot(
                 json!(sub_provider["aliasMap"][m]["model"].as_str().unwrap_or(m));
         }
         let clients = host.hub.client_count(target);
+        cached_targets.push(target.clone());
+        cached_client_counts.push(clients);
         let models = match cli.as_str() {
             "claude" | "claude-exp" => claude_models.as_slice(),
             "codex" | "codex-exp" => codex_models.as_slice(),
@@ -460,7 +577,7 @@ fn snapshot(
                 "effectiveEffort":effort_with_claude_default(&r,&cli,&app.home_dir,&effective,&claude_cfg_efforts),"subagent":session_admin::subagent_dto(Some(&sub))});
         out.push(session_admin::legacy_session_list(&r, &runtime, &facts));
     }
-    Ok(Value::Array(out))
+    Ok((Value::Array(out), cached_targets, cached_client_counts))
 }
 
 impl HistoryTimes {

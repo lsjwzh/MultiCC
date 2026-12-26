@@ -198,9 +198,14 @@ fn operation(app: &App, request: Value) -> Result<Value, String> {
         "usageStats" | "v1Providers" => {
             let catalog = provider_catalog_snapshot::read(&app.data_root, &app.home_dir)?;
             if op == "usageStats" {
-                Ok(
-                    json!({"ok":true,"stats":super::super::provider_catalog_stats::read(&app.data_root, &catalog.providers)}),
-                )
+                Ok(json!({
+                    "ok": true,
+                    "stats": super::super::provider_catalog_stats::read_with_records(
+                        &app.data_root,
+                        &catalog.providers,
+                        app.session_records().ok().as_deref(),
+                    ),
+                }))
             } else {
                 let rows: Vec<_> = catalog
                     .providers

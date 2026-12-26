@@ -45,13 +45,15 @@ fn schedule_visit_and_seen(app: &Arc<App>, task_id: String) {
         if ids.is_empty() {
             return;
         }
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(mut store) = shared::store(&app.data_root) {
+        let board_guard = app.task_routes_write.lock().await;
+        let data_root = app.data_root.clone();
+        let changed = tokio::task::spawn_blocking(move || -> bool {
+            if let Ok(mut store) = shared::store(&data_root) {
                 for id in &ids {
                     let _ = shared::store_call(&mut store, json!({"op":"retentionVisit","id":id}));
                 }
             }
-            if let Ok(mut board) = shared::read_board(&app.data_root) {
+            if let Ok(mut board) = shared::read_board(&data_root) {
                 let mut changed = false;
                 let now = shared::now();
                 for id in &ids {
@@ -66,13 +68,23 @@ fn schedule_visit_and_seen(app: &Arc<App>, task_id: String) {
                     }
                 }
                 if changed {
-                    if let Err(error) = shared::persist(&app.data_root, &mut board) {
+                    if let Err(error) = shared::persist(&data_root, &mut board) {
                         eprintln!("[multicc/air] async mark seen: {error}");
+                        return false;
                     }
+                    return true;
                 }
             }
+            false
         })
-        .await;
+        .await
+        .unwrap_or(false);
+        drop(board_guard);
+        if changed {
+            if let Err(error) = super::refresh_after_write(&app).await {
+                eprintln!("[multicc/air] refresh after async mark seen: {error}");
+            }
+        }
     });
 }
 

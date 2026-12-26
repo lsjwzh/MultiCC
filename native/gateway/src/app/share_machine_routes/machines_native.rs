@@ -7,12 +7,51 @@ use multicc_core::{
     machines::{self, PROXY_BODY_LIMIT},
 };
 use serde_json::{json, Value};
-use std::{convert::Infallible, net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    net::SocketAddr,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{decoded, express, unavailable, App, RequestCtx, Route};
 
 const NO_STORE: &[(&str, &str)] = &[("Cache-Control", "no-store")];
+
+fn proxy_failures() -> &'static Mutex<HashMap<String, (u32, Instant)>> {
+    static MAP: OnceLock<Mutex<HashMap<String, (u32, Instant)>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cooldown_for(consecutive_failures: u32) -> Duration {
+    if consecutive_failures <= 1 {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(60.min(20 * u64::from(consecutive_failures - 1)))
+    }
+}
+
+fn is_in_cooldown(id: &str, now: Instant) -> bool {
+    let Ok(map) = proxy_failures().lock() else {
+        return false;
+    };
+    map.get(id).is_some_and(|(_, until)| now < *until)
+}
+
+fn record_proxy_outcome(id: &str, status: u16, now: Instant) {
+    let Ok(mut map) = proxy_failures().lock() else {
+        return;
+    };
+    if matches!(status, 502 | 504) {
+        let entry = map.entry(id.to_owned()).or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = now + cooldown_for(entry.0);
+    } else {
+        map.remove(id);
+    }
+}
 
 pub(super) fn operation(route: Route) -> Option<&'static str> {
     Some(match route {
@@ -228,7 +267,17 @@ pub(crate) async fn handle_proxy(
     if !bytes.is_empty() {
         input["body"] = json!(STANDARD.encode(bytes));
     }
+    let get_like = matches!(ctx.method, Method::GET | Method::HEAD);
+    if get_like && is_in_cooldown(&id, Instant::now()) {
+        return express::json(
+            &ctx,
+            502,
+            &json!({"error": "machine temporarily unreachable"}),
+            NO_STORE,
+        );
+    }
     let reply = machines::operation_value(&root, "proxy", input).await;
+    record_proxy_outcome(&id, status(&reply), Instant::now());
     match reply["body"]
         .as_str()
         .and_then(|encoded| STANDARD.decode(encoded).ok())
@@ -305,5 +354,37 @@ async fn event_response(ctx: &RequestCtx, root: String, input: Value) -> Respons
         }
         Ok((false, error)) => json_reply(ctx, &error),
         Err(_) => unavailable(ctx),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_circuit_breaker_progresses_and_resets() {
+        let id = format!("test-machine-cb-{}", std::process::id());
+        let t0 = Instant::now();
+        record_proxy_outcome(&id, 200, t0);
+        assert!(!is_in_cooldown(&id, t0));
+
+        record_proxy_outcome(&id, 502, t0);
+        assert!(!is_in_cooldown(&id, t0));
+
+        record_proxy_outcome(&id, 502, t0);
+        assert!(is_in_cooldown(&id, t0 + Duration::from_secs(19)));
+        assert!(!is_in_cooldown(&id, t0 + Duration::from_secs(20)));
+
+        record_proxy_outcome(&id, 504, t0);
+        assert!(is_in_cooldown(&id, t0 + Duration::from_secs(39)));
+        assert!(!is_in_cooldown(&id, t0 + Duration::from_secs(40)));
+
+        record_proxy_outcome(&id, 502, t0);
+        record_proxy_outcome(&id, 502, t0);
+        assert!(is_in_cooldown(&id, t0 + Duration::from_secs(59)));
+        assert!(!is_in_cooldown(&id, t0 + Duration::from_secs(60)));
+
+        record_proxy_outcome(&id, 200, t0);
+        assert!(!is_in_cooldown(&id, t0));
     }
 }
