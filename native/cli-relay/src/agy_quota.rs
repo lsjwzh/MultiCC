@@ -993,6 +993,7 @@ printf '%s\n' '{"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[
 
     #[tokio::test]
     async fn cached_query_swr_returns_stale_immediately_and_refreshes_in_background() {
+        let _guard = crate::egress_runtime::TEST_ENV_LOCK.lock().await;
         let key = format!("test-swr-{}", std::process::id());
         let slot = slot_for(&key).await;
         let stale_at = Instant::now() - (TTL + Duration::from_secs(5));
@@ -1034,6 +1035,7 @@ printf '%s\n' '{"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[
 
     #[tokio::test]
     async fn invalidate_prevents_stale_inflight_write_back() {
+        let _guard = crate::egress_runtime::TEST_ENV_LOCK.lock().await;
         let key = format!("test-swr-inv-{}", std::process::id());
         let slot = slot_for(&key).await;
         let stale_at = Instant::now() - (TTL + Duration::from_secs(5));
