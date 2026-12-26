@@ -128,7 +128,11 @@ const dependencyDiff = manager.indexOf('update_step install start', stableAfter)
 assert.ok(beforeCapture >= 0 && beforeCapture < stableBranch, 'stable updates must capture the old revision before checkout');
 assert.ok(stableAfter > stableBranch, 'stable updates must capture the new revision after checkout');
 assert.ok(dependencyDiff > stableAfter, 'stable updates must install changed manifests before restart');
-assert.match(manager, /cargo build --locked --release/);
+// The build now runs through the low-impact wrapper (or a plain cargo fallback)
+// with the args split into an array, so pin the locked-release build args rather
+// than the literal command line.
+assert.match(manager, /build --locked --release/);
+assert.match(manager, /cargo-low-impact\.sh/);
 assert.doesNotMatch(manager, /npm install|--node "\$NODE"/);
 // The installer no longer builds anything: dependencies and the runtime ship
 // inside the package it downloads, so it must not run npm, git or a host node.
