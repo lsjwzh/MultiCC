@@ -189,7 +189,7 @@
   border-radius: 10px; background: #eef5ff; color: #274561; font-size: 12px; line-height: 1.5; }
 .air-global-local-setup code { font: 12px var(--mono, monospace); overflow-wrap: anywhere; user-select: all; }
 .air-global-unlock-panel { display: grid; gap: 8px; padding: 4px 0 10px 28px; }
-.air-global-block { display: grid; gap: 7px; }
+.air-global-block { display: grid; gap: 7px; margin: 0; }
 .air-global-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .air-global-foot button { width: auto; min-height: 30px; padding: 4px 11px; font-size: 12px; }
 #air-global-unlock-password { width: auto; min-width: 0; flex: 1 1 220px; }

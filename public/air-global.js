@@ -47,16 +47,26 @@
     unlockPanel.id = 'air-global-unlock-panel';
     unlockPanel.hidden = true;
 
-    const unlockBlock = make('div', null, 'air-global-block');
+    const unlockBlock = make('form', null, 'air-global-block');
     unlockBlock.id = 'air-global-unlock-block';
     unlockBlock.hidden = true;
+    unlockBlock.autocomplete = 'off';
+    unlockBlock.onsubmit = (event) => { event.preventDefault(); void saveUnlockPassword(); };
     const pwInput = make('input');
-    pwInput.type = 'password';
+    // Keep the hidden input disabled and non-password until opened so browser
+    // password managers do not treat preceding search boxes as username fields.
+    pwInput.type = 'text';
+    pwInput.disabled = true;
     pwInput.id = 'air-global-unlock-password';
     pwInput.placeholder = t('airGlobalUnlockPlaceholder');
     pwInput.setAttribute('aria-label', pwInput.placeholder);
-    pwInput.autocomplete = 'off';
-    pwInput.onkeydown = (event) => { if (event.key === 'Enter') void saveUnlockPassword(); };
+    pwInput.autocomplete = 'new-password';
+    pwInput.setAttribute('data-1p-ignore', 'true');
+    pwInput.setAttribute('data-lpignore', 'true');
+    pwInput.setAttribute('data-bwignore', 'true');
+    pwInput.onkeydown = (event) => {
+      if (event.key === 'Enter') { event.preventDefault(); void saveUnlockPassword(); }
+    };
     const saveBtn = make('button', t('airGlobalUnlockSave'));
     saveBtn.type = 'button';
     saveBtn.id = 'air-global-unlock-save';
@@ -269,6 +279,15 @@
     }).catch(() => {});
   }
 
+  function setUnlockBlockVisible(visible) {
+    if (!ui) return;
+    ui.unlockBlock.hidden = !visible;
+    // Keep the hidden input out of browser password-manager heuristics so
+    // Chromium/Safari do not treat unowned search inputs as a username field.
+    ui.pwInput.disabled = !visible;
+    ui.pwInput.type = visible ? 'password' : 'text';
+  }
+
   function paintUnlock(value) {
     if (!ui) return;
     const available = !!(powerState?.available && value?.available && !value.error);
@@ -285,7 +304,7 @@
       else if (value?.enabled) message = 'airGlobalUnlockSaved';
       ui.unlockStatus.className = 'air-global-status' + (value?.error ? ' err' : value?.enabled ? ' ok' : '');
       ui.unlockStatus.textContent = t(message);
-      ui.unlockBlock.hidden = true;
+      setUnlockBlockVisible(false);
     }
     if (value?.authorization) paintAuthorization(value.authorization);
     ui.change.textContent = t(value?.set ? 'airGlobalUnlockChange' : 'airGlobalUnlockSet');
@@ -300,7 +319,7 @@
       return;
     }
     pendingPowerAction = action;
-    ui.unlockBlock.hidden = false;
+    setUnlockBlockVisible(true);
     ui.change.hidden = true;
     ui.authorizeBtn.hidden = !powerState?.unlockPassword?.set;
     ui.unlockStatus.textContent = t('airGlobalUnlockNeedPassword');
@@ -358,7 +377,7 @@
     }
     const action = pendingPowerAction;
     pendingPowerAction = null;
-    ui.unlockBlock.hidden = true;
+    setUnlockBlockVisible(false);
     if (action && action !== 'change') await applyPower(action, true);
     else { await loadPower(); paintAuthorization(data.authorization); }
   }

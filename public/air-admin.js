@@ -10,6 +10,15 @@
     if (className) value.className = className;
     return value;
   };
+  const disableSearchAutofill = input => {
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    input.setAttribute('autocorrect', 'off');
+    input.setAttribute('autocapitalize', 'off');
+    input.setAttribute('data-1p-ignore', 'true');
+    input.setAttribute('data-lpignore', 'true');
+    input.setAttribute('data-bwignore', 'true');
+  };
   const legacyPanels = {
     // 保险箱在 Air 里排在最前：它不是「某一组功能里的一个开关」，而是控制中心里唯一
     // 会改变子进程 spawn 环境的一份配置（条目按同名环境变量注入），所以它既在设置
@@ -770,6 +779,7 @@
     const homeSearch = make('input');
     homeSearch.type = 'search';
     homeSearch.id = 'console-home-search';
+    disableSearchAutofill(homeSearch);
     homeSearch.placeholder = t('airAdminSearchPlaceholder');
     homeSearch.setAttribute('aria-label', t('airAdminSearchTasksLabel'));
     homeSearch.value = consoleHomeQuery;
@@ -1310,6 +1320,7 @@
     list.id = 'air-doc-list';
     const filters = make('div', null, 'air-docs-filters');
     const search = make('input'); search.type = 'search'; search.id = 'air-doc-search'; search.value = docsQuery;
+    disableSearchAutofill(search);
     search.placeholder = t('docsSearch'); search.setAttribute('aria-label', t('docsSearch')); search.setAttribute('data-i18n-placeholder', 'docsSearch');
     search.oninput = () => { docsQuery = search.value; paintDocs(); };
     const matches = make('small'); matches.id = 'air-doc-matches'; matches.setAttribute('role', 'status');

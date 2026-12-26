@@ -266,6 +266,13 @@
       const input = doc.createElement('input');
       input.type = 'search';
       input.className = 'task-index-search';
+      input.autocomplete = 'off';
+      input.spellcheck = false;
+      input.setAttribute('autocorrect', 'off');
+      input.setAttribute('autocapitalize', 'off');
+      input.setAttribute('data-1p-ignore', 'true');
+      input.setAttribute('data-lpignore', 'true');
+      input.setAttribute('data-bwignore', 'true');
       input.value = filterText;
       input.placeholder = translate('taskIndexSearch');
       input.setAttribute('aria-label', translate('taskIndexSearch'));
