@@ -1,6 +1,13 @@
 [build]
-# Limit concurrent compiler jobs to keep builds responsive on shared machines.
-jobs = 2
+# Keep local builds single-core so the host stays responsive.
+jobs = 1
+# Cargo 1.91+ shared intermediate build directory: all git worktrees reuse
+# compiled dependencies and incremental caches without colliding on final
+# binaries under each checkout's native/target/.
+build-dir = "{cargo-cache-home}/build/multicc"
+# Disable global rustc-wrapper (e.g. sccache) so Cargo's 1-token jobserver
+# stays intact and incremental compilation is not bypassed.
+rustc-wrapper = ""
 
 # Linux x64 releases must also run on VMs without AVX/AVX2. Rust's target
 # baseline does not control C dependencies such as bundled SQLite: pin both.
@@ -12,6 +19,11 @@ rustflags = ["-C", "target-cpu=x86-64"]
 rustflags = ["-C", "target-cpu=x86-64"]
 
 [env]
+RAYON_NUM_THREADS = "1"
+NUM_JOBS = "1"
+MAKEFLAGS = "-j1"
+CMAKE_BUILD_PARALLEL_LEVEL = "1"
+RUST_TEST_THREADS = "1"
 # cc-rs appends the exact-target spelling last, after generic/underscored flags.
 # force prevents an inherited target-specific -march=native from replacing it.
 # Do not add -mtune=generic: Zig's Clang rejects it. -march alone selects the

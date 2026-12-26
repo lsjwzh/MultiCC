@@ -3,6 +3,14 @@ members = ["core", "cli-bridges", "relay-transport", "cli-relay", "aux-agent", "
 default-members = ["core", "cli-bridges", "relay-transport", "cli-relay", "aux-agent", "cli-runner", "terminal", "cpr", "remote", "cdpd", "desktop-agent", "mbrowser", "gateway", "writer-launcher"]
 resolver = "2"
 
+[profile.dev]
+debug = 0
+split-debuginfo = "off"
+incremental = true
+
+[profile.dev.package."*"]
+debug = 0
+
 # Optimize CPU-bound crypto, TLS certificate parsing, and compression crates in
 # dev/test builds so scrypt password hashing and TLS handshakes run at native
 # speed without slowing down incremental compilation of workspace crates.
@@ -45,6 +53,31 @@ opt-level = 3
 [profile.dev.package.serde_json]
 opt-level = 3
 
+# Local/source release profile: builds workspace crates at opt-level = 0 while
+# external dependencies stay cached at opt-level = 2 in the shared build-dir,
+# keeping rebuilds incremental, non-LTO, and ~100x faster than ThinLTO full
+# rebuilds. Official CI/Docker releases override via CARGO_PROFILE_RELEASE_* or
+# --profile dist.
 [profile.release]
+opt-level = 0
+lto = "off"
+debug = 0
+strip = "symbols"
+incremental = true
+codegen-units = 256
+
+[profile.release.package."*"]
+opt-level = 2
+debug = 0
+
+[profile.release.build-override]
+opt-level = 0
+debug = 0
+
+[profile.dist]
+inherits = "release"
+opt-level = 3
 lto = "thin"
+incremental = false
+codegen-units = 16
 strip = "symbols"

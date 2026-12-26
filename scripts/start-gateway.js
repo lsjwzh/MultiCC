@@ -34,23 +34,38 @@ function newestMtimeMs(entry) {
   return newest;
 }
 
-function isReleaseFresh(releaseBin) {
-  let binStat;
-  try {
-    binStat = fs.statSync(releaseBin);
-  } catch (_) {
-    return false;
+const RUNTIME_BINS = windows
+  ? ['multicc-gateway.exe', 'restart-supervisor.exe', 'multicc-writer.exe', 'multicc-remote.exe', 'multicc-cdpd.exe']
+  : ['multicc-gateway', 'restart-supervisor', 'multicc-writer', 'multicc-remote', 'multicc-cdpd'];
+
+function isReleaseFresh(releaseDir) {
+  let oldestMtime = Infinity;
+  for (const name of RUNTIME_BINS) {
+    let binStat;
+    try {
+      binStat = fs.statSync(path.join(releaseDir, name));
+    } catch (_) {
+      return false;
+    }
+    if (binStat.mtimeMs < oldestMtime) oldestMtime = binStat.mtimeMs;
   }
   const nativeDir = path.join(root, 'native');
   const inputs = [
+    path.join(root, '.cargo', 'config.toml'),
     path.join(nativeDir, 'Cargo.toml'),
     path.join(nativeDir, 'Cargo.lock'),
-    ...['core', 'gateway', 'cpr', 'remote', 'cdpd', 'desktop-agent', 'writer-launcher'].map(
-      name => path.join(nativeDir, name)
-    ),
   ];
+  try {
+    for (const entry of fs.readdirSync(nativeDir, { withFileTypes: true })) {
+      if (entry.isDirectory() && entry.name !== 'target' && entry.name !== 'prebuilt') {
+        inputs.push(path.join(nativeDir, entry.name));
+      }
+    }
+  } catch (_) {
+    return false;
+  }
   for (const input of inputs) {
-    if (newestMtimeMs(input) > binStat.mtimeMs) return false;
+    if (newestMtimeMs(input) > oldestMtime) return false;
   }
   return true;
 }
@@ -59,14 +74,22 @@ function resolveGateway() {
   if (process.env.MULTICC_GATEWAY_BIN && fs.existsSync(process.env.MULTICC_GATEWAY_BIN)) {
     return path.resolve(process.env.MULTICC_GATEWAY_BIN);
   }
-  const releaseBin = path.join(root, 'native', 'target', 'release', binName);
+  const releaseDir = path.join(root, 'native', 'target', 'release');
+  const releaseBin = path.join(releaseDir, binName);
   const manifestPath = path.join(root, 'native', 'Cargo.toml');
   if (fs.existsSync(manifestPath)) {
-    if (isReleaseFresh(releaseBin)) return releaseBin;
-    console.error('[start-gateway] multicc-gateway binary is missing or older than Rust sources; rebuilding release...');
+    if (isReleaseFresh(releaseDir)) return releaseBin;
+    console.error('[start-gateway] runtime binaries missing or older than Rust sources; rebuilding release...');
+    const cargoArgs = [
+      'build', '--locked', '--release', '--manifest-path', manifestPath, '--target-dir', path.join(root, 'native', 'target'),
+      '-p', 'multicc-core', '-p', 'multicc-gateway', '-p', 'multicc-writer-launcher', '-p', 'multicc-remote', '-p', 'multicc-cdpd',
+      '--bin', 'restart-supervisor', '--bin', 'multicc-gateway', '--bin', 'multicc-writer', '--bin', 'multicc-remote', '--bin', 'multicc-cdpd',
+    ];
+    const wrapper = path.join(root, 'scripts', 'cargo-low-impact.sh');
+    const useWrapper = !windows && fs.existsSync(wrapper);
     const build = spawnSync(
-      'cargo',
-      ['build', '--locked', '--release', '--manifest-path', manifestPath, '--target-dir', path.join(root, 'native', 'target')],
+      useWrapper ? 'sh' : 'cargo',
+      useWrapper ? [wrapper, ...cargoArgs] : cargoArgs,
       { cwd: root, stdio: ['ignore', 2, 2] }
     );
     if (build.error || build.status !== 0 || !fs.existsSync(releaseBin)) {

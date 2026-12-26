@@ -1207,6 +1207,15 @@
       ]
     },
     {
+      "path": "tests/test-cargo-gc.js",
+      "tier": "flow",
+      "lane": "deterministic",
+      "owner": "npm:test:governance",
+      "entrypoints": [
+        "npm:test:governance"
+      ]
+    },
+    {
       "path": "tests/test-chat-auto-route-detail.js",
       "tier": "other",
       "lane": "deterministic",

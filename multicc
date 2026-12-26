@@ -152,9 +152,41 @@ get_pid() {
   get_pids | head -1
 }
 
+runtime_binaries_fresh() {
+  local bin oldest="" oldest_ts=0 ts newer
+  for bin in multicc-gateway restart-supervisor multicc-writer multicc-remote multicc-cdpd; do
+    local p="$SCRIPT_DIR/native/target/release/$bin"
+    [ -x "$p" ] || return 1
+    ts=$(stat -f %m "$p" 2>/dev/null || stat -c %Y "$p" 2>/dev/null || echo 0)
+    if [ -z "$oldest" ] || [ "$ts" -lt "$oldest_ts" ]; then
+      oldest="$p"
+      oldest_ts="$ts"
+    fi
+  done
+  [ -n "$oldest" ] || return 1
+  if [ -f "$SCRIPT_DIR/.cargo/config.toml" ] && [ "$SCRIPT_DIR/.cargo/config.toml" -nt "$oldest" ]; then
+    return 1
+  fi
+  newer=$(find "$SCRIPT_DIR/native" \( -name target -o -name prebuilt \) -prune -o \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'Cargo.lock' \) -newer "$oldest" -print -quit 2>/dev/null)
+  [ -z "$newer" ]
+}
+
 check_runtime_dependencies() {
   if [ -z "${MULTICC_GATEWAY_BIN:-}" ]; then
-    cargo build --locked --release --manifest-path "$SCRIPT_DIR/native/Cargo.toml" --target-dir "$SCRIPT_DIR/native/target" || return 1
+    if ! runtime_binaries_fresh; then
+      local -a build_args=(
+        build --locked --release
+        --manifest-path "$SCRIPT_DIR/native/Cargo.toml"
+        --target-dir "$SCRIPT_DIR/native/target"
+        -p multicc-core -p multicc-gateway -p multicc-writer-launcher -p multicc-remote -p multicc-cdpd
+        --bin restart-supervisor --bin multicc-gateway --bin multicc-writer --bin multicc-remote --bin multicc-cdpd
+      )
+      if [ -f "$SCRIPT_DIR/scripts/cargo-low-impact.sh" ]; then
+        sh "$SCRIPT_DIR/scripts/cargo-low-impact.sh" "${build_args[@]}" || return 1
+      else
+        cargo "${build_args[@]}" || return 1
+      fi
+    fi
   fi
   if [ ! -x "$GATEWAY_BIN" ]; then echo "Rust front door not found ($GATEWAY_BIN)" >&2; return 1; fi
   "$GATEWAY_BIN" --version >/dev/null

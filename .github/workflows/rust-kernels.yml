@@ -11,6 +11,11 @@ on:
   workflow_call:
 permissions:
   contents: read
+
+env:
+  CARGO_BUILD_JOBS: "4"
+  RUST_TEST_THREADS: "4"
+
 jobs:
   parity:
     timeout-minutes: 90
@@ -94,6 +99,7 @@ jobs:
         env:
           MULTICC_RUST_PREBUILT_DIR: ${{ runner.temp }}/multicc-rust-prebuilt
           CARGO_TARGET_DIR: ${{ github.workspace }}/native/target
+          CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/native/target
           MULTICC_REQUIRE_RUST_TESTS: '1'
           MULTICC_REQUIRE_RUST_BUNDLE: '1'
         run: |
