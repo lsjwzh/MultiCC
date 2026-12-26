@@ -229,7 +229,7 @@
     <p id="notice" role="status" aria-live="polite"></p>
 
     <section id="directory-library" hidden>
-      <input id="directory-search" type="search" placeholder="搜索名称或路径" data-i18n-placeholder="airSearchNameOrPath" aria-label="搜索工作目录" data-i18n-aria-label="airSearchWorkspace">
+      <input id="directory-search" type="search" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" placeholder="搜索名称或路径" data-i18n-placeholder="airSearchNameOrPath" aria-label="搜索工作目录" data-i18n-aria-label="airSearchWorkspace">
       <div id="directory-grid"></div>
     </section>
 
@@ -343,7 +343,7 @@
                 </div>
               </div>
               <div id="directory-task-controls" class="admin-task-controls directory-task-controls">
-                <input id="directory-task-search" type="search" placeholder="搜索任务标题" data-i18n-placeholder="airSearchTaskTitle" aria-label="搜索当前目录任务" data-i18n-aria-label="airSearchDirectoryTask">
+                <input id="directory-task-search" type="search" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" placeholder="搜索任务标题" data-i18n-placeholder="airSearchTaskTitle" aria-label="搜索当前目录任务" data-i18n-aria-label="airSearchDirectoryTask">
                 <select id="directory-task-status" aria-label="按状态筛选当前目录任务" data-i18n-aria-label="airFilterDirectoryTaskStatus">
                   <option value="needs" data-i18n="airNeedsMeFilter">等我处理</option>
                   <option value="todo" data-i18n="airTodoFilter">待办</option>
@@ -603,7 +603,7 @@
   <!-- ⌘K：目录和任务一起搜。找任务不必先想它在哪个目录。 -->
   <button id="palette-scrim" type="button" aria-label="关闭搜索" data-i18n-aria-label="airCloseSearch" hidden></button>
   <div id="palette" role="dialog" aria-modal="true" aria-label="切换工作目录或任务" data-i18n-aria-label="airSwitchTarget" hidden>
-    <input id="palette-input" type="search" autocomplete="off" aria-label="搜索工作目录或任务" data-i18n-aria-label="airSearchWorkspaceOrTask"
+    <input id="palette-input" type="search" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" aria-label="搜索工作目录或任务" data-i18n-aria-label="airSearchWorkspaceOrTask"
            placeholder="搜索工作目录或任务，例如 storefront、登录页" data-i18n-placeholder="airPalettePlaceholder">
     <div id="palette-results"></div>
     <footer>

@@ -916,6 +916,11 @@ test('Mac power settings expose password setup locally and show the local addres
     const unlockPanel = get('unlock-panel');
     assert.equal(unlockPanel.hidden, false);
     assert.equal(form.hidden, true);
+    assert.equal(form.tagName, 'FORM');
+    assert.equal(form.autocomplete, 'off');
+    assert.equal(input.disabled, true);
+    assert.equal(input.type, 'text');
+    assert.equal(input.autocomplete, 'new-password');
     assert.equal(button.hidden, !canEdit);
     assert.equal(localSetup.hidden, canEdit);
     if (!canEdit) {
@@ -927,6 +932,8 @@ test('Mac power settings expose password setup locally and show the local addres
       );
       global.prepareSetup('lid');
       assert.equal(form.hidden, true);
+      assert.equal(input.disabled, true);
+      assert.equal(input.type, 'text');
       assert.equal(document.activeElement, localSetup);
       assert.equal(requests.length, 3);
       continue;
@@ -935,19 +942,47 @@ test('Mac power settings expose password setup locally and show the local addres
     assert.equal(button.textContent, t('airGlobalUnlockSet'));
     global.prepareSetup('lid');
     assert.equal(form.hidden, false);
+    assert.equal(input.disabled, false);
+    assert.equal(input.type, 'password');
     assert.equal(document.activeElement, input);
     get('unlock-cancel').onclick();
+    assert.equal(form.hidden, true);
+    assert.equal(input.disabled, true);
+    assert.equal(input.type, 'text');
     button.onclick();
     assert.equal(form.hidden, false);
+    assert.equal(input.disabled, false);
+    assert.equal(input.type, 'password');
     assert.equal(document.activeElement, input);
     input.value = 'test-password';
     get('unlock-save').onclick();
     await settle();
     assert.equal(input.value, '');
     assert.equal(form.hidden, true);
+    assert.equal(input.disabled, true);
+    assert.equal(input.type, 'text');
     assert.equal(button.textContent, t('airGlobalUnlockChange'));
     assert.deepEqual(requests.filter(call => call.method === 'POST').map(call => call.route), ['/api/settings/power/unlock-password']);
   }
+});
+
+test('Air search inputs disable browser autofill and password manager heuristics', () => {
+  for (const id of ['directory-search', 'directory-task-search', 'palette-input']) {
+    const match = AIR_HTML.match(new RegExp(`<input\\b[^>]*\\bid="${id}"[^>]*>`, 's'));
+    assert.ok(match, `expected #${id} in public/air.html`);
+    const tag = match[0];
+    assert.match(tag, /\bautocomplete="off"/, `#${id} must set autocomplete="off"`);
+    assert.match(tag, /\bdata-1p-ignore="true"/, `#${id} must ignore 1Password`);
+    assert.match(tag, /\bdata-lpignore="true"/, `#${id} must ignore LastPass`);
+    assert.match(tag, /\bdata-bwignore="true"/, `#${id} must ignore Bitwarden`);
+  }
+  const adminSource = fs.readFileSync(path.join(ROOT, 'public/air-admin.js'), 'utf8');
+  assert.match(adminSource, /input\.autocomplete\s*=\s*'off'/);
+  assert.match(adminSource, /data-1p-ignore/);
+  assert.match(adminSource, /data-lpignore/);
+  assert.match(adminSource, /data-bwignore/);
+  assert.match(adminSource, /disableSearchAutofill\(homeSearch\)/);
+  assert.match(adminSource, /disableSearchAutofill\(search\)/);
 });
 
 test('Mac power inline controls are never duplicated when remounted while detached', async () => {
