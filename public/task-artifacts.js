@@ -149,7 +149,7 @@
     if (!document.hidden) await refreshList();
     if (!stopped && epoch === pollEpoch) {
       // 固定周期会把所有客户端的同档轮询钉到同一时刻；±15% 抖动错峰。
-      const base = opened ? 5000 : 15000;
+      const base = opened ? 5000 : 45000;
       timer = setTimeout(() => poll(epoch), Math.round(base * (0.85 + Math.random() * 0.3)));
     }
   }

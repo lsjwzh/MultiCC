@@ -16,6 +16,45 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, PartialEq, Eq)]
+struct GitEnvKey {
+    explicit_bin: Option<OsString>,
+    portable_dir: Option<OsString>,
+    home: Option<OsString>,
+    path: Option<OsString>,
+}
+
+impl GitEnvKey {
+    fn current() -> Self {
+        Self {
+            explicit_bin: std::env::var_os("MULTICC_GIT_BIN"),
+            portable_dir: std::env::var_os("MULTICC_PORTABLE_GIT_DIR"),
+            home: std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")),
+            path: std::env::var_os("PATH"),
+        }
+    }
+}
+
+struct CachedGitProgram {
+    key: GitEnvKey,
+    path: PathBuf,
+    cached_at: Instant,
+}
+
+fn git_program_cache() -> &'static Mutex<Option<CachedGitProgram>> {
+    static CACHE: OnceLock<Mutex<Option<CachedGitProgram>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn clt_cache() -> &'static Mutex<Option<(Instant, bool)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
 
 const XCODE_SELECT: &str = "/usr/bin/xcode-select";
 const MACOS_FALLBACK_GITS: &[&str] = &[
@@ -174,13 +213,24 @@ pub fn macos_clt_installed() -> bool {
     if !cfg!(target_os = "macos") {
         return true;
     }
-    Command::new(XCODE_SELECT)
+    if let Ok(guard) = clt_cache().lock() {
+        if let Some((cached_at, installed)) = *guard {
+            if cached_at.elapsed() < CACHE_TTL {
+                return installed;
+            }
+        }
+    }
+    let installed = Command::new(XCODE_SELECT)
         .arg("-p")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|status| status.success())
+        .is_ok_and(|status| status.success());
+    if let Ok(mut guard) = clt_cache().lock() {
+        *guard = Some((Instant::now(), installed));
+    }
+    installed
 }
 
 fn normalize_win_dir(path: &Path) -> String {
@@ -369,7 +419,29 @@ pub fn resolve_git_binary(home: Option<&Path>) -> Option<PathBuf> {
 /// Returns the best available Git executable path, falling back to bare `"git"`
 /// so callers still surface the standard OS error when no Git is installed.
 pub fn git_program() -> PathBuf {
-    resolve_git_binary(None).unwrap_or_else(|| PathBuf::from("git"))
+    let key = GitEnvKey::current();
+    if let Ok(guard) = git_program_cache().lock() {
+        if let Some(cached) = guard.as_ref() {
+            if cached.key == key
+                && cached.cached_at.elapsed() < CACHE_TTL
+                && is_executable(&cached.path)
+            {
+                return cached.path.clone();
+            }
+        }
+    }
+    let resolved = resolve_git_binary(None);
+    if let Some(ref path) = resolved {
+        if let Ok(mut guard) = git_program_cache().lock() {
+            *guard = Some(CachedGitProgram {
+                key,
+                path: path.clone(),
+                cached_at: Instant::now(),
+            });
+        }
+        return path.clone();
+    }
+    PathBuf::from("git")
 }
 
 #[cfg(test)]
@@ -540,6 +612,30 @@ mod tests {
             "expected empty candidates, got {isolated:?}"
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn git_program_cache_reuses_and_invalidates_on_env_change() {
+        let root = temp_dir("cache");
+        let first = root.join("git-a");
+        let second = root.join("git-b");
+        make_exec(&first);
+        make_exec(&second);
+
+        let prev = std::env::var_os("MULTICC_GIT_BIN");
+        std::env::set_var("MULTICC_GIT_BIN", &first);
+        assert_eq!(git_program(), first);
+        assert_eq!(git_program(), first);
+
+        std::env::set_var("MULTICC_GIT_BIN", &second);
+        assert_eq!(git_program(), second);
+
+        if let Some(val) = prev {
+            std::env::set_var("MULTICC_GIT_BIN", val);
+        } else {
+            std::env::remove_var("MULTICC_GIT_BIN");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

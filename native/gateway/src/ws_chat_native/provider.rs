@@ -2538,6 +2538,31 @@ pub(crate) fn provider_names_with_home(
     root: &Path,
     home: &Path,
 ) -> std::sync::Arc<std::collections::HashMap<String, String>> {
+    struct HomeProviderNameCache {
+        root: std::path::PathBuf,
+        home: std::path::PathBuf,
+        stamp: Option<(std::time::SystemTime, u64)>,
+        cached_at: std::time::Instant,
+        names: std::sync::Arc<std::collections::HashMap<String, String>>,
+    }
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<HomeProviderNameCache>>> =
+        std::sync::OnceLock::new();
+    let file = root.join("providers.json");
+    let stamp = std::fs::metadata(&file)
+        .ok()
+        .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+    let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some(cached) = guard.as_ref() {
+            if cached.root == root
+                && cached.home == home
+                && cached.stamp == stamp
+                && cached.cached_at.elapsed() < std::time::Duration::from_secs(10)
+            {
+                return cached.names.clone();
+            }
+        }
+    }
     let mut names = (*provider_names(root)).clone();
     if let Ok(rows) = provider_catalog::list(root, home, "") {
         for item in rows {
@@ -2549,7 +2574,17 @@ pub(crate) fn provider_names_with_home(
             }
         }
     }
-    std::sync::Arc::new(names)
+    let arc = std::sync::Arc::new(names);
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(HomeProviderNameCache {
+            root: root.to_path_buf(),
+            home: home.to_path_buf(),
+            stamp,
+            cached_at: std::time::Instant::now(),
+            names: arc.clone(),
+        });
+    }
+    arc
 }
 
 #[cfg(test)]

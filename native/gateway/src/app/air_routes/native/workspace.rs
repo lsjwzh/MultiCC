@@ -565,13 +565,32 @@ async fn maintain_paused(app: &App, record: Value, operation: Operation) -> Resu
     Ok(updated)
 }
 
+const RECLAIM_FAILURE_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+
+fn reclaim_failure_cooldowns(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static COOLDOWNS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    COOLDOWNS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 pub(super) async fn reclaim(app: &Arc<App>, request: &Value) -> Result<Value> {
     let directory = request["dirId"].as_str().filter(|dir| !dir.is_empty());
+    let force = request["force"] == true;
     let (sessions, directories) = snapshot(app).await?;
     if directory.is_some_and(|id| !directories.iter().any(|dir| dir["id"] == id)) {
         return Err(Failure::new(404, "directory_not_found", "目录不存在"));
     }
-    let idle_ms = if request["force"] == true {
+    let dir_exists: std::collections::HashMap<&str, bool> = directories
+        .iter()
+        .filter_map(|dir| {
+            let id = dir["id"].as_str()?;
+            let path = text(&dir["path"]);
+            Some((id, !path.is_empty() && Path::new(path).is_dir()))
+        })
+        .collect();
+    let idle_ms = if force {
         0
     } else {
         env_number("MULTICC_SESSION_HIBERNATE_IDLE_MS", 6 * 60 * 60 * 1000)?
@@ -614,15 +633,37 @@ pub(super) async fn reclaim(app: &Arc<App>, request: &Value) -> Result<Value> {
         if hibernated == limit {
             break;
         }
+        let sid = text(&record["id"]);
+        let dir_id = text(&record["dirId"]);
+        if !dir_exists.get(dir_id).copied().unwrap_or(false)
+            || (record["workspaceState"] == "awake"
+                && !Path::new(text(&record["worktreePath"])).exists())
+        {
+            skipped += 1;
+            continue;
+        }
+        if !force {
+            if let Ok(mut cooldowns) = reclaim_failure_cooldowns().lock() {
+                cooldowns.retain(|_, at| at.elapsed() < RECLAIM_FAILURE_COOLDOWN);
+                if cooldowns.contains_key(sid) {
+                    skipped += 1;
+                    continue;
+                }
+            }
+        }
         match maintain(app, record.clone(), Operation::Hibernate).await {
-            Ok(_) => hibernated += 1,
+            Ok(_) => {
+                hibernated += 1;
+                if let Ok(mut cooldowns) = reclaim_failure_cooldowns().lock() {
+                    cooldowns.remove(sid);
+                }
+            }
             Err(error) if error.status == 409 => skipped += 1,
             Err(error) => {
-                eprintln!(
-                    "[multicc/air] reclaim {}: {}",
-                    text(&record["id"]),
-                    error.code
-                );
+                eprintln!("[multicc/air] reclaim {}: {}", sid, error.code);
+                if let Ok(mut cooldowns) = reclaim_failure_cooldowns().lock() {
+                    cooldowns.insert(sid.to_owned(), std::time::Instant::now());
+                }
                 failed += 1;
             }
         }

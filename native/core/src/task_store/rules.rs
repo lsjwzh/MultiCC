@@ -273,6 +273,84 @@ impl TaskStore {
         Ok(snapshot)
     }
 
+    /// Read-only access + role lookup for the `/api/air/tasks/:id/open` fast path.
+    /// Returns `Ok(None)` if the task needs a durable shell write (`pending`).
+    pub fn read_open_access_and_roles(
+        &self,
+        task_id: &str,
+        entry: &Value,
+        lifecycle: &Value,
+        access_records: &Value,
+        record: &Value,
+        directory: &Value,
+        has_shell_task: bool,
+    ) -> Result<Option<(Value, Value)>> {
+        let mut links = HashMap::new();
+        let mut index = HashMap::new();
+        let mut shells = HashMap::new();
+        let indexed = self.get("link-task", task_id)?;
+        if !indexed.is_null() {
+            let link_id = text(&indexed["linkId"]);
+            if !link_id.is_empty() {
+                let link = self.get("link", link_id)?;
+                if !link.is_null() {
+                    let shell_id = text(&link["shellId"]);
+                    if !shell_id.is_empty() {
+                        let shell = self.get("shell", shell_id)?;
+                        if !shell.is_null() {
+                            shells.insert(shell_id.to_owned(), shell);
+                        }
+                    }
+                    links.insert(link_id.to_owned(), link);
+                }
+            }
+            index.insert(task_id.to_owned(), indexed);
+        }
+        let owner_shell_id = text(&entry["ownerShellId"]);
+        if !owner_shell_id.is_empty() && !shells.contains_key(owner_shell_id) {
+            let shell = self.get("shell", owner_shell_id)?;
+            if !shell.is_null() {
+                shells.insert(owner_shell_id.to_owned(), shell);
+            }
+        }
+        let maps = AccessMaps {
+            epoch: String::new(),
+            links,
+            index,
+            shells,
+        };
+        let access = match (maps.link_for(task_id), maps.shells.get(owner_shell_id)) {
+            (Some(link), _) => {
+                let shell = if !link.is_null() {
+                    maps.shells.get(text(&link["shellId"]))
+                } else {
+                    None
+                };
+                if !link.is_null() && shell.is_some() {
+                    task_access(entry, shell.unwrap(), lifecycle)
+                } else if link.is_null() && owner_shell_id.is_empty() {
+                    task_access(entry, &Value::Null, lifecycle)
+                } else {
+                    return Ok(None);
+                }
+            }
+            (None, _) => return Ok(None),
+        };
+        if access["pending"] == true {
+            return Ok(None);
+        }
+        let _ = access_records;
+        let roles = if has_shell_task {
+            self.current_role(
+                task_id,
+                &json!({"taskId": task_id, "record": record, "directory": directory}),
+            )?
+        } else {
+            json!({"taskId": task_id, "version": 0, "bindings": []})
+        };
+        Ok(Some((access, roles)))
+    }
+
     pub(super) fn rule(&mut self, v: &Value) -> Result<Value> {
         let action = text(&v["action"]);
         let id = text(&v["taskId"]);

@@ -2,13 +2,52 @@
 use super::*;
 use fs2::FileExt;
 use std::{
+    collections::HashMap,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock, RwLock,
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+type BoardCacheMap = HashMap<PathBuf, (SnapshotStamp, Arc<Value>)>;
+
+fn board_cache() -> &'static RwLock<BoardCacheMap> {
+    static CACHE: OnceLock<RwLock<BoardCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn cache_invalidate(file: &Path) {
+    if let Ok(mut map) = board_cache().write() {
+        map.remove(file);
+    }
+}
+
+fn cache_store(file: &Path, stamp: SnapshotStamp, board: Arc<Value>) {
+    if let Ok(mut map) = board_cache().write() {
+        if map.len() >= 16 && !map.contains_key(file) {
+            map.clear();
+        }
+        map.insert(file.to_path_buf(), (stamp, board));
+    }
+}
+
+fn raw_snapshot_stamp(file: &Path) -> Option<SnapshotStamp> {
+    let mut stamps = [None; 2];
+    let recovery = sibling(file, ".planning-v2.json");
+    for (index, copy) in [file, recovery.as_path()].into_iter().enumerate() {
+        match fs::metadata(copy) {
+            Ok(metadata) => stamps[index] = Some(metadata_stamp(&metadata)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(SnapshotStamp(stamps))
+}
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 fn err(e: impl std::fmt::Display) -> String {
     format!("TASK_BOARD_STORAGE: {e}")
@@ -230,9 +269,29 @@ fn snapshot(primary: &ReadState, secondary: &ReadState) -> (Value, bool) {
     }
 }
 
-/// Read the newest coherent task-board copy without repairing or migrating it.
-pub fn read_board_snapshot(file: &Path) -> Result<Value, String> {
+/// Read the newest coherent task-board copy as a shared `Arc<Value>`, backed by
+/// a stamp-validated cache covering both the primary and `.planning-v2.json` files.
+pub fn read_board_snapshot_arc(file: &Path) -> Result<Arc<Value>, String> {
+    if let Some(stamp) = raw_snapshot_stamp(file) {
+        if let Ok(map) = board_cache().read() {
+            if let Some((cached_stamp, cached_board)) = map.get(file) {
+                if *cached_stamp == stamp {
+                    return Ok(Arc::clone(cached_board));
+                }
+            }
+        }
+    }
     let _lock = locked_shared(file)?;
+    let post_lock_stamp = raw_snapshot_stamp(file);
+    if let Some(ref stamp) = post_lock_stamp {
+        if let Ok(map) = board_cache().read() {
+            if let Some((cached_stamp, cached_board)) = map.get(file) {
+                if cached_stamp == stamp {
+                    return Ok(Arc::clone(cached_board));
+                }
+            }
+        }
+    }
     let primary = read(file);
     let secondary = read(&sibling(file, ".planning-v2.json"));
     if let ReadState::Parsed(value) = &primary {
@@ -249,7 +308,32 @@ pub fn read_board_snapshot(file: &Path) -> Result<Value, String> {
     {
         return Err("TASK_BOARD_STORAGE: no valid snapshot".into());
     }
-    Ok(value)
+    let arc = Arc::new(value);
+    if let Some(stamp) = post_lock_stamp {
+        cache_store(file, stamp, Arc::clone(&arc));
+    }
+    Ok(arc)
+}
+
+/// Read the newest coherent task-board copy without repairing or migrating it.
+pub fn read_board_snapshot(file: &Path) -> Result<Value, String> {
+    Ok((*read_board_snapshot_arc(file)?).clone())
+}
+
+/// Read a single task entry and its deleted flag from the cached board without
+/// cloning the full task board JSON.
+pub fn read_board_task(file: &Path, task_id: &str) -> Result<(Value, bool), String> {
+    let board = read_board_snapshot_arc(file)?;
+    let task = board
+        .get("tasks")
+        .and_then(|tasks| tasks.get(task_id))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let deleted = board
+        .get("deletedTaskIds")
+        .and_then(Value::as_array)
+        .is_some_and(|ids| ids.iter().any(|id| id == task_id));
+    Ok((task, deleted))
 }
 
 /// Called under the board lock when loading or replacing a legacy copy.
@@ -354,7 +438,7 @@ fn file_stamp(file: &Path) -> Option<FileStamp> {
     metadata_stamp(&fs::metadata(file).ok()?)
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SnapshotStamp([Option<FileStamp>; 2]);
 
 /// Both files participate in recovery. Observe their stamps under the same
@@ -480,6 +564,11 @@ pub fn save_board_stamped(
         return Err(error);
     }
     *known = stamp_of(file, &recovery, num(&board["revision"]));
+    if let Some(stamp) = raw_snapshot_stamp(file) {
+        cache_store(file, stamp, Arc::new(board.clone()));
+    } else {
+        cache_invalidate(file);
+    }
     let mut out = json!({"ok":true,"revision":num(&board["revision"])});
     if let Some((disk, backup)) = conflict {
         out["conflict"] = json!({"diskRevision":disk,"backup":backup});

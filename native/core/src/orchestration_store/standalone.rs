@@ -91,33 +91,101 @@ fn dispatch_status(db: &Connection, input: &Value) -> Result<Value> {
     if let Some(id) = input["operationId"].as_str() {
         let op = row(db, "operations", id)?;
         return Ok(if is(&field(&op, "kind"), "dispatch") {
-            projected(db, &op)?
+            projected(db, &op, &mut std::collections::HashMap::new())?
         } else {
             Value::Null
         });
     }
     let session = text(input, "sessionId")?;
     let relation = input["relation"].as_str().unwrap_or("owner");
-    let ids = query_ids(
-        db,
-        "SELECT id FROM orchestration_operations WHERE kind='dispatch'
-         AND ((?2!='target' AND owner_session_id=?1) OR (?2!='owner' AND
-              json_extract(data_json,'$.spec.chatId')=?1))
-         AND (?3 IS NULL OR json_extract(data_json,'$.spec.targetId')=?3)
-         AND (NOT ?4 OR status NOT IN ('completed','failed','cancelled','interrupted'))
-         ORDER BY updated_at DESC,id LIMIT ?5",
-        params![
-            session,
-            relation,
-            input["targetId"].as_str(),
-            input["activeOnly"] == true,
-            input["limit"].as_u64().unwrap_or(50).clamp(1, 200)
-        ],
-    )?;
-    let items = ids
-        .into_iter()
-        .map(|id| projected(db, &row(db, "operations", &id)?))
-        .collect::<Result<Vec<_>>>()?;
+    let target_filter = input["targetId"].as_str();
+    let active_only = input["activeOnly"] == true;
+    let limit = input["limit"].as_u64().unwrap_or(50).clamp(1, 200);
+    let rows: Vec<(String, String)> = match relation {
+        "owner" => {
+            let mut stmt = db
+                .prepare_cached(
+                    "SELECT id, data_json FROM orchestration_operations
+                     WHERE kind='dispatch' AND owner_session_id=?1
+                       AND (?2 IS NULL OR json_extract(data_json,'$.spec.targetId')=?2)
+                       AND (NOT ?3 OR status NOT IN ('completed','failed','cancelled','interrupted'))
+                     ORDER BY updated_at DESC, id LIMIT ?4",
+                )
+                .map_err(err)?;
+            let out = stmt
+                .query_map(params![session, target_filter, active_only, limit], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(err)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(err)?;
+            out
+        }
+        "target" => {
+            let mut stmt = db
+                .prepare_cached(
+                    "SELECT id, data_json FROM orchestration_operations
+                     WHERE kind='dispatch' AND json_valid(data_json)
+                       AND json_extract(data_json,'$.spec.chatId')=?1
+                       AND (?2 IS NULL OR json_extract(data_json,'$.spec.targetId')=?2)
+                       AND (NOT ?3 OR status NOT IN ('completed','failed','cancelled','interrupted'))
+                     ORDER BY updated_at DESC, id LIMIT ?4",
+                )
+                .map_err(err)?;
+            let out = stmt
+                .query_map(params![session, target_filter, active_only, limit], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(err)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(err)?;
+            out
+        }
+        _ => {
+            // Push LIMIT into each indexed branch, UNION only tiny (id, updated_at),
+            // then PK-join data_json for the final rows (avoids sorting large JSON blobs).
+            let mut stmt = db
+                .prepare_cached(
+                    "SELECT o.id, o.data_json FROM (
+                         SELECT id, updated_at FROM (
+                             SELECT id, updated_at FROM (
+                                 SELECT id, updated_at FROM orchestration_operations
+                                 WHERE kind='dispatch' AND owner_session_id=?1
+                                   AND (?2 IS NULL OR json_extract(data_json,'$.spec.targetId')=?2)
+                                   AND (NOT ?3 OR status NOT IN ('completed','failed','cancelled','interrupted'))
+                                 ORDER BY updated_at DESC, id LIMIT ?4
+                             )
+                             UNION
+                             SELECT id, updated_at FROM (
+                                 SELECT id, updated_at FROM orchestration_operations
+                                 WHERE kind='dispatch' AND json_valid(data_json)
+                                   AND json_extract(data_json,'$.spec.chatId')=?1
+                                   AND (?2 IS NULL OR json_extract(data_json,'$.spec.targetId')=?2)
+                                   AND (NOT ?3 OR status NOT IN ('completed','failed','cancelled','interrupted'))
+                                 ORDER BY updated_at DESC, id LIMIT ?4
+                             )
+                         )
+                         ORDER BY updated_at DESC, id LIMIT ?4
+                     ) matched JOIN orchestration_operations o ON o.id = matched.id
+                     ORDER BY matched.updated_at DESC, matched.id",
+                )
+                .map_err(err)?;
+            let out = stmt
+                .query_map(params![session, target_filter, active_only, limit], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(err)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(err)?;
+            out
+        }
+    };
+    let mut queue_cache = std::collections::HashMap::new();
+    let mut items = Vec::with_capacity(rows.len());
+    for (_, raw) in rows {
+        let op = record::parse(&raw)?;
+        items.push(projected(db, &op, &mut queue_cache)?);
+    }
     Ok(json!(items))
 }
 
@@ -131,24 +199,42 @@ fn dispatch_by_key(db: &Connection, input: &Value) -> Result<Value> {
         params![owner, key],
     )?;
     match ids.first() {
-        Some(id) => projected(db, &row(db, "operations", id)?),
+        Some(id) => projected(
+            db,
+            &row(db, "operations", id)?,
+            &mut std::collections::HashMap::new(),
+        ),
         None => Ok(Value::Null),
     }
 }
 
-fn projected(db: &Connection, op: &V) -> Result<Value> {
+fn projected(
+    db: &Connection,
+    op: &V,
+    queue_cache: &mut std::collections::HashMap<String, (V, Vec<V>)>,
+) -> Result<Value> {
     let mut value = public(op);
+    // Terminal dispatches never sit in a live queue; skip sessionSchedules/outbox reads.
+    if terminal(op) {
+        value["queueState"] = json!("terminal");
+        return Ok(value);
+    }
     let target = value["spec"]["chatId"].as_str().unwrap_or_default();
-    let schedule = row(db, "sessionSchedules", target)?;
+    let (schedule, queue) = if let Some(cached) = queue_cache.get(target) {
+        cached
+    } else {
+        let schedule = row(db, "sessionSchedules", target)?;
+        let queue = super::schedule_admit_live::queue_rows(db, target, &schedule)?;
+        queue_cache
+            .entry(target.to_owned())
+            .or_insert((schedule, queue))
+    };
     let request = value["requestOutboxId"].as_str().unwrap_or_default();
-    let queue = super::schedule_admit_live::queue_rows(db, target, &schedule)?;
     let position = queue
         .iter()
         .position(|item| is(&field(item, "id"), request));
-    let active = is(&field(&field(&schedule, "active"), "deliveryId"), request);
-    value["queueState"] = json!(if terminal(op) {
-        "terminal"
-    } else if active {
+    let active = is(&field(&field(schedule, "active"), "deliveryId"), request);
+    value["queueState"] = json!(if active {
         "started"
     } else if position.is_some() {
         "queued"

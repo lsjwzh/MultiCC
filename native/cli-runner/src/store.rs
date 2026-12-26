@@ -46,6 +46,63 @@ fn transcript_stem(session: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn token_usage_for(root: &Path, session: &str) -> V {
+    #[cfg(unix)]
+    type UsageStamp = (u64, u128, u64);
+    #[cfg(not(unix))]
+    type UsageStamp = ();
+    struct CachedUsage {
+        path: PathBuf,
+        stamp: Option<UsageStamp>,
+        data: V,
+    }
+    static CACHE: OnceLock<Mutex<Option<CachedUsage>>> = OnceLock::new();
+    let path = root.join("token_usage.json");
+    let stamp: Option<UsageStamp> = std::fs::metadata(&path).ok().and_then(|meta| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mtime = meta
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_nanos();
+            Some((meta.len(), mtime, meta.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            None
+        }
+    });
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Some(s) = stamp {
+        if let Ok(guard) = lock.lock() {
+            if let Some(cached) = guard.as_ref() {
+                if cached.path == path && cached.stamp == Some(s) {
+                    return cached.data.get(session).cloned().unwrap_or(V::Null);
+                }
+            }
+        }
+    }
+    let data = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| js::json_parse(&text).ok())
+        .unwrap_or(V::Null);
+    let value = data.get(session).cloned().unwrap_or(V::Null);
+    if let Some(s) = stamp {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some(CachedUsage {
+                path,
+                stamp: Some(s),
+                data,
+            });
+        }
+    }
+    value
+}
+
 fn gateway_transcript_cache() -> &'static Mutex<TranscriptCache> {
     static CACHE: OnceLock<Mutex<TranscriptCache>> = OnceLock::new();
     // Live chats own their messages separately. Keep only a small working
@@ -293,11 +350,7 @@ where
         session,
     ))
     .map_err(|error| format!("cannot read chat visibility: {error}"))?;
-    let token_usage = std::fs::read_to_string(root.join("token_usage.json"))
-        .ok()
-        .and_then(|text| js::json_parse(&text).ok())
-        .and_then(|value| value.get(session).cloned())
-        .unwrap_or(V::Null);
+    let token_usage = token_usage_for(root, session);
     if native_id(&record).is_none() && is_claude(&record) {
         let mut id = Some(random_id::random_uuid_v4().map_err(|error| error.to_string())?);
         record = update_record(owner, session, &mut |record: &mut V| {

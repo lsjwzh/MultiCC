@@ -53,9 +53,7 @@ fn initial(record: &V) -> V {
     category
 }
 
-pub(super) fn read(root: &Path, id: &str, record: &V) -> Result<Snapshot, String> {
-    let file = root.join("orchestration.sqlite");
-    let saved = orchestration_store::chat_question_snapshot(&file, id)?;
+pub(super) fn from_saved(record: &V, saved: Option<Value>) -> Result<Snapshot, String> {
     let Some(saved) = saved else {
         return Ok(Snapshot {
             active: V::Null,
@@ -82,6 +80,12 @@ pub(super) fn read(root: &Path, id: &str, record: &V) -> Result<Snapshot, String
         pending: parse("pendingQuestionJson")?,
         category: parse("categoryJson")?,
     })
+}
+
+pub(super) fn read(root: &Path, id: &str, record: &V) -> Result<Snapshot, String> {
+    let file = root.join("orchestration.sqlite");
+    let saved = orchestration_store::chat_question_snapshot(&file, id)?;
+    from_saved(record, saved)
 }
 
 pub(super) struct Transition {

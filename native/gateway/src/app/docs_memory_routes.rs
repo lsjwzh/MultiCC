@@ -255,6 +255,12 @@ pub(crate) fn load_docs_registry(root: &std::path::Path) -> Result<Vec<Value>, S
     registry::load(root)
 }
 
+pub(crate) fn load_docs_registry_arc(
+    root: &std::path::Path,
+) -> Result<std::sync::Arc<Vec<Value>>, String> {
+    registry::load_arc(root)
+}
+
 type Reply = Result<(u16, Value), ReplyError>;
 
 #[derive(Debug)]

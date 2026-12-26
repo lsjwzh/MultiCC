@@ -153,9 +153,9 @@ impl Cache {
             return json!({"mergeReady":false,"dirty":false,"ahead":0,"behind":0,"reason":"no-worktree"});
         }
         let mut entries = self.entries.lock().unwrap();
-        entries.retain(|_, v| v.pending || v.requested.elapsed() < Duration::from_secs(300));
+        entries.retain(|_, v| v.pending || v.requested.elapsed() < Duration::from_secs(900));
         if let Some(e) = entries.get(&id) {
-            if e.pending || e.requested.elapsed() < Duration::from_secs(30) {
+            if e.pending || e.requested.elapsed() < Duration::from_secs(180) {
                 return e.state.clone();
             }
         }
@@ -207,6 +207,53 @@ impl Cache {
         state
     }
 }
+/// Read the current symbolic branch from `<repo>/.git/HEAD` without spawning git.
+/// Returns `None` when `.git` is missing, unreadable, detached, or a gitdir file
+/// pointing to a non-standard layout (caller can fall back to `git symbolic-ref`).
+fn read_head_branch(repo: &Path) -> Option<String> {
+    let dot_git = repo.join(".git");
+    let head_path = if dot_git.is_dir() {
+        dot_git.join("HEAD")
+    } else if dot_git.is_file() {
+        let raw = std::fs::read_to_string(&dot_git).ok()?;
+        let gitdir = raw.trim().strip_prefix("gitdir:")?.trim();
+        let resolved = Path::new(gitdir);
+        let dir = if resolved.is_absolute() {
+            resolved.to_owned()
+        } else {
+            repo.join(resolved)
+        };
+        dir.join("HEAD")
+    } else {
+        return None;
+    };
+    let head = std::fs::read_to_string(head_path).ok()?;
+    let branch = head.trim().strip_prefix("ref: refs/heads/")?.trim();
+    (!branch.is_empty()).then(|| branch.to_owned())
+}
+
+/// Resolve the gitdir for a worktree or main repo directly from `<tree>/.git`.
+fn resolve_gitdir(tree: &Path) -> Option<std::path::PathBuf> {
+    let dot_git = tree.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if dot_git.is_file() {
+        let raw = std::fs::read_to_string(&dot_git).ok()?;
+        let gitdir = raw.trim().strip_prefix("gitdir:")?.trim();
+        if gitdir.is_empty() {
+            return None;
+        }
+        let resolved = Path::new(gitdir);
+        return Some(if resolved.is_absolute() {
+            resolved.to_owned()
+        } else {
+            tree.join(resolved)
+        });
+    }
+    None
+}
+
 pub(super) async fn probe(d: &Value, s: &Value) -> Value {
     let mut state =
         json!({"mergeReady":false,"dirty":false,"ahead":0,"behind":0,"reason":"no-worktree"});
@@ -221,9 +268,12 @@ pub(super) async fn probe(d: &Value, s: &Value) -> Value {
         return state;
     }
     let tree = Path::new(tree);
-    let current = git(repo, &["symbolic-ref", "--short", "HEAD"])
-        .await
-        .unwrap_or_else(|| "main".into());
+    let current = match read_head_branch(repo) {
+        Some(branch) => branch,
+        None => git(repo, &["symbolic-ref", "--short", "HEAD"])
+            .await
+            .unwrap_or_else(|| "main".into()),
+    };
     let base = d["baseBranch"]
         .as_str()
         .filter(|b| !b.is_empty())
@@ -254,23 +304,31 @@ pub(super) async fn probe(d: &Value, s: &Value) -> Value {
         state["worktreeMissing"] = true.into();
         return state;
     }
-    for rebase in ["rebase-merge", "rebase-apply"] {
-        if let Some(path) = git(tree, &["rev-parse", "--git-path", rebase]).await {
-            if tree.join(path).exists() {
-                let files = git(tree, &["diff", "--name-only", "--diff-filter=U"])
-                    .await
-                    .unwrap_or_default();
-                return json!({"mergeReady":false,"dirty":true,"ahead":0,"behind":0,"baseBranch":base,"branch":branch,"baseCheckedOut":true,"conflict":true,"conflictFiles":files.lines().collect::<Vec<_>>()});
+    let mut in_rebase = false;
+    if let Some(gitdir) = resolve_gitdir(tree) {
+        in_rebase = gitdir.join("rebase-merge").exists() || gitdir.join("rebase-apply").exists();
+    } else {
+        for rebase in ["rebase-merge", "rebase-apply"] {
+            if let Some(path) = git(tree, &["rev-parse", "--git-path", rebase]).await {
+                if tree.join(path).exists() {
+                    in_rebase = true;
+                    break;
+                }
             }
         }
     }
-    let dirty = git(tree, &["status", "--porcelain"])
-        .await
-        .is_some_and(|s| !s.is_empty());
+    if in_rebase {
+        let files = git(tree, &["diff", "--name-only", "--diff-filter=U"])
+            .await
+            .unwrap_or_default();
+        return json!({"mergeReady":false,"dirty":true,"ahead":0,"behind":0,"baseBranch":base,"branch":branch,"baseCheckedOut":true,"conflict":true,"conflictFiles":files.lines().collect::<Vec<_>>()});
+    }
     let range = format!("refs/heads/{base}...refs/heads/{branch}");
-    let counts = git(repo, &["rev-list", "--left-right", "--count", &range, "--"])
-        .await
-        .unwrap_or_default();
+    let rev_args = ["rev-list", "--left-right", "--count", &range, "--"];
+    let (status_out, counts_out) =
+        tokio::join!(git(tree, &["status", "--porcelain"]), git(repo, &rev_args),);
+    let dirty = status_out.is_some_and(|s| !s.is_empty());
+    let counts = counts_out.unwrap_or_default();
     let mut parts = counts
         .split_whitespace()
         .filter_map(|n| n.parse::<u64>().ok());
