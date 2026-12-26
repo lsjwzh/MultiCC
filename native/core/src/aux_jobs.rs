@@ -37,8 +37,14 @@ impl Queue {
         }
         opts.open(&path).map_err(invalid)?;
         let db = Connection::open(path).map_err(invalid)?;
+        db.busy_timeout(std::time::Duration::from_millis(5000))
+            .map_err(invalid)?;
+        db.set_prepared_statement_cache_capacity(64);
         db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS jobs(
+            "PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
+            CREATE TABLE IF NOT EXISTS jobs(
             seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, payload TEXT NOT NULL,
             lane TEXT NOT NULL, serial_key TEXT NOT NULL, interactive INTEGER NOT NULL,
             state TEXT NOT NULL, ts INTEGER NOT NULL, started INTEGER, ended INTEGER,

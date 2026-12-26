@@ -24,7 +24,7 @@ use multicc_core::{
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tokio_tungstenite::{
-    tungstenite::{protocol::Role, Message},
+    tungstenite::{protocol::Role, Message, Utf8Bytes},
     WebSocketStream,
 };
 
@@ -33,8 +33,9 @@ use crate::{ws_chat, ws_chat_native::ConnectionRequest, ws_machines::close_frame
 
 #[derive(Clone)]
 struct Event {
-    dir: String,
-    row: Arc<Value>,
+    dir: Arc<str>,
+    directory_wire: Utf8Bytes,
+    fleet_wire: Utf8Bytes,
 }
 
 pub(crate) struct WorkspaceStream {
@@ -127,11 +128,21 @@ pub(crate) fn append(
         let _ = file.set_len(meta.len());
         return Err(error);
     }
-    replay.push(dir, row.clone());
-    let _ = owner.events.send(Event {
-        dir: dir.into(),
-        row: Arc::new(row),
-    });
+    if owner.events.receiver_count() > 0 {
+        let directory_wire = Utf8Bytes::from(
+            json!({"type":"event","event":&row,"apiVersion":WS_API_VERSION}).to_string(),
+        );
+        let fleet_wire = Utf8Bytes::from(
+            json!({"type":"event","event":&row,"dirId":dir,"apiVersion":WS_API_VERSION})
+                .to_string(),
+        );
+        let _ = owner.events.send(Event {
+            dir: Arc::from(dir),
+            directory_wire,
+            fleet_wire,
+        });
+    }
+    replay.push(dir, row);
     Ok(())
 }
 
@@ -360,16 +371,14 @@ async fn serve<S>(
             },
             row = events.recv() => match row {
                 Ok(event) => {
-                    let value = match &scope {
-                        Scope::Directory(dir) if dir == &event.dir => {
-                            json!({"type":"event","event":event.row.as_ref(),"apiVersion":WS_API_VERSION})
+                    let wire = match &scope {
+                        Scope::Directory(dir) if dir.as_str() == event.dir.as_ref() => {
+                            event.directory_wire
                         }
-                        Scope::Fleet => {
-                            json!({"type":"event","event":event.row.as_ref(),"dirId":event.dir,"apiVersion":WS_API_VERSION})
-                        }
+                        Scope::Fleet => event.fleet_wire,
                         _ => continue,
                     };
-                    outgoing = Some(Message::Text(value.to_string().into()));
+                    outgoing = Some(Message::Text(wire));
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     let _ = tokio::time::timeout(timeout, ws.send(close_frame(1013, "slow client; reconnect to resync"))).await;

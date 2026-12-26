@@ -182,17 +182,43 @@ pub fn corpus(scopes: &Value, messages: &Value, limits: &Limits) -> String {
         joined.replace(&limits.builtin, " ")
     }
 }
+#[inline]
+fn is_skill_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')
+}
+
 pub fn detect(corpus: &str, installed: &Value) -> Value {
+    let mut tokens = HashSet::new();
+    let bytes = corpus.as_bytes();
+    let mut start = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if is_skill_token_byte(b) {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take() {
+            tokens.insert(&corpus[s..idx]);
+        }
+    }
+    if let Some(s) = start {
+        tokens.insert(&corpus[s..]);
+    }
+
     let mut found = BTreeSet::new();
     for skill in items(installed) {
         let Some(name) = skill_name(&skill["name"]) else {
             continue;
         };
-        let pattern = format!(
-            r"(^|[^A-Za-z0-9_.-]){}($|[^A-Za-z0-9_.-])",
-            regex::escape(&name)
-        );
-        if Regex::new(&pattern).is_ok_and(|r| r.is_match(corpus)) {
+        let matched = if !name.is_empty() && name.bytes().all(is_skill_token_byte) {
+            tokens.contains(name.as_str())
+        } else {
+            let pattern = format!(
+                r"(^|[^A-Za-z0-9_.-]){}($|[^A-Za-z0-9_.-])",
+                regex::escape(&name)
+            );
+            Regex::new(&pattern).is_ok_and(|r| r.is_match(corpus))
+        };
+        if matched {
             found.insert(name);
         }
     }
@@ -482,16 +508,23 @@ pub fn restore_memory(scopes: &Value, targets: &Value, provenance: &Value) -> Va
     Value::Object(report)
 }
 pub fn remote(v: &Value) -> Option<String> {
+    static WIN_DRIVE_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static URL_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static SCP_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+
     let raw = text(v).trim().to_owned();
     if raw.is_empty()
         || raw.starts_with(['/', '.'])
-        || Regex::new(r"(?i)^[a-z]:[\\/]").unwrap().is_match(&raw)
+        || WIN_DRIVE_RE
+            .get_or_init(|| Regex::new(r"(?i)^[a-z]:[\\/]").unwrap())
+            .is_match(&raw)
     {
         return None;
     }
-    let url =
-        Regex::new(r"(?i)^[a-z][a-z0-9+.-]*://(?:[^/@]*@)?([^/:?#]+)(?::\d+)?/(.*)$").unwrap();
-    let scp = Regex::new(r"^(?:[^/@\s]*@)?([^:/\s]+):(.*)$").unwrap();
+    let url = URL_RE.get_or_init(|| {
+        Regex::new(r"(?i)^[a-z][a-z0-9+.-]*://(?:[^/@]*@)?([^/:?#]+)(?::\d+)?/(.*)$").unwrap()
+    });
+    let scp = SCP_RE.get_or_init(|| Regex::new(r"^(?:[^/@\s]*@)?([^:/\s]+):(.*)$").unwrap());
     let m = url.captures(&raw).or_else(|| scp.captures(&raw))?;
     let rest = m[2].trim_start_matches('/');
     let rest = if rest.to_ascii_lowercase().ends_with(".git") {
@@ -512,15 +545,23 @@ pub fn same_repository(a: &Value, b: &Value) -> Value {
     }
 }
 pub fn extract_assets(messages: &Value, tmp: &Path) -> Vec<String> {
+    static MD_IMG_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static HTML_IMG_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static LOCAL_PATH_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+
     let prefix = tmp.join("multicc_").to_string_lossy().into_owned();
     let upload = Regex::new(&format!(r"{}[A-Za-z0-9_.-]+", regex::escape(&prefix))).unwrap();
-    let md =
-        Regex::new(r#"!\[[^\]]*\]\(\s*(file://[^)\s]+|/[^)\s]+)\s*(?:"[^"]*")?\s*\)"#).unwrap();
-    let html = Regex::new(r#"(?i)<img[^>]+src=["']([^"']+)["']"#).unwrap();
-    let local = Regex::new(
-        r"^(?:file://|/(?:tmp|Users|home|var|private|opt|Volumes|mnt|root|data)/|[A-Za-z]:[\\/])",
-    )
-    .unwrap();
+    let md = MD_IMG_RE.get_or_init(|| {
+        Regex::new(r#"!\[[^\]]*\]\(\s*(file://[^)\s]+|/[^)\s]+)\s*(?:"[^"]*")?\s*\)"#).unwrap()
+    });
+    let html =
+        HTML_IMG_RE.get_or_init(|| Regex::new(r#"(?i)<img[^>]+src=["']([^"']+)["']"#).unwrap());
+    let local = LOCAL_PATH_RE.get_or_init(|| {
+        Regex::new(
+            r"^(?:file://|/(?:tmp|Users|home|var|private|opt|Volumes|mnt|root|data)/|[A-Za-z]:[\\/])",
+        )
+        .unwrap()
+    });
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut add = |value: &str| {

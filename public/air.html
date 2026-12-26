@@ -20,6 +20,14 @@
   <link rel="stylesheet" href="voice-composer.css">
   <link rel="stylesheet" href="git-manager.css">
   <link rel="stylesheet" href="air-git-push.css">
+  <link rel="stylesheet" href="/run-config.css" />
+  <link rel="stylesheet" href="air-navigation.css" />
+  <link rel="stylesheet" href="air-mobile.css" />
+  <link rel="stylesheet" href="air-directory-workbench.css" />
+  <link rel="stylesheet" href="air-console-workbench.css" />
+  <link rel="stylesheet" href="air-provider.css" />
+  <link rel="stylesheet" href="shared/attachment-preview.css" />
+  <link rel="stylesheet" href="air-machines.css" />
   <script src="/machine-scope.js"></script><script src="auth-client.js"></script>
   <!-- Send-key preference (localStorage, per device). Must precede every module
        that asks it on keydown: chat-composer/voice-composer in the chat frame,
@@ -36,13 +44,6 @@
   <script src="shared/format.js"></script>
   <!-- 通知与播报的偏好本体：Air 外壳与聊天帧（chat.html 也引了它）共读共写。 -->
   <script src="shared/notify-prefs.js"></script>
-  <link rel="stylesheet" href="/run-config.css" />
-  <link rel="stylesheet" href="air-navigation.css" />
-  <link rel="stylesheet" href="air-mobile.css" />
-  <link rel="stylesheet" href="air-directory-workbench.css" />
-  <link rel="stylesheet" href="air-console-workbench.css" />
-  <link rel="stylesheet" href="air-provider.css" />
-  <link rel="stylesheet" href="shared/attachment-preview.css" />
 </head>
 <body>
   <!-- 多电脑极窄轨道（方案 A）：仅在已配对远程电脑或处于远程电脑作用域时显现，
@@ -829,7 +830,7 @@
   <!-- 目录首页的目录排序：与 App 共享的服务端 ui-layout（dirOrder）。控制台在
        air-admin.js 里渲染，必须排在它前面。 -->
   <script src="ui-layout-store.js"></script>
-  <link rel="stylesheet" href="air-machines.css"><script src="air-machines.js"></script><script src="air-quick-machine.js"></script><script src="air-admin.js"></script>
+  <script src="air-machines.js"></script><script src="air-quick-machine.js"></script><script src="air-admin.js"></script>
   <script src="qrcode.min.js"></script>
   <!-- 通知标题的唯一来源（pwa.js 的本地通知兜底也读它）。 -->
   <script src="shared/notification-copy.js"></script>

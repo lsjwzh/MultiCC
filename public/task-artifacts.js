@@ -144,9 +144,14 @@
     ensureUi(); query = ''; search.value = ''; title.textContent = ''; toggle.textContent = t('Title'); status.textContent = t('Loading');
     setOpen(false, false); renderList(); void refreshList();
   }
+  function isChatActive() {
+    if (document.hidden) return false;
+    if (typeof root.__multiccIsChatActive === 'function') return root.__multiccIsChatActive() !== false;
+    return true;
+  }
   async function poll(epoch = pollEpoch) {
     if (stopped || epoch !== pollEpoch) return;
-    if (!document.hidden) await refreshList();
+    if (isChatActive()) await refreshList();
     if (!stopped && epoch === pollEpoch) {
       // 固定周期会把所有客户端的同档轮询钉到同一时刻；±15% 抖动错峰。
       const base = opened ? 5000 : 45000;
@@ -155,7 +160,8 @@
   }
   root.addEventListener('pagehide', () => { stopped = true; generation++; pollEpoch++; clearTimeout(timer); request?.abort(); request = null; });
   root.addEventListener('pageshow', event => { if (event.persisted) { stopped = false; void poll(); } });
-  root.addEventListener('visibilitychange', () => { if (!document.hidden) void refreshList(); });
+  root.addEventListener('visibilitychange', () => { if (isChatActive()) void refreshList(); });
+  root.addEventListener('multicc-chat-active', () => { if (isChatActive()) void refreshList(); });
   root.MultiCCTaskArtifacts = Object.freeze({ setScope, refresh: refreshList });
   void poll();
 })(window);

@@ -513,12 +513,21 @@
     fab.addEventListener('click', onFabClick);
     if (refreshButton) refreshButton.addEventListener('click', refresh);
     if (collapseButton) collapseButton.addEventListener('click', collapse);
+    function isChatActive() {
+      if (doc && doc.hidden) return false;
+      if (typeof win.__multiccIsChatActive === 'function') return win.__multiccIsChatActive() !== false;
+      return true;
+    }
+    function onChatActive() {
+      if (isChatActive()) refresh();
+    }
     doc.addEventListener('visibilitychange', onVisibility);
     doc.addEventListener('keydown', onKey);
     win.addEventListener('focus', refresh);
     win.addEventListener('blur', onBlur);
     win.addEventListener('resize', onResize);
-    timer = win.setInterval(function () { if (!doc.hidden) refresh(); }, intervalMs);
+    if (typeof win.addEventListener === 'function') win.addEventListener('multicc-chat-active', onChatActive);
+    timer = win.setInterval(function () { if (isChatActive()) refresh(); }, intervalMs);
     loadNames();
     refresh();
 
@@ -544,6 +553,7 @@
         win.removeEventListener('focus', refresh);
         win.removeEventListener('blur', onBlur);
         win.removeEventListener('resize', onResize);
+        if (typeof win.removeEventListener === 'function') win.removeEventListener('multicc-chat-active', onChatActive);
       },
     };
   }

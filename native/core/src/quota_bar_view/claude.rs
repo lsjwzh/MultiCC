@@ -1,7 +1,11 @@
 use super::*;
 fn names_window(label: &V) -> bool {
-    regex::Regex::new(r"(?i)session|hour|week|month|[0-9]+[\t\n\v\f\r \u{00a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}]*(h|day)")
-        .unwrap()
+    static WINDOW_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    WINDOW_RE
+        .get_or_init(|| {
+            regex::Regex::new(r"(?i)session|hour|week|month|[0-9]+[\t\n\v\f\r \u{00a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}]*(h|day)")
+                .unwrap()
+        })
         .is_match(&empty(label))
 }
 pub(super) fn row_name(window: &V, label: &V) -> V {
@@ -9,8 +13,9 @@ pub(super) fn row_name(window: &V, label: &V) -> V {
     if l.is_empty() || names_window(&V::String(l.clone())) {
         return window.clone();
     }
-    if regex::Regex::new(r"(?i)^all(?-u:\b)")
-        .unwrap()
+    static ALL_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    if ALL_RE
+        .get_or_init(|| regex::Regex::new(r"(?i)^all(?-u:\b)").unwrap())
         .is_match(&l.to_string_lossy())
     {
         return concat(&[window.clone(), V::from("-ALL")]);

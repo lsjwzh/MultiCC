@@ -5,13 +5,23 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 pub fn re(pattern: &str) -> Regex {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Regex>>> =
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<String, Regex>>> =
         std::sync::OnceLock::new();
-    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
-    cache
-        .entry(pattern.into())
-        .or_insert_with(|| Regex::new(pattern).unwrap())
-        .clone()
+    let lock = CACHE.get_or_init(Default::default);
+    if let Some(found) = lock
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(pattern)
+        .cloned()
+    {
+        return found;
+    }
+    let compiled = Regex::new(pattern).unwrap();
+    let mut cache = lock.write().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 256 && !cache.contains_key(pattern) {
+        cache.clear();
+    }
+    cache.entry(pattern.into()).or_insert(compiled).clone()
 }
 pub fn name(v: &Value) -> String {
     text(v)

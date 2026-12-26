@@ -84,9 +84,11 @@ pub fn path_stamp(path: &Path) -> Option<(u64, i64)> {
 fn configure(db: &Connection) -> Result<(), String> {
     db.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(|error| error.to_string())?;
+    db.set_prepared_statement_cache_capacity(64);
     db.execute_batch(
         "PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
+         PRAGMA temp_store=MEMORY;
          PRAGMA foreign_keys=ON;
          CREATE TABLE IF NOT EXISTS entries(
             session_id TEXT NOT NULL,
@@ -162,7 +164,41 @@ fn open_existing(root: &Path) -> Option<Connection> {
         Connection::open_with_flags(index_path(root), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok()?;
     db.busy_timeout(std::time::Duration::from_secs(5)).ok()?;
+    db.set_prepared_statement_cache_capacity(32);
     Some(db)
+}
+
+type WriterPoolMap = std::collections::HashMap<std::path::PathBuf, ((u64, u64), Connection)>;
+
+static WRITER_POOL: std::sync::LazyLock<std::sync::Mutex<WriterPoolMap>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn with_writer<R>(
+    root: &Path,
+    f: impl FnOnce(&Connection) -> Result<R, String>,
+) -> Result<R, String> {
+    let mut pool = WRITER_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let idx = index_path(root);
+    let current_id = crate::chat_history_cache::file_stamp(&idx)
+        .ok()
+        .map(|s| s.file_id());
+    let needs_open = match (pool.get(root), current_id) {
+        (Some((saved_id, _)), Some(cur)) => *saved_id != cur,
+        _ => true,
+    };
+    if needs_open {
+        let conn = open(root)?;
+        let id = crate::chat_history_cache::file_stamp(&idx)
+            .ok()
+            .map(|s| s.file_id())
+            .unwrap_or((0, 0));
+        if pool.len() >= 32 && !pool.contains_key(root) {
+            pool.clear();
+        }
+        pool.insert(root.to_path_buf(), (id, conn));
+    }
+    let (_, conn) = pool.get(root).expect("writer connection just opened");
+    f(conn)
 }
 
 fn insert_rows(
@@ -244,15 +280,16 @@ pub fn replace_session(
     mtime: i64,
     rows: &[RowMeta],
 ) -> Result<(), String> {
-    let db = open(root)?;
-    let res = write_session(
-        &db,
-        &crate::chat_history_file::transcript_path(root, session),
-        session,
-        file_bytes,
-        mtime,
-        rows,
-    );
+    let res = with_writer(root, |db| {
+        write_session(
+            db,
+            &crate::chat_history_file::transcript_path(root, session),
+            session,
+            file_bytes,
+            mtime,
+            rows,
+        )
+    });
     if res.is_ok() {
         note_mutation();
     }
@@ -273,41 +310,43 @@ pub fn append_session(
     rows: &[RowMeta],
     file: &Path,
 ) -> Result<(), String> {
-    let db = open(root)?;
-    let tx = db
-        .unchecked_transaction()
-        .map_err(|error| error.to_string())?;
-    if fresh_count(&tx, session, base).is_none() {
-        drop(tx);
-        return rebuild_with(&db, session, file);
-    }
-    tx.execute(
-        "DELETE FROM entries WHERE session_id=?1 AND off>=?2",
-        params![session, keep_from as i64],
-    )
-    .map_err(|error| error.to_string())?;
-    let next: i64 = tx
-        .query_row(
-            "SELECT COALESCE(MAX(seq)+1,0) FROM entries WHERE session_id=?1",
-            [session],
-            |row| row.get(0),
+    with_writer(root, |db| {
+        let tx = db
+            .unchecked_transaction()
+            .map_err(|error| error.to_string())?;
+        if fresh_count(&tx, session, base).is_none() {
+            drop(tx);
+            return rebuild_with(db, session, file);
+        }
+        tx.execute(
+            "DELETE FROM entries WHERE session_id=?1 AND off>=?2",
+            params![session, keep_from as i64],
         )
         .map_err(|error| error.to_string())?;
-    insert_rows(&tx, session, next.max(0) as u64, rows).map_err(|error| error.to_string())?;
-    tx.execute(
-        "INSERT OR REPLACE INTO sessions(session_id,file_bytes,file_mtime,rows) VALUES(?,?,?,?)",
-        params![
-            session,
-            file_bytes as i64,
-            mtime,
-            (next.max(0) as u64 + rows.len() as u64) as i64
-        ],
-    )
-    .map_err(|error| error.to_string())?;
-    record_revision(&tx, file, session, (file_bytes, mtime)).map_err(|error| error.to_string())?;
-    tx.commit().map_err(|error| error.to_string())?;
-    note_mutation();
-    Ok(())
+        let next: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(seq)+1,0) FROM entries WHERE session_id=?1",
+                [session],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        insert_rows(&tx, session, next.max(0) as u64, rows).map_err(|error| error.to_string())?;
+        tx.execute(
+            "INSERT OR REPLACE INTO sessions(session_id,file_bytes,file_mtime,rows) VALUES(?,?,?,?)",
+            params![
+                session,
+                file_bytes as i64,
+                mtime,
+                (next.max(0) as u64 + rows.len() as u64) as i64
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+        record_revision(&tx, file, session, (file_bytes, mtime))
+            .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        note_mutation();
+        Ok(())
+    })
 }
 
 /// Logical serialized sizes ordered oldest to newest, or `None` when the
@@ -327,7 +366,7 @@ pub fn sizes_if_fresh(root: &Path, session: &str, file_bytes: u64, mtime: i64) -
         return None;
     }
     let mut stmt = db
-        .prepare("SELECT bytes FROM entries WHERE session_id=?1 ORDER BY seq ASC")
+        .prepare_cached("SELECT bytes FROM entries WHERE session_id=?1 ORDER BY seq ASC")
         .ok()?;
     let mut rows = stmt.query([session]).ok()?;
     let mut sizes = Vec::with_capacity(stored_rows.max(0) as usize);
@@ -364,7 +403,9 @@ pub fn window_if_fresh(
         return None;
     }
     let mut stmt = db
-        .prepare("SELECT seq,off,len,bytes FROM entries WHERE session_id=?1 ORDER BY seq DESC")
+        .prepare_cached(
+            "SELECT seq,off,len,bytes FROM entries WHERE session_id=?1 ORDER BY seq DESC",
+        )
         .ok()?;
     let mut rows = stmt.query([session]).ok()?;
     let mut picked: Vec<WindowRow> = Vec::new();

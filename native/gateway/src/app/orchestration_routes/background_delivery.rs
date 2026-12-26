@@ -798,11 +798,32 @@ async fn polls(
                 if let Some(needle) = metadata["untilContains"].as_str().filter(|s| !s.is_empty()) {
                     output.contains(needle)
                 } else {
+                    static UNTIL_REGEX_CACHE: std::sync::LazyLock<
+                        std::sync::Mutex<std::collections::HashMap<String, Option<regex::Regex>>>,
+                    > = std::sync::LazyLock::new(|| {
+                        std::sync::Mutex::new(std::collections::HashMap::new())
+                    });
                     metadata["untilRegex"]
                         .as_str()
                         .filter(|pattern| !pattern.is_empty())
-                        .and_then(|pattern| regex::Regex::new(pattern).ok())
-                        .is_some_and(|pattern| pattern.is_match(output))
+                        .is_some_and(|pattern| {
+                            let mut cache =
+                                UNTIL_REGEX_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                            if !cache.contains_key(pattern) {
+                                if cache.len() >= 128 {
+                                    cache.clear();
+                                }
+                                let compiled = regex::RegexBuilder::new(pattern)
+                                    .size_limit(1 << 20)
+                                    .build()
+                                    .ok();
+                                cache.insert(pattern.to_string(), compiled);
+                            }
+                            cache
+                                .get(pattern)
+                                .and_then(|opt| opt.as_ref())
+                                .is_some_and(|re| re.is_match(output))
+                        })
                 }
             });
             command(&app.orchestration, "backgroundWaitFinish", json!({

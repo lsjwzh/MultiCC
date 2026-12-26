@@ -296,7 +296,38 @@
         : `/api/sessions/${encodeURIComponent(activeSessionId)}/history` };
   }
 
-  const api = { chatUrl, createTransportAdapter, createShellView, resolve };
+  function loadAirFrameSrc(frame, { taskId, entry, openEntry, tasks, fetch: fetchFn, isCurrent, onStale } = {}) {
+    const scoped = target => root.MultiCCMachineScope?.navigation ? root.MultiCCMachineScope.navigation(target) : target;
+    const fallbackUrl = scoped(`/chat.html?task=${encodeURIComponent(taskId)}&air=1`);
+    let knownSession = '';
+    if (taskId) {
+      if (entry?.task?.id === taskId && !entry.readOnly && entry.sessionId) knownSession = String(entry.sessionId);
+      else if (openEntry?.taskId === taskId && !openEntry.readOnly && openEntry.sessionId) knownSession = String(openEntry.sessionId);
+      else {
+        const item = (tasks || []).find(candidate => candidate?.id === taskId);
+        if (item && !item.readOnly && typeof item.sessionId === 'string' && item.sessionId) knownSession = item.sessionId;
+      }
+    }
+    if (knownSession) {
+      frame.src = scoped(chatUrl(knownSession, { air: true }));
+      return;
+    }
+    void resolve({ sessionId: '', taskId, fetch: fetchFn, air: true }).then(resolvedUrl => {
+      if (typeof isCurrent === 'function' && !isCurrent()) {
+        if (typeof onStale === 'function') onStale();
+        return;
+      }
+      frame.src = resolvedUrl ? scoped(resolvedUrl) : fallbackUrl;
+    }).catch(() => {
+      if (typeof isCurrent === 'function' && !isCurrent()) {
+        if (typeof onStale === 'function') onStale();
+        return;
+      }
+      frame.src = fallbackUrl;
+    });
+  }
+
+  const api = { chatUrl, createTransportAdapter, createShellView, loadAirFrameSrc, resolve };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.MultiCCChatShellEntry = api;
 })(typeof window !== 'undefined' ? window : globalThis);

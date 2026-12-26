@@ -141,10 +141,18 @@ pub fn header(
     }
 }
 
-fn gzip(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+pub(super) fn is_fresh(headers: &NodeHeaders, etag: &str) -> bool {
+    fresh(headers, etag)
+}
+
+pub(super) fn gzip_fast(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     encoder.write_all(bytes).ok()?;
     encoder.finish().ok()
+}
+
+fn gzip(bytes: &[u8]) -> Option<Vec<u8>> {
+    gzip_fast(bytes)
 }
 
 /// The headers every Express response here carries before the route runs:

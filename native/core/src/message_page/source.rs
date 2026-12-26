@@ -155,9 +155,10 @@ impl Sources {
             OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .map_err(err)?;
+        let _ = db.busy_timeout(std::time::Duration::from_millis(5000));
         db.execute_batch("BEGIN DEFERRED").map_err(err)?;
         {
-            let mut stmt = db.prepare("SELECT m.key, m.value FROM shell_records s, json_each(s.body, '$.messages') m WHERE s.kind='snapshot' AND s.id=?1").map_err(err)?;
+            let mut stmt = db.prepare_cached("SELECT m.key, m.value FROM shell_records s, json_each(s.body, '$.messages') m WHERE s.kind='snapshot' AND s.id=?1").map_err(err)?;
             for id in ids {
                 let mut rows = stmt.query([id]).map_err(err)?;
                 while let Some(row) = rows.next().map_err(err)? {

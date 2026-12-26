@@ -1320,38 +1320,83 @@ pub async fn handle_inference(
         }
     };
 
-    let mut client_builder = multicc_core::tls::apply_extra_ca_certs(
-        reqwest::Client::builder().connect_timeout(INFERENCE_CONNECT_TIMEOUT),
+    static RELAY_CLIENTS: std::sync::LazyLock<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                (
+                    String,
+                    Option<std::ffi::OsString>,
+                    Option<multicc_core::chat_history_cache::FileStamp>,
+                ),
+                reqwest::Client,
+            >,
+        >,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+    let loopback = is_loopback_target(&target_url);
+    let extra_ca = std::env::var_os("NODE_EXTRA_CA_CERTS").filter(|p| !p.is_empty());
+    let extra_ca_stamp = extra_ca
+        .as_ref()
+        .and_then(|p| multicc_core::chat_history_cache::file_stamp(std::path::Path::new(p)).ok());
+    let pool_key = (
+        if loopback {
+            "loopback".to_string()
+        } else if let Some(proxy_url) = egress_proxy.as_deref() {
+            format!("proxy:{proxy_url}")
+        } else {
+            "system".to_string()
+        },
+        extra_ca,
+        extra_ca_stamp,
     );
-    if is_loopback_target(&target_url) {
-        client_builder = client_builder.no_proxy();
-    } else if let Some(proxy_url) = egress_proxy.as_deref() {
-        match reqwest::Proxy::all(proxy_url) {
-            Ok(proxy) => {
-                client_builder = client_builder.proxy(proxy);
-            }
-            Err(error) => {
-                return express::json(
-                    &ctx,
-                    502,
-                    &json!({
-                        "error": format!("invalid egress proxy url: {error}"),
-                        "code": "EGRESS_PROXY_INVALID",
-                    }),
-                    NO_STORE,
-                );
-            }
-        }
-    }
-    let client = match client_builder.build() {
-        Ok(c) => c,
-        Err(error) => {
-            return express::json(
-                &ctx,
-                502,
-                &json!({"error": format!("proxy client error: {error}"), "code": "PROXY_CLIENT_ERROR"}),
-                NO_STORE,
+    let cached_client = RELAY_CLIENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&pool_key)
+        .cloned();
+    let client = match cached_client {
+        Some(c) => c,
+        None => {
+            let mut client_builder = multicc_core::tls::apply_extra_ca_certs(
+                reqwest::Client::builder().connect_timeout(INFERENCE_CONNECT_TIMEOUT),
             );
+            if loopback {
+                client_builder = client_builder.no_proxy();
+            } else if let Some(proxy_url) = egress_proxy.as_deref() {
+                match reqwest::Proxy::all(proxy_url) {
+                    Ok(proxy) => {
+                        client_builder = client_builder.proxy(proxy);
+                    }
+                    Err(error) => {
+                        return express::json(
+                            &ctx,
+                            502,
+                            &json!({
+                                "error": format!("invalid egress proxy url: {error}"),
+                                "code": "EGRESS_PROXY_INVALID",
+                            }),
+                            NO_STORE,
+                        );
+                    }
+                }
+            }
+            match client_builder.build() {
+                Ok(c) => {
+                    let mut map = RELAY_CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+                    if map.len() >= 32 {
+                        map.clear();
+                    }
+                    map.entry(pool_key).or_insert(c).clone()
+                }
+                Err(error) => {
+                    return express::json(
+                        &ctx,
+                        502,
+                        &json!({"error": format!("proxy client error: {error}"), "code": "PROXY_CLIENT_ERROR"}),
+                        NO_STORE,
+                    );
+                }
+            }
         }
     };
 

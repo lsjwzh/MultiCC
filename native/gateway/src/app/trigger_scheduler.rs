@@ -379,6 +379,17 @@ fn append_glob_regex(chars: &[char], out: &mut String) {
 /// Compile a glob pattern supporting `*`, `**`, `?`, and `{a,b}` alternation
 /// into an anchored `Regex` matched against forward-slash relative paths.
 pub(crate) fn glob_to_regex(glob: &str) -> Result<Regex, regex::Error> {
+    static GLOB_CACHE: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, Regex>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Some(cached) = GLOB_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(glob)
+        .cloned()
+    {
+        return Ok(cached);
+    }
     let normalized = glob.trim().replace('\\', "/");
     let stripped = normalized.strip_prefix("./").unwrap_or(&normalized);
     let chars: Vec<char> = stripped.chars().collect();
@@ -386,7 +397,13 @@ pub(crate) fn glob_to_regex(glob: &str) -> Result<Regex, regex::Error> {
     expr.push('^');
     append_glob_regex(&chars, &mut expr);
     expr.push('$');
-    Regex::new(&expr)
+    let built = Regex::new(&expr)?;
+    let mut cache = GLOB_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 256 {
+        cache.clear();
+    }
+    cache.insert(glob.to_string(), built.clone());
+    Ok(built)
 }
 
 pub(crate) fn compile_globs(patterns: &[String]) -> Vec<Regex> {

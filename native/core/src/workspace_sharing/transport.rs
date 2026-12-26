@@ -42,6 +42,19 @@ fn connection_error(error: &reqwest::Error, plan: &Plan) -> Error {
         &plan.correlation,
     )
 }
+#[derive(Hash, PartialEq, Eq)]
+struct ShareClientKey {
+    scheme: String,
+    hostname: String,
+    addrs: Vec<std::net::SocketAddr>,
+    extra_ca: Option<std::ffi::OsString>,
+    extra_ca_stamp: Option<crate::chat_history_cache::FileStamp>,
+}
+
+static SHARE_CLIENTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<ShareClientKey, Client>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
 async fn client(plan: &Plan) -> Result<Client> {
     let hostname = plan.url.host_str().unwrap_or("").trim_matches(['[', ']']);
     if [
@@ -53,7 +66,7 @@ async fn client(plan: &Plan) -> Result<Client> {
     {
         return Err(Error::new("UNSAFE_SHARE_URL", "该分享地址不允许访问", 400));
     }
-    let addresses: Vec<_> =
+    let mut addresses: Vec<_> =
         tokio::net::lookup_host((hostname, plan.url.port_or_known_default().unwrap_or(80)))
             .await
             .map_err(|_| remote::connection_error("ENOTFOUND", "无法解析分享地址", &V::Null))?
@@ -61,6 +74,27 @@ async fn client(plan: &Plan) -> Result<Client> {
     if addresses.is_empty() || addresses.iter().any(|a| !safe_ip(a.ip())) {
         return Err(Error::new("UNSAFE_SHARE_URL", "该分享地址不允许访问", 400));
     }
+    addresses.sort_unstable();
+    let extra_ca = std::env::var_os("NODE_EXTRA_CA_CERTS").filter(|p| !p.is_empty());
+    let extra_ca_stamp = extra_ca
+        .as_ref()
+        .and_then(|p| crate::chat_history_cache::file_stamp(std::path::Path::new(p)).ok());
+    let cache_key = ShareClientKey {
+        scheme: plan.url.scheme().to_string(),
+        hostname: hostname.to_string(),
+        addrs: addresses.clone(),
+        extra_ca: extra_ca.clone(),
+        extra_ca_stamp,
+    };
+    if let Some(found) = SHARE_CLIENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cache_key)
+        .cloned()
+    {
+        return Ok(found);
+    }
+
     let mut builder = Client::builder()
         .redirect(Policy::none())
         .no_proxy()
@@ -70,7 +104,7 @@ async fn client(plan: &Plan) -> Result<Client> {
         // not need to load built-in root certificates on every exchange.
         builder = builder.tls_built_in_root_certs(false);
     }
-    if let Some(path) = std::env::var_os("NODE_EXTRA_CA_CERTS").filter(|p| !p.is_empty()) {
+    if let Some(path) = extra_ca {
         let certs = tokio::fs::read(path).await.map_err(|_| {
             remote::connection_error(
                 "REMOTE_TLS_CONFIG_INVALID",
@@ -88,7 +122,12 @@ async fn client(plan: &Plan) -> Result<Client> {
             builder = builder.add_root_certificate(cert);
         }
     }
-    builder.build().map_err(|e| connection_error(&e, plan))
+    let built = builder.build().map_err(|e| connection_error(&e, plan))?;
+    let mut cache = SHARE_CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 32 {
+        cache.clear();
+    }
+    Ok(cache.entry(cache_key).or_insert(built).clone())
 }
 async fn exchange(plan: &Plan, body: Option<Vec<u8>>, stream: Option<Upload>) -> Result<Response> {
     let client = client(plan).await?;

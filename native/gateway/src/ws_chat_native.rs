@@ -573,6 +573,9 @@ impl Host {
             );
             eprintln!("[multicc-gateway] native chat failed ({id}): {code}: {detail}");
         }
+        if !replay && self.hub.client_count(id) == 0 {
+            return;
+        }
         if let Some(wire) = wire(&frame) {
             self.hub.publish(id, Bytes::from(wire), replay);
         }
@@ -1006,10 +1009,10 @@ where
             }
             frame = attached.connection.receiver.recv() => {
                 let Some(frame) = frame else { break };
-                match &frame.frame {
+                match frame.frame {
                     Frame::Text(data) => {
-                        let Ok(text) = std::str::from_utf8(data) else { break };
-                        if !send_message(&mut socket, Message::Text(text.into())).await {
+                        let Ok(text) = tokio_tungstenite::tungstenite::Utf8Bytes::try_from(data) else { break };
+                        if !send_message(&mut socket, Message::Text(text)).await {
                             if *attached.connection.overflow.borrow() {
                                 close_socket(&mut socket, Some(1013), "slow_client").await;
                             }
@@ -1017,7 +1020,7 @@ where
                         }
                     }
                     Frame::Close { code, reason } => {
-                        close_socket(&mut socket, Some(*code), reason).await;
+                        close_socket(&mut socket, Some(code), &reason).await;
                         break;
                     }
                     Frame::Binary(_) => {}
