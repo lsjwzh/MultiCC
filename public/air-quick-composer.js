@@ -314,6 +314,7 @@
       openNewTaskComposer,
       openQuickConfiguration,
       openQuickRoles,
+      quickCli,
       quickStatus,
       refreshRunConfigPresetNames,
       renderQuickPills,

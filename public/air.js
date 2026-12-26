@@ -859,7 +859,7 @@
   });
   const {
     closeNewTaskComposer, openNewTaskComposer, openQuickConfiguration, openQuickRoles,
-    quickStatus, refreshRunConfigPresetNames, renderQuickPills, setPillText,
+    quickCli, quickStatus, refreshRunConfigPresetNames, renderQuickPills, setPillText,
     submitQuickTask, uploadQuickTaskFiles,
   } = quickComposer;
 
