@@ -213,7 +213,7 @@ impl Default for PreparedAccount {
 pub fn supports_vendor_provider(cli: &str) -> bool {
     matches!(
         cli_capability::name_of(cli).as_str(),
-        "opencode" | "zcode" | "kimi" | "grok" | "dsh"
+        "opencode" | "zcode" | "kimi" | "grok" | "dsh" | "builtin"
     )
 }
 
@@ -228,6 +228,54 @@ pub fn prepare_vendor_provider_for_candidate(
     let lane = cli_capability::name_of(cli);
     if !supports_vendor_provider(&lane) {
         return Ok(None);
+    }
+    if lane == "builtin" {
+        if provider_registry::NativeProviderLine::parse(provider_id).is_some() {
+            return Ok(None);
+        }
+        let rows = provider_catalog::list(data_root, home, "")
+            .map_err(|()| "provider_lookup_failed".to_owned())?;
+        let Some(row) = rows
+            .iter()
+            .find(|row| row["id"].as_str() == Some(provider_id))
+        else {
+            return Err("provider_not_found".into());
+        };
+        let requested_model = auto_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| super::super::optional_text(record, "model"));
+        let target = multicc_cli_relay::aux_transport::resolve_target_for_provider(
+            data_root,
+            home,
+            provider_id,
+            None,
+            requested_model.as_deref(),
+        )?;
+        let redactions = multicc_cli_relay::aux_transport::collect_target_secrets(&target);
+        let name = row["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(provider_id)
+            .to_owned();
+        let revision =
+            provider_attempt_identity::provider_revision(&JsString::from_rust_str(&format!(
+                "builtin:aux:{provider_id}:{}:{}",
+                target.url, target.model
+            )));
+        return Ok(Some(VendorProviderPlan {
+            id: provider_id.to_owned(),
+            name,
+            model: Some(target.model.clone()),
+            revision,
+            env: vec![
+                ("MULTICC_AUX_PROVIDER_ID".into(), provider_id.to_owned()),
+                ("MULTICC_AUX_PROTOCOL".into(), target.protocol),
+                ("MULTICC_AUX_MODEL".into(), target.model),
+            ],
+            redactions,
+        }));
     }
     if provider_catalog::is_official_provider_id(&lane, Some(&json!(provider_id)))
         || provider_catalog::is_official_provider_id("claude", Some(&json!(provider_id)))

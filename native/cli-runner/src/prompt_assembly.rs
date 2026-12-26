@@ -278,7 +278,7 @@ mod tests {
 
     #[test]
     fn all_12_clis_receive_execution_efficiency_via_designated_channel_without_cache_busting() {
-        let group_a = ["claude", "claude-exp", "qoder", "codebuddy", "pi"];
+        let group_a = ["claude", "claude-exp", "qoder", "codebuddy", "pi", "builtin"];
         let group_bc = [
             "codex",
             "agy",

@@ -135,7 +135,63 @@ pub fn resolve_target(root: &Path, home: &Path) -> Result<ResolvedAuxTarget, Str
     resolve_target_from_provider(home, &protocol, &a, model)
 }
 
-fn resolve_target_from_provider(
+/// Resolves an arbitrary MultiCC provider (`claude` or `codex` pool, including
+/// official OAuth accounts, API-key lines, and egress-bound lines) for multi-turn
+/// `multicc-aux-agent` / built-in CLI execution.
+pub fn resolve_target_for_provider(
+    root: &Path,
+    home: &Path,
+    provider_id: &str,
+    protocol_hint: Option<&str>,
+    model_override: Option<&str>,
+) -> Result<ResolvedAuxTarget, String> {
+    let id = provider_id.trim();
+    if id.is_empty() {
+        return resolve_target(root, home);
+    }
+    let candidates: Vec<&str> = match protocol_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("anthropic") => vec!["anthropic", "openai"],
+        Some("openai" | "openai_responses") => vec!["openai", "anthropic"],
+        _ => vec!["anthropic", "openai"],
+    };
+    let mut last_err = String::new();
+    for proto in candidates {
+        match aux_provider(root, home, proto, id) {
+            Ok(a) => {
+                let raw_model = model_override
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&a.model);
+                let normalized_model = raw_model
+                    .split_once('/')
+                    .filter(|(prefix, rest)| *prefix == id && !rest.is_empty())
+                    .map_or(raw_model, |(_, rest)| rest);
+                let effective_model = if normalized_model.is_empty() {
+                    a.model.trim()
+                } else {
+                    normalized_model
+                };
+                if effective_model.is_empty() {
+                    return Err(format!("Provider `{id}` 没有可用模型，请在运行配置里指定模型"));
+                }
+                return resolve_target_from_provider(home, proto, &a, effective_model);
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(format!("Provider `{id}` 不可用：{last_err}"))
+}
+
+pub fn collect_target_secrets(target: &ResolvedAuxTarget) -> Vec<String> {
+    collect_secrets(&target.headers)
+}
+
+pub fn resolve_target_from_provider(
     home: &Path,
     protocol: &str,
     a: &AuxProvider,
@@ -519,12 +575,30 @@ fn message(error: &Value, fallback: &str) -> String {
 fn decode_wire_envelope(wire: &str, sse: bool, data: &str) -> Result<Value, String> {
     let v: Value = if wire == "responses" && sse {
         let mut completed = None;
+        let mut streamed_items: Vec<Value> = Vec::new();
+        let mut streamed_text = String::new();
         for payload in multicc_core::aux_http::payloads(&multicc_core::js::JsString::from(data)) {
             let data = payload.to_string_lossy();
             let v: Value = serde_json::from_str(&data).map_err(|_| "Invalid Aux response")?;
             match text(&v["type"]) {
-                "response.completed" => completed = Some(v["response"].clone()),
-                "error" | "response.failed" | "response.incomplete" => {
+                "response.completed" | "response.incomplete" => {
+                    if v["response"].is_object() {
+                        completed = Some(v["response"].clone());
+                    } else if text(&v["type"]) == "response.incomplete" {
+                        completed = Some(json!({"status": "incomplete"}));
+                    }
+                }
+                "response.output_item.done" => {
+                    if v["item"].is_object() {
+                        streamed_items.push(v["item"].clone());
+                    }
+                }
+                "response.output_text.delta" => {
+                    if let Some(delta) = v["delta"].as_str() {
+                        streamed_text.push_str(delta);
+                    }
+                }
+                "error" | "response.failed" => {
                     let fallback = format!("Aux {}", text(&v["type"]));
                     return Err(if v["response"]["error"].is_object() {
                         message(&v["response"], &fallback)
@@ -535,14 +609,35 @@ fn decode_wire_envelope(wire: &str, sse: bool, data: &str) -> Result<Value, Stri
                 _ => (),
             }
         }
-        completed.ok_or("Aux Responses stream disconnected before completion")?
+        let mut env = match completed {
+            Some(resp) => resp,
+            None if !streamed_items.is_empty() || !streamed_text.is_empty() => {
+                json!({"status": "completed"})
+            }
+            None => return Err("Aux Responses stream disconnected before completion".into()),
+        };
+        if env["output"]
+            .as_array()
+            .is_none_or(|arr| arr.is_empty())
+            && !streamed_items.is_empty()
+        {
+            env["output"] = Value::Array(streamed_items);
+        }
+        if env["output_text"]
+            .as_str()
+            .is_none_or(|s| s.is_empty())
+            && !streamed_text.is_empty()
+        {
+            env["output_text"] = Value::String(streamed_text);
+        }
+        env
     } else {
         serde_json::from_str(data).map_err(|_| "Invalid Aux response")?
     };
     if !v["error"].is_null() {
         return Err(message(&v, "Aux response failed"));
     }
-    if matches!(v["status"].as_str(), Some("failed" | "incomplete")) {
+    if v["status"].as_str() == Some("failed") {
         return Err(format!("Aux response {}", text(&v["status"])));
     }
     Ok(v)
@@ -550,6 +645,9 @@ fn decode_wire_envelope(wire: &str, sse: bool, data: &str) -> Result<Value, Stri
 
 fn parse(wire: &str, sse: bool, data: &str) -> Result<String, String> {
     let v = decode_wire_envelope(wire, sse, data)?;
+    if v["status"].as_str() == Some("incomplete") {
+        return Err("Aux response incomplete".into());
+    }
     let blocks = |v: &Value| v.as_array().cloned().unwrap_or_default();
     let out = match wire {
         "messages" => {
@@ -648,11 +746,11 @@ fn should_retry_without_thinking(status: u16, msg: &str) -> bool {
     }
     let lower = msg.to_ascii_lowercase();
     lower.contains("thinking")
-        || lower.contains("unknown")
+        || lower.contains("unknown field")
+        || lower.contains("unknown parameter")
         || lower.contains("unrecognized")
         || lower.contains("unsupported")
         || lower.contains("extra inputs")
-        || lower.contains("invalid")
 }
 
 async fn send_raw_once(

@@ -24,9 +24,10 @@ const Map<String, List<String>> kLaneProtocols = <String, List<String>>{
   'agy': ['anthropic', 'openai_responses'],
   'pi': ['anthropic', 'openai_responses'],
   'commandcode': ['anthropic', 'openai_responses'],
-  // dsh/grok 有托管池：协议按服务端池子算。
+  // dsh/grok/builtin 有托管池：协议按服务端池子算。
   'dsh': ['anthropic'],
   'grok': ['anthropic', 'openai_responses'],
+  'builtin': ['anthropic', 'openai_responses'],
 };
 
 /// 自动池新建线路可选的车道；旧车道仍由协议表支持，但不再作为新选项。
@@ -44,6 +45,7 @@ const List<String> kAutoLanes = <String>[
   'agy',
   'pi',
   'commandcode',
+  'builtin',
 ];
 
 /// 需要自带 baseUrl + token 才跑得动的车道（服务端 core.js 的校验）。
@@ -59,7 +61,7 @@ String? providerProtocolOf(Map<String, dynamic> provider) {
 
 /// 这条车道能不能跑这条协议。协议未知时只有 opencode 认（它是协议无关的）。
 bool laneServesProtocol(String lane, String? protocol) {
-  if (protocol == null) return lane == 'opencode';
+  if (protocol == null) return lane == 'opencode' || lane == 'builtin';
   return (kLaneProtocols[lane] ?? const []).contains(protocol);
 }
 

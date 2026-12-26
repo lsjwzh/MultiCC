@@ -824,12 +824,24 @@ case "${1:-}" in
   install)   do_install ;;
   install-terminal) /bin/bash "$SCRIPT_DIR/scripts/install-terminal-deps.sh" ;;
   uninstall) do_uninstall ;;
+  agent|builtin)
+    shift
+    check_runtime_dependencies || exit 1
+    exec "$GATEWAY_BIN" agent "$@"
+    ;;
+  doctor|diagnose)
+    shift
+    check_runtime_dependencies || exit 1
+    exec "$GATEWAY_BIN" doctor "$@"
+    ;;
   *)
     echo "MultiCC service manager"
     echo ""
     echo "Usage: ./multicc <command>"
     echo ""
     echo "Commands:"
+    echo "  agent [opts] [-p <prompt>]   Run MultiCC 内置 AI 执行器 (built-in coding agent)"
+    echo "  doctor [opts] [-p <prompt>]  Run MultiCC built-in AI diagnostic agent"
     echo "  install-terminal  Install missing terminal / CLI login dependencies"
     echo "  start      Start MultiCC server"
     echo "  stop       Stop MultiCC server"

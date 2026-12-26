@@ -197,7 +197,7 @@ fn read_optional(path: &Path) -> io::Result<String> {
 }
 
 fn help(layout: &Layout) {
-    println!("MultiCC {} — standalone\n\nusage: multicc <command> [options]\n\n  start        Start in the background (-f keeps it in the foreground)\n  stop         Stop the server\n  restart      Stop and start the server\n  status       Show process and data paths (--json for machines)\n  log          Show logs (--lines <n>, --follow)\n  url          Print the local URL\n  open         Open the interface\n  update       Install the latest standalone release (--check to compare)\n  config       get <KEY> | set <KEY> <VALUE> | unset <KEY> | list | path\n  service      install | uninstall | status\n  version      Print the installed version\n  help         Show this message\n\nOptions: --port <n>  --data <dir>  --no-open", layout.text("version"));
+    println!("MultiCC {} — standalone\n\nusage: multicc <command> [options]\n\n  start        Start in the background (-f keeps it in the foreground)\n  stop         Stop the server\n  restart      Stop and start the server\n  status       Show process and data paths (--json for machines)\n  log          Show logs (--lines <n>, --follow)\n  agent        Run MultiCC 内置 AI 执行器 (built-in coding agent)\n  doctor       Run MultiCC built-in AI diagnostic agent\n  url          Print the local URL\n  open         Open the interface\n  update       Install the latest standalone release (--check to compare)\n  config       get <KEY> | set <KEY> <VALUE> | unset <KEY> | list | path\n  service      install | uninstall | status\n  version      Print the installed version\n  help         Show this message\n\nOptions: --port <n>  --data <dir>  --no-open", layout.text("version"));
 }
 
 async fn run(args: Args) -> Result<u8> {
@@ -224,11 +224,38 @@ async fn run(args: Args) -> Result<u8> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let mut worker_args = env::args_os().skip(1);
-    if worker_args.next().as_deref() == Some(std::ffi::OsStr::new("__update-http")) {
+    let first = worker_args.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("__update-http")) {
         let Some(file) = worker_args.next() else {
             return ExitCode::from(2);
         };
         return ExitCode::from(multicc_gateway::standalone_update::run(Path::new(&file)).await);
+    }
+    if let Some(sub) = first
+        .as_deref()
+        .and_then(|s| s.to_str())
+        .filter(|s| matches!(*s, "agent" | "builtin" | "doctor" | "diagnose"))
+    {
+        let layout = match Layout::resolve(&Args::default()) {
+            Ok(l) => l,
+            Err(error) => {
+                eprintln!("[multicc] {error}");
+                return ExitCode::from(2);
+            }
+        };
+        let rest: Vec<_> = worker_args.collect();
+        let mut cmd = std::process::Command::new(layout.gateway());
+        cmd.arg(sub).args(rest);
+        if env::var_os("MULTICC_DATA_DIR").is_none() {
+            cmd.env("MULTICC_DATA_DIR", layout.user_data.join("data"));
+        }
+        return match cmd.status() {
+            Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
+            Err(error) => {
+                eprintln!("[multicc] failed to run {sub}: {error}");
+                ExitCode::FAILURE
+            }
+        };
     }
     let args = match Args::parse() {
         Ok(args) => args,

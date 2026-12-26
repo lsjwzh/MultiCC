@@ -1,8 +1,8 @@
-use super::{resolve_host_path, truncate_head_tail, ToolContext, ToolOutput};
+use super::{redact_secrets, resolve_host_path, truncate_head_tail, ToolContext, ToolOutput};
 use crate::types::ToolSpec;
 use serde_json::{json, Value};
-use std::{process::Stdio, time::Duration};
-use tokio::io::AsyncReadExt;
+use std::{collections::VecDeque, process::Stdio, time::Duration};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub fn spec() -> ToolSpec {
     ToolSpec {
@@ -18,6 +18,85 @@ pub fn spec() -> ToolSpec {
             "required": ["command"]
         }),
     }
+}
+
+/// RAII guard that kills the entire spawned Unix process group (`-pgid`) on
+/// timeout, early error, or async cancellation drop so no grandchild leaks.
+struct ProcessGroupGuard {
+    #[cfg(unix)]
+    pgid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    #[cfg(unix)]
+    fn new(pid: Option<u32>) -> Self {
+        Self { pgid: pid }
+    }
+    #[cfg(not(unix))]
+    fn new(_pid: Option<u32>) -> Self {
+        Self {}
+    }
+
+    fn disarm(&mut self) {
+        #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+    }
+
+    fn kill_now(&mut self) {
+        #[cfg(unix)]
+        if let Some(raw_pid) = self.pgid.take() {
+            unsafe {
+                libc::kill(-(raw_pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+/// Drains `reader` all the way to EOF without early close (preventing SIGPIPE
+/// in verbose commands) while keeping only bounded head + rolling tail bytes.
+async fn drain_bounded<R: AsyncRead + Unpin>(
+    mut reader: R,
+    head_cap: usize,
+    tail_cap: usize,
+) -> Vec<u8> {
+    let mut head = Vec::with_capacity(head_cap.min(8192));
+    let mut tail: VecDeque<u8> = VecDeque::with_capacity(tail_cap.min(16384));
+    let mut omitted = 0usize;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                for &b in &chunk[..n] {
+                    if head.len() < head_cap {
+                        head.push(b);
+                    } else if tail_cap == 0 {
+                        omitted += 1;
+                    } else {
+                        if tail.len() == tail_cap {
+                            tail.pop_front();
+                            omitted += 1;
+                        }
+                        tail.push_back(b);
+                    }
+                }
+            }
+        }
+    }
+    if omitted > 0 {
+        let marker = format!("\n... [{omitted} bytes omitted from stream] ...\n");
+        head.extend_from_slice(marker.as_bytes());
+    }
+    head.extend(tail);
+    head
 }
 
 pub async fn run(ctx: &ToolContext, args: &Value) -> ToolOutput {
@@ -41,7 +120,12 @@ pub async fn run(ctx: &ToolContext, args: &Value) -> ToolOutput {
 
     #[cfg(unix)]
     let mut cmd = {
-        let mut c = tokio::process::Command::new("/bin/sh");
+        let shell = if std::path::Path::new("/bin/bash").is_file() {
+            "/bin/bash"
+        } else {
+            "/bin/sh"
+        };
+        let mut c = tokio::process::Command::new(shell);
         c.arg("-c").arg(command);
         c.process_group(0);
         c
@@ -69,49 +153,64 @@ pub async fn run(ctx: &ToolContext, args: &Value) -> ToolOutput {
         }
     };
 
-    let pid = child.id();
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
+    let mut pg_guard = ProcessGroupGuard::new(child.id());
+    let head_cap = (ctx.max_bash_bytes / 2).max(2048);
+    let tail_cap = ctx.max_bash_bytes.max(4096);
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
 
-    let read_out = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(ref mut s) = stdout {
-            let _ = s.take(512 * 1024).read_to_end(&mut buf).await;
+    let mut read_out = tokio::spawn(async move {
+        match stdout {
+            Some(s) => drain_bounded(s, head_cap, tail_cap).await,
+            None => Vec::new(),
         }
-        buf
     });
-    let read_err = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(ref mut s) = stderr {
-            let _ = s.take(512 * 1024).read_to_end(&mut buf).await;
+    let mut read_err = tokio::spawn(async move {
+        match stderr {
+            Some(s) => drain_bounded(s, head_cap, tail_cap).await,
+            None => Vec::new(),
         }
-        buf
     });
 
     let wait_res = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await;
     let (timed_out, status_code) = match wait_res {
-        Ok(Ok(status)) => (false, status.code().unwrap_or(-1)),
+        Ok(Ok(status)) => {
+            pg_guard.disarm();
+            (false, status.code().unwrap_or(-1))
+        }
         Ok(Err(e)) => {
+            pg_guard.kill_now();
+            read_out.abort();
+            read_err.abort();
             return ToolOutput::err(
                 format!("wait `{short_cmd}` failed: {e}"),
                 format!("bash wait err `{short_cmd}`"),
             );
         }
         Err(_) => {
-            #[cfg(unix)]
-            if let Some(raw_pid) = pid {
-                unsafe {
-                    libc::kill(-(raw_pid as libc::pid_t), libc::SIGKILL);
-                }
-            }
+            pg_guard.kill_now();
             let _ = child.kill().await;
             let _ = child.wait().await;
             (true, -1)
         }
     };
 
-    let out_bytes = read_out.await.unwrap_or_default();
-    let err_bytes = read_err.await.unwrap_or_default();
+    // Never hang indefinitely if a backgrounded descendant inherited stdout/stderr.
+    let out_bytes = match tokio::time::timeout(Duration::from_millis(300), &mut read_out).await {
+        Ok(Ok(buf)) => buf,
+        _ => {
+            read_out.abort();
+            Vec::new()
+        }
+    };
+    let err_bytes = match tokio::time::timeout(Duration::from_millis(300), &mut read_err).await {
+        Ok(Ok(buf)) => buf,
+        _ => {
+            read_err.abort();
+            Vec::new()
+        }
+    };
+
     let out_text = String::from_utf8_lossy(&out_bytes);
     let err_text = String::from_utf8_lossy(&err_bytes);
 
@@ -126,7 +225,10 @@ pub async fn run(ctx: &ToolContext, args: &Value) -> ToolOutput {
         combined.push_str("[stderr]\n");
         combined.push_str(&err_text);
     }
-    let (clipped, _) = truncate_head_tail(combined.trim_end(), ctx.max_bash_bytes);
+    let (mut clipped, _) = truncate_head_tail(combined.trim_end(), ctx.max_bash_bytes);
+    if ctx.redact_outputs {
+        clipped = redact_secrets(&clipped, &ctx.redactions);
+    }
 
     if timed_out {
         let msg = if clipped.is_empty() {

@@ -1027,6 +1027,7 @@ class _ScheduleEditorDialogState extends State<_ScheduleEditorDialog> {
     'opencode',
     'zcode',
     'qoder',
+    'builtin',
   ];
 
   /// 名字走唯一那份 CLI 展示表；绑在老车道上的规则仍然列出来，否则编辑它时看不见自己

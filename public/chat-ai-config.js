@@ -179,7 +179,7 @@
 
   function effortShortName(cli, effort) {
     const value = effort || defaultEffort(cli);
-    if (cli === 'zcode') return '';
+    if (cli === 'zcode' || cli === 'builtin') return '';
     if (cli === 'pi') return value ? ({ off: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high' })[value] || value : '';
     if (cli === 'opencode') return value ? `Variant ${value}` : '';
     if (cli === 'agy') {
@@ -393,6 +393,7 @@
       return cached.length ? ['', ...cached.map(m => m.model), '__custom__'] : [...GROK_MODEL_OPTIONS, '__custom__'];
     }
     if (state && state.cli === 'zcode') return [...ZCODE_MODEL_OPTIONS, '__custom__'];
+    if (state && state.cli === 'builtin') return ['', '__custom__'];
     if (state && state.cli === 'opencode') {
       // No multicc-managed provider chosen: list the local opencode CLI's
       // available provider/model pairs. Sync-read the 1-hour localStorage cache
@@ -961,6 +962,7 @@
       if (state && state.cli === 'commandcode') return '默认（DeepSeek Flash）';
       if (state && state.cli === 'grok') return localized(state, 'aiConfigDefaultFollowGrok', '默认（跟随 Grok 配置）');
       if (state && state.cli === 'zcode') return localized(state, 'aiConfigDefaultFollowZcode', '默认（跟随 ZCode 设置）');
+      if (state && state.cli === 'builtin') return localized(state, 'aiConfigDefaultFollowBuiltin', '默认（跟随 Provider / AI 助手配置）');
       return translate(state, 'default');
     }
     if (state?.cli === 'agy' && state.agyCatalog) {

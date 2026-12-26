@@ -255,6 +255,12 @@ const Map<String, CliFamily> kCliFamilies = <String, CliFamily>{
         'chat': <CliLane>[CliLane('grok', engine: 'grok acp')],
         'terminal': <CliLane>[CliLane('grok')],
       }),
+  'builtin': CliFamily('内置 AI 执行器', AppColors.builtin, mark: 'M',
+      update: CliUpdate(manual: '内置 AI 执行器随 MultiCC 一起发布，免额外安装；升级 MultiCC 即可更新'),
+      lanes: <String, List<CliLane>>{
+        'chat': <CliLane>[CliLane('builtin', engine: 'MultiCC 内置 Code Agent', bundled: true)],
+        'terminal': <CliLane>[CliLane('builtin', engine: 'multicc agent', bundled: true)],
+      }),
 };
 
 /// 这个 CLI 目录认识哪两种场景。

@@ -552,6 +552,7 @@ enum SessionCli {
   agy,
   commandcode,
   pi,
+  builtin,
 }
 
 /// Interactive TUI terminal, or stream-json chat.
@@ -585,6 +586,8 @@ SessionCli? tryParseCli(String? s) {
       return SessionCli.grok;
     case 'agy':
       return SessionCli.agy;
+    case 'builtin':
+      return SessionCli.builtin;
     default:
       return null;
   }
@@ -611,6 +614,7 @@ extension SessionCliX on SessionCli {
     SessionCli.agy => 'agy',
     SessionCli.commandcode => 'commandcode',
     SessionCli.pi => 'pi',
+    SessionCli.builtin => 'builtin',
     SessionCli.claude => 'claude',
   };
 
@@ -853,6 +857,9 @@ String modelShortNameForCli(SessionCli cli, String? model) {
   if (cli.isClaudeFamily) return claudeModelShortName(model);
   if (cli == SessionCli.pi && (model == null || model.isEmpty)) {
     return '默认（跟随 Pi 配置）';
+  }
+  if (cli == SessionCli.builtin && (model == null || model.isEmpty)) {
+    return '默认（跟随 Provider / AI 助手配置）';
   }
   if (cli == SessionCli.qoder) {
     for (final option in kQoderModelOptions) {

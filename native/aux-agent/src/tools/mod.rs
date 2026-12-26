@@ -1,13 +1,18 @@
-//! Minimal `pi`-style four-tool registry (`read`, `write`, `edit`, `bash`)
-//! with full host-directory path resolution and strict output truncation.
+//! Minimal `pi`-style tool registry (`read`, `write`, `edit`, `bash`) plus
+//! MultiCC diagnostic tools (`diagnose`, `autofix`) with host path resolution,
+//! secret redaction, and strict output truncation.
 pub mod bash;
+pub mod diagnose;
 pub mod edit;
 pub mod read;
 pub mod write;
 
-use crate::types::{AgentProfile, ToolSpec};
+use crate::types::{AgentConfig, AgentProfile, DiagnosticAction, ToolSpec};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
 pub const DEFAULT_MAX_READ_BYTES: usize = 12 * 1024;
 pub const DEFAULT_MAX_READ_LINES: usize = 200;
@@ -20,6 +25,14 @@ pub struct ToolContext {
     pub max_read_bytes: usize,
     pub max_read_lines: usize,
     pub max_bash_bytes: usize,
+    pub redact_outputs: bool,
+    pub data_root: Option<PathBuf>,
+    pub home_dir: Option<PathBuf>,
+    pub package_root: Option<PathBuf>,
+    pub session_id: Option<String>,
+    pub allowed_edit_roots: Vec<PathBuf>,
+    pub redactions: Vec<String>,
+    pub actions: Arc<Mutex<Vec<DiagnosticAction>>>,
 }
 
 impl ToolContext {
@@ -30,7 +43,50 @@ impl ToolContext {
             max_read_bytes: DEFAULT_MAX_READ_BYTES,
             max_read_lines: DEFAULT_MAX_READ_LINES,
             max_bash_bytes: DEFAULT_MAX_BASH_BYTES,
+            redact_outputs: false,
+            data_root: None,
+            home_dir: None,
+            package_root: None,
+            session_id: None,
+            allowed_edit_roots: Vec::new(),
+            redactions: Vec::new(),
+            actions: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    pub fn from_config(cfg: &AgentConfig) -> Self {
+        Self {
+            cwd: cfg.cwd.clone(),
+            command_timeout_ms: cfg.command_timeout_ms,
+            max_read_bytes: DEFAULT_MAX_READ_BYTES,
+            max_read_lines: DEFAULT_MAX_READ_LINES,
+            max_bash_bytes: DEFAULT_MAX_BASH_BYTES,
+            redact_outputs: cfg.profile.is_diagnostic() || !cfg.redactions.is_empty(),
+            data_root: cfg.data_root.clone(),
+            home_dir: cfg.home_dir.clone(),
+            package_root: cfg.package_root.clone(),
+            session_id: cfg.session_id.clone(),
+            allowed_edit_roots: cfg.allowed_edit_roots.clone(),
+            redactions: cfg.redactions.clone(),
+            actions: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn record_action(&self, kind: impl Into<String>, detail: impl Into<String>) {
+        if let Ok(mut guard) = self.actions.lock() {
+            guard.push(DiagnosticAction {
+                kind: kind.into(),
+                detail: detail.into(),
+                at: chrono::Utc::now().timestamp_millis(),
+            });
+        }
+    }
+
+    pub fn take_actions(&self) -> Vec<DiagnosticAction> {
+        self.actions
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -87,6 +143,10 @@ pub fn specs_for_profile(profile: AgentProfile) -> Vec<ToolSpec> {
     match profile {
         AgentProfile::None => Vec::new(),
         AgentProfile::ReadOnly => vec![read::spec()],
+        AgentProfile::Diagnose => vec![read::spec(), diagnose::spec()],
+        AgentProfile::DiagnoseFix => {
+            vec![read::spec(), diagnose::spec(), diagnose::autofix_spec()]
+        }
         AgentProfile::Coding => vec![read::spec(), write::spec(), edit::spec(), bash::spec()],
     }
 }
@@ -103,6 +163,28 @@ pub fn summarize_call(name: &str, args: &Value) -> String {
                 format!("bash `{short}...`")
             } else {
                 format!("bash `{short}`")
+            }
+        }
+        "diagnose" => {
+            let act = args["action"].as_str().unwrap_or("host_env");
+            let tgt = args["target"].as_str().unwrap_or("");
+            if tgt.is_empty() {
+                format!("diagnose:{act}")
+            } else {
+                let short: String = tgt.chars().take(50).collect();
+                format!("diagnose:{act} {short}")
+            }
+        }
+        "autofix" => {
+            let act = args["action"].as_str().unwrap_or("unknown");
+            let tgt = args["path"]
+                .as_str()
+                .or_else(|| args["target"].as_str())
+                .unwrap_or("");
+            if tgt.is_empty() {
+                format!("autofix:{act}")
+            } else {
+                format!("autofix:{act} {tgt}")
             }
         }
         other => other.to_string(),
@@ -130,6 +212,8 @@ pub async fn execute_tool(
         "write" => write::run(ctx, args).await,
         "edit" => edit::run(ctx, args).await,
         "bash" => bash::run(ctx, args).await,
+        "diagnose" => diagnose::run(ctx, args).await,
+        "autofix" => diagnose::run_autofix(ctx, args).await,
         _ => ToolOutput::err(format!("Unknown tool `{name}`"), format!("unknown {name}")),
     }
 }
@@ -138,6 +222,9 @@ pub async fn execute_tool(
 pub fn truncate_head_tail(text: &str, max_bytes: usize) -> (String, bool) {
     if text.len() <= max_bytes {
         return (text.to_string(), false);
+    }
+    if max_bytes == 0 {
+        return (String::new(), true);
     }
     let head_budget = max_bytes / 4;
     let tail_budget = max_bytes.saturating_sub(head_budget);
@@ -149,6 +236,20 @@ pub fn truncate_head_tail(text: &str, max_bytes: usize) -> (String, bool) {
     while tail_start < text.len() && !text.is_char_boundary(tail_start) {
         tail_start += 1;
     }
+    if tail_start <= head_end {
+        let mut cut = max_bytes.min(text.len());
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        return (
+            format!(
+                "{}... [{} bytes omitted]",
+                &text[..cut],
+                text.len().saturating_sub(cut)
+            ),
+            true,
+        );
+    }
     let omitted = tail_start.saturating_sub(head_end);
     let out = format!(
         "{}\n... [{} bytes omitted] ...\n{}",
@@ -157,4 +258,88 @@ pub fn truncate_head_tail(text: &str, max_bytes: usize) -> (String, bool) {
         &text[tail_start..]
     );
     (out, true)
+}
+
+/// Redacts explicit secrets plus common API key / bearer token patterns from diagnostic text.
+pub fn redact_secrets(text: &str, extra_secrets: &[String]) -> String {
+    let mut out = text.to_string();
+    for secret in extra_secrets {
+        let s = secret.trim();
+        if s.len() >= 6 {
+            out = out.replace(s, "[REDACTED]");
+        }
+    }
+    // Redact `Bearer <token>` where token is >= 12 non-whitespace token chars.
+    for prefix in ["Bearer ", "bearer ", "sk-ant-", "sk-proj-", "sk-"] {
+        let mut search_from = 0usize;
+        while let Some(rel) = out[search_from..].find(prefix) {
+            let start = search_from + rel;
+            let val_start = start + prefix.len();
+            let val_len = out[val_start..]
+                .bytes()
+                .take_while(|b| {
+                    b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.')
+                })
+                .count();
+            if val_len >= 12 {
+                let replace_end = val_start + val_len;
+                let replacement = if prefix.eq_ignore_ascii_case("bearer ") {
+                    "Bearer [REDACTED]"
+                } else {
+                    "[REDACTED]"
+                };
+                out.replace_range(start..replace_end, replacement);
+                search_from = start + replacement.len();
+            } else {
+                search_from = val_start;
+            }
+        }
+    }
+    // Redact sensitive key=value or "KEY": "value" lines.
+    for key in [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "accessToken",
+        "refreshToken",
+        "id_token",
+    ] {
+        let mut search_from = 0usize;
+        while let Some(rel) = out[search_from..].find(key) {
+            let key_end = search_from + rel + key.len();
+            let rest = &out[key_end..];
+            if let Some(eq_idx) = rest.find([':', '=']) {
+                if eq_idx <= 4 {
+                    let after_sep = key_end + eq_idx + 1;
+                    let trimmed_ws = out[after_sep..]
+                        .bytes()
+                        .take_while(|b| *b == b' ' || *b == b'\t')
+                        .count();
+                    let val_pos = after_sep + trimmed_ws;
+                    if out[val_pos..].starts_with('"') {
+                        let inner = val_pos + 1;
+                        if let Some(close_q) = out[inner..].find('"') {
+                            if close_q >= 6 && &out[inner..inner + close_q] != "[REDACTED]" {
+                                out.replace_range(inner..inner + close_q, "[REDACTED]");
+                                search_from = inner + "[REDACTED]".len() + 1;
+                                continue;
+                            }
+                        }
+                    } else {
+                        let end_tok = out[val_pos..]
+                            .find(['\n', '\r', ' ', '\t', ',', ';'])
+                            .unwrap_or(out.len() - val_pos);
+                        if end_tok >= 6 && &out[val_pos..val_pos + end_tok] != "[REDACTED]" {
+                            out.replace_range(val_pos..val_pos + end_tok, "[REDACTED]");
+                            search_from = val_pos + "[REDACTED]".len();
+                            continue;
+                        }
+                    }
+                }
+            }
+            search_from = key_end;
+        }
+    }
+    out
 }

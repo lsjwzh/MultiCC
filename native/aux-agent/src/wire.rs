@@ -3,7 +3,8 @@
 //! - `chat_completions` (OpenAI-compatible Chat Completions API)
 //! - `responses` (OpenAI Responses API & Codex Official)
 //!
-//! Includes sliding tool-result compaction so multi-turn input tokens stay bounded.
+//! Includes sliding tool-result compaction and multi-turn reasoning/thinking
+//! block preservation so tool loops work reliably across thinking models.
 use crate::types::{
     estimate_tokens, Message, StopReason, ToolCall, ToolResult, ToolSpec, TurnResponse, Usage,
 };
@@ -58,11 +59,24 @@ fn encode_anthropic(messages: &[Message], tools: &[ToolSpec], opts: &EncodeOptio
             Message::User { text } => {
                 encoded.push(json!({"role": "user", "content": text}));
             }
-            Message::Assistant { text, tool_calls } => {
-                if tool_calls.is_empty() {
+            Message::Assistant {
+                text,
+                tool_calls,
+                reasoning,
+            } => {
+                let anthropic_thinking: Vec<Value> = reasoning
+                    .iter()
+                    .filter(|b| matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")))
+                    .cloned()
+                    .collect();
+                if tool_calls.is_empty() && anthropic_thinking.is_empty() {
                     encoded.push(json!({"role": "assistant", "content": text}));
                 } else {
-                    let mut blocks = Vec::with_capacity(tool_calls.len() + 1);
+                    let mut blocks =
+                        Vec::with_capacity(anthropic_thinking.len() + tool_calls.len() + 1);
+                    if !opts.disable_thinking {
+                        blocks.extend(anthropic_thinking);
+                    }
                     if !text.is_empty() {
                         blocks.push(json!({"type": "text", "text": text}));
                     }
@@ -73,6 +87,9 @@ fn encode_anthropic(messages: &[Message], tools: &[ToolSpec], opts: &EncodeOptio
                             "name": call.name,
                             "input": call.arguments,
                         }));
+                    }
+                    if blocks.is_empty() {
+                        blocks.push(json!({"type": "text", "text": ""}));
                     }
                     encoded.push(json!({"role": "assistant", "content": blocks}));
                 }
@@ -127,6 +144,15 @@ fn encode_anthropic(messages: &[Message], tools: &[ToolSpec], opts: &EncodeOptio
     body
 }
 
+fn is_openai_reasoning_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let tail = lower.rsplit('/').next().unwrap_or(&lower);
+    tail.starts_with("o1")
+        || tail.starts_with("o3")
+        || tail.starts_with("o4")
+        || tail.starts_with("gpt-5")
+}
+
 fn encode_chat_completions(
     messages: &[Message],
     tools: &[ToolSpec],
@@ -141,9 +167,21 @@ fn encode_chat_completions(
             Message::User { text } => {
                 encoded.push(json!({"role": "user", "content": text}));
             }
-            Message::Assistant { text, tool_calls } => {
+            Message::Assistant {
+                text,
+                tool_calls,
+                reasoning,
+            } => {
+                let reasoning_content = reasoning
+                    .iter()
+                    .find_map(|r| r["reasoning_content"].as_str())
+                    .filter(|s| !s.is_empty());
                 if tool_calls.is_empty() {
-                    encoded.push(json!({"role": "assistant", "content": text}));
+                    let mut m = json!({"role": "assistant", "content": text});
+                    if let Some(rc) = reasoning_content {
+                        m["reasoning_content"] = json!(rc);
+                    }
+                    encoded.push(m);
                 } else {
                     let calls: Vec<Value> = tool_calls
                         .iter()
@@ -163,11 +201,15 @@ fn encode_chat_completions(
                     } else {
                         json!(text)
                     };
-                    encoded.push(json!({
+                    let mut m = json!({
                         "role": "assistant",
                         "content": content,
                         "tool_calls": calls,
-                    }));
+                    });
+                    if let Some(rc) = reasoning_content {
+                        m["reasoning_content"] = json!(rc);
+                    }
+                    encoded.push(m);
                 }
             }
             Message::ToolResults { turn, results } => {
@@ -183,9 +225,13 @@ fn encode_chat_completions(
     }
     let mut body = json!({
         "model": opts.model,
-        "max_tokens": opts.max_tokens,
         "messages": encoded,
     });
+    if is_openai_reasoning_model(opts.model) {
+        body["max_completion_tokens"] = json!(opts.max_tokens);
+    } else {
+        body["max_tokens"] = json!(opts.max_tokens);
+    }
     if !tools.is_empty() {
         let specs: Vec<Value> = tools
             .iter()
@@ -203,7 +249,9 @@ fn encode_chat_completions(
         body["tools"] = Value::Array(specs);
     }
     if let Some(temp) = opts.temperature {
-        body["temperature"] = json!(temp);
+        if !is_openai_reasoning_model(opts.model) {
+            body["temperature"] = json!(temp);
+        }
     }
     body
 }
@@ -218,7 +266,16 @@ fn encode_responses(messages: &[Message], tools: &[ToolSpec], opts: &EncodeOptio
                     "content": [{"type": "input_text", "text": text}],
                 }));
             }
-            Message::Assistant { text, tool_calls } => {
+            Message::Assistant {
+                text,
+                tool_calls,
+                reasoning,
+            } => {
+                for item in reasoning {
+                    if item["type"].as_str() == Some("reasoning") {
+                        input.push(item.clone());
+                    }
+                }
                 if !text.is_empty() {
                     input.push(json!({
                         "role": "assistant",
@@ -272,22 +329,40 @@ fn text_field(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
 
-fn parse_arguments(raw: &Value) -> Value {
+fn parse_arguments_checked(raw: &Value) -> (Value, Option<String>) {
     if raw.is_object() {
-        return raw.clone();
+        return (raw.clone(), None);
+    }
+    if raw.is_null() {
+        return (json!({}), None);
     }
     if let Some(s) = raw.as_str() {
         let trimmed = s.trim();
-        if trimmed.is_empty() {
-            return json!({});
+        if trimmed.is_empty() || trimmed == "{}" {
+            return (json!({}), None);
         }
-        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
-            if parsed.is_object() {
-                return parsed;
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(parsed) if parsed.is_object() => return (parsed, None),
+            Ok(_) => {
+                return (
+                    json!({}),
+                    Some("tool arguments must be a JSON object".into()),
+                )
+            }
+            Err(err) => {
+                return (
+                    json!({}),
+                    Some(format!(
+                        "malformed or truncated JSON tool arguments: {err}"
+                    )),
+                )
             }
         }
     }
-    json!({})
+    (
+        json!({}),
+        Some("tool arguments must be a JSON object".into()),
+    )
 }
 
 fn decode_usage(
@@ -323,7 +398,7 @@ fn decode_usage(
                 0,
             ),
         };
-        if input > 0 || output > 0 {
+        if input > 0 || output > 0 || cache_read > 0 || cache_creation > 0 {
             return Usage {
                 input_tokens: input,
                 output_tokens: output,
@@ -351,13 +426,27 @@ pub fn decode_response(
     v: &Value,
     request_payload: &str,
 ) -> Result<TurnResponse, String> {
+    decode_response_for_turn(wire, v, request_payload, 0)
+}
+
+pub fn decode_response_for_turn(
+    wire: &str,
+    v: &Value,
+    request_payload: &str,
+    turn: usize,
+) -> Result<TurnResponse, String> {
     let mut texts = Vec::new();
     let mut tool_calls = Vec::new();
+    let mut reasoning = Vec::new();
     let stop_reason = match wire {
         "messages" => {
+            let truncated = text_field(&v["stop_reason"]) == "max_tokens";
             if let Some(blocks) = v["content"].as_array() {
                 for (idx, block) in blocks.iter().enumerate() {
                     match text_field(&block["type"]) {
+                        "thinking" | "redacted_thinking" => {
+                            reasoning.push(block.clone());
+                        }
                         "text" => {
                             let t = text_field(&block["text"]);
                             if !t.is_empty() {
@@ -368,14 +457,31 @@ pub fn decode_response(
                             let id = text_field(&block["id"]);
                             let name = text_field(&block["name"]);
                             if !name.is_empty() {
+                                let (mut arguments, mut parse_error) =
+                                    parse_arguments_checked(&block["input"]);
+                                if truncated
+                                    && parse_error.is_none()
+                                    && idx + 1 == blocks.len()
+                                    && arguments
+                                        .as_object()
+                                        .is_some_and(|m| m.is_empty())
+                                {
+                                    // Guard against max_tokens truncating a tool_use input into `{}`.
+                                    parse_error = Some(
+                                        "tool call truncated by max_tokens before arguments completed"
+                                            .into(),
+                                    );
+                                    arguments = json!({});
+                                }
                                 tool_calls.push(ToolCall {
                                     id: if id.is_empty() {
-                                        format!("call_{idx}")
+                                        format!("call_t{turn}_{idx}")
                                     } else {
                                         id.to_string()
                                     },
                                     name: name.to_string(),
-                                    arguments: parse_arguments(&block["input"]),
+                                    arguments,
+                                    parse_error,
                                 });
                             }
                         }
@@ -385,7 +491,13 @@ pub fn decode_response(
             }
             match text_field(&v["stop_reason"]) {
                 "tool_use" => StopReason::ToolUse,
-                "max_tokens" => StopReason::MaxTokens,
+                "max_tokens" => {
+                    if !tool_calls.is_empty() {
+                        StopReason::ToolUse
+                    } else {
+                        StopReason::MaxTokens
+                    }
+                }
                 "end_turn" | "" => {
                     if !tool_calls.is_empty() {
                         StopReason::ToolUse
@@ -400,6 +512,9 @@ pub fn decode_response(
             if let Some(out) = v["output"].as_array() {
                 for (idx, item) in out.iter().enumerate() {
                     match text_field(&item["type"]) {
+                        "reasoning" => {
+                            reasoning.push(item.clone());
+                        }
                         "function_call" => {
                             let id = text_field(&item["call_id"]);
                             let fallback_id = text_field(&item["id"]);
@@ -410,12 +525,15 @@ pub fn decode_response(
                                 } else if !fallback_id.is_empty() {
                                     fallback_id.to_string()
                                 } else {
-                                    format!("call_{idx}")
+                                    format!("call_t{turn}_{idx}")
                                 };
+                                let (arguments, parse_error) =
+                                    parse_arguments_checked(&item["arguments"]);
                                 tool_calls.push(ToolCall {
                                     id: resolved_id,
                                     name: name.to_string(),
-                                    arguments: parse_arguments(&item["arguments"]),
+                                    arguments,
+                                    parse_error,
                                 });
                             }
                         }
@@ -452,6 +570,9 @@ pub fn decode_response(
         "chat_completions" => {
             let choice = &v["choices"][0];
             let msg = &choice["message"];
+            if let Some(rc) = msg["reasoning_content"].as_str().filter(|s| !s.is_empty()) {
+                reasoning.push(json!({"reasoning_content": rc}));
+            }
             if let Some(s) = msg["content"].as_str().filter(|s| !s.is_empty()) {
                 texts.push(s.to_string());
             } else if let Some(arr) = msg["content"].as_array() {
@@ -467,14 +588,17 @@ pub fn decode_response(
                     let id = text_field(&call["id"]);
                     let name = text_field(&call["function"]["name"]);
                     if !name.is_empty() {
+                        let (arguments, parse_error) =
+                            parse_arguments_checked(&call["function"]["arguments"]);
                         tool_calls.push(ToolCall {
                             id: if id.is_empty() {
-                                format!("call_{idx}")
+                                format!("call_t{turn}_{idx}")
                             } else {
                                 id.to_string()
                             },
                             name: name.to_string(),
-                            arguments: parse_arguments(&call["function"]["arguments"]),
+                            arguments,
+                            parse_error,
                         });
                     }
                 }
@@ -504,6 +628,7 @@ pub fn decode_response(
     Ok(TurnResponse {
         text,
         tool_calls,
+        reasoning,
         stop_reason,
         usage,
     })

@@ -25,7 +25,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 
-pub const SUPPORTED_CHAT_CLIS: [&str; 14] = [
+pub const SUPPORTED_CHAT_CLIS: [&str; 15] = [
     "claude",
     "claude-exp",
     "codex",
@@ -40,6 +40,7 @@ pub const SUPPORTED_CHAT_CLIS: [&str; 14] = [
     "agy",
     "commandcode",
     "pi",
+    "builtin",
 ];
 
 const TRUNCATE_AT: usize = 1800;
@@ -1492,8 +1493,9 @@ mod tests {
     #[test]
     fn catalogue_lists_every_supported_cli() {
         let catalog: Value = serde_json::from_str(&catalog().unwrap()).unwrap();
-        assert_eq!(catalog["supportedChatClis"].as_array().unwrap().len(), 14);
+        assert_eq!(catalog["supportedChatClis"].as_array().unwrap().len(), 15);
         assert_eq!(catalog["supportedChatClis"][13], "pi");
+        assert_eq!(catalog["supportedChatClis"][14], "builtin");
     }
 
     #[test]

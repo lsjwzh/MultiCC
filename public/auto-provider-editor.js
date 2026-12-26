@@ -19,7 +19,7 @@
   // cross-CLI, and the session switches lanes when the pool picks a line on
   // another one. Mirrors AUTO_CLIS in src/providers/auto-provider-config.js, so
   // the editor offers exactly the lanes the server accepts.
-  const AUTO_CLIS = Object.freeze(['claude', 'claude-exp', 'codex', 'opencode', 'zcode', 'kimi', 'dsh', 'grok', 'qoder', 'codebuddy', 'pi', 'commandcode', 'agy']);
+  const AUTO_CLIS = Object.freeze(['claude', 'claude-exp', 'codex', 'opencode', 'zcode', 'kimi', 'dsh', 'grok', 'qoder', 'codebuddy', 'pi', 'commandcode', 'agy', 'builtin']);
   const AUTO_CLI_SET = new Set(AUTO_CLIS);
   // When a cross-CLI pool leaves the session's current lane:
   //   failover — only when no line on the current CLI is usable (the default),

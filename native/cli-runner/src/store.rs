@@ -469,6 +469,7 @@ pub fn supported_cli_name(cli: &str) -> bool {
             | "dsh"
             | "commandcode"
             | "pi"
+            | "builtin"
     )
 }
 

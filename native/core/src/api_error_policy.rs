@@ -47,7 +47,7 @@ pub const API_ERROR_SIGNATURES: [&str; 6] = [
     "The system is busy",
 ];
 
-const TRUSTED_TEXT_SOURCES: [&str; 20] = [
+const TRUSTED_TEXT_SOURCES: [&str; 21] = [
     "anthropic_event",
     "claude_result",
     "claude-exp_event",
@@ -68,6 +68,7 @@ const TRUSTED_TEXT_SOURCES: [&str; 20] = [
     "agy_event",
     "commandcode_event",
     "pi_event",
+    "builtin_event",
     "process_stderr",
     "aux_http",
     "host_interruption",
@@ -959,6 +960,7 @@ fn envelope_source(provider: &Option<JsValue>) -> &'static str {
         "agy" => "agy_event",
         "commandcode" => "commandcode_event",
         "pi" => "pi_event",
+        "builtin" => "builtin_event",
         _ => "claude_result",
     }
 }
