@@ -716,6 +716,11 @@ class _UserBubble extends StatelessWidget {
                       ),
                     ],
                   ],
+                  // User submit timestamp. Keep the same compact, local-clock
+                  // format as assistant replies so both sides of a turn show
+                  // when they were persisted.
+                  if (_TimingLine.hasContent(message.timestamp, null))
+                    _TimingLine(timestamp: message.timestamp),
                   _TaskAttributionTail(message: message, isUser: true),
                 ],
               ),

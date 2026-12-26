@@ -1184,7 +1184,7 @@
       }
     }
 
-    function createUserNode(text, clientMsgId) {
+    function createUserNode(text, clientMsgId, timestamp) {
       const unattended = parseUnattendedMarker(text);
       if (unattended) return renderUnattendedNode(unattended.text, { clientMsgId });
       const injected = parseSystemInject(text);
@@ -1192,6 +1192,12 @@
       if (!injected) {
         node.className = 'msg user';
         renderUserMediaInto(node, asText(text));
+        // The two-argument live path is stamped at submit time. History replay
+        // passes a third argument, including undefined, so old records without
+        // a persisted ts remain without a fabricated time.
+        const shownTimestamp = arguments.length < 3 ? Date.now() : timestamp;
+        const timing = buildTimingLine({ role: 'user', ts: shownTimestamp });
+        if (timing) node.appendChild(timing);
       }
       if (clientMsgId) node.dataset.clientMsgId = clientMsgId;
       return node;
@@ -1230,7 +1236,7 @@
     }
 
     function renderUser(message) {
-      const node = createUserNode(message.content, message.clientMsgId);
+      const node = createUserNode(message.content, message.clientMsgId, message.ts);
       // The injected card never carries the 「🔁 后台任务回流」 footnote: its own
       // title already says which background tasks came back.
       if (!node.classList.contains('system-inject')

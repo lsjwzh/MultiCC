@@ -261,6 +261,10 @@
       text-align: right;
       opacity: .52;
     }
+    .msg.user > .msg-timing {
+      color: rgba(255, 255, 255, .72) !important;
+      justify-content: flex-end;
+    }
     .msg.system-msg {
       align-self: center;
       background: transparent;
