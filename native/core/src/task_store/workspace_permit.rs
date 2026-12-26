@@ -18,6 +18,14 @@ fn active(lease: &Value) -> bool {
     )
 }
 
+/// Lease identity is immutable for one workspace execution. Late cleanup
+/// paths use this predicate before mutating durable state.
+fn same_lease(lease: &Value, writer: &Value) -> bool {
+    lease["id"] == writer["leaseId"]
+        && lease["sessionId"] == writer["sessionId"]
+        && lease["generation"] == writer["generation"]
+}
+
 fn budget(input: &Value, key: &str) -> Result<usize> {
     input[key]
         .as_u64()
@@ -429,10 +437,7 @@ impl TaskStore {
             // successful stop into `writer_lease_stale`.
             let workspace = text(&writer["workspaceId"]);
             let current = store.get(LEASE, workspace)?;
-            let same_lease = current["id"] == writer["leaseId"]
-                && current["sessionId"] == writer["sessionId"]
-                && current["generation"] == writer["generation"];
-            if !same_lease || !active(&current) {
+            if !same_lease(&current, writer) || !active(&current) {
                 return Ok(());
             }
             let mut update = writer.clone();
@@ -635,11 +640,11 @@ impl TaskStore {
         self.atomic(|store| {
             let workspace = text(&writer["workspaceId"]);
             let mut current = store.get(LEASE, workspace)?;
-            if current["id"] != writer["leaseId"]
-                || current["generation"] != writer["generation"]
-                || current["sessionId"] != writer["sessionId"]
-            {
-                return Err("workspace_lease_stale".into());
+            if !same_lease(&current, writer) {
+                // Recovery callbacks may arrive after the host has already
+                // released or reassigned this workspace. There is no state
+                // left for this callback to repair.
+                return Ok(());
             }
             if current["state"] == "released" {
                 return Ok(());
@@ -770,6 +775,12 @@ impl TaskStore {
                 return Err("workspace_lease_stale".into());
             }
             if !active(&current) {
+                if input["state"] == "released" {
+                    // Releasing the same lease twice is a terminal idempotent
+                    // transition. Identity was checked above, so this cannot
+                    // affect a replacement lease.
+                    return Ok(current);
+                }
                 return Err("workspace_lease_released".into());
             }
             if input["state"] == "released" {
