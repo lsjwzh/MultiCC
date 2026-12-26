@@ -2,9 +2,12 @@
 
 All notable changes to MultiCC are documented in this file.
 
-## v2.27.23 - Gemini Web2API plugin built-in HTTP forwarder (2026-12-24)
+## v2.27.23 - Multi-CLI local terminal switcher, Aux AI Executor, and Gemini Web2API forwarder (2026-12-26)
 
+- **Switch the local terminal between multiple CLI engines**: the provider hub gains a multi-CLI local terminal switcher with local proxy sync, adding OpenCode, ZCode, and Kimi support alongside the existing engines so a session can jump between locally installed CLIs from one place.
+- **Run Aux jobs through the built-in AI Executor**: the Aux Agent adds audit fixes, built-in diagnostics, and a Built-in AI Executor CLI option, so cron and Aux job execution can ride on the resident executor instead of an external CLI.
 - **Forward requests through the `gemini-web2api` plugin (0.2.0)**: the plugin now includes a built-in HTTP forwarder, so clients can reach the supervised Web2API service through the plugin port or the MultiCC service route. It also adds peer and supervisor improvements and a refreshed status UI.
+- Speed up local Rust builds: 4-way cargo jobs with a nice-wrapped fast test loop, a pinned toolchain, and a low-impact cargo wrapper so builds yield to foreground load.
 - Upgrade Android and iOS to **2.50.22 (build 226)** with refreshed CLI display names.
 - Fix the runtime-write inventory anchor for the portable Git directory after its logic moved into `multicc_core::git_binary`, and raise the generated i18n catalog line budget.
 
