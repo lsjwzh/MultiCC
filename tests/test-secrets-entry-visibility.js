@@ -46,7 +46,7 @@ const airSecrets = read('public/air-secrets.js');
 test('Air keeps the vault in data and security, and its header is not the raw mode key', () => {
   assertContains(airAdmin, /^\s{4}secrets: \[t\('airAdminPanelSecrets'\)/m,
     'the vault panel must be registered in legacyPanels');
-  assertContains(airAdmin, /\['airSettingsData', \['secrets', 'storage'\]\]/,
+  assertContains(airAdmin, /\['airSettingsData', \['secrets', 'gitauth', 'storage'\]\]/,
     'the vault remains reachable in Settings → Data and security');
   assert.ok(!airHtml.includes('id="console-secrets"'), 'the console no longer duplicates the vault entry');
   assertContains(airHtml, /id="side-more"[^>]*data-air-view="settings"/, 'the sidebar opens Settings');

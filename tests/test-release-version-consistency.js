@@ -106,16 +106,16 @@ test('core runner covers every selected path and expands declared variants', () 
   assert.ok(manifest.tests.some(entry => entry.path === 'app/test/remote_ime_controller_test.dart'
     && entry.tier === 'flow' && entry.lane === 'flutter'));
   // Pure-Rust core tier after retiring server.js, native/addon, and legacy
-  // Node-backend differential/unit tests: 54 entries (22 deterministic,
-  // 0 isolated, 32 Flutter), 23 planned commands (22 Node + 1 batched Flutter).
-  assert.equal(core.length, 54, 'the reviewed core set changed; re-audit the release tier');
-  assert.equal(plan.entries.length, 54);
+  // Node-backend differential/unit tests: 55 entries (23 deterministic,
+  // 0 isolated, 32 Flutter), 24 planned commands (23 Node + 1 batched Flutter).
+  assert.equal(core.length, 55, 'the reviewed core set changed; re-audit the release tier');
+  assert.equal(plan.entries.length, 55);
   // The employee picker and chat memory are hermetic core regressions.
   for (const path of ['tests/test-air-employee-picker.js', 'tests/test-chat-employee-memory.js']) {
     assert.ok(core.some(entry => entry.path === path && entry.lane === 'deterministic'), `${path} must stay core`);
   }
   assert.ok(plan.entries.every(entry => RELEASE_CORE_LANES.includes(entry.lane)));
-  assert.equal(core.filter(entry => entry.lane === 'deterministic').length, 22);
+  assert.equal(core.filter(entry => entry.lane === 'deterministic').length, 23);
   assert.equal(core.filter(entry => entry.lane === 'isolated').length, 0);
   assert.equal(core.filter(entry => entry.lane === 'flutter').length, 32,
     'the reviewed non-UI Flutter core set changed; re-audit it before release');
@@ -125,8 +125,8 @@ test('core runner covers every selected path and expands declared variants', () 
   )).sort();
   const plannedPaths = plan.commands.flatMap(command => command.paths).sort();
   assert.deepEqual(plannedPaths, expectedPaths, 'the runner must neither skip nor add manifest paths');
-  assert.equal(plan.commands.length, 23,
-    '22 Node entries and one batched Flutter command are expected');
+  assert.equal(plan.commands.length, 24,
+    '23 Node entries and one batched Flutter command are expected');
 
   const presentationSuites = new Map([
     ['tests/test-chat-history-view.js', 'other'],
