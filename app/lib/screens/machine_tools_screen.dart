@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../i18n.dart';
 import '../services/machine_service.dart';
 import '../services/settings_service.dart';
+import '../utils/cli_display.dart';
 import '../widgets/air/air_ops.dart';
 import '../widgets/air/air_ops_store.dart';
 
@@ -183,14 +184,15 @@ class _MachineCliScreenState extends State<MachineCliScreen> {
         {'engine': label, 'cliVersion': cliRange},
       );
     }
-    final showAction = !available || updateAvailable || compatAhead;
+    final bundledOnly = cliIsBundled(entry.key) && cliUpdateOf(entry.key)?.auto != true;
+    final showAction = !bundledOnly && (!available || updateAvailable || compatAhead);
     final actionText = !available
         ? t('airCliUpdateInstall')
         : compatAhead
         ? t('airCliUpdateAlign', {'version': compatCli})
         : t('airCliUpdateUpgrade');
     return ListTile(
-      title: Text(entry.key),
+      title: Text(cliFamilyName(entry.key)),
       subtitle: Text(
         compatLine != null ? '$statusLine\n$compatLine' : statusLine,
       ),

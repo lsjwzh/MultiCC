@@ -300,13 +300,16 @@ class _RunChipState extends State<RunChip> {
   String _fixedLabel(SessionCli cli, SessionCliConfig? runtime) {
     final parts = <String>[cliDisplayName(cli.name)];
     if (cli.supportsProvider) {
+      final rawProvider = runtime?.provider;
       parts.add(
-        runProviderChipLabel(
-          runtime?.provider,
-          providers: _providers,
-          resolved: runtime?.providerName,
-          model: runtime?.model,
-        ),
+        cli == SessionCli.builtin && (rawProvider == null || rawProvider.isEmpty)
+            ? ((runtime?.providerName ?? '').isNotEmpty ? runtime!.providerName! : 'AI 助手默认')
+            : runProviderChipLabel(
+                rawProvider,
+                providers: _providers,
+                resolved: runtime?.providerName,
+                model: runtime?.model,
+              ),
       );
     } else if (cli == SessionCli.agy) {
       final snap = AgyAccountsService.cachedFor(widget.settings);

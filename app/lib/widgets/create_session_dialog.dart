@@ -518,10 +518,22 @@ class CreateSessionDialogState extends State<CreateSessionDialog> {
     }
     final opts = prov?['modelOptions'];
     if (opts is List && opts.isNotEmpty) {
+      if (_pickedCli == SessionCli.builtin) {
+        return [
+          const MapEntry('', '默认（跟随 Provider / AI 助手配置）'),
+          ...opts
+              .map((m) => m.toString())
+              .where((s) => s.trim().isNotEmpty)
+              .map((s) => MapEntry<String, String>(s, s)),
+        ];
+      }
       return opts
           .map((m) => m.toString())
           .map((s) => MapEntry<String, String>(s, s))
           .toList();
+    }
+    if (_pickedCli == SessionCli.builtin) {
+      return const [MapEntry('', '默认（跟随 Provider / AI 助手配置）')];
     }
     // Empty provider follows the configured default provider for this CLI:
     // Codex should still show GPT / XF model choices instead of a Claude list.
@@ -1034,6 +1046,8 @@ class CreateSessionDialogState extends State<CreateSessionDialog> {
                         child: Text(
                           _pickedCli == SessionCli.opencode
                               ? 'OpenCode 原生配置（全部模型）'
+                              : _pickedCli == SessionCli.builtin
+                              ? '默认（跟随 AI 助手配置）'
                               : t('defaultLogin'),
                           style: const TextStyle(color: Color(0xFF233249)),
                         ),
@@ -1057,6 +1071,8 @@ class CreateSessionDialogState extends State<CreateSessionDialog> {
                       Text(
                         _pickedCli == SessionCli.opencode
                             ? 'OpenCode 原生配置（全部模型）'
+                            : _pickedCli == SessionCli.builtin
+                            ? '默认（跟随 AI 助手配置）'
                             : t('defaultLogin'),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
@@ -1234,6 +1250,8 @@ class CreateSessionDialogState extends State<CreateSessionDialog> {
                         ? 'Grok 模型 ID'
                         : _pickedCli == SessionCli.pi
                         ? 'Pi 模型 ID（provider/model 或 model）'
+                        : _pickedCli == SessionCli.builtin
+                        ? '模型 ID（如 claude-sonnet-4-6 / gpt-5.4）'
                         : t('codexModelIdHint'),
                   ),
                   autofocus: true,
