@@ -1,6 +1,9 @@
 [build]
-# Keep local builds single-core so the host stays responsive.
-jobs = 1
+# 4 parallel jobs keeps the host responsive (well below core count) while
+# cutting wall-clock build time ~4x versus the previous single-core cap.
+# Interactive loops should additionally run cargo under `nice -n 19`
+# (see scripts/test-fast.sh) so rustc yields instantly to foreground load.
+jobs = 4
 # Cargo 1.91+ shared intermediate build directory: all git worktrees reuse
 # compiled dependencies and incremental caches without colliding on final
 # binaries under each checkout's native/target/.
@@ -19,10 +22,13 @@ rustflags = ["-C", "target-cpu=x86-64"]
 rustflags = ["-C", "target-cpu=x86-64"]
 
 [env]
-RAYON_NUM_THREADS = "1"
-NUM_JOBS = "1"
-MAKEFLAGS = "-j1"
-CMAKE_BUILD_PARALLEL_LEVEL = "1"
+RAYON_NUM_THREADS = "4"
+NUM_JOBS = "4"
+MAKEFLAGS = "-j4"
+CMAKE_BUILD_PARALLEL_LEVEL = "4"
+# Kept at 1 deliberately: within-binary test execution stays serial to avoid
+# port/file collisions between tests. Cross-binary parallelism comes from
+# cargo-nextest running test binaries concurrently.
 RUST_TEST_THREADS = "1"
 # cc-rs appends the exact-target spelling last, after generic/underscored flags.
 # force prevents an inherited target-specific -march=native from replacing it.
