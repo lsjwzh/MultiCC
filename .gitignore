@@ -244,3 +244,6 @@ services/openrouter-usage/
 
 # local release build cache
 .release-target/
+
+# Runtime-generated desktop-guard PATH shims (created by multicc-gateway)
+/desktop-guard/
