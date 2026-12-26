@@ -511,8 +511,22 @@ pub async fn handle(
     body: &Value,
 ) -> Response<Body> {
     if matches!(route, Route::SessionsGet) {
-        return match crate::ws_chat_native::session_list::list(app).await {
-            Ok(rows) => ok(ctx, rows),
+        return match crate::ws_chat_native::session_list::list_bytes(app).await {
+            Ok((bytes, etag)) => {
+                let body = if express::is_fresh(&ctx.headers, &etag) {
+                    Vec::new()
+                } else {
+                    bytes.as_ref().clone()
+                };
+                express::send_with_etag(
+                    ctx,
+                    200,
+                    "application/json; charset=utf-8",
+                    body,
+                    &[],
+                    &etag,
+                )
+            }
             Err(error) => {
                 eprintln!("[multicc-gateway] session list failed: {error}");
                 express::error(ctx, 500, "session list unavailable")

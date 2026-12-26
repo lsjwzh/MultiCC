@@ -51,6 +51,8 @@ impl Queue {
             cancelled INTEGER NOT NULL DEFAULT 0, ok INTEGER, answer TEXT, transport TEXT);
             CREATE INDEX IF NOT EXISTS aux_state ON jobs(state,interactive DESC,seq);
             CREATE INDEX IF NOT EXISTS aux_history ON jobs(ended,seq);
+            CREATE INDEX IF NOT EXISTS aux_done_ok_ended ON jobs(state,ok,ended);
+            CREATE INDEX IF NOT EXISTS aux_serial_done ON jobs(state,serial_key,ended DESC,seq DESC);
             CREATE TABLE IF NOT EXISTS stats(id INTEGER PRIMARY KEY,health TEXT NOT NULL);",
         )
         .map_err(invalid)?;
@@ -70,6 +72,13 @@ impl Queue {
             db,
             pool: pool as i64,
         })
+    }
+    pub fn queue_depth(&self) -> Result<i64> {
+        self.db
+            .query_row("SELECT count(*) FROM jobs WHERE state='queued'", [], |r| {
+                r.get(0)
+            })
+            .map_err(invalid)
     }
     pub fn contains(&self, id: &str) -> Result<bool> {
         self.db
@@ -299,10 +308,7 @@ impl Queue {
             .db
             .prepare(
                 "SELECT id,payload,started,ended,transport,answer,ok,cancelled FROM (
-             SELECT * FROM jobs WHERE state='done' AND started IS NOT NULL
-             AND COALESCE(NULLIF(json_extract(payload,'$.meta.sessionName'),''),
-                          NULLIF(json_extract(payload,'$.meta.sid'),''),
-                          json_extract(payload,'$.meta.sessionId')) = ?
+             SELECT * FROM jobs WHERE state='done' AND serial_key=? AND started IS NOT NULL
              ORDER BY ended DESC,seq DESC LIMIT 200) ORDER BY ended,seq",
             )
             .map_err(invalid)?;
@@ -427,5 +433,206 @@ impl Queue {
             rows.drain(..rows.len().min(limit.unsigned_abs() as usize));
         }
         Ok(json!(rows))
+    }
+
+    /// Reclaim space from historical completed jobs in bounded batches:
+    /// - Phase A strips heavy `prompt`/`systemPrompt` from done jobs older than
+    ///   the newest `keep_full_payload_rows`, preserving `type`, `meta`, and `"[pruned]"`.
+    /// - Phase B deletes done jobs older than `max_age_ms` beyond the newest
+    ///   `keep_total_rows`.
+    /// Returns `(stripped_payloads, deleted_rows)`.
+    pub fn prune_done(
+        &mut self,
+        keep_full_payload_rows: i64,
+        keep_total_rows: i64,
+        max_age_ms: i64,
+        batch_size: i64,
+    ) -> Result<(usize, usize)> {
+        let keep_full = keep_full_payload_rows.max(0);
+        let keep_total = keep_total_rows.max(keep_full);
+        let batch = batch_size.max(1);
+        let mut stripped = 0usize;
+        let mut deleted = 0usize;
+
+        let full_cutoff: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT seq FROM jobs WHERE state='done' ORDER BY seq DESC LIMIT 1 OFFSET ?",
+                [keep_full],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(invalid)?;
+
+        if let Some(cutoff_seq) = full_cutoff {
+            let candidates: Vec<(i64, String)> = {
+                let mut stmt = self
+                    .db
+                    .prepare(
+                        "SELECT seq, payload FROM jobs
+                         WHERE state='done' AND seq <= ? AND length(payload) > 512
+                         ORDER BY seq ASC LIMIT ?",
+                    )
+                    .map_err(invalid)?;
+                let rows = stmt
+                    .query_map(params![cutoff_seq, batch], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(invalid)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(invalid)?;
+                rows
+            };
+            if !candidates.is_empty() {
+                let tx = self.db.transaction().map_err(invalid)?;
+                for (seq, raw) in candidates {
+                    let Ok(mut job) = serde_json::from_str::<Value>(&raw) else {
+                        continue;
+                    };
+                    let Some(obj) = job.as_object_mut() else {
+                        continue;
+                    };
+                    let had_heavy = obj.contains_key("systemPrompt")
+                        || obj
+                            .get("prompt")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s != "[pruned]");
+                    if !had_heavy {
+                        continue;
+                    }
+                    obj.remove("systemPrompt");
+                    obj.insert("prompt".into(), json!("[pruned]"));
+                    let compact = job.to_string();
+                    tx.execute(
+                        "UPDATE jobs SET payload=? WHERE seq=?",
+                        params![compact, seq],
+                    )
+                    .map_err(invalid)?;
+                    stripped += 1;
+                }
+                tx.commit().map_err(invalid)?;
+            }
+        }
+
+        let total_cutoff: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT seq FROM jobs WHERE state='done' ORDER BY seq DESC LIMIT 1 OFFSET ?",
+                [keep_total],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(invalid)?;
+
+        if let Some(cutoff_seq) = total_cutoff {
+            let expire_before = now().saturating_sub(max_age_ms.max(0));
+            let tx = self.db.transaction().map_err(invalid)?;
+            deleted = tx
+                .execute(
+                    "DELETE FROM jobs WHERE seq IN (
+                        SELECT seq FROM jobs
+                        WHERE state='done' AND seq <= ? AND ended IS NOT NULL AND ended < ?
+                        ORDER BY seq ASC LIMIT ?
+                    )",
+                    params![cutoff_seq, expire_before, batch],
+                )
+                .map_err(invalid)?;
+            tx.commit().map_err(invalid)?;
+        }
+
+        if stripped > 0 || deleted > 0 {
+            let _ = self.db.execute_batch("PRAGMA optimize;");
+        }
+        Ok((stripped, deleted))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-aux-jobs-{tag}-{}-{}",
+            std::process::id(),
+            now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn queue_depth_indexes_and_prune_done_work() {
+        let dir = temp_dir("prune");
+        let mut q = Queue::open(&dir).unwrap();
+        assert_eq!(q.queue_depth().unwrap(), 0);
+
+        let big_prompt = "x".repeat(800);
+        for i in 0..6 {
+            let id = format!("job_{i}");
+            let job = json!({
+                "type": "intent_classify",
+                "prompt": big_prompt,
+                "systemPrompt": "secret system",
+                "meta": {"sessionId": "sess_1", "turnId": format!("t_{i}")}
+            });
+            assert!(q.enqueue(&id, &job, false).unwrap());
+        }
+        assert_eq!(q.queue_depth().unwrap(), 6);
+
+        let transport = json!({});
+        let outcome = Ok("ok".to_owned());
+        while let Some((id, _)) = q.claim().unwrap() {
+            assert!(q.finish(&id, &transport, &outcome).unwrap());
+        }
+        assert_eq!(q.queue_depth().unwrap(), 0);
+
+        // Backdate oldest 2 rows so Phase B can delete them.
+        let ancient = now() - 20 * 86_400_000;
+        q.db.execute(
+            "UPDATE jobs SET ended=? WHERE id IN ('job_0','job_1')",
+            [ancient],
+        )
+        .unwrap();
+
+        let runs = q.session_runs("sess_1").unwrap();
+        assert_eq!(runs.len(), 6);
+
+        // Verify covering index is used for status count.
+        let plan: String = q
+            .db
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT count(*),max(ended) FROM jobs WHERE state='done' AND ok=1",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("aux_done_ok_ended"),
+            "expected aux_done_ok_ended in plan, got: {plan}"
+        );
+
+        let (stripped, deleted) = q.prune_done(2, 4, 14 * 86_400_000, 100).unwrap();
+        assert_eq!(stripped, 4);
+        assert_eq!(deleted, 2);
+
+        // Newest 2 retain full prompt, middle 2 keep metadata with "[pruned]".
+        let p_old: String =
+            q.db.query_row("SELECT payload FROM jobs WHERE id='job_2'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let v_old: Value = serde_json::from_str(&p_old).unwrap();
+        assert_eq!(v_old["prompt"], "[pruned]");
+        assert!(v_old.get("systemPrompt").is_none());
+        assert_eq!(v_old["meta"]["sessionId"], "sess_1");
+
+        let p_new: String =
+            q.db.query_row("SELECT payload FROM jobs WHERE id='job_5'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let v_new: Value = serde_json::from_str(&p_new).unwrap();
+        assert_eq!(v_new["prompt"], big_prompt);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

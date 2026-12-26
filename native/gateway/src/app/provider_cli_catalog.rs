@@ -1,11 +1,43 @@
 //! Text model listings use the vendor parsers and the same cache lifetimes as the addon.
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     path::Path,
     process::Stdio,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
+
+const NEG_TTL: Duration = Duration::from_secs(60);
+
+fn neg_cache() -> &'static Mutex<HashMap<String, (Instant, &'static str)>> {
+    static NEG_CACHE: OnceLock<Mutex<HashMap<String, (Instant, &'static str)>>> = OnceLock::new();
+    NEG_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn neg_lookup(key: &str, now: Instant) -> Option<&'static str> {
+    let mut map = neg_cache().lock().ok()?;
+    match map.get(key) {
+        Some((at, err)) if now.saturating_duration_since(*at) < NEG_TTL => Some(*err),
+        Some(_) => {
+            map.remove(key);
+            None
+        }
+        None => None,
+    }
+}
+
+fn neg_record(key: String, err: &'static str, now: Instant) {
+    if let Ok(mut map) = neg_cache().lock() {
+        map.insert(key, (now, err));
+    }
+}
+
+fn neg_clear(key: &str) {
+    if let Ok(mut map) = neg_cache().lock() {
+        map.remove(key);
+    }
+}
 
 use multicc_core::{cli_catalog_host as open_code, js, vendor_model_catalog::Vendor};
 use serde_json::{json, Value};
@@ -132,6 +164,12 @@ pub(super) async fn query(
             return Ok(json!({"models":models,"source":"cache","cached":true}));
         }
     }
+    let neg_key = format!("{}:{}", home.display(), catalog.slug());
+    if !refresh && cached.is_none() {
+        if let Some(err) = neg_lookup(&neg_key, issued) {
+            return Err(err);
+        }
+    }
     let (models, source, valid) = if let Some(vendor) = vendor {
         let (bin, arg, timeout, limit) = match catalog {
             Catalog::Qoder => ("qoderclicn", "--list-models", 15_000, 262_144),
@@ -174,10 +212,41 @@ pub(super) async fn query(
             ),
         }
     } else {
-        opencode(home).await?
+        match opencode(home).await {
+            Ok(res) => {
+                neg_clear(&neg_key);
+                res
+            }
+            Err(err) => {
+                neg_record(neg_key, err, Instant::now());
+                return Err(err);
+            }
+        }
     };
     if valid {
         *cached = Some((Instant::now(), models.clone()));
     }
     Ok(json!({"models":models,"source":source,"cached":false}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negative_cache_short_circuits_until_ttl_or_clear() {
+        let key = format!("test-neg-{}", std::process::id());
+        let t0 = Instant::now();
+        neg_clear(&key);
+        assert_eq!(neg_lookup(&key, t0), None);
+        neg_record(key.clone(), "opencode models unavailable", t0);
+        assert_eq!(
+            neg_lookup(&key, t0 + Duration::from_secs(5)),
+            Some("opencode models unavailable")
+        );
+        assert_eq!(neg_lookup(&key, t0 + NEG_TTL), None);
+        neg_record(key.clone(), "opencode models unavailable", t0);
+        neg_clear(&key);
+        assert_eq!(neg_lookup(&key, t0 + Duration::from_secs(1)), None);
+    }
 }

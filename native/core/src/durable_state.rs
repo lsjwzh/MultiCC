@@ -486,6 +486,8 @@ pub(crate) fn save_compact_with_unlocked(
         .map_err(|_| "STATE_WRITE_FAILED: state write failed".into())
 }
 
+const COMPACT_WRITE_THRESHOLD_BYTES: usize = 64 * 1024;
+
 pub(crate) fn write_compact_unlocked(
     file: &Path,
     kind: &str,
@@ -494,9 +496,16 @@ pub(crate) fn write_compact_unlocked(
     data: Option<&str>,
 ) -> Result<(), crate::state_file::WriteFailure> {
     let compact = envelope(kind, version, data);
+    let owned_pretty;
+    let payload = if kind == "sessions" || compact.len() > COMPACT_WRITE_THRESHOLD_BYTES {
+        compact.as_bytes()
+    } else {
+        owned_pretty = pretty_compact(&compact);
+        owned_pretty.as_bytes()
+    };
     crate::state_file::write_bytes_atomic_with(
         file,
-        pretty_compact(&compact).as_bytes(),
+        payload,
         crate::state_file::AtomicWriteOptions::default(),
         || {
             rotate_backups(file, rotate);
@@ -672,5 +681,38 @@ mod tests {
         assert_eq!(fs::read(backup(&file, 2)).unwrap(), b"previous");
         assert_eq!(fs::read(backup(&file, 3)).unwrap(), b"older");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sessions_write_compact_while_small_config_stays_pretty() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-state-compact-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let sessions_file = dir.join("sessions.json");
+        save_compact(&sessions_file, "sessions", r#"[{"id":"s1","label":"a"}]"#).unwrap();
+        let sessions_raw = fs::read_to_string(&sessions_file).unwrap();
+        assert!(
+            !sessions_raw.contains('\n'),
+            "sessions.json should be written compactly without newlines"
+        );
+        let parsed = load_or_recover(&sessions_file).unwrap().unwrap();
+        assert!(matches!(parsed, JsValue::Array(ref rows) if rows.len() == 1));
+
+        let small_file = dir.join("directories.json");
+        save_compact(&small_file, "directories", r#"[{"id":"d1"}]"#).unwrap();
+        let small_raw = fs::read_to_string(&small_file).unwrap();
+        assert!(
+            small_raw.contains('\n'),
+            "small state files should remain pretty-printed"
+        );
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

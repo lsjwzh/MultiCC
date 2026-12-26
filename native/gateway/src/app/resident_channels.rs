@@ -591,7 +591,10 @@ pub(crate) async fn start(app: &Arc<App>, port: u16) -> Worker {
     let _ = started.await;
     Worker(stop, join)
 }
-fn usage(root: &Path) -> Vec<Value> {
+fn usage(
+    root: &Path,
+    records: Option<&multicc_core::session_records::SessionRecords>,
+) -> Vec<Value> {
     let mut result = vec![];
     for sub in items(&read(&root.join("channel-subscriptions.json"))["subscriptions"]) {
         let p = sub["plugin"].as_str().unwrap_or("");
@@ -620,6 +623,28 @@ fn usage(root: &Path) -> Vec<Value> {
     for rule in items(&read(&root.join("event_rules.json"))["rules"]) {
         add(rule);
     }
+    if let Some(records) = records {
+        if let Ok(rows) = records.read(|tables| {
+            let mut found = Vec::new();
+            for session in tables.sessions.values() {
+                if let Some(multicc_core::js::JsValue::Array(triggers)) = session.get("triggers") {
+                    for t in triggers {
+                        if let Some(multicc_core::js::JsValue::String(kind)) = t.get("type") {
+                            if kind == "event" {
+                                found.push(multicc_core::js::to_serde(&t));
+                            }
+                        }
+                    }
+                }
+            }
+            found
+        }) {
+            for t in &rows {
+                add(t);
+            }
+            return result;
+        }
+    }
     for session in super::directory_list::records(&root.join("sessions.json")).unwrap_or_default() {
         for t in items(&session["triggers"]) {
             if t["type"] == "event" {
@@ -639,8 +664,11 @@ pub(crate) async fn list(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
         .map(|v| v.lock().unwrap().clone())
         .collect();
     let root = app.data_root.clone();
-    match tokio::task::spawn_blocking(move || plugin_routes::shape_channels(&rows, &usage(&root)))
-        .await
+    let records = app.session_records().ok();
+    match tokio::task::spawn_blocking(move || {
+        plugin_routes::shape_channels(&rows, &usage(&root, records.as_deref()))
+    })
+    .await
     {
         Ok(Ok(rows)) => express::send(
             ctx,

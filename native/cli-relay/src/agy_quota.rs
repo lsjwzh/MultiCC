@@ -10,16 +10,20 @@ use multicc_core::agy_remote::{
 use multicc_core::egress_plugin::{EgressBinding, LOOPBACK_NO_PROXY};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{io::AsyncReadExt, process::Command, sync::Mutex};
 
 const TTL: Duration = Duration::from_secs(60);
+const SWR_TTL: Duration = Duration::from_secs(600);
 const FAIL_TTL: Duration = Duration::from_secs(30);
 const MAX_OUTPUT: u64 = 1024 * 1024;
 /// `(when, payload, ok)` — failures are cached for `FAIL_TTL` so a signed-out,
@@ -27,6 +31,38 @@ const MAX_OUTPUT: u64 = 1024 * 1024;
 type CacheSlot = Option<(Instant, Value, bool)>;
 type CacheMap = HashMap<String, Arc<Mutex<CacheSlot>>>;
 static CACHE: OnceLock<Mutex<CacheMap>> = OnceLock::new();
+static INVALIDATION_GEN: AtomicU64 = AtomicU64::new(0);
+static IN_FLIGHT: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
+
+struct InFlightGuard {
+    key: String,
+}
+
+impl InFlightGuard {
+    fn try_acquire(key: &str) -> Option<Self> {
+        let mut set = IN_FLIGHT
+            .get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+            .lock()
+            .ok()?;
+        if set.insert(key.to_owned()) {
+            Some(Self {
+                key: key.to_owned(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Some(set) = IN_FLIGHT.get() {
+            if let Ok(mut guard) = set.lock() {
+                guard.remove(&self.key);
+            }
+        }
+    }
+}
 
 const GRAY: &str = "#8b949e";
 const RED: &str = "#f85149";
@@ -457,21 +493,54 @@ async fn slot_for(cache_key: &str) -> Arc<Mutex<CacheSlot>> {
 
 async fn cached_query<F, Fut>(cache_key: &str, force: bool, producer: F) -> Value
 where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = (Value, bool)>,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = (Value, bool)> + Send + 'static,
 {
     let slot = slot_for(cache_key).await;
+    if !force {
+        let guard = slot.lock().await;
+        if let Some((when, value, ok)) = guard.as_ref() {
+            let elapsed = when.elapsed();
+            let ttl = if *ok { TTL } else { FAIL_TTL };
+            if elapsed < ttl {
+                return value.clone();
+            }
+            if *ok && elapsed < SWR_TTL {
+                let stale = value.clone();
+                drop(guard);
+                if let Some(in_flight) = InFlightGuard::try_acquire(cache_key) {
+                    let slot_bg = Arc::clone(&slot);
+                    let generation = INVALIDATION_GEN.load(Ordering::Acquire);
+                    tokio::spawn(async move {
+                        let _guard = in_flight;
+                        let (fresh, fresh_ok) = producer().await;
+                        if INVALIDATION_GEN.load(Ordering::Acquire) == generation {
+                            let mut slot_guard = slot_bg.lock().await;
+                            if INVALIDATION_GEN.load(Ordering::Acquire) == generation {
+                                *slot_guard = Some((Instant::now(), fresh, fresh_ok));
+                            }
+                        }
+                    });
+                }
+                return stale;
+            }
+        }
+    }
+    let generation = INVALIDATION_GEN.load(Ordering::Acquire);
     let mut guard = slot.lock().await;
     if !force {
         if let Some((when, value, ok)) = guard.as_ref() {
+            let elapsed = when.elapsed();
             let ttl = if *ok { TTL } else { FAIL_TTL };
-            if when.elapsed() < ttl {
+            if elapsed < ttl {
                 return value.clone();
             }
         }
     }
     let (value, ok) = producer().await;
-    *guard = Some((Instant::now(), value.clone(), ok));
+    if INVALIDATION_GEN.load(Ordering::Acquire) == generation {
+        *guard = Some((Instant::now(), value.clone(), ok));
+    }
     value
 }
 
@@ -486,8 +555,10 @@ pub async fn query_local_account(
     force: bool,
 ) -> Value {
     let cache_key = format!("local:{account_id}");
-    cached_query(&cache_key, force, || async {
-        let proxy_url = if let Some(binding) = egress_binding {
+    let account_home = account_home.to_path_buf();
+    let egress_binding = egress_binding.cloned();
+    cached_query(&cache_key, force, move || async move {
+        let proxy_url = if let Some(binding) = egress_binding.as_ref() {
             match crate::egress_runtime::resolve_egress_proxy_url(binding).await {
                 Ok(url) => Some(url),
                 Err(err) => {
@@ -503,7 +574,7 @@ pub async fn query_local_account(
         };
         let result = tokio::time::timeout(
             Duration::from_secs(35),
-            fetch_local_with_env(Some(account_home), proxy_url.as_deref()),
+            fetch_local_with_env(Some(&account_home), proxy_url.as_deref()),
         )
         .await
         .ok()
@@ -531,6 +602,7 @@ fn parse_query_flag<'a>(original_url: &'a str, name: &str) -> Option<&'a str> {
 /// The cached bar is the previous account's quota, so an account switch must
 /// drop it instead of waiting out the TTL.
 pub async fn invalidate() {
+    INVALIDATION_GEN.fetch_add(1, Ordering::AcqRel);
     if let Some(cache) = CACHE.get() {
         cache.lock().await.clear();
     }
@@ -577,7 +649,7 @@ pub async fn query_url(original_url: &str) -> Value {
         }
         Ok(Some(ResolvedAgyAccount::Remote { id, remote, .. })) if remote.is_relay() => {
             let cache_key = format!("relay:{id}");
-            cached_query(&cache_key, force, || async {
+            cached_query(&cache_key, force, move || async move {
                 match fetch_relay_quota(&remote, force).await {
                     Ok(v) => (v, true),
                     Err(RelayQuotaError::Revoked) => {
@@ -609,7 +681,7 @@ pub async fn query_url(original_url: &str) -> Value {
         }
         Ok(Some(ResolvedAgyAccount::Remote { id, remote, .. })) => {
             let cache_key = format!("ssh:{id}");
-            cached_query(&cache_key, force, || async {
+            cached_query(&cache_key, force, move || async move {
                 match fetch_ssh_quota(&remote).await {
                     Ok(v) => (v, true),
                     Err(detail) => (
@@ -917,5 +989,78 @@ printf '%s\n' '{"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[
         std::env::remove_var("MULTICC_SSH_BIN");
         invalidate().await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn cached_query_swr_returns_stale_immediately_and_refreshes_in_background() {
+        let key = format!("test-swr-{}", std::process::id());
+        let slot = slot_for(&key).await;
+        let stale_at = Instant::now() - (TTL + Duration::from_secs(5));
+        *slot.lock().await = Some((stale_at, json!({"v": "stale"}), true));
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_bg = Arc::clone(&started);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_bg = Arc::clone(&release);
+
+        let first = cached_query(&key, false, move || async move {
+            started_bg.notify_one();
+            release_bg.notified().await;
+            (json!({"v": "fresh"}), true)
+        })
+        .await;
+        assert_eq!(first["v"], "stale");
+
+        started.notified().await;
+        release.notify_one();
+
+        // Wait briefly for the background refresh to commit.
+        let mut refreshed = false;
+        for _ in 0..50 {
+            if slot
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|(_, v, _)| v["v"] == "fresh")
+            {
+                refreshed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(refreshed, "background SWR refresh did not update slot");
+        invalidate().await;
+    }
+
+    #[tokio::test]
+    async fn invalidate_prevents_stale_inflight_write_back() {
+        let key = format!("test-swr-inv-{}", std::process::id());
+        let slot = slot_for(&key).await;
+        let stale_at = Instant::now() - (TTL + Duration::from_secs(5));
+        *slot.lock().await = Some((stale_at, json!({"v": "stale"}), true));
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_bg = Arc::clone(&started);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_bg = Arc::clone(&release);
+
+        let first = cached_query(&key, false, move || async move {
+            started_bg.notify_one();
+            release_bg.notified().await;
+            (json!({"v": "old_account"}), true)
+        })
+        .await;
+        assert_eq!(first["v"], "stale");
+
+        started.notified().await;
+        invalidate().await;
+        release.notify_one();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let slot_after = slot_for(&key).await;
+        assert!(
+            slot_after.lock().await.is_none(),
+            "invalidated generation must not be overwritten by stale in-flight refresh"
+        );
     }
 }

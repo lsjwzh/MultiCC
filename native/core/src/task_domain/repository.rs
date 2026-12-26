@@ -551,7 +551,7 @@ pub fn save_board_stamped(
             }
         }
     }
-    let written = serde_json::to_vec_pretty(&*board)
+    let written = serde_json::to_vec(&*board)
         .map_err(err)
         .and_then(|bytes| write(&recovery, &bytes).and_then(|()| write(file, &bytes)));
     if let Err(error) = written {
@@ -616,6 +616,13 @@ mod tests {
             .unwrap()
             .expect("reader should succeed after writer drops");
         assert_eq!(board["revision"], json!(1));
+        let raw = fs::read_to_string(&file).unwrap();
+        assert!(
+            !raw.contains('\n'),
+            "task_board.json should be written compactly without pretty indentation"
+        );
+        let recovery_raw = fs::read_to_string(sibling(&file, ".planning-v2.json")).unwrap();
+        assert_eq!(raw, recovery_raw);
         let _ = fs::remove_dir_all(&dir);
     }
 }

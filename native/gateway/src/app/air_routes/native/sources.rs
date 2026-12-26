@@ -67,7 +67,7 @@ pub(super) struct AirLists {
 }
 
 impl AirLists {
-    fn load(root: &Path) -> Result<Self> {
+    pub(super) fn load(root: &Path) -> Result<Self> {
         Ok(Self {
             pins: read_list(root, "air-pins", "taskIds")?,
             todos: read_list(root, "air-todos", "taskIds")?,
@@ -82,6 +82,7 @@ enum BoardVersion {
     Snapshot(Value),
 }
 
+#[cfg(test)]
 #[derive(Debug, PartialEq)]
 pub(super) struct HistoryVersion {
     generation: u64,
@@ -91,6 +92,7 @@ pub(super) struct HistoryVersion {
     transcripts: Vec<(String, Option<(u64, i64)>)>,
 }
 
+#[cfg(test)]
 impl HistoryVersion {
     pub(super) fn capture(root: &Path, sessions: &[Value]) -> Self {
         let history_root = root.join("chat_history");
@@ -226,36 +228,9 @@ impl CheapStamp {
     }
 }
 
-#[derive(PartialEq)]
-pub(super) struct Version {
-    pub cheap: CheapStamp,
-    history: HistoryVersion,
-    pub records: (Vec<Value>, Vec<Value>),
-    pub lists: AirLists,
-}
-
-impl Version {
-    pub(super) fn capture_from_cheap(app: &App, cheap: CheapStamp) -> Result<Self> {
-        let records = shared::records(app)?;
-        let history = HistoryVersion::capture(&app.data_root, &records.0);
-        let lists = AirLists::load(&app.data_root)?;
-        Ok(Self {
-            cheap,
-            history,
-            records,
-            lists,
-        })
-    }
-
-    pub(super) fn capture(app: &App, resident: &mut ResidentStore) -> Result<Option<Self>> {
-        let Some(cheap) = CheapStamp::capture(app, resident)? else {
-            return Ok(None);
-        };
-        Ok(Some(Self::capture_from_cheap(app, cheap)?))
-    }
-
+impl CheapStamp {
     pub(super) fn board(&self, root: &Path) -> std::result::Result<Value, String> {
-        match &self.cheap.board {
+        match &self.board {
             BoardVersion::Stamp(_) => shared::read_board(root),
             BoardVersion::Snapshot(board) => Ok(board.clone()),
         }

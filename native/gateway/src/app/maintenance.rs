@@ -21,7 +21,7 @@ use multicc_core::{
     artifact_cleanup, artifact_reference::is_artifact_id, artifact_retention,
     chat_history_maintenance, log_housekeeping, relay_observability,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 
 use super::{docs_memory_routes, now_ms, App};
@@ -35,6 +35,14 @@ const HISTORY_INTERVAL: Duration = Duration::from_secs(12 * 3600);
 
 const LOG_BOOT_DELAY: Duration = Duration::from_secs(30);
 const LOG_INTERVAL: Duration = Duration::from_secs(3600);
+
+const AUX_MAINTENANCE_BOOT_DELAY: Duration = Duration::from_secs(45);
+const AUX_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const AUX_MAINTENANCE_MAX_BATCHES: usize = 10;
+
+const ORCHESTRATION_BOOT_DELAY: Duration = Duration::from_secs(90);
+const ORCHESTRATION_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const ORCHESTRATION_MAX_BATCHES: usize = 10;
 
 const ACTIVE_LOG_FILES: &[&str] = &[
     "multicc.log",
@@ -162,8 +170,97 @@ pub(crate) fn start(app: Arc<App>) -> Handles {
         .await;
     });
 
+    let aux_task = spawn_periodic(AUX_MAINTENANCE_BOOT_DELAY, AUX_MAINTENANCE_INTERVAL, {
+        let app = Arc::clone(&app);
+        move || {
+            let app = Arc::clone(&app);
+            async move {
+                let Some(aux) = app.aux_jobs.get() else {
+                    return;
+                };
+                let mut total_stripped = 0usize;
+                let mut total_deleted = 0usize;
+                for _ in 0..AUX_MAINTENANCE_MAX_BATCHES {
+                    match aux.run_maintenance().await {
+                        Ok((stripped, deleted)) => {
+                            total_stripped += stripped;
+                            total_deleted += deleted;
+                            if stripped + deleted == 0 {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                        Err(err) => {
+                            eprintln!("[multicc/maintenance] aux_jobs_maintenance_failed: {err}");
+                            break;
+                        }
+                    }
+                }
+                if total_stripped > 0 || total_deleted > 0 {
+                    eprintln!(
+                        "[multicc/maintenance] aux_jobs stripped={total_stripped}, deleted={total_deleted}"
+                    );
+                }
+            }
+        }
+    });
+
+    let orchestration_task = spawn_periodic(ORCHESTRATION_BOOT_DELAY, ORCHESTRATION_INTERVAL, {
+        let app = Arc::clone(&app);
+        move || {
+            let app = Arc::clone(&app);
+            async move {
+                if !app.data_root.join("orchestration.sqlite").exists() {
+                    return;
+                }
+                let mut total_tasks = 0u64;
+                let mut total_outbox = 0u64;
+                let mut total_ops = 0u64;
+                for _ in 0..ORCHESTRATION_MAX_BATCHES {
+                    match app
+                        .orchestration
+                        .request("retention", json!({"apply": true, "now": now_ms()}))
+                        .await
+                    {
+                        Ok(result) => {
+                            let dt = result["deletedTasks"].as_u64().unwrap_or(0);
+                            let do_ = result["deletedOutbox"].as_u64().unwrap_or(0);
+                            let dop = result["deletedOperations"].as_u64().unwrap_or(0);
+                            total_tasks += dt;
+                            total_outbox += do_;
+                            total_ops += dop;
+                            let capacity = result["capacityTriggered"] == true;
+                            if !capacity || dt + do_ + dop == 0 {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(1100)).await;
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[multicc/maintenance] orchestration_retention_failed: {err}"
+                            );
+                            break;
+                        }
+                    }
+                }
+                if total_tasks > 0 || total_outbox > 0 || total_ops > 0 {
+                    eprintln!(
+                        "[multicc/maintenance] orchestration retention tasks={total_tasks}, outbox={total_outbox}, ops={total_ops}"
+                    );
+                }
+            }
+        }
+    });
+
     Handles {
-        tasks: vec![artifact_task, history_task, log_task, memory_task],
+        tasks: vec![
+            artifact_task,
+            history_task,
+            log_task,
+            memory_task,
+            aux_task,
+            orchestration_task,
+        ],
     }
 }
 
