@@ -8,19 +8,22 @@ publish = false
 name = "multicc_cli_relay"
 path = "src/lib.rs"
 
+[lints]
+workspace = true
+
 [dependencies]
-axum = "0.8"
-chrono = "0.4"
-futures-util = "0.3"
-getrandom = "0.3"
-multicc-cli-bridges = { path = "../cli-bridges" }
-multicc-core = { path = "../core" }
-multicc-cpr = { path = "../cpr" }
-multicc-relay-transport = { path = "../relay-transport" }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots", "stream", "json"] }
-serde = "1"
-serde_json = { version = "1", features = ["preserve_order"] }
-sha2 = "0.10"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "io-std", "signal", "fs", "process"] }
-tokio-tungstenite = "0.29"
-url = "2"
+axum = { workspace = true }
+chrono = { workspace = true }
+futures-util = { workspace = true }
+getrandom = { workspace = true }
+multicc-cli-bridges = { workspace = true }
+multicc-core = { workspace = true }
+multicc-cpr = { workspace = true }
+multicc-relay-transport = { workspace = true }
+reqwest = { workspace = true, features = ["stream", "json"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "io-std", "signal", "fs", "process"] }
+tokio-tungstenite = { workspace = true }
+url = { workspace = true }

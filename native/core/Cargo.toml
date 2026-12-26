@@ -4,42 +4,45 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[lints]
+workspace = true
+
 [features]
 
 [dependencies]
 cap-std = "4.0.3"
 cap-fs-ext = "4.0.3"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value", "preserve_order", "float_roundtrip", "unbounded_depth"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["raw_value", "float_roundtrip", "unbounded_depth"] }
 serde_stacker = "0.1"
-chrono = "0.4"
-chrono-tz = "0.10"
-rusqlite = { version = "0.37", features = ["backup", "bundled", "column_decltype", "preupdate_hook", "serialize"] }
-ryu-js = "1"
-sha1 = "0.10"
-base64 = "0.22"
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
+rusqlite = { workspace = true, features = ["backup", "column_decltype", "preupdate_hook", "serialize"] }
+ryu-js = { workspace = true }
+sha1 = { workspace = true }
+base64 = { workspace = true }
 fs2 = "0.4"
-sha2 = "0.10"
-ring = "0.17"
-getrandom = "0.3"
-regex = "1.13.1"
+sha2 = { workspace = true }
+ring = { workspace = true }
+getrandom = { workspace = true }
+regex = { workspace = true }
 memchr = "2"
 indexmap = "2"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots", "stream", "gzip", "brotli", "deflate"] }
-rustls-native-certs = "0.8"
-tokio = { version = "1", features = ["fs", "net", "time", "rt", "io-util", "sync", "macros", "process"] }
-futures-util = "0.3"
-bytes = "1"
+reqwest = { workspace = true, features = ["stream", "gzip", "brotli", "deflate"] }
+rustls-native-certs = { workspace = true }
+tokio = { workspace = true, features = ["fs", "net", "time", "rt", "io-util", "sync", "macros", "process"] }
+futures-util = { workspace = true }
+bytes = { workspace = true }
 unicode-normalization = "0.1.26"
-url = "2"
+url = { workspace = true }
 subtle = "2"
 scrypt = { version = "0.11", default-features = false }
 aes-gcm = "0.10"
 toml_edit = "0.22"
 crc32fast = "1"
-flate2 = "1"
+flate2 = { workspace = true }
 icu_collator = "2"
 icu_locale_core = "2"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }

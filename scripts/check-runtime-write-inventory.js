@@ -19,7 +19,7 @@ const RISKY_ROOT_PATTERNS = [
 
 function productionFiles(root = ROOT) {
   const output = childProcess.execFileSync('git', [
-    'ls-files', '-z', 'server.js', 'src/**', 'plugins/**', 'scripts/**', 'skills/multicc-artifact/**',
+    'ls-files', '-z', 'src/**', 'plugins/**', 'scripts/**', 'skills/multicc-artifact/**',
   ], { cwd: root });
   return output.toString('utf8').split('\0').filter(Boolean);
 }
