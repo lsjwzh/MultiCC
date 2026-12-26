@@ -4,12 +4,12 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
-[lints]
-workspace = true
-
 [lib]
 name = "multicc_relay_transport"
 path = "src/lib.rs"
+
+[lints]
+workspace = true
 
 [dependencies]
 axum = { workspace = true }

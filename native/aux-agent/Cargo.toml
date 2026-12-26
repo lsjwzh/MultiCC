@@ -4,9 +4,6 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
-[lints]
-workspace = true
-
 [lib]
 name = "multicc_aux_agent"
 path = "src/lib.rs"
@@ -14,6 +11,9 @@ path = "src/lib.rs"
 [[bin]]
 name = "multicc-aux-agent"
 path = "src/bin/aux-agent.rs"
+
+[lints]
+workspace = true
 
 [dependencies]
 chrono = { workspace = true }

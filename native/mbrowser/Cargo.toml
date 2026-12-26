@@ -4,12 +4,12 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
-[lints]
-workspace = true
-
 [lib]
 name = "multicc_mbrowser"
 path = "src/lib.rs"
+
+[lints]
+workspace = true
 
 [dependencies]
 base64 = { workspace = true }

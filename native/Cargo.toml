@@ -107,13 +107,12 @@ opt-level = 3
 [profile.dev.package.serde_json]
 opt-level = 3
 
-# Local/source release profile: builds workspace crates at opt-level = 0 while
-# external dependencies stay cached at opt-level = 2 in the shared build-dir,
-# keeping rebuilds incremental, non-LTO, and ~100x faster than ThinLTO full
-# rebuilds. Official CI/Docker releases override via CARGO_PROFILE_RELEASE_* or
-# --profile dist.
+# Local/source release profile: builds workspace crates at opt-level = 2 with
+# lto = "off" and incremental = true so local rebuilds stay fast and non-LTO
+# without paying the severe runtime CPU regression of opt-level = 0. Official
+# CI/Docker releases override via CARGO_PROFILE_RELEASE_* or --profile dist.
 [profile.release]
-opt-level = 0
+opt-level = 2
 lto = "off"
 debug = 0
 strip = "symbols"
