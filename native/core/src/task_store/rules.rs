@@ -275,6 +275,7 @@ impl TaskStore {
 
     /// Read-only access + role lookup for the `/api/air/tasks/:id/open` fast path.
     /// Returns `Ok(None)` if the task needs a durable shell write (`pending`).
+    #[allow(clippy::too_many_arguments)]
     pub fn read_open_access_and_roles(
         &self,
         task_id: &str,
@@ -326,8 +327,8 @@ impl TaskStore {
                 } else {
                     None
                 };
-                if !link.is_null() && shell.is_some() {
-                    task_access(entry, shell.unwrap(), lifecycle)
+                if let Some(shell) = shell.filter(|_| !link.is_null()) {
+                    task_access(entry, shell, lifecycle)
                 } else if link.is_null() && owner_shell_id.is_empty() {
                     task_access(entry, &Value::Null, lifecycle)
                 } else {

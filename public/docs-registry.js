@@ -175,6 +175,7 @@ if (typeof window !== 'undefined' && typeof window.document !== 'undefined') {
 
   // 服务状态是活的：面板可见时每 5s 静默重拉（30s 服务端探活的读取端）。
   setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return;
     if (document.body && document.body.dataset.view === 'docs') loadDocsRegistry();
   }, 5000);
 })();

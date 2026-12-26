@@ -172,7 +172,10 @@ fn main() {
         Some("builtin" | "agent" | "aux-agent" | "doctor" | "diagnose")
     ) {
         let mut agent_args: Vec<String> = Vec::with_capacity(args.len());
-        if matches!(args.first().map(String::as_str), Some("doctor" | "diagnose")) {
+        if matches!(
+            args.first().map(String::as_str),
+            Some("doctor" | "diagnose")
+        ) {
             agent_args.push("--diagnose".to_string());
         }
         agent_args.extend_from_slice(&args[1..]);

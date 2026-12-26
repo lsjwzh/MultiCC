@@ -382,8 +382,7 @@ async fn collect_and_report(
         })
         .await
         .map_err(|_| "could not inspect PATH")?;
-        can_run_sudo_here =
-            account["isRoot"] == true || account["passwordlessSudo"] == true;
+        can_run_sudo_here = account["isRoot"] == true || account["passwordlessSudo"] == true;
         facts["commands"] = commands;
         facts["account"] = account;
 
@@ -484,7 +483,10 @@ async fn collect_and_report(
     let run_id_for_events = id.to_owned();
     let forwarder = tokio::spawn(async move {
         while let Some(ev) = ev_rx.recv().await {
-            if let AgentEvent::ToolStart { name, arguments, .. } = ev {
+            if let AgentEvent::ToolStart {
+                name, arguments, ..
+            } = ev
+            {
                 let step_name = match name.as_str() {
                     "diagnose" => arguments["action"]
                         .as_str()

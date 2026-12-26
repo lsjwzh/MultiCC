@@ -83,10 +83,7 @@ impl ToolContext {
     }
 
     pub fn take_actions(&self) -> Vec<DiagnosticAction> {
-        self.actions
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.actions.lock().map(|g| g.clone()).unwrap_or_default()
     }
 }
 
@@ -277,9 +274,7 @@ pub fn redact_secrets(text: &str, extra_secrets: &[String]) -> String {
             let val_start = start + prefix.len();
             let val_len = out[val_start..]
                 .bytes()
-                .take_while(|b| {
-                    b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.')
-                })
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.'))
                 .count();
             if val_len >= 12 {
                 let replace_end = val_start + val_len;

@@ -256,7 +256,11 @@ test('base-url choices dedupe by root and default to the reachable one', async (
 
 test('the share dialog and the relay dialog pick roots from one collector', () => {
   const chat = fs.readFileSync(path.join(ROOT, 'public', 'chat.html'), 'utf8');
-  const chatJs = fs.readFileSync(path.join(ROOT, 'public', 'chat.js'), 'utf8');
+  const chatModalsPath = path.join(ROOT, 'public', 'chat-modals.js');
+  const chatJs = [
+    fs.readFileSync(path.join(ROOT, 'public', 'chat.js'), 'utf8'),
+    fs.existsSync(chatModalsPath) ? fs.readFileSync(chatModalsPath, 'utf8') : '',
+  ].join('\n');
   const air = fs.readFileSync(path.join(ROOT, 'public', 'air.html'), 'utf8');
   const relay = fs.readFileSync(SOURCE_PATH, 'utf8');
 

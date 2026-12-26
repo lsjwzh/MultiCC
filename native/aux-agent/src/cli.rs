@@ -22,7 +22,7 @@ use serde_json::json;
 use std::{
     collections::BTreeMap,
     io::{self, BufRead, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use tokio::sync::{mpsc, watch};
 
@@ -194,8 +194,8 @@ fn parse_args(raw_args: &[String]) -> Result<Option<CliArgs>, String> {
             }
             "--session" | "--resume" | "--session-id" => {
                 let v = iter.next().ok_or("--session requires a value")?;
-                let clean = validate_session_id(v)
-                    .ok_or_else(|| format!("invalid session id `{v}`"))?;
+                let clean =
+                    validate_session_id(v).ok_or_else(|| format!("invalid session id `{v}`"))?;
                 cfg.session_id = Some(clean);
             }
             "--profile" => {
@@ -223,8 +223,7 @@ fn parse_args(raw_args: &[String]) -> Result<Option<CliArgs>, String> {
             }
             "--command-timeout" => {
                 let v = iter.next().ok_or("--command-timeout requires a value")?;
-                cfg.command_timeout_ms =
-                    Some(v.parse().map_err(|_| "invalid --command-timeout")?);
+                cfg.command_timeout_ms = Some(v.parse().map_err(|_| "invalid --command-timeout")?);
             }
             "--temperature" => {
                 let v = iter.next().ok_or("--temperature requires a value")?;
@@ -315,7 +314,11 @@ fn normalize_override_endpoint(url: &str, wire: &str) -> String {
     }
 }
 
-async fn connect_session(args: &CliArgs, data_root: &PathBuf, home: &PathBuf) -> Result<AuxHttpSession, String> {
+async fn connect_session(
+    args: &CliArgs,
+    data_root: &Path,
+    home: &Path,
+) -> Result<AuxHttpSession, String> {
     if let (Ok(raw_url), Ok(env_model)) = (
         std::env::var("AUX_AGENT_URL"),
         std::env::var("AUX_AGENT_MODEL"),
@@ -357,21 +360,15 @@ async fn connect_session(args: &CliArgs, data_root: &PathBuf, home: &PathBuf) ->
         }
     }
 
-    let root = data_root.clone();
-    let home_c = home.clone();
+    let root = data_root.to_path_buf();
+    let home_c = home.to_path_buf();
     let provider_id = args.provider_id.clone();
     let protocol = args.protocol.clone();
     let model = args.model.clone();
 
     let mut target = tokio::task::spawn_blocking(move || {
         if let Some(pid) = provider_id.as_deref() {
-            resolve_target_for_provider(
-                &root,
-                &home_c,
-                pid,
-                protocol.as_deref(),
-                model.as_deref(),
-            )
+            resolve_target_for_provider(&root, &home_c, pid, protocol.as_deref(), model.as_deref())
         } else {
             resolve_target(&root, &home_c)
         }
@@ -428,16 +425,13 @@ pub async fn run_cli(raw_args: &[String]) -> i32 {
     let redactions = collect_target_secrets(session.target());
     let backend = AuxSessionBackend::new(session);
 
-    let base_sys = args
-        .system_prompt
-        .clone()
-        .or_else(|| {
-            if args.profile.is_diagnostic() || args.diagnose_flag {
-                Some(cli_diagnostic_system_prompt().to_string())
-            } else {
-                None
-            }
-        });
+    let base_sys = args.system_prompt.clone().or_else(|| {
+        if args.profile.is_diagnostic() || args.diagnose_flag {
+            Some(cli_diagnostic_system_prompt().to_string())
+        } else {
+            None
+        }
+    });
     let combined_system = match (base_sys, args.append_system_prompt.as_deref()) {
         (Some(s), Some(app)) if !app.trim().is_empty() => Some(format!("{s}\n\n{}", app.trim())),
         (None, Some(app)) if !app.trim().is_empty() => Some(app.trim().to_string()),
@@ -652,9 +646,7 @@ pub async fn run_cli(raw_args: &[String]) -> i32 {
         agent_cfg.profile.as_str(),
         agent_cfg.cwd.display()
     );
-    eprintln!(
-        "Commands: /diagnose  /clear  /profile <coding|readonly|diagnose|none>  /exit"
-    );
+    eprintln!("Commands: /diagnose  /clear  /profile <coding|readonly|diagnose|none>  /exit");
     let stdin = io::stdin();
     loop {
         eprint!("\n> ");

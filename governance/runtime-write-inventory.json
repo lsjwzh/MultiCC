@@ -75,7 +75,7 @@
       "migrationStrategy": "Keep the root disposable, permission-restricted and capability-free in its pathname; prune abandoned overlays at startup without copying them forward.",
       "sources": [
         {
-          "file": "native/core/src/api_error_policy.rs",
+          "file": "native/core/src/api_error_policy/normalize.rs",
           "anchor": "let route_attempt_id = route_identity_text("
         }
       ]
@@ -140,7 +140,7 @@
       "migrationStrategy": "Version the generated-home layout, preserve restrictive permissions, and add a per-session copy-forward/rollback operation before changing its root.",
       "sources": [
         {
-          "file": "native/core/src/api_error_policy.rs",
+          "file": "native/core/src/api_error_policy/patterns.rs",
           "anchor": "\"grok_event\","
         }
       ]
@@ -259,7 +259,7 @@
       "migrationStrategy": "Keep production assets below the dedicated voice runtime root, verify every downloaded artifact before activation, and reinstall from the pinned manifest instead of copying binaries when the layout changes.",
       "sources": [
         {
-          "file": "native/core/src/http_send.rs",
+          "file": "native/core/src/http_send/mime_table.rs",
           "anchor": "(\"aac\", \"audio/x-aac\"),"
         }
       ]

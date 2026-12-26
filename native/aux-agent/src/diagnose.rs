@@ -98,7 +98,10 @@ fn sanitize_commands(value: &Value, can_run_sudo_here: bool, secrets: &[String])
         return out;
     };
     for item in arr.iter().take(6) {
-        let Some(raw_cmd) = item["command"].as_str().map(str::trim).filter(|s| !s.is_empty())
+        let Some(raw_cmd) = item["command"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         else {
             continue;
         };
@@ -119,7 +122,11 @@ fn sanitize_commands(value: &Value, can_run_sudo_here: bool, secrets: &[String])
             "command": redacted_cmd,
             "runHere": run_here,
         });
-        if let Some(purpose) = item["purpose"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(purpose) = item["purpose"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let clean = redact_secrets(purpose, secrets);
             entry["purpose"] = json!(sanitize_public_text(Some(&clean), ""));
         }
@@ -151,7 +158,8 @@ pub fn parse_doctor_report(
         "nextSteps": sanitize_items(&parsed["nextSteps"], 8, secrets),
     });
     if is_session {
-        let fixed = autofix_applied || (parsed["fixed"].as_bool().unwrap_or(false) && autofix_applied);
+        let fixed =
+            autofix_applied || (parsed["fixed"].as_bool().unwrap_or(false) && autofix_applied);
         report["fixed"] = json!(fixed);
     } else {
         report["commands"] = json!(sanitize_commands(

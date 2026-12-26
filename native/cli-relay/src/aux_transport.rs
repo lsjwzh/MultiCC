@@ -177,7 +177,9 @@ pub fn resolve_target_for_provider(
                     normalized_model
                 };
                 if effective_model.is_empty() {
-                    return Err(format!("Provider `{id}` 没有可用模型，请在运行配置里指定模型"));
+                    return Err(format!(
+                        "Provider `{id}` 没有可用模型，请在运行配置里指定模型"
+                    ));
                 }
                 return resolve_target_from_provider(home, proto, &a, effective_model);
             }
@@ -616,18 +618,10 @@ fn decode_wire_envelope(wire: &str, sse: bool, data: &str) -> Result<Value, Stri
             }
             None => return Err("Aux Responses stream disconnected before completion".into()),
         };
-        if env["output"]
-            .as_array()
-            .is_none_or(|arr| arr.is_empty())
-            && !streamed_items.is_empty()
-        {
+        if env["output"].as_array().is_none_or(|arr| arr.is_empty()) && !streamed_items.is_empty() {
             env["output"] = Value::Array(streamed_items);
         }
-        if env["output_text"]
-            .as_str()
-            .is_none_or(|s| s.is_empty())
-            && !streamed_text.is_empty()
-        {
+        if env["output_text"].as_str().is_none_or(|s| s.is_empty()) && !streamed_text.is_empty() {
             env["output_text"] = Value::String(streamed_text);
         }
         env

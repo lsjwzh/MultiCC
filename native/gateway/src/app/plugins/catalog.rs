@@ -103,9 +103,7 @@ pub(super) fn parse_dependencies(value: &Value) -> Option<Vec<Dependency>> {
         .map(|dependency| {
             let id = dependency["id"].as_str().filter(|id| install_id(id))?;
             let version = dependency["version"].as_str()?.trim();
-            if catalog::terms(version).is_none() {
-                return None;
-            }
+            catalog::terms(version)?;
             let required = if dependency["required"].is_null() {
                 true
             } else {

@@ -350,7 +350,9 @@ async fn responses_sse_wire_handles_function_call_and_output() {
                     })
                 } else {
                     let input_arr = body["input"].as_array().unwrap();
-                    assert!(input_arr.iter().any(|item| item["type"] == "reasoning" && item["id"] == "rs_1"));
+                    assert!(input_arr
+                        .iter()
+                        .any(|item| item["type"] == "reasoning" && item["id"] == "rs_1"));
                     let has_output = input_arr.iter().any(|item| {
                         item["type"] == "function_call_output" && item["call_id"] == "fc_1"
                     });
@@ -424,7 +426,9 @@ fn token_efficiency_and_zero_regression_invariants() {
     }
     assert!(!is_agent_job(&json!({"prompt": "plain enqueue"})));
     assert!(is_agent_job(&json!({"type": "agent", "prompt": "fix"})));
-    assert!(is_agent_job(&json!({"type": "diagnose", "prompt": "check"})));
+    assert!(is_agent_job(
+        &json!({"type": "diagnose", "prompt": "check"})
+    ));
     assert!(is_agent_job(
         &json!({"type": "doctor", "prompt": "check", "meta": {"agent": true}})
     ));
@@ -812,13 +816,15 @@ async fn diagnostic_tools_session_inspect_log_tail_scoped_autofix_and_report_par
     )
     .await;
     assert!(!repo_fix.is_error);
-    assert_eq!(std::fs::read_to_string(&fixable_file).unwrap(), "port = 8080\n");
+    assert_eq!(
+        std::fs::read_to_string(&fixable_file).unwrap(),
+        "port = 8080\n"
+    );
     assert_eq!(ctx.take_actions().len(), 2);
 
     // 4. Structured report parser handles sudo `runHere: false` and secret redaction.
     let raw_report = "Here is the JSON:\n```json\n{\"summary\":\"Missing git\",\"rootCause\":\"git absent\",\"evidence\":[\"token custom_secret_token_999\"],\"nextSteps\":[\"Install git\"],\"commands\":[{\"command\":\"sudo apt-get install -y git\",\"purpose\":\"Install git\",\"runHere\":true},{\"command\":\"git --version\",\"runHere\":true}]}\n```";
-    let (env_rep, complete) =
-        parse_doctor_report(raw_report, false, false, false, &cfg.redactions);
+    let (env_rep, complete) = parse_doctor_report(raw_report, false, false, false, &cfg.redactions);
     assert!(complete);
     assert_eq!(env_rep["commands"][0]["runHere"], false);
     assert_eq!(env_rep["commands"][1]["runHere"], true);
