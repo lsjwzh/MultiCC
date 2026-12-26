@@ -96,11 +96,177 @@ pub struct SessionScheduleTruth {
     pub has_active: bool,
 }
 
+#[cfg(unix)]
+type ReadDbIdentity = (u64, u64);
+#[cfg(not(unix))]
+type ReadDbIdentity = ();
+
+struct CachedReadDb {
+    identity: ReadDbIdentity,
+    conn: Connection,
+}
+
+std::thread_local! {
+    static READ_DB_POOL: std::cell::RefCell<HashMap<PathBuf, CachedReadDb>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn read_db_identity(file: &Path) -> Result<Option<ReadDbIdentity>> {
+    match fs::metadata(file) {
+        Ok(meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                Ok(Some((meta.dev(), meta.ino())))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = meta;
+                Ok(Some(()))
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(err(e)),
+    }
+}
+
 fn open_read_only(file: &Path) -> Result<Connection> {
     let db = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(err)?;
     db.busy_timeout(Duration::from_millis(4000)).map_err(err)?;
+    let _ = db.execute_batch("PRAGMA query_only = ON;");
+    db.set_prepared_statement_cache_capacity(64);
     Ok(db)
+}
+
+fn with_read_only<T>(file: &Path, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let Some(identity) = read_db_identity(file)? else {
+        return Err(err("orchestration database not found"));
+    };
+    #[cfg(unix)]
+    let cached = READ_DB_POOL.with(|pool| {
+        let mut map = pool.borrow_mut();
+        match map.remove(file) {
+            Some(entry) if entry.identity == identity => Some(entry),
+            Some(_) => None,
+            None => None,
+        }
+    });
+    #[cfg(not(unix))]
+    let cached: Option<CachedReadDb> = None;
+
+    let entry = match cached {
+        Some(entry) => entry,
+        None => CachedReadDb {
+            identity,
+            conn: open_read_only(file)?,
+        },
+    };
+    let result = f(&entry.conn);
+    #[cfg(unix)]
+    {
+        if entry.conn.is_autocommit() {
+            READ_DB_POOL.with(|pool| {
+                let mut map = pool.borrow_mut();
+                if map.len() >= 8 {
+                    map.clear();
+                }
+                map.insert(file.to_path_buf(), entry);
+            });
+        }
+    }
+    result
+}
+
+fn with_read_snapshot<T>(file: &Path, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    with_read_only(file, |db| {
+        db.execute_batch("BEGIN DEFERRED").map_err(err)?;
+        let result = f(db);
+        let _ = db.execute_batch("ROLLBACK");
+        result
+    })
+}
+
+fn read_question_snapshot_conn(db: &Connection, session: &str) -> Result<Option<Value>> {
+    // Old stores can be read before the first native write upgrades the schema.
+    let table: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='orchestration_session_work_state')",
+        [], |row| row.get(0),
+    ).map_err(err)?;
+    if !table {
+        let initialized: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM orchestration_meta WHERE key='sessionWorkStateSchema')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(err)?;
+        if initialized {
+            return Err(corrupt("initialized session work state table missing"));
+        }
+        return Ok(None);
+    }
+    let snapshot = session_work_state::encoded_read(db, &json!({"sessionId":session}))?;
+    Ok((snapshot["exists"] == true).then_some(snapshot))
+}
+
+fn read_schedule_truth_conn(
+    db: &Connection,
+    session: &str,
+) -> Result<Option<SessionScheduleTruth>> {
+    let row: Option<(String, Option<String>, rusqlite::types::Value)> = db
+        .prepare_cached(
+            "SELECT data_json, state, updated_at FROM orchestration_session_schedules WHERE session_id = ?1",
+        )
+        .map_err(err)?
+        .query_row([session], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .optional()
+        .map_err(err)?;
+    let Some((raw, row_state, row_updated_at)) = row else {
+        return Ok(None);
+    };
+    let schedule = record::parse(&raw)?;
+    Ok(truth_from_schedule(
+        &schedule,
+        row_state,
+        sql_optional_positive_f64(row_updated_at),
+    ))
+}
+
+fn empty_queue_frame() -> crate::js::JsValue {
+    use crate::js::JsValue as V;
+    V::object(vec![
+        ("state", V::from("idle")),
+        ("freezeReason", V::Null),
+        ("active", V::Null),
+        ("queued", V::Array(Vec::new())),
+    ])
+}
+
+fn read_queue_snapshot_conn(db: &Connection, session: &str) -> Result<crate::js::JsValue> {
+    use crate::js::JsValue as V;
+    let schedule = record::get_json(db, "sessionSchedules", session, &[])?
+        .map(|raw| record::parse(&raw))
+        .transpose()?
+        .filter(crate::js::truthy)
+        .unwrap_or_else(empty_queue_frame);
+    let queue = schedule_admit_live::queue_rows(db, session, &schedule)?;
+    let schedule = schedule_admit_live::public_schedule(db, &schedule, &queue)?;
+    let property = |key| schedule.get(key).cloned().unwrap_or(V::Undefined);
+    let items = property("queued");
+    let count = match &items {
+        V::Array(items) => items.len(),
+        _ => 0,
+    };
+    Ok(V::object(vec![
+        ("type", V::from("session_queue")),
+        ("event", V::from("snapshot")),
+        ("state", property("state")),
+        ("queued", V::Number(count as f64)),
+        ("items", items),
+        ("freezeReason", property("freezeReason")),
+        ("active", property("active")),
+    ]))
 }
 
 fn read_revision(db: &Connection) -> Result<u64> {
@@ -196,8 +362,7 @@ pub fn orchestration_revision(file: &Path) -> Result<u64> {
     if !file.try_exists().map_err(err)? {
         return Ok(0);
     }
-    let db = open_read_only(file)?;
-    read_revision(&db)
+    with_read_only(file, read_revision)
 }
 
 /// Read-only lookup of one session's authoritative schedule truth.
@@ -206,24 +371,7 @@ pub fn session_schedule_truth(file: &Path, session: &str) -> Result<Option<Sessi
     if !file.try_exists().map_err(err)? {
         return Ok(None);
     }
-    let db = open_read_only(file)?;
-    let row: Option<(String, Option<String>, rusqlite::types::Value)> = db
-        .query_row(
-            "SELECT data_json, state, updated_at FROM orchestration_session_schedules WHERE session_id = ?1",
-            [session],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()
-        .map_err(err)?;
-    let Some((raw, row_state, row_updated_at)) = row else {
-        return Ok(None);
-    };
-    let schedule = record::parse(&raw)?;
-    Ok(truth_from_schedule(
-        &schedule,
-        row_state,
-        sql_optional_positive_f64(row_updated_at),
-    ))
+    with_read_only(file, |db| read_schedule_truth_conn(db, session))
 }
 
 /// Read-only snapshot of `orchestration_meta.revision` and all rows in
@@ -235,81 +383,55 @@ pub fn all_session_schedule_truths(
     if !file.try_exists().map_err(err)? {
         return Ok((0, HashMap::new()));
     }
-    let db = open_read_only(file)?;
-    db.execute_batch("BEGIN DEFERRED").map_err(err)?;
-    let revision = read_revision(&db)?;
-    let mut stmt = db
-        .prepare(
-            "SELECT session_id, data_json, state, updated_at FROM orchestration_session_schedules",
-        )
-        .map_err(err)?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, rusqlite::types::Value>(3)?,
-            ))
-        })
-        .map_err(err)?;
-    let mut out = HashMap::new();
-    for row in rows {
-        let (session_id, raw, row_state, row_updated_at) = row.map_err(err)?;
-        let schedule = record::parse(&raw)?;
-        if let Some(truth) = truth_from_schedule(
-            &schedule,
-            row_state,
-            sql_optional_positive_f64(row_updated_at),
-        ) {
-            out.insert(session_id, truth);
+    with_read_snapshot(file, |db| {
+        let revision = read_revision(db)?;
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT session_id, data_json, state, updated_at FROM orchestration_session_schedules",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, rusqlite::types::Value>(3)?,
+                ))
+            })
+            .map_err(err)?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (session_id, raw, row_state, row_updated_at) = row.map_err(err)?;
+            let schedule = record::parse(&raw)?;
+            if let Some(truth) = truth_from_schedule(
+                &schedule,
+                row_state,
+                sql_optional_positive_f64(row_updated_at),
+            ) {
+                out.insert(session_id, truth);
+            }
         }
-    }
-    Ok((revision, out))
+        Ok((revision, out))
+    })
 }
 
 /// Rebuild the queue dock's reconnect frame from one coherent SQLite read.
 /// Reconnecting never creates a schedule, takes a delivery lease or retries work.
 pub fn chat_queue_snapshot(file: &Path, session: &str) -> Result<crate::js::JsValue> {
-    use crate::js::JsValue as V;
-    let empty = || {
-        V::object(vec![
+    if !file.try_exists().map_err(err)? {
+        use crate::js::JsValue as V;
+        return Ok(V::object(vec![
+            ("type", V::from("session_queue")),
+            ("event", V::from("snapshot")),
             ("state", V::from("idle")),
+            ("queued", V::Number(0.0)),
+            ("items", V::Array(Vec::new())),
             ("freezeReason", V::Null),
             ("active", V::Null),
-            ("queued", V::Array(Vec::new())),
-        ])
-    };
-    let schedule = if file.try_exists().map_err(err)? {
-        let db = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(err)?;
-        db.busy_timeout(Duration::from_millis(4000)).map_err(err)?;
-        db.execute_batch("BEGIN DEFERRED").map_err(err)?;
-        let schedule = record::get_json(&db, "sessionSchedules", session, &[])?
-            .map(|raw| record::parse(&raw))
-            .transpose()?
-            .filter(crate::js::truthy)
-            .unwrap_or_else(empty);
-        let queue = schedule_admit_live::queue_rows(&db, session, &schedule)?;
-        schedule_admit_live::public_schedule(&db, &schedule, &queue)?
-    } else {
-        empty()
-    };
-    let property = |key| schedule.get(key).cloned().unwrap_or(V::Undefined);
-    let items = property("queued");
-    let count = match &items {
-        V::Array(items) => items.len(),
-        _ => 0,
-    };
-    Ok(V::object(vec![
-        ("type", V::from("session_queue")),
-        ("event", V::from("snapshot")),
-        ("state", property("state")),
-        ("queued", V::Number(count as f64)),
-        ("items", items),
-        ("freezeReason", property("freezeReason")),
-        ("active", property("active")),
-    ]))
+        ]));
+    }
+    with_read_snapshot(file, |db| read_queue_snapshot_conn(db, session))
 }
 
 /// Read the authoritative question even when the session has no active worker.
@@ -317,26 +439,38 @@ pub fn chat_question_snapshot(file: &Path, session: &str) -> Result<Option<Value
     if !file.try_exists().map_err(err)? {
         return Ok(None);
     }
-    let db = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(err)?;
-    db.busy_timeout(Duration::from_millis(4000)).map_err(err)?;
-    // Old stores can be read before the first native write upgrades the schema.
-    let table: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='orchestration_session_work_state')",
-        [], |row| row.get(0),
-    ).map_err(err)?;
-    if !table {
-        let initialized: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM orchestration_meta WHERE key='sessionWorkStateSchema')",
-            [], |row| row.get(0),
-        ).map_err(err)?;
-        if initialized {
-            return Err(corrupt("initialized session work state table missing"));
-        }
-        return Ok(None);
+    with_read_only(file, |db| read_question_snapshot_conn(db, session))
+}
+
+/// Combined read of question, queue snapshot, and schedule truth in ONE
+/// `BEGIN DEFERRED` transaction on a single pooled read-only connection.
+pub fn chat_connect_snapshot(
+    file: &Path,
+    session: &str,
+) -> Result<(
+    Option<Value>,
+    crate::js::JsValue,
+    Option<SessionScheduleTruth>,
+)> {
+    if !file.try_exists().map_err(err)? {
+        use crate::js::JsValue as V;
+        let empty_queue = V::object(vec![
+            ("type", V::from("session_queue")),
+            ("event", V::from("snapshot")),
+            ("state", V::from("idle")),
+            ("queued", V::Number(0.0)),
+            ("items", V::Array(Vec::new())),
+            ("freezeReason", V::Null),
+            ("active", V::Null),
+        ]);
+        return Ok((None, empty_queue, None));
     }
-    let snapshot = session_work_state::encoded_read(&db, &json!({"sessionId":session}))?;
-    Ok((snapshot["exists"] == true).then_some(snapshot))
+    with_read_snapshot(file, |db| {
+        let question = read_question_snapshot_conn(db, session)?;
+        let queue = read_queue_snapshot_conn(db, session)?;
+        let schedule_truth = read_schedule_truth_conn(db, session).ok().flatten();
+        Ok((question, queue, schedule_truth))
+    })
 }
 
 fn claim_metadata(connection: &Connection) -> Result<Value> {

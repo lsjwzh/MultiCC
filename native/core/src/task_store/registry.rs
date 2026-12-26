@@ -79,48 +79,52 @@ impl TaskStore {
         records: &serde_json::Map<String, Value>,
         visible: impl Fn(&Value) -> bool,
     ) -> Result<std::collections::HashMap<String, String>> {
-        let mut targets = std::collections::HashMap::new();
-        let Some(store) = Self::open_chat_reader(file)? else {
+        let targets = std::collections::HashMap::new();
+        let Some(targets) = Self::with_pooled_reader(file, |store| {
+            let mut targets = std::collections::HashMap::new();
+            for (id, source) in records.iter().filter(|(_, row)| visible(row)) {
+                let source_id = source_shell_id(id);
+                let index = store.get("task-session", id)?;
+                let task = store.get("task", text(&index["taskId"]))?;
+                let mut shell = Value::Null;
+                if !task.is_null() && !truth(&task["adopted"]) {
+                    let owner = store.get("shell", text(&task["ownerShellId"]))?;
+                    if owner.get("dirId") == source.get("dirId") {
+                        shell = owner;
+                    }
+                }
+                if shell.is_null() {
+                    shell = store.get("shell", &source_id)?;
+                }
+                if shell.is_null() {
+                    continue;
+                }
+                let selected = text(&shell["currentTaskId"]);
+                let task = store.get("task", selected)?;
+                if !selected.is_empty()
+                    && (task.is_null()
+                        || task.get("dirId") != shell.get("dirId")
+                        || store
+                            .get("link", &format!("{}:{selected}", text(&shell["id"])))?
+                            .is_null())
+                {
+                    return Err("invalid shell cursor".into());
+                }
+                let target = if task["ready"] == true {
+                    text(&task["sessionId"])
+                } else {
+                    text(&shell["sourceSessionId"])
+                };
+                if records.get(target).and_then(|r| r.get("dirId")) != shell.get("dirId") {
+                    return Err("source_session_missing".into());
+                }
+                targets.insert(id.clone(), target.to_owned());
+            }
+            Ok(targets)
+        })?
+        else {
             return Ok(targets);
         };
-        for (id, source) in records.iter().filter(|(_, row)| visible(row)) {
-            let source_id = source_shell_id(id);
-            let index = store.get("task-session", id)?;
-            let task = store.get("task", text(&index["taskId"]))?;
-            let mut shell = Value::Null;
-            if !task.is_null() && !truth(&task["adopted"]) {
-                let owner = store.get("shell", text(&task["ownerShellId"]))?;
-                if owner.get("dirId") == source.get("dirId") {
-                    shell = owner;
-                }
-            }
-            if shell.is_null() {
-                shell = store.get("shell", &source_id)?;
-            }
-            if shell.is_null() {
-                continue;
-            }
-            let selected = text(&shell["currentTaskId"]);
-            let task = store.get("task", selected)?;
-            if !selected.is_empty()
-                && (task.is_null()
-                    || task.get("dirId") != shell.get("dirId")
-                    || store
-                        .get("link", &format!("{}:{selected}", text(&shell["id"])))?
-                        .is_null())
-            {
-                return Err("invalid shell cursor".into());
-            }
-            let target = if task["ready"] == true {
-                text(&task["sessionId"])
-            } else {
-                text(&shell["sourceSessionId"])
-            };
-            if records.get(target).and_then(|r| r.get("dirId")) != shell.get("dirId") {
-                return Err("source_session_missing".into());
-            }
-            targets.insert(id.clone(), target.to_owned());
-        }
         Ok(targets)
     }
 

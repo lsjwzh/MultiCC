@@ -697,8 +697,13 @@
       const description = toolState.card.querySelector('.tool-desc');
       if (!input) return;
       const settled = !toolState.card.classList.contains('tool-running') || Number.isFinite(toolState.endedAt);
+      const trimmedInput = String(toolState.inputJson || '').trim();
+      if (trimmedInput && !trimmedInput.endsWith('}') && !trimmedInput.endsWith(']')) {
+        input.textContent = asText(toolState.inputJson);
+        return;
+      }
       try {
-        const parsed = JSON.parse(toolState.inputJson || '{}');
+        const parsed = JSON.parse(trimmedInput || '{}');
         toolState.card._multiccToolSnapshot = {
           name: toolState.name,
           input: parsed,

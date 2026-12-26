@@ -1406,13 +1406,38 @@ pub(crate) async fn shell_read(app: &App, request: Value) -> Result<Value, Strin
     let owner = app.session_records()?;
     shell::blocking(move || {
         let operation = request["op"].as_str().unwrap_or_default();
-        let mut tasks = shell::task_store(&root)?;
-        if operation == "task-entry" {
-            return task_entry(&root, &owner, &tasks, &request);
-        }
         if operation == "artifacts" {
-            return task_artifacts(&root, &home, &owner, &tasks, &request);
+            let db_file = root.join("task-shells.sqlite");
+            return multicc_core::task_store::TaskStore::with_pooled_reader(&db_file, |tasks| {
+                task_artifacts(&root, &home, tasks, &request)
+            })?
+            .ok_or_else(|| "task_not_found".to_owned());
         }
+        if operation == "shell-artifacts-scope" {
+            let shell_id = request["shellId"].as_str().ok_or("missing shell id")?;
+            let db_file = root.join("task-shells.sqlite");
+            let current =
+                multicc_core::task_store::TaskStore::with_pooled_reader(&db_file, |tasks| {
+                    let shell = tasks.delivery_record("shell", shell_id)?;
+                    if shell.is_null() {
+                        return Err("shell_not_found".into());
+                    }
+                    Ok(shell["currentTaskId"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned))
+                })?
+                .ok_or_else(|| "shell_not_found".to_owned())?;
+            return Ok(json!({"taskId": current}));
+        }
+        if operation == "task-entry" {
+            let db_file = root.join("task-shells.sqlite");
+            return multicc_core::task_store::TaskStore::with_pooled_reader(&db_file, |tasks| {
+                task_entry(&root, &owner, tasks, &request)
+            })?
+            .ok_or_else(|| "task_not_found".to_owned());
+        }
+        let mut tasks = shell::task_store(&root)?;
         let shell_id = request["shellId"].as_str().ok_or("missing shell id")?;
         let shell = tasks.shell_record(shell_id)?;
         if matches!(
@@ -1768,9 +1793,10 @@ fn task_entry(
         .filter(|id| !id.is_empty())
         .ok_or("task_not_found")?;
     let mut task = tasks.delivery_record("task", task_id)?;
-    let board =
-        multicc_core::task_domain::repository::read_board_snapshot(&root.join("task_board.json"))?;
-    let board_task = board["tasks"].get(task_id).cloned().unwrap_or(Value::Null);
+    let (board_task, deleted) = multicc_core::task_domain::repository::read_board_task(
+        &root.join("task_board.json"),
+        task_id,
+    )?;
     if task.is_null() && board_task.is_null() {
         return Err("task_not_found".into());
     }
@@ -1798,9 +1824,6 @@ fn task_entry(
         Some(id) => tasks.delivery_record("shell", id)?,
         None => Value::Null,
     };
-    let deleted = board["deletedTaskIds"]
-        .as_array()
-        .is_some_and(|ids| ids.iter().any(|id| id == task_id));
     let read_only = deleted
         || board_task["status"] == "archived"
         || js::serde::truthy(&board_task["deleting"])
@@ -1870,37 +1893,6 @@ fn task_entry(
     }))
 }
 
-fn collect_refs_from_value(
-    value: &Value,
-    depth: usize,
-    out: &mut Vec<multicc_core::artifact_reference::Reference>,
-) {
-    if depth > 12 || out.len() >= multicc_core::artifact_reference::MAX_REFERENCES {
-        return;
-    }
-    match value {
-        Value::String(text) => {
-            for reference in multicc_core::artifact_reference::references_in_text(text) {
-                if out.len() >= multicc_core::artifact_reference::MAX_REFERENCES {
-                    break;
-                }
-                out.push(reference);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                collect_refs_from_value(item, depth + 1, out);
-            }
-        }
-        Value::Object(map) => {
-            for item in map.values() {
-                collect_refs_from_value(item, depth + 1, out);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn artifact_file_exists(root: &Path, home: &Path, artifact_id: &str, rel_path: &str) -> bool {
     if !multicc_core::artifact_reference::is_artifact_id(artifact_id) {
         return false;
@@ -1923,20 +1915,194 @@ fn artifact_file_exists(root: &Path, home: &Path, artifact_id: &str, rel_path: &
             .is_file()
 }
 
+type TranscriptStamp = (u64, u128, u64);
+
+struct CachedTaskArtifactRefs {
+    stamp: Option<TranscriptStamp>,
+    refs: Vec<(multicc_core::artifact_reference::Reference, Option<i64>)>,
+}
+
+fn transcript_stamp(path: &Path) -> Option<TranscriptStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mtime = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        Some((meta.len(), mtime, meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+fn task_artifact_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), CachedTaskArtifactRefs>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, String), CachedTaskArtifactRefs>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn collect_refs_from_js(
+    value: &V,
+    depth: usize,
+    out: &mut Vec<multicc_core::artifact_reference::Reference>,
+) {
+    if depth > 12 || out.len() >= multicc_core::artifact_reference::MAX_REFERENCES {
+        return;
+    }
+    match value {
+        V::String(text) => {
+            let s = text.to_string_lossy();
+            if !s.contains("/artifacts/") {
+                return;
+            }
+            for reference in multicc_core::artifact_reference::references_in_text(&s) {
+                if out.len() >= multicc_core::artifact_reference::MAX_REFERENCES {
+                    break;
+                }
+                out.push(reference);
+            }
+        }
+        V::Array(items) => {
+            for item in items {
+                collect_refs_from_js(item, depth + 1, out);
+            }
+        }
+        V::Object(fields) => {
+            for (_, item) in fields {
+                collect_refs_from_js(item, depth + 1, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_task_artifact_refs(
+    root: &Path,
+    tasks: &multicc_core::task_store::TaskStore,
+    task_id: &str,
+    session_id: &str,
+) -> Result<Vec<(multicc_core::artifact_reference::Reference, Option<i64>)>, String> {
+    if check_id(session_id).is_err() {
+        return Ok(Vec::new());
+    }
+    let path = chat_history_file::transcript_path(&root.join("chat_history"), session_id);
+    let stamp = transcript_stamp(&path);
+    let key = (session_id.to_owned(), task_id.to_owned());
+    if let Some(stamp) = stamp {
+        if let Ok(cache) = task_artifact_cache().lock() {
+            if let Some(entry) = cache.get(&key) {
+                if entry.stamp == Some(stamp) {
+                    return Ok(entry.refs.clone());
+                }
+            }
+        }
+    }
+    let mut extracted = Vec::new();
+    let visit_result = chat_history_file::visit_transcript(&path, |mut row| {
+        if js::truthy_opt(row.get("inherited")) || row.get("role") != Some(&V::from("assistant")) {
+            return;
+        }
+        let mut refs = Vec::new();
+        if let Some(content) = row.get("content") {
+            collect_refs_from_js(content, 0, &mut refs);
+        }
+        if let Some(V::Array(tools)) = row.get("tools") {
+            for tool in tools {
+                if !js::truthy_opt(tool.get("is_error")) && !js::truthy_opt(tool.get("isError")) {
+                    if let Some(result) = tool.get("result") {
+                        collect_refs_from_js(result, 0, &mut refs);
+                    }
+                }
+            }
+        }
+        if refs.is_empty() {
+            return;
+        }
+        let _ = store::apply_shell_attribution(tasks, &mut row);
+        let msg_task = store::text(&row, "taskId");
+        if !msg_task.is_empty() && msg_task != task_id {
+            return;
+        }
+        let ts = row
+            .get("ts")
+            .map(js::js_to_number)
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .map(|n| n as i64);
+        for reference in refs {
+            extracted.push((reference, ts));
+        }
+    });
+    if let Err(error) = visit_result {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("cannot read chat history: {error}"));
+        }
+    }
+    if let Some(stamp) = stamp {
+        if let Ok(mut cache) = task_artifact_cache().lock() {
+            if cache.len() >= 128 && !cache.contains_key(&key) {
+                cache.clear();
+            }
+            cache.insert(
+                key,
+                CachedTaskArtifactRefs {
+                    stamp: Some(stamp),
+                    refs: extracted.clone(),
+                },
+            );
+        }
+    }
+    Ok(extracted)
+}
+
 fn task_artifacts(
     root: &Path,
     home: &Path,
-    owner: &SessionRecords,
     tasks: &multicc_core::task_store::TaskStore,
     request: &Value,
 ) -> Result<Value, String> {
-    let entry = task_entry(root, owner, tasks, request)?;
-    let task_id = entry["task"]["id"].as_str().unwrap_or_default();
-    let registry = crate::app::docs_memory_routes::load_docs_registry(root)?;
-    let mut rows = Vec::new();
-    let mut metadata: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+    let task_id = request["taskId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or("task_not_found")?;
+    let mut task = tasks.delivery_record("task", task_id)?;
+    let (board_task, _) = multicc_core::task_domain::repository::read_board_task(
+        &root.join("task_board.json"),
+        task_id,
+    )?;
+    if task.is_null() && board_task.is_null() {
+        return Err("task_not_found".into());
+    }
+    if task.is_null() {
+        let sid = board_task["chatSessionId"].as_str().unwrap_or_default();
+        task = json!({
+            "id": task_id,
+            "title": board_task["title"],
+            "sessionId": if sid.is_empty() { Value::Null } else { json!(sid) },
+        });
+    }
+    let session_id = task["sessionId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            board_task["chatSessionId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+        });
+    let registry = crate::app::docs_memory_routes::load_docs_registry_arc(root)?;
+    let mut rows: Vec<&Value> = Vec::new();
+    let mut metadata: std::collections::HashMap<String, &Value> = std::collections::HashMap::new();
     let mut retained: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for row in registry {
+    for row in registry.iter() {
         let url = row["url"].as_str().unwrap_or_default();
         if row["kind"] != "service" && url.starts_with("/artifacts/") {
             if let Some(reference) = multicc_core::artifact_reference::references_in_text(url)
@@ -1952,7 +2118,7 @@ fn task_artifacts(
                 if js::serde::truthy(&row["permanent"]) || js::serde::truthy(&row["retained"]) {
                     retained.insert(reference.artifact_id.clone());
                 }
-                metadata.insert(normalized, row.clone());
+                metadata.insert(normalized, row);
             }
             rows.push(row);
         }
@@ -1965,7 +2131,7 @@ fn task_artifacts(
             reference.relative_path.as_str()
         };
         let url = format!("/artifacts/{}/{rel}", reference.artifact_id);
-        let row = metadata.get(&url);
+        let row = metadata.get(&url).copied();
         let created_at = row
             .and_then(|r| r.get("createdAt"))
             .filter(|v| js::serde::truthy(v))
@@ -2015,35 +2181,13 @@ fn task_artifacts(
             by_url.insert(url, item);
         }
     };
-    if let Some(messages) = entry["messages"].as_array() {
-        for message in messages {
-            if js::serde::truthy(&message["inherited"]) || message["role"] != "assistant" {
-                continue;
-            }
-            let msg_task = message["taskId"].as_str().unwrap_or_default();
-            if !msg_task.is_empty() && msg_task != task_id {
-                continue;
-            }
-            let mut refs = Vec::new();
-            collect_refs_from_value(&message["content"], 0, &mut refs);
-            if let Some(tools) = message["tools"].as_array() {
-                for tool in tools {
-                    if !js::serde::truthy(&tool["is_error"]) && !js::serde::truthy(&tool["isError"])
-                    {
-                        collect_refs_from_value(&tool["result"], 0, &mut refs);
-                    }
-                }
-            }
-            let ts = message["ts"]
-                .as_i64()
-                .or_else(|| message["ts"].as_f64().map(|n| n as i64));
-            for reference in &refs {
-                add_ref(reference, ts);
-            }
+    if let Some(sid) = session_id {
+        for (reference, ts) in scan_task_artifact_refs(root, tasks, task_id, sid)? {
+            add_ref(&reference, ts);
         }
     }
     let dedicated = format!("task-{}", task_id.strip_prefix("tsk_").unwrap_or(task_id));
-    let entry_session = entry["sessionId"].as_str().unwrap_or_default();
+    let entry_session = session_id.unwrap_or_default();
     for row in &rows {
         let row_task = row["taskId"].as_str().unwrap_or_default();
         let legacy = row_task.is_empty()
@@ -2086,8 +2230,8 @@ fn task_artifacts(
     });
     Ok(json!({
         "taskId": task_id,
-        "sessionId": entry["sessionId"],
-        "title": entry["task"]["title"],
+        "sessionId": session_id,
+        "title": task["title"],
         "items": items,
     }))
 }

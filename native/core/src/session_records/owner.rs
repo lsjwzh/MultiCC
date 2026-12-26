@@ -50,6 +50,22 @@ impl RecordRevision {
     pub fn matches(&self, table: &RecordTable) -> bool {
         self.0.as_ptr() == Arc::as_ptr(&table.0)
     }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        self.0.as_ptr() == other.0.as_ptr()
+    }
+}
+
+impl PartialEq for RecordRevision {
+    fn eq(&self, other: &Self) -> bool {
+        self.ptr_eq(other)
+    }
+}
+
+impl Clone for RecordRevision {
+    fn clone(&self) -> Self {
+        Self(Weak::clone(&self.0))
+    }
 }
 
 #[derive(Debug, Default)]

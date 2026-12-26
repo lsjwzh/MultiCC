@@ -169,14 +169,17 @@ fn common(model: V) -> Vec<(&'static str, V)> {
 }
 fn unusable(error: &str) -> bool {
     let view = js::regex::to_unit_view(&S::from(error));
-    let pattern = format!(
-        "(?:{}|{}[\\s\\S]{{0,160}}?{})",
-        js::regex::ascii_ci("no rollout found for thread id"),
-        js::regex::ascii_ci("uses model provider"),
-        js::regex::ascii_ci("which is no longer configured")
-    );
-    regex::Regex::new(&pattern)
-        .expect("thread error rule")
+    static UNUSABLE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    UNUSABLE_RE
+        .get_or_init(|| {
+            let pattern = format!(
+                "(?:{}|{}[\\s\\S]{{0,160}}?{})",
+                js::regex::ascii_ci("no rollout found for thread id"),
+                js::regex::ascii_ci("uses model provider"),
+                js::regex::ascii_ci("which is no longer configured")
+            );
+            regex::Regex::new(&pattern).expect("thread error rule")
+        })
         .is_match(&view)
 }
 async fn open_thread(rpc: &Rpc, id: V, model: V, allow_replacement: bool) -> Result<V, String> {
@@ -239,9 +242,12 @@ async fn initialize(rpc: &Rpc) -> Result<(), String> {
             )]),
         )
         .await?;
+    static VERSION_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let agent = or(get(&result, "userAgent"), text("unknown"));
     let value = str_value(&agent);
-    let regex = regex::Regex::new(r"(?-u:\b)([0-9]+)\.([0-9]+)\.([0-9]+)(?-u:\b)").unwrap();
+    let regex = VERSION_RE.get_or_init(|| {
+        regex::Regex::new(r"(?-u:\b)([0-9]+)\.([0-9]+)\.([0-9]+)(?-u:\b)").unwrap()
+    });
     let supported = regex.captures(&value).is_some_and(|m| {
         let version = [1, 2, 3].map(|i| m[i].parse::<u64>().unwrap_or(u64::MAX));
         version >= [0, 154, 0]

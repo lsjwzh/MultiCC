@@ -254,8 +254,12 @@ pub(super) fn queue_rows(
     session: &str,
     schedule: &JsValue,
 ) -> Result<Vec<JsValue>> {
-    let mut statement = connection.prepare("SELECT id FROM orchestration_outbox WHERE session_id=?1 AND state IN ('pending','leased')").map_err(err)?;
-    let ids: Vec<String> = statement
+    let source = super::receipts::json_source("outbox", None)?;
+    let sql = format!(
+        "SELECT {source} FROM orchestration_outbox WHERE session_id=?1 AND state IN ('pending','leased')"
+    );
+    let mut statement = connection.prepare_cached(&sql).map_err(err)?;
+    let raws: Vec<String> = statement
         .query_map([session], |row| row.get(0))
         .map_err(err)?
         .collect::<std::result::Result<_, _>>()
@@ -263,10 +267,7 @@ pub(super) fn queue_rows(
     let active = field(schedule, "active");
     let active_id = fallback(field(&active, "deliveryId"), field(&active, "entryId"));
     let mut rows = Vec::new();
-    for id in ids {
-        let Some(raw) = record::get_json(connection, "outbox", &id, &[])? else {
-            continue;
-        };
+    for raw in raws {
         let item = record::parse(&raw)?;
         if field(&item, "sessionId") != JsValue::string(session) {
             continue;
@@ -947,19 +948,18 @@ fn complete_inner(
         && truthy(&request_id)
     {
         let request_id = JsValue::String(js_to_string(&request_id));
-        let mut statement = tx
-            .prepare("SELECT id FROM orchestration_outbox WHERE session_id=?1 AND state='pending'")
-            .map_err(err)?;
-        let ids: Vec<String> = statement
-            .query_map([session], |row| row.get(0))
+        let source = super::receipts::json_source("outbox", None)?;
+        let sql = format!(
+            "SELECT id, {source} FROM orchestration_outbox WHERE session_id=?1 AND state='pending'"
+        );
+        let mut statement = tx.prepare_cached(&sql).map_err(err)?;
+        let rows: Vec<(String, String)> = statement
+            .query_map([session], |row| Ok((row.get(0)?, row.get(1)?)))
             .map_err(err)?
             .collect::<std::result::Result<_, _>>()
             .map_err(err)?;
         drop(statement);
-        for id in ids {
-            let Some(raw) = record::get_json(&tx, "outbox", &id, &[])? else {
-                continue;
-            };
+        for (id, raw) in rows {
             let mut item = record::parse(&raw)?;
             if field(&item, "sessionId") != JsValue::string(session)
                 || !is(&field(&item, "state"), "pending")

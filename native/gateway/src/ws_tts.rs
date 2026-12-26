@@ -457,9 +457,68 @@ fn find_executable_on_path(name: &str) -> Option<PathBuf> {
     None
 }
 
+fn tts_http_client(loopback: bool) -> Result<reqwest::Client, reqwest::Error> {
+    static LOOPBACK_CLIENT: std::sync::OnceLock<Option<reqwest::Client>> =
+        std::sync::OnceLock::new();
+    static SYSTEM_CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    let slot = if loopback {
+        &LOOPBACK_CLIENT
+    } else {
+        &SYSTEM_CLIENT
+    };
+    if let Some(c) = slot.get().and_then(|o| o.clone()) {
+        return Ok(c);
+    }
+    let mut builder = reqwest::Client::builder().connect_timeout(HTTP_CONNECT_TIMEOUT);
+    if loopback {
+        builder = builder.no_proxy();
+    }
+    let built = builder.build()?;
+    let _ = slot.set(Some(built.clone()));
+    Ok(built)
+}
+
+struct EdgeCmdCacheEntry {
+    override_cmd: Option<String>,
+    home_dir: PathBuf,
+    command: (String, Vec<String>),
+}
+
 fn resolve_edge_tts_command(app: &App) -> Option<(String, Vec<String>)> {
-    if let Some(override_cmd) = config_non_empty(app, &["EDGE_TTS_CMD"]) {
-        if let Some(found) = find_executable_on_path(&override_cmd) {
+    static CACHED_EDGE_CMD: std::sync::LazyLock<std::sync::Mutex<Option<EdgeCmdCacheEntry>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+    let override_cmd = config_non_empty(app, &["EDGE_TTS_CMD"]);
+    if let Some(entry) = CACHED_EDGE_CMD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        if entry.override_cmd == override_cmd
+            && entry.home_dir == app.home_dir
+            && Path::new(&entry.command.0).is_file()
+        {
+            return Some(entry.command.clone());
+        }
+    }
+
+    let found_cmd = resolve_edge_tts_command_uncached(app, override_cmd.as_deref());
+    if let Some(ref cmd) = found_cmd {
+        *CACHED_EDGE_CMD.lock().unwrap_or_else(|e| e.into_inner()) = Some(EdgeCmdCacheEntry {
+            override_cmd,
+            home_dir: app.home_dir.clone(),
+            command: cmd.clone(),
+        });
+    }
+    found_cmd
+}
+
+fn resolve_edge_tts_command_uncached(
+    app: &App,
+    override_cmd: Option<&str>,
+) -> Option<(String, Vec<String>)> {
+    if let Some(override_cmd) = override_cmd {
+        if let Some(found) = find_executable_on_path(override_cmd) {
             return Some((found.to_string_lossy().into_owned(), Vec::new()));
         }
     }
@@ -770,11 +829,7 @@ async fn synthesize_openai(app: &Arc<App>, req: &SynthRequest, tx: &mpsc::Sender
         payload["speed"] = json!(speed);
     }
 
-    let mut builder = reqwest::Client::builder().connect_timeout(HTTP_CONNECT_TIMEOUT);
-    if is_loopback_url(&url) {
-        builder = builder.no_proxy();
-    }
-    let client = match builder.build() {
+    let client = match tts_http_client(is_loopback_url(&url)) {
         Ok(c) => c,
         Err(error) => {
             let msg = format!("OpenAI TTS client error: {error}");
@@ -951,11 +1006,7 @@ async fn synthesize_volcano_http(
         },
     });
 
-    let mut builder = reqwest::Client::builder().connect_timeout(HTTP_CONNECT_TIMEOUT);
-    if is_loopback_url(&cfg.url) {
-        builder = builder.no_proxy();
-    }
-    let client = match builder.build() {
+    let client = match tts_http_client(is_loopback_url(&cfg.url)) {
         Ok(c) => c,
         Err(error) => {
             let msg = format!("Volcano TTS client error: {error}");

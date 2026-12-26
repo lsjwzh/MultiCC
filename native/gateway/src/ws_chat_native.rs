@@ -573,6 +573,9 @@ impl Host {
             );
             eprintln!("[multicc-gateway] native chat failed ({id}): {code}: {detail}");
         }
+        if !replay && self.hub.client_count(id) == 0 {
+            return;
+        }
         if let Some(wire) = wire(&frame) {
             self.hub.publish(id, Bytes::from(wire), replay);
         }
@@ -840,9 +843,24 @@ where
                 let root = app.data_root.clone();
                 let id = id.to_owned();
                 let archive = request.archive;
-                match lifecycle::snapshot_records(&app).await {
-                    Ok(records) => {
+                match app.session_records() {
+                    Ok(owner) => {
                         shell::blocking(move || {
+                            let records = owner.read(|tables| {
+                                tables
+                                    .sessions
+                                    .values()
+                                    .map(|row| {
+                                        let mut slim = Vec::with_capacity(3);
+                                        for key in ["id", "taskExecutionSlot", "dirId"] {
+                                            if let Some(val) = row.get(key) {
+                                                slim.push((js::JsString::from(key), val.clone()));
+                                            }
+                                        }
+                                        V::Object(slim)
+                                    })
+                                    .collect::<Vec<_>>()
+                            })?;
                             store::shell_history(&root, &records, &shell_id, &id, archive)
                         })
                         .await
@@ -870,19 +888,14 @@ where
         let session_id = id.to_owned();
         let record = state.stored.record.clone();
         let captured = shell::blocking(move || {
-            let question = question::read(&root, &session_id, &record)?;
             let orchestration_file = root.join("orchestration.sqlite");
-            let queue = multicc_core::orchestration_store::chat_queue_snapshot(
-                &orchestration_file,
-                &session_id,
-            );
-            let schedule_truth = multicc_core::orchestration_store::session_schedule_truth(
-                &orchestration_file,
-                &session_id,
-            )
-            .ok()
-            .flatten();
-            Ok((question, queue, schedule_truth))
+            let (saved_question, queue, schedule_truth) =
+                multicc_core::orchestration_store::chat_connect_snapshot(
+                    &orchestration_file,
+                    &session_id,
+                )?;
+            let question = question::from_saved(&record, saved_question)?;
+            Ok((question, Ok::<_, String>(queue), schedule_truth))
         })
         .await;
         let (question, queue, schedule_truth) = match captured {
@@ -996,10 +1009,10 @@ where
             }
             frame = attached.connection.receiver.recv() => {
                 let Some(frame) = frame else { break };
-                match &frame.frame {
+                match frame.frame {
                     Frame::Text(data) => {
-                        let Ok(text) = std::str::from_utf8(data) else { break };
-                        if !send_message(&mut socket, Message::Text(text.into())).await {
+                        let Ok(text) = tokio_tungstenite::tungstenite::Utf8Bytes::try_from(data) else { break };
+                        if !send_message(&mut socket, Message::Text(text)).await {
                             if *attached.connection.overflow.borrow() {
                                 close_socket(&mut socket, Some(1013), "slow_client").await;
                             }
@@ -1007,7 +1020,7 @@ where
                         }
                     }
                     Frame::Close { code, reason } => {
-                        close_socket(&mut socket, Some(*code), reason).await;
+                        close_socket(&mut socket, Some(code), &reason).await;
                         break;
                     }
                     Frame::Binary(_) => {}

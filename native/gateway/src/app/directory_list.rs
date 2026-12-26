@@ -29,10 +29,20 @@ pub(crate) use worktrees::{
     remove_worktree_report, restore_worktree, validate_worktree, OrphanScanner, WorktreeMigration,
 };
 
+const PUSH_FRESH_TTL: Duration = Duration::from_secs(60);
+const PUSH_STALE_TTL: Duration = Duration::from_secs(600);
+
+#[derive(Clone)]
+struct PushEntry {
+    at: Instant,
+    state: Value,
+    pending: bool,
+}
+
 #[derive(Default)]
 pub(super) struct PushStates {
     pub(super) operations: super::repo_operations::Operations,
-    entries: Mutex<HashMap<(PathBuf, String), (Instant, Value)>>,
+    entries: Arc<Mutex<HashMap<(PathBuf, String), PushEntry>>>,
 }
 
 impl PushStates {
@@ -43,23 +53,60 @@ impl PushStates {
             .retain(|(repo, _), _| repo != path);
     }
 
-    async fn get(&self, path: &Path, branch: &str) -> Value {
+    async fn get(app: &Arc<super::App>, path: &Path, branch: &str) -> Value {
         let key = (path.to_owned(), branch.to_owned());
         {
-            let mut entries = self.entries.lock().await;
-            entries.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(10));
-            if let Some((_, state)) = entries.get(&key) {
-                return state.clone();
+            let mut entries = app.git_push_states.entries.lock().await;
+            entries.retain(|_, entry| entry.pending || entry.at.elapsed() < PUSH_STALE_TTL);
+            if let Some(entry) = entries.get_mut(&key) {
+                if entry.pending || entry.at.elapsed() < PUSH_FRESH_TTL {
+                    return entry.state.clone();
+                }
+                // Stale-while-revalidate: serve cached state immediately and
+                // coalesce a single background refresh.
+                entry.pending = true;
+                let stale = entry.state.clone();
+                let app_bg = Arc::clone(app);
+                let path_bg = path.to_owned();
+                let branch_bg = branch.to_owned();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _queued = app_bg.git_push_states.operations.depth.enter();
+                        let operation = app_bg.git_push_states.operations.start(&path_bg);
+                        let state = push_state(&path_bg, &branch_bg).await;
+                        if let Some(operation) = operation {
+                            operation.finish();
+                        }
+                        app_bg.git_push_states.entries.lock().await.insert(
+                            (path_bg, branch_bg),
+                            PushEntry {
+                                at: Instant::now(),
+                                state,
+                                pending: false,
+                            },
+                        );
+                    });
+                } else {
+                    entry.pending = false;
+                }
+                return stale;
             }
         }
-        let _queued = self.operations.depth.enter();
-        let operation = self.operations.start(path);
+        let _queued = app.git_push_states.operations.depth.enter();
+        let operation = app.git_push_states.operations.start(path);
         let state = push_state(path, branch).await;
         if let Some(operation) = operation {
             operation.finish();
         }
-        let mut entries = self.entries.lock().await;
-        entries.insert(key, (Instant::now(), state.clone()));
+        let mut entries = app.git_push_states.entries.lock().await;
+        entries.insert(
+            key,
+            PushEntry {
+                at: Instant::now(),
+                state: state.clone(),
+                pending: false,
+            },
+        );
         state
     }
 }
@@ -126,50 +173,49 @@ async fn count(path: &Path, range: &str) -> u64 {
 }
 
 pub(super) async fn push_state(path: &Path, requested: &str) -> Value {
-    if git(path, &["rev-parse", "--is-inside-work-tree"])
-        .await
-        .as_deref()
-        != Some("true")
+    if !path.is_dir() {
+        return json!({"available":false,"hasRemote":false,"ahead":0,"behind":0,"dirty":0,"reason":"not-a-git-repository"});
+    }
+    let has_dot_git = path.join(".git").exists();
+    if !has_dot_git
+        && git(path, &["rev-parse", "--is-inside-work-tree"])
+            .await
+            .as_deref()
+            != Some("true")
     {
         return json!({"available":false,"hasRemote":false,"ahead":0,"behind":0,"dirty":0,"reason":"not-a-git-repository"});
     }
-    let dirty = git(path, &["status", "--porcelain"])
-        .await
-        .unwrap_or_default()
-        .lines()
-        .count();
     let branch = if requested.is_empty() {
         base_branch(path).await
     } else {
         requested.to_owned()
     };
     let local_ref = format!("refs/heads/{branch}");
-    if git(path, &["show-ref", "--verify", "--quiet", &local_ref])
-        .await
-        .is_none()
-    {
+    let show_ref_args = ["show-ref", "--verify", "--quiet", &local_ref];
+    let (dirty_out, local_exists, remotes_out) = tokio::join!(
+        git(path, &["status", "--porcelain"]),
+        git(path, &show_ref_args),
+        git(path, &["remote"]),
+    );
+    let dirty = dirty_out.unwrap_or_default().lines().count();
+    if local_exists.is_none() {
         return json!({"available":false,"hasRemote":false,"ahead":0,"behind":0,"dirty":dirty,"reason":"no-branch"});
     }
-    let remotes = git(path, &["remote"]).await.unwrap_or_default();
+    let remotes = remotes_out.unwrap_or_default();
     let Some(first) = remotes.lines().next() else {
         return json!({"available":true,"hasRemote":false,"branch":branch,"ahead":0,"behind":0,"dirty":dirty,"reason":"no-remote"});
     };
-    let upstream = git(
-        path,
-        &["for-each-ref", "--format=%(upstream:short)", &local_ref],
-    )
-    .await
-    .unwrap_or_default();
-    let configured_remote = git(
-        path,
-        &["config", "--get", &format!("branch.{branch}.remote")],
-    )
-    .await;
-    let configured_merge = git(
-        path,
-        &["config", "--get", &format!("branch.{branch}.merge")],
-    )
-    .await;
+    let remote_key = format!("branch.{branch}.remote");
+    let merge_key = format!("branch.{branch}.merge");
+    let upstream_args = ["for-each-ref", "--format=%(upstream:short)", &local_ref];
+    let remote_args = ["config", "--get", &remote_key];
+    let merge_args = ["config", "--get", &merge_key];
+    let (upstream_out, configured_remote, configured_merge) = tokio::join!(
+        git(path, &upstream_args),
+        git(path, &remote_args),
+        git(path, &merge_args),
+    );
+    let upstream = upstream_out.unwrap_or_default();
     let configured = !upstream.is_empty()
         && configured_remote
             .as_deref()
@@ -203,10 +249,16 @@ pub(super) async fn push_state(path: &Path, requested: &str) -> Value {
     .await
     .is_some();
     let (ahead, behind) = if exists {
-        (
-            count(path, &format!("{remote_ref}..{local_ref}")).await,
-            count(path, &format!("{local_ref}..{remote_ref}")).await,
-        )
+        let range = format!("{remote_ref}...{local_ref}");
+        let counts = git(path, &["rev-list", "--left-right", "--count", &range, "--"])
+            .await
+            .unwrap_or_default();
+        let mut parts = counts
+            .split_whitespace()
+            .filter_map(|n| n.parse::<u64>().ok());
+        let behind = parts.next().unwrap_or(0);
+        let ahead = parts.next().unwrap_or(0);
+        (ahead, behind)
     } else {
         (count(path, &local_ref).await, 0)
     };
@@ -298,7 +350,7 @@ pub async fn list(app: &Arc<super::App>) -> Result<Value, String> {
         .collect();
     let states: Vec<Value> = stream::iter(targets.into_iter().map(|(path, branch)| {
         let app = app.clone();
-        async move { app.git_push_states.get(&path, &branch).await }
+        async move { PushStates::get(&app, &path, &branch).await }
     }))
     .buffered(6)
     .collect()

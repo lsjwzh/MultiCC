@@ -27,10 +27,50 @@ const FILE: &str = "docs_registry.json";
 const PROBE_INTERVAL: Duration = Duration::from_secs(30);
 const SCAN_FAILED: &str = "artifact dependencies could not be verified; registry eviction skipped";
 
-pub(super) fn load(root: &Path) -> Result<Vec<Value>, String> {
-    let mut entries: Vec<Value> = match fs::read(root.join(FILE)) {
+type RegistryStamp = (u64, u128, u64);
+type RegistryCacheMap = HashMap<PathBuf, (RegistryStamp, Arc<Vec<Value>>)>;
+
+fn registry_cache() -> &'static std::sync::Mutex<RegistryCacheMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<RegistryCacheMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn registry_stamp(path: &Path) -> Option<RegistryStamp> {
+    let meta = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mtime = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        Some((meta.len(), mtime, meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+pub(super) fn load_arc(root: &Path) -> Result<Arc<Vec<Value>>, String> {
+    let path = root.join(FILE);
+    let stamp = registry_stamp(&path);
+    if let Some(stamp) = stamp {
+        if let Ok(cache) = registry_cache().lock() {
+            if let Some((cached_stamp, entries)) = cache.get(&path) {
+                if *cached_stamp == stamp {
+                    return Ok(Arc::clone(entries));
+                }
+            }
+        }
+    }
+    let mut entries: Vec<Value> = match fs::read(&path) {
         Ok(bytes) => multicc_core::json_lenient::from_slice(&bytes).map_err(|e| e.to_string())?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Arc::new(Vec::new())),
         Err(e) => return Err(e.to_string()),
     };
     for entry in &mut entries {
@@ -38,13 +78,27 @@ pub(super) fn load(root: &Path) -> Result<Vec<Value>, String> {
             entry["permanent"] = json!(true);
         }
     }
-    Ok(entries)
+    let arc = Arc::new(entries);
+    if let Some(stamp) = stamp {
+        if let Ok(mut cache) = registry_cache().lock() {
+            if cache.len() >= 16 && !cache.contains_key(&path) {
+                cache.clear();
+            }
+            cache.insert(path, (stamp, Arc::clone(&arc)));
+        }
+    }
+    Ok(arc)
+}
+
+pub(super) fn load(root: &Path) -> Result<Vec<Value>, String> {
+    Ok((*load_arc(root)?).clone())
 }
 
 fn save(root: &Path, entries: &[Value]) -> Result<(), String> {
     use multicc_core::state_file::{write_bytes_atomic_traced, WriteStage, DIR_MODE, FILE_MODE};
+    let path = root.join(FILE);
     let bytes = serde_json::to_vec_pretty(entries).map_err(|error| error.to_string())?;
-    match write_bytes_atomic_traced(&root.join(FILE), &bytes, FILE_MODE, DIR_MODE) {
+    let result = match write_bytes_atomic_traced(&path, &bytes, FILE_MODE, DIR_MODE) {
         // The replacement is visible after rename. Reporting a failed commit
         // here would make start() kill the already registered process.
         Err(error)
@@ -57,7 +111,11 @@ fn save(root: &Path, entries: &[Value]) -> Result<(), String> {
             Ok(())
         }
         result => result.map_err(|error| error.error.to_string()),
+    };
+    if let Ok(mut cache) = registry_cache().lock() {
+        cache.remove(&path);
     }
+    result
 }
 
 fn views(

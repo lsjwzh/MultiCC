@@ -528,7 +528,29 @@ impl Utf8Decoder {
         JsString::from_rust_str(&text)
     }
 }
-fn client(timeout: &J) -> Option<reqwest::Client> {
+fn shared_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            let mut builder = reqwest::Client::builder()
+                .https_only(true)
+                .no_proxy()
+                .no_gzip()
+                .no_brotli()
+                .no_deflate()
+                .no_zstd()
+                .redirect(reqwest::redirect::Policy::none())
+                .tls_built_in_root_certs(false);
+            for pem in TLS_ROOTS.get()? {
+                let cert = reqwest::Certificate::from_pem(pem.as_bytes()).ok()?;
+                builder = builder.add_root_certificate(cert);
+            }
+            builder.build().ok()
+        })
+        .as_ref()
+}
+
+fn parse_timeout(timeout: &J) -> Option<Option<Duration>> {
     // https.get rejects negative/non-numeric timeout values. Zero disables it.
     let J::Number(ms) = timeout else {
         return None;
@@ -536,40 +558,35 @@ fn client(timeout: &J) -> Option<reqwest::Client> {
     if !ms.is_finite() || *ms < 0.0 {
         return None;
     }
-    let mut builder = reqwest::Client::builder()
-        .https_only(true)
-        .no_proxy()
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .no_zstd()
-        .redirect(reqwest::redirect::Policy::none())
-        .tls_built_in_root_certs(false);
     if *ms > 0.0 {
-        let timeout = Duration::from_secs_f64((*ms / 1000.0).min(u32::MAX as f64));
-        builder = builder.read_timeout(timeout).connect_timeout(timeout);
+        Some(Some(Duration::from_secs_f64(
+            (*ms / 1000.0).min(u32::MAX as f64),
+        )))
+    } else {
+        Some(None)
     }
-    for pem in TLS_ROOTS.get()? {
-        let cert = reqwest::Certificate::from_pem(pem.as_bytes()).ok()?;
-        builder = builder.add_root_certificate(cert);
-    }
-    builder.build().ok()
 }
+
 pub async fn fetch(input: &J) -> J {
     let mut state = Fetch::new(input);
     if state.bases.is_empty() {
         return Fetch::empty_result();
     }
-    let Some(client) = client(&state.timeout) else {
+    let Some(req_timeout) = parse_timeout(&state.timeout) else {
+        return Fetch::empty_result();
+    };
+    let Some(client) = shared_client() else {
         return Fetch::empty_result();
     };
     while state.result.is_none() && state.base_index < state.bases.len() {
-        let response = client
+        let mut req = client
             .get(state.url.to_string_lossy())
             .header("User-Agent", "multicc-cli-version-check/1.0")
-            .header("Accept", "application/json")
-            .send()
-            .await;
+            .header("Accept", "application/json");
+        if let Some(t) = req_timeout {
+            req = req.timeout(t);
+        }
+        let response = req.send().await;
         let Ok(response) = response else {
             state.fail();
             continue;

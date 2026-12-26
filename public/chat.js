@@ -178,6 +178,7 @@ if (!TASK_MODE && !SHARE_MODE) installSessionIdentityFeatures();
 if (typeof marked !== 'undefined' && marked.setOptions) {
   marked.setOptions({
     highlight(code, lang) {
+      if (typeof isStreaming !== 'undefined' && isStreaming) return code;
       if (typeof hljs !== 'undefined' && lang && hljs.getLanguage(lang)) {
         try { return hljs.highlight(code, { language: lang }).value; } catch (_) {}
       }
@@ -481,18 +482,38 @@ function _wsStateName() {
   return ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'][ws.readyState] || String(ws.readyState);
 }
 
+function _isDebugPanelOpen() {
+  return Boolean(_dbgPanel && _dbgPanel.classList.contains('open'));
+}
+
+function _appendDbgDomLine(time, cat, text) {
+  if (!_dbgLogEl) return;
+  const line = document.createElement('div');
+  line.className = 'dbg-line';
+  line.innerHTML =
+    `<span class="dbg-time">${time}</span> ` +
+    `<span class="dbg-cat-${cat}">[${cat}]</span> ${escHtml(text)}`;
+  _dbgLogEl.appendChild(line);
+}
+
+function _renderDbgEntries() {
+  if (!_dbgLogEl) return;
+  _dbgLogEl.textContent = '';
+  for (const item of _dbgEntries) {
+    const match = /^(\S+)\s+\[([^\]]+)\]\s([\s\S]*)$/.exec(item);
+    if (match) _appendDbgDomLine(match[1], match[2], match[3]);
+    else _appendDbgDomLine('', 'state', item);
+  }
+}
+
 function dbg(cat, text) {
   const time = _dbgTime();
   _dbgEntries.push(`${time} [${cat}] ${text}`);
   if (_dbgEntries.length > _DBG_MAX) _dbgEntries.shift();
+  if (!_isDebugPanelOpen()) return;
   if (_dbgLogEl) {
-    const line = document.createElement('div');
-    line.className = 'dbg-line';
-    line.innerHTML =
-      `<span class="dbg-time">${time}</span> ` +
-      `<span class="dbg-cat-${cat}">[${cat}]</span> ${escHtml(text)}`;
     const nearBottom = _dbgLogEl.scrollHeight - _dbgLogEl.scrollTop - _dbgLogEl.clientHeight < 60;
-    _dbgLogEl.appendChild(line);
+    _appendDbgDomLine(time, cat, text);
     while (_dbgLogEl.children.length > _DBG_MAX) _dbgLogEl.removeChild(_dbgLogEl.firstChild);
     if (nearBottom) _dbgLogEl.scrollTop = _dbgLogEl.scrollHeight;
   }
@@ -500,7 +521,7 @@ function dbg(cat, text) {
 }
 
 function dbgState() {
-  if (!_dbgStateEl) return;
+  if (!_dbgStateEl || !_isDebugPanelOpen()) return;
   const wsName = _wsStateName();
   const thinking = !!chatLiveUi.getThinkingElement();
   const stuck = thinking && !isStreaming;  // the exact bug signature
@@ -1266,7 +1287,10 @@ function syncTokenRate() {
   _tokenRateTimer = null;
   if (isStreaming) {
     tokenRate.begin(currentTextContent.length);
-    _tokenRateTimer = setInterval(paintTokenRate, 500);
+    _tokenRateTimer = setInterval(() => {
+      if (typeof window.__multiccIsChatActive === 'function' && !window.__multiccIsChatActive()) return;
+      paintTokenRate();
+    }, 500);
     paintTokenRate();
   } else {
     tokenRate.end();
@@ -1316,6 +1340,7 @@ function updateContextBar(usage, modelUsage) {
 
 /* ── Mobile-safe scroll controller ── */
 let _chatFrameActive = !window.frameElement?.hidden;
+window.__multiccIsChatActive = () => !document.hidden && _chatFrameActive;
 chatScrollController = window.MultiCCChatScrollController.createScrollController({
   window,
   document,
@@ -1327,7 +1352,10 @@ chatScrollController = window.MultiCCChatScrollController.createScrollController
 function isAtBottom() { return chatScrollController.isAtBottom(); }
 function scrollToBottom() { return chatScrollController.scrollToBottom(); }
 function forceScrollToBottom() { return chatScrollController.forceToBottom(); }
-function maybeScrollToBottom() { return chatScrollController.maybeFollow(); }
+function maybeScrollToBottom() {
+  if (_pendingStreamRender != null) return false;
+  return chatScrollController.maybeFollow();
+}
 function bumpUnread() { return chatScrollController.bumpUnread(); }
 function rearmUnread() { return chatScrollController.rearmUnread(); }
 
@@ -1430,6 +1458,9 @@ window.__multiccChatSetActive = (active) => {
     chatScrollController.setActive(next);
     if (next) {
       window.dispatchEvent(new Event('multicc-chat-active'));
+      if (isStreaming) paintTokenRate();
+      void refreshMergeStatus();
+      void refreshLiveness();
       if (!chatScrollController.isPinnedAway()) void autofillHistory(4);
     }
   }
@@ -1439,7 +1470,7 @@ window.__multiccChatSetActive = (active) => {
 const worktreeStatus = window.MultiCCWorktreeStatus.create({ document, tt, withToken,
   sessionId: () => _sessionName, mergeButton: mergeBtn, mergeHint,
   api: chatApi, notice: addSystemMsg, syncRequest: worktreeSyncRequest,
-  isActive: () => _chatFrameActive,
+  isActive: () => !document.hidden && _chatFrameActive,
 });
 function applyMergeStatus(st) { return worktreeStatus.apply(st); }
 function refreshMergeStatus(options) { return worktreeStatus.refresh(options); }
@@ -2765,8 +2796,9 @@ const chatDoctor = window.MultiCCChatDoctor.create({ document, translate: tt, ge
   if (btn) btn.addEventListener('click', () => {
     _dbgPanel.classList.toggle('open');
     if (_dbgPanel.classList.contains('open')) {
+      _renderDbgEntries();
       dbgState();
-      _dbgLogEl.scrollTop = _dbgLogEl.scrollHeight;
+      if (_dbgLogEl) _dbgLogEl.scrollTop = _dbgLogEl.scrollHeight;
     }
   });
   const closeBtn = document.getElementById('dbg-close');

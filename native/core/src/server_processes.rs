@@ -100,8 +100,11 @@ pub fn table() -> io::Result<Vec<Record>> {
     cmd.args(["-axo", "pid=,ppid=,lstart=,args="])
         .env("LC_ALL", "C");
     let raw = output(cmd, Duration::from_secs(5))?;
-    let re = Regex::new(r"^\s*(\d+)\s+(\d+)\s+(.+?\s+[\d:]+\s+\d{4})\s+(.+)$")
-        .expect("static process regex");
+    static PS_LINE_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = PS_LINE_RE.get_or_init(|| {
+        Regex::new(r"^\s*(\d+)\s+(\d+)\s+(.+?\s+[\d:]+\s+\d{4})\s+(.+)$")
+            .expect("static process regex")
+    });
     Ok(raw
         .lines()
         .filter_map(|line| {
@@ -135,9 +138,11 @@ fn gateway_args(r: &Record, current: u32) -> Option<String> {
     if r.pid == current || r.pid <= 1 {
         return None;
     }
+    static GATEWAY_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let command = r.command.replace("\\012", " ").replace('"', "");
-    let re =
-        Regex::new(r"^(?:\S*[/\\])?multicc-gateway(?:\.exe)?(?:\s|$)").expect("gateway pattern");
+    let re = GATEWAY_RE.get_or_init(|| {
+        Regex::new(r"^(?:\S*[/\\])?multicc-gateway(?:\.exe)?(?:\s|$)").expect("gateway pattern")
+    });
     let m = re.find(&command)?;
     let args = command[m.end()..].trim();
     args.split_whitespace()
@@ -173,12 +178,16 @@ pub fn server(
     if gateway(r, c, current, dir) {
         return true;
     }
+    static NODE_BIN_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static EVAL_FLAG_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static FLAGS_ONLY_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+
     let command = r.command.replace('"', "");
     let start = if command.starts_with(&(c.exec_path.clone() + " ")) {
         Some(c.exec_path.len())
     } else {
-        Regex::new(r"^(?:\S*[/\\])?node(?:js|\.exe)?\s")
-            .expect("node pattern")
+        NODE_BIN_RE
+            .get_or_init(|| Regex::new(r"^(?:\S*[/\\])?node(?:js|\.exe)?\s").expect("node pattern"))
             .find(&command)
             .map(|m| m.end())
     };
@@ -186,20 +195,20 @@ pub fn server(
         return false;
     };
     let args = command[start..].trim();
-    if Regex::new(r"(?:^|\s)(?:-e|--eval|-p|--print)(?:\s|=|$)")
-        .unwrap()
+    if EVAL_FLAG_RE
+        .get_or_init(|| Regex::new(r"(?:^|\s)(?:-e|--eval|-p|--print)(?:\s|=|$)").unwrap())
         .is_match(args)
     {
         return false;
     }
+    let flags_re =
+        FLAGS_ONLY_RE.get_or_init(|| Regex::new(r"^(?:--[\w-]+(?:=[^\s]+)?\s+)*$").unwrap());
     let main = |entry: &str| {
         let padded = format!(" {args} ");
         let Some(at) = padded.find(&format!(" {entry} ")) else {
             return false;
         };
-        Regex::new(r"^(?:--[\w-]+(?:=[^\s]+)?\s+)*$")
-            .unwrap()
-            .is_match(&args[..at])
+        flags_re.is_match(&args[..at])
     };
     let matched = main(&c.entry)
         || (["server.js", "./server.js", ".", "./"]
@@ -212,9 +221,11 @@ pub fn restarter(r: &Record, c: &Config, current: u32) -> bool {
     if r.pid == current || r.pid <= 1 {
         return false;
     }
+    static SHELL_PREFIX_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static RESTART_SH_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let command = r.command.replace('"', "");
-    Regex::new(r"^(?:\S*[/\\])?(?:ba|z)?sh\s")
-        .unwrap()
+    SHELL_PREFIX_RE
+        .get_or_init(|| Regex::new(r"^(?:\S*[/\\])?(?:ba|z)?sh\s").unwrap())
         .is_match(&command)
         && command.contains(
             Path::new(&c.root_dir)
@@ -223,8 +234,8 @@ pub fn restarter(r: &Record, c: &Config, current: u32) -> bool {
                 .to_string_lossy()
                 .as_ref(),
         )
-        && Regex::new(r"restart\.sh(?:\s|$)")
-            .unwrap()
+        && RESTART_SH_RE
+            .get_or_init(|| Regex::new(r"restart\.sh(?:\s|$)").unwrap())
             .is_match(&command)
 }
 pub fn descendants(table: &[Record], roots: &[Record], excluded: &HashSet<u32>) -> Vec<Record> {

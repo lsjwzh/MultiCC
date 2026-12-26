@@ -179,6 +179,8 @@
     return new ApiError(code === 'API_TIMEOUT' ? 'Request timed out' : 'Request was aborted', { code });
   }
 
+  const inflightGets = new Map();
+
   async function request(input, options = {}) {
     const runtime = getRuntime();
     const { url, sameOrigin } = resolveUrl(input);
@@ -195,94 +197,125 @@
         if (SENSITIVE_HEADER.test(key)) headers.delete(key);
       }
     }
+    const hasJsonBody = Object.prototype.hasOwnProperty.call(options, 'json');
     let body = options.body;
-    if (Object.prototype.hasOwnProperty.call(options, 'json')) {
+    if (hasJsonBody) {
       body = JSON.stringify(options.json);
       if (!headers.has('content-type')) headers.set('content-type', 'application/json');
     }
 
-    const controller = new runtime.AbortController();
     const callerSignal = options.signal;
     if (callerSignal && callerSignal.aborted) throw abortError('API_ABORTED');
     const timeoutMs = options.timeoutMs === undefined
       ? DEFAULT_TIMEOUT_MS
       : Math.max(0, Number(options.timeoutMs) || 0);
-    let timer = null;
-    let settledAbort = false;
-    let rejectAbort;
-    const abortPromise = new Promise((_, reject) => { rejectAbort = reject; });
-    const stop = (code) => {
-      if (settledAbort) return;
-      settledAbort = true;
-      controller.abort();
-      rejectAbort(abortError(code));
-    };
-    const onCallerAbort = () => stop('API_ABORTED');
-    if (callerSignal) {
-      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    const method = String(options.method || 'GET').toUpperCase();
+    const canDedupeGet = method === 'GET' && !callerSignal && options.body === undefined && !hasJsonBody;
+    let dedupeKey = '';
+    if (canDedupeGet) {
+      const headerPairs = [];
+      headers.forEach((value, key) => headerPairs.push(`${key}:${value}`));
+      headerPairs.sort();
+      dedupeKey = [
+        url.href,
+        options.expectJson === true ? '1' : '0',
+        options.credentials || '',
+        options.cache || '',
+        timeoutMs,
+        headerPairs.join('\n'),
+      ].join('\0');
+      const existing = inflightGets.get(dedupeKey);
+      if (existing) return existing;
     }
-    if (timeoutMs > 0) timer = root.setTimeout(() => stop('API_TIMEOUT'), timeoutMs);
 
-    const fetchOptions = {
-      method: options.method || 'GET',
-      headers,
-      body,
-      signal: controller.signal,
-      credentials: sameOrigin ? (options.credentials || 'same-origin') : 'omit',
-    };
-    if (options.cache !== undefined) fetchOptions.cache = options.cache;
-    if (options.redirect !== undefined) fetchOptions.redirect = options.redirect;
-    if (options.referrerPolicy !== undefined) fetchOptions.referrerPolicy = options.referrerPolicy;
-    if (!sameOrigin) fetchOptions.referrerPolicy = 'no-referrer';
-
-    try {
-      if (sameOrigin && root.multiccAuthReady) {
-        await Promise.race([Promise.resolve(root.multiccAuthReady).catch(() => undefined), abortPromise]);
+    const run = (async () => {
+      const controller = new runtime.AbortController();
+      let timer = null;
+      let settledAbort = false;
+      let rejectAbort;
+      const abortPromise = new Promise((_, reject) => { rejectAbort = reject; });
+      const stop = (code) => {
+        if (settledAbort) return;
+        settledAbort = true;
+        controller.abort();
+        rejectAbort(abortError(code));
+      };
+      const onCallerAbort = () => stop('API_ABORTED');
+      if (callerSignal) {
+        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
       }
-      const response = await Promise.race([root.fetch(url.href, fetchOptions), abortPromise]);
-      const parsed = await Promise.race([readResponse(response), abortPromise]);
-      if (!response.ok) throw httpError(response, parsed);
-      if (options.expectJson === true && !parsed.isJson) {
-        const ids = responseIds(response, null);
-        throw new ApiError('Response was not valid JSON', {
-          code: 'INVALID_JSON',
-          status: response.status,
+      if (timeoutMs > 0) timer = root.setTimeout(() => stop('API_TIMEOUT'), timeoutMs);
+
+      const fetchOptions = {
+        method: options.method || 'GET',
+        headers,
+        body,
+        signal: controller.signal,
+        credentials: sameOrigin ? (options.credentials || 'same-origin') : 'omit',
+      };
+      if (options.cache !== undefined) fetchOptions.cache = options.cache;
+      if (options.redirect !== undefined) fetchOptions.redirect = options.redirect;
+      if (options.referrerPolicy !== undefined) fetchOptions.referrerPolicy = options.referrerPolicy;
+      if (!sameOrigin) fetchOptions.referrerPolicy = 'no-referrer';
+
+      try {
+        if (sameOrigin && root.multiccAuthReady) {
+          await Promise.race([Promise.resolve(root.multiccAuthReady).catch(() => undefined), abortPromise]);
+        }
+        const response = await Promise.race([root.fetch(url.href, fetchOptions), abortPromise]);
+        const parsed = await Promise.race([readResponse(response), abortPromise]);
+        if (!response.ok) throw httpError(response, parsed);
+        if (options.expectJson === true && !parsed.isJson) {
+          const ids = responseIds(response, null);
+          throw new ApiError('Response was not valid JSON', {
+            code: 'INVALID_JSON',
+            status: response.status,
+            requestId: ids.requestId,
+            correlationId: ids.correlationId,
+            upstreamRequestId: ids.upstreamRequestId,
+          });
+        }
+        const ids = responseIds(response, parsed.data);
+        return {
+          data: parsed.isJson ? parsed.data : parsed.text,
+          response,
           requestId: ids.requestId,
           correlationId: ids.correlationId,
           upstreamRequestId: ids.upstreamRequestId,
+        };
+      } catch (error) {
+        if (error instanceof ApiError) throw error;
+        if (settledAbort) throw abortError(callerSignal && callerSignal.aborted ? 'API_ABORTED' : 'API_TIMEOUT');
+        const envelope = errorModel ? errorModel.normalize({
+          code: error && error.code || 'NETWORK_ERROR',
+          message: error && error.message || 'Network request failed',
+          cause: error && error.cause && error.cause.message,
+          retryable: true,
+        }, { category: 'network', source: 'fetch', scope: 'request' }) : null;
+        throw new ApiError(envelope ? envelope.message : 'Network request failed', {
+          code: envelope ? envelope.code : 'NETWORK_ERROR',
+          category: envelope && envelope.category,
+          family: envelope && envelope.family,
+          retryable: true,
+          action: envelope && envelope.action,
+          scope: envelope && envelope.scope,
+          occurredAt: envelope && envelope.occurredAt,
+          envelope,
         });
+      } finally {
+        if (timer !== null) root.clearTimeout(timer);
+        if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
       }
-      const ids = responseIds(response, parsed.data);
-      return {
-        data: parsed.isJson ? parsed.data : parsed.text,
-        response,
-        requestId: ids.requestId,
-        correlationId: ids.correlationId,
-        upstreamRequestId: ids.upstreamRequestId,
-      };
-    } catch (error) {
-      if (error instanceof ApiError) throw error;
-      if (settledAbort) throw abortError(callerSignal && callerSignal.aborted ? 'API_ABORTED' : 'API_TIMEOUT');
-      const envelope = errorModel ? errorModel.normalize({
-        code: error && error.code || 'NETWORK_ERROR',
-        message: error && error.message || 'Network request failed',
-        cause: error && error.cause && error.cause.message,
-        retryable: true,
-      }, { category: 'network', source: 'fetch', scope: 'request' }) : null;
-      throw new ApiError(envelope ? envelope.message : 'Network request failed', {
-        code: envelope ? envelope.code : 'NETWORK_ERROR',
-        category: envelope && envelope.category,
-        family: envelope && envelope.family,
-        retryable: true,
-        action: envelope && envelope.action,
-        scope: envelope && envelope.scope,
-        occurredAt: envelope && envelope.occurredAt,
-        envelope,
+    })();
+
+    if (canDedupeGet) {
+      const tracked = run.finally(() => {
+        if (inflightGets.get(dedupeKey) === tracked) inflightGets.delete(dedupeKey);
       });
-    } finally {
-      if (timer !== null) root.clearTimeout(timer);
-      if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
+      inflightGets.set(dedupeKey, tracked);
+      return tracked;
     }
+    return run;
   }
 
   async function json(input, options = {}) {

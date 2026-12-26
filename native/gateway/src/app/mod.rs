@@ -531,16 +531,28 @@ impl App {
         // allow this request (server.js:421). Both halves are read live: the
         // machine registry from the data root, the share record and membership
         // through the child's source control port.
-        let root = self.data_root.to_string_lossy().into_owned();
-        let machine_scoped = http_gate::machine_credential(&request).map(|credential| {
-            multicc_core::machines::authorize(
-                &root,
-                credential,
-                ctx.method.as_str(),
-                &ctx.original_url,
-            )
-            .is_some()
-        });
+        let machine_scoped = match http_gate::machine_credential(&request) {
+            Some(credential) => {
+                let root = self.data_root.clone();
+                let credential = credential.to_owned();
+                let method = ctx.method.as_str().to_owned();
+                let route = ctx.original_url.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        multicc_core::machines::authorize(
+                            &root.to_string_lossy(),
+                            &credential,
+                            &method,
+                            &route,
+                        )
+                        .is_some()
+                    })
+                    .await
+                    .unwrap_or(false),
+                )
+            }
+            None => None,
+        };
         let fleet_scoped =
             machine_scoped != Some(true) && scoped_auth::fleet_scoped(self, ctx).await;
         let decision = http_gate::authorize(

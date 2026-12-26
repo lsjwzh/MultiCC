@@ -46,7 +46,25 @@ pub(crate) fn bound_task_schedules(
     root: &Path,
     package: &Path,
 ) -> HashMap<String, TaskScheduleMeta> {
+    struct CachedSchedules {
+        path: std::path::PathBuf,
+        stamp: Option<(std::time::SystemTime, u64)>,
+        map: HashMap<String, TaskScheduleMeta>,
+    }
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedSchedules>>> =
+        std::sync::OnceLock::new();
     let source = store_path(root, package);
+    let stamp = std::fs::metadata(&source)
+        .ok()
+        .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+    let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some(cached) = guard.as_ref() {
+            if cached.path == source && cached.stamp == stamp {
+                return cached.map.clone();
+            }
+        }
+    }
     let Ok(bytes) = std::fs::read(&source) else {
         return HashMap::new();
     };
@@ -75,6 +93,13 @@ pub(crate) fn bound_task_schedules(
                 cron_job_id: cron_id.to_owned(),
                 enabled,
             });
+    }
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(CachedSchedules {
+            path: source,
+            stamp,
+            map: out.clone(),
+        });
     }
     out
 }

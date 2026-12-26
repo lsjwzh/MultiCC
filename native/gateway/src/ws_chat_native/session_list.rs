@@ -69,7 +69,13 @@ fn json_file(path: &Path) -> Value {
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
-fn effort(record: &Value, cli: &str, home: &Path, effective: &Value) -> Value {
+fn effort_with_claude_default(
+    record: &Value,
+    cli: &str,
+    home: &Path,
+    effective: &Value,
+    claude_cfg_efforts: &[Option<String>; 2],
+) -> Value {
     let s = record["effort"]
         .as_str()
         .unwrap_or("")
@@ -96,15 +102,9 @@ fn effort(record: &Value, cli: &str, home: &Path, effective: &Value) -> Value {
     if !matches!(cli, "claude" | "claude-exp") {
         return Value::Null;
     }
-    for f in ["settings.local.json", "settings.json"] {
-        let cfg = json_file(&home.join(".claude").join(f));
-        if let Some(s) = cfg["effort"]
-            .as_str()
-            .or(cfg["thinkingEffort"].as_str())
-            .filter(|s| !s.is_empty())
-        {
-            let s = s.trim().to_ascii_lowercase();
-            if levels.contains(&s) {
+    for raw in claude_cfg_efforts {
+        if let Some(s) = raw.as_ref() {
+            if levels.contains(s) {
                 return json!(s);
             }
         }
@@ -112,12 +112,21 @@ fn effort(record: &Value, cli: &str, home: &Path, effective: &Value) -> Value {
     json!(Some(&spec.default).filter(|v| !v.is_empty() && levels.contains(v)))
 }
 
+fn selection_facts() -> Result<&'static Value, String> {
+    static FACTS: std::sync::OnceLock<Result<Value, String>> = std::sync::OnceLock::new();
+    match FACTS
+        .get_or_init(|| serde_json::from_str::<Value>(SELECTION_FACTS).map_err(|e| e.to_string()))
+    {
+        Ok(v) => Ok(v),
+        Err(e) => Err(e.clone()),
+    }
+}
+
 fn selection(record: &Value) -> Result<Value, String> {
     if !truthy(&record["providerSelection"]) {
         return Ok(Value::Null);
     }
-    let facts = SELECTION_FACTS;
-    let req = json!({"input":record["providerSelection"],"facts":serde_json::from_str::<Value>(facts).map_err(|e|e.to_string())?});
+    let req = json!({"input":record["providerSelection"],"facts":selection_facts()?});
     serde_json::from_str(&multicc_core::auto_provider_config::provider_selection_dto(
         &req.to_string(),
     )?)
@@ -296,12 +305,6 @@ fn snapshot(
         .flatten()
         .map(provider_models)
         .collect();
-    let lookup = |id: &str| {
-        summaries
-            .iter()
-            .find(|v| v["id"] == id)
-            .unwrap_or(&Value::Null)
-    };
     let history = all
         .values()
         .filter_map(|r| {
@@ -362,6 +365,32 @@ fn snapshot(
         .iter()
         .filter_map(|m| m["slug"].as_str().map(str::to_owned))
         .collect();
+    let summary_map: HashMap<&str, &Value> = summaries
+        .iter()
+        .filter_map(|v| v["id"].as_str().map(|id| (id, v)))
+        .collect();
+    let dir_map: HashMap<&str, &Value> = dirs
+        .iter()
+        .filter_map(|d| d["id"].as_str().map(|id| (id, d)))
+        .collect();
+    let claude_cfg_efforts: [Option<String>; 2] = [
+        {
+            let cfg = json_file(&app.home_dir.join(".claude/settings.local.json"));
+            cfg["effort"]
+                .as_str()
+                .or(cfg["thinkingEffort"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.trim().to_ascii_lowercase())
+        },
+        {
+            let cfg = json_file(&app.home_dir.join(".claude/settings.json"));
+            cfg["effort"]
+                .as_str()
+                .or(cfg["thinkingEffort"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.trim().to_ascii_lowercase())
+        },
+    ];
     let born = auth_runtime::now_ms() as i64 - app.started.elapsed().as_millis() as i64;
     for (id, r) in all {
         if !crate::app::session_admin::context_visible(&r, false, false) || id == "__aux__" {
@@ -369,7 +398,10 @@ fn snapshot(
         }
         let cli = r["cli"].as_str().unwrap_or("claude").to_owned();
         let is_chat = r["kind"] == "chat";
-        let provider = lookup(r["provider"].as_str().unwrap_or(""));
+        let provider = summary_map
+            .get(r["provider"].as_str().unwrap_or(""))
+            .copied()
+            .unwrap_or(&Value::Null);
         let mut states = r["cliStates"]
             .as_object()
             .cloned()
@@ -402,10 +434,12 @@ fn snapshot(
         }
         let mut sub = r["subagent"].clone();
         if let Some(m) = sub["model"].as_str() {
-            sub["effectiveModel"] = json!(lookup(sub["providerId"].as_str().unwrap_or(""))
-                ["aliasMap"][m]["model"]
-                .as_str()
-                .unwrap_or(m));
+            let sub_provider = summary_map
+                .get(sub["providerId"].as_str().unwrap_or(""))
+                .copied()
+                .unwrap_or(&Value::Null);
+            sub["effectiveModel"] =
+                json!(sub_provider["aliasMap"][m]["model"].as_str().unwrap_or(m));
         }
         let clients = host.hub.client_count(target);
         let models = match cli.as_str() {
@@ -414,12 +448,16 @@ fn snapshot(
             _ => &[],
         };
         let effective = model(&r, &cli, provider, &history, models);
+        let dir_row = r["dirId"]
+            .as_str()
+            .and_then(|did| dir_map.get(did).copied())
+            .unwrap_or(&Value::Null);
         let runtime = json!({"sessionCwd":cwd,"terminalActive":false,"terminalClients":0,"terminalLastActivity":null,
                 "chatActive":clients>0 || busy,"chatClients":clients,
                 "chatLastActivity":if latest>0.{js::json::date_to_iso_string(latest)}else{None},
-                "mergeState":if truthy(&r["dirId"]){Some(app.session_merge.get(&r,dirs.iter().find(|d|d["id"]==r["dirId"]).unwrap_or(&Value::Null)))}else{None},
+                "mergeState":if truthy(&r["dirId"]){Some(app.session_merge.get(&r,dir_row))}else{None},
                 "effectiveModel":effective,
-                "effectiveEffort":effort(&r,&cli,&app.home_dir,&effective),"subagent":session_admin::subagent_dto(Some(&sub))});
+                "effectiveEffort":effort_with_claude_default(&r,&cli,&app.home_dir,&effective,&claude_cfg_efforts),"subagent":session_admin::subagent_dto(Some(&sub))});
         out.push(session_admin::legacy_session_list(&r, &runtime, &facts));
     }
     Ok(Value::Array(out))

@@ -86,25 +86,25 @@ pub fn safe_text(value: &V, limit: usize) -> S {
     }
     out.trim().truncate_units(limit)
 }
-fn replace(value: &S, pattern: &str, replacement: &str) -> S {
+fn replace_re(value: &S, regex: &Regex, replacement: &str) -> S {
     let view = js::regex::to_unit_view(value);
-    let regex = Regex::new(
-        &pattern
-            .replace(r"\s", &format!("[{}]", js::regex::SPACE))
-            .replace(r"\S", &format!("[^{}]", js::regex::SPACE)),
-    )
-    .expect("Codex wire text rule");
     js::regex::from_unit_view(&regex.replace_all(&view, replacement))
 }
 pub fn unwrap_command(value: &V) -> S {
+    static LC_FLAG_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static SHELL_BIN_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static SPACE_RUN_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static WRAPPED_SH_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static CD_PREFIX_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+
     let mut value = value.clone();
     if let V::Array(parts) = &value {
         if parts.len() == 3
-            && Regex::new("^-l?c$")
-                .unwrap()
+            && LC_FLAG_RE
+                .get_or_init(|| Regex::new("^-l?c$").unwrap())
                 .is_match(&string(&parts[1]).to_string_lossy())
-            && Regex::new("(?:^|/)(?:ba|z|fi)?sh$")
-                .unwrap()
+            && SHELL_BIN_RE
+                .get_or_init(|| Regex::new("(?:^|/)(?:ba|z|fi)?sh$").unwrap())
                 .is_match(&string(&parts[0]).to_string_lossy())
         {
             value = parts[2].clone();
@@ -127,20 +127,31 @@ pub fn unwrap_command(value: &V) -> S {
     } else {
         string(&fallback(value, txt("")))
     };
-    let mut text = replace(&text, &format!("[{}]+", js::regex::SPACE), " ").trim();
-    let view = js::regex::to_unit_view(&text);
     let space = js::regex::SPACE;
-    let wrapped = Regex::new(&format!(
-        r#"^(?:[^{space}]*/)?(?:ba|z|fi)?sh[{space}]+-l?c[{space}]+(['"])(?s:(.*))['"]$"#
-    ))
-    .unwrap();
+    let space_re = SPACE_RUN_RE.get_or_init(|| Regex::new(&format!("[{space}]+")).unwrap());
+    let mut text = replace_re(&text, space_re, " ").trim();
+    let view = js::regex::to_unit_view(&text);
+    let wrapped = WRAPPED_SH_RE.get_or_init(|| {
+        Regex::new(&format!(
+            r#"^(?:[^{space}]*/)?(?:ba|z|fi)?sh[{space}]+-l?c[{space}]+(['"])(?s:(.*))['"]$"#
+        ))
+        .unwrap()
+    });
     if let Some(found) = wrapped.captures(&view) {
         let quote = found.get(1).unwrap().as_str();
         if view.ends_with(quote) {
             text = js::regex::from_unit_view(found.get(2).unwrap().as_str()).trim();
         }
     }
-    replace(&text, r#"^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*&&\s*"#, "").trim()
+    let cd_re = CD_PREFIX_RE.get_or_init(|| {
+        Regex::new(
+            &r#"^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*&&\s*"#
+                .replace(r"\s", &format!("[{space}]"))
+                .replace(r"\S", &format!("[^{space}]")),
+        )
+        .expect("Codex wire text rule")
+    });
+    replace_re(&text, cd_re, "").trim()
 }
 fn short_args(value: &V) -> S {
     if !matches!(value, V::Object(_) | V::Array(_)) {
@@ -214,11 +225,12 @@ fn tool_label(item: &V) -> S {
         _ => return S::new(),
     }
     .to_owned();
-    if is(&kind, "commandExecution")
-        && Regex::new(r"(?-u:\b)(test|pytest|jest|vitest)(?-u:\b)")
-            .unwrap()
+    if is(&kind, "commandExecution") && {
+        static TEST_CMD_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+        TEST_CMD_RE
+            .get_or_init(|| Regex::new(r"(?-u:\b)(test|pytest|jest|vitest)(?-u:\b)").unwrap())
             .is_match(&unwrap_command(&get(item, "command")).to_string_lossy())
-    {
+    } {
         label = "正在运行测试".into();
     }
     let mut label = S::from(label);

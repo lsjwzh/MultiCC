@@ -132,20 +132,24 @@ impl HistoryVersion {
 }
 
 #[derive(PartialEq)]
-pub(super) struct Version {
+pub(super) struct CheapStamp {
     board: BoardVersion,
     store_identity: DatabaseIdentity,
     store_epoch: Value,
     orchestration_revision: u64,
-    history: HistoryVersion,
+    sessions_rev: multicc_core::session_records::RecordRevision,
+    dirs_rev: multicc_core::session_records::RecordRevision,
+    history_gen: u64,
+    history_dir: Option<(u64, i64)>,
+    history_index: Option<(u64, i64)>,
+    history_wal: Option<(u64, i64)>,
     schedules: Option<(u64, i64)>,
     provider_config: [Option<(u64, i64)>; 3],
     agy_accounts: Vec<(std::path::PathBuf, Option<(u64, i64)>)>,
-    pub records: (Vec<Value>, Vec<Value>),
-    pub lists: AirLists,
+    list_stamps: [Option<(u64, i64)>; 3],
 }
 
-impl Version {
+impl CheapStamp {
     pub(super) fn capture(app: &App, resident: &mut ResidentStore) -> Result<Option<Self>> {
         let path = shared::store_file(&app.data_root);
         if database_identity(&path)
@@ -159,9 +163,6 @@ impl Version {
             Some(stamp) => BoardVersion::Stamp(stamp),
             None => BoardVersion::Snapshot(shared::read_board(&app.data_root)?),
         };
-        // SQLite data_version compares changes made outside this connection.
-        // Keep the same connection between observations and include local
-        // writes from access resolution through the store's own epoch.
         let store_epoch = shared::store_call(
             &mut resident.db,
             json!({"op":"epoch","kinds":["task","link","shell","link-task","workspace:record","workspace:lease"]}),
@@ -170,10 +171,15 @@ impl Version {
             &app.data_root.join("orchestration.sqlite"),
         )
         .unwrap_or(0);
-        // Both record tables come from one owner read, including staged changes.
-        // The owner supplies the snapshot, so no file read can hide those changes.
-        let records = shared::records(app)?;
-        let history = HistoryVersion::capture(&app.data_root, &records.0);
+        let (sessions_rev, dirs_rev) = app
+            .session_records()?
+            .read(|tables| (tables.sessions.revision(), tables.directories.revision()))?;
+        let history_root = app.data_root.join("chat_history");
+        let history_gen = chat_history_index_db::mutation_generation();
+        let history_dir = chat_history_index_db::path_stamp(&history_root);
+        let history_index =
+            chat_history_index_db::path_stamp(&chat_history_index_db::index_path(&history_root));
+        let history_wal = chat_history_index_db::path_stamp(&history_root.join("index.sqlite-wal"));
         let schedules = chat_history_index_db::path_stamp(&crate::app::cron_list::store_path(
             &app.data_root,
             &app.package_root,
@@ -196,23 +202,60 @@ impl Version {
                 (path, stamp)
             })
             .collect();
-        let lists = AirLists::load(&app.data_root)?;
+        let list_stamps = [
+            chat_history_index_db::path_stamp(&app.data_root.join("air-pins.json")),
+            chat_history_index_db::path_stamp(&app.data_root.join("air-todos.json")),
+            chat_history_index_db::path_stamp(&app.data_root.join("air-todo-ignores.json")),
+        ];
         Ok(Some(Self {
             board,
             store_identity: resident.identity,
             store_epoch,
             orchestration_revision,
-            history,
+            sessions_rev,
+            dirs_rev,
+            history_gen,
+            history_dir,
+            history_index,
+            history_wal,
             schedules,
             provider_config,
             agy_accounts,
+            list_stamps,
+        }))
+    }
+}
+
+#[derive(PartialEq)]
+pub(super) struct Version {
+    pub cheap: CheapStamp,
+    history: HistoryVersion,
+    pub records: (Vec<Value>, Vec<Value>),
+    pub lists: AirLists,
+}
+
+impl Version {
+    pub(super) fn capture_from_cheap(app: &App, cheap: CheapStamp) -> Result<Self> {
+        let records = shared::records(app)?;
+        let history = HistoryVersion::capture(&app.data_root, &records.0);
+        let lists = AirLists::load(&app.data_root)?;
+        Ok(Self {
+            cheap,
+            history,
             records,
             lists,
-        }))
+        })
+    }
+
+    pub(super) fn capture(app: &App, resident: &mut ResidentStore) -> Result<Option<Self>> {
+        let Some(cheap) = CheapStamp::capture(app, resident)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self::capture_from_cheap(app, cheap)?))
     }
 
     pub(super) fn board(&self, root: &Path) -> std::result::Result<Value, String> {
-        match &self.board {
+        match &self.cheap.board {
             BoardVersion::Stamp(_) => shared::read_board(root),
             BoardVersion::Snapshot(board) => Ok(board.clone()),
         }

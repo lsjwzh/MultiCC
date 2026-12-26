@@ -457,22 +457,54 @@ fn is_loopback_url(raw: &str) -> bool {
 }
 
 async fn build_whisper_http_client(app: &App, endpoint: &str) -> Result<reqwest::Client, String> {
+    static WHISPER_CLIENTS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, reqwest::Client>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+    let loopback = is_loopback_url(endpoint);
+    let proxy_opt = if loopback {
+        None
+    } else if let Ok(parsed) = url::Url::parse(endpoint) {
+        app.outbound
+            .proxy_for_url(&parsed)
+            .await
+            .ok()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+    } else {
+        None
+    };
+    let key = if loopback {
+        "loopback".to_string()
+    } else if let Some(ref p) = proxy_opt {
+        format!("proxy:{p}")
+    } else {
+        "system".to_string()
+    };
+    if let Some(found) = WHISPER_CLIENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(found);
+    }
     let mut builder = reqwest::Client::builder()
         .timeout(STT_TIMEOUT)
         .user_agent("multicc-gateway/1.0");
-    if is_loopback_url(endpoint) {
+    if loopback {
         builder = builder.no_proxy();
-    } else if let Ok(parsed) = url::Url::parse(endpoint) {
-        if let Ok(proxy_raw) = app.outbound.proxy_for_url(&parsed).await {
-            let trimmed = proxy_raw.trim();
-            if !trimmed.is_empty() {
-                if let Ok(proxy) = reqwest::Proxy::all(trimmed) {
-                    builder = builder.proxy(proxy);
-                }
-            }
+    } else if let Some(ref trimmed) = proxy_opt {
+        if let Ok(proxy) = reqwest::Proxy::all(trimmed) {
+            builder = builder.proxy(proxy);
         }
     }
-    builder.build().map_err(|e| e.to_string())
+    let built = builder.build().map_err(|e| e.to_string())?;
+    let mut cache = WHISPER_CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 16 {
+        cache.clear();
+    }
+    Ok(cache.entry(key).or_insert(built).clone())
 }
 
 fn query_ticket(request: &Request<Body>) -> Option<String> {

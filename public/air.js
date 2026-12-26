@@ -548,18 +548,28 @@
 
   function renderDirectoryOverview() {
     const dir = data?.directories.find(directory => directory.id === directoryId);
-    const tasks = (data?.tasks || []).filter(task => task.dirId === directoryId);
     const counts = data?.taskStats?.[directoryId];
     // 统计口径与 filterTasks 完全同源：运行中/异常按 taskStatus（archived/done 生命
     // 周期优先；异常含被手动忽略的），等我处理按 air-task-todo 的 needsMe。点击卡片 = 按该
     // 档筛选，两者不可能再出现「卡片 2 个、列表 29 个」的分叉。
     const taskStatusOf = task => window.MultiCCAirAdmin?.taskStatus?.(task) || 'unknown';
-    const running = tasks.filter(isRunningTask);
-    const todos = tasks.filter(task => window.MultiCCAirTaskTodo?.needsMe(task));
-    const errored = tasks.filter(task => taskStatusOf(task) === 'error');
-    // 与控制台共用同一份「今日完成」判定：本轮成功或旧生命周期 done，并且更新时间
-    // 落在本地今天。判定导出自 air-admin，避免两处各算一次后在零点/旧记录上分叉。
-    const finishedToday = tasks.filter(task => window.MultiCCAirAdmin?.doneToday?.(task));
+    const tasks = [];
+    let runningCount = 0;
+    let todoCount = 0;
+    let erroredCount = 0;
+    let finishedTodayCount = 0;
+    let archivedCount = 0;
+    for (const task of data?.tasks || []) {
+      if (task.dirId !== directoryId) continue;
+      tasks.push(task);
+      if (isRunningTask(task)) runningCount += 1;
+      if (window.MultiCCAirTaskTodo?.needsMe(task)) todoCount += 1;
+      if (taskStatusOf(task) === 'error') erroredCount += 1;
+      // 与控制台共用同一份「今日完成」判定：本轮成功或旧生命周期 done，并且更新时间
+      // 落在本地今天。判定导出自 air-admin，避免两处各算一次后在零点/旧记录上分叉。
+      if (window.MultiCCAirAdmin?.doneToday?.(task)) finishedTodayCount += 1;
+      if (task.status === 'archived') archivedCount += 1;
+    }
     // A stat card is a quick filter: clicking it jumps the list to that
     // category instead of leaving the numbers as dead digits.
     function quickFilter(status) {
@@ -581,12 +591,12 @@
       return card;
     };
     $('directory-stats').replaceChildren(
-      stat(t('airAdminTileRunning'), (counts?.running ?? running.length), '', 'green', 'running'),
-      stat(t('airNeedsMeFilter'), (counts?.needs ?? todos.length), '', 'amber', 'needs'),
-      stat(t('airAdminTileError'), (counts?.error ?? errored.length), '', 'red', 'error'),
-      stat(t('airAdminTileToday'), (counts?.today ?? finishedToday.length), t('airAdminTileTodayDetail'), 'blue', 'today'),
+      stat(t('airAdminTileRunning'), (counts?.running ?? runningCount), '', 'green', 'running'),
+      stat(t('airNeedsMeFilter'), (counts?.needs ?? todoCount), '', 'amber', 'needs'),
+      stat(t('airAdminTileError'), (counts?.error ?? erroredCount), '', 'red', 'error'),
+      stat(t('airAdminTileToday'), (counts?.today ?? finishedTodayCount), t('airAdminTileTodayDetail'), 'blue', 'today'),
       stat(t('airAdminTileAll'), (counts?.total ?? tasks.length), t('airDirArchiveWorktrees', {
-        archived: (counts?.archived ?? tasks.filter(task => task.status === 'archived').length),
+        archived: (counts?.archived ?? archivedCount),
         worktrees: dir?.worktreeCount || 0,
       }), 'purple', 'all'),
     );
@@ -1633,13 +1643,23 @@
       // 帧属于哪个任务要跟着元素走：地址会被帧内的 location.replace 换成会话页，
       // 重载对账（reconcileFrameTask）认的是这份标记。
       frame.dataset.task = task;
-      frame.src = `/chat.html?task=${encodeURIComponent(task)}&air=1`;
       wireConversationFrame(frame);
       if (current) {
         // 初始那个空帧（还没有 src）没有保留价值，直接换掉；装过任务的帧则留下来进池子。
         if (_frameHoldsTask) { parkFrame(current); mountFrame(frame, current); }
         else current.replaceWith(frame);
       } else mountFrame(frame, null);
+      const loadFrame = window.MultiCCChatShellEntry?.loadAirFrameSrc;
+      if (typeof loadFrame === 'function') {
+        loadFrame(frame, {
+          taskId: task, entry, openEntry: window.__multiccAirTaskOpen, tasks: data?.tasks,
+          fetch: window.fetch.bind(window),
+          isCurrent: () => _frameHoldsTask === task && frame.isConnected && frame.dataset.task === task,
+          onStale: () => { if (_framePool.get(task)?.frame === frame) { _framePool.delete(task); frame.remove(); } },
+        });
+      } else {
+        frame.src = `/chat.html?task=${encodeURIComponent(task)}&air=1`;
+      }
     }
     _frameHoldsTask = task;
     evictFrames();

@@ -35,7 +35,7 @@ const SHELL_CSS = ['air.css', 'chat-layout.css', 'chat-dispatch-activity.css'];
 const AIR_CSS = read('air.css');
 const AIR_ADMIN = read('air-admin.js');
 const AIR = read('air.js');
-const CHAT_HTML = read('chat.html');
+const CHAT_HTML = `${read('chat-core.css')}\n${read('chat.html')}`;
 const STATUS_PRESENTATION = read('status-presentation.js');
 const COMPOSER_CSS = read('composer.css');
 

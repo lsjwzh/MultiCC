@@ -19,7 +19,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const liveUiApi = require('../public/chat-live-ui');
-const CHAT_HTML = fs.readFileSync(path.join(__dirname, '..', 'public', 'chat.html'), 'utf8');
+const CHAT_HTML = [
+  fs.readFileSync(path.join(__dirname, '..', 'public', 'chat-core.css'), 'utf8'),
+  fs.readFileSync(path.join(__dirname, '..', 'public', 'chat.html'), 'utf8'),
+].join('\n');
 
 function classList() {
   const values = new Set();

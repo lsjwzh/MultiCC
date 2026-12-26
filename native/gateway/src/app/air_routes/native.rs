@@ -3,6 +3,7 @@ use super::super::{task_routes::native as shared, App};
 mod creation;
 mod employee;
 mod evidence;
+mod fast_open;
 mod relocation;
 mod sources;
 pub(crate) mod workspace;
@@ -730,12 +731,12 @@ impl Index {
         // Link resolution can remove a stale index row and rebuild it on the next pass.
         for _ in 0..3 {
             let store = sources::task_store(app, &mut self.task_store)?;
-            let Some(version) = sources::Version::capture(app, store)? else {
+            let Some(cheap) = sources::CheapStamp::capture(app, store)? else {
                 continue;
             };
             let merge_gen = app.session_merge.generation();
             let now = shared::now();
-            if self.version.as_ref() == Some(&version)
+            if self.version.as_ref().is_some_and(|v| v.cheap == cheap)
                 && self.merge_generation == merge_gen
                 && self.checked_at.is_some_and(|checked| now >= checked)
                 && self
@@ -745,6 +746,7 @@ impl Index {
                 self.checked_at = Some(now);
                 return Ok(false);
             }
+            let version = sources::Version::capture_from_cheap(app, cheap)?;
             let (sessions, directories) = &version.records;
             let mut inputs = Inputs::from_snapshot(
                 &app.data_root,
@@ -845,7 +847,7 @@ fn ensure_merge_observer(app: &Arc<App>) {
         let scheduled_task = Arc::clone(&scheduled);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 scheduled_task.store(false, Ordering::Release);
                 let _ = refresh_after_write(&app).await;
             });
@@ -1463,6 +1465,11 @@ pub(super) async fn call(app: &Arc<App>, request: Value) -> Result<Value> {
     }
     if request["op"] == "create-task" {
         return create_task(app, request).await;
+    }
+    if request["op"] == "task-open" {
+        if let Some(fast) = fast_open::try_open(app, &request).await? {
+            return Ok(fast);
+        }
     }
     let live = if request["op"] == "archive-inactive" {
         shared::busy_sessions(app).await?

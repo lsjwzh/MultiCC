@@ -774,12 +774,24 @@
         submit.textContent = translate('scheduleCreate');
       }
     });
+    function isChatActive() {
+      if (doc && doc.hidden) return false;
+      if (typeof global.__multiccIsChatActive === 'function') return global.__multiccIsChatActive() !== false;
+      return true;
+    }
+    function onChatActive() {
+      if (!isChatActive()) return;
+      updateCountdowns();
+      refresh(false);
+    }
     panel.addEventListener('keydown', onPanelKeydown);
     doc.addEventListener('visibilitychange', onVisibility);
     global.addEventListener('focus', onFocus);
+    global.addEventListener('multicc-chat-active', onChatActive);
     var refreshTimer = global.setInterval(function () {
+      if (!isChatActive()) return;
       updateCountdowns();
-      if (++refreshTicks % 15 === 0 && !doc.hidden) refresh(false);
+      if (++refreshTicks % 15 === 0) refresh(false);
     }, 1000);
     refresh(false);
 
@@ -793,6 +805,7 @@
         panel.removeEventListener('keydown', onPanelKeydown);
         doc.removeEventListener('visibilitychange', onVisibility);
         global.removeEventListener('focus', onFocus);
+        global.removeEventListener('multicc-chat-active', onChatActive);
         dock.destroy();
       },
     });

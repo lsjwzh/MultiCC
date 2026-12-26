@@ -567,7 +567,24 @@ fn regex_matches(pattern: Option<&Value>, value: &str) -> bool {
     if raw.is_empty() {
         return true;
     }
-    Regex::new(raw).is_ok_and(|re| re.is_match(value))
+    static RULE_REGEX_CACHE: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, Option<Regex>>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut cache = RULE_REGEX_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if !cache.contains_key(raw) {
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        let compiled = regex::RegexBuilder::new(raw)
+            .size_limit(1 << 20)
+            .build()
+            .ok();
+        cache.insert(raw.to_string(), compiled);
+    }
+    cache
+        .get(raw)
+        .and_then(|opt| opt.as_ref())
+        .is_some_and(|re| re.is_match(value))
 }
 
 pub(crate) async fn annotation_get(app: &App) -> Result<Value, String> {

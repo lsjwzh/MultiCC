@@ -4,9 +4,44 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(unix)]
+type StoreIdentity = (u64, u64);
+#[cfg(not(unix))]
+type StoreIdentity = ();
+
+fn store_identity(file: &Path) -> Option<StoreIdentity> {
+    let meta = std::fs::metadata(file).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+fn initialized_stores() -> &'static Mutex<HashSet<StoreIdentity>> {
+    static INIT: OnceLock<Mutex<HashSet<StoreIdentity>>> = OnceLock::new();
+    INIT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct PooledReader {
+    identity: StoreIdentity,
+    store: TaskStore,
+}
+
+std::thread_local! {
+    static TASK_READER_POOL: std::cell::RefCell<HashMap<PathBuf, PooledReader>> =
+        std::cell::RefCell::new(HashMap::new());
+}
 mod chat_delivery;
 mod context;
 mod delivery;
@@ -161,13 +196,34 @@ impl TaskStore {
     }
 
     pub fn open(file: &str) -> Result<Self> {
-        if file != ":memory:" {
+        let is_memory = file == ":memory:";
+        if !is_memory {
             if let Some(p) = Path::new(file).parent() {
                 std::fs::create_dir_all(p).map_err(err)?;
             }
         }
+        let already_init = if !is_memory {
+            #[cfg(unix)]
+            {
+                store_identity(Path::new(file)).is_some_and(|id| {
+                    initialized_stores()
+                        .lock()
+                        .is_ok_and(|set| set.contains(&id))
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        } else {
+            false
+        };
         let db = Connection::open(file).map_err(err)?;
         db.busy_timeout(Duration::from_millis(5000)).map_err(err)?;
+        db.set_prepared_statement_cache_capacity(64);
+        if already_init {
+            return Ok(Self::with_connection(db));
+        }
         let version: i64 = db
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(err)?;
@@ -175,7 +231,6 @@ impl TaskStore {
             return Err("unsupported task-shell schema".into());
         }
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS shell_records(kind TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL,task_ref TEXT,receipt_ref TEXT,PRIMARY KEY(kind,id));").map_err(err)?;
-        db.set_prepared_statement_cache_capacity(64);
         let mut store = Self::with_connection(db);
         if version < SCHEMA_VERSION {
             let result = store.migrate(file, version);
@@ -203,7 +258,7 @@ impl TaskStore {
             )
             .map_err(err)?;
         #[cfg(unix)]
-        if file != ":memory:" {
+        if !is_memory {
             use std::os::unix::fs::PermissionsExt;
             let backup = store.migration["backup"].as_str().map(|b| b.to_string());
             for path in ["", "-wal", "-shm"]
@@ -217,8 +272,82 @@ impl TaskStore {
                     Err(e) => return Err(err(e)),
                 }
             }
+            if let Some(id) = store_identity(Path::new(file)) {
+                if let Ok(mut set) = initialized_stores().lock() {
+                    if set.len() >= 64 {
+                        set.clear();
+                    }
+                    set.insert(id);
+                }
+            }
         }
         Ok(store)
+    }
+
+    /// Borrow a pooled thread-local read-only `TaskStore` snapshot for `file`
+    /// inside a `BEGIN DEFERRED` transaction (always rolled back on return).
+    /// Returns `Ok(None)` when `file` does not exist.
+    pub fn with_pooled_reader<T>(
+        file: &Path,
+        read: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<Option<T>> {
+        if !file.try_exists().map_err(err)? {
+            return Ok(None);
+        }
+        let identity = store_identity(file);
+        #[cfg(unix)]
+        let cached = identity.and_then(|id| {
+            TASK_READER_POOL.with(|pool| {
+                let mut map = pool.borrow_mut();
+                match map.remove(file) {
+                    Some(entry) if entry.identity == id => Some(entry),
+                    _ => None,
+                }
+            })
+        });
+        #[cfg(not(unix))]
+        let cached: Option<PooledReader> = None;
+
+        let entry = match cached {
+            Some(entry) => entry,
+            None => {
+                let db =
+                    Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .map_err(err)?;
+                db.busy_timeout(Duration::from_millis(5000)).map_err(err)?;
+                db.set_prepared_statement_cache_capacity(64);
+                PooledReader {
+                    identity: identity.unwrap_or_default(),
+                    store: Self::with_connection(db),
+                }
+            }
+        };
+        let result = (|| {
+            let db = entry.store.db()?;
+            db.execute_batch("BEGIN DEFERRED").map_err(err)?;
+            let out = read(&entry.store);
+            let _ = db.execute_batch("ROLLBACK");
+            out
+        })();
+        #[cfg(unix)]
+        {
+            if entry
+                .store
+                .db
+                .as_ref()
+                .is_some_and(Connection::is_autocommit)
+                && identity.is_some()
+            {
+                TASK_READER_POOL.with(|pool| {
+                    let mut map = pool.borrow_mut();
+                    if map.len() >= 8 {
+                        map.clear();
+                    }
+                    map.insert(file.to_path_buf(), entry);
+                });
+            }
+        }
+        result.map(Some)
     }
 
     /// Use one read snapshot for the shell, its links and any transcript
@@ -232,9 +361,11 @@ impl TaskStore {
         read: impl FnOnce(&Self, Vec<String>) -> Result<T>,
     ) -> Result<T> {
         Self::validate_chat_shell_id(shell_id)?;
-        let store = Self::open_chat_reader(file)?.ok_or("shell_not_found")?;
-        let session_ids = store.chat_scope(shell_id, session_id, session_in_directory)?;
-        read(&store, session_ids)
+        Self::with_pooled_reader(file, |store| {
+            let session_ids = store.chat_scope(shell_id, session_id, session_in_directory)?;
+            read(store, session_ids)
+        })?
+        .ok_or_else(|| "shell_not_found".to_owned())
     }
 
     /// Resolve document task names from a single read-only snapshot. A fresh
@@ -247,23 +378,27 @@ impl TaskStore {
         if ids.is_empty() {
             return Ok(titles);
         }
-        if let Some(store) = Self::open_chat_reader(file)? {
+        if let Some(found) = Self::with_pooled_reader(file, |store| {
+            let mut out = serde_json::Map::new();
             for id in ids {
                 let task = store.get("task", id)?;
                 if let Some(title) = task["title"].as_str().filter(|s| !s.is_empty()) {
-                    titles.insert(id.clone(), Value::String(title.to_owned()));
+                    out.insert(id.clone(), Value::String(title.to_owned()));
                 }
             }
+            Ok(out)
+        })? {
+            titles = found;
         }
         Ok(titles)
     }
 
     pub fn document_session_task(file: &Path, session: &str) -> Result<Option<String>> {
-        let Some(store) = Self::open_chat_reader(file)? else {
-            return Ok(None);
-        };
-        let task = store.chat_task_for_session(session)?;
-        Ok(task["id"].as_str().map(str::to_owned))
+        Ok(Self::with_pooled_reader(file, |store| {
+            let task = store.chat_task_for_session(session)?;
+            Ok(task["id"].as_str().map(str::to_owned))
+        })?
+        .flatten())
     }
 
     fn open_chat_reader(file: &Path) -> Result<Option<Self>> {

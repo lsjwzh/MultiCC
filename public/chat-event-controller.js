@@ -1570,7 +1570,10 @@
       const bubble = targetBubble || state.currentMsgEl;
       if (!tool || tool.name === 'Thinking' || !bubble) return;
       let parsed = {};
-      try { parsed = JSON.parse(tool.inputJson || '{}') || {}; } catch (_) { parsed = {}; }
+      const trimmedInput = String(tool.inputJson || '').trim();
+      if (trimmedInput.endsWith('}') || trimmedInput.endsWith(']')) {
+        try { parsed = JSON.parse(trimmedInput) || {}; } catch (_) { parsed = {}; }
+      }
       const name = String(tool.name || 'Tool');
       const summary = extractToolSummaryForActivity(name, parsed);
       const text = summary ? `${name} · ${summary.length > 120 ? summary.slice(0, 119) + '…' : summary}` : name;

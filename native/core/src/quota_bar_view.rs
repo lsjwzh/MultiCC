@@ -705,9 +705,13 @@ pub fn provider_limit(entry: &V, now: f64) -> V {
     let summary = get(entry, "summary");
     let mut windows = array(get(summary, "windows")).to_vec();
     if windows.is_empty() && finite(get(summary, "usedPercentage")).is_some() {
+        static LEGACY_TOKEN_RE: OnceLock<regex::Regex> = OnceLock::new();
         let cached = empty(&or(get(entry, "barText"), get(entry, "summaryText")));
-        let token = regex::Regex::new(r"(?-u:\b)(5h|1wk|1m)[\t\n\v\f\r \u{00a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}]+[0-9]")
-            .unwrap()
+        let token = LEGACY_TOKEN_RE
+            .get_or_init(|| {
+                regex::Regex::new(r"(?-u:\b)(5h|1wk|1m)[\t\n\v\f\r \u{00a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}]+[0-9]")
+                    .unwrap()
+            })
             .captures(&cached)
             .map(|c| V::from(c.get(1).unwrap().as_str()))
             .unwrap_or(V::Null);

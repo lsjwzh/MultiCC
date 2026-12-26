@@ -48,5 +48,8 @@
 
   root.MultiCCAirBattery = { describe, paint, refresh };
   void refresh();
-  root.setInterval(refresh, POLL_MS);
+  root.setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    void refresh();
+  }, POLL_MS);
 })(typeof window !== 'undefined' ? window : globalThis);

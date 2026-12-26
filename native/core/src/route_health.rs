@@ -1088,14 +1088,37 @@ impl RouteHealthLedger {
     }
 }
 
-static GLOBAL_LEDGERS: LazyLock<RwLock<BTreeMap<String, RouteHealthLedger>>> =
-    LazyLock::new(|| RwLock::new(BTreeMap::new()));
+#[derive(Default)]
+struct BucketState {
+    disk_stamp: Option<crate::chat_history_cache::FileStamp>,
+    ledger: RouteHealthLedger,
+}
+
+static GLOBAL_LEDGERS: LazyLock<
+    RwLock<std::collections::HashMap<String, std::sync::Arc<RwLock<BucketState>>>>,
+> = LazyLock::new(|| RwLock::new(std::collections::HashMap::new()));
 
 fn bucket_key(data_root: Option<&Path>) -> String {
     match data_root {
         Some(p) => p.to_string_lossy().into_owned(),
         None => "_memory_".to_string(),
     }
+}
+
+fn bucket_for(data_root: Option<&Path>) -> std::sync::Arc<RwLock<BucketState>> {
+    let bkey = bucket_key(data_root);
+    if let Some(found) = GLOBAL_LEDGERS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&bkey)
+        .cloned()
+    {
+        return found;
+    }
+    let mut map = GLOBAL_LEDGERS.write().unwrap_or_else(|e| e.into_inner());
+    map.entry(bkey)
+        .or_insert_with(|| std::sync::Arc::new(RwLock::new(BucketState::default())))
+        .clone()
 }
 
 fn health_file(data_root: &Path) -> std::path::PathBuf {
@@ -1122,23 +1145,52 @@ fn save_file(data_root: &Path, ledger: &RouteHealthLedger) {
     }
 }
 
+fn with_ledger_read<R>(data_root: Option<&Path>, f: impl FnOnce(&RouteHealthLedger) -> R) -> R {
+    let bucket = bucket_for(data_root);
+    let current_stamp =
+        data_root.and_then(|root| crate::chat_history_cache::file_stamp(&health_file(root)).ok());
+    {
+        let guard = bucket.read().unwrap_or_else(|e| e.into_inner());
+        if data_root.is_none() || guard.disk_stamp == current_stamp {
+            return f(&guard.ledger);
+        }
+    }
+    {
+        let mut guard = bucket.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(root) = data_root {
+            let refreshed = crate::chat_history_cache::file_stamp(&health_file(root)).ok();
+            if guard.disk_stamp != refreshed {
+                if let Some(disk) = load_file(root) {
+                    guard.ledger.merge_from(&disk);
+                }
+                guard.disk_stamp = refreshed;
+            }
+        }
+        f(&guard.ledger)
+    }
+}
+
 fn with_ledger_mut<R>(
     data_root: Option<&Path>,
     persist: bool,
     f: impl FnOnce(&mut RouteHealthLedger) -> (R, bool),
 ) -> R {
-    let bkey = bucket_key(data_root);
-    let mut map = GLOBAL_LEDGERS.write().unwrap_or_else(|e| e.into_inner());
-    let ledger = map.entry(bkey).or_default();
+    let bucket = bucket_for(data_root);
+    let mut guard = bucket.write().unwrap_or_else(|e| e.into_inner());
     if let Some(root) = data_root {
-        if let Some(disk) = load_file(root) {
-            ledger.merge_from(&disk);
+        let current_stamp = crate::chat_history_cache::file_stamp(&health_file(root)).ok();
+        if guard.disk_stamp != current_stamp {
+            if let Some(disk) = load_file(root) {
+                guard.ledger.merge_from(&disk);
+            }
+            guard.disk_stamp = current_stamp;
         }
     }
-    let (res, dirty) = f(ledger);
+    let (res, dirty) = f(&mut guard.ledger);
     if persist && dirty {
         if let Some(root) = data_root {
-            save_file(root, ledger);
+            save_file(root, &guard.ledger);
+            guard.disk_stamp = crate::chat_history_cache::file_stamp(&health_file(root)).ok();
         }
     }
     res
@@ -1203,7 +1255,7 @@ pub fn evaluate_route(
     model: Option<&str>,
     now_ms: f64,
 ) -> RouteHealthSignal {
-    with_ledger_mut(data_root, false, |ledger| {
+    with_ledger_read(data_root, |ledger| {
         let model_trimmed = model.map(str::trim).filter(|m| !m.is_empty());
         let upstream = match (data_root, model_trimmed) {
             (Some(root), Some(m)) if ledger.has_foreign_model_record(cli, provider_id, m) => {
@@ -1211,16 +1263,7 @@ pub fn evaluate_route(
             }
             _ => None,
         };
-        (
-            ledger.evaluate_route_with_upstream(
-                cli,
-                provider_id,
-                upstream.as_deref(),
-                model,
-                now_ms,
-            ),
-            false,
-        )
+        ledger.evaluate_route_with_upstream(cli, provider_id, upstream.as_deref(), model, now_ms)
     })
 }
 
@@ -1244,10 +1287,11 @@ pub fn blocked_models(
     if models.is_empty() {
         return Vec::new();
     }
-    with_ledger_mut(data_root, false, |ledger| {
+    with_ledger_read(data_root, |ledger| {
         let line_blocked = ledger
             .evaluate_route(cli, provider_id, None, now_ms)
             .hard_blocked;
+        let mut cached_upstream: Option<Option<String>> = None;
         let mut out = Vec::new();
         for model in models {
             let trimmed = model.trim();
@@ -1256,14 +1300,16 @@ pub fn blocked_models(
             }
             let upstream = match data_root {
                 Some(root) if ledger.has_foreign_model_record(cli, provider_id, trimmed) => {
-                    resolve_provider_upstream(root, cli, provider_id)
+                    cached_upstream
+                        .get_or_insert_with(|| resolve_provider_upstream(root, cli, provider_id))
+                        .as_deref()
                 }
                 _ => None,
             };
             let signal = ledger.evaluate_route_with_upstream(
                 cli,
                 provider_id,
-                upstream.as_deref(),
+                upstream,
                 Some(trimmed),
                 now_ms,
             );
@@ -1272,13 +1318,13 @@ pub fn blocked_models(
                 out.push(model.clone());
             }
         }
-        (out, false)
+        out
     })
 }
 
 /// 生成供 Aux 评估器使用的当前异常/恢复摘要列表。
 pub fn active_context_notes(data_root: Option<&Path>, now_ms: f64) -> Vec<String> {
-    with_ledger_mut(data_root, false, |ledger| {
+    with_ledger_read(data_root, |ledger| {
         let mut notes = Vec::new();
         for rec in ledger.records.values() {
             let sig =
@@ -1292,21 +1338,17 @@ pub fn active_context_notes(data_root: Option<&Path>, now_ms: f64) -> Vec<String
                 break;
             }
         }
-        (notes, false)
+        notes
     })
 }
 
 /// 返回用于 Aux 缓存隔离的稳定健康指纹（不含秒级倒计时，故障发生或额度刷新恢复时立刻变化）。
 pub fn health_fingerprint(data_root: Option<&Path>, now_ms: f64) -> String {
-    with_ledger_mut(data_root, false, |ledger| {
-        (ledger.stable_fingerprint(now_ms), false)
-    })
+    with_ledger_read(data_root, |ledger| ledger.stable_fingerprint(now_ms))
 }
 
 pub fn status_snapshot(data_root: Option<&Path>, now_ms: f64) -> Value {
-    with_ledger_mut(data_root, false, |ledger| {
-        (ledger.status_snapshot(now_ms), false)
-    })
+    with_ledger_read(data_root, |ledger| ledger.status_snapshot(now_ms))
 }
 
 pub fn clear(data_root: Option<&Path>, cli: Option<&str>, provider_id: Option<&str>) -> usize {

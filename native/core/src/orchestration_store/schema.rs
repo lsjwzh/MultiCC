@@ -71,8 +71,7 @@ pub const SQL: &str = r#"
 "#;
 
 // Installed when the writer opens both new and existing stores. Keep these
-// predicates aligned with the two id-paginated background polls. In particular,
-// probing for a remote dispatch must not parse every local operation's JSON.
+// predicates aligned with the background polls and dispatch status lookups.
 pub(super) const POLL_INDEXES: &str = "
     CREATE INDEX IF NOT EXISTS idx_operations_active_detached
         ON orchestration_operations(id)
@@ -82,6 +81,13 @@ pub(super) const POLL_INDEXES: &str = "
     CREATE INDEX IF NOT EXISTS idx_operations_remote_dispatch_v2
         ON orchestration_operations(id)
         WHERE kind='dispatch' AND (CASE WHEN json_valid(data_json) THEN json_type(data_json,'$.spec.remoteMachineId')='text' ELSE 1 END);
+    -- Partial indexes for dispatchStatus owner/target lookups (avoids full table scan).
+    CREATE INDEX IF NOT EXISTS idx_operations_dispatch_owner
+        ON orchestration_operations(owner_session_id, updated_at DESC, id)
+        WHERE kind='dispatch';
+    CREATE INDEX IF NOT EXISTS idx_operations_dispatch_chat
+        ON orchestration_operations(json_extract(data_json,'$.spec.chatId'), updated_at DESC, id)
+        WHERE kind='dispatch' AND json_valid(data_json);
 ";
 
 #[cfg(test)]
@@ -176,5 +182,35 @@ mod tests {
         .unwrap();
         assert_eq!(ids(&db, DETACHED_ACTIVE_SQL, [""]), ["b"]);
         assert!(ids(&db, OUTGOING_SQL, ["", ""]).is_empty());
+    }
+
+    #[test]
+    fn dispatch_status_queries_use_partial_indexes() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(super::SQL).unwrap();
+        db.execute_batch(super::POLL_INDEXES).unwrap();
+        let owner_plan = plan(
+            &db,
+            "SELECT id, data_json FROM orchestration_operations
+             WHERE kind='dispatch' AND owner_session_id=?1
+             ORDER BY updated_at DESC, id LIMIT 10",
+            ["s1"],
+        );
+        assert!(
+            owner_plan.contains("idx_operations_dispatch_owner"),
+            "{owner_plan}"
+        );
+        let chat_plan = plan(
+            &db,
+            "SELECT id, data_json FROM orchestration_operations
+             WHERE kind='dispatch' AND json_valid(data_json)
+               AND json_extract(data_json,'$.spec.chatId')=?1
+             ORDER BY updated_at DESC, id LIMIT 10",
+            ["s1"],
+        );
+        assert!(
+            chat_plan.contains("idx_operations_dispatch_chat"),
+            "{chat_plan}"
+        );
     }
 }

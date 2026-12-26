@@ -76,9 +76,11 @@ fn compare_and_save_sessions_with(
     if &current != before {
         return Err("SESSION_REVISION_CONFLICT".into());
     }
-    let after = js::json_parse(after_compact)
+    serde_json::from_str::<serde::de::IgnoredAny>(after_compact)
         .map_err(|_| "STATE_WRITE_FAILED: invalid session snapshot".to_string())?;
     if let Err(error) = write(file, after_compact) {
+        let after = js::json_parse(after_compact)
+            .map_err(|_| "STATE_WRITE_FAILED: invalid session snapshot".to_string())?;
         // A failure after rename leaves commit/durability uncertain. Do not
         // turn this into an ordinary pre-write failure or discard a journal.
         return match read(file) {
@@ -98,6 +100,20 @@ fn backup(file: &Path, index: usize) -> PathBuf {
     name.into()
 }
 
+fn link_backup_atomic(source: &Path, destination: &Path) -> bool {
+    let mut temp_name = destination.as_os_str().to_os_string();
+    temp_name.push(format!(".lnk-{}", std::process::id()));
+    let temp = PathBuf::from(temp_name);
+    let _ = fs::remove_file(&temp);
+    if fs::hard_link(source, &temp).is_ok() {
+        if fs::rename(&temp, destination).is_ok() {
+            return true;
+        }
+        let _ = fs::remove_file(&temp);
+    }
+    false
+}
+
 // Keep the primary in place until the new primary is atomically installed.
 // Renaming it to bak1 first leaves an observable missing-file window.
 fn rotate_backups(file: &Path, rotate: usize) {
@@ -112,10 +128,11 @@ fn rotate_backups(file: &Path, rotate: usize) {
             continue;
         }
         let rotated = if index == 1 {
-            fs::read(&source).ok().is_some_and(|bytes| {
-                crate::state_file::write_bytes_atomic_traced(&destination, &bytes, 0o600, 0o700)
-                    .is_ok()
-            })
+            link_backup_atomic(&source, &destination)
+                || fs::read(&source).ok().is_some_and(|bytes| {
+                    crate::state_file::write_bytes_atomic_traced(&destination, &bytes, 0o600, 0o700)
+                        .is_ok()
+                })
         } else {
             fs::rename(&source, &destination).is_ok()
         };
@@ -344,6 +361,20 @@ pub(crate) fn pretty(value: &JsValue) -> String {
 /// document. Only whitespace outside string literals changes, so a payload that
 /// was serialized by the host engine stays byte-identical while the envelope
 /// stays native.
+const INDENT_SPACES: &str = "                                                                ";
+
+#[inline]
+fn push_indent(output: &mut String, depth: usize) {
+    let spaces = depth * 2;
+    if spaces <= INDENT_SPACES.len() {
+        output.push_str(&INDENT_SPACES[..spaces]);
+    } else {
+        for _ in 0..depth {
+            output.push_str("  ");
+        }
+    }
+}
+
 pub(crate) fn pretty_compact(compact: &str) -> String {
     let bytes = compact.as_bytes();
     let mut output = String::with_capacity(compact.len() + compact.len() / 4);
@@ -370,20 +401,20 @@ pub(crate) fn pretty_compact(compact: &str) -> String {
                 depth += 1;
                 if !matches!(bytes.get(offset + 1), Some(b'}' | b']')) {
                     output.push('\n');
-                    output.push_str(&"  ".repeat(depth));
+                    push_indent(&mut output, depth);
                 }
             }
             '}' | ']' => {
                 depth -= 1;
                 if offset > 0 && !matches!(bytes.get(offset - 1), Some(b'{' | b'[')) {
                     output.push('\n');
-                    output.push_str(&"  ".repeat(depth));
+                    push_indent(&mut output, depth);
                 }
                 output.push(ch);
             }
             ',' => {
                 output.push_str(",\n");
-                output.push_str(&"  ".repeat(depth));
+                push_indent(&mut output, depth);
             }
             ':' => output.push_str(": "),
             _ => output.push(ch),

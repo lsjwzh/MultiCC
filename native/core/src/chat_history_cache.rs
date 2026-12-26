@@ -212,7 +212,7 @@ where
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileStamp {
     len: u64,
     modified: Option<SystemTime>,
@@ -220,6 +220,13 @@ pub struct FileStamp {
     identity: (u64, u64, i64, i64),
     #[cfg(not(unix))]
     identity: (u64, u64),
+}
+
+impl FileStamp {
+    #[inline]
+    pub fn file_id(&self) -> (u64, u64) {
+        (self.identity.0, self.identity.1)
+    }
 }
 
 pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
