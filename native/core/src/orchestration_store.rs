@@ -102,6 +102,7 @@ type ReadDbIdentity = (u64, u64);
 type ReadDbIdentity = ();
 
 struct CachedReadDb {
+    #[cfg_attr(not(unix), allow(dead_code))]
     identity: ReadDbIdentity,
     conn: Connection,
 }

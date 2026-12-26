@@ -223,106 +223,6 @@ async fn secret_allowlist(app: &App, turn: &Turn) -> Result<Option<Vec<String>>,
     .map_err(|_| unavailable())
 }
 
-#[cfg(test)]
-mod secret_policy_tests {
-    use super::*;
-    use crate::args::ServeOptions;
-    use multicc_core::{
-        employee_store::{db_path_for, EmployeeStore},
-        js,
-        network_policy::NetworkPolicy,
-        session_records::SessionRecords,
-        task_store::TaskStore,
-    };
-
-    #[tokio::test]
-    async fn router_secrets_obey_live_session_employee_policy() {
-        let root = std::env::temp_dir().join(format!(
-            "multicc-router-policy-{}-{}",
-            std::process::id(),
-            multicc_core::random_id::random_uuid_v4().unwrap()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let options = ServeOptions {
-            cwd: root.clone(),
-            stdin_lifeline: false,
-            ephemeral_loopback: false,
-        };
-        let policy = NetworkPolicy {
-            host: "127.0.0.1".into(),
-            port: 0,
-            development: false,
-            allow_remote: false,
-            access_token: String::new(),
-            lan_only: false,
-        };
-        let mut app = App::from_env(&options, &policy);
-        app.data_root = root.clone();
-        app.auth.initialize_native(&root, None).unwrap();
-        let records = Arc::new(SessionRecords::open(&root).unwrap());
-        let mut employees = EmployeeStore::open(&db_path_for(&root)).unwrap();
-        let employee = employees.create(&json!({"name":"tester", "secretsPolicy":"allowlist", "allowedSecrets":["APP_KEY"]})).unwrap();
-        records.mutate("test", |tables| {
-            tables.sessions.insert(js::from_serde(&json!({"id":"bound", "kind":"chat", "worktreePath":root, "taskBoundTaskId":"tsk_test", "assigneeEmployeeId":employee.id})))?;
-            tables.sessions.insert(js::from_serde(&json!({"id":"ordinary", "kind":"chat", "cwd":root})))?;
-            Ok(())
-        }).unwrap();
-        app.session_records.set(records).ok().unwrap();
-        let mut tasks = TaskStore::open(root.join("task-shells.sqlite").to_str().unwrap()).unwrap();
-        let task = json!({"id":"tsk_test", "sessionId":"bound", "assigneeEmployeeId":employee.id});
-        tasks
-            .run(
-                &json!({"op":"set", "kind":"task", "id":"tsk_test", "body":task.to_string()})
-                    .to_string(),
-            )
-            .unwrap();
-        std::fs::write(root.join("secrets.json"), json!([{"name":"APP_KEY","value":"demo-alpha"},{"name":"OTHER_KEY","value":"demo-beta"}]).to_string()).unwrap();
-        let app = Arc::new(app);
-        let turn = |session: &str| {
-            Arc::new(Turn {
-                session_id: session.into(),
-                turn_id: "turn1".into(),
-                origin_dispatch_id: String::new(),
-                request_id: String::new(),
-                task_id: String::new(),
-                user_text: String::new(),
-                task_start: false,
-                image_bridge: false,
-            })
-        };
-        let bound = turn("bound");
-        let listing = list_secret_metadata(&app, &bound).await.ok().unwrap();
-        assert_eq!(listing["secrets"].as_array().unwrap().len(), 1);
-        assert_eq!(listing["secrets"][0]["name"], "APP_KEY");
-        let ordinary = list_secret_metadata(&app, &turn("ordinary"))
-            .await
-            .ok()
-            .unwrap();
-        assert_eq!(ordinary["secrets"].as_array().unwrap().len(), 2);
-        for call in [
-            Call::RunWithSecrets(json!({"command":"true", "secrets":["OTHER_KEY"]})),
-            Call::HttpWithSecret(json!({"url":"https://example.com/?q={{secret:OTHER_KEY}}"})),
-        ] {
-            let result = native_missing::handle(&app, &bound, &call).await.unwrap();
-            assert!(matches!(result, Err(error) if error.status == StatusCode::FORBIDDEN));
-        }
-        let mismatched = json!({"id":"tsk_test", "sessionId":"bound", "assigneeEmployeeId":null});
-        tasks
-            .run(
-                &json!({"op":"set", "kind":"task", "id":"tsk_test", "body":mismatched.to_string()})
-                    .to_string(),
-            )
-            .unwrap();
-        assert!(
-            matches!(list_secret_metadata(&app, &bound).await, Err(error) if error.status == StatusCode::SERVICE_UNAVAILABLE)
-        );
-        drop(tasks);
-        drop(app);
-        drop(employees);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-}
-
 pub(crate) fn install(app: &Arc<App>, bound: SocketAddr) -> Result<(), &'static str> {
     let endpoint = match bound.ip() {
         std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
@@ -644,4 +544,104 @@ fn inactive() -> Error {
         "turn_not_active",
         "router tools require an active turn",
     )
+}
+
+#[cfg(test)]
+mod secret_policy_tests {
+    use super::*;
+    use crate::args::ServeOptions;
+    use multicc_core::{
+        employee_store::{db_path_for, EmployeeStore},
+        js,
+        network_policy::NetworkPolicy,
+        session_records::SessionRecords,
+        task_store::TaskStore,
+    };
+
+    #[tokio::test]
+    async fn router_secrets_obey_live_session_employee_policy() {
+        let root = std::env::temp_dir().join(format!(
+            "multicc-router-policy-{}-{}",
+            std::process::id(),
+            multicc_core::random_id::random_uuid_v4().unwrap()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let options = ServeOptions {
+            cwd: root.clone(),
+            stdin_lifeline: false,
+            ephemeral_loopback: false,
+        };
+        let policy = NetworkPolicy {
+            host: "127.0.0.1".into(),
+            port: 0,
+            development: false,
+            allow_remote: false,
+            access_token: String::new(),
+            lan_only: false,
+        };
+        let mut app = App::from_env(&options, &policy);
+        app.data_root = root.clone();
+        app.auth.initialize_native(&root, None).unwrap();
+        let records = Arc::new(SessionRecords::open(&root).unwrap());
+        let mut employees = EmployeeStore::open(&db_path_for(&root)).unwrap();
+        let employee = employees.create(&json!({"name":"tester", "secretsPolicy":"allowlist", "allowedSecrets":["APP_KEY"]})).unwrap();
+        records.mutate("test", |tables| {
+            tables.sessions.insert(js::from_serde(&json!({"id":"bound", "kind":"chat", "worktreePath":root, "taskBoundTaskId":"tsk_test", "assigneeEmployeeId":employee.id})))?;
+            tables.sessions.insert(js::from_serde(&json!({"id":"ordinary", "kind":"chat", "cwd":root})))?;
+            Ok(())
+        }).unwrap();
+        app.session_records.set(records).ok().unwrap();
+        let mut tasks = TaskStore::open(root.join("task-shells.sqlite").to_str().unwrap()).unwrap();
+        let task = json!({"id":"tsk_test", "sessionId":"bound", "assigneeEmployeeId":employee.id});
+        tasks
+            .run(
+                &json!({"op":"set", "kind":"task", "id":"tsk_test", "body":task.to_string()})
+                    .to_string(),
+            )
+            .unwrap();
+        std::fs::write(root.join("secrets.json"), json!([{"name":"APP_KEY","value":"demo-alpha"},{"name":"OTHER_KEY","value":"demo-beta"}]).to_string()).unwrap();
+        let app = Arc::new(app);
+        let turn = |session: &str| {
+            Arc::new(Turn {
+                session_id: session.into(),
+                turn_id: "turn1".into(),
+                origin_dispatch_id: String::new(),
+                request_id: String::new(),
+                task_id: String::new(),
+                user_text: String::new(),
+                task_start: false,
+                image_bridge: false,
+            })
+        };
+        let bound = turn("bound");
+        let listing = list_secret_metadata(&app, &bound).await.ok().unwrap();
+        assert_eq!(listing["secrets"].as_array().unwrap().len(), 1);
+        assert_eq!(listing["secrets"][0]["name"], "APP_KEY");
+        let ordinary = list_secret_metadata(&app, &turn("ordinary"))
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(ordinary["secrets"].as_array().unwrap().len(), 2);
+        for call in [
+            Call::RunWithSecrets(json!({"command":"true", "secrets":["OTHER_KEY"]})),
+            Call::HttpWithSecret(json!({"url":"https://example.com/?q={{secret:OTHER_KEY}}"})),
+        ] {
+            let result = native_missing::handle(&app, &bound, &call).await.unwrap();
+            assert!(matches!(result, Err(error) if error.status == StatusCode::FORBIDDEN));
+        }
+        let mismatched = json!({"id":"tsk_test", "sessionId":"bound", "assigneeEmployeeId":null});
+        tasks
+            .run(
+                &json!({"op":"set", "kind":"task", "id":"tsk_test", "body":mismatched.to_string()})
+                    .to_string(),
+            )
+            .unwrap();
+        assert!(
+            matches!(list_secret_metadata(&app, &bound).await, Err(error) if error.status == StatusCode::SERVICE_UNAVAILABLE)
+        );
+        drop(tasks);
+        drop(app);
+        drop(employees);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

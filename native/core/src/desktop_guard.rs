@@ -28,6 +28,7 @@ pub const BYPASS_ENV: &str = "MULTICC_DESKTOP_GUARD_BYPASS";
 /// Agent channel) instead of running inside a session shell.
 pub const GUARDED_BINARIES: &[&str] = &["screencapture", "osascript", "cliclick"];
 
+#[cfg(unix)]
 const SHIM_TEMPLATE: &str = r#"#!/bin/sh
 # multicc desktop guard: `__NAME__` must not run from MultiCC session shells —
 # macOS TCC attributes it to multicc-gateway and re-prompts the user for
@@ -45,6 +46,7 @@ fi
 exit 126
 "#;
 
+#[cfg(unix)]
 fn shim_source(name: &str) -> String {
     SHIM_TEMPLATE
         .replace("__NAME__", name)
@@ -140,6 +142,7 @@ pub fn install_and_shim_own_path(root: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn temp_root(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "multicc-desktop-guard-{tag}-{}-{}",
