@@ -609,9 +609,6 @@ impl Provider {
                         &root,
                     )?;
                     if let Some(provider) = p.as_mut() {
-                        if let Some(model) = plan_owned.model.clone() {
-                            provider.model = Some(model);
-                        }
                         if let Some(effort) = plan_owned.effort.clone() {
                             provider.effort = Some(effort);
                         }
@@ -1502,7 +1499,8 @@ impl Provider {
         }
         let is_official = provider["isOfficial"] == true
             || provider["builtinOfficial"] == true
-            || multicc_core::provider_catalog::is_official_provider_id("codex", Some(&json!(id)));
+            || multicc_core::provider_catalog::is_official_provider_id("codex", Some(&json!(id)))
+            || multicc_core::provider_catalog::official_codex(&provider);
         let model = multicc_core::provider_catalog::resolve_codex_model(
             home,
             &provider,

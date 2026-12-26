@@ -1461,7 +1461,7 @@ fn cross_cli_pool_builder_exposes_claude_codex_and_agy_with_models_and_skips_att
         "candidates": [
             {"providerId": "claude-borrow-1", "cli": "claude", "enabled": true, "autoModel": true, "priority": 1},
             {"providerId": "agy-native:agy", "cli": "agy", "enabled": true, "autoModel": true, "priority": 2},
-            {"providerId": "codex-borrow-1", "cli": "codex", "enabled": true, "autoModel": true, "priority": 3}
+            {"providerId": "codex-borrow-1", "cli": "codex", "model": "gemini-4-carbon", "enabled": true, "autoModel": true, "priority": 3}
         ]
     });
     let record_json = json!({"id": "s1", "cli": "claude", "providerSelection": selection});
@@ -1489,6 +1489,7 @@ fn cross_cli_pool_builder_exposes_claude_codex_and_agy_with_models_and_skips_att
         .find(|c| c.cli == "codex")
         .expect("codex candidate");
     assert!(codex.model_options.iter().any(|m| m == "gpt-6.3-astra"));
+    assert_eq!(codex.model.as_deref(), Some("gpt-6.3-astra"));
 
     // failover 时剔除已失败的 claude-borrow-1，仍保留 agy 与 codex 供 Aux 按次优先级选择
     let (_, after_fail) = build_smart_candidates_for_pool(
