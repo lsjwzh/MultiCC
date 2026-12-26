@@ -240,6 +240,48 @@ pub(crate) fn is_healthy_pong(pong: &Value) -> bool {
     protocol_version_of(pong).is_some_and(|version| version >= PROTOCOL_VERSION)
 }
 
+/// 从 ping 响应里取 daemon 自报的可执行文件指纹(协议 3 提供该字段的构建起)。
+/// 缺省表示 daemon 二进制早于该特性,视为过期。
+pub(crate) fn pong_binary_fingerprint(pong: &Value) -> Option<Value> {
+    pong.get("binary")
+        .filter(|value| value.is_object())
+        .cloned()
+}
+
+/// 计算磁盘上某个 cdpd 二进制文件的指纹,格式与 daemon 自报值一致。
+fn file_fingerprint(path: &Path) -> Option<Value> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())?
+        .as_secs();
+    Some(json!({ "mtime": mtime, "len": meta.len() }))
+}
+
+/// 常驻 daemon 跑的是不是网关将要启动的那个二进制。
+///
+/// 协议号没变不代表行为没变:本机从源码工作树直接跑,合并落地后
+/// `target/release` 里的二进制可能还是旧构建,而旧进程协议号相同,ping 永远
+/// 判健康。daemon 自报其 `current_exe` 的 (mtime, len),与候选二进制不一致
+/// 即视为过期,网关启动时替换一次。
+///
+/// 两个安装共享同一 `~/.multicc/cdpd` socket 时,交替启动会在每次启动时各
+/// 换一次 daemon(有日志,仅启动瞬间);这是「运行中的二进制必须等于随包
+/// 二进制」的代价。
+fn resident_matches_shipped_binary(pong: &Value, binary: Option<&Path>) -> bool {
+    let Some(binary) = binary else {
+        return true; // 没有候选二进制可比对/替换,保持现状
+    };
+    let Some(resident) = pong_binary_fingerprint(pong) else {
+        return false; // daemon 早于指纹特性,必然旧于随包二进制
+    };
+    match file_fingerprint(binary) {
+        Some(disk) => disk == resident,
+        None => true, // 随包二进制不可读,不为无法核验的事折腾
+    }
+}
+
 /// Filter environment variables passed to the detached `multicc-cdpd` daemon
 /// so gateway secrets / API keys are never inherited by the resident process.
 pub(crate) fn filter_daemon_env<I, K, V>(vars: I) -> BTreeMap<String, String>
@@ -385,7 +427,9 @@ fn spawn_detached(binary: &Path, paths: &CdpdPaths) -> Result<(), String> {
     Ok(())
 }
 
-/// Ensure `multicc-cdpd` is running and speaks at least [`PROTOCOL_VERSION`].
+/// Ensure `multicc-cdpd` is running, speaks at least [`PROTOCOL_VERSION`],
+/// and runs the same binary the gateway would launch
+/// (see [`resident_matches_shipped_binary`]).
 ///
 /// Designed for fire-and-forget invocation at gateway boot (`tokio::spawn`).
 /// Logs concise status lines and never panics or aborts startup.
@@ -395,30 +439,40 @@ pub async fn ensure_on_start(package_root: PathBuf, home_dir: PathBuf) {
     }
     let paths = resolve_paths(&home_dir);
     if let Some(pong) = ping(&paths.socket).await {
-        if is_healthy_pong(&pong) {
-            return;
-        }
-        let running = protocol_version_of(&pong).unwrap_or(0);
         let current_exe = std::env::current_exe().ok();
-        let Some(binary) = resolve_binary(
+        let binary = resolve_binary(
             &package_root,
             current_exe.as_deref(),
             non_empty_env("MULTICC_CDPD_BIN").as_deref(),
             non_empty_env("MULTICC_CDP_BIN").as_deref(),
-        ) else {
+        );
+        let outdated_reason = if !is_healthy_pong(&pong) {
+            Some(format!(
+                "protocol {} (< {PROTOCOL_VERSION})",
+                protocol_version_of(&pong).unwrap_or(0)
+            ))
+        } else if !resident_matches_shipped_binary(&pong, binary.as_deref()) {
+            Some("resident binary differs from shipped binary".to_owned())
+        } else {
+            None
+        };
+        let Some(reason) = outdated_reason else {
+            return; // 健康:协议当前,且运行中的二进制就是随包二进制
+        };
+        let Some(binary) = binary else {
             eprintln!(
-                "[multicc-gateway/cdpd] running daemon speaks protocol {running} (< {PROTOCOL_VERSION}) and no replacement binary found"
+                "[multicc-gateway/cdpd] running daemon is outdated ({reason}) and no replacement binary found"
             );
             return;
         };
         if !retire_outdated(&paths.socket).await {
             eprintln!(
-                "[multicc-gateway/cdpd] running daemon speaks protocol {running} (< {PROTOCOL_VERSION}) and did not stop; keeping existing process"
+                "[multicc-gateway/cdpd] running daemon is outdated ({reason}) and did not stop; keeping existing process"
             );
             return;
         }
         eprintln!(
-            "[multicc-gateway/cdpd] retired outdated daemon (protocol {running}); launching {}",
+            "[multicc-gateway/cdpd] retired outdated daemon ({reason}); launching {}",
             binary.display()
         );
         start_and_confirm(&binary, &paths).await;
@@ -640,5 +694,50 @@ mod tests {
         );
         assert!(!filtered.contains_key("ANTHROPIC_API_KEY"));
         assert!(!filtered.contains_key("ACCESS_TOKEN"));
+    }
+
+    #[test]
+    fn pong_binary_fingerprint_requires_object() {
+        assert!(pong_binary_fingerprint(&json!({"binary": {"mtime": 1, "len": 2}})).is_some());
+        assert!(pong_binary_fingerprint(&json!({"binary": null})).is_none());
+        assert!(pong_binary_fingerprint(&json!({"binary": 42})).is_none());
+        assert!(pong_binary_fingerprint(&json!({})).is_none());
+    }
+
+    #[test]
+    fn resident_daemon_with_same_binary_is_kept() {
+        let dir = temp_dir("same-bin");
+        let bin = dir.join(BIN_NAME);
+        fs::write(&bin, b"cdpd").unwrap();
+        let pong = json!({
+            "ok": true,
+            "protocol": PROTOCOL_VERSION,
+            "binary": file_fingerprint(&bin).unwrap(),
+        });
+        assert!(resident_matches_shipped_binary(&pong, Some(&bin)));
+        // 没有候选二进制可比对/替换时,保持能工作的常驻进程。
+        assert!(resident_matches_shipped_binary(&pong, None));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resident_daemon_with_stale_or_foreign_binary_is_replaced() {
+        let dir = temp_dir("stale-bin");
+        let bin = dir.join(BIN_NAME);
+        fs::write(&bin, b"cdpd-new").unwrap();
+        let shipped = file_fingerprint(&bin).unwrap();
+
+        // 协议号相同,但常驻进程自报的是另一个二进制(旧构建/别的安装)。
+        let foreign = json!({
+            "mtime": shipped["mtime"].as_u64().unwrap() + 60,
+            "len": shipped["len"],
+        });
+        let pong = json!({"ok": true, "protocol": PROTOCOL_VERSION, "binary": foreign});
+        assert!(!resident_matches_shipped_binary(&pong, Some(&bin)));
+
+        // 协议 3 但早于指纹字段的 daemon 同样视为过期。
+        let legacy = json!({"ok": true, "protocol": PROTOCOL_VERSION});
+        assert!(!resident_matches_shipped_binary(&legacy, Some(&bin)));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

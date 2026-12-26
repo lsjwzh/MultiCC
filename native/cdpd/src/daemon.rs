@@ -19,6 +19,33 @@ use crate::router::{ConnId, JoinOptions};
 use crate::upstream::{Cmd, ConnMsg, CONN_QUEUE};
 use crate::PROTOCOL_VERSION;
 
+/// 本进程可执行文件的指纹(mtime 秒 + 文件长度),随 ping/status 自报。
+///
+/// 常驻 daemon 可能比任何一次网关启动都活得久,而开发机直接从源码工作树跑:
+/// 合并落地并不会自动重编 `target/release`,于是「协议号没变、二进制却是旧
+/// 构建」的滞留 daemon 会被 ping 判成健康、永不替换。网关把这里的自报值与
+/// 它将要启动的二进制文件指纹比对,不一致就视为过期,启动时替换一次。
+fn binary_fingerprint() -> Value {
+    static FINGERPRINT: OnceLock<Value> = OnceLock::new();
+    FINGERPRINT
+        .get_or_init(|| {
+            let Some(meta) = std::env::current_exe()
+                .ok()
+                .and_then(|path| std::fs::metadata(path).ok())
+            else {
+                return Value::Null;
+            };
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            json!({ "mtime": mtime, "len": meta.len() })
+        })
+        .clone()
+}
+
 pub struct Daemon {
     pub pool: Arc<Pool>,
     pub paths: Paths,
@@ -74,6 +101,7 @@ impl Daemon {
             "pong": true,
             "protocol": PROTOCOL_VERSION,
             "version": env!("CARGO_PKG_VERSION"),
+            "binary": binary_fingerprint(),
             "pid": std::process::id(),
             "startedAt": crate::log::format_utc(self.started_ms / 1000),
             "busy": self.busy(),
