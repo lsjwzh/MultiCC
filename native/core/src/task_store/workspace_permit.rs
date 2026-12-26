@@ -421,6 +421,20 @@ impl TaskStore {
         completion: Option<&Value>,
     ) -> Result<()> {
         self.atomic(|store| {
+            // A writer can outlive the host cleanup that stopped it.  In that
+            // case a late child-exit callback carries the old lease identity
+            // after the workspace has already been released or reassigned.
+            // Treat that callback as an idempotent completion.  It must never
+            // be allowed to mutate the newer lease, and it must not turn a
+            // successful stop into `writer_lease_stale`.
+            let workspace = text(&writer["workspaceId"]);
+            let current = store.get(LEASE, workspace)?;
+            let same_lease = current["id"] == writer["leaseId"]
+                && current["sessionId"] == writer["sessionId"]
+                && current["generation"] == writer["generation"];
+            if !same_lease || !active(&current) {
+                return Ok(());
+            }
             let mut update = writer.clone();
             update["now"] = json!(now);
             if stopped {

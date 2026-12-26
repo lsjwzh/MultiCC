@@ -117,6 +117,35 @@ fn parked_resident_keeps_workspace_fenced_without_claiming_writer_exit() {
 }
 
 #[test]
+fn late_writer_cleanup_is_idempotent_after_workspace_reassignment() {
+    let mut f = Fixture::new();
+    let mut writer = identity("writerLeaseAcquire");
+    writer["writerId"] = json!("old-writer");
+    writer["writerKind"] = json!("session");
+    call(&mut f.store, writer.clone()).unwrap();
+
+    // The host finishes and releases the original lease first.
+    f.store.finish_chat_writer(&writer, true, 2, None).unwrap();
+
+    // A later turn acquires the same workspace with a new lease generation.
+    let replacement = json!({
+        "id":"new-lease", "workspaceId":"w", "sessionId":"s",
+        "epoch":"new-epoch", "generation":2, "state":"running",
+        "operationId":"new-op"
+    });
+    call(
+        &mut f.store,
+        json!({"op":"set","kind":"workspace:lease","id":"w","body":replacement.to_string()}),
+    )
+    .unwrap();
+
+    // The old child exits after the reassignment. Its cleanup is a no-op and
+    // must not mark the replacement lease stale or released.
+    f.store.finish_chat_writer(&writer, true, 3, None).unwrap();
+    assert_eq!(read(&mut f.store, "workspace:lease", "w"), replacement);
+}
+
+#[test]
 fn parking_rejects_a_foreign_or_concurrent_writer_without_finalizing() {
     let mut f = Fixture::new();
     let mut writer = identity("writerLeaseAcquire");
