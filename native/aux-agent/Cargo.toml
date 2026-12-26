@@ -12,16 +12,19 @@ path = "src/lib.rs"
 name = "multicc-aux-agent"
 path = "src/bin/aux-agent.rs"
 
+[lints]
+workspace = true
+
 [dependencies]
-chrono = "0.4"
-multicc-cli-relay = { path = "../cli-relay" }
-multicc-core = { path = "../core" }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "io-std", "signal", "fs", "process"] }
+chrono = { workspace = true }
+multicc-cli-relay = { workspace = true }
+multicc-core = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "io-std", "signal", "fs", "process"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [dev-dependencies]
-axum = "0.8"
+axum = { workspace = true }

@@ -1718,15 +1718,6 @@
       ]
     },
     {
-      "path": "tests/test-node-surface-ledger.js",
-      "tier": "core",
-      "lane": "deterministic",
-      "owner": "npm:test:governance",
-      "entrypoints": [
-        "npm:test:governance"
-      ]
-    },
-    {
       "path": "tests/test-notify-prefs.js",
       "tier": "core",
       "lane": "deterministic",

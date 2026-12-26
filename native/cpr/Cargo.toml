@@ -4,14 +4,17 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots", "http2", "stream", "socks", "gzip", "brotli", "deflate"] }
-tokio = { version = "1", features = ["sync", "time", "rt", "macros", "process", "io-util"] }
-tokio-util = { version = "0.7", features = ["rt"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+reqwest = { workspace = true, features = ["http2", "stream", "socks", "gzip", "brotli", "deflate"] }
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros", "process", "io-util"] }
+tokio-util = { workspace = true, features = ["rt"] }
 toml = "0.8"
 percent-encoding = "2"
-regex = "1"
+regex = { workspace = true }
 
-multicc-core = { path = "../core" }
+multicc-core = { workspace = true }

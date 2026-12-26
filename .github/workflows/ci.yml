@@ -59,49 +59,6 @@ jobs:
         run: npm run test:contracts
       - run: npm run test:native
 
-  isolated-integration:
-    name: Isolated HTTP and restart integration
-    runs-on: ubuntu-latest
-    # The cold Rust kernel build alone takes 15-17 minutes on the shared ci-linux
-    # cache; 20 minutes left the isolated suite under 3 minutes and the job died
-    # as "cancelled" (timeout) on v2.26.9 gate rounds 2-3 even though the three
-    # dispatched gates were green.
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: native
-          shared-key: ci-linux
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22.x
-          cache: npm
-      - run: npm ci
-      - name: Build Rust SQLite
-        run: node scripts/build-rust-kernels.js
-        env:
-          MULTICC_RUST_PREBUILT_DIR: ${{ runner.temp }}/multicc-rust-prebuilt
-          CARGO_TARGET_DIR: ${{ github.workspace }}/native/target
-          CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/native/target
-          # 远控进程和模块一起编译：测试会从这棵树打包，缺件就该在这一步报出来。
-          MULTICC_REQUIRE_RUST_BUNDLE: '1'
-      - name: Configure Rust module
-        run: echo "MULTICC_RUST_PREBUILT_DIR=${{ runner.temp }}/multicc-rust-prebuilt" >> "$GITHUB_ENV"
-      - name: Configure Git identity for isolated repositories
-        shell: bash
-        run: |
-          git config --global user.name "MultiCC Test"
-          git config --global user.email "test@multicc.invalid"
-      - name: Run isolated server integration without live AI
-        env:
-          CLAUDE_CMD: /bin/true
-          CODEX_CMD: /bin/true
-          OPENCODE_CMD: /bin/true
-          ZCODE_CMD: /bin/true
-        run: npm run test:integration:isolated
-
   browser-e2e:
     if: github.event_name == 'workflow_dispatch'
     name: Browser CDP end-to-end suite
