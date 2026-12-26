@@ -1107,6 +1107,11 @@
       ]
     },
     {
+      "path": "tests/test-air-git-push.js",
+      "tier": "flow",
+      "lane": "deterministic"
+    },
+    {
       "path": "tests/test-air-manage-shell.js",
       "tier": "other",
       "lane": "deterministic",
@@ -1186,6 +1191,11 @@
       "entrypoints": [
         "npm:test:task-first"
       ]
+    },
+    {
+      "path": "tests/test-air-worktree-change-badge.js",
+      "tier": "flow",
+      "lane": "deterministic"
     },
     {
       "path": "tests/test-auth-client-url-hygiene.js",

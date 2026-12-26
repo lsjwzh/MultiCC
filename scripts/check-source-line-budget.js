@@ -350,6 +350,18 @@ const MIGRATION_DEBT = Object.freeze({
   // 会话分享页归前门后删除 HTML 宿主接线。
   // 2026-11-26 网络策略接入 Rust facade，合并重复 runtime 导入后双降。
   // 会话 ID 分配归入 Rust 后，server.js 已回到默认 3000 行预算。
+  'public/run-config.js': Object.freeze({
+    ceiling: 3017,
+    byteCeiling: 155465,
+    target: 3000,
+    reason: 'agy account route helper additions pushed public/run-config.js past 3000; split model/account section back under 3000',
+  }),
+  'tests/test-chat-event-controller.js': Object.freeze({
+    ceiling: 3206,
+    byteCeiling: 152212,
+    target: 3000,
+    reason: 'turn-lifecycle regression tests pushed tests/test-chat-event-controller.js past 3000; split new lifecycle tests into a separate test file',
+  }),
 });
 
 // Reviewed third-party/generated assets are not first-party maintainability
