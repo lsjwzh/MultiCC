@@ -631,7 +631,7 @@ fn usage(
                     for t in triggers {
                         if let Some(multicc_core::js::JsValue::String(kind)) = t.get("type") {
                             if kind == "event" {
-                                found.push(multicc_core::js::to_serde(&t));
+                                found.push(multicc_core::js::to_serde(t));
                             }
                         }
                     }

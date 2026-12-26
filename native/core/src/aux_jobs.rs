@@ -440,6 +440,7 @@ impl Queue {
     ///   the newest `keep_full_payload_rows`, preserving `type`, `meta`, and `"[pruned]"`.
     /// - Phase B deletes done jobs older than `max_age_ms` beyond the newest
     ///   `keep_total_rows`.
+    ///
     /// Returns `(stripped_payloads, deleted_rows)`.
     pub fn prune_done(
         &mut self,

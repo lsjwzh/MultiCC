@@ -1,6 +1,8 @@
 use super::{read_list, shared, App, Result};
+#[cfg(test)]
+use multicc_core::chat_history_file;
 use multicc_core::{
-    chat_history_file, chat_history_index_db,
+    chat_history_index_db,
     task_domain::repository::{self, SnapshotStamp},
     task_store::TaskStore,
 };
