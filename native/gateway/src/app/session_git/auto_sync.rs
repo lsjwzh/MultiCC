@@ -120,8 +120,13 @@ async fn worktree_busy(
         if ignore_session_id == Some(sid) {
             continue;
         }
-        let Some(runtime) = app.native_chat.try_runtime(sid).await else {
-            return true;
+        let runtime = if allow_shell_worker_for.is_some() {
+            app.native_chat.runtime(sid).await
+        } else {
+            let Some(runtime) = app.native_chat.try_runtime(sid).await else {
+                return true;
+            };
+            runtime
         };
         let other_shell_busy = runtime.shell_worker
             && allow_shell_worker_for
@@ -249,7 +254,11 @@ async fn run_fast_forward_only_inner(
         .unwrap_or(&requested_session_id)
         .to_owned();
     let _inflight = acquire_inflight(&app, &owner_id)?;
-    let _lifecycle = app.native_chat.try_lock_lifecycle(&owner_id)?;
+    let _lifecycle = if allow_self_shell_worker {
+        app.native_chat.lock_lifecycle(&owner_id).await
+    } else {
+        app.native_chat.try_lock_lifecycle(&owner_id)?
+    };
 
     // Re-read after acquiring lifecycle lock in case state changed.
     let (current, current_dir) =
