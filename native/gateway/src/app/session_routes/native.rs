@@ -263,8 +263,29 @@ fn provider_exists(root: &Path, home: &Path, raw_cli: &str, id: &str) -> Result<
     )
 }
 
+fn resolve_codex_session_model(
+    root: &Path,
+    home: &Path,
+    record: &Value,
+    requested: Option<String>,
+) -> Option<String> {
+    let id = record["provider"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty() && *id != "_default_")
+        .unwrap_or("codex-official");
+    let provider = provider_catalog::lookup(root, home, "codex", id)
+        .ok()
+        .flatten()?;
+    let official = provider["isOfficial"] == true
+        || provider["builtinOfficial"] == true
+        || provider_catalog::is_official_provider_id("codex", Some(&json!(id)))
+        || provider_catalog::official_codex(&provider);
+    multicc_core::provider_catalog::resolve_codex_model(home, &provider, official, requested)
+}
+
 fn apply_profile(root: &Path, home: &Path, record: &mut Value, body: &Value) -> Result<(), String> {
     let cli = record["cli"].as_str().unwrap_or("claude").to_owned();
+    let previous_provider = record["provider"].clone();
     for key in ["claudeWorkflow", "preferSubtasks"] {
         if let Some(value) = body.get(key) {
             // Deferred config writes every CONFIG_FIELDS key into the pending profile, so a
@@ -352,6 +373,18 @@ fn apply_profile(root: &Path, home: &Path, record: &mut Value, body: &Value) -> 
         if body.get("providerSelection").is_none() {
             record["providerSelection"] = Value::Null;
         }
+    }
+    if cli_capability::name_of(&cli) == "codex" {
+        let provider_changed =
+            body.get("provider").is_some() && previous_provider != record["provider"];
+        let requested = if provider_changed && body.get("model").is_none() {
+            None
+        } else {
+            record["model"].as_str().map(ToOwned::to_owned)
+        };
+        record["model"] = resolve_codex_session_model(root, home, record, requested)
+            .map(Value::String)
+            .unwrap_or(Value::Null);
     }
     if let Some(value) = body.get("providerSelection") {
         let enriched = crate::app::run_config_presets::enrich_official_global_smart_selection(
@@ -2018,4 +2051,49 @@ async fn fork(app: &App, id: &str, body: &Value) -> Result<Value, String> {
         "session": record,
         "url": format!("/?id={}", text(&record["id"])),
     }))
+}
+
+#[cfg(test)]
+mod model_route_tests {
+    use super::*;
+
+    #[test]
+    fn codex_profile_model_is_rebound_to_the_selected_provider() {
+        let dir =
+            std::env::temp_dir().join(format!("multicc-profile-model-{}", std::process::id()));
+        let root = dir.join("root");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            root.join("providers.json"),
+            serde_json::to_vec(&json!([{
+                "id": "kimi",
+                "appType": "codex",
+                "name": "Kimi For Coding",
+                "settingsConfig": {
+                    "config": "model = \"kimi-for-coding\"\n",
+                    "modelCatalog": {"models": ["kimi-for-coding"]}
+                }
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut record = json!({
+            "cli": "codex",
+            "provider": "old-provider",
+            "model": "gemini-4-carbon",
+            "providerSelection": null
+        });
+        apply_profile(
+            &root,
+            &home,
+            &mut record,
+            &json!({"provider": "kimi", "model": "gemini-4-carbon"}),
+        )
+        .unwrap();
+        assert_eq!(record["provider"], "kimi");
+        assert_eq!(record["model"], "kimi-for-coding");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

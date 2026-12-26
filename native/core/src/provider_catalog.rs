@@ -456,11 +456,22 @@ pub fn resolve_codex_model(
     requested: Option<String>,
 ) -> Option<String> {
     let options = codex_model_options(home, record, is_official);
+    let configured = config_of(record)
+        .ok()
+        .map(|config| crate::provider_writes::toml_value(config.get("config"), "model"))
+        .and_then(|model| {
+            let trimmed = model.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+    let requested = requested.and_then(|model| {
+        let trimmed = model.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    });
     match requested {
         Some(model) if options.is_empty() || options.iter().any(|known| known == &model) => {
             Some(model)
         }
-        _ => options.first().cloned(),
+        _ => configured.or_else(|| options.first().cloned()),
     }
 }
 

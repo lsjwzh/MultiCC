@@ -1345,7 +1345,8 @@ pub(super) fn build_smart_candidates_for_pool(
                     };
                     let official = config["isOfficial"] == true
                         || config["builtinOfficial"] == true
-                        || provider_catalog::is_official_provider_id("codex", Some(&json!(id)));
+                        || provider_catalog::is_official_provider_id("codex", Some(&json!(id)))
+                        || provider_catalog::official_codex(&config);
                     let name = config["name"].as_str().unwrap_or(id).to_owned();
                     let models = collect_codex_provider_models(&config, home, official);
                     let model = multicc_core::provider_catalog::resolve_codex_model(
