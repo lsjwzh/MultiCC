@@ -37,7 +37,7 @@ fn masked(token: &str) -> String {
         )
     }
 }
-fn official_models(home: &Path, account: &Value) -> Vec<Value> {
+pub(crate) fn official_models(home: &Path, account: &Value) -> Vec<Value> {
     let dir = match account.as_str() {
         Some(id)
             if id.len() == 16

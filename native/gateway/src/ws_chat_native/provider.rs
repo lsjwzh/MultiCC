@@ -644,9 +644,6 @@ impl Provider {
                             &home,
                             &root,
                         )?;
-                        if let Some(model) = plan_owned.model.clone() {
-                            p.model = Some(model);
-                        }
                         if let Some(effort) = plan_owned.effort.clone() {
                             p.effort = Some(effort);
                         }
@@ -1503,10 +1500,15 @@ impl Provider {
             provider["settingsConfig"] =
                 serde_json::from_str(raw).map_err(|_| "provider_invalid_settings")?;
         }
-        let config = &provider["settingsConfig"];
-        let model = model.or_else(|| {
-            multicc_core::codex_provider_home::configured_model(config["config"].as_str()?)
-        });
+        let is_official = provider["isOfficial"] == true
+            || provider["builtinOfficial"] == true
+            || multicc_core::provider_catalog::is_official_provider_id("codex", Some(&json!(id)));
+        let model = multicc_core::provider_catalog::resolve_codex_model(
+            home,
+            &provider,
+            is_official,
+            model,
+        );
         let route = plan::Route {
             protocol: "codex".into(),
             provider_id: id.clone(),

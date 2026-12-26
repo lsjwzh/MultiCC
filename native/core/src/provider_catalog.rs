@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::js::serde::{js_string, js_trim, truthy};
+use crate::provider_catalog_snapshot::official_models;
 use crate::provider_store;
 
 const TYPES: [&str; 2] = ["claude", "codex"];
@@ -386,6 +387,80 @@ pub(super) fn config_of(record: &Value) -> Result<Value, ()> {
         }
         Some(value) if truthy(value) => Ok(value.clone()),
         _ => Ok(json!({})),
+    }
+}
+
+fn push_codex_model(models: &mut Vec<String>, value: &Value) {
+    let Some(model) = value
+        .as_str()
+        .or_else(|| value.get("model").and_then(Value::as_str))
+        .or_else(|| value.get("id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    else {
+        return;
+    };
+    if !models.iter().any(|existing| existing == model) {
+        models.push(model.to_owned());
+    }
+}
+
+fn push_codex_models(models: &mut Vec<String>, value: Option<&Value>) {
+    let Some(items) = value.and_then(Value::as_array) else {
+        return;
+    };
+    for item in items {
+        push_codex_model(models, item);
+    }
+}
+
+/// Returns the model ids owned by one Codex/OpenAI Responses provider.
+///
+/// The public provider DTO contains `modelOptions`, while the persisted record
+/// usually stores the same information in `settingsConfig.modelCatalog` or in
+/// the TOML `model` field. Keeping all of these sources here gives runtime
+/// routing and session writes one ownership check. An empty result is
+/// intentional for an unrestricted custom relay, whose model cannot be
+/// inferred locally.
+pub fn codex_model_options(home: &Path, record: &Value, is_official: bool) -> Vec<String> {
+    let config = config_of(record).unwrap_or_else(|_| json!({}));
+    let mut models = Vec::new();
+    push_codex_models(&mut models, record.get("modelOptions"));
+    push_codex_models(&mut models, config.get("modelOptions"));
+    push_codex_models(&mut models, config["modelCatalog"].get("models"));
+    push_codex_models(&mut models, record["relayModelCatalog"].get("models"));
+    push_codex_models(&mut models, config["relayModelCatalog"].get("models"));
+    let configured_model = crate::provider_writes::toml_value(config.get("config"), "model");
+    if !configured_model.trim().is_empty() {
+        push_codex_model(&mut models, &Value::String(configured_model));
+    }
+    if is_official && models.is_empty() {
+        let account = config["officialAccount"]
+            .get("id")
+            .cloned()
+            .unwrap_or(Value::Null);
+        for model in official_models(home, &account) {
+            push_codex_model(&mut models, &model);
+        }
+    }
+    models
+}
+
+/// Resolves a requested model without allowing a model from another provider
+/// to survive a provider switch. Providers with no discoverable catalog keep
+/// custom model ids because a local ownership decision is impossible.
+pub fn resolve_codex_model(
+    home: &Path,
+    record: &Value,
+    is_official: bool,
+    requested: Option<String>,
+) -> Option<String> {
+    let options = codex_model_options(home, record, is_official);
+    match requested {
+        Some(model) if options.is_empty() || options.iter().any(|known| known == &model) => {
+            Some(model)
+        }
+        _ => options.first().cloned(),
     }
 }
 
@@ -806,6 +881,44 @@ mod tests {
         assert_eq!(ids[0]["providerId"], "claude-official");
         assert_eq!(ids[1]["providerId"], "42");
         assert!(identities(&dir, &home, "claude", "42").is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn codex_model_resolution_keeps_provider_and_model_together() {
+        let dir = temp("codex-model-owner");
+        let home = dir.join("home");
+        let kimi = json!({
+            "id": "kimi",
+            "appType": "codex",
+            "settingsConfig": {
+                "config": "model = \"kimi-for-coding\"\n",
+                "modelCatalog": {"models": ["kimi-for-coding"]}
+            }
+        });
+        assert_eq!(
+            codex_model_options(&home, &kimi, false),
+            vec!["kimi-for-coding".to_string()]
+        );
+        assert_eq!(
+            resolve_codex_model(&home, &kimi, false, Some("gemini-4-carbon".to_string())),
+            Some("kimi-for-coding".to_string())
+        );
+
+        let unrestricted = json!({
+            "id": "custom",
+            "appType": "codex",
+            "settingsConfig": {"config": "model_provider = \"custom\"\n"}
+        });
+        assert_eq!(
+            resolve_codex_model(
+                &home,
+                &unrestricted,
+                false,
+                Some("vendor-private-model".to_string())
+            ),
+            Some("vendor-private-model".to_string())
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1122,24 +1122,7 @@ pub(super) fn collect_codex_provider_models(
     home: &Path,
     is_official: bool,
 ) -> Vec<String> {
-    let mut models = Vec::new();
-    push_catalog_models(&mut models, config["modelOptions"].as_array());
-    push_catalog_models(
-        &mut models,
-        config["settingsConfig"]["modelCatalog"]["models"].as_array(),
-    );
-    push_catalog_models(
-        &mut models,
-        config["relayModelCatalog"]["models"].as_array(),
-    );
-    if models.is_empty() && is_official {
-        if let Ok(raw) = multicc_core::codex_models::load(&home.to_string_lossy()) {
-            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-                push_catalog_models(&mut models, parsed["models"].as_array());
-            }
-        }
-    }
-    models
+    multicc_core::provider_catalog::codex_model_options(home, config, is_official)
 }
 
 pub(super) fn collect_agy_provider_info(
@@ -1349,7 +1332,13 @@ pub(super) fn build_smart_candidates_for_pool(
             "codex" => {
                 if id == "codex-official" {
                     let models = collect_codex_provider_models(&Value::Null, home, true);
-                    ("Codex Official".to_string(), row_model, models, true)
+                    let model = multicc_core::provider_catalog::resolve_codex_model(
+                        home,
+                        &Value::Null,
+                        true,
+                        row_model,
+                    );
+                    ("Codex Official".to_string(), model, models, true)
                 } else {
                     let Ok(Some(config)) = lookup_codex_provider(root, home, &list, id) else {
                         continue;
@@ -1359,7 +1348,10 @@ pub(super) fn build_smart_candidates_for_pool(
                         || provider_catalog::is_official_provider_id("codex", Some(&json!(id)));
                     let name = config["name"].as_str().unwrap_or(id).to_owned();
                     let models = collect_codex_provider_models(&config, home, official);
-                    (name, row_model, models, official)
+                    let model = multicc_core::provider_catalog::resolve_codex_model(
+                        home, &config, official, row_model,
+                    );
+                    (name, model, models, official)
                 }
             }
             "agy" => {
