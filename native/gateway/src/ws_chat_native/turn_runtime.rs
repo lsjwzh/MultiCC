@@ -28,6 +28,12 @@ use tokio::sync::{oneshot, Mutex};
 const STOP_PROOF_GRACE: Duration = Duration::from_secs(3);
 const STOP_PROOF_POLL: Duration = Duration::from_millis(100);
 
+/// A pending writer whose workspace lease stopped moving for longer than this
+/// is eligible for the periodic dead-writer reaper. Fresh records are left to
+/// the normal turn flow (including its stop handshake), so the reaper never
+/// races an in-flight or just-finished turn.
+const DEAD_WRITER_MIN_AGE_MS: i64 = 10 * 60 * 1000;
+
 /// Upper bound for one writer transition against the orchestration owner.
 ///
 /// A transition is a short SQLite write performed by a local child process;
@@ -501,8 +507,56 @@ async fn clear_orphan_resident(
 /// Before execution-queue recovery, reap local groups whose prior turn can
 /// be proven. Uncertain records remain fenced in the same session-work row.
 pub(super) async fn recover(app: &App) -> Result<Vec<(String, Value)>, String> {
+    let writers = scan_pending_writers(app).await?;
+    let mut recovered = Vec::new();
+    let mut fenced_sessions = HashSet::new();
+    for (id, record, writer, resident) in writers {
+        reap_session(
+            app,
+            &id,
+            &record,
+            &writer,
+            &resident,
+            &mut recovered,
+            &mut fenced_sessions,
+        )
+        .await?;
+    }
+    finish_reap(app, &fenced_sessions).await;
+    Ok(recovered)
+}
+
+/// Periodic counterpart of [`recover`] for a running gateway. Only sessions
+/// whose pending/resident writer holder is provably dead (no live pid on the
+/// writer or its workspace lease) and whose lease stopped moving for longer
+/// than [`DEAD_WRITER_MIN_AGE_MS`] are reaped; live holders and fresh records
+/// are left untouched so the reaper never races the normal turn flow.
+pub(super) async fn recover_dead(app: &App) -> Result<Vec<(String, Value)>, String> {
+    let writers = scan_pending_writers(app).await?;
+    let mut recovered = Vec::new();
+    let mut fenced_sessions = HashSet::new();
+    for (id, record, writer, resident) in writers {
+        if !holder_provably_dead(app, &writer, &resident).await {
+            continue;
+        }
+        reap_session(
+            app,
+            &id,
+            &record,
+            &writer,
+            &resident,
+            &mut recovered,
+            &mut fenced_sessions,
+        )
+        .await?;
+    }
+    finish_reap(app, &fenced_sessions).await;
+    Ok(recovered)
+}
+
+async fn scan_pending_writers(app: &App) -> Result<Vec<(String, V, Option<V>, Option<V>)>, String> {
     let (root, records) = (app.data_root.clone(), app.session_records()?);
-    let writers = shell::blocking(move || {
+    shell::blocking(move || {
         let mut writers = Vec::new();
         for record in store::records(&records)? {
             let id = store::optional_text(&record, "id").ok_or("missing session id")?;
@@ -515,55 +569,135 @@ pub(super) async fn recover(app: &App) -> Result<Vec<(String, Value)>, String> {
         }
         Ok(writers)
     })
-    .await?;
-    let mut recovered = Vec::new();
-    let mut fenced_sessions = HashSet::new();
-    for (id, record, writer, resident) in writers {
-        if let Some(resident) = &resident {
-            if let Err(error) = stop_orphan_resident(app, resident).await {
-                eprintln!("[multicc-gateway] resident writer recovery ({id}): {error}");
-                fenced_sessions.insert(id);
-                continue;
-            }
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reap_session(
+    app: &App,
+    id: &str,
+    record: &V,
+    writer: &Option<V>,
+    resident: &Option<V>,
+    recovered: &mut Vec<(String, Value)>,
+    fenced_sessions: &mut HashSet<String>,
+) -> Result<(), String> {
+    if let Some(resident) = resident {
+        if let Err(error) = stop_orphan_resident(app, resident).await {
+            eprintln!("[multicc-gateway] resident writer recovery ({id}): {error}");
+            fenced_sessions.insert(id.to_owned());
+            return Ok(());
         }
-        if let Some(writer) = &writer {
-            match recover_writer(app, &id, &record, writer).await {
-                Ok(Some(facts)) => recovered.push((id.clone(), facts)),
-                Ok(None) => (),
-                Err(error) => {
-                    eprintln!("[multicc-gateway] native chat writer recovery ({id}): {error}");
-                    fenced_sessions.insert(id);
-                    continue;
-                }
-            }
-        }
-        if let Some(resident) = &resident {
-            let (root, session, current_record) =
-                (app.data_root.clone(), id.clone(), record.clone());
-            let still_present = shell::blocking(move || {
-                Ok(
-                    resident_writer(&question::read(&root, &session, &current_record)?.category)
-                        .is_some(),
-                )
-            })
-            .await?;
-            if still_present {
-                if let Err(error) = clear_orphan_resident(app, &id, &record, resident).await {
-                    eprintln!("[multicc-gateway] resident writer cleanup ({id}): {error}");
-                    fenced_sessions.insert(id);
-                }
-            } else if let Some(guard) = store::optional_text(resident, "guardTurnId") {
-                remove_guard(app, &guard).await;
+    }
+    if let Some(writer) = writer {
+        match recover_writer(app, id, record, writer).await {
+            Ok(Some(facts)) => recovered.push((id.to_owned(), facts)),
+            Ok(None) => (),
+            Err(error) => {
+                eprintln!("[multicc-gateway] native chat writer recovery ({id}): {error}");
+                fenced_sessions.insert(id.to_owned());
+                return Ok(());
             }
         }
     }
+    if let Some(resident) = resident {
+        let (root, session, current_record) =
+            (app.data_root.clone(), id.to_owned(), record.clone());
+        let still_present = shell::blocking(move || {
+            Ok(
+                resident_writer(&question::read(&root, &session, &current_record)?.category)
+                    .is_some(),
+            )
+        })
+        .await?;
+        if still_present {
+            if let Err(error) = clear_orphan_resident(app, id, record, resident).await {
+                eprintln!("[multicc-gateway] resident writer cleanup ({id}): {error}");
+                fenced_sessions.insert(id.to_owned());
+            }
+        } else if let Some(guard) = store::optional_text(resident, "guardTurnId") {
+            remove_guard(app, &guard).await;
+        }
+    }
+    Ok(())
+}
+
+/// A pending/resident writer is reapable by [`recover_dead`] when no live
+/// process can still own it and its workspace lease stopped moving long
+/// enough ago that the stop handshake had every chance to finish. Anything
+/// uncertain returns false — the session stays fenced for the next gateway
+/// start instead of being recovered unsafely.
+async fn holder_provably_dead(app: &App, writer: &Option<V>, resident: &Option<V>) -> bool {
+    let now = shell::now();
+    for holder in writer.iter().chain(resident.iter()) {
+        // A live pid on the holder record itself still owns the fence: either
+        // an in-flight turn or a stop still in progress.
+        if let Some(pid) = holder_pid(holder) {
+            if writer_group::alive(pid) {
+                return false;
+            }
+        }
+        let Some(workspace) = holder
+            .get("workspaceWriter")
+            .filter(|value| matches!(value, V::Object(_)))
+        else {
+            // Without a workspace lease there is no freshness signal; only a
+            // writer whose stop was already initiated may be recovered.
+            if store::text(holder, "transport") != "stopped" {
+                return false;
+            }
+            continue;
+        };
+        let Some(workspace_id) = store::optional_text(workspace, "workspaceId") else {
+            return false;
+        };
+        let root = app.data_root.clone();
+        let lease = shell::blocking(move || {
+            let tasks = shell::task_store(&root)?;
+            tasks.delivery_record("workspace:lease", &workspace_id)
+        })
+        .await;
+        let lease = match lease {
+            Ok(lease) => lease,
+            Err(_) => return false, // unreadable lease: stay fenced
+        };
+        if let Some(pid) = lease.get("pid").and_then(parse_valid_pid) {
+            if writer_group::alive(pid) {
+                return false;
+            }
+        }
+        match lease.get("updatedAt").and_then(Value::as_i64) {
+            Some(updated_at) if now - updated_at > DEAD_WRITER_MIN_AGE_MS => {}
+            // Lease still moving (or of unknown age): not provably stuck yet.
+            Some(_) | None => {
+                if store::text(holder, "transport") != "stopped" {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn holder_pid(holder: &V) -> Option<u32> {
+    match holder.get("pid") {
+        Some(V::Number(number))
+            if *number >= 2.0 && number.fract() == 0.0 && *number <= i32::MAX as f64 =>
+        {
+            Some(*number as u32)
+        }
+        _ => None,
+    }
+}
+
+async fn finish_reap(app: &App, fenced_sessions: &HashSet<String>) {
     let root = app.data_root.clone();
+    let fenced = fenced_sessions.clone();
     if let Err(error) =
-        shell::blocking(move || reclaim_orphan_workspace_leases(&root, &fenced_sessions)).await
+        shell::blocking(move || reclaim_orphan_workspace_leases(&root, &fenced)).await
     {
         eprintln!("[multicc-gateway] orphan workspace lease reclaim failed: {error}");
     }
-    Ok(recovered)
 }
 
 fn parse_valid_pid(value: &Value) -> Option<u32> {

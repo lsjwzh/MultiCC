@@ -1269,6 +1269,37 @@ pub(crate) async fn recover_native_writers(app: &App) -> Vec<(String, Value)> {
     }
 }
 
+/// Periodically reaps pending writers whose holder process is provably dead
+/// (see `turn_runtime::recover_dead`), so a stale write fence heals without a
+/// gateway restart. Recovered turns are settled through the same queue path
+/// as startup recovery.
+pub(crate) async fn run_dead_writer_reaper(app: Arc<App>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(60));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let recovered = match turn_runtime::recover_dead(&app).await {
+            Ok(recovered) => recovered,
+            Err(error) => {
+                eprintln!("[multicc-gateway] dead writer reaper scan failed: {error}");
+                continue;
+            }
+        };
+        if recovered.is_empty() {
+            continue;
+        }
+        let ids = recovered
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        eprintln!("[multicc-gateway] dead writer reaper recovered session(s): {ids}");
+        if let Err(error) = recover_shell_queue(&app, recovered).await {
+            eprintln!("[multicc-gateway] dead writer reaper settle failed: {error}");
+        }
+    }
+}
+
 pub(crate) async fn recover_shell_queue(
     app: &Arc<App>,
     recovered_turns: Vec<(String, Value)>,

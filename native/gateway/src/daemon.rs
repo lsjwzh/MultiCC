@@ -300,6 +300,9 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
     let trigger_worker = tokio::spawn(crate::app::trigger_scheduler::run_trigger_loop(Arc::clone(
         &app,
     )));
+    let writer_reaper_worker = tokio::spawn(crate::ws_chat_native::run_dead_writer_reaper(
+        Arc::clone(&app),
+    ));
     let account_worker = crate::app::account_routes::start_refresh(&app);
     let orphan_worker = Arc::new(crate::app::directory_list::OrphanScanner::default())
         .start(app.clone(), crate::app::task_routes::task_worktree_paths);
@@ -482,6 +485,8 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
     let _ = cron_worker.await;
     trigger_worker.abort();
     let _ = trigger_worker.await;
+    writer_reaper_worker.abort();
+    let _ = writer_reaper_worker.await;
     if !app.native_chat.drain(&app).await {
         log("native chat writers still require exit verification");
     }
