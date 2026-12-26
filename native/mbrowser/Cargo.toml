@@ -4,27 +4,30 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[lints]
+workspace = true
+
 [lib]
 name = "multicc_mbrowser"
 path = "src/lib.rs"
 
 [dependencies]
-base64 = "0.22"
-chrono = "0.4"
-futures-util = "0.3"
-getrandom = "0.3"
-regex = "1.13.1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots", "json"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
-sha1 = "0.10"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal", "fs", "process"] }
-tokio-tungstenite = "0.29"
-url = "2"
+base64 = { workspace = true }
+chrono = { workspace = true }
+futures-util = { workspace = true }
+getrandom = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true, features = ["json"] }
+rusqlite = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha1 = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal", "fs", "process"] }
+tokio-tungstenite = { workspace = true }
+url = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [build-dependencies]
-sha1 = "0.10"
+sha1 = { workspace = true }

@@ -573,10 +573,11 @@ mod tests {
             .keys()
             .map(String::as_str)
             .collect();
-        assert_eq!(keys.len(), 24);
+        assert_eq!(keys.len(), 26);
         assert_eq!(keys[0], "claude_terminal");
         assert_eq!(keys[1], "claude_chat");
         assert_eq!(keys[23], "pi_chat");
+        assert_eq!(keys[25], "builtin_chat");
     }
 
     #[test]

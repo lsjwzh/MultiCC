@@ -285,7 +285,9 @@ fn inspect_path_chain(ctx: &ToolContext, raw_target: &str) -> Value {
                 }));
             }
         }
-        cur = p.parent().filter(|parent| !parent.as_os_str().is_empty() && *parent != p);
+        cur = p
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty() && *parent != p);
     }
     json!({
         "target": target.display().to_string(),
@@ -447,7 +449,12 @@ fn inspect_providers(ctx: &ToolContext, raw_target: &str) -> Result<Value, Strin
     }))
 }
 
-fn tail_log(ctx: &ToolContext, raw_target: &str, grep: Option<&str>, max_lines: usize) -> Result<String, String> {
+fn tail_log(
+    ctx: &ToolContext,
+    raw_target: &str,
+    grep: Option<&str>,
+    max_lines: usize,
+) -> Result<String, String> {
     let candidate = match raw_target.trim() {
         "" | "server" | "server.log" => {
             let mut found = None;
@@ -479,7 +486,10 @@ fn tail_log(ctx: &ToolContext, raw_target: &str, grep: Option<&str>, max_lines: 
     if !meta.is_file() {
         return Err(format!("`{}` is not a regular file", candidate.display()));
     }
-    let needle = grep.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_ascii_lowercase());
+    let needle = grep
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
     let cap = max_lines.clamp(1, 200);
     let file = File::open(&candidate)
         .map_err(|e| format!("open `{}` failed: {e}", candidate.display()))?;
@@ -554,7 +564,12 @@ fn validate_safe_cmd(argv: &[String]) -> Result<(), String> {
     }
 }
 
-async fn run_safe_cmd(ctx: &ToolContext, argv: &[String], target_cwd: Option<&str>, grep: Option<&str>) -> Result<String, String> {
+async fn run_safe_cmd(
+    ctx: &ToolContext,
+    argv: &[String],
+    target_cwd: Option<&str>,
+    grep: Option<&str>,
+) -> Result<String, String> {
     validate_safe_cmd(argv)?;
     let dir = target_cwd
         .map(str::trim)
@@ -619,10 +634,9 @@ pub async fn run(ctx: &ToolContext, args: &Value) -> ToolOutput {
             let tgt = target.clone();
             match tokio::task::spawn_blocking(move || inspect_path_chain(&ctx_c, &tgt)).await {
                 Ok(v) => ToolOutput::ok(v.to_string(), format!("diagnose:path_check {target}")),
-                Err(e) => ToolOutput::err(
-                    format!("path_check failed: {e}"),
-                    "diagnose:path_check err",
-                ),
+                Err(e) => {
+                    ToolOutput::err(format!("path_check failed: {e}"), "diagnose:path_check err")
+                }
             }
         }
         "session_inspect" => {
@@ -692,7 +706,11 @@ fn canonical_or_parent(path: &Path) -> Option<PathBuf> {
     Some(parent.canonicalize().ok()?.join(file_name))
 }
 
-fn validate_autofix_target(ctx: &ToolContext, raw: &str, allow_git_lock: bool) -> Result<PathBuf, String> {
+fn validate_autofix_target(
+    ctx: &ToolContext,
+    raw: &str,
+    allow_git_lock: bool,
+) -> Result<PathBuf, String> {
     if ctx.allowed_edit_roots.is_empty() {
         return Err("autofix has no allowed_edit_roots configured for this diagnostic run".into());
     }
@@ -790,7 +808,10 @@ pub async fn run_autofix(ctx: &ToolContext, args: &Value) -> ToolOutput {
         "edit_file" => {
             let raw_path = args["path"].as_str().unwrap_or("").trim();
             if raw_path.is_empty() {
-                return ToolOutput::err("autofix edit_file requires `path`", "autofix missing path");
+                return ToolOutput::err(
+                    "autofix edit_file requires `path`",
+                    "autofix missing path",
+                );
             }
             let Some(old_text) = args["old_text"].as_str().filter(|s| !s.is_empty()) else {
                 return ToolOutput::err(
@@ -815,7 +836,13 @@ pub async fn run_autofix(ctx: &ToolContext, args: &Value) -> ToolOutput {
             let path_for_edit = checked_path.clone();
             let label_c = label.clone();
             let out = tokio::task::spawn_blocking(move || {
-                apply_exact_edit(&path_for_edit, &label_c, &old_owned, &new_owned, replace_all)
+                apply_exact_edit(
+                    &path_for_edit,
+                    &label_c,
+                    &old_owned,
+                    &new_owned,
+                    replace_all,
+                )
             })
             .await
             .unwrap_or_else(|e| ToolOutput::err(e.to_string(), "autofix edit panic"));
@@ -843,11 +870,9 @@ pub async fn run_autofix(ctx: &ToolContext, args: &Value) -> ToolOutput {
                 );
             }
             // Verify no live git process has cwd in this repo before removing index.lock.
-            if let Some(active) = quick_cmd_stdout(
-                "lsof",
-                &[lock_path.to_str().unwrap_or("")],
-                None,
-            ) {
+            if let Some(active) =
+                quick_cmd_stdout("lsof", &[lock_path.to_str().unwrap_or("")], None)
+            {
                 if !active.trim().is_empty() {
                     return ToolOutput::err(
                         "index.lock is currently held by an active process; refusing to remove",
@@ -907,13 +932,17 @@ pub async fn run_autofix(ctx: &ToolContext, args: &Value) -> ToolOutput {
                     ),
                     format!("autofix git {op} err"),
                 ),
-                Err(e) => ToolOutput::err(format!("spawn git failed: {e}"), "autofix git spawn err"),
+                Err(e) => {
+                    ToolOutput::err(format!("spawn git failed: {e}"), "autofix git spawn err")
+                }
             }
         }
         "kill_orphan_process" => {
             #[cfg(unix)]
             {
-                let Some(pid) = args["pid"].as_u64().filter(|p| *p > 1 && *p <= i32::MAX as u64)
+                let Some(pid) = args["pid"]
+                    .as_u64()
+                    .filter(|p| *p > 1 && *p <= i32::MAX as u64)
                 else {
                     return ToolOutput::err("valid `pid` (> 1) required", "autofix bad pid");
                 };
@@ -963,10 +992,7 @@ pub async fn run_autofix(ctx: &ToolContext, args: &Value) -> ToolOutput {
                     ctx.record_action("kill_orphan_process", &detail);
                     ToolOutput::ok(detail, format!("autofix killed {pid}"))
                 } else {
-                    ToolOutput::err(
-                        format!("SIGTERM PID {pid} failed"),
-                        "autofix kill failed",
-                    )
+                    ToolOutput::err(format!("SIGTERM PID {pid} failed"), "autofix kill failed")
                 }
             }
             #[cfg(not(unix))]

@@ -66,7 +66,9 @@ fn encode_anthropic(messages: &[Message], tools: &[ToolSpec], opts: &EncodeOptio
             } => {
                 let anthropic_thinking: Vec<Value> = reasoning
                     .iter()
-                    .filter(|b| matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")))
+                    .filter(|b| {
+                        matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking"))
+                    })
                     .cloned()
                     .collect();
                 if tool_calls.is_empty() && anthropic_thinking.is_empty() {
@@ -352,9 +354,7 @@ fn parse_arguments_checked(raw: &Value) -> (Value, Option<String>) {
             Err(err) => {
                 return (
                     json!({}),
-                    Some(format!(
-                        "malformed or truncated JSON tool arguments: {err}"
-                    )),
+                    Some(format!("malformed or truncated JSON tool arguments: {err}")),
                 )
             }
         }
@@ -462,9 +462,7 @@ pub fn decode_response_for_turn(
                                 if truncated
                                     && parse_error.is_none()
                                     && idx + 1 == blocks.len()
-                                    && arguments
-                                        .as_object()
-                                        .is_some_and(|m| m.is_empty())
+                                    && arguments.as_object().is_some_and(|m| m.is_empty())
                                 {
                                     // Guard against max_tokens truncating a tool_use input into `{}`.
                                     parse_error = Some(

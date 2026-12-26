@@ -310,7 +310,7 @@ pub fn applies_to(provider_id: &JsValue, config: &JsValue) -> bool {
 }
 
 fn json_percent(number: f64) -> serde_json::Value {
-    if number.fract() == 0.0 && number >= 0.0 && number <= 100.0 {
+    if number.fract() == 0.0 && (0.0..=100.0).contains(&number) {
         serde_json::json!(number as u64)
     } else {
         serde_json::json!(number)

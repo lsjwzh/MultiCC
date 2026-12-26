@@ -4,6 +4,9 @@ version = "0.4.1"
 edition = "2021"
 publish = false
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "multicc-cdpd"
 path = "src/main.rs"
@@ -13,11 +16,11 @@ name = "multicc_cdpd"
 path = "src/lib.rs"
 
 [dependencies]
-futures-util = "0.3"
-getrandom = "0.3"
-serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
-tokio-tungstenite = "0.29"
+futures-util = { workspace = true }
+getrandom = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
+tokio-tungstenite = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }

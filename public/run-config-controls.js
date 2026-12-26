@@ -2009,5 +2009,563 @@
     return resolvedActiveId;
   }
 
-  return Object.freeze({ BORROWED_ONLY_CLIS, OFFICIAL_GLOBAL_SMART_PRESET_ID, SMART_RULE_PRESETS, toggleSmartRulePreset, collectPrimarySmartLines, createJevPanel, createAccountSection, createCatalogLoader, createGuideFlags, createModelCatalogSync, createOfficialOverrideStore, createPresetMatcher, createModelPicker, createPoolList, createSmartExcludeList, createSmartSection, createSubagentSummaries, effortChoiceLabel, isOfficialPreset, isOriginalProviderForCli, jevFieldsFromRouting, mergeWithOfficialPresets, officialOverrideOf, officialPresetBase, officialPresets, poolRows, pillText, routeLabel, routingFromPresetJev, reasoningValues, renderPresetBar, samePool, poolIsSubset, reasoningPreferences, renderEffortPicker, syncOptions });
+  function createSubagentSection(opts) {
+    const {
+      doc, el, option, show, tt, scope, request, aiApi, catalogApi,
+      draft, terminalDraft, config, getCurrentCli, isAutoMode, getEffectiveAutoRows,
+      getPrimaryProviderId, providersOf, allProviders, catalogs, catalogErrors, loadCatalog,
+      modelState, limitSuffix, cliLabel, manageButton, isClosed,
+      clean, subagentFamily, subagentFamilyLabel, subagentFamilyCli,
+      normalizeSubagentRoute, sameSubagentRoute, syncSummary, clearSummary,
+      guideSeen, markGuideSeen,
+    } = opts;
+
+    let subagentSeed = config.subagent && typeof config.subagent === 'object' ? config.subagent : null;
+    let subDefaults = { claude: null, codex: null };
+    let subDefaultsSynced = false;
+    let subFamilyCatalogPending = false;
+    let subagentTouched = false;
+    let subagentSeedAuto = !!(subagentSeed && (subagentSeed.inherited === true || config.subagentInherited === true));
+    let subagentSeedFamily = subagentSeed ? subagentFamily(config.cli || getCurrentCli()) : '';
+    let cliSwitched = false;
+    let subGuideSeenOnOpen = guideSeen(scope() && scope().localStorage);
+    let subGuideShown = false;
+    let subGuideDismissed = false;
+    let subPreview = null;
+    let subPreviewSeq = 0;
+    let subPreviewTimer = null;
+    let subPreviewKey = '';
+    let savedPending = false;
+    let subSyncUnavailable = false;
+    let subClearPlan = null;
+    let subClearBusy = false;
+    let subNotice = null;
+
+    const subSection = el(doc, 'section', 'air-config-section rc-sub');
+    const subHead = el(doc, 'div', 'air-config-section-head rc-sub-head');
+    const subHeading = el(doc, 'div', 'rc-sub-heading');
+    const subTitleRow = el(doc, 'div', 'rc-sub-title-row');
+    const subNewBadge = el(doc, 'span', 'rc-sub-new', tt('runConfigGuideNew', 'NEW'));
+    show(subNewBadge, false);
+    const subState = el(doc, 'span', 'rc-sub-state');
+    subTitleRow.append(el(doc, 'h3', null, tt('runConfigSubTitle', '子 agent')), subNewBadge, subState);
+    subHeading.append(subTitleRow, el(doc, 'p', 'rc-sub-subtitle', tt('runConfigSubSubtitle', '子 agent 派出去的子任务用哪条线路和模型')));
+    subHead.append(subHeading);
+    const subWhy = el(doc, 'p', 'rc-sub-why', tt('runConfigSubWhy', '主任务用强模型，子 agent 换更便宜或更快的线路，主任务不受影响，能省不少额度'));
+    const subGuide = el(doc, 'div', 'rc-sub-guide');
+    subGuide.append(
+      el(doc, 'h4', null, tt('runConfigGuideTitle', '新功能：子 agent 可以单独选线路和模型')),
+      el(doc, 'p', null, tt('runConfigGuideBody', 'CLI 派出去的子任务默认跟主线路走；换一条更便宜或更快的线路，主任务不受影响，能省额度；下面勾选「同步」可以一键套用到所有没单独设置的同 CLI 任务，以后新建的也默认这样')),
+    );
+    const subGuideActions = el(doc, 'div', 'rc-sub-guide-actions');
+    const subGuideApply = el(doc, 'button', 'rc-sub-guide-apply primary', tt('runConfigGuideApply', '现在设置'));
+    const subGuideDismiss = el(doc, 'button', 'rc-sub-guide-dismiss', tt('runConfigGuideDismiss', '知道了'));
+    subGuideApply.type = subGuideDismiss.type = 'button';
+    subGuideActions.append(subGuideApply, subGuideDismiss);
+    subGuide.append(subGuideActions);
+    show(subGuide, false);
+    const subRow = el(doc, 'div', 'rc-two');
+    const subProviderField = el(doc, 'label', 'rc-field');
+    subProviderField.append(el(doc, 'span', null, tt('runConfigSubProvider', '子 agent 线路')));
+    const subProviderSelect = el(doc, 'select', 'rc-sub-provider');
+    subProviderSelect.setAttribute('aria-label', tt('runConfigSubProvider', '子 agent 线路'));
+    subProviderField.append(subProviderSelect, manageButton());
+    const subModelField = el(doc, 'label', 'rc-field');
+    subModelField.append(el(doc, 'span', null, tt('runConfigSubModel', '子 agent 模型')));
+    const subModelSelect = el(doc, 'select', 'rc-sub-model');
+    subModelSelect.setAttribute('aria-label', tt('runConfigSubModel', '子 agent 模型'));
+    const subModelCustom = el(doc, 'input', 'rc-sub-model-custom');
+    subModelCustom.maxLength = 100;
+    subModelField.append(subModelSelect, subModelCustom);
+    subRow.append(subProviderField, subModelField);
+    const subHint = el(doc, 'p', 'rc-note rc-sub-hint', tt('runConfigSubHint', '选「随主（默认）」就是子 agent 和主线路用同一条线路、同一个模型。'));
+    const subSyncLabel = el(doc, 'label', 'rc-check rc-sub-sync');
+    const subSyncBox = el(doc, 'input');
+    subSyncBox.type = 'checkbox';
+    const subSyncText = el(doc, 'span', null, tt('runConfigSyncLabel', '同步给所有没单独设置子 agent 的 {cli} 任务，之后新建的也默认用这套', { cli: '' }));
+    subSyncLabel.append(subSyncBox, subSyncText);
+    const subSyncStatus = el(doc, 'p', 'rc-sub-sync-status');
+    subSyncStatus.setAttribute('role', 'status');
+    const subGlobal = el(doc, 'div', 'rc-sub-global-list');
+    const subGlobalRows = {};
+    for (const family of ['claude', 'codex']) {
+      const row = el(doc, 'div', 'rc-sub-global');
+      row.dataset.family = family;
+      const label = el(doc, 'span', 'rc-sub-global-text');
+      const clear = el(doc, 'button', 'rc-sub-clear', tt('runConfigClearGlobal', '清除'));
+      const confirm = el(doc, 'button', 'rc-sub-clear-confirm', tt('runConfigClearConfirm', '确认清除'));
+      const cancel = el(doc, 'button', 'rc-sub-clear-cancel', tt('runConfigCancel', '取消'));
+      clear.type = confirm.type = cancel.type = 'button';
+      row.append(label, clear, confirm, cancel);
+      subGlobal.append(row);
+      subGlobalRows[family] = { row, text: label, clear, confirm, cancel };
+    }
+    subSection.append(subHead, subWhy, subGuide, subRow, subHint, subSyncLabel, subSyncStatus, subGlobal);
+
+    function subCli() {
+      if (isAutoMode()) {
+        const list = getEffectiveAutoRows();
+        return list.length ? clean(list[0].cli) : '';
+      }
+      return getCurrentCli();
+    }
+
+    function fillSubModel(select, custom, cli, providerId, preferred) {
+      const state = modelState(cli);
+      const choices = [...new Set(aiApi.buildModelChoices(providerId, state))].filter(c => c && c !== '__custom__');
+      const wanted = aiApi.normalizeModel(providerId, preferred || '', state);
+      const items = [option(doc, '', tt('runConfigNotSet', '不设置'))];
+      for (const choice of choices) items.push(option(doc, choice, aiApi.modelChoiceLabel(choice, providerId, state)));
+      items.push(option(doc, '__custom__', tt('runConfigModelCustom', '自定义…')));
+      syncOptions(select, items);
+      const known = !!wanted && choices.includes(wanted);
+      select.value = known ? wanted : (wanted ? '__custom__' : '');
+      custom.value = known ? '' : (wanted || '');
+      show(custom, select.value === '__custom__');
+    }
+
+    function absorbDefaults(catalog) {
+      if (subDefaultsSynced) return;
+      const routes = catalog && catalog.defaults && catalog.defaults.subagent;
+      if (!routes || typeof routes !== 'object') return;
+      subDefaults = { claude: normalizeSubagentRoute(routes.claude), codex: normalizeSubagentRoute(routes.codex) };
+    }
+
+    function applySyncedDefaults(value) {
+      const source = value && typeof value === 'object' ? value : {};
+      const routes = source.subagent && typeof source.subagent === 'object' ? source.subagent : source;
+      subDefaults = { claude: normalizeSubagentRoute(routes.claude), codex: normalizeSubagentRoute(routes.codex) };
+      subDefaultsSynced = true;
+    }
+
+    function findProviderAnywhere(id) {
+      const wanted = clean(id);
+      return wanted ? (allProviders().find(item => String(item.id) === wanted) || null) : null;
+    }
+
+    function ensureFamilyCatalog(family) {
+      const cli = subagentFamilyCli(family);
+      if (!cli || catalogs.has(cli) || catalogErrors.has(cli) || subFamilyCatalogPending) return;
+      subFamilyCatalogPending = true;
+      loadCatalog(cli).then(() => { subFamilyCatalogPending = false; if (!isClosed()) paintSubMeta(); },
+        () => { subFamilyCatalogPending = false; });
+    }
+
+    function reduceMotion() {
+      try {
+        const api = scope();
+        return !!(api && typeof api.matchMedia === 'function' && api.matchMedia('(prefers-reduced-motion: reduce)').matches);
+      } catch (_) { return false; }
+    }
+
+    function maybeShowSubGuide() {
+      if (terminalDraft || subGuideShown || subGuideDismissed || subGuideSeenOnOpen) return;
+      subGuideShown = true;
+      show(subGuide, true); show(subNewBadge, true);
+      subSection.classList.add('is-guide');
+      const smooth = !reduceMotion();
+      const scroll = () => {
+        if (isClosed() || subGuideDismissed) return;
+        try { subSection.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'center' }); } catch (_) {}
+      };
+      const raf = scope() && scope().requestAnimationFrame;
+      if (typeof raf === 'function') raf(() => raf(scroll));
+      else setTimeout(scroll, 0);
+    }
+
+    function dismissSubGuide() {
+      if (!subGuideShown || subGuideDismissed) return;
+      subGuideDismissed = true; subGuideSeenOnOpen = true;
+      show(subGuide, false); show(subNewBadge, false);
+      subSection.classList.remove('is-guide');
+      markGuideSeen(scope() && scope().localStorage);
+    }
+
+    function markSubagentTouched() {
+      subagentTouched = true; subagentSeedAuto = false; subagentSeedFamily = subagentFamily(subCli());
+    }
+
+    function collect() {
+      const cli = subCli();
+      if (terminalDraft || !cli || !aiApi.supportsSubagentCli(cli)) return null;
+      const model = subModelSelect.value === '__custom__' ? subModelCustom.value.trim() : subModelSelect.value;
+      return aiApi.resolveSubagent({ cli, providerId: subProviderSelect.value, primaryProviderId: getPrimaryProviderId(), model });
+    }
+
+    function followsGlobal(route = collect()) {
+      return !!route && subagentSeedAuto && !subagentTouched && sameSubagentRoute(route, subagentSeed);
+    }
+
+    function seedDraft() {
+      if ((!draft && !cliSwitched) || terminalDraft || subagentTouched) return false;
+      const cli = subCli(), family = subagentFamily(cli);
+      if (!family || !catalogs.get(cli)) return false;
+      if (subagentSeedFamily === family && subagentSeed && !subagentSeedAuto) return false;
+      const def = subDefaults[family] || null;
+      subagentSeedFamily = family;
+      if (sameSubagentRoute(def, subagentSeed)) { subagentSeedAuto = !!def; return false; }
+      subagentSeed = def; subagentSeedAuto = !!def;
+      return true;
+    }
+
+    function applyPresetSubagent(presetSubagent) {
+      if (presetSubagent) {
+        subagentSeed = presetSubagent; subagentTouched = true; subagentSeedAuto = false;
+      } else if (!subagentSeed) {
+        const family = subagentFamily(subCli());
+        subagentSeed = (family && subDefaults[family]) || null;
+        subagentSeedAuto = !!subagentSeed;
+      }
+      subagentSeedFamily = subagentFamily(subCli());
+    }
+
+    function resetSyncPreview() {
+      subSyncBox.checked = false; ++subPreviewSeq;
+      if (subPreviewTimer) { clearTimeout(subPreviewTimer); subPreviewTimer = null; }
+      subPreviewKey = ''; subPreview = null;
+    }
+
+    function paintSyncStatus() {
+      const summary = subSyncUnavailable ? syncSummary({ state: 'unavailable' })
+        : subSyncBox.checked && subPreview ? syncSummary(subPreview) : subNotice;
+      subSyncStatus.textContent = summary ? summary.text : '';
+      subSyncStatus.classList.toggle('is-ready', !!summary && summary.tone === 'ready');
+      subSyncStatus.classList.toggle('is-error', !!summary && summary.tone === 'error');
+    }
+
+    function paintGlobal() {
+      for (const lane of ['claude', 'codex']) {
+        const refs = subGlobalRows[lane];
+        if (!refs) continue;
+        const route = subDefaults[lane];
+        const provider = route && findProviderAnywhere(route.providerId);
+        if (route && !provider) ensureFamilyCatalog(lane);
+        const confirming = !!subClearPlan && subClearPlan.family === lane;
+        refs.row.classList.toggle('is-confirm', confirming);
+        show(refs.clear, !confirming && !!route);
+        show(refs.confirm, confirming); show(refs.cancel, confirming);
+        refs.clear.disabled = subClearBusy || subSyncUnavailable;
+        refs.confirm.disabled = refs.cancel.disabled = subClearBusy;
+        const familyName = subagentFamilyLabel(lane);
+        refs.text.textContent = confirming ? clearSummary(subClearPlan)
+          : !route ? tt('runConfigGlobalFamilyNone', '{family}：未设置（新任务随主线路）', { family: familyName })
+            : provider ? tt('runConfigGlobalFamilyRoute', '{family}：{line} · {model}', { family: familyName, line: provider.name || provider.id, model: route.model })
+              : tt('runConfigGlobalFamilyMissing', '{family}：{id} · {model}（线路已不可用）', { family: familyName, id: route.providerId, model: route.model });
+      }
+    }
+
+    function queueSyncPreview() {
+      if (!subSyncBox.checked || subSyncBox.disabled || isClosed() || terminalDraft) return;
+      const cli = subCli();
+      if (!cli || !aiApi.supportsSubagentCli(cli)) return;
+      const key = JSON.stringify([cli, collect()]);
+      if (key === subPreviewKey) return;
+      ++subPreviewSeq;
+      if (subPreviewTimer) clearTimeout(subPreviewTimer);
+      subPreviewTimer = setTimeout(() => {
+        subPreviewTimer = null;
+        if (isClosed() || key === subPreviewKey || !subSyncBox.checked || subSyncBox.disabled) return;
+        const nowCli = subCli();
+        if (!nowCli || !aiApi.supportsSubagentCli(nowCli)) return;
+        subPreviewKey = key;
+        runSyncPreview(nowCli, key);
+      }, 300);
+    }
+
+    function noteSubagentFailure(cause) {
+      subSyncUnavailable = subSyncUnavailable || !!(cause && cause.status === 503);
+      if (subSyncUnavailable) { resetSyncPreview(); subSyncBox.disabled = true; subNotice = null; return; }
+      subNotice = { tone: 'error', text: tt('runConfigClearFailed', '清除失败：{error}', { error: (cause && cause.message) || String(cause) }) };
+    }
+
+    async function runSyncPreview(cli, key) {
+      const seq = ++subPreviewSeq;
+      subPreview = { state: 'loading' }; paintSyncStatus();
+      try {
+        const result = await request('/api/subagent-defaults/sync', { cli, subagent: collect(), dryRun: true });
+        if (isClosed() || seq !== subPreviewSeq || key !== subPreviewKey) return;
+        if (result && result.defaults) applySyncedDefaults(result.defaults);
+        subPreview = { state: 'ready', family: (result && result.family) || subagentFamily(cli), counts: (result && result.counts) || {} };
+        paintSyncStatus();
+      } catch (cause) {
+        if (isClosed() || seq !== subPreviewSeq || key !== subPreviewKey) return;
+        if (cause && cause.status === 503) noteSubagentFailure(cause);
+        else subPreview = { state: 'error', error: (cause && cause.message) || String(cause) };
+        paintSyncStatus(); paintGlobal();
+      }
+    }
+
+    function paintSubMeta() {
+      const cli = subCli();
+      if (terminalDraft || !cli || !aiApi.supportsSubagentCli(cli)) return;
+      const family = subagentFamily(cli), set = collect(), global = followsGlobal(set);
+      subState.textContent = !set ? tt('runConfigSubStateFollow', '跟随主线路')
+        : global ? tt('runConfigSubStateGlobal', '跟随全局默认') : tt('runConfigSubStateSet', '已单独设置');
+      subState.classList.toggle('is-set', !!set && !global);
+      subState.classList.toggle('is-global', global);
+      subSyncText.textContent = tt('runConfigSyncLabel', '同步给所有没单独设置子 agent 的 {cli} 任务，之后新建的也默认用这套',
+        { cli: subagentFamilyLabel(family) || cliLabel(cli) });
+      if (!set && subSyncBox.checked) resetSyncPreview();
+      subSyncBox.disabled = subSyncUnavailable || !set;
+      paintSyncStatus(); paintGlobal(); queueSyncPreview(); maybeShowSubGuide();
+    }
+
+    function render(force) {
+      const cli = subCli();
+      const supported = !!cli && aiApi.supportsSubagentCli(cli) && !terminalDraft;
+      show(subSection, supported);
+      if (!supported) { delete subProviderSelect.dataset.seedKey; return; }
+      const prevProvider = subProviderSelect.value;
+      const prevModel = subModelSelect.value === '__custom__' ? subModelCustom.value.trim() : subModelSelect.value;
+      const prevCustom = subModelSelect.value === '__custom__';
+      const items = [option(doc, '', tt('runConfigSubFollow', '随主（默认）'))];
+      for (const provider of providersOf(cli)) {
+        if ((cli === 'codex' || cli === 'codex-exp') && provider.isOfficial) continue;
+        items.push(option(doc, provider.id, aiApi.providerLabel(provider, false) + limitSuffix(provider)));
+      }
+      syncOptions(subProviderSelect, items);
+      const seed = subagentSeed, wanted = seed ? String(seed.providerId || '') : '';
+      const seedKey = [cli, wanted, seed ? (seed.model || '') : ''].join('\u0000');
+      if (force || subProviderSelect.dataset.seedKey !== seedKey) {
+        subProviderSelect.value = items.some(item => item.value === wanted) ? wanted : '';
+        fillSubModel(subModelSelect, subModelCustom, cli, subProviderSelect.value || getPrimaryProviderId(), seed ? seed.model || '' : '');
+        subProviderSelect.dataset.seedKey = seedKey;
+        paintSubMeta();
+        return;
+      }
+      subProviderSelect.value = items.some(item => item.value === prevProvider) ? prevProvider : '';
+      fillSubModel(subModelSelect, subModelCustom, cli, subProviderSelect.value || getPrimaryProviderId(), prevModel);
+      if (prevCustom) { subModelSelect.value = '__custom__'; show(subModelCustom, true); }
+      paintSubMeta();
+    }
+
+    function refreshSubLine() {
+      const cli = subCli();
+      if (!cli || !aiApi.supportsSubagentCli(cli) || terminalDraft) return;
+      const current = subModelSelect.value === '__custom__' ? subModelCustom.value.trim() : subModelSelect.value;
+      fillSubModel(subModelSelect, subModelCustom, cli, subProviderSelect.value || getPrimaryProviderId(), current);
+      paintSubMeta();
+    }
+
+    async function clearGlobal(confirmed, family = subagentFamily(subCli())) {
+      if (!family || subClearBusy || subSyncUnavailable || isClosed()) return;
+      const cli = subagentFamilyCli(family);
+      if (!cli) return;
+      subClearBusy = true; subNotice = null; paintGlobal();
+      try {
+        const result = await request('/api/subagent-defaults/sync', { cli, subagent: null, dryRun: !confirmed });
+        if (isClosed()) return;
+        const counts = (result && result.counts) || {};
+        subClearPlan = confirmed ? null : { family: (result && result.family) || family, counts };
+        if (confirmed) {
+          if (result && result.defaults) applySyncedDefaults(result.defaults);
+          subNotice = { tone: 'ready', text: tt('runConfigClearFamilyDone', '已清除 {family} 家族默认，{n} 个任务恢复随主',
+            { family: subagentFamilyLabel(family), n: (Number(counts.applied) || 0) + (Number(counts.deferred) || 0) }) };
+          if (family === subagentFamily(subCli()) && followsGlobal()) { subagentSeed = null; subagentSeedAuto = false; render(true); }
+        }
+      } catch (cause) {
+        if (isClosed()) return;
+        subClearPlan = null; noteSubagentFailure(cause);
+      } finally {
+        subClearBusy = false;
+        if (!isClosed()) { paintSyncStatus(); paintGlobal(); }
+      }
+    }
+
+    async function finishSync({ dialog, error, submit }) {
+      if (!subSyncBox.checked || subSyncBox.disabled) { dialog.close(); return; }
+      const cli = subCli();
+      if (!cli || !aiApi.supportsSubagentCli(cli)) { dialog.close(); return; }
+      try {
+        const result = await request('/api/subagent-defaults/sync', { cli, subagent: collect() });
+        if (result && result.defaults) applySyncedDefaults(result.defaults);
+        savedPending = false;
+        dialog.close();
+      } catch (cause) {
+        savedPending = true;
+        error.textContent = tt('runConfigSyncSaveFailed', '本任务已保存，但同步失败：{error}', { error: (cause && cause.message) || String(cause) });
+        submit.textContent = tt('runConfigSyncRetry', '重试同步');
+        submit.disabled = false;
+        if (cause && cause.status === 503) noteSubagentFailure(cause);
+        else subPreview = null;
+        paintSyncStatus(); paintGlobal();
+      }
+    }
+
+    subProviderSelect.onchange = () => { markSubagentTouched(); dismissSubGuide(); refreshSubLine(); };
+    subModelSelect.onchange = () => {
+      markSubagentTouched(); dismissSubGuide();
+      show(subModelCustom, subModelSelect.value === '__custom__');
+      if (subModelSelect.value === '__custom__') subModelCustom.focus();
+      paintSubMeta();
+    };
+    subModelCustom.oninput = () => { markSubagentTouched(); paintSubMeta(); };
+    subGuideApply.onclick = () => { dismissSubGuide(); subProviderSelect.focus(); };
+    subGuideDismiss.onclick = () => dismissSubGuide();
+    subSyncBox.onchange = () => {
+      subNotice = null;
+      if (subSyncBox.checked) { subPreviewKey = ''; subPreview = { state: 'loading' }; paintSyncStatus(); queueSyncPreview(); }
+      else { resetSyncPreview(); paintSyncStatus(); }
+    };
+    for (const family of ['claude', 'codex']) {
+      const refs = subGlobalRows[family];
+      refs.clear.onclick = () => { clearGlobal(false, family); };
+      refs.confirm.onclick = () => { clearGlobal(true, family); };
+      refs.cancel.onclick = () => { subClearPlan = null; paintGlobal(); };
+    }
+
+    return {
+      section: subSection,
+      absorbDefaults,
+      markCliSwitched: () => { cliSwitched = true; },
+      seedDraft,
+      applyPresetSubagent,
+      render,
+      queueSyncPreview,
+      collect,
+      followsGlobal,
+      hasSavedPending: () => savedPending,
+      finishSync,
+    };
+  }
+
+  function createLinePicker(opts) {
+    const {
+      doc, dialog, el, show, tt, mark, aiApi, catalogApi,
+      vendorNativeSet, vendorOnlyClis, vendorNativeProvidersFor,
+      availableClis, loadCatalog, catalogErrors,
+      getRows, isSmartMode, isNativeLine, cliChoiceLabel, limitBadge, onAddRow, isClosed,
+    } = opts;
+    let pickerOpen = false, pickerFilter = '', pickerData = null, pickerListHost = null;
+    const addButton = el(doc, 'button', 'rc-add', `＋ ${tt('runConfigAddLine', '添加线路')}`);
+    addButton.type = 'button';
+    const pickerHost = el(doc, 'div', 'rc-picker-host');
+
+    function nativePickerItems() {
+      return aiApi.openCodeNativeProviders().map(item => ({
+        providerId: item.value, cli: 'opencode', model: '', label: item.label.replace(/^OpenCode 原生 · /, ''),
+      }));
+    }
+
+    function loadPickerData() {
+      const wanted = availableClis().filter(item => item.ok).map(item => item.cli);
+      return Promise.all(wanted.map(cli => {
+        if (cli === 'opencode') return { cli, native: true, error: false, items: nativePickerItems() };
+        const native = vendorNativeSet.has(cli);
+        const natives = native ? vendorNativeProvidersFor(cli).map(item => ({ providerId: item.value, cli, model: '', label: item.label })) : [];
+        if (vendorOnlyClis.has(cli)) return { cli, native, error: false, items: natives };
+        return loadCatalog(cli).then(catalog => ({
+          cli, native, error: false,
+          items: [...catalogApi.providersForCli(catalog, cli).map(provider => ({
+            providerId: String(provider.id), cli, model: provider.model || '', label: provider.name || provider.id, provider,
+          })), ...natives],
+        }), () => ({ cli, native, error: true, items: natives }));
+      }));
+    }
+
+    function renderList(changedGroup) {
+      const host = pickerListHost;
+      if (!host) return;
+      const keepScroll = host.scrollTop;
+      if (!changedGroup) host.replaceChildren();
+      const pooled = new Set(getRows().map(row => `${row.cli}\n${row.providerId}`));
+      const needle = pickerFilter.trim().toLowerCase();
+      const smart = isSmartMode();
+      for (const group of changedGroup ? [changedGroup] : pickerData || []) {
+        const section = changedGroup ? [...host.children].find(node => node.dataset.cli === group.cli) : el(doc, 'div', 'rc-picker-section');
+        if (!section) continue;
+        section.dataset.cli = group.cli;
+        section.replaceChildren();
+        if (!changedGroup) host.append(section);
+        if (smart && BORROWED_ONLY_CLIS.has(group.cli)) continue;
+        const visibleItems = smart
+          ? group.items.filter(item => isNativeLine(item.providerId) || isOriginalProviderForCli(item.provider, group.cli))
+          : group.items;
+        const items = visibleItems.filter(item => !needle || `${item.label} ${item.model}`.toLowerCase().includes(needle));
+        if (group.error) {
+          const head = el(doc, 'div', 'rc-picker-group');
+          head.append(mark(doc, group.cli, 's'), el(doc, 'span', null, cliChoiceLabel(group.cli)));
+          section.append(head);
+          const failure = el(doc, 'div', 'rc-picker-error');
+          failure.append(el(doc, 'span', null, tt('runConfigLoadFailed', '线路列表加载失败')));
+          const retry = el(doc, 'button', 'rc-retry', tt('runConfigRetry', '重试'));
+          retry.type = 'button';
+          retry.onclick = () => { catalogErrors.delete(group.cli); pickerData = null; refresh(); };
+          failure.append(retry);
+          section.append(failure);
+          continue;
+        }
+        if (!items.length) continue;
+        const head = el(doc, 'div', 'rc-picker-group');
+        head.append(mark(doc, group.cli, 's'), el(doc, 'span', null, cliChoiceLabel(group.cli)));
+        if (group.native) head.append(el(doc, 'em', null, tt('runConfigNativeNote', '上面的线路也都能跑')));
+        section.append(head);
+        for (const item of items) {
+          const rowNode = el(doc, 'button', 'rc-picker-item');
+          rowNode.type = 'button';
+          const already = pooled.has(`${item.cli}\n${item.providerId}`);
+          if (already) rowNode.classList.add('is-pooled');
+          rowNode.append(el(doc, 'span', 'rc-picker-name', item.label), el(doc, 'span', 'rc-picker-model', item.model || ''));
+          const itemLimit = limitBadge(item.provider);
+          if (itemLimit) rowNode.append(itemLimit);
+          if (already) rowNode.append(el(doc, 'span', 'rc-picker-right', `✓ ${tt('runConfigInPool', '已在池里')}`));
+          rowNode.onclick = () => onAddRow(item);
+          section.append(rowNode);
+        }
+      }
+      host.scrollTop = keepScroll;
+    }
+
+    async function render() {
+      const keepTop = dialog.scrollTop;
+      const keepFilter = pickerListHost ? pickerListHost.scrollTop : 0;
+      pickerHost.replaceChildren();
+      show(pickerHost, pickerOpen);
+      addButton.classList.toggle('on', pickerOpen);
+      if (!pickerOpen || isClosed()) { pickerListHost = null; return null; }
+      const search = el(doc, 'input', 'rc-search');
+      search.type = 'search';
+      search.placeholder = tt('runConfigSearchLine', '搜索线路或模型…');
+      search.value = pickerFilter;
+      search.oninput = () => { pickerFilter = search.value; renderList(); };
+      const host = pickerListHost = el(doc, 'div', 'rc-picker-list');
+      pickerHost.append(search, host);
+      try { search.focus({ preventScroll: true }); } catch (_) { search.focus(); }
+      dialog.scrollTop = keepTop;
+      if (!pickerData) {
+        host.append(el(doc, 'p', 'rc-faint', tt('runConfigLoading', '正在读取线路…')));
+        const data = await loadPickerData();
+        if (isClosed() || !dialog.open || !pickerOpen || pickerListHost !== host) return null;
+        pickerData = data;
+      }
+      const currentTop = dialog.scrollTop;
+      renderList();
+      host.scrollTop = keepFilter;
+      dialog.scrollTop = currentTop;
+      return host;
+    }
+
+    async function refresh() {
+      const host = await render();
+      if (!host) return;
+      const group = pickerData.find(item => item.cli === 'opencode');
+      if (!group || group.items.length) return;
+      await aiApi.refreshOpenCodeModels();
+      if (isClosed() || !dialog.open || !pickerOpen || pickerListHost !== host) return;
+      const items = nativePickerItems();
+      if (items.length) { group.items = items; renderList(group); }
+    }
+
+    addButton.onclick = () => { pickerOpen = !pickerOpen; return refresh(); };
+    return {
+      addButton,
+      pickerHost,
+      isOpen: () => pickerOpen,
+      invalidate: () => { pickerData = null; },
+      render,
+      renderList,
+    };
+  }
+
+  return Object.freeze({ BORROWED_ONLY_CLIS, createLinePicker, createSubagentSection, OFFICIAL_GLOBAL_SMART_PRESET_ID, SMART_RULE_PRESETS, toggleSmartRulePreset, collectPrimarySmartLines, createJevPanel, createAccountSection, createCatalogLoader, createGuideFlags, createModelCatalogSync, createOfficialOverrideStore, createPresetMatcher, createModelPicker, createPoolList, createSmartExcludeList, createSmartSection, createSubagentSummaries, effortChoiceLabel, isOfficialPreset, isOriginalProviderForCli, jevFieldsFromRouting, mergeWithOfficialPresets, officialOverrideOf, officialPresetBase, officialPresets, poolRows, pillText, routeLabel, routingFromPresetJev, reasoningValues, renderPresetBar, samePool, poolIsSubset, reasoningPreferences, renderEffortPicker, syncOptions });
 });

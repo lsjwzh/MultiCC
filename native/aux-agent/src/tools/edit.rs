@@ -39,9 +39,11 @@ pub async fn run(ctx: &ToolContext, args: &Value) -> ToolOutput {
     let new_owned = new_text.to_string();
     let raw_label = raw.to_string();
 
-    tokio::task::spawn_blocking(move || apply_exact_edit(&path, &raw_label, &old_owned, &new_owned, replace_all))
-        .await
-        .unwrap_or_else(|e| ToolOutput::err(format!("edit task failed: {e}"), "edit panic"))
+    tokio::task::spawn_blocking(move || {
+        apply_exact_edit(&path, &raw_label, &old_owned, &new_owned, replace_all)
+    })
+    .await
+    .unwrap_or_else(|e| ToolOutput::err(format!("edit task failed: {e}"), "edit panic"))
 }
 
 pub(crate) fn apply_exact_edit(

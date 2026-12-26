@@ -53,7 +53,7 @@ pub fn random_secret() -> String {
 pub fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     // 系统熵源拿不到就没什么可做的了：宁可起不来，也不能用一个可预测的 secret。
-    getrandom::getrandom(&mut buf).expect("getrandom");
+    getrandom::fill(&mut buf).expect("getrandom");
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 

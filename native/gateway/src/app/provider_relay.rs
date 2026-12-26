@@ -1320,17 +1320,13 @@ pub async fn handle_inference(
         }
     };
 
+    type RelayClientKey = (
+        String,
+        Option<std::ffi::OsString>,
+        Option<multicc_core::chat_history_cache::FileStamp>,
+    );
     static RELAY_CLIENTS: std::sync::LazyLock<
-        std::sync::Mutex<
-            std::collections::HashMap<
-                (
-                    String,
-                    Option<std::ffi::OsString>,
-                    Option<multicc_core::chat_history_cache::FileStamp>,
-                ),
-                reqwest::Client,
-            >,
-        >,
+        std::sync::Mutex<std::collections::HashMap<RelayClientKey, reqwest::Client>>,
     > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
     let loopback = is_loopback_target(&target_url);

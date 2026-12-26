@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "multicc-gateway"
 path = "src/main.rs"
@@ -17,42 +20,44 @@ name = "multicc_gateway"
 path = "src/lib.rs"
 
 [dependencies]
-axum = "0.8"
-base64 = "0.22"
-flate2 = "1"
-getrandom = "0.3"
-http-body-util = "0.1"
-http-body = "1"
-futures-util = "0.3"
-url = "2"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-native-certs = "0.8"
-webpki-roots = "1"
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "native-tokio", "webpki-tokio", "ring", "tls12"] }
-hyper = { version = "1", features = ["http1", "server", "client"] }
-hyper-util = { version = "0.1", features = ["tokio", "client-legacy"] }
-multicc-aux-agent = { path = "../aux-agent" }
-multicc-cli-bridges = { path = "../cli-bridges" }
-multicc-cli-relay = { path = "../cli-relay" }
-multicc-cli-runner = { path = "../cli-runner" }
-multicc-core = { path = "../core" }
-multicc-cpr = { path = "../cpr" }
-multicc-mbrowser = { path = "../mbrowser" }
-multicc-relay-transport = { path = "../relay-transport" }
-multicc-terminal = { path = "../terminal" }
-chrono = "0.4"
-chrono-tz = "0.10"
-serde_json = { version = "1", features = ["preserve_order"] }
-serde = "1"
-regex = "1.13.1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots", "stream", "json"] }
-ring = "0.17"
-sha1 = "0.10"
-sha2 = "0.10"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "io-std", "signal", "fs", "process"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-tokio-tungstenite = "0.29"
-tokio-util = { version = "0.7", features = ["io"] }
+axum = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+flate2 = { workspace = true }
+getrandom = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+http-body = { workspace = true }
+futures-util = { workspace = true }
+url = { workspace = true }
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
+webpki-roots = { workspace = true }
+hyper-rustls = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+multicc-aux-agent = { workspace = true }
+multicc-cli-bridges = { workspace = true }
+multicc-cli-relay = { workspace = true }
+multicc-cli-runner = { workspace = true }
+multicc-core = { workspace = true }
+multicc-cpr = { workspace = true }
+multicc-mbrowser = { workspace = true }
+multicc-relay-transport = { workspace = true }
+multicc-terminal = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
+serde_json = { workspace = true }
+serde = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true, features = ["stream", "json"] }
+ring = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "io-std", "signal", "fs", "process"] }
+tokio-rustls = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tokio-util = { workspace = true, features = ["io"] }
 tower = "0.5"
 if-addrs = "0.15"
 p256 = { version = "0.13", default-features = false, features = ["arithmetic"] }
@@ -64,14 +69,14 @@ tonic = { version = "0.14", default-features = false, features = ["channel"] }
 tonic-prost = "0.14"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [dev-dependencies]
 rsa = { version = "0.9", default-features = false, features = ["pem", "std"] }
-tokio = { version = "1", features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dev-dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = {version = "0.61", features = ["Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { workspace = true, features = ["Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }

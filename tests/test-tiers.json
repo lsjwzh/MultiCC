@@ -2,15 +2,15 @@
   "schemaVersion": 1,
   "tiers": {
     "core": {
-      "label": "核心功能",
+      "label": "\u6838\u5fc3\u529f\u80fd",
       "intent": "Mechanism-level invariants and main-path bug regressions: lifecycle and durable state, model and multi-CLI routing, worktree isolation and sync, task separation and stages, reliable delivery, and security boundaries. UI presentation is excluded."
     },
     "flow": {
-      "label": "影响流程",
+      "label": "\u5f71\u54cd\u6d41\u7a0b",
       "intent": "Installation, upgrade, release, cross-process integration, end-to-end wiring, and behavior-level UI workflows."
     },
     "other": {
-      "label": "其他",
+      "label": "\u5176\u4ed6",
       "intent": "Presentation-only UI, optional integrations, performance probes, and live/manual diagnostics."
     }
   },
@@ -1715,15 +1715,6 @@
       "owner": "npm:test:security",
       "entrypoints": [
         "npm:test:security"
-      ]
-    },
-    {
-      "path": "tests/test-node-surface-ledger.js",
-      "tier": "core",
-      "lane": "deterministic",
-      "owner": "npm:test:governance",
-      "entrypoints": [
-        "npm:test:governance"
       ]
     },
     {

@@ -97,6 +97,7 @@ struct Prepared {
     had_current: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_dependency(
     id: &str,
     required: Option<&str>,

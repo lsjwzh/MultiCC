@@ -749,7 +749,7 @@
     const catalogApi = scope() && scope().MultiCCProviderCatalog;
     const aiApi = scope() && scope().MultiCCChatAiConfig;
     const editorApi = scope() && scope().MultiCCAutoProviderEditor;
-    const controls = scope() && scope().MultiCCRunConfigControls;
+    const controls = (scope() && scope().MultiCCRunConfigControls) || controlApi;
     if (!doc || !catalogApi || !aiApi || !controls) throw new Error(tt('runConfigComponentsMissing', '运行配置组件没有加载。'));
     requestOverride = (options && typeof options.request === 'function') ? options.request : null;
     const draft = !entry.sessionId;
@@ -802,45 +802,8 @@
     const { catalogs, errors: catalogErrors, load: loadCatalog } = catalogLoader;
     let closed = false;
     let pendingNative = '';
-    let pickerOpen = false;
-    let pickerFilter = "";
-    let pickerData = null;
-    let pickerListHost = null;
-    // 子任务（高级块）的草稿：config.subagent 是打开时读到的已存值，套用预设会把它
-    // 换成预设里的那份。renderSub 只在「主 CLI + 种子」变化时重铺下拉，其余时候保留
-    // 界面上的改动（拖排序、换主线路不该把子任务选择打回去）。
-    let subagentSeed = config.subagent && typeof config.subagent === 'object' ? config.subagent : null;
-    // 子 agent 默认（家族级，服务端存）：来自目录的 defaults.subagent，同步成功后
-    // 用响应里的那份覆盖。subDefaultsSynced = 已经拿到比目录更新的服务端结果。
-    let subDefaults = { claude: null, codex: null };
-    let subDefaultsSynced = false;
-    let subFamilyCatalogPending = false;
-    // 用户在这一次打开里动过子 agent 下拉（草稿模式下别再拿默认值盖回去）。
-    let subagentTouched = false;
-    // 当前的 subagentSeed 是不是跟着「家族全局默认」走的：草稿里自动铺的，或打开时读到的
-    // 线路本身带 inherited。换家族时可以整份替换；原样保存仍算跟随全局（服务端保留标记）。
-    let subagentSeedAuto = !!(subagentSeed && (subagentSeed.inherited === true || config.subagentInherited === true));
-    let subagentSeedFamily = subagentSeed ? subagentFamily(config.cli || currentCli) : '';
-    // 已有会话在对话框里换过 CLI（可能换了子 agent 家族）：只有这时才按新家族
-    // 默认回填；单纯打开对话框（CLI 没动）保持原样。
-    let cliSwitched = false;
-    // 首次强提示：读过一次 localStorage 就记住；本次打开内 dismissed 也是终态。
-    let subGuideSeenOnOpen = guideSeen(scope() && scope().localStorage);
-    let subGuideShown = false;
-    let subGuideDismissed = false;
-    // 同步预览（dry run）的状态机：loading / ready / error / unavailable。
-    let subPreview = null;
-    let subPreviewSeq = 0;
-    let subPreviewTimer = null;
-    let subPreviewKey = '';
-    // 任务本身已经保存、只剩同步没成功：再次提交只重试同步（见 save()）。
-    let savedPending = false;
-    // 503 = 服务端加载的原生模块里还没有同步接口：同步与清除都锁上，只说原因。
-    let subSyncUnavailable = false;
-    // 清除全局默认：subClearPlan 是等用户确认的 dry run；subNotice 是最近一次结果 {tone, text}。
-    let subClearPlan = null;
-    let subClearBusy = false;
-    let subNotice = null;
+    let subagentSection = null;
+    let linePicker = null;
 
     function providersOf(cli) {
       const catalog = catalogs.get(cli);
@@ -1052,13 +1015,13 @@
       control.onclick = async () => {
         await catalogApi.openManager();
         if (closed) return;
-        catalogLoader.invalidate(); pickerData = null;
+        catalogLoader.invalidate(); linePicker.invalidate();
         try {
           await loadCatalog(currentCli);
           if (closed || !dialog.open) return;
           providers = providersOf(currentCli);
           renderFixed(); renderSub(); renderPool(); renderFooter();
-          if (pickerOpen) await renderPicker();
+          if (linePicker.isOpen()) await linePicker.render();
         } catch (_) { error.textContent = '刷新线路失败，请重新打开配置后重试'; }
       };
       return control;
@@ -1107,79 +1070,20 @@
       isAlive: () => dialog.isConnected,
     });
     const accountField = accounts.field;
-    // 子 agent 不再是藏在「高级」里的 details：它是和「CLI」「怎么挑」平级的一节，
-    // 常显 + 左侧强调条 + 状态芯片，第一眼就看得到自己有没有单独设置。显示/隐藏
-    // 仍由 renderSub 按主线路的 CLI 决定（终端草稿不摆）。
-    const subSection = el(doc, 'section', 'air-config-section rc-sub');
-    const subHead = el(doc, 'div', 'air-config-section-head rc-sub-head');
-    const subHeading = el(doc, 'div', 'rc-sub-heading');
-    const subTitleRow = el(doc, 'div', 'rc-sub-title-row');
-    const subNewBadge = el(doc, 'span', 'rc-sub-new', tt('runConfigGuideNew', 'NEW'));
-    show(subNewBadge, false);
-    const subState = el(doc, 'span', 'rc-sub-state');
-    subTitleRow.append(el(doc, 'h3', null, tt('runConfigSubTitle', '子 agent')), subNewBadge, subState);
-    subHeading.append(subTitleRow,
-      el(doc, 'p', 'rc-sub-subtitle', tt('runConfigSubSubtitle', '子 agent 派出去的子任务用哪条线路和模型')));
-    subHead.append(subHeading);
-    const subWhy = el(doc, 'p', 'rc-sub-why',
-      tt('runConfigSubWhy', '主任务用强模型，子 agent 换更便宜或更快的线路，主任务不受影响，能省不少额度'));
-    const subGuide = el(doc, 'div', 'rc-sub-guide');
-    subGuide.append(
-      el(doc, 'h4', null, tt('runConfigGuideTitle', '新功能：子 agent 可以单独选线路和模型')),
-      el(doc, 'p', null, tt('runConfigGuideBody',
-        'CLI 派出去的子任务默认跟主线路走；换一条更便宜或更快的线路，主任务不受影响，能省额度；下面勾选「同步」可以一键套用到所有没单独设置的同 CLI 任务，以后新建的也默认这样')),
-    );
-    const subGuideActions = el(doc, 'div', 'rc-sub-guide-actions');
-    const subGuideApply = el(doc, 'button', 'rc-sub-guide-apply primary', tt('runConfigGuideApply', '现在设置'));
-    const subGuideDismiss = el(doc, 'button', 'rc-sub-guide-dismiss', tt('runConfigGuideDismiss', '知道了'));
-    subGuideApply.type = subGuideDismiss.type = 'button';
-    subGuideActions.append(subGuideApply, subGuideDismiss);
-    subGuide.append(subGuideActions);
-    show(subGuide, false);
-    const subRow = el(doc, 'div', 'rc-two');
-    const subProviderField = el(doc, 'label', 'rc-field');
-    subProviderField.append(el(doc, 'span', null, tt('runConfigSubProvider', '子 agent 线路')));
-    const subProviderSelect = el(doc, 'select', 'rc-sub-provider');
-    subProviderSelect.setAttribute('aria-label', tt('runConfigSubProvider', '子 agent 线路'));
-    subProviderField.append(subProviderSelect);
-    subProviderField.append(manageButton());
-    const subModelField = el(doc, 'label', 'rc-field');
-    subModelField.append(el(doc, 'span', null, tt('runConfigSubModel', '子 agent 模型')));
-    const subModelSelect = el(doc, 'select', 'rc-sub-model');
-    subModelSelect.setAttribute('aria-label', tt('runConfigSubModel', '子 agent 模型'));
-    const subModelCustom = el(doc, 'input', 'rc-sub-model-custom');
-    subModelCustom.maxLength = 100;
-    subModelField.append(subModelSelect, subModelCustom);
-    subRow.append(subProviderField, subModelField);
-    const subHint = el(doc, 'p', 'rc-note rc-sub-hint', tt('runConfigSubHint', '选「随主（默认）」就是子 agent 和主线路用同一条线路、同一个模型。'));
-    // 「同步」默认不勾：勾上才在保存时把这一套推给同家族的全部任务；每次打开都
-    // 重新从不勾开始，免得一次批量改动被悄悄带进下一次保存。
-    const subSyncLabel = el(doc, 'label', 'rc-check rc-sub-sync');
-    const subSyncBox = el(doc, 'input');
-    subSyncBox.type = 'checkbox';
-    const subSyncText = el(doc, 'span', null, tt('runConfigSyncLabel', '同步给所有没单独设置子 agent 的 {cli} 任务，之后新建的也默认用这套', { cli: '' }));
-    subSyncLabel.append(subSyncBox, subSyncText);
-    const subSyncStatus = el(doc, 'p', 'rc-sub-sync-status');
-    subSyncStatus.setAttribute('role', 'status');
-    // 家族默认两行：Claude Code / Codex 各自一行，现值 +「清除」。之前只画当前任务
-    // 所属家族的那一份 —— 用户设完 Claude Code 的默认后，Codex 家族仍为空这件事在
-    // 界面上完全不可见（「全局默认」的措辞还加深了「一次设置全生效」的误会）。两行
-    // 同构，确认态（清除的 dry run）只落在发起的那一行。
-    const subGlobal = el(doc, 'div', 'rc-sub-global-list');
-    const subGlobalRows = {};
-    for (const family of ['claude', 'codex']) {
-      const row = el(doc, 'div', 'rc-sub-global');
-      row.dataset.family = family;
-      const text = el(doc, 'span', 'rc-sub-global-text');
-      const clear = el(doc, 'button', 'rc-sub-clear', tt('runConfigClearGlobal', '清除'));
-      const confirm = el(doc, 'button', 'rc-sub-clear-confirm', tt('runConfigClearConfirm', '确认清除'));
-      const cancel = el(doc, 'button', 'rc-sub-clear-cancel', tt('runConfigCancel', '取消'));
-      clear.type = confirm.type = cancel.type = 'button';
-      row.append(text, clear, confirm, cancel);
-      subGlobal.append(row);
-      subGlobalRows[family] = { row, text, clear, confirm, cancel };
-    }
-    subSection.append(subHead, subWhy, subGuide, subRow, subHint, subSyncLabel, subSyncStatus, subGlobal);
+    subagentSection = controls.createSubagentSection({
+      doc, el, option, show, tt, scope, request, aiApi, catalogApi,
+      draft, terminalDraft, config,
+      getCurrentCli: () => currentCli,
+      isAutoMode: () => mode === MODE_AUTO,
+      getEffectiveAutoRows: () => effectiveAutoRows(),
+      getPrimaryProviderId: () => primaryProviderId(),
+      providersOf, allProviders, catalogs, catalogErrors, loadCatalog,
+      modelState, limitSuffix, cliLabel, manageButton, isClosed: () => closed,
+      clean, subagentFamily, subagentFamilyLabel, subagentFamilyCli,
+      normalizeSubagentRoute, sameSubagentRoute, syncSummary, clearSummary,
+      guideSeen, markGuideSeen,
+    });
+    const subSection = subagentSection.section;
     fixedSection.append(fixedHead, cliGrid, lineRow, accountField, effortField, preferences.workflow.label, fixedStatus);
     form.append(fixedSection);
 
@@ -1261,9 +1165,14 @@
       },
     });
     const poolList = el(doc, 'div', 'rc-pool');
-    const addButton = el(doc, 'button', 'rc-add', `＋ ${tt('runConfigAddLine', '添加线路')}`);
-    addButton.type = 'button';
-    const pickerHost = el(doc, 'div', 'rc-picker-host');
+    linePicker = controls.createLinePicker({
+      doc, dialog, el, show, tt, mark, aiApi, catalogApi,
+      vendorNativeSet: VENDOR_NATIVE_SET, vendorOnlyClis: VENDOR_ONLY_CLIS, vendorNativeProvidersFor,
+      availableClis: () => availableClis(), loadCatalog, catalogErrors,
+      getRows: () => rows, isSmartMode: () => isSmartMode(),
+      isNativeLine, cliChoiceLabel, limitBadge, onAddRow: item => addRow(item), isClosed: () => closed,
+    });
+    const { addButton, pickerHost } = linePicker;
     const more = el(doc, 'details', 'rc-more');
     const moreSummary = el(doc, 'summary', null, tt('runConfigMore', '更多：最多试几条 / 保持当前线路'));
     const moreBody = el(doc, 'div', 'rc-more-body');
@@ -1493,25 +1402,6 @@
     }
 
     // The sub-task model keeps an explicit "leave it to the main line" as its
-    // first option — an empty value means "no subagent override at all", which
-    // is not the same as picking the main provider's default model.
-    function fillSubModel(select, custom, cli, providerId, preferred) {
-      const state = modelState(cli);
-      const choices = [...new Set(aiApi.buildModelChoices(providerId, state))]
-        .filter(choice => choice && choice !== '__custom__');
-      const wanted = aiApi.normalizeModel(providerId, preferred || '', state);
-      const items = [option(doc, '', tt('runConfigNotSet', '不设置'))];
-      for (const choice of choices) {
-        items.push(option(doc, choice, aiApi.modelChoiceLabel(choice, providerId, state)));
-      }
-      items.push(option(doc, '__custom__', tt('runConfigModelCustom', '自定义…')));
-      controls.syncOptions(select, items);
-      const known = !!wanted && choices.includes(wanted);
-      select.value = known ? wanted : (wanted ? '__custom__' : '');
-      custom.value = known ? '' : (wanted || '');
-      show(custom, select.value === '__custom__');
-    }
-
     function renderEffort() {
       const model = currentModelValue() || providerById(currentCli, providerValue)?.model;
       if (accounts.awaitingAgy(currentCli)) { show(effortField, false); return; }
@@ -1567,335 +1457,13 @@
     }
 
     // 子任务挂在「主线路」上：固定一条时是选中的 CLI，自动挑选时是池子里排第一
-    // 那行的 CLI —— 与 primaryProviderId() 认的主线路一致。主 CLI 不支持子任务就
-    // 整块隐藏（和服务端 SUBAGENT_CLIS 一张表）。
-    function subCli() {
-      if (mode === MODE_AUTO) {
-        const list = effectiveAutoRows();
-        return list.length ? clean(list[0].cli) : '';
-      }
-      return currentCli;
-    }
-
-    // ── 子 agent：默认值 / 首次引导 / 同步 ──────────────────────────────────
-    // 一条家族默认 = 服务端的 {providerId, model}。目录里带回来的默认是「当前值」，
-    // 同步成功后响应里的那一份更新 —— 两者都收进 subDefaults，界面只读这里。
     function absorbCatalogDefaults(catalog) {
       loginPolicy = catalog;
       rows = rows.filter(row => !loginBlocked(row.cli, row.providerId));
-      if (subDefaultsSynced) return;
-      const defaults = catalog && catalog.defaults;
-      const routes = defaults && defaults.subagent;
-      if (!routes || typeof routes !== 'object') return;
-      subDefaults = { claude: normalizeSubagentRoute(routes.claude), codex: normalizeSubagentRoute(routes.codex) };
+      if (subagentSection) subagentSection.absorbDefaults(catalog);
     }
 
-    function applySyncedDefaults(value) {
-      const source = value && typeof value === 'object' ? value : {};
-      const routes = source.subagent && typeof source.subagent === 'object' ? source.subagent : source;
-      subDefaults = { claude: normalizeSubagentRoute(routes.claude), codex: normalizeSubagentRoute(routes.codex) };
-      subDefaultsSynced = true;
-    }
-
-    function findProviderAnywhere(id) {
-      const wanted = clean(id);
-      if (!wanted) return null;
-      return allProviders().find(item => String(item.id) === wanted) || null;
-    }
-
-    // 默认线路的名字要在目录里查；当前 CLI 的目录不一定含这个家族的线路，缺了就
-    // 背景补拉一次（失败就算了，状态行会按「线路已不可用」说）。
-    function ensureFamilyCatalog(family) {
-      const cli = subagentFamilyCli(family);
-      if (!cli || catalogs.has(cli) || catalogErrors.has(cli) || subFamilyCatalogPending) return;
-      subFamilyCatalogPending = true;
-      loadCatalog(cli).then(() => {
-        subFamilyCatalogPending = false;
-        if (!closed) paintSubMeta();
-      }, () => { subFamilyCatalogPending = false; });
-    }
-
-    function reduceMotion() {
-      try {
-        const api = scope();
-        return !!(api && typeof api.matchMedia === 'function'
-          && api.matchMedia('(prefers-reduced-motion: reduce)').matches);
-      } catch (_) { return false; }
-    }
-
-    function maybeShowSubGuide() {
-      if (terminalDraft || subGuideShown || subGuideDismissed || subGuideSeenOnOpen) return;
-      subGuideShown = true;
-      show(subGuide, true);
-      show(subNewBadge, true);
-      subSection.classList.add('is-guide');
-      const smooth = !reduceMotion();
-      const scroll = () => {
-        if (closed || subGuideDismissed) return;
-        try { subSection.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'center' }); } catch (_) {}
-      };
-      const raf = scope() && scope().requestAnimationFrame;
-      if (typeof raf === 'function') raf(() => raf(scroll));
-      else setTimeout(scroll, 0);
-    }
-
-    function dismissSubGuide() {
-      if (!subGuideShown || subGuideDismissed) return;
-      subGuideDismissed = true;
-      subGuideSeenOnOpen = true;
-      show(subGuide, false);
-      show(subNewBadge, false);
-      subSection.classList.remove('is-guide');
-      markGuideSeen(scope() && scope().localStorage);
-    }
-
-    // 用户动过子 agent 的下拉：此后默认值不再自动回填。
-    function markSubagentTouched() {
-      subagentTouched = true;
-      subagentSeedAuto = false;
-      subagentSeedFamily = subagentFamily(subCli());
-    }
-
-    // 草稿，或已有会话在对话框里换了 CLI：子 agent 没设过或只跟着全局默认走时，
-    // 按这一族当前的全局默认（subDefaults，比目录那份新）预填，换家族也照办；动过
-    // 下拉或带来的是新家族自己单独设置的线路就不碰。返回 true = 种子变了，要重铺。
-    function seedDraftSubagent() {
-      if ((!draft && !cliSwitched) || terminalDraft || subagentTouched) return false;
-      const cli = subCli();
-      const family = subagentFamily(cli);
-      if (!family || !catalogs.get(cli)) return false;
-      if (subagentSeedFamily === family && subagentSeed && !subagentSeedAuto) return false;
-      const def = subDefaults[family] || null;
-      subagentSeedFamily = family;
-      if (sameSubagentRoute(def, subagentSeed)) { subagentSeedAuto = !!def; return false; }
-      subagentSeed = def;
-      subagentSeedAuto = !!def;
-      return true;
-    }
-
-    // 子 agent 的三种状态：没有线路 = 跟随主线路；打开时就跟着全局默认走、这次也没动过
-    // = 跟随全局默认；其余 = 单独设置（之后的同步、清除都不会碰它）。
-    function subagentFollowsGlobal(route = collectSubagent()) {
-      return !!route && subagentSeedAuto && !subagentTouched && sameSubagentRoute(route, subagentSeed);
-    }
-
-    function resetSyncPreview() {
-      subSyncBox.checked = false;
-      ++subPreviewSeq;
-      if (subPreviewTimer) { clearTimeout(subPreviewTimer); subPreviewTimer = null; }
-      subPreviewKey = '';
-      subPreview = null;
-    }
-
-    // 状态芯片、同步行、全局默认行：每次重铺下拉后都重新说一遍。
-    function paintSubMeta() {
-      const cli = subCli();
-      if (terminalDraft || !cli || !aiApi.supportsSubagentCli(cli)) return;
-      const family = subagentFamily(cli);
-      const set = collectSubagent();
-      const global = subagentFollowsGlobal(set);
-      subState.textContent = !set ? tt('runConfigSubStateFollow', '跟随主线路')
-        : global ? tt('runConfigSubStateGlobal', '跟随全局默认') : tt('runConfigSubStateSet', '已单独设置');
-      subState.classList.toggle('is-set', !!set && !global);
-      subState.classList.toggle('is-global', global);
-      subSyncText.textContent = tt('runConfigSyncLabel', '同步给所有没单独设置子 agent 的 {cli} 任务，之后新建的也默认用这套',
-        { cli: subagentFamilyLabel(family) || cliLabel(cli) });
-      // 同步只用来「设」全局默认：选随主时没有可同步的线路，撤掉全局默认走下面的「清除」。
-      if (!set && subSyncBox.checked) resetSyncPreview();
-      subSyncBox.disabled = subSyncUnavailable || !set;
-      paintSyncStatus();
-      paintGlobal();
-      queueSyncPreview();
-      maybeShowSubGuide();
-    }
-
-    // 状态行：503 原因 > 勾选同步时的预览 > 最近一次清除的结果。
-    function paintSyncStatus() {
-      const summary = subSyncUnavailable ? syncSummary({ state: 'unavailable' })
-        : subSyncBox.checked && subPreview ? syncSummary(subPreview) : subNotice;
-      subSyncStatus.textContent = summary ? summary.text : '';
-      subSyncStatus.classList.toggle('is-ready', !!summary && summary.tone === 'ready');
-      subSyncStatus.classList.toggle('is-error', !!summary && summary.tone === 'error');
-    }
-
-    // 「家族默认」两行：各自现值 +「清除」；确认态（清除的 dry run 说明 +
-    // 「确认清除 / 取消」）只落在发起的那一行。线路名要在目录里查，当前 CLI 的
-    // 目录里没有就背景补拉一次。
-    function paintGlobal() {
-      for (const lane of ['claude', 'codex']) {
-        const refs = subGlobalRows[lane];
-        if (!refs) continue;
-        const route = subDefaults[lane];
-        const provider = route && findProviderAnywhere(route.providerId);
-        if (route && !provider) ensureFamilyCatalog(lane);
-        const confirming = !!subClearPlan && subClearPlan.family === lane;
-        refs.row.classList.toggle('is-confirm', confirming);
-        show(refs.clear, !confirming && !!route);
-        show(refs.confirm, confirming);
-        show(refs.cancel, confirming);
-        refs.clear.disabled = subClearBusy || subSyncUnavailable;
-        refs.confirm.disabled = refs.cancel.disabled = subClearBusy;
-        const familyName = subagentFamilyLabel(lane);
-        refs.text.textContent = confirming ? clearSummary(subClearPlan)
-          : !route ? tt('runConfigGlobalFamilyNone', '{family}：未设置（新任务随主线路）', { family: familyName })
-            : provider ? tt('runConfigGlobalFamilyRoute', '{family}：{line} · {model}', { family: familyName, line: provider.name || provider.id, model: route.model })
-              : tt('runConfigGlobalFamilyMissing', '{family}：{id} · {model}（线路已不可用）', { family: familyName, id: route.providerId, model: route.model });
-      }
-    }
-
-    // 勾上「同步」后 300ms 的 dry run：同一个选择只问一次；选择/主线路变了才重问。
-    function queueSyncPreview() {
-      if (!subSyncBox.checked || subSyncBox.disabled || closed || terminalDraft) return;
-      const cli = subCli();
-      if (!cli || !aiApi.supportsSubagentCli(cli)) return;
-      const key = JSON.stringify([cli, collectSubagent()]);
-      if (key === subPreviewKey) return;
-      // 旧响应立刻作废：新请求还要等 debounce，不能让它在这段空窗里落地。
-      ++subPreviewSeq;
-      if (subPreviewTimer) clearTimeout(subPreviewTimer);
-      subPreviewTimer = setTimeout(() => {
-        subPreviewTimer = null;
-        if (closed || key === subPreviewKey) return;
-        if (!subSyncBox.checked || subSyncBox.disabled) return;
-        const nowCli = subCli();
-        if (!nowCli || !aiApi.supportsSubagentCli(nowCli)) return;
-        subPreviewKey = key;
-        runSyncPreview(nowCli, key);
-      }, 300);
-    }
-
-    async function runSyncPreview(cli, key) {
-      const seq = ++subPreviewSeq;
-      subPreview = { state: 'loading' };
-      paintSyncStatus();
-      try {
-        const result = await request('/api/subagent-defaults/sync',
-          { cli, subagent: collectSubagent(), dryRun: true });
-        if (closed || seq !== subPreviewSeq || key !== subPreviewKey) return;
-        if (result && result.defaults) applySyncedDefaults(result.defaults);
-        subPreview = { state: 'ready', family: (result && result.family) || subagentFamily(cli), counts: (result && result.counts) || {} };
-        paintSyncStatus();
-      } catch (cause) {
-        if (closed || seq !== subPreviewSeq || key !== subPreviewKey) return;
-        // 503：原生模块是旧的，同步和清除都锁上并说清原因，别让用户以为是自己选错了。
-        if (cause && cause.status === 503) noteSubagentFailure(cause);
-        else subPreview = { state: 'error', error: (cause && cause.message) || String(cause) };
-        paintSyncStatus();
-        paintGlobal();
-      }
-    }
-
-    // 同步 / 清除共用：503 = 原生模块是旧的，锁上同步和清除；其余错误留在状态行。
-    function noteSubagentFailure(cause) {
-      subSyncUnavailable = subSyncUnavailable || !!(cause && cause.status === 503);
-      if (subSyncUnavailable) { resetSyncPreview(); subSyncBox.disabled = true; subNotice = null; return; }
-      subNotice = { tone: 'error', text: tt('runConfigClearFailed', '清除失败：{error}', { error: (cause && cause.message) || String(cause) }) };
-    }
-
-    // 清除家族默认分两步：先 dry run 说清会恢复几个、几个不受影响（subClearPlan），
-    // 确认后才真的清 —— 跟随默认的任务由服务端恢复随主，单独设置的不动。两个家族
-    // 各走各的（family 参数）：清 Claude Code 不碰 Codex，反之亦然。
-    async function clearGlobal(confirmed, family = subagentFamily(subCli())) {
-      if (!family || subClearBusy || subSyncUnavailable || closed) return;
-      const cli = subagentFamilyCli(family);
-      if (!cli) return;
-      subClearBusy = true;
-      subNotice = null;
-      paintGlobal();
-      try {
-        const result = await request('/api/subagent-defaults/sync', { cli, subagent: null, dryRun: !confirmed });
-        if (closed) return;
-        const counts = (result && result.counts) || {};
-        subClearPlan = confirmed ? null : { family: (result && result.family) || family, counts };
-        if (confirmed) {
-          if (result && result.defaults) applySyncedDefaults(result.defaults);
-          subNotice = { tone: 'ready', text: tt('runConfigClearFamilyDone', '已清除 {family} 家族默认，{n} 个任务恢复随主',
-            { family: subagentFamilyLabel(family), n: (Number(counts.applied) || 0) + (Number(counts.deferred) || 0) }) };
-          // 清的是当前任务所属家族、且这个任务（或草稿）本来跟着默认走、这次也没动过
-          // 下拉：服务端已把它恢复随主，界面跟上，免得之后点保存又把旧线路当成单独
-          // 设置存回去。清另一家族时本任务不在影响面里，界面不动。
-          if (family === subagentFamily(subCli()) && subagentFollowsGlobal()) { subagentSeed = null; subagentSeedAuto = false; renderSub(true); }
-        }
-      } catch (cause) {
-        if (closed) return;
-        subClearPlan = null;
-        noteSubagentFailure(cause);
-      } finally {
-        subClearBusy = false;
-        if (!closed) { paintSyncStatus(); paintGlobal(); }
-      }
-    }
-
-    // 保存落地后的收尾：勾了「同步」就先发真的同步再关对话框。同步失败 = 任务已经保存，只把同步
-    // 留作重试（savedPending）：再点提交走 save() 开头那条分支，只重发同步，不会把保存做两遍。
-    async function finishSubagentSync() {
-      if (!subSyncBox.checked || subSyncBox.disabled) { dialog.close(); return; }
-      const cli = subCli();
-      if (!cli || !aiApi.supportsSubagentCli(cli)) { dialog.close(); return; }
-      try {
-        const result = await request('/api/subagent-defaults/sync', { cli, subagent: collectSubagent() });
-        if (result && result.defaults) applySyncedDefaults(result.defaults);
-        savedPending = false;
-        dialog.close();
-      } catch (cause) {
-        savedPending = true;
-        error.textContent = tt('runConfigSyncSaveFailed', '本任务已保存，但同步失败：{error}',
-          { error: (cause && cause.message) || String(cause) });
-        submit.textContent = tt('runConfigSyncRetry', '重试同步');
-        submit.disabled = false;
-        if (cause && cause.status === 503) noteSubagentFailure(cause);
-        else subPreview = null;
-        paintSyncStatus();
-        paintGlobal();
-      }
-    }
-
-    // force=true 只在套用预设这类「种子真的换了」的场合用；平时由 dataset.seedKey
-    // 判断要不要重铺下拉，好让用户在界面上的改动活下来。
-    function renderSub(force) {
-      const cli = subCli();
-      const supported = !!cli && aiApi.supportsSubagentCli(cli) && !terminalDraft;
-      show(subSection, supported);
-      if (!supported) { delete subProviderSelect.dataset.seedKey; return; }
-      const prevProvider = subProviderSelect.value;
-      const prevModel = subModelSelect.value === '__custom__' ? subModelCustom.value.trim() : subModelSelect.value;
-      const prevCustom = subModelSelect.value === '__custom__';
-      const items = [option(doc, '', tt('runConfigSubFollow', '随主（默认）'))];
-      for (const provider of providersOf(cli)) {
-        if ((cli === 'codex' || cli === 'codex-exp') && provider.isOfficial) continue;
-        items.push(option(doc, provider.id, aiApi.providerLabel(provider, false) + limitSuffix(provider)));
-      }
-      controls.syncOptions(subProviderSelect, items);
-      const seed = subagentSeed;
-      const wanted = seed ? String(seed.providerId || '') : '';
-      const seedKey = [cli, wanted, seed ? (seed.model || '') : ''].join('\u0000');
-      if (force || subProviderSelect.dataset.seedKey !== seedKey) {
-        subProviderSelect.value = items.some(item => item.value === wanted) ? wanted : '';
-        fillSubModel(subModelSelect, subModelCustom, cli,
-          subProviderSelect.value || primaryProviderId(), seed ? seed.model || '' : '');
-        subProviderSelect.dataset.seedKey = seedKey;
-        paintSubMeta();
-        return;
-      }
-      // 主 CLI 没变：保住用户在子任务上做的选择，只按新目录把下拉重铺一遍。
-      subProviderSelect.value = items.some(item => item.value === prevProvider) ? prevProvider : '';
-      fillSubModel(subModelSelect, subModelCustom, cli,
-        subProviderSelect.value || primaryProviderId(), prevModel);
-      if (prevCustom) { subModelSelect.value = '__custom__'; show(subModelCustom, true); }
-      paintSubMeta();
-    }
-
-    // Switching the sub-task 线路 only reshuffles the model list for that line —
-    // it must not snap the 线路 select back to the saved value.
-    function refreshSubLine() {
-      const cli = subCli();
-      if (!cli || !aiApi.supportsSubagentCli(cli) || terminalDraft) return;
-      const current = subModelSelect.value === '__custom__'
-        ? subModelCustom.value.trim() : subModelSelect.value;
-      fillSubModel(subModelSelect, subModelCustom, cli,
-        subProviderSelect.value || primaryProviderId(), current);
-      paintSubMeta();
-    }
+    function renderSub(force) { subagentSection.render(force); }
 
     // ── 渲染：自动挑选 ───────────────────────────────────────────────────────
     function renderSmartExclude() {
@@ -1924,7 +1492,7 @@
       show(smartExcludeHost, useExclude);
       show(poolList, !useExclude);
       show(addButton, !useExclude);
-      show(pickerHost, !useExclude && pickerOpen);
+      show(pickerHost, !useExclude && linePicker.isOpen());
       tierPrice.setAttribute('aria-checked', String(tiering !== DEFAULT_TIERING));
       tierManual.setAttribute('aria-checked', String(tiering === DEFAULT_TIERING));
       if (useJev && !jev) {
@@ -1941,7 +1509,7 @@
           : tt('runConfigPoolNoteSmartInclude', '手动指定：仅用下列原始线路，模型与强度由 AI 决定'))
         : tt('runConfigPoolNote', '拖动排序');
       renderPool();
-      if (!useExclude && pickerOpen) renderPickerList();
+      if (!useExclude && linePicker.isOpen()) linePicker.renderList();
     }
 
     function rowModelChoices(row) {
@@ -2253,137 +1821,6 @@
       presetStatus.textContent = tt('runConfigPresetSavedDraft', '已存为预设；当前会话还需点击底部“保存”才会生效。') + (built.note ? ` ${built.note}` : '');
     }
 
-    // ── 添加线路：按 CLI 分组 ────────────────────────────────────────────────
-    function togglePicker() {
-      pickerOpen = !pickerOpen;
-      return refreshPicker();
-    }
-
-    async function refreshPicker() {
-      const host = await renderPicker();
-      if (!host) return;
-      const group = pickerData.find(item => item.cli === 'opencode');
-      if (!group || group.items.length) return;
-      // 只由打开动作加载一次；空结果也是终态，渲染不能反过来触发加载。
-      await aiApi.refreshOpenCodeModels();
-      if (closed || !dialog.open || !pickerOpen || pickerListHost !== host) return;
-      const items = nativePickerItems();
-      if (items.length) { group.items = items; renderPickerList(group); }
-    }
-
-    async function renderPicker() {
-      const keepTop = dialog.scrollTop;
-      const keepFilter = pickerListHost ? pickerListHost.scrollTop : 0;
-      pickerHost.replaceChildren();
-      show(pickerHost, pickerOpen);
-      addButton.classList.toggle('on', pickerOpen);
-      if (!pickerOpen || closed) { pickerListHost = null; return null; }
-      const search = el(doc, 'input', 'rc-search');
-      search.type = 'search';
-      search.placeholder = tt('runConfigSearchLine', '搜索线路或模型…');
-      search.value = pickerFilter;
-      search.oninput = () => { pickerFilter = search.value; renderPickerList(); };
-      const host = pickerListHost = el(doc, 'div', 'rc-picker-list');
-      pickerHost.append(search, host);
-      // 焦点只在用户打开时设置；异步目录回来不能抢走正在输入/选择的焦点。
-      try { search.focus({ preventScroll: true }); } catch (_) { search.focus(); }
-      dialog.scrollTop = keepTop;
-      if (!pickerData) {
-        host.append(el(doc, 'p', 'rc-faint', tt('runConfigLoading', '正在读取线路…')));
-        const data = await loadPickerData();
-        if (closed || !dialog.open || !pickerOpen || pickerListHost !== host) return null;
-        pickerData = data;
-      }
-      // 用户可能在等待目录时继续滚动；回填保存此刻的位置，不还原打开时的旧值。
-      const currentTop = dialog.scrollTop;
-      renderPickerList();
-      host.scrollTop = keepFilter;
-      dialog.scrollTop = currentTop;
-      return host;
-    }
-
-    function nativePickerItems() {
-      return aiApi.openCodeNativeProviders().map(item => ({
-        providerId: item.value, cli: 'opencode', model: '', label: item.label.replace(/^OpenCode 原生 · /, ''),
-      }));
-    }
-
-    function loadPickerData() {
-      const wanted = availableClis().filter(item => item.ok).map(item => item.cli);
-      return Promise.all(wanted.map(cli => {
-        if (cli === 'opencode') return { cli, native: true, error: false, items: nativePickerItems() };
-        const native = VENDOR_NATIVE_SET.has(cli);
-        const natives = native
-          ? vendorNativeProvidersFor(cli).map(item => ({ providerId: item.value, cli, model: '', label: item.label })) : [];
-        if (VENDOR_ONLY_CLIS.has(cli)) return { cli, native, error: false, items: natives };
-        // dsh/grok 同时提供托管和原生线路；任一目录失败只影响其自身分组。
-        return loadCatalog(cli).then(catalog => ({
-          cli, native, error: false,
-          items: [...catalogApi.providersForCli(catalog, cli).map(provider => ({
-            providerId: String(provider.id), cli, model: provider.model || '', label: provider.name || provider.id, provider,
-          })), ...natives],
-        }), () => ({ cli, native, error: true, items: natives }));
-      }));
-    }
-
-    function renderPickerList(changedGroup) {
-      const host = pickerListHost;
-      if (!host) return;
-      const keepScroll = host.scrollTop;
-      if (!changedGroup) host.replaceChildren();
-      const pooled = new Set(rows.map(row => `${row.cli}\n${row.providerId}`));
-      const needle = pickerFilter.trim().toLowerCase();
-      const smart = isSmartMode();
-      for (const group of changedGroup ? [changedGroup] : pickerData || []) {
-        const section = changedGroup ? [...host.children].find(node => node.dataset.cli === group.cli)
-          : el(doc, 'div', 'rc-picker-section');
-        if (!section) continue;
-        section.dataset.cli = group.cli;
-        section.replaceChildren();
-        if (!changedGroup) host.append(section);
-        // 智能切换仅展示主 CLI 配原始 provider / 厂商原生线路，不引入 zcode/kimi 等复用别家协议的冗余条目。
-        if (smart && BORROWED_ONLY_CLIS.has(group.cli)) continue;
-        const visibleItems = smart
-          ? group.items.filter(item => isNativeLine(item.providerId) || isOriginalProviderForCli(item.provider, group.cli))
-          : group.items;
-        const items = visibleItems.filter(item => !needle || `${item.label} ${item.model}`.toLowerCase().includes(needle));
-        if (group.error) {
-          const head = el(doc, 'div', 'rc-picker-group');
-          head.append(mark(doc, group.cli, 's'), el(doc, 'span', null, cliChoiceLabel(group.cli)));
-          section.append(head);
-          const failure = el(doc, 'div', 'rc-picker-error');
-          failure.append(el(doc, 'span', null, tt('runConfigLoadFailed', '线路列表加载失败')));
-          const retry = el(doc, 'button', 'rc-retry', tt('runConfigRetry', '重试'));
-          retry.type = 'button';
-          retry.onclick = () => { catalogErrors.delete(group.cli); pickerData = null; refreshPicker(); };
-          failure.append(retry);
-          section.append(failure);
-          continue;
-        }
-        if (!items.length) continue;
-        const head = el(doc, 'div', 'rc-picker-group');
-        head.append(mark(doc, group.cli, 's'), el(doc, 'span', null, cliChoiceLabel(group.cli)));
-        if (group.native) head.append(el(doc, 'em', null, tt('runConfigNativeNote', '上面的线路也都能跑')));
-        section.append(head);
-        for (const item of items) {
-          const rowNode = el(doc, 'button', 'rc-picker-item');
-          rowNode.type = 'button';
-          const already = pooled.has(`${item.cli}\n${item.providerId}`);
-          if (already) rowNode.classList.add('is-pooled');
-          rowNode.append(
-            el(doc, 'span', 'rc-picker-name', item.label),
-            el(doc, 'span', 'rc-picker-model', item.model || ''),
-          );
-          const itemLimit = limitBadge(item.provider);
-          if (itemLimit) rowNode.append(itemLimit);
-          if (already) rowNode.append(el(doc, 'span', 'rc-picker-right', `✓ ${tt('runConfigInPool', '已在池里')}`));
-          rowNode.onclick = () => addRow(item);
-          section.append(rowNode);
-        }
-      }
-      host.scrollTop = keepScroll;
-    }
-
     function addRow(item) {
       const smart = isSmartMode();
       rows = [...rows, {
@@ -2391,7 +1828,7 @@
         autoModel: smart, effort: smart ? 'auto' : '', tier: 'medium', name: item.label, enabled: true,
       }];
       renderPool();
-      renderPickerList();
+      linePicker.renderList();
       renderFooter();
     }
 
@@ -2492,17 +1929,7 @@
       }
       if (preset.maxAttempts) maxAttempts = Number(preset.maxAttempts);
       if (preset.sticky != null) sticky = preset.sticky !== false;
-      const presetSubagent = preset.subagent && preset.subagent.model ? preset.subagent : null;
-      if (presetSubagent) {
-        subagentSeed = presetSubagent;
-        subagentTouched = true;
-        subagentSeedAuto = false;
-      } else if (!subagentSeed) {
-        const family = subagentFamily(subCli());
-        subagentSeed = (family && subDefaults[family]) || null;
-        subagentSeedAuto = !!subagentSeed;
-      }
-      subagentSeedFamily = subagentFamily(subCli());
+      subagentSection.applyPresetSubagent(preset.subagent && preset.subagent.model ? preset.subagent : null);
       activePresetId = id;
       renderAuto();
       renderSub(true);
@@ -2543,7 +1970,7 @@
         footCopy.textContent = excludedCount > 0 ? `${base} · 已排除 ${excludedCount} 条` : base;
       }
       // 主线路换了（模式切换不重铺子任务块时也走这里）：同步预览按新组合重问。
-      queueSyncPreview();
+      subagentSection.queueSyncPreview();
     }
 
     function setBusy(value) {
@@ -2552,22 +1979,14 @@
       for (const button of cliGrid.querySelectorAll('button')) button.disabled = value;
     }
 
-    function collectSubagent() {
-      const cli = subCli();
-      if (terminalDraft || !cli || !aiApi.supportsSubagentCli(cli)) return null;
-      const model = subModelSelect.value === '__custom__' ? subModelCustom.value.trim() : subModelSelect.value;
-      return aiApi.resolveSubagent({
-        cli,
-        providerId: subProviderSelect.value,
-        primaryProviderId: primaryProviderId(),
-        model,
-      });
-    }
+    function collectSubagent() { return subagentSection.collect(); }
+    function subagentFollowsGlobal(route) { return subagentSection.followsGlobal(route); }
+    function finishSubagentSync() { return subagentSection.finishSync({ dialog, error, submit }); }
 
     // ── 保存 ────────────────────────────────────────────────────────────────
     async function save() {
       // 上一次提交已经把任务/草稿保存好了，只剩同步失败：这一次只重试同步。
-      if (savedPending) { await finishSubagentSync(); return; }
+      if (subagentSection.hasSavedPending()) { await finishSubagentSync(); return; }
       if (mode === MODE_FIXED) {
         if (loginBlocked(currentCli, providerValue)) {
           throw new Error(tt('airProviderLoginUnavailable', '本机登录已禁用，请选择其他账号或线路。'));
@@ -2654,7 +2073,7 @@
     }
 
     function selectCli(cli) {
-      cliSwitched = true;
+      subagentSection.markCliSwitched();
       modelCatalogSync.stop();
       currentCli = cli;
       providerValue = '';
@@ -2670,7 +2089,7 @@
         setBusy(false);
         renderFixed();
         // 草稿或已有会话在对话框里换了 CLI（可能换了家族）：没动过子 agent 就按新家族的默认预填。
-        if (seedDraftSubagent()) renderSub(true);
+        if (subagentSection.seedDraft()) renderSub(true);
         renderFooter();
       }, () => {
         if (current !== epoch) return;
@@ -2731,7 +2150,6 @@
       renderAuto();
       renderFooter();
     };
-    addButton.onclick = () => togglePicker();
     stickyBox.onchange = () => { sticky = stickyBox.checked; };
     presetSelect.onchange = () => {
       const id = presetSelect.value;
@@ -2811,44 +2229,6 @@
       modelRefresh.disabled = false;
       modelRefresh.textContent = tt('runConfigModelRefresh', '刷新模型');
     };
-    subProviderSelect.onchange = () => {
-      markSubagentTouched();
-      dismissSubGuide();
-      refreshSubLine();
-    };
-    subModelSelect.onchange = () => {
-      markSubagentTouched();
-      dismissSubGuide();
-      show(subModelCustom, subModelSelect.value === '__custom__');
-      if (subModelSelect.value === '__custom__') subModelCustom.focus();
-      paintSubMeta();
-    };
-    subModelCustom.oninput = () => { markSubagentTouched(); paintSubMeta(); };
-    // 首次强提示的两颗按钮：一个直接把人送到线路下拉，一个只是收掉提示。
-    subGuideApply.onclick = () => {
-      dismissSubGuide();
-      subProviderSelect.focus();
-    };
-    subGuideDismiss.onclick = () => dismissSubGuide();
-    // 「同步」每次打开都是不勾的；勾上先跑 dry run 说清楚会改几个任务。
-    subSyncBox.onchange = () => {
-      subNotice = null;
-      if (subSyncBox.checked) {
-        subPreviewKey = '';
-        subPreview = { state: 'loading' };
-        paintSyncStatus();
-        queueSyncPreview();
-      } else {
-        resetSyncPreview();
-        paintSyncStatus();
-      }
-    };
-    for (const family of ['claude', 'codex']) {
-      const refs = subGlobalRows[family];
-      refs.clear.onclick = () => { clearGlobal(false, family); };
-      refs.confirm.onclick = () => { clearGlobal(true, family); };
-      refs.cancel.onclick = () => { subClearPlan = null; paintGlobal(); };
-    }
     form.onsubmit = async event => {
       event.preventDefault();
       if (loading) return;
@@ -2892,7 +2272,7 @@
       renderFixed();
       syncPresets();
       // 草稿没带子 agent：这一族有默认就预填一次（用户动过下拉则不碰）。
-      if (seedDraftSubagent()) renderSub(true);
+      if (subagentSection.seedDraft()) renderSub(true);
       renderAuto();
       // 预设列表的「N 条线路已删除」标记要对应车道的线路目录：补一轮再重画。
       warmPresetCatalogs();

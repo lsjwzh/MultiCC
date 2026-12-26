@@ -297,7 +297,7 @@ pub fn now_ms() -> u128 {
 
 fn random_below(limit: u32) -> u32 {
     let mut buf = [0u8; 4];
-    if getrandom::getrandom(&mut buf).is_err() {
+    if getrandom::fill(&mut buf).is_err() {
         return 0;
     }
     u32::from_le_bytes(buf) % limit.max(1)
@@ -310,7 +310,7 @@ fn mkdtemp(dir: &Path, prefix: &str) -> AppResult<PathBuf> {
         let suffix: String = {
             const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
             let mut buf = [0u8; 6];
-            let _ = getrandom::getrandom(&mut buf);
+            let _ = getrandom::fill(&mut buf);
             buf.iter()
                 .map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char)
                 .collect()

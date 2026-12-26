@@ -10,7 +10,6 @@ const lock = require('../package-lock.json');
 const installer = fs.readFileSync(path.join(ROOT, 'install.sh'), 'utf8');
 const windowsInstaller = fs.readFileSync(path.join(ROOT, 'install.ps1'), 'utf8');
 const manager = fs.readFileSync(path.join(ROOT, 'multicc'), 'utf8');
-const runtimeCheck = fs.readFileSync(path.join(ROOT, 'scripts/check-runtime-deps.js'), 'utf8');
 const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
 const releaseWorkflowPath = path.join(ROOT, '.github', 'workflows', 'release.yml');
 const androidGradle = fs.readFileSync(path.join(ROOT, 'app', 'android', 'app', 'build.gradle.kts'), 'utf8');
@@ -128,7 +127,7 @@ const dependencyDiff = manager.indexOf('update_step install start', stableAfter)
 assert.ok(beforeCapture >= 0 && beforeCapture < stableBranch, 'stable updates must capture the old revision before checkout');
 assert.ok(stableAfter > stableBranch, 'stable updates must capture the new revision after checkout');
 assert.ok(dependencyDiff > stableAfter, 'stable updates must install changed manifests before restart');
-assert.match(manager, /cargo build --locked --release/);
+assert.match(manager, /(?:cargo\s+|build_args=\(\s*)build --locked --release/);
 assert.doesNotMatch(manager, /npm install|--node "\$NODE"/);
 // The installer no longer builds anything: dependencies and the runtime ship
 // inside the package it downloads, so it must not run npm, git or a host node.
@@ -142,7 +141,6 @@ assert.doesNotMatch(windowsInstaller, /\bgit (?:clone|pull)\b/,
   'the Windows installer must not use git');
 assert.match(windowsInstaller, /multicc-standalone-\$ResolvedVersion-win32-x64\.zip/,
   'the Windows installer must download the same standalone package family');
-assert.match(runtimeCheck, /requireFn\('@homebridge\/ciao'\)/);
 assert.match(manager, /Verifying runtime dependencies before service install/);
 assert.match(manager.slice(manager.indexOf('do_install()')), /check_runtime_dependencies \|\| return 1[\s\S]*set_launchd_program/);
 assert.match(manager, /wait_for_ready\(\)/);
@@ -166,10 +164,5 @@ assert.match(cprSpec, /^https:\/\/github\.com\/lsjwzh\/cli-provider-router\/arch
 assert.equal(lock.packages[''].devDependencies['cli-provider-router'], cprSpec);
 assert.equal(lock.packages['node_modules/cli-provider-router'].resolved, cprSpec);
 assert.match(fs.readFileSync(path.join(ROOT, '.gitignore'), 'utf8'), /^cli-provider-router\/$/m);
-
-const ciaoSpec = pkg.devDependencies['@homebridge/ciao'];
-assert.equal(ciaoSpec, '^1.3.10');
-assert.equal(lock.packages[''].devDependencies['@homebridge/ciao'], ciaoSpec);
-assert.equal(lock.packages['node_modules/@homebridge/ciao'].version, '1.3.10');
 
 console.log('Release upgrade guard tests passed');

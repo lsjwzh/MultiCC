@@ -14,6 +14,7 @@ test('line counting and source selection are deterministic', () => {
   assert.equal(countLines(''), 0);
   assert.equal(countLines('one'), 1);
   assert.equal(countLines('one\ntwo\n'), 3);
+  assert.equal(isSourceFile('native/core/src/lib.rs'), true);
   assert.equal(isSourceFile('server.js'), true);
   assert.equal(isSourceFile('app/lib/main.dart'), true);
   assert.equal(isSourceFile('public/logo.png'), false);
@@ -23,9 +24,17 @@ test('new first-party files fail above 3000 and never inherit an exception', () 
   const result = evaluateLineBudgets([
     { file: 'src/small.js', lines: 3000 },
     { file: 'src/new-god-file.js', lines: 3001 },
+    { file: 'native/core/src/god_module.rs', lines: 3001 },
   ], { migrationDebt: {}, exemptions: {} });
   assert.deepEqual(result.violations, [{
     file: 'src/new-god-file.js',
+    lines: 3001,
+    bytes: 0,
+    limit: 3000,
+    byteLimit: 240000,
+    kind: 'unapproved_over_3000',
+  }, {
+    file: 'native/core/src/god_module.rs',
     lines: 3001,
     bytes: 0,
     limit: 3000,
@@ -90,7 +99,6 @@ test('the current tracked tree satisfies the ratcheted budget', () => {
   // chat_provider.dart retired its debt when the staged-send cluster moved to
   // chat_provider_staged_send.dart (2883 < 3000) — no migration debt remains.
   assert.deepEqual(result.debts.map(entry => entry.file), [
-    'public/run-config.js',
     'tests/test-chat-event-controller.js',
   ]);
 });

@@ -135,7 +135,7 @@ fn open_read_only(file: &Path) -> Result<Connection> {
         .map_err(err)?;
     db.busy_timeout(Duration::from_millis(4000)).map_err(err)?;
     let _ = db.execute_batch("PRAGMA query_only = ON;");
-    db.set_prepared_statement_cache_capacity(64);
+    db.set_prepared_statement_cache_capacity(128);
     Ok(db)
 }
 
@@ -869,7 +869,8 @@ impl Store {
         connection
             .busy_timeout(Duration::from_millis(4000))
             .map_err(err)?;
-        connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA wal_autocheckpoint=1000; PRAGMA journal_size_limit=0;").map_err(err)?;
+        connection.set_prepared_statement_cache_capacity(128);
+        connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA wal_autocheckpoint=1000; PRAGMA journal_size_limit=0;").map_err(err)?;
         validate(&connection)?;
         let upgraded = receipts::upgrade(&connection)?;
         session_work_state::initialize(&connection)?;

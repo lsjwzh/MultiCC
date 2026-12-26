@@ -453,7 +453,9 @@ pub(super) async fn handle(
                 };
                 if body["type"].as_str() == Some("diagnose")
                     || body["type"].as_str() == Some("agent")
-                    || obj.get("agent").is_some_and(|v| v == &json!(true) || v.is_object())
+                    || obj
+                        .get("agent")
+                        .is_some_and(|v| v == &json!(true) || v.is_object())
                 {
                     obj.insert("profile".into(), json!(safe_profile));
                     if let Some(agent_obj) = obj.get_mut("agent").and_then(Value::as_object_mut) {

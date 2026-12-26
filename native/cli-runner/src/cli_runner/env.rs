@@ -259,11 +259,9 @@ pub fn prepare_vendor_provider_for_candidate(
             .filter(|s| !s.is_empty())
             .unwrap_or(provider_id)
             .to_owned();
-        let revision =
-            provider_attempt_identity::provider_revision(&JsString::from_rust_str(&format!(
-                "builtin:aux:{provider_id}:{}:{}",
-                target.url, target.model
-            )));
+        let revision = provider_attempt_identity::provider_revision(&JsString::from_rust_str(
+            &format!("builtin:aux:{provider_id}:{}:{}", target.url, target.model),
+        ));
         return Ok(Some(VendorProviderPlan {
             id: provider_id.to_owned(),
             name,
