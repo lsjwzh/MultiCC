@@ -9,6 +9,7 @@ All notable changes to MultiCC are documented in this file.
 - **Forward requests through the `gemini-web2api` plugin (0.2.0)**: the plugin now includes a built-in HTTP forwarder, so clients can reach the supervised Web2API service through the plugin port or the MultiCC service route. It also adds peer and supervisor improvements and a refreshed status UI.
 - Speed up local Rust builds: 4-way cargo jobs with a nice-wrapped fast test loop, a pinned toolchain, and a low-impact cargo wrapper so builds yield to foreground load.
 - Upgrade Android and iOS to **2.50.23 (build 227)** with the Built-in AI Executor CLI option and refreshed CLI display names.
+- Fix provider switching, session listing, and gateway stability: keep Codex model ownership scoped to the selected provider on switches, include OpenCode native entries in the smart pool and switch to Auto mode when applying automatic presets, tolerate reclaimed source sessions when listing `/api/sessions`, export `quickCli` in the Air console, and raise the macOS `launchd` `NumberOfFiles` limit to `10240` to prevent EMFILE cascades under retry bursts.
 - Fix the runtime-write inventory anchor for the portable Git directory after its logic moved into `multicc_core::git_binary`, and raise the generated i18n catalog line budget.
 
 ## v2.27.22 - Per-line stream idle timeout for Codex lanes and Gemini optional plugins (2026-12-23)
