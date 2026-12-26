@@ -5,7 +5,6 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -28,12 +27,15 @@ fn store_identity(file: &Path) -> Option<StoreIdentity> {
     }
 }
 
-fn initialized_stores() -> &'static Mutex<HashSet<StoreIdentity>> {
-    static INIT: OnceLock<Mutex<HashSet<StoreIdentity>>> = OnceLock::new();
-    INIT.get_or_init(|| Mutex::new(HashSet::new()))
+#[cfg(unix)]
+fn initialized_stores() -> &'static std::sync::Mutex<HashSet<StoreIdentity>> {
+    static INIT: std::sync::OnceLock<std::sync::Mutex<HashSet<StoreIdentity>>> =
+        std::sync::OnceLock::new();
+    INIT.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
 }
 
 struct PooledReader {
+    #[cfg_attr(not(unix), allow(dead_code))]
     identity: StoreIdentity,
     store: TaskStore,
 }
@@ -202,22 +204,15 @@ impl TaskStore {
                 std::fs::create_dir_all(p).map_err(err)?;
             }
         }
-        let already_init = if !is_memory {
-            #[cfg(unix)]
-            {
-                store_identity(Path::new(file)).is_some_and(|id| {
-                    initialized_stores()
-                        .lock()
-                        .is_ok_and(|set| set.contains(&id))
-                })
-            }
-            #[cfg(not(unix))]
-            {
-                false
-            }
-        } else {
-            false
-        };
+        #[cfg(unix)]
+        let already_init = !is_memory
+            && store_identity(Path::new(file)).is_some_and(|id| {
+                initialized_stores()
+                    .lock()
+                    .is_ok_and(|set| set.contains(&id))
+            });
+        #[cfg(not(unix))]
+        let already_init = false;
         let db = Connection::open(file).map_err(err)?;
         db.busy_timeout(Duration::from_millis(5000)).map_err(err)?;
         db.set_prepared_statement_cache_capacity(64);
