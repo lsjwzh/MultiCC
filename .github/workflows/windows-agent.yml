@@ -7,6 +7,15 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+
+env:
+  CARGO_BUILD_JOBS: "4"
+  RUST_TEST_THREADS: "4"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
+  CARGO_PROFILE_RELEASE_LTO: "thin"
+  CARGO_PROFILE_RELEASE_INCREMENTAL: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+
 jobs:
   verify:
     runs-on: windows-latest

@@ -13,6 +13,10 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CARGO_BUILD_JOBS: "4"
+  RUST_TEST_THREADS: "4"
+
 jobs:
   deterministic:
     name: Node ${{ matrix.node }} deterministic + storage runtime smoke
@@ -42,6 +46,7 @@ jobs:
         env:
           MULTICC_RUST_PREBUILT_DIR: ${{ runner.temp }}/multicc-rust-prebuilt
           CARGO_TARGET_DIR: ${{ github.workspace }}/native/target
+          CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/native/target
           # 远控进程和模块一起编译：测试会从这棵树打包，缺件就该在这一步报出来。
           MULTICC_REQUIRE_RUST_BUNDLE: '1'
       - name: Configure Rust module
@@ -79,6 +84,7 @@ jobs:
         env:
           MULTICC_RUST_PREBUILT_DIR: ${{ runner.temp }}/multicc-rust-prebuilt
           CARGO_TARGET_DIR: ${{ github.workspace }}/native/target
+          CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/native/target
           # 远控进程和模块一起编译：测试会从这棵树打包，缺件就该在这一步报出来。
           MULTICC_REQUIRE_RUST_BUNDLE: '1'
       - name: Configure Rust module

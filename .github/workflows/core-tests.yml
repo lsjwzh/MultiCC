@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_BUILD_JOBS: "4"
+  RUST_TEST_THREADS: "4"
+
 jobs:
   core:
     name: Exact manifest core tier
@@ -24,6 +28,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/native/target
+          CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/native/target
         run: cargo run --locked --quiet --manifest-path native/Cargo.toml -p multicc-core --bin release-notes -- "$GITHUB_REF_NAME" CHANGELOG.md "$RUNNER_TEMP/release-notes.md"
       - uses: actions/setup-node@v4
         with:

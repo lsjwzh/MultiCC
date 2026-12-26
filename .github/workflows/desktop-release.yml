@@ -18,6 +18,14 @@ on:
 permissions:
   contents: write
 
+env:
+  CARGO_BUILD_JOBS: "4"
+  RUST_TEST_THREADS: "4"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
+  CARGO_PROFILE_RELEASE_LTO: "thin"
+  CARGO_PROFILE_RELEASE_INCREMENTAL: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+
 concurrency:
   group: desktop-release-${{ github.ref }}
   cancel-in-progress: false
@@ -81,6 +89,7 @@ jobs:
         run: |
           echo "MULTICC_RUST_PREBUILT_DIR=$RUNNER_TEMP/multicc-rust-prebuilt" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_DIR=$RUNNER_TEMP/multicc-rust-target" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_BUILD_DIR=$RUNNER_TEMP/multicc-rust-target" >> "$GITHUB_ENV"
 
       - uses: actions/setup-node@v4
         with:
@@ -462,6 +471,7 @@ jobs:
         run: |
           echo "MULTICC_RUST_PREBUILT_DIR=$RUNNER_TEMP/multicc-rust-prebuilt" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_DIR=$RUNNER_TEMP/multicc-rust-target" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_BUILD_DIR=$RUNNER_TEMP/multicc-rust-target" >> "$GITHUB_ENV"
 
       - uses: actions/setup-node@v4
         with:
