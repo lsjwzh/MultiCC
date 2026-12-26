@@ -116,7 +116,15 @@ impl TaskStore {
                     text(&shell["sourceSessionId"])
                 };
                 if records.get(target).and_then(|r| r.get("dirId")) != shell.get("dirId") {
-                    return Err("source_session_missing".into());
+                    // A shell whose source session record is gone (e.g. the
+                    // record was reclaimed while the shell survived) must not
+                    // fail the whole session list; the caller already falls
+                    // back to mapping the session to itself.
+                    eprintln!(
+                        "[multicc-gateway] session list skips shell {} for {id}: source session missing",
+                        text(&shell["id"])
+                    );
+                    continue;
                 }
                 targets.insert(id.clone(), target.to_owned());
             }

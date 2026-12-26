@@ -513,7 +513,10 @@ pub async fn handle(
     if matches!(route, Route::SessionsGet) {
         return match crate::ws_chat_native::session_list::list(app).await {
             Ok(rows) => ok(ctx, rows),
-            Err(_) => express::error(ctx, 500, "session list unavailable"),
+            Err(error) => {
+                eprintln!("[multicc-gateway] session list failed: {error}");
+                express::error(ctx, 500, "session list unavailable")
+            }
         };
     }
     let write = matches!(ctx.method.as_str(), "POST" | "DELETE" | "PUT" | "PATCH");
