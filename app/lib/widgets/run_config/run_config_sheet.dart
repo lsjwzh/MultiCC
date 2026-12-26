@@ -1180,6 +1180,8 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
         ? _lineName(_provider)
         : (_provider.isEmpty && _cli == SessionCli.opencode
               ? 'OpenCode 原生配置（全部模型）'
+              : _provider.isEmpty && _cli == SessionCli.builtin
+              ? '默认（跟随 AI 助手配置）'
               : providerDisplayLabel(
                   _provider,
                   providers: _providers,
@@ -1731,6 +1733,8 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
                 child: Text(
                   _cli == SessionCli.opencode
                       ? 'OpenCode 原生配置（全部模型）'
+                      : _cli == SessionCli.builtin
+                      ? '默认（跟随 AI 助手配置）'
                       : '官方 Provider',
                 ),
               ),

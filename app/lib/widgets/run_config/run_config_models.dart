@@ -117,6 +117,9 @@ String runModelOptionLabel(
     }
   }
   if (model.isEmpty && cli == SessionCli.pi) return '默认（跟随 Pi 配置）';
+  if (model.isEmpty && cli == SessionCli.builtin && providerId.isEmpty) {
+    return '默认（跟随 AI 助手配置）';
+  }
   if (model.isEmpty) return '线路默认';
   if (cli.isCodexFamily) return CodexModelsService.labelFor(model);
   Map? aliasMap;
