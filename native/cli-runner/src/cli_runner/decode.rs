@@ -20,6 +20,7 @@ pub enum Protocol {
     Dsh,
     CommandCode,
     Pi,
+    Builtin,
 }
 
 impl Protocol {
@@ -34,6 +35,7 @@ impl Protocol {
             "dsh" => Some(Self::Dsh),
             "commandcode" => Some(Self::CommandCode),
             "pi" => Some(Self::Pi),
+            "builtin" => Some(Self::Builtin),
             _ => None,
         }
     }
@@ -87,7 +89,7 @@ impl Decoder {
             Protocol::Zcode => self.decode_zcode(frame),
             Protocol::Qoder | Protocol::Codebuddy => self.decode_result_stream(frame),
             Protocol::Kimi => self.decode_kimi(frame),
-            Protocol::Dsh => self.decode_dsh(frame),
+            Protocol::Dsh | Protocol::Builtin => self.decode_dsh(frame),
             Protocol::CommandCode => self.decode_command_code(frame),
             Protocol::Pi => self.decode_pi(frame),
         }

@@ -75,7 +75,15 @@ impl Runtime {
         }
         loop {
             tokio::select! {
-                event=events.recv()=>{let Ok(frame)=event else{break};if !matches!(tokio::time::timeout(timeout,socket.send(Message::text(frame.to_string()))).await,Ok(Ok(()))){break;}}
+                event=events.recv()=>match event {
+                    Ok(frame)=>{
+                        if !matches!(tokio::time::timeout(timeout,socket.send(Message::text(frame.to_string()))).await,Ok(Ok(()))){
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed)=>break,
+                },
                 frame=socket.next()=>match frame {Some(Ok(Message::Ping(_)))=>{if !matches!(tokio::time::timeout(timeout,socket.flush()).await,Ok(Ok(()))){break;}},Some(Ok(Message::Close(_)))|None|Some(Err(_))=>break,_=>()}
             }
         }
@@ -209,11 +217,11 @@ impl Runtime {
                     children.spawn(async move {
                         let is_agent = multicc_aux_agent::is_agent_job(&job);
                         let (agent_cancel_tx, agent_cancel_rx) = watch::channel(false);
-                        let events_tx = if is_agent {
+                        let (events_tx, forwarder) = if is_agent {
                             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                             let ws_events = runtime.events.clone();
                             let task_for_ev = task.clone();
-                            tokio::spawn(async move {
+                            let handle = tokio::spawn(async move {
                                 while let Some(ev) = rx.recv().await {
                                     if ws_events.receiver_count() > 0 {
                                         let _ = ws_events.send(json!({
@@ -224,12 +232,12 @@ impl Runtime {
                                     }
                                 }
                             });
-                            Some(tx)
+                            (Some(tx), Some(handle))
                         } else {
-                            None
+                            (None, None)
                         };
                         let request = async move {
-                            if is_agent {
+                            let res = if is_agent {
                                 multicc_aux_agent::run_aux_job(
                                     root,
                                     home,
@@ -240,7 +248,11 @@ impl Runtime {
                                 .await
                             } else {
                                 aux_transport::execute(root, home, job).await
+                            };
+                            if let Some(handle) = forwarder {
+                                let _ = handle.await;
                             }
+                            res
                         };
                         tokio::pin!(request);
                         loop {
@@ -419,8 +431,39 @@ pub(super) async fn handle(
             Ok((400, json!({"error":"prompt required"})))
         }
         Route::AuxEnqueue => {
-            // The public API accepts these four fields. Internal producers can also set a system prompt.
-            let job = json!({"id":body["id"], "type":body["type"], "prompt":body["prompt"], "meta":body["meta"]});
+            // Public HTTP enqueue strips `systemPrompt`/`tracePath` and confines agent runs
+            // to safe non-mutating profiles (`diagnose` / `readonly` / `none`).
+            let mut sanitized_meta = body.get("meta").cloned().unwrap_or(Value::Null);
+            if let Some(obj) = sanitized_meta.as_object_mut() {
+                obj.remove("systemPrompt");
+                obj.remove("tracePath");
+                let requested = obj
+                    .get("profile")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        obj.get("agent")
+                            .and_then(|a| a.get("profile"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or("");
+                let safe_profile = match requested.trim().to_ascii_lowercase().as_str() {
+                    "none" | "text" | "off" => "none",
+                    "readonly" | "read_only" | "read-only" | "ro" => "readonly",
+                    _ => "diagnose",
+                };
+                if body["type"].as_str() == Some("diagnose")
+                    || body["type"].as_str() == Some("agent")
+                    || obj.get("agent").is_some_and(|v| v == &json!(true) || v.is_object())
+                {
+                    obj.insert("profile".into(), json!(safe_profile));
+                    if let Some(agent_obj) = obj.get_mut("agent").and_then(Value::as_object_mut) {
+                        agent_obj.remove("systemPrompt");
+                        agent_obj.remove("tracePath");
+                        agent_obj.insert("profile".into(), json!(safe_profile));
+                    }
+                }
+            }
+            let job = json!({"id":body["id"], "type":body["type"], "prompt":body["prompt"], "meta":sanitized_meta});
             match rt.submit(&job, true).await {
                 Err(e) if e == multicc_core::aux_jobs::PAYLOAD_CONFLICT => Ok((
                     409,

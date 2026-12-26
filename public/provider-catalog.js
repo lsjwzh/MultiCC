@@ -238,6 +238,16 @@
       update: { package: '@xai-official/grok', command: 'npm install -g @xai-official/grok' },
       lanes: { chat: [{ id: 'grok', engine: 'grok acp' }], terminal: [{ id: 'grok' }] },
     },
+    builtin: {
+      name: '内置 AI 执行器',
+      colour: '#f59e0b',
+      mark: 'M',
+      update: { manual: '内置 AI 执行器随 MultiCC 一起发布，免额外安装；升级 MultiCC 即可更新' },
+      lanes: {
+        chat: [{ id: 'builtin', engine: 'MultiCC 内置 Code Agent', bundled: true }],
+        terminal: [{ id: 'builtin', engine: 'multicc agent', bundled: true }],
+      },
+    },
   };
   const CLI_KINDS = ['chat', 'terminal'];
   const CLI_DEFAULT_COLOUR = '#8b949e';
@@ -668,7 +678,7 @@
       protocol: apiFormat,
       wireApi: ['messages', 'responses', 'chat_completions', 'chat-completions'].includes(value.wireApi) ? value.wireApi : '',
       compatibleClis: Object.freeze((Array.isArray(value.compatibleClis) ? value.compatibleClis : defaultClis)
-        .filter(cli => ['claude', 'claude-exp', 'codex', 'codex-exp', 'opencode', 'zcode', 'kimi', 'dsh', 'grok'].includes(cli)
+        .filter(cli => ['claude', 'claude-exp', 'codex', 'codex-exp', 'opencode', 'zcode', 'kimi', 'dsh', 'grok', 'builtin'].includes(cli)
           && (cli !== 'zcode' || credentialCompatible)
           && (cli !== 'dsh' || (credentialCompatible && apiFormat === 'anthropic'))
           && (cli !== 'grok' || credentialCompatible)

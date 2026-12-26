@@ -14,6 +14,8 @@ fn usage() {
   multicc-gateway router-mcp
   multicc-gateway artifact <page|file|list|rm> [args...]
   multicc-gateway mbrowser <command> [args...]
+  multicc-gateway agent [options] [-p <prompt>]
+  multicc-gateway doctor [options] [-p <prompt>]
   multicc-gateway --version
 
 Pure-Rust MultiCC server. Reads .env from --cwd (or MULTICC_ENV_FILE) and binds
@@ -164,6 +166,22 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("artifact") {
         std::process::exit(artifact_cli::run(&args[1..]));
+    }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("builtin" | "agent" | "aux-agent" | "doctor" | "diagnose")
+    ) {
+        let mut agent_args: Vec<String> = Vec::with_capacity(args.len());
+        if matches!(args.first().map(String::as_str), Some("doctor" | "diagnose")) {
+            agent_args.push("--diagnose".to_string());
+        }
+        agent_args.extend_from_slice(&args[1..]);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        std::process::exit(runtime.block_on(multicc_aux_agent::cli::run_cli(&agent_args)));
     }
     if args.first().map(String::as_str) == Some(multicc_mbrowser::CLI_COMMAND) {
         let runtime = tokio::runtime::Builder::new_current_thread()

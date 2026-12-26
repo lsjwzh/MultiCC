@@ -229,17 +229,26 @@ impl Queue {
     pub fn result(&self, id: &str) -> Result<Option<Value>> {
         self.db
             .query_row(
-                "SELECT ok,cancelled,answer FROM jobs WHERE id=? AND state='done'",
+                "SELECT ok,cancelled,answer,transport FROM jobs WHERE id=? AND state='done'",
                 [id],
                 |r| {
                     let msg: String = r.get(2)?;
-                    Ok(if r.get::<_, bool>(1)? {
+                    let transport_raw: Option<String> = r.get(3)?;
+                    let mut out = if r.get::<_, bool>(1)? {
                         json!({"ok":false,"error":"cancelled","taskId":id})
                     } else if r.get::<_, bool>(0)? {
                         json!({"ok":true,"result":msg,"taskId":id})
                     } else {
                         json!({"ok":false,"error":msg,"taskId":id})
-                    })
+                    };
+                    if let Some(raw) = transport_raw {
+                        if let Ok(t) = serde_json::from_str::<Value>(&raw) {
+                            if t["agent"].is_object() {
+                                out["agent"] = t["agent"].clone();
+                            }
+                        }
+                    }
+                    Ok(out)
                 },
             )
             .optional()
@@ -324,7 +333,7 @@ impl Queue {
             } else {
                 Value::Null
             };
-            runs.push(json!({
+            let mut run_dto = json!({
                 "runId": id, "at": ended, "kind": job["type"], "sessionId": session,
                 "source":job["meta"]["source"], "turnId":job["meta"]["turnId"],
                 "taskId":job["meta"]["taskId"], "priorTaskId":job["meta"]["priorTaskId"],
@@ -336,7 +345,11 @@ impl Queue {
                 "rawText":if ok {clip(&answer)} else {String::new()}, "parsed":parsed,
                 "error":(!ok).then(|| clip(&answer)), "cancelled":cancelled,
                 "superseded":false, "supersededReason":null
-            }));
+            });
+            if transport["agent"].is_object() {
+                run_dto["agent"] = transport["agent"].clone();
+            }
+            runs.push(run_dto);
         }
         Ok(runs)
     }
@@ -398,6 +411,9 @@ impl Queue {
             .into();
             if let Some(e) = meta.get("apiError") {
                 assistant["apiError"] = e.clone();
+            }
+            if meta["agent"].is_object() {
+                assistant["agent"] = meta["agent"].clone();
             }
             push(assistant);
         }

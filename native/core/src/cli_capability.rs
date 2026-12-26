@@ -105,6 +105,7 @@ pub const CAPABILITIES: &[(&str, Capability)] = &[
     ),
     ("grok", cap("acp", "per-turn", "process")),
     ("agy", cap("agy-stream-json", "resident", "process")),
+    ("builtin", cap("builtin-json", "per-turn", "process")),
 ];
 
 /// 可调档位和模型限制随 Provider 目录下发，启动参数也查同一份数据。
@@ -595,6 +596,37 @@ pub const CLIS: &[Family] = &[
                 }],
             ),
             ("terminal", &[Lane { id: "grok", ..LANE }]),
+        ]),
+        ..FAMILY
+    },
+    Family {
+        id: "builtin",
+        name: "内置 AI 执行器",
+        colour: Some("#f59e0b"),
+        mark: Some("M"),
+        update: Some(Update {
+            manual: Some("内置 AI 执行器随 MultiCC 一起发布，免额外安装；升级 MultiCC 即可更新"),
+            ..UPDATE
+        }),
+        lanes: Some(&[
+            (
+                "chat",
+                &[Lane {
+                    id: "builtin",
+                    engine: Some("MultiCC 内置 Code Agent"),
+                    bundled: true,
+                    ..LANE
+                }],
+            ),
+            (
+                "terminal",
+                &[Lane {
+                    id: "builtin",
+                    engine: Some("multicc agent"),
+                    bundled: true,
+                    ..LANE
+                }],
+            ),
         ]),
         ..FAMILY
     },
@@ -1238,7 +1270,7 @@ mod tests {
         // Catalogue order is picker order.
         let keys: Vec<&String> = value["clis"].as_object().unwrap().keys().collect();
         assert_eq!(keys.first().map(|key| key.as_str()), Some("claude"));
-        assert_eq!(keys.last().map(|key| key.as_str()), Some("grok"));
+        assert_eq!(keys.last().map(|key| key.as_str()), Some("builtin"));
     }
 
     #[test]

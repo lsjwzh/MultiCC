@@ -206,7 +206,7 @@ pub struct Launch {
 /// Whether a non-Claude `cli_runner` CLI accepts `--append-system-prompt`
 /// natively rather than prepending `[Role prompt]` to the first-turn user message.
 pub fn uses_append_system_prompt_cli(cli: &str) -> bool {
-    matches!(cli, "qoder" | "codebuddy" | "pi")
+    matches!(cli, "qoder" | "codebuddy" | "pi" | "builtin")
 }
 
 impl Launch {
@@ -517,6 +517,30 @@ impl Launch {
                     prompt.to_owned()
                 };
                 cmd.arg(payload);
+                cmd
+            }
+            Protocol::Builtin => {
+                let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+                let mut cmd = Command::new(exe);
+                cmd.arg("builtin")
+                    .arg("--output-format")
+                    .arg("stream-json")
+                    .arg("--cwd")
+                    .arg(&self.cwd)
+                    .arg("--data-root")
+                    .arg(&self.data_root);
+                if let Some(model) = self.model.as_deref().filter(|s| !s.is_empty()) {
+                    cmd.args(["--model", model]);
+                }
+                if let Some(role) = self.role_prompt.as_deref().filter(|s| !s.is_empty()) {
+                    cmd.args(["--append-system-prompt", role]);
+                }
+                if !self.is_first_turn {
+                    if let Some(sid) = self.native_id.as_deref().filter(|s| !s.is_empty()) {
+                        cmd.args(["--session", sid]);
+                    }
+                }
+                cmd.arg("-p").arg(prompt);
                 cmd
             }
         };

@@ -5,7 +5,7 @@ use std::{fs, io, path::Path};
 
 pub fn lookup(lane: &str) -> Option<&'static str> {
     match lane {
-        "opencode" | "zcode" | "kimi" | "grok" => Some(""),
+        "opencode" | "zcode" | "kimi" | "grok" | "builtin" => Some(""),
         _ => provider_registry::app_type_for_cli(lane),
     }
 }

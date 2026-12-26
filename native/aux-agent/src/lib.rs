@@ -1,6 +1,8 @@
-//! `multicc-aux-agent` — Minimal Rust `pi`-style coding agent built directly on
-//! MultiCC's `aux_transport` (Anthropic Messages, OpenAI Chat Completions, and
-//! OpenAI/Codex Responses) with strict token budgeting and full host directory tools.
+//! `multicc-aux-agent` — Minimal Rust `pi`-style coding & diagnostic agent built
+//! directly on MultiCC's `aux_transport` (Anthropic Messages, OpenAI Chat Completions,
+//! and OpenAI/Codex Responses) with strict token budgeting and full host directory tools.
+pub mod cli;
+pub mod diagnose;
 pub mod loop_core;
 pub mod prompt;
 pub mod session;
@@ -13,6 +15,6 @@ pub use loop_core::{
     LlmBackend,
 };
 pub use types::{
-    AgentConfig, AgentEvent, AgentOutput, AgentProfile, Message, StopReason, ToolCall, ToolResult,
-    ToolSpec, TurnResponse, Usage,
+    AgentConfig, AgentEvent, AgentOutput, AgentProfile, DiagnosticAction, Message, StopReason,
+    ToolCall, ToolResult, ToolSpec, TurnResponse, Usage,
 };

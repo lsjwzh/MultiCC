@@ -225,7 +225,7 @@ fn model(
                     .unwrap_or_else(|| "claude-sonnet-4-5".into())
             ),
             reported_model: record["reportedModel"].as_str().map(String::from),
-            global_provider_cli: matches!(cli, "opencode" | "zcode" | "kimi" | "grok"),
+            global_provider_cli: matches!(cli, "opencode" | "zcode" | "kimi" | "grok" | "builtin"),
             models: models.to_vec(),
             ..Default::default()
         },

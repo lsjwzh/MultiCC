@@ -256,6 +256,7 @@ pub fn sessions(input: &V, source: bool) -> V {
                     "grok",
                     "commandcode",
                     "pi",
+                    "builtin",
                 ];
                 let created = if source {
                     V::string(&or_text(get(s, "createdAt")))

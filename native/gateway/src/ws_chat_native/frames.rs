@@ -492,6 +492,7 @@ fn error_source_for_cli(cli: &V) -> &'static str {
         "agy" => "agy_event",
         "commandcode" => "commandcode_event",
         "pi" => "pi_event",
+        "builtin" => "builtin_event",
         _ => "claude_result",
     }
 }

@@ -33,6 +33,7 @@ const PROVIDER_DTO_CLIS: &[&str] = &[
     "kimi",
     "dsh",
     "grok",
+    "builtin",
 ];
 
 fn slice_text(value: &Value, max: usize) -> String {

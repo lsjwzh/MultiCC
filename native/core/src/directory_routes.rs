@@ -175,7 +175,7 @@ pub fn browse_entries(dirents: &[Value], order: &[usize], prefix: &str) -> Vec<V
 }
 
 /// The 24 per-`(cli, kind)` counters, in the order `listAnnotated` declares.
-pub const COUNT_CLIS: [&str; 12] = [
+pub const COUNT_CLIS: [&str; 13] = [
     "claude",
     "codex",
     "opencode",
@@ -188,6 +188,7 @@ pub const COUNT_CLIS: [&str; 12] = [
     "agy",
     "commandcode",
     "pi",
+    "builtin",
 ];
 
 fn label(value: Option<&Value>, fallback: &str) -> String {

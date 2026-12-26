@@ -18,27 +18,49 @@ pub const DEFAULT_COMPACT_THRESHOLD_CHARS: usize = 600;
 pub enum AgentProfile {
     /// Zero tools: pure text turn with zero tool-schema token overhead.
     None,
-    /// Read-only inspection (`read` only) for diagnostics, review, and analysis.
+    /// Read-only file/dir inspection (`read` only).
     ReadOnly,
+    /// MultiCC & host read-only diagnostics (`read` + `diagnose`).
+    Diagnose,
+    /// MultiCC diagnostics with scoped safe repair (`read` + `diagnose` + `autofix`).
+    DiagnoseFix,
     /// Full minimal `pi` toolset (`read`, `write`, `edit`, `bash`) on host directories.
     Coding,
 }
 
 impl AgentProfile {
-    pub fn parse(raw: &str) -> Self {
+    pub fn try_parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "none" | "text" | "off" => Self::None,
-            "readonly" | "read_only" | "read-only" | "ro" => Self::ReadOnly,
-            _ => Self::Coding,
+            "" | "coding" | "code" | "full" => Ok(Self::Coding),
+            "none" | "text" | "off" => Ok(Self::None),
+            "readonly" | "read_only" | "read-only" | "ro" => Ok(Self::ReadOnly),
+            "diagnose" | "diag" | "doctor" => Ok(Self::Diagnose),
+            "diagnose_fix" | "diagnose-fix" | "doctor_fix" | "doctor-fix" | "autofix" => {
+                Ok(Self::DiagnoseFix)
+            }
+            other => Err(format!(
+                "unknown agent profile `{other}` (expected coding|readonly|diagnose|diagnose-fix|none)"
+            )),
         }
+    }
+
+    /// Fail-closed parser: unknown non-empty strings fall back to `ReadOnly` rather than `Coding`.
+    pub fn parse(raw: &str) -> Self {
+        Self::try_parse(raw).unwrap_or(Self::ReadOnly)
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::ReadOnly => "readonly",
+            Self::Diagnose => "diagnose",
+            Self::DiagnoseFix => "diagnose_fix",
             Self::Coding => "coding",
         }
+    }
+
+    pub fn is_diagnostic(self) -> bool {
+        matches!(self, Self::Diagnose | Self::DiagnoseFix)
     }
 }
 
@@ -56,6 +78,8 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parse_error: Option<String>,
 }
 
 /// The result returned to the model after executing one tool call.
@@ -69,6 +93,24 @@ pub struct ToolResult {
     pub summary: String,
 }
 
+/// Recorded repair action executed under `AgentProfile::DiagnoseFix`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiagnosticAction {
+    pub kind: String,
+    pub detail: String,
+    pub at: i64,
+}
+
+impl DiagnosticAction {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "kind": self.kind,
+            "detail": self.detail,
+            "at": self.at,
+        })
+    }
+}
+
 /// Canonical multi-turn message representation independent of wire protocol.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum Message {
@@ -78,6 +120,9 @@ pub enum Message {
     Assistant {
         text: String,
         tool_calls: Vec<ToolCall>,
+        /// Preserved upstream thinking/reasoning blocks required for multi-turn tool continuity.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reasoning: Vec<Value>,
     },
     ToolResults {
         turn: usize,
@@ -121,6 +166,15 @@ impl Usage {
         self.input_tokens.saturating_add(self.output_tokens)
     }
 
+    /// Effective token count checked against `max_total_tokens`, including full-cost
+    /// Anthropic `cache_creation_tokens` and 20%-weighted `cache_read_tokens`.
+    pub fn budget_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.output_tokens)
+            .saturating_add(self.cache_creation_tokens)
+            .saturating_add(self.cache_read_tokens / 5)
+    }
+
     pub fn add(&mut self, other: &Usage) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
@@ -150,6 +204,7 @@ impl Usage {
 pub struct TurnResponse {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
+    pub reasoning: Vec<Value>,
     pub stop_reason: StopReason,
     pub usage: Usage,
 }
@@ -162,7 +217,7 @@ pub struct AgentConfig {
     pub system_prompt: Option<String>,
     pub max_turns: usize,
     pub max_tokens_per_turn: u64,
-    /// Hard total token ceiling (`input + output`). `None` disables the cap.
+    /// Hard total token ceiling. `None` disables the cap.
     pub max_total_tokens: Option<u64>,
     pub turn_timeout_ms: u64,
     pub command_timeout_ms: u64,
@@ -173,6 +228,18 @@ pub struct AgentConfig {
     pub compact_threshold_chars: usize,
     /// Optional JSONL trace output path for inspecting multi-turn runs.
     pub trace_path: Option<PathBuf>,
+    /// Optional MultiCC data directory (`~/.multicc` or `--data-root`) for diagnostic tools.
+    pub data_root: Option<PathBuf>,
+    /// Optional user home directory for diagnostic tools.
+    pub home_dir: Option<PathBuf>,
+    /// Optional MultiCC main checkout/package root for scoped autofix edits.
+    pub package_root: Option<PathBuf>,
+    /// Optional target MultiCC session ID for session diagnostics.
+    pub session_id: Option<String>,
+    /// Allowed directory roots for `DiagnoseFix` file edits & git recovery actions.
+    pub allowed_edit_roots: Vec<PathBuf>,
+    /// Exact secret strings to redact from diagnostic/tool outputs.
+    pub redactions: Vec<String>,
 }
 
 impl Default for AgentConfig {
@@ -191,6 +258,12 @@ impl Default for AgentConfig {
             compact_after_turns: DEFAULT_COMPACT_AFTER_TURNS,
             compact_threshold_chars: DEFAULT_COMPACT_THRESHOLD_CHARS,
             trace_path: None,
+            data_root: None,
+            home_dir: None,
+            package_root: None,
+            session_id: None,
+            allowed_edit_roots: Vec::new(),
+            redactions: Vec::new(),
         }
     }
 }
@@ -207,6 +280,7 @@ pub enum AgentEvent {
         id: String,
         name: String,
         summary: String,
+        arguments: Value,
     },
     ToolEnd {
         turn: usize,
@@ -215,6 +289,7 @@ pub enum AgentEvent {
         is_error: bool,
         chars: usize,
         duration_ms: u64,
+        preview: String,
     },
     TurnEnd {
         turn: usize,
@@ -238,6 +313,8 @@ pub struct AgentOutput {
     pub stop_reason: String,
     pub usage: Usage,
     pub messages: Vec<Message>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<DiagnosticAction>,
 }
 
 /// Conservative token estimator (~4 UTF-8 bytes/chars per token, CJK ~1.5 chars/token).

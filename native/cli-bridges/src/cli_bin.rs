@@ -402,6 +402,11 @@ fn terminal_binary(cli: &str, explicit: Option<&OsStr>) -> Result<OsString, Stri
         "claude" | "claude-exp" => return Ok(resolve_claude_bin()),
         "codex" | "codex-exp" => return Ok(resolve_codex_bin()),
         "agy" => return Ok(resolve_agy_bin()),
+        "builtin" => {
+            return std::env::current_exe()
+                .map(|p| p.into_os_string())
+                .map_err(|e| format!("无法定位内置 AI 执行器：{e}"))
+        }
         "zcode" => (
             "zcode",
             &["ZCODE_ENGINE", "ZCODE_CMD"],
@@ -593,6 +598,11 @@ pub fn terminal_command(options: TerminalOptions<'_>) -> Result<TerminalCommand,
                 push_option(&mut args, flag, options.agent.map(OsStr::new));
             }
             push_option(&mut args, resume_flag, sid.map(OsStr::new));
+        }
+        "builtin" => {
+            args.push(OsString::from("builtin"));
+            push_option(&mut args, "--model", model.map(OsStr::new));
+            push_option(&mut args, "--session", sid.map(OsStr::new));
         }
         _ => return Err(format!("未注册终端 CLI：{cli}")),
     }

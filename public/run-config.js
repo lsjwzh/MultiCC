@@ -69,8 +69,8 @@
     pi: 'both',
     commandcode: 'both',
     dsh: 'anthropic',
-    // Grok 的 config.toml 支持 messages / responses 两种后端。
-    grok: 'both',
+    // Grok & MultiCC builtin multi-protocol CLI lane.
+    grok: 'both', builtin: 'both',
   });
   const AUTO_CLIS = Object.freeze(Object.keys(CLI_PROTOCOLS));
   // 直连上游的车道：线路必须自带 baseUrl 与 token，否则这条组合跑不起来。

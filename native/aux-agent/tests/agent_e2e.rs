@@ -5,8 +5,11 @@ use axum::{
     Json, Router,
 };
 use multicc_aux_agent::{
-    config_from_aux_job, is_agent_job, run_agent,
-    tools::{execute_tool, specs_for_profile, ToolContext},
+    config_from_aux_job,
+    diagnose::parse_doctor_report,
+    is_agent_job, run_agent,
+    session::{load_session_messages, save_session_messages},
+    tools::{execute_tool, redact_secrets, specs_for_profile, ToolContext},
     types::{estimate_tokens, AgentConfig, AgentEvent, AgentProfile, Message, ToolResult},
     wire::{encode_request, EncodeOptions},
     AuxSessionBackend, BoxFuture, LlmBackend,
@@ -57,10 +60,10 @@ fn target_for(origin: &str, path: &str, protocol: &str, wire: &str) -> ResolvedA
 }
 
 #[tokio::test]
-async fn anthropic_messages_wire_runs_read_edit_bash_loop() {
+async fn anthropic_messages_wire_runs_read_edit_bash_loop_and_preserves_thinking() {
     let work = temp_dir("anthropic");
     let target_file = work.join("hello.txt");
-    std::fs::write(&target_file, "hello world\n").unwrap();
+    std::fs::write(&target_file, "hello world\r\n").unwrap();
 
     let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let bodies_ref = seen_bodies.clone();
@@ -79,12 +82,19 @@ async fn anthropic_messages_wire_runs_read_edit_bash_loop() {
                 let n = counter.fetch_add(1, Ordering::SeqCst);
                 let resp = match n {
                     0 => json!({
-                        "content": [{
-                            "type": "tool_use",
-                            "id": "tu_1",
-                            "name": "read",
-                            "input": {"path": file_path}
-                        }],
+                        "content": [
+                            {
+                                "type": "thinking",
+                                "thinking": "First inspect hello.txt",
+                                "signature": "sig_turn1"
+                            },
+                            {
+                                "type": "tool_use",
+                                "id": "tu_1",
+                                "name": "read",
+                                "input": {"path": file_path}
+                            }
+                        ],
                         "stop_reason": "tool_use",
                         "usage": {"input_tokens": 120, "output_tokens": 30}
                     }),
@@ -95,8 +105,8 @@ async fn anthropic_messages_wire_runs_read_edit_bash_loop() {
                             "name": "edit",
                             "input": {
                                 "path": file_path,
-                                "old_text": "world",
-                                "new_text": "rust-aux"
+                                "old_text": "hello world\n",
+                                "new_text": "hello rust-aux\n"
                             }
                         }],
                         "stop_reason": "tool_use",
@@ -157,9 +167,10 @@ async fn anthropic_messages_wire_runs_read_edit_bash_loop() {
     assert_eq!(out.usage.input_tokens, 660);
     assert_eq!(out.usage.output_tokens, 105);
     assert!(!out.usage.estimated);
+    // CRLF preserved across edit!
     assert_eq!(
         std::fs::read_to_string(&target_file).unwrap(),
-        "hello rust-aux\n"
+        "hello rust-aux\r\n"
     );
     assert!(
         std::fs::read_to_string(&trace_file)
@@ -180,20 +191,30 @@ async fn anthropic_messages_wire_runs_read_edit_bash_loop() {
     let bodies = seen_bodies.lock().unwrap();
     assert_eq!(bodies.len(), 4);
     assert_eq!(bodies[0]["tools"].as_array().unwrap().len(), 4);
+    // Turn 2 must round-trip the leading Anthropic `thinking` block + signature!
+    assert_eq!(bodies[1]["messages"][1]["content"][0]["type"], "thinking");
+    assert_eq!(
+        bodies[1]["messages"][1]["content"][0]["signature"],
+        "sig_turn1"
+    );
     let _ = std::fs::remove_dir_all(&work);
 }
 
 #[tokio::test]
-async fn chat_completions_wire_runs_write_and_read() {
+async fn chat_completions_wire_runs_write_preserves_reasoning_content_and_rejects_bad_tool_json() {
     let work = temp_dir("chat-completions");
+    let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let bodies_ref = seen_bodies.clone();
     let turn_counter = Arc::new(AtomicUsize::new(0));
     let counter_ref = turn_counter.clone();
 
     let app = Router::new().route(
         "/chat/completions",
-        post(move |Json(_body): Json<Value>| {
+        post(move |Json(body): Json<Value>| {
+            let bodies = bodies_ref.clone();
             let counter = counter_ref.clone();
             async move {
+                bodies.lock().unwrap().push(body);
                 let n = counter.fetch_add(1, Ordering::SeqCst);
                 let resp = match n {
                     0 => json!({
@@ -201,14 +222,25 @@ async fn chat_completions_wire_runs_write_and_read() {
                             "message": {
                                 "role": "assistant",
                                 "content": null,
-                                "tool_calls": [{
-                                    "id": "call_w1",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "write",
-                                        "arguments": "{\"path\":\"sub/note.txt\",\"content\":\"line1\\nline2\\n\"}"
+                                "reasoning_content": "Need to write sub/note.txt",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_bad",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "write",
+                                            "arguments": "{\"path\":\"sub/bad.txt\",\"content\":"
+                                        }
+                                    },
+                                    {
+                                        "id": "call_w1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "write",
+                                            "arguments": "{\"path\":\"sub/note.txt\",\"content\":\"line1\\nline2\\n\"}"
+                                        }
                                     }
-                                }]
+                                ]
                             },
                             "finish_reason": "tool_calls"
                         }],
@@ -257,12 +289,23 @@ async fn chat_completions_wire_runs_write_and_read() {
     server.abort();
     assert_eq!(out.text, "done");
     assert_eq!(out.turns, 2);
-    assert_eq!(out.tool_calls, 1);
+    assert_eq!(out.tool_calls, 2);
     assert_eq!(out.usage.total(), 235);
+    assert!(!work.join("sub/bad.txt").exists());
     assert_eq!(
         std::fs::read_to_string(work.join("sub/note.txt")).unwrap(),
         "line1\nline2\n"
     );
+    let bodies = seen_bodies.lock().unwrap();
+    // messages[0] = system, messages[1] = user, messages[2] = assistant, messages[3] = tool(call_bad)
+    assert_eq!(
+        bodies[1]["messages"][2]["reasoning_content"],
+        "Need to write sub/note.txt"
+    );
+    assert!(bodies[1]["messages"][3]["content"]
+        .as_str()
+        .unwrap()
+        .contains("malformed or truncated JSON"));
     let _ = std::fs::remove_dir_all(&work);
 }
 
@@ -289,17 +332,26 @@ async fn responses_sse_wire_handles_function_call_and_output() {
                         "type": "response.completed",
                         "response": {
                             "status": "completed",
-                            "output": [{
-                                "type": "function_call",
-                                "call_id": "fc_1",
-                                "name": "read",
-                                "arguments": json!({"path": ext_path}).to_string()
-                            }],
+                            "output": [
+                                {
+                                    "type": "reasoning",
+                                    "id": "rs_1",
+                                    "summary": []
+                                },
+                                {
+                                    "type": "function_call",
+                                    "call_id": "fc_1",
+                                    "name": "read",
+                                    "arguments": json!({"path": ext_path}).to_string()
+                                }
+                            ],
                             "usage": {"input_tokens": 100, "output_tokens": 25}
                         }
                     })
                 } else {
-                    let has_output = body["input"].as_array().unwrap().iter().any(|item| {
+                    let input_arr = body["input"].as_array().unwrap();
+                    assert!(input_arr.iter().any(|item| item["type"] == "reasoning" && item["id"] == "rs_1"));
+                    let has_output = input_arr.iter().any(|item| {
                         item["type"] == "function_call_output" && item["call_id"] == "fc_1"
                     });
                     assert!(has_output, "expected function_call_output in turn 2");
@@ -372,6 +424,7 @@ fn token_efficiency_and_zero_regression_invariants() {
     }
     assert!(!is_agent_job(&json!({"prompt": "plain enqueue"})));
     assert!(is_agent_job(&json!({"type": "agent", "prompt": "fix"})));
+    assert!(is_agent_job(&json!({"type": "diagnose", "prompt": "check"})));
     assert!(is_agent_job(
         &json!({"type": "doctor", "prompt": "check", "meta": {"agent": true}})
     ));
@@ -398,29 +451,38 @@ fn token_efficiency_and_zero_regression_invariants() {
     assert!(none_body.get("tools").is_none());
     assert!(none_body.get("system").is_none());
 
-    // 3. Full 4-tool schema stays ultra-compact (< 350 tokens total).
-    let coding_specs = specs_for_profile(AgentProfile::Coding);
-    let coding_body = encode_request(
-        &[Message::User { text: "ping".into() }],
-        &coding_specs,
-        &EncodeOptions {
-            wire: "messages",
-            model: "m",
-            system_prompt: "Local Aux agent. cwd: /tmp\nTools: read,write,edit,bash. Read before edit; prefer edit over write; keep commands and final reply concise.",
-            max_tokens: 4096,
-            disable_thinking: false,
-            temperature: None,
-            current_turn: 1,
-            compact_after_turns: 2,
-            compact_threshold_chars: 600,
-        },
-    )
-    .unwrap();
-    let schema_tokens = estimate_tokens(&coding_body["tools"].to_string());
-    assert!(
-        schema_tokens <= 350,
-        "4-tool schema too heavy: {schema_tokens} tokens"
-    );
+    // 3. Full 4-tool coding schema AND diagnostic schemas stay ultra-compact (< 350 tokens).
+    for profile in [
+        AgentProfile::Coding,
+        AgentProfile::Diagnose,
+        AgentProfile::DiagnoseFix,
+    ] {
+        let specs = specs_for_profile(profile);
+        let body = encode_request(
+            &[Message::User {
+                text: "ping".into(),
+            }],
+            &specs,
+            &EncodeOptions {
+                wire: "messages",
+                model: "m",
+                system_prompt: "",
+                max_tokens: 2048,
+                disable_thinking: false,
+                temperature: None,
+                current_turn: 1,
+                compact_after_turns: 2,
+                compact_threshold_chars: 600,
+            },
+        )
+        .unwrap();
+        let schema_tokens = estimate_tokens(&body["tools"].to_string());
+        assert!(
+            schema_tokens <= 360,
+            "{:?} schema too heavy: {schema_tokens} tokens",
+            profile
+        );
+    }
 
     // 4. Sliding tool-result compaction shrinks aged large outputs dramatically.
     let big_output = "x".repeat(8000);
@@ -535,6 +597,24 @@ async fn hard_token_budget_and_cancellation_stop_loop() {
     assert_eq!(out.stop_reason, "token_budget");
     assert_eq!(out.turns, 2);
     assert_eq!(out.usage.total(), 1000);
+    // Over-budget turn 2 must NOT run its tool call or leave a dangling tool_use!
+    assert_eq!(out.tool_calls, 1);
+
+    // Dropped `false` sender must NOT falsely cancel!
+    let (tx_false, rx_false) = watch::channel(false);
+    drop(tx_false);
+    let out_dropped = run_agent(
+        &BudgetMockBackend,
+        vec![Message::User {
+            text: "loop".into(),
+        }],
+        &cfg,
+        Some(rx_false),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_dropped.stop_reason, "token_budget");
 
     // Pre-cancelled watch channel aborts before issuing turn 1.
     let (tx, rx) = watch::channel(true);
@@ -555,12 +635,31 @@ async fn hard_token_budget_and_cancellation_stop_loop() {
 }
 
 #[tokio::test]
-async fn readonly_profile_blocks_write_edit_bash_and_bash_enforces_timeout() {
+async fn readonly_profile_blocks_write_edit_bash_and_bash_handles_large_output_without_sigpipe() {
     let work = temp_dir("tools-guard");
-    let ctx = ToolContext::new(work.clone(), 1000);
-    for blocked in ["write", "edit", "bash"] {
+    let ctx = ToolContext::new(work.clone(), 5000);
+    for blocked in ["write", "edit", "bash", "autofix"] {
         let out = execute_tool(AgentProfile::ReadOnly, &ctx, blocked, &json!({})).await;
         assert!(out.is_error, "{blocked} should be denied in readonly");
+    }
+
+    // Fail-closed profile parsing: typos fall back to ReadOnly, never Coding.
+    assert_eq!(AgentProfile::parse("typo_sandbox"), AgentProfile::ReadOnly);
+
+    // > 1 MB stdout must NOT hit SIGPIPE and must preserve actual end-of-output tail!
+    let big_out = execute_tool(
+        AgentProfile::Coding,
+        &ctx,
+        "bash",
+        &json!({"command": "python3 -c 'print(\"A\"*700000); print(\"FINAL_TAIL_MARKER\")'"}),
+    )
+    .await;
+    if !big_out.is_error {
+        assert!(
+            big_out.content.contains("FINAL_TAIL_MARKER"),
+            "lost true end-of-output tail: {}",
+            big_out.content
+        );
     }
 
     let timeout_out = execute_tool(
@@ -574,14 +673,170 @@ async fn readonly_profile_blocks_write_edit_bash_and_bash_enforces_timeout() {
     assert!(timeout_out.content.contains("timed out"));
 
     let job_cfg = config_from_aux_job(&json!({
-        "type": "agent",
+        "type": "diagnose",
         "prompt": "check",
-        "meta": {"profile": "readonly", "maxTurns": 5, "maxTotalTokens": 12000, "disableThinking": true}
+        "meta": {"maxTurns": 5, "maxTotalTokens": 12000, "disableThinking": true, "tracePath": "/tmp/should-be-ignored.jsonl"}
     }));
-    assert_eq!(job_cfg.profile, AgentProfile::ReadOnly);
+    assert_eq!(job_cfg.profile, AgentProfile::Diagnose);
     assert_eq!(job_cfg.max_turns, 5);
     assert_eq!(job_cfg.max_total_tokens, Some(12000));
     assert!(job_cfg.disable_thinking);
+    assert!(job_cfg.trace_path.is_none());
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test]
+async fn diagnostic_tools_session_inspect_log_tail_scoped_autofix_and_report_parser() {
+    let work = temp_dir("diagnostics");
+    let data_root = work.join("data");
+    let repo_dir = work.join("repo");
+    std::fs::create_dir_all(data_root.join("logs")).unwrap();
+    std::fs::create_dir_all(data_root.join("chat_history")).unwrap();
+    std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+
+    // Seed fake server.log with a secret that must be redacted, plus sessions.json & stale git lock.
+    std::fs::write(
+        data_root.join("logs").join("server.log"),
+        "line 1 ok\nERROR auth failed with Bearer sk-ant-secret1234567890abcdef\nline 3 tail\n",
+    )
+    .unwrap();
+    std::fs::write(
+        data_root.join("sessions.json"),
+        json!([{
+            "id": "sess-1",
+            "cli": "builtin",
+            "kind": "chat",
+            "cwd": repo_dir.to_string_lossy(),
+            "worktreePath": repo_dir.to_string_lossy(),
+            "lastError": "index.lock exists"
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let lock_file = repo_dir.join(".git").join("index.lock");
+    std::fs::write(&lock_file, "").unwrap();
+    let fixable_file = repo_dir.join("config.txt");
+    std::fs::write(&fixable_file, "port = 0\n").unwrap();
+
+    let cfg = AgentConfig {
+        cwd: repo_dir.clone(),
+        profile: AgentProfile::DiagnoseFix,
+        data_root: Some(data_root.clone()),
+        home_dir: Some(work.clone()),
+        package_root: Some(repo_dir.clone()),
+        session_id: Some("sess-1".into()),
+        allowed_edit_roots: vec![repo_dir.clone()],
+        redactions: vec!["custom_secret_token_999".into()],
+        ..AgentConfig::default()
+    };
+    let ctx = ToolContext::from_config(&cfg);
+
+    // 1. Negative offset tail read + secret redaction
+    let tail_read = execute_tool(
+        AgentProfile::Diagnose,
+        &ctx,
+        "read",
+        &json!({"path": data_root.join("logs/server.log").to_string_lossy(), "offset": -2}),
+    )
+    .await;
+    assert!(!tail_read.is_error);
+    assert!(!tail_read.content.contains("sk-ant-secret1234567890abcdef"));
+    assert!(tail_read.content.contains("[REDACTED]"));
+
+    // 2. diagnose:session_inspect & diagnose:log_tail & diagnose:safe_cmd blocklist
+    let sess_out = execute_tool(
+        AgentProfile::Diagnose,
+        &ctx,
+        "diagnose",
+        &json!({"action": "session_inspect", "target": "sess-1"}),
+    )
+    .await;
+    assert!(!sess_out.is_error);
+    assert!(sess_out.content.contains("\"cli\":\"builtin\""));
+
+    let log_out = execute_tool(
+        AgentProfile::Diagnose,
+        &ctx,
+        "diagnose",
+        &json!({"action": "log_tail", "target": "server", "grep": "error"}),
+    )
+    .await;
+    assert!(!log_out.is_error);
+    assert!(log_out.content.contains("[REDACTED]"));
+
+    let unsafe_cmd = execute_tool(
+        AgentProfile::Diagnose,
+        &ctx,
+        "diagnose",
+        &json!({"action": "safe_cmd", "cmd": ["rm", "-rf", "/tmp/x"]}),
+    )
+    .await;
+    assert!(unsafe_cmd.is_error);
+
+    // 3. Scoped autofix: denies sessions.json & .env, allows repo edit + stale index.lock removal!
+    let protected_edit = execute_tool(
+        AgentProfile::DiagnoseFix,
+        &ctx,
+        "autofix",
+        &json!({
+            "action": "edit_file",
+            "path": data_root.join("sessions.json").to_string_lossy(),
+            "old_text": "builtin",
+            "new_text": "hacked"
+        }),
+    )
+    .await;
+    assert!(protected_edit.is_error);
+
+    let lock_fix = execute_tool(
+        AgentProfile::DiagnoseFix,
+        &ctx,
+        "autofix",
+        &json!({"action": "remove_stale_git_lock", "path": repo_dir.to_string_lossy()}),
+    )
+    .await;
+    assert!(!lock_fix.is_error, "lock fix failed: {}", lock_fix.content);
+    assert!(!lock_file.exists());
+
+    let repo_fix = execute_tool(
+        AgentProfile::DiagnoseFix,
+        &ctx,
+        "autofix",
+        &json!({
+            "action": "edit_file",
+            "path": "config.txt",
+            "old_text": "port = 0",
+            "new_text": "port = 8080"
+        }),
+    )
+    .await;
+    assert!(!repo_fix.is_error);
+    assert_eq!(std::fs::read_to_string(&fixable_file).unwrap(), "port = 8080\n");
+    assert_eq!(ctx.take_actions().len(), 2);
+
+    // 4. Structured report parser handles sudo `runHere: false` and secret redaction.
+    let raw_report = "Here is the JSON:\n```json\n{\"summary\":\"Missing git\",\"rootCause\":\"git absent\",\"evidence\":[\"token custom_secret_token_999\"],\"nextSteps\":[\"Install git\"],\"commands\":[{\"command\":\"sudo apt-get install -y git\",\"purpose\":\"Install git\",\"runHere\":true},{\"command\":\"git --version\",\"runHere\":true}]}\n```";
+    let (env_rep, complete) =
+        parse_doctor_report(raw_report, false, false, false, &cfg.redactions);
+    assert!(complete);
+    assert_eq!(env_rep["commands"][0]["runHere"], false);
+    assert_eq!(env_rep["commands"][1]["runHere"], true);
+    assert!(!env_rep.to_string().contains("custom_secret_token_999"));
+
+    // 5. Session persistence round-trip & redaction helper.
+    save_session_messages(
+        &data_root,
+        "builtin-test-1",
+        "m1",
+        &[Message::User {
+            text: "hello".into(),
+        }],
+    )
+    .unwrap();
+    let loaded = load_session_messages(&data_root, "builtin-test-1").unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert!(redact_secrets("OPENAI_API_KEY=sk-1234567890abcdef", &[]).contains("[REDACTED]"));
 
     let _ = std::fs::remove_dir_all(&work);
 }

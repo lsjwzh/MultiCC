@@ -206,6 +206,7 @@ pub const SUPPORTED_CLIS: &[&str] = &[
     "agy",
     "commandcode",
     "pi",
+    "builtin",
 ];
 
 fn bearer_pattern() -> &'static Regex {

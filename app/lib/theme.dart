@@ -39,6 +39,7 @@ class AppColors {
   static const agy = Color(0xFF6d5dfc);
   static const grok = Color(0xFF8c8f96); // Grok brand (graphite)
   static const kimi = Color(0xFF0f8f8f); // Kimi Code brand (teal; the web's dark-theme hex is #13c2c2)
+  static const builtin = Color(0xFFf59e0b); // MultiCC built-in AI executor (warm amber)
   static const amber = Color(0xFFa85a25);
   static const warning = Color(0xFFa85a25);
   static const success = Color(0xFF2ba67a);

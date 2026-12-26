@@ -165,11 +165,25 @@ pub fn native_opencode_id(text: &crate::js::JsString) -> Option<crate::js::JsStr
 }
 
 /// The Anthropic pool, in the retired table's order.
-const ANTHROPIC_COMPATIBLE_CLIS: [&str; 6] =
-    ["claude", "claude-exp", "opencode", "zcode", "dsh", "grok"];
+const ANTHROPIC_COMPATIBLE_CLIS: [&str; 7] = [
+    "claude",
+    "claude-exp",
+    "opencode",
+    "zcode",
+    "dsh",
+    "grok",
+    "builtin",
+];
 /// The OpenAI pool, in the retired table's order.
-const OPENAI_COMPATIBLE_CLIS: [&str; 6] =
-    ["codex", "codex-exp", "opencode", "zcode", "kimi", "grok"];
+const OPENAI_COMPATIBLE_CLIS: [&str; 7] = [
+    "codex",
+    "codex-exp",
+    "opencode",
+    "zcode",
+    "kimi",
+    "grok",
+    "builtin",
+];
 
 /// CLIs that replay a provider over plain HTTP: an OAuth-subscription entry has
 /// no credential they can use, so they only appear on providers with a real
@@ -212,7 +226,7 @@ pub fn app_type_for_cli(cli: &str) -> Option<&'static str> {
 /// `appTypesForCli`: the pools a cli may bind a provider from, in the retired
 /// order. OpenCode/ZCode/Kimi/Grok span both stored pools.
 pub fn app_types_for_cli(cli: &str) -> Vec<&'static str> {
-    if matches!(cli, "opencode" | "zcode" | "kimi" | "grok") {
+    if matches!(cli, "opencode" | "zcode" | "kimi" | "grok" | "builtin") {
         return vec!["claude", "codex"];
     }
     app_type_for_cli(cli)
@@ -1220,7 +1234,7 @@ pub fn reference_app_type_for_cli(cli: Option<&str>) -> Option<&'static str> {
 pub fn reference_cli_spans_pools(cli: Option<&str>) -> bool {
     matches!(
         cli,
-        Some("opencode") | Some("zcode") | Some("kimi") | Some("grok")
+        Some("opencode") | Some("zcode") | Some("kimi") | Some("grok") | Some("builtin")
     )
 }
 
@@ -1993,29 +2007,54 @@ mod tests {
     fn compatible_pools_keep_the_retired_order_and_gate_credentials() {
         assert_eq!(
             compatible_clis_for_format("anthropic"),
-            &["claude", "claude-exp", "opencode", "zcode", "dsh", "grok"]
+            &[
+                "claude",
+                "claude-exp",
+                "opencode",
+                "zcode",
+                "dsh",
+                "grok",
+                "builtin"
+            ]
         );
         assert_eq!(
             compatible_clis_for_format("openai_responses"),
-            &["codex", "codex-exp", "opencode", "zcode", "kimi", "grok"]
+            &[
+                "codex",
+                "codex-exp",
+                "opencode",
+                "zcode",
+                "kimi",
+                "grok",
+                "builtin"
+            ]
         );
         // Anything that is not the Anthropic constant selects the OpenAI pool.
         assert_eq!(compatible_clis_for_format(""), &OPENAI_COMPATIBLE_CLIS);
         assert_eq!(
             compatible_clis("anthropic", false),
-            vec!["claude", "claude-exp", "opencode"]
+            vec!["claude", "claude-exp", "opencode", "builtin"]
         );
         assert_eq!(
             compatible_clis("openai_responses", false),
-            vec!["codex", "codex-exp", "opencode"]
+            vec!["codex", "codex-exp", "opencode", "builtin"]
         );
-        assert_eq!(compatible_clis("anthropic", true).len(), 6);
+        assert_eq!(compatible_clis("anthropic", true).len(), 7);
         assert_eq!(
             compatible_clis("openai_responses", true),
-            vec!["codex", "codex-exp", "opencode", "zcode", "kimi", "grok"]
+            vec![
+                "codex",
+                "codex-exp",
+                "opencode",
+                "zcode",
+                "kimi",
+                "grok",
+                "builtin"
+            ]
         );
         assert!(CREDENTIAL_GATED_CLIS.contains(&"dsh"));
         assert!(!CREDENTIAL_GATED_CLIS.contains(&"opencode"));
+        assert!(!CREDENTIAL_GATED_CLIS.contains(&"builtin"));
     }
 
     #[test]

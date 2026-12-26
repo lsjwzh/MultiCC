@@ -84,7 +84,7 @@ const MAX_ROUTING_TIMEOUT_MS: i64 = 10_000;
 /// 智能切换默认重评间隔：24 小时（主要依据 Prompt Cache 保留周期，任务中默认锁定缓存，超期再重新智能判定）。
 pub const DEFAULT_SMART_REEVAL_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_SMART_REEVAL_INTERVAL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
-const AUTO_CLIS: [&str; 14] = [
+const AUTO_CLIS: [&str; 15] = [
     "claude",
     "claude-exp",
     "codex",
@@ -99,8 +99,9 @@ const AUTO_CLIS: [&str; 14] = [
     "agy",
     "pi",
     "commandcode",
+    "builtin",
 ];
-const MULTI_PROTOCOL_CLIS: [&str; 3] = ["opencode", "zcode", "grok"];
+const MULTI_PROTOCOL_CLIS: [&str; 4] = ["opencode", "zcode", "grok", "builtin"];
 const CLI_SWITCH_POLICIES: [&str; 2] = ["failover", "routing"];
 const ROUTING_TIERINGS: [&str; 3] = ["manual", "price", "intelligence"];
 const ROUTING_PROVIDERS: [&str; 2] = ["jev", "smart"];
@@ -2309,7 +2310,7 @@ pub fn catalog_app_types(request: &str) -> Result<String, String> {
     let has_app_types_for_cli = value.get("hasAppTypesForCli").is_some_and(truthy);
     let resolved = if has_app_types_for_cli {
         value.get("appTypes").cloned().unwrap_or(Value::Null)
-    } else if cli == "opencode" || cli == "zcode" {
+    } else if cli == "opencode" || cli == "zcode" || cli == "builtin" {
         Value::Array(vec![
             Value::String("claude".to_string()),
             Value::String("codex".to_string()),

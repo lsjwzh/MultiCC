@@ -443,7 +443,7 @@ class _CronEditorState extends State<_CronEditor> {
   /// chat session, so it runs the promoted resident lane (Claude Agent SDK / Codex App Server) —
   /// the one-shot `claude -p` / `codex exec` commands belong to the terminal. A rule
   /// already bound to a retired alias still lists its own lane (see [_cronClis]).
-  static const _cliChoices = <String>['claude', 'codex', 'opencode', 'zcode', 'qoder', 'pi'];
+  static const _cliChoices = <String>['claude', 'codex', 'opencode', 'zcode', 'qoder', 'pi', 'builtin'];
 
   List<String> get _cronClis => _cliChoices.contains(_cli)
       ? _cliChoices
