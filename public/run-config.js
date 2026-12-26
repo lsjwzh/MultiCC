@@ -1422,6 +1422,19 @@
       return pick === PICK_SMART || (pick === PICK_DIFFICULTY && tiering === INTELLIGENCE_TIERING);
     }
 
+    // Keep the smart-pool collector in sync with the line picker. OpenCode's
+    // built-in accounts are not stored in the provider catalog, so they must
+    // be exposed as native pool entries here as well.
+    function nativePickerItems() {
+      if (!aiApi || typeof aiApi.openCodeNativeProviders !== 'function') return [];
+      return aiApi.openCodeNativeProviders().map(item => ({
+        providerId: item.value,
+        cli: 'opencode',
+        model: '',
+        label: String(item.label || item.value).replace(/^OpenCode 原生 · /, ''),
+      }));
+    }
+
     function primarySmartLines() {
       return controls.collectPrimarySmartLines({
         availableClis: availableClis(),
@@ -1917,6 +1930,9 @@
         smartPoolMode = POOL_MODE_INCLUDE;
         smartExcluded = new Set();
       }
+      // 预设描述的是“自动挑选”整套配置。新任务默认仍在固定一条模式，
+      // 只改 pick/tiering 会让智能切换区域继续隐藏，保存时也会走固定线路分支。
+      mode = MODE_AUTO;
       if (SMART_PREFERENCES.includes(preset.smartPreference)) smartPreference = preset.smartPreference;
       evaluator = SMART_EVALUATORS.includes(preset.evaluator) ? preset.evaluator : DEFAULT_EVALUATOR;
       const presetJev = controls.routingFromPresetJev(preset);
@@ -1931,6 +1947,7 @@
       if (preset.sticky != null) sticky = preset.sticky !== false;
       subagentSection.applyPresetSubagent(preset.subagent && preset.subagent.model ? preset.subagent : null);
       activePresetId = id;
+      renderModes();
       renderAuto();
       renderSub(true);
       renderFooter();

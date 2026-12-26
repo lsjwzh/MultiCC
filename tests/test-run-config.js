@@ -1032,6 +1032,24 @@ test('智能切换仅采集主 CLI 配原始 provider，不引入 zcode/kimi 等
   assert.equal(controls.isOriginalProviderForCli(codexLine, 'codex-exp'), true);
 });
 
+test('运行配置为智能池提供 OpenCode 原生线路收集器', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const ROOT = path.join(__dirname, '..');
+  const source = fs.readFileSync(path.join(ROOT, 'public', 'run-config.js'), 'utf8');
+  assert.match(source, /function nativePickerItems\(\) \{[\s\S]*?openCodeNativeProviders\(\)/);
+  assert.match(source, /nativePickerItems,\s*\n\s*vendorNativeSet/);
+});
+
+test('套用全局智能等自动预设会切到自动挑选模式，智能切换区域可见', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const source = fs.readFileSync(path.join(__dirname, '..', 'public', 'run-config.js'), 'utf8');
+  const body = source.match(/async function applyPreset\(id\) \{[\s\S]*?\n    \}\n\n    \/\/ ── 页脚/s)?.[0] || '';
+  assert.match(body, /mode = MODE_AUTO;/);
+  assert.match(body, /mode = MODE_AUTO;[\s\S]*?renderModes\(\);[\s\S]*?renderAuto\(\);/);
+});
+
 test('官方预设「全局智能」预置智能切换与排除模式，胶囊识别且不误匹配普通池子', () => {
   const builtins = run.officialPresets();
   assert.equal(builtins.length, 1);
