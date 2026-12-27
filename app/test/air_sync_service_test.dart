@@ -259,6 +259,39 @@ void main() {
   );
 
   test(
+    'message-sorted pages stay cached when local visit timestamps change',
+    () async {
+      final sync = await host.client();
+      await sync.refresh();
+      final query = {
+        'page': 1,
+        'sort': 'message',
+        'visits': {'t1': 100},
+      };
+      await until(() => sync.page('directory', query) != null);
+      final cached = sync.page('directory', query)!;
+      final pageCalls = host.calls
+          .where((u) => u.path == '/api/air/page')
+          .length;
+
+      expect(
+        identical(
+          sync.page('directory', {
+            ...query,
+            'visits': {'t1': 200, 't2': 300},
+          }),
+          cached,
+        ),
+        isTrue,
+      );
+      expect(
+        host.calls.where((u) => u.path == '/api/air/page').length,
+        pageCalls,
+      );
+    },
+  );
+
+  test(
     'same-epoch bootstrap retains loaded rows until their pages are revalidated',
     () async {
       final sync = await host.client();

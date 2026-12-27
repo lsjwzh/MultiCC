@@ -194,6 +194,11 @@ class AirSyncService extends ChangeNotifier {
   AirPageResult? page(String slot, Map<String, dynamic> options) {
     if (!indexed || _closed || _paused) return null;
     final query = {'limit': 20, ...options, 'dayStart': _dayStart};
+    // The read model only consults local visit timestamps when sorting by
+    // `visit`. Keeping them in a message-sorted query makes opening a task
+    // change the cache signature even though the requested rows are identical.
+    // That caused the directory list to reload as soon as the chat was closed.
+    if (query['sort'] != 'visit') query.remove('visits');
     final signature = airPageSignature(query);
     final candidate = _pages[slot];
     final cached = candidate?.signature == signature ? candidate : null;
