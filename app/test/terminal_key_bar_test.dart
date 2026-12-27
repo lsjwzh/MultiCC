@@ -39,6 +39,26 @@ void main() {
     expect(sent.join(''), contains('\r'), reason: 'Enter sends CR');
   });
 
+  testWidgets('paste action is exposed next to the mobile terminal keys',
+      (tester) async {
+    final terminal = Terminal();
+    var pasted = 0;
+
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: TerminalKeyBar(
+          terminal: terminal,
+          onPaste: () => pasted++,
+        ),
+      ),
+    ));
+
+    expect(find.text('粘贴'), findsOneWidget);
+    await tester.tap(find.text('粘贴'));
+    await tester.pump();
+    expect(pasted, 1);
+  });
+
   testWidgets('PgUp/PgDn keys emit the scroll escape sequences',
       (tester) async {
     final terminal = Terminal();
