@@ -91,7 +91,7 @@ const server = http.createServer((req, res) => {
   }
   if (req.url === '/readyz') {
     if (!readyAt || Date.now() - readyAt < READY_DELAY_MS) {
-      res.writeHead(503).end(JSON.stringify({ status: 'not_ready' }));
+      res.writeHead(503, { 'x-multicc-gateway-pid': String(process.pid) }).end(JSON.stringify({ status: 'not_ready' }));
     } else {
       res.writeHead(200, { 'x-multicc-gateway-pid': String(process.pid) }).end(JSON.stringify({ status: 'ready' }));
     }

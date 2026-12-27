@@ -618,6 +618,13 @@ fn current_env() -> Map<String, Value> {
 const LISTEN_BACKLOG: u32 = 511;
 
 fn bind_public(host: &str, port: u16) -> io::Result<TcpListener> {
+    // Both launchers connect to 127.0.0.1 for localhost. On IPv6-first
+    // systems getaddrinfo may otherwise pick ::1 and strand the ready probe.
+    let host = if host == "localhost" {
+        "127.0.0.1"
+    } else {
+        host
+    };
     let mut last_error = None;
     for address in (host, port).to_socket_addrs()? {
         let attempt = || -> io::Result<TcpListener> {
@@ -870,6 +877,12 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn localhost_listener_matches_desktop_probe() {
+        let listener = bind_public("localhost", 0).unwrap();
+        assert_eq!(listener.local_addr().unwrap().ip().to_string(), "127.0.0.1");
+    }
 
     struct ScriptedReader {
         steps: Arc<Mutex<VecDeque<io::Result<usize>>>>,

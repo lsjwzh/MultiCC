@@ -15,34 +15,22 @@
 | Linux | `multicc-desktop-<版本>-linux-x64.AppImage` / `.deb` | AppImage 加执行权限后直接运行；deb 用系统包管理器安装 |
 
 > 老机器装不了这里列出的包时（Electron 44 需要 **macOS 13+**，Homebrew 也不再给 Intel 供 bottle），
-> 用 **[独立版](standalone.md)**：一行命令安装或解压即用，内置 Node 22 运行时与全部依赖，
+> 可以选择 **[独立版](standalone.md)**，通过一行命令安装或解压使用，
 > 支持 **macOS 11+**（含 Mac Pro 2013 这类 Intel 老机器），不用装任何东西。
-> 桌面版就是这棵树外面加了一层 Electron 壳，跑的是同一份服务端、同一个运行时。
+> 桌面版与独立版使用同一套 Rust 后端。
 
 版本号与 MultiCC 服务端一致（如 `2.0.0`）。安装包**不包含**手机 APK——Android 客户端请从同一 Release 页获取 `multicc.apk`。
 
 ### 桌面版就是独立版加一层壳
 
-桌面版不是另做一套打包：`scripts/desktop-stage-standalone.js` 调用独立包用的同一个
-`stageResources()`，把 `app-server/`、`runtime/`（固定版本 Node 22）、`launcher/` 和
-`bundle-manifest.json` 投放到 `desktop/.staging/resources`，再作为 Electron 的
-`extraResources` 打进安装包。所以 `.dmg` / `.exe` / AppImage 与
-`multicc-standalone-<版本>-<平台>-<架构>.tar.gz` 跑的是**同一份代码、同一个固定 Node**：
-壳里的服务端进程执行的是 `Resources/runtime/bin/node`（Windows 是 `runtime\node.exe`），
-不是 Electron 自带的 Node——唯一的例外是开发模式，那时直接用 Electron 的 Node 跑 checkout
-里的源码。
+桌面版通过 `scripts/desktop-stage-standalone.js` 将独立版的原生启动器、`app-server/` 和 `bundle-manifest.json` 放入 Electron 的 `extraResources`。Windows 桌面版由 Electron 主进程管理 `multicc-gateway.exe`，独立版由 `multicc-standalone.exe` 管理同一套网关程序。两者的用户数据目录各自独立。
 
-这条约束让两边不会各自漂移：端口挑选、`/readyz` 就绪门控、崩溃退避、优雅排空协议
-（`/api/desktop-shutdown`，Windows 上也走这条）与数据布局都只有一份实现
-（`desktop/lib` 与包内 `launcher/lib` 同源，打包时复制过去）。资源缺失时主进程会直接显示
-错误页（`missing-runtime`），不会起一个半死的后端；CI 在打完包后也会检查安装目录里确实带着
-`app-server/server.js`、`launcher/standalone-cli.js`、`bundle-manifest.json` 与运行时，
-避免做出一个「打开就是错误页」的安装包。
+在 Windows 上，双击 **MultiCC** 打开桌面窗口。再次打开时会恢复已有窗口。安装了独立版的用户还可以通过 **MultiCC Standalone** 在默认浏览器里使用独立版。
 
 ### 首次启动会发生什么
 
 1. 窗口先显示启动页（「正在启动本地服务…」）。
-2. 主进程在本机 `127.0.0.1` 上选一个可用端口，把 MultiCC 服务端作为子进程拉起，并等待其 `/readyz` 变为就绪。
+2. 主进程按监听配置选择端口并启动本地网关。收到 `/readyz` 返回的 200 响应后，还会核对网关进程号。
 3. 就绪后窗口自动加载 Web UI。整个过程通常几秒钟。
 
 首启动会在用户数据目录完成初始化（见下表），无需任何命令行操作。
@@ -53,9 +41,11 @@
 
 | 原因 | 含义 | 处理 |
 |------|------|------|
-| 端口被占用 | 选定的本地端口被其它程序抢占 | 通常是残留实例；点「重试启动」会自动换端口 |
+| 端口不可用 | 指定的端口被占用或被系统保留 | 释放端口，或修改固定端口后重试。只在未指定固定端口时自动寻找空闲端口 |
+| 端口配置无效 | 端口超出范围或含非数字字符 | 检查 `multicc.env` 里的 `PORT` 和环境变量 `MULTICC_DESKTOP_PORT`，端口应为 1 到 65535 的整数 |
+| 上次的服务还未退出 | 后台仍在退出或尚未确认进程身份 | 稍等片刻后重试，避免按旧进程号强制结束程序 |
 | 崩溃循环 | 服务端短时间内反复退出 | 点「打开日志」查看 `server-*.log` |
-| 未能就绪 | 服务端启动超时（>2 分钟） | 点「重试启动」；持续失败请把日志目录打包反馈 |
+| 未能就绪 | 服务端启动超时，自动重试已停止 | 点「重试启动」。持续失败时请查看最新的 `server-*.log` |
 | 启动器错误 | 无法创建子进程（安装损坏、依赖缺失） | 重新安装；确认杀毒软件未拦截 |
 
 macOS 上另有一类失败不在这张表里，因为它不是「启动失败」而是「加了目录之后 git 报 Operation not permitted」：受保护位置（桌面/文档/下载/iCloud/外接磁盘）需要按进程授权，而桌面版的授权对象是 `MultiCC.app`（开机自启时是包内 `runtime/bin/node`）。原因、授权对象与替代方案见 [macOS 磁盘权限](standalone.md#macos-磁盘权限tcc为什么给权限常常给不上)——桌面版与独立版共用同一棵 `Resources/` 树，这个问题也一样。
@@ -72,20 +62,20 @@ macOS 上另有一类失败不在这张表里，因为它不是「启动失败�
 | 运行日志 | `logs/server-<时间>.log` | 每次后端启动一个文件 |
 | 运行时信息 | `desktop-runtime.json` | 供孤儿进程回收用，正常退出即消失 |
 
-userData 的物理路径：macOS `~/Library/Application Support/MultiCC`；Windows `%APPDATA%\MultiCC`；Linux `~/.config/MultiCC`。错误页的「打开数据目录」按钮会直接打开它。
+userData 的物理路径：macOS `~/Library/Application Support/MultiCC`；Windows `%APPDATA%\MultiCC`；Linux `~/.config/MultiCC`。错误页的「打开数据目录」按钮会打开其下的 `data` 子目录。
 
 ### 桌面版与 CLI 版的差异
 
-- **更新**：桌面版在应用内自更新。侧栏底部的版本行照常检查新版本，确认后由桌面主进程（`desktop/lib/desktop-updater.js`）完成「检查 → 下载（带进度条与步骤清单）→ 校验 SHA-256 → 安装 → 重启」：安装脚本在应用退出后替换程序本体并重新拉起（macOS 挂载 dmg 后用 `ditto` 覆盖 `.app`；Windows 运行 NSIS 安装包；Linux 覆盖 AppImage 文件）。数据保留在 userData，不受影响。无法自更新的构建（开发态、Linux `.deb` 安装）自动退回「打开发布页」下载覆盖安装。服务端的 `/api/update` 对桌面版仍固定返回 409 `DESKTOP_UPDATE_UNSUPPORTED`：桌面版的程序就是 `.app` 本体，`install.sh` 那套「替换安装目录」在这里没有对应物，真正执行更新的是桌面 shell 经 preload IPC 暴露的 `multiccDesktop.update`，其进度事件与更新状态接口同形状，前端共用同一套进度面板。`/api/update/status` 仍报 `kind: "desktop"`（独立安装包是 `standalone`，git 检出是 `git`）。
+- **更新**：桌面版在应用内自更新。侧栏底部的版本行照常检查新版本，确认后由桌面主进程（`desktop/lib/desktop-updater.js`）完成「检查 → 下载（带进度条与步骤清单）→ 校验 SHA-256 → 安装 → 重启」：安装脚本在应用退出后替换程序本体并重新拉起（macOS 挂载 dmg 后用 `ditto` 覆盖 `.app`；Windows 的 NSIS 安装器等待桌面进程退出后再替换文件并重新打开应用；Linux 覆盖 AppImage 文件）。数据保留在 userData，不受影响。无法自更新的构建（开发态、Linux `.deb` 安装）自动退回「打开发布页」下载覆盖安装。服务端的 `/api/update` 对桌面版仍固定返回 409 `DESKTOP_UPDATE_UNSUPPORTED`：桌面版的程序就是 `.app` 本体，`install.sh` 那套「替换安装目录」在这里没有对应物，真正执行更新的是桌面 shell 经 preload IPC 暴露的 `multiccDesktop.update`，其进度事件与更新状态接口同形状，前端共用同一套进度面板。`/api/update/status` 仍报 `kind: "desktop"`（独立安装包是 `standalone`，git 检出是 `git`）。
 - **重启**：桌面版的「重启」不再拉起外部管理脚本，而是优雅退出、由主进程自动重新拉起服务端（同一数据目录与端口），进行中的输出会先落盘。
-- **网络**：桌面版后端永远只绑定 `127.0.0.1`；局域网/远程访问请继续使用 CLI 安装方式。
+- **网络**。桌面版和独立版均按网关配置选择监听地址。需要限制为本机访问时，将 `HOST` 设为 `127.0.0.1`。
 - 与 CLI 版可并存，但两者数据目录不同，互不共享会话。
 
 ## 安全模型
 
-- 后端仅绑定 loopback（`HOST=127.0.0.1` 由桌面主进程强制，`.env` 无法改写）；访问令牌不进 URL、不进日志。
+- 后端优先采用 `HOST` 或 `MULTICC_HOST`。未指定地址和远程访问设置时，长度至少为 6 的访问令牌会启用局域网监听。Windows 防火墙可能提示网络访问权限。
 - 窗口开启 `contextIsolation`、禁用 Node 集成、启用沙箱；导航只允许本应用页面与本地服务端 origin，其余链接交给系统浏览器；所有权限请求默认拒绝；无任何远程内容执行。
-- 单实例锁：第二个实例只会聚焦已有窗口。异常退出后的残留服务端会在下次启动时被自动回收（先 HTTP 优雅排空，再进程树清理），保证一个数据目录只有一个服务端。
+- 再次打开应用会聚焦已有窗口。上次异常退出时，桌面版先核对本机地址和网关进程号，再请求残留服务退出。超过等待时间后，只有重新确认进程身份才会清理进程树。
 
 ## 开发者指南
 
@@ -97,22 +87,24 @@ desktop/
   preload.js           contextBridge（retry/openLogs/openDataFolder/quit）
   lib/                 纯 Node 模块（不依赖 electron，可直接单测）
     port-chooser.js    端口探测/顺序找空闲端口
-    health-probe.js    /readyz 轮询
+    health-probe.js    /readyz 轮询和进程号核验
+    window-layout.js   本地页面路径与窗口可用范围
     desktop-env.js     目录布局 + 子进程环境组装
     backend-supervisor.js  前门进程生命周期：就绪门控/崩溃退避/优雅排空/树清理（服务端经 Rust 前门启动，见 docs/gateway.md §8）
     orphan-reclaim.js  孤儿服务端回收
     release-artifacts.js   产物命名校验 + sha256 sidecar/清单
   assets/              splash.html / error.html（打包进 asar）
   build/icon.png       应用图标（≥512）
-脚本目录（桌面壳与独立包共用）：
+  build/multicc-update.nsh  Windows 静默升级时等待桌面进程退出
+```
+
+桌面壳与独立包共用以下构建脚本。
 
 ```
 scripts/
   desktop-stage-standalone.js  调用独立包的 stageResources()，投放 desktop/.staging/resources
-  desktop-bundle-server.js     其中 stageServer()：把 server.js/src/public/plugins 打成 app-server
+  standalone-native-resources.js  组装原生后端和网页资源
   standalone-bundle.js         独立包构建：同一棵 Resources 树 + .app/包装脚本 + 归档
-  standalone-cli.js            包根 `multicc` 命令的实现
-  standalone-launcher.js       包内监管进程（桌面版不用它，用 desktop/main.js）
   desktop-release-assets.js    CI 里生成 .sha256 / SHA256SUMS / 签名状态文件
 .github/workflows/desktop-release.yml   三平台构建 + 上传到同一 Release
 ```

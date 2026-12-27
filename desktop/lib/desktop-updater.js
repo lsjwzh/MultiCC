@@ -86,18 +86,21 @@ function parseRelease(payload) {
   return { version, tag, assets };
 }
 
-// The installer this host should run, by exact name when the version is known,
-// else by pattern (the newest matching asset the release carries). Returns the
-// installer and its digest sidecar, or null when the release has neither.
+// Releases publish numeric version triples and an exact per-target filename.
+// Never fall back to a different version from the same release.
+function isNewerVersion(version, installed) {
+  const current = String(installed).split('.').map(Number);
+  const next = version.split('.').map(Number);
+  for (let i = 0; i < next.length; i++) {
+    if (next[i] !== current[i]) return next[i] > current[i];
+  }
+  return false;
+}
+
 function selectInstaller(release, { platform, arch }) {
-  const p = platformSpelling(platform);
-  const a = normalizeArch(arch);
-  const ext = installerExtension(platform);
-  const exact = release.version ? installerNameFor({ version: release.version, platform, arch }) : null;
-  const pattern = new RegExp(`^multicc-desktop-.+-${p}-${a}\\.${ext}$`);
-  const installer = (exact && release.assets.find(asset => asset.name === exact))
-    || release.assets.find(asset => pattern.test(asset.name))
-    || null;
+  if (!/^\d+\.\d+\.\d+$/.test(release.version)) return null;
+  const exact = installerNameFor({ version: release.version, platform, arch });
+  const installer = release.assets.find(asset => asset.name === exact);
   if (!installer) return null;
   const sidecar = release.assets.find(asset => asset.name === `${installer.name}${SIDECAR_SUFFIX}`) || null;
   return { installer, sidecar };
@@ -152,8 +155,8 @@ async function fetchExpectedDigest(sidecar, { fetchImpl }) {
   const response = await fetchImpl(sidecar.url, { redirect: 'follow', headers: { Accept: 'text/plain' } });
   if (!response || !response.ok) return null;
   const text = await response.text();
-  const match = /[0-9a-f]{64}/i.exec(text || '');
-  return match ? match[0].toLowerCase() : null;
+  const match = /^([0-9a-f]{64})(?:[ \t]+[^\r\n]+)?$/i.exec(String(text || '').trim());
+  return match ? match[1].toLowerCase() : null;
 }
 
 // ── Platform install commands ──────────────────────────────────────────────
@@ -260,6 +263,7 @@ function createDesktopUpdater(rawDeps = {}) {
   let steps = initialSteps(DESKTOP_STEPS);
   let state = 'idle';
   let running = false;
+  let installerStarted = false;
   let exitCode = null;
   let startedAt = null;
   let updatedAt = isoOf(now, now());
@@ -359,7 +363,7 @@ function createDesktopUpdater(rawDeps = {}) {
     const child = (() => {
       if (target.kind === 'win') {
         log(`running installer ${downloadedPath}`);
-        return spawn(downloadedPath, ['/S'], { detached: true, stdio: 'ignore', windowsHide: true });
+        return spawn(downloadedPath, ['/S', '--updated', '--force-run', `--multicc-wait-pid=${appPid}`], { detached: true, stdio: 'ignore', windowsHide: true });
       }
       const command = target.kind === 'mac'
         ? buildMacInstallCommand({ bundlePath: target.bundlePath, dmgPath: downloadedPath, mountDir: pathImpl.join(workDir, 'mnt'), waitPid: appPid })
@@ -377,7 +381,7 @@ function createDesktopUpdater(rawDeps = {}) {
   }
 
   async function start({ version = null } = {}) {
-    if (running) throw new DesktopUpdateError('DESKTOP_UPDATE_IN_PROGRESS', 'an update is already running');
+    if (running || installerStarted) throw new DesktopUpdateError('DESKTOP_UPDATE_IN_PROGRESS', 'an update is already running');
     if (!supported) throw new DesktopUpdateError('DESKTOP_UPDATE_UNSUPPORTED', 'this build cannot update itself');
     const target = resolveInstallTarget({ platform, bundlePath, env });
     if (target.kind === 'unsupported') {
@@ -404,8 +408,8 @@ function createDesktopUpdater(rawDeps = {}) {
       }
       const selected = selectInstaller(release, { platform, arch });
       if (!selected) throw fail('check', 'DESKTOP_ASSET_MISSING', `release ${release.version || '?'} has no installer for ${platform}/${normalizeArch(arch)}`);
-      if (release.version && release.version === String(currentVersion)) {
-        finish('check', `already ${release.version}`);
+      if (!isNewerVersion(release.version, currentVersion)) {
+        finish('check', `already ${currentVersion}`);
         skipPending();
         state = 'succeeded';
         running = false;
@@ -417,6 +421,8 @@ function createDesktopUpdater(rawDeps = {}) {
       targetVersion = release.version || version || null;
       finish('check', targetVersion || null);
       const { installer, sidecar } = selected;
+
+      if (!sidecar) throw fail('checksum', 'DESKTOP_CHECKSUM_UNAVAILABLE', 'missing published installer digest');
 
       // 2) Download with progress.
       begin('download', installer.name);
@@ -442,15 +448,19 @@ function createDesktopUpdater(rawDeps = {}) {
       try {
         expected = await fetchExpectedDigest(sidecar, { fetchImpl });
       } catch (_) { expected = null; }
-      if (expected && expected !== digest) {
+      if (!expected) {
+        throw fail('checksum', 'DESKTOP_CHECKSUM_UNAVAILABLE', 'could not verify the published installer digest');
+      }
+      if (expected !== digest) {
         throw fail('checksum', 'DESKTOP_CHECKSUM_MISMATCH', 'the downloaded installer does not match its published digest');
       }
-      finish('checksum', expected ? 'sha256 ok' : 'no published digest');
+      finish('checksum', 'sha256 ok');
 
       // 4) Hand off to the post-quit installer, then quit so it can swap.
       begin('install-app', target.kind);
       try {
         await spawnInstaller({ target, downloadedPath });
+        installerStarted = true;
       } catch (error) {
         throw fail('install-app', 'DESKTOP_INSTALL_SPAWN_FAILED', error.message);
       }

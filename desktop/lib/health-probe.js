@@ -10,6 +10,11 @@ function isReadyStatus(status) {
   return status === 200;
 }
 
+function matchesGatewayPid(response, pid) {
+  return Number.isInteger(pid) && pid > 0
+    && response.headers?.get?.('x-multicc-gateway-pid') === String(pid);
+}
+
 // A first boot after upgrading may convert the task database before serving
 // and report a 503 with phase:'data-migration' and progress. Progress extends
 // the deadline up to this cap so a slow machine can finish the migration.
@@ -26,13 +31,17 @@ async function readMigration(res) {
 // Limit the whole HTTP exchange, including a body that stops streaming. The
 // overall inactivity deadline is reevaluated between requests so out-of-band
 // worktree progress still counts while the gateway is waiting for Node.
-async function probeOnce(url, fetchImpl, signal, budgetMs) {
+async function probeOnce(url, fetchImpl, signal, budgetMs, expectedPid) {
   const controller = new AbortController();
   const abort = () => controller.abort();
   const timer = setTimeout(abort, budgetMs);
   signal?.addEventListener('abort', abort, { once: true });
   try {
-    const res = await fetchImpl(url, { cache: 'no-store', signal: controller.signal });
+    const res = await fetchImpl(url, { cache: 'no-store', redirect: 'error', signal: controller.signal });
+    if (expectedPid !== undefined && !matchesGatewayPid(res, expectedPid)) {
+      await res.body?.cancel();
+      throw new Error('unexpected gateway PID on the selected port');
+    }
     const migration = res.status === 503 ? await readMigration(res) : null;
     try { await res.arrayBuffer(); } catch (_) {}
     controller.signal.throwIfAborted();
@@ -48,6 +57,7 @@ async function probeOnce(url, fetchImpl, signal, budgetMs) {
 // the poller running; only a timeout (or a failed data migration) rejects.
 async function waitForReadiness({
   origin,
+  expectedPid,
   path: readyPath = DEFAULT_READY_PATH,
   fetchImpl = fetch,
   intervalMs = 400,
@@ -79,7 +89,7 @@ async function waitForReadiness({
       throw error;
     }
     try {
-      const { status, migration } = await probeOnce(url, fetchImpl, signal, remaining);
+      const { status, migration } = await probeOnce(url, fetchImpl, signal, remaining, expectedPid);
       if (isReadyStatus(status)) return { url, status };
       lastError = `HTTP ${status}`;
       if (migration && migration.state === 'failed' && !(migration.error && migration.error.retrying)) {
@@ -102,4 +112,4 @@ async function waitForReadiness({
   }
 }
 
-module.exports = { DEFAULT_READY_PATH, MIGRATION_TIMEOUT_MS, waitForReadiness, isReadyStatus };
+module.exports = { DEFAULT_READY_PATH, MIGRATION_TIMEOUT_MS, waitForReadiness, isReadyStatus, matchesGatewayPid };

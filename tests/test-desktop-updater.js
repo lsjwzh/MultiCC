@@ -93,6 +93,7 @@ test('installer names and selection follow the release naming convention', () =>
   assert.equal(mac.sidecar.name, 'multicc-desktop-2.13.0-macos-arm64.dmg.sha256');
   const win = updater.selectInstaller(release, { platform: 'win32', arch: 'x64' });
   assert.equal(win.installer.name, 'multicc-desktop-2.13.0-windows-x64.exe');
+  assert.equal(updater.selectInstaller({ ...release, version: '2.14.0' }, { platform: 'win32', arch: 'x64' }), null);
   // A release with no matching asset yields nothing to install.
   assert.equal(updater.selectInstaller({ version: '2.13.0', assets: [] }, { platform: 'darwin', arch: 'arm64' }), null);
 });
@@ -188,6 +189,57 @@ test('a full mac run walks check → download → checksum → install → relau
   assert.equal(quit, 1, 'the shell quits so the installer can swap the bundle');
 });
 
+function windowsUpdate(t, { sidecar, release = RELEASE, currentVersion = '2.12.0' } = {}) {
+  const workDir = tempDir();
+  t.after(() => fs.rmSync(workDir, { recursive: true, force: true }));
+  const bytes = Buffer.from('NSIS');
+  const fetchImpl = scriptedFetch({
+    [updater.RELEASES_API]: response({ json: release }),
+    'https://ex/d/win.exe': response({ chunks: [bytes] }),
+    'https://ex/d/win.exe.sha256': sidecar || response({ text: crypto.createHash('sha256').update(bytes).digest('hex') }),
+  });
+  const spawn = fakeSpawn();
+  let quits = 0;
+  const app = updater.createDesktopUpdater({
+    fetchImpl, spawn, platform: 'win32', arch: 'x64', currentVersion, workDir,
+    appPid: 4321, quitDelayMs: 0, logger: SILENT, onQuit: () => { quits++; },
+  });
+  return { app, spawn, fetchImpl, quits: () => quits };
+}
+
+test('Windows silent update waits for shutdown and requests relaunch exactly once', async t => {
+  const { app, spawn, quits } = windowsUpdate(t);
+  assert.equal((await app.start()).state, 'succeeded');
+  await assert.rejects(app.start(), { code: 'DESKTOP_UPDATE_IN_PROGRESS' });
+  assert.equal(spawn.calls.length, 1);
+  assert.deepEqual(spawn.calls[0].args, ['/S', '--updated', '--force-run', '--multicc-wait-pid=4321']);
+  assert.equal(spawn.unrefed, true);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(quits(), 1);
+  const config = require('../desktop/package.json').build.nsis;
+  const script = fs.readFileSync(path.join(__dirname, '../desktop', config.include), 'utf8');
+  assert.match(script, /!macro customInit[\s\S]*--multicc-wait-pid=[\s\S]*WaitForSingleObject/);
+});
+
+test('Windows update never installs an unverifiable download or downgrades', async t => {
+  for (const overrides of [
+    { sidecar: response({ status: 404 }) },
+    { sidecar: response({ text: 'a'.repeat(65) }) },
+    { sidecar: () => { throw new Error('offline'); } },
+    { release: { ...RELEASE, assets: RELEASE.assets.filter(a => !a.name.endsWith('.sha256')) } },
+  ]) {
+    const { app, spawn, quits } = windowsUpdate(t, overrides);
+    await assert.rejects(app.start(), { code: 'DESKTOP_CHECKSUM_UNAVAILABLE' });
+    assert.equal(app.getState().state, 'failed');
+    assert.equal(spawn.calls.length, 0);
+    assert.equal(quits(), 0);
+  }
+  const { app, fetchImpl, spawn } = windowsUpdate(t, { currentVersion: '2.100.0' });
+  await app.start();
+  assert.deepEqual(fetchImpl.calls, [updater.RELEASES_API]);
+  assert.equal(spawn.calls.length, 0);
+});
+
 test('a refused Windows installer leaves the app running and reports the launch error', async t => {
   const dir = tempDir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -204,7 +256,7 @@ test('a refused Windows installer leaves the app running and reports the launch 
     workDir: dir, quitDelayMs: 0, logger: SILENT, onQuit: () => { quit = true; },
   });
   await assert.rejects(app.start(), { code: 'DESKTOP_INSTALL_SPAWN_FAILED', message: /EACCES/ });
-  assert.deepEqual(spawn.calls[0].args, ['/S']);
+  assert.deepEqual(spawn.calls[0].args, ['/S', '--updated', '--force-run', `--multicc-wait-pid=${process.pid}`]);
   assert.equal(spawn.unrefed, undefined);
   assert.equal(app.getState().state, 'failed');
   assert.equal(app.getState().steps.find(step => step.id === 'install-app').state, 'failed');

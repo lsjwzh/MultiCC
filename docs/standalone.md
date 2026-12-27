@@ -35,7 +35,7 @@ irm https://raw.githubusercontent.com/lsjwzh/MultiCC/v2.27.22/install.ps1 | iex
 
 URL 里的 tag 就是安装的版本。两个脚本只负责各系统必须不同的下载、校验和解压；装好后全部进入同一个包内 `multicc` CLI。整条链路一次完成：下载对应平台的独立包 → 校验 `.sha256` → 解压到稳定的 `~/MultiCC`（Windows 为 `%USERPROFILE%\MultiCC`）→ 在 macOS 清除下载隔离标记 → 用**包内自带的** `multicc` 写配置（访问令牌、端口）→ 可选注册登录自启 → 启动并等待 `/readyz` → 打开浏览器。命令返回时界面已经能用；目标机器不需要 Node、npm、Homebrew、Visual Studio 或 Xcode。安装脚本本身不需要 git，但 MultiCC 会在解压后检查运行时必需的 git，缺少时给出安装指引。
 
-Windows 不是另一套产品：它下载 `multicc-standalone-<版本>-win32-x64.zip`，包内仍是同一个 `app-server/`、`launcher/`、manifest、升级器和固定 Node 22 运行时。PowerShell 只是 Windows 自带的薄安装外壳，等价于 macOS/Linux 的 `install.sh`。
+Windows 安装脚本会下载 `multicc-standalone-<版本>-win32-x64.zip`，默认在桌面创建 **MultiCC Standalone** 快捷方式。双击即可启动并打开浏览器。升级时，如果原有的 **MultiCC** 快捷方式指向这个安装目录，安装器会在原位置修复它。指向 Electron 桌面版的快捷方式会保留。
 
 ```bash
 # 想装到别处（默认 ~/MultiCC）
@@ -71,7 +71,7 @@ curl -sSL .../install.sh | bash -s -- --no-open
 | `--no-apk`、`--branch <tag>`、`--no-clone` | — | 旧命令行的兼容位：`--branch` 等价于 `--version`，`--no-clone` 等价于 `--from .`（从当前目录装），`--no-apk` 只打印一句提示（安装从来不构建 APK） |
 
 Windows 对应参数为 `-InstallDir`、`-Version`、`-From`、`-AccessToken`、
-`-Port`、`-Yes`、`-NoData`、`-AdoptData`、`-NoService`、`-NoStart`、`-NoOpen`。无参数时使用上面的一行命令；
+`-Port`、`-Yes`、`-NoData`、`-AdoptData`、`-NoService`、`-NoStart`、`-NoOpen`、`-NoShortcut`（跳过创建快捷方式）。无参数时使用上面的一行命令；
 需要传参时下载 `install.ps1` 后在 PowerShell 里执行。
 
 脚本会拒绝非空的非 MultiCC 目录，也会拒绝校验和不匹配或缺少运行时的包（宁可失败，也不装一个装不起来的包）。重复安装同一个目录是**原地替换**：先停掉在跑的实例、把旧目录挪到 `.old-<pid>` 作为回滚点，再改名就位；失败会把旧目录还原。
@@ -96,7 +96,7 @@ Windows 对应参数为 `-InstallDir`、`-Version`、`-From`、`-AccessToken`、
 
 ## 日常命令
 
-包里有一个 `multicc`（Windows 是 `multicc.cmd`）在包根目录，它是所有人面对的入口：双击包装脚本、安装脚本、文档都指向它，所以不会各自漂移。
+终端入口位于包根目录，在 Windows 上运行 `multicc.cmd`，其他系统运行 `./multicc`。Windows 桌面快捷方式和双击脚本直接调用同一份 `Resources\multicc-standalone.exe`。
 
 | 命令 | 作用 |
 |------|------|
@@ -115,7 +115,7 @@ Windows 对应参数为 `-InstallDir`、`-Version`、`-From`、`-AccessToken`、
 
 端口规则：`--port`、`PORT` 环境变量或 `multicc config set PORT <n>` 都是**明确指定**——写入 `PORT_PINNED=1`，启动时端口被占用就直接失败并说明原因；没有指定时 `PORT` 只是起始端口，从 `3000` 起找第一个空闲端口（`multicc url` 打印真实地址）。`multicc config unset PORT` 会同时清掉固定标记。
 
-Windows 上停止走的是**停止请求文件**（`standalone-launcher.stop`），不是信号：Windows 没有 SIGTERM，`process.kill` 在那里等于直接终止进程，会留下没人监管的服务端。监管进程每 500ms 轮询该请求并走同一条优雅排空路径；若它长时间不响应，包装脚本会用 `taskkill /T` 兜底收掉整棵进程树。
+Windows 上，启动器通过 `standalone-launcher.stop` 文件接收停止请求，关闭与网关之间的管道并等待网关退出。若停止超时，请查看 `logs/standalone.log`。同一个数据目录只运行一个启动器，连续双击时会等待已启动的网关就绪。
 
 图形化/双击入口在各平台仍然存在，但它们只是上面这些命令的包装：
 
@@ -152,7 +152,7 @@ cd multicc-standalone-<版本>-darwin-x64
 ./multicc start
 ```
 
-解压后体积约 270 MB（含约 124 MB 的 Node 运行时与约 146 MB 的服务端依赖），压缩包约 62 MB（darwin 实测；Windows zip 约 63 MB，其它平台略有差异）。请**整体解压**：`.app` 里的运行时和包装脚本必须保持相对位置。
+请整体解压并保留启动脚本与原生可执行文件的相对位置。
 
 ## 数据、配置与日志
 
@@ -167,9 +167,9 @@ cd multicc-standalone-<版本>-darwin-x64
 | 日志 | `logs/server-<时间>.log`、`logs/standalone.log`（监管进程）、`logs/multicc.log`（`multicc` 命令）、`logs/service.log`（开机自启） | 同上 |
 | 运行时信息 | `desktop-runtime.json`、`standalone-launcher.pid`（正常退出即消失） | 同上 |
 
-位置由 `multicc status` 直接打印，不用猜。旧版（便携版）用的是 `MultiCCPortable` 目录：如果它已存在而新目录还没有，独立版会**继续用它**，不会把已有会话藏起来。`MULTICC_STANDALONE_HOME` 可以整体覆盖数据目录；旧变量名 `MULTICC_PORTABLE_HOME` 仍然生效。
+位置由 `multicc status --json` 直接打印，不用猜。旧版（便携版）用的是 `MultiCCPortable` 目录：如果它已存在而新目录还没有，独立版会**继续用它**，不会把已有会话藏起来。`MULTICC_STANDALONE_HOME` 可以整体覆盖数据目录；旧变量名 `MULTICC_PORTABLE_HOME` 仍然生效。
 
-安全默认与桌面版一致：服务端只监听 `127.0.0.1`（环境变量里的 `HOST` 会被强制覆盖回 loopback），同一个数据目录同时只允许一个实例；重复启动会复用已在运行的实例，而不是抢端口和 SQLite 文件。独立版以 `MULTICC_DESKTOP=1` 运行，但升级由它自己完成：网页里的「升级」按钮和下面的 `multicc update` 走的是同一条路径。
+如果只需本机访问，请在 `multicc.env` 中设置 `HOST=127.0.0.1`。未指定监听地址和远程访问设置时，安装器生成的访问令牌会启用局域网监听。独立版以 `MULTICC_DESKTOP=1` 运行，网页里的「升级」按钮和终端命令 `multicc update` 使用同一套独立版升级流程。
 
 ## 升级
 
@@ -215,7 +215,7 @@ curl -fsSL https://raw.githubusercontent.com/lsjwzh/MultiCC/main/install.sh | ba
   ```
 
   卸载独立版时，这些 CLI 连同数据目录都不受 `MultiCC.app` 删除影响。
-- **Windows 用 zip 分发**：资源管理器双击解压即可。Windows 包里的运行时是 `Resources\runtime\node.exe`（官方 win-x64 压缩包没有 `bin/` 层），入口是包根的 `multicc.cmd`。
+- **Windows 手动解压**。在资源管理器里选择「全部提取」，保留 `Resources` 目录和脚本的相对位置。双击 `Start-MultiCC.cmd` 即可启动。
 
 ## macOS 磁盘权限（TCC）：为什么「给权限」常常给不上
 

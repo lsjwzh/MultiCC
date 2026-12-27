@@ -196,7 +196,7 @@ test('install.sh unpacks, configures, starts, and safely replaces a previous ins
   assert.equal(fs.existsSync(path.join(installDir, fixture.name)), false,
     'the archive directory level must be stripped, not nested');
   const shortcutName = PLATFORM === 'darwin' ? 'MultiCC.app'
-    : PLATFORM === 'win32' ? 'MultiCC.lnk' : 'MultiCC.desktop';
+    : PLATFORM === 'win32' ? 'MultiCC Standalone.lnk' : 'MultiCC.desktop';
   assert.equal(fs.existsSync(path.join(home, 'Desktop', shortcutName)), true,
     'a normal install must leave a one-click launcher on the desktop');
 
@@ -754,8 +754,12 @@ test('install.ps1 is the native Windows path over the same standalone contract',
   assert.match(source, /\[switch\]\$NoData/,
     'Windows needs the POSIX --no-data escape hatch too');
   assert.match(source, /\[switch\]\$NoShortcut/);
+  assert.match(source, /'MultiCC Standalone\.lnk'/, 'distinct from the Electron desktop shortcut');
+  assert.match(source, /\$oldTarget -eq \$wrapper -or \$oldTarget -eq \$target/);
   assert.match(source, /CreateShortcut\(\$shortcutPath\)/,
     'the native Windows installer must create a desktop launcher');
+  assert.match(source, /\$target = Join-Path \$Root 'Resources\\multicc-standalone\.exe'/);
+  assert.match(source, /\$shortcut\.Arguments = 'start'/, 'the bare launcher prints help and exits');
   assert.match(source, /function Copy-LegacyDataAcross/,
     "the old installation's data must be brought across, or a Windows upgrade looks empty");
   assert.match(source, /Split-Path -Parent \$envFile\) 'data'/,

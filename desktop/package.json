@@ -87,6 +87,7 @@
       "artifactName": "multicc-desktop-${version}-windows-${arch}.${ext}"
     },
     "nsis": {
+      "include": "build/multicc-update.nsh",
       "oneClick": true,
       "perMachine": false,
       "allowToChangeInstallationDirectory": false,
