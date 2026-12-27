@@ -97,8 +97,9 @@ test('the current tracked tree satisfies the ratcheted budget', () => {
   // back under 3000) means shrinking this list in the same commit.
   // run-config.js retired its debt in the smart-routing batch (2984 < 3000).
   // chat_provider.dart retired its debt when the staged-send cluster moved to
-  // chat_provider_staged_send.dart (2883 < 3000) — no migration debt remains.
-  assert.deepEqual(result.debts.map(entry => entry.file), [
-    'tests/test-chat-event-controller.js',
-  ]);
+  // chat_provider_staged_send.dart (2883 < 3000).
+  // tests/test-chat-event-controller.js retired its debt when the shared DOM
+  // fixture moved to tests/helpers/chat-controller-fixture.js (2993 < 3000) —
+  // no migration debt remains.
+  assert.deepEqual(result.debts.map(entry => entry.file), []);
 });
