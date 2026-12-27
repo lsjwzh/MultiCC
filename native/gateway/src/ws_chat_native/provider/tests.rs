@@ -579,11 +579,16 @@ async fn claude_open_sets_settings_override_path_and_blanks_absent_routing_keys(
         .as_str()
         .unwrap()
         .starts_with("http://127.0.0.1:"));
-    let guard_bin = multicc_core::desktop_guard::bin_dir(&dir);
-    assert!(launch.env["PATH"]
-        .as_str()
-        .unwrap()
-        .starts_with(guard_bin.to_str().unwrap()));
+    // The desktop guard only installs POSIX sh stubs, so the override PATH is
+    // populated on Unix alone; on Windows `session_path` stays unset.
+    #[cfg(unix)]
+    {
+        let guard_bin = multicc_core::desktop_guard::bin_dir(&dir);
+        assert!(launch.env["PATH"]
+            .as_str()
+            .unwrap()
+            .starts_with(guard_bin.to_str().unwrap()));
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

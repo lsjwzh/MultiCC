@@ -214,18 +214,16 @@ fn format_turn_prompt_notice(result: &SyncResult) -> Option<String> {
 /// Spawn a non-blocking background `ff-only` sync for a single session.
 pub(crate) fn spawn_background_ff_only(app: Arc<App>, session_id: String) {
     tokio::spawn(async move {
-        let _ = run_fast_forward_only(app, session_id).await;
+        let _ = retry_fast_forward_only(app, session_id, false).await;
     });
 }
 
-/// Execute one non-blocking `ff-only` sync pass. Skips immediately if locks
-/// are contended, the worktree is busy, or the branch has local commits.
-pub(crate) async fn run_fast_forward_only(
-    app: Arc<App>,
-    requested_session_id: String,
-) -> Option<SyncResult> {
-    run_fast_forward_only_inner(app, requested_session_id, false).await
-}
+/// Attempts for one triggered `ff-only` sync: turn finalization and the
+/// winding-down shell worker briefly hold the lifecycle/session/repo locks,
+/// and a single try-lock pass would then skip the sync permanently with no
+/// later re-trigger.
+const FF_ONLY_ATTEMPTS: usize = 8;
+const FF_ONLY_RETRY_DELAY_MS: u64 = 250;
 
 /// Post-turn variant of `run_fast_forward_only`: mirrors `auto_commit::run`'s
 /// busy check by allowing the owning session's winding-down `shell_worker`
@@ -234,7 +232,37 @@ pub(crate) async fn run_fast_forward_only_after_turn(
     app: Arc<App>,
     requested_session_id: String,
 ) -> Option<SyncResult> {
-    run_fast_forward_only_inner(app, requested_session_id, true).await
+    retry_fast_forward_only(app, requested_session_id, true).await
+}
+
+/// Run one `ff-only` sync pass, retrying briefly while locks stay contended.
+/// A completed attempt (including skip outcomes such as dirty or ahead)
+/// returns immediately; only `None` (contention or changed eligibility)
+/// retries, so a quiet clean-behind worktree still converges.
+async fn retry_fast_forward_only(
+    app: Arc<App>,
+    requested_session_id: String,
+    allow_self_shell_worker: bool,
+) -> Option<SyncResult> {
+    let mut last = None;
+    for attempt in 1..=FF_ONLY_ATTEMPTS {
+        last = run_fast_forward_only_inner(
+            Arc::clone(&app),
+            requested_session_id.clone(),
+            allow_self_shell_worker,
+        )
+        .await;
+        if last.is_some() {
+            return last;
+        }
+        if attempt < FF_ONLY_ATTEMPTS {
+            tokio::time::sleep(std::time::Duration::from_millis(FF_ONLY_RETRY_DELAY_MS)).await;
+        }
+    }
+    eprintln!(
+        "[multicc] background ff-only sync {requested_session_id} skipped after {FF_ONLY_ATTEMPTS} attempts (locks stayed contended)"
+    );
+    last
 }
 
 async fn run_fast_forward_only_inner(

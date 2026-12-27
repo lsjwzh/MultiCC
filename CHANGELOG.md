@@ -11,6 +11,7 @@ All notable changes to MultiCC are documented in this file.
 - Upgrade Android and iOS to **2.50.23 (build 227)** with the Built-in AI Executor CLI option and refreshed CLI display names.
 - Fix provider switching, session listing, and gateway stability: keep Codex model ownership and session profile binding scoped to the selected provider on switches, include OpenCode native entries in the smart pool and switch to Auto mode when applying automatic presets, tolerate reclaimed source sessions when listing `/api/sessions`, export `quickCli` in the Air console, raise the macOS `launchd` `NumberOfFiles` limit to `10240`, and add gateway performance/resilience improvements (SWR AGY quota caching, Aux job queue pruning, compact session writes, CLI catalog negative cache, paired-machine proxy cooldown circuit breaker, and session-list caching).
 - Fix the runtime-write inventory anchor for the portable Git directory after its logic moved into `multicc_core::git_binary`, and raise the generated i18n catalog line budget.
+- Stabilize the Rust kernels gate across platforms: retry the background `ff-only` worktree sync briefly instead of silently skipping it while turn-finalization locks are still contended, and scope the desktop-guard PATH launch assertion to Unix, where the guard stubs exist.
 
 ## v2.27.22 - Per-line stream idle timeout for Codex lanes and Gemini optional plugins (2026-12-23)
 
