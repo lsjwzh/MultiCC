@@ -1,7 +1,36 @@
-//! Windows installer discovery. Called on a worker thread; never changes the
-//! registry or the caller's environment and never launches an executable.
+//! Windows filename rules and read-only installer discovery.
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf, time::SystemTime};
+
+/// A single Win32 filename component. Device names remain reserved with an
+/// extension, including the superscript forms of COM1..3 and LPT1..3.
+pub fn valid_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name.ends_with([' ', '.'])
+        || name.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*'])
+        || name.chars().any(|c| c < ' ')
+        || name.encode_utf16().count() > 255
+    {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return false;
+    }
+    !matches!(
+        stem.strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT")),
+        Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+    )
+}
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,6 +113,48 @@ pub fn scan(input: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn windows_filename_rules_cover_devices_streams_and_trailing_dots() {
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "con",
+            "NuL.txt",
+            "PRN .md",
+            "aux.tar.gz",
+            "COM9",
+            "lpt¹.txt",
+            "COM²",
+            "LPT³",
+            "CoNout$",
+            "note.md:stream",
+            "a|b",
+            "a?b",
+            "a*b",
+            "a<b",
+            "a>b",
+            "a\"b",
+            "a/b",
+            "a\\b",
+            "a\u{1f}b",
+            "a.",
+            "a ",
+        ] {
+            assert!(!valid_filename(invalid), "{invalid:?}");
+        }
+        for valid in [
+            "COM10",
+            "console.md",
+            ".gitignore",
+            "中文 记录.md",
+            "file.1",
+        ] {
+            assert!(valid_filename(valid), "{valid}");
+        }
+        assert!(!valid_filename(&"a".repeat(256)));
+    }
 
     struct Fixture(PathBuf);
     impl Fixture {

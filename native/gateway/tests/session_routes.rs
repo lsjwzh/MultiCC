@@ -24,6 +24,31 @@ use serde_json::{json, Value};
 
 const ACCESS: &str = "session-routes-no-node";
 
+#[cfg(windows)]
+#[test]
+fn windows_terminal_batch_runs_with_inherited_cwd_and_preserves_exit_code() {
+    let dir = std::env::temp_dir().join(format!(
+        "multicc batch {}",
+        multicc_core::random_id::random_uuid_v4().unwrap()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let script = dir.join("fake cli.CMD");
+    fs::write(&script, b"@echo off\r\nif not \"%~1\"==\"one & two\" exit /b 9\r\necho ok>ran.txt\r\nexit /b 17\r\n").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_multicc-gateway"))
+        .arg(multicc_gateway::cli_bin::TERMINAL_BATCH_COMMAND)
+        .arg(&script)
+        .arg("one & two")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(17), "{result:?}");
+    assert_eq!(
+        fs::read_to_string(dir.join("ran.txt")).unwrap().trim(),
+        "ok"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
 fn init_git_repo(repo: &Path) {
     fs::create_dir_all(repo).unwrap();
     let run_git = |args: &[&str]| {

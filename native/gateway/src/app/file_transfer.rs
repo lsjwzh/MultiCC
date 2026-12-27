@@ -812,7 +812,8 @@ fn upload_extension(name: &str) -> String {
         .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '.')
         .take(12)
         .collect();
-    if cleaned.is_empty() {
+    // A lone dot (e.g. a non-ASCII extension) disappears on Win32.
+    if cleaned.is_empty() || cleaned == "." {
         ".bin".to_string()
     } else if cleaned.starts_with('.') {
         cleaned
@@ -835,6 +836,31 @@ fn unique_name(extension: &str) -> Result<String, Failure> {
     Ok(format!("multicc_{}_{hex}{extension}", now_ms()))
 }
 
+#[cfg(windows)]
+fn publish_upload(staging: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    // Both names are generated in the same directory. Flags 0 disallow
+    // replacement and cross-volume copies, including on FAT/exFAT without links.
+    let wide = |path: &std::path::Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    // canonicalize returns an extended-length directory path even when TEMP
+    // itself was given in ordinary drive-letter or UNC form.
+    let parent = std::fs::canonicalize(staging.parent().unwrap_or(std::path::Path::new(".")))?;
+    let from = wide(&parent.join(staging.file_name().unwrap_or_default()));
+    let to = wide(&parent.join(target.file_name().unwrap_or_default()));
+    // SAFETY: both UTF-16 buffers are nul-terminated and live through the call.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn write_exclusive(target: &str, data: &[u8]) -> std::io::Result<()> {
     let target = std::path::Path::new(target);
     let staging = target.with_file_name(format!(
@@ -851,9 +877,14 @@ fn write_exclusive(target: &str, data: &[u8]) -> std::io::Result<()> {
     let mut handle = options.open(&staging)?;
     let result = handle.write_all(data).and_then(|_| handle.sync_all());
     drop(handle);
-    // Linking publishes a complete file without overwriting an existing path.
+    // Publish only complete files and never overwrite an existing path.
+    #[cfg(windows)]
+    let result = result.and_then(|_| publish_upload(&staging, target));
+    #[cfg(not(windows))]
     let result = result.and_then(|_| std::fs::hard_link(&staging, target));
-    let _ = std::fs::remove_file(&staging);
+    if !cfg!(windows) || result.is_err() {
+        let _ = std::fs::remove_file(&staging);
+    }
     result
 }
 
@@ -1008,6 +1039,28 @@ mod tests {
         assert_eq!(upload_extension("a"), ".bin");
         assert_eq!(upload_extension("a.t?x"), ".tx");
         assert_eq!(upload_extension(".hidden"), ".bin");
+        assert_eq!(upload_extension("报告.中文"), ".bin");
+        assert_eq!(upload_extension("name."), ".bin");
+    }
+
+    #[test]
+    fn upload_publish_does_not_replace_an_existing_file() {
+        let target = std::env::temp_dir().join(format!(
+            "multicc upload 中文 {}.bin",
+            multicc_core::random_id::random_uuid_v4().unwrap()
+        ));
+        let name = target.to_str().unwrap();
+        write_exclusive(name, b"complete").unwrap();
+        let error = write_exclusive(name, b"overwrite").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&target).unwrap(), b"complete");
+        assert!(!target
+            .with_file_name(format!(
+                ".upload-{}",
+                target.file_name().unwrap().to_string_lossy()
+            ))
+            .exists());
+        std::fs::remove_file(target).unwrap();
     }
 
     #[test]

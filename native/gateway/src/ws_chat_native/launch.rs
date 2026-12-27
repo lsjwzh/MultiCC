@@ -96,15 +96,18 @@ pub(super) fn compose_claude_system_prompt(
     multicc_core::host_prompts::compose_system_prompt(role_prompt, !is_system_session)
 }
 
-pub(super) fn launch_options(state: &Session) -> StartInput {
-    let record = &state.stored.record;
-    let is_system_session = matches!(
-        super::store::text(record, "type").as_str(),
-        "aux" | "gateway"
-    );
-    let env = std::env::vars()
-        .filter(|(key, _)| {
-            key.starts_with("ANTHROPIC_")
+fn claude_child_env(
+    vars: impl IntoIterator<Item = (String, String)>,
+    windows: bool,
+) -> Map<String, Value> {
+    vars.into_iter()
+        .filter_map(|(mut key, value)| {
+            // Windows exposes the spelling used by the parent (often "Path").
+            // Use one canonical key so later per-session overrides replace it.
+            if windows {
+                key.make_ascii_uppercase();
+            }
+            let keep = key.starts_with("ANTHROPIC_")
                 || key.starts_with("CLAUDE_CODE_")
                 || matches!(
                     key.as_str(),
@@ -128,9 +131,23 @@ pub(super) fn launch_options(state: &Session) -> StartInput {
                         | "http_proxy"
                         | "no_proxy"
                 )
+                || (windows
+                    && matches!(
+                        key.as_str(),
+                        "COMSPEC" | "WINDIR" | "APPDATA" | "LOCALAPPDATA"
+                    ));
+            keep.then_some((key, Value::String(value)))
         })
-        .map(|(key, value)| (key, Value::String(value)))
-        .collect::<Map<_, _>>();
+        .collect()
+}
+
+pub(super) fn launch_options(state: &Session) -> StartInput {
+    let record = &state.stored.record;
+    let is_system_session = matches!(
+        super::store::text(record, "type").as_str(),
+        "aux" | "gateway"
+    );
+    let env = claude_child_env(std::env::vars(), cfg!(windows));
     StartInput {
         binary: claude_binary(),
         binary_args: crate::cli_bin::launch_env_args("CLAUDE_ARGS"),
@@ -470,6 +487,27 @@ fn available(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_claude_child_keeps_mixed_case_path_without_gateway_secrets() {
+        let vars = [
+            ("Path", r"C:\tools;D:\git"),
+            ("ComSpec", "cmd.exe"),
+            ("SystemRoot", r"C:\Windows"),
+            ("Access_Token", "private"),
+            ("http_proxy", "proxy"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()));
+        let env = claude_child_env(vars.clone(), true);
+        assert_eq!(env["PATH"], r"C:\tools;D:\git");
+        assert_eq!(env["COMSPEC"], "cmd.exe");
+        assert_eq!(env["SYSTEMROOT"], r"C:\Windows");
+        assert_eq!(env["HTTP_PROXY"], "proxy");
+        assert_eq!(env.len(), 4);
+        let unix = claude_child_env(vars, false);
+        assert!(!unix.contains_key("Path"));
+        assert_eq!(unix["http_proxy"], "proxy");
+    }
 
     #[test]
     fn availability_covers_every_chat_lane() {

@@ -13,6 +13,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -65,11 +66,14 @@ function scriptedFetch(routes) {
   return impl;
 }
 
-function fakeSpawn() {
+function fakeSpawn(error = null) {
   const calls = [];
   const spawn = (command, args, options) => {
     calls.push({ command, args, options });
-    return { unref() {}, on() {} };
+    const child = new EventEmitter();
+    child.unref = () => { spawn.unrefed = true; };
+    process.nextTick(() => error ? child.emit('error', error) : child.emit('spawn'));
+    return child;
   };
   spawn.calls = calls;
   return spawn;
@@ -182,6 +186,39 @@ test('a full mac run walks check → download → checksum → install → relau
   // Quit is deferred a tick so the final snapshot flushes first.
   await new Promise(resolve => setTimeout(resolve, 5));
   assert.equal(quit, 1, 'the shell quits so the installer can swap the bundle');
+});
+
+test('a refused Windows installer leaves the app running and reports the launch error', async t => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const bytes = Buffer.from('NSIS');
+  const fetchImpl = scriptedFetch({
+    [updater.RELEASES_API]: response({ json: RELEASE }),
+    'https://ex/d/win.exe': response({ chunks: [bytes] }),
+    'https://ex/d/win.exe.sha256': response({ text: crypto.createHash('sha256').update(bytes).digest('hex') }),
+  });
+  const spawn = fakeSpawn(Object.assign(new Error('spawn EACCES'), { code: 'EACCES' }));
+  let quit = false;
+  const app = updater.createDesktopUpdater({
+    fetchImpl, spawn, platform: 'win32', arch: 'x64', currentVersion: '2.12.0',
+    workDir: dir, quitDelayMs: 0, logger: SILENT, onQuit: () => { quit = true; },
+  });
+  await assert.rejects(app.start(), { code: 'DESKTOP_INSTALL_SPAWN_FAILED', message: /EACCES/ });
+  assert.deepEqual(spawn.calls[0].args, ['/S']);
+  assert.equal(spawn.unrefed, undefined);
+  assert.equal(app.getState().state, 'failed');
+  assert.equal(app.getState().steps.find(step => step.id === 'install-app').state, 'failed');
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(quit, false);
+});
+
+test('a download destination that cannot be opened is a handled failure', async t => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  await assert.rejects(updater.downloadToFile({
+    url: 'https://ex/d/win.exe', destPath: dir,
+    fetchImpl: async () => response({ chunks: ['NSIS'] }),
+  }), { code: 'DESKTOP_DOWNLOAD_FAILED' });
 });
 
 test('a checksum mismatch fails the run before anything is installed', async () => {

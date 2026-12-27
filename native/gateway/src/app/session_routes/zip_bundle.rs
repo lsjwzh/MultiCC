@@ -219,6 +219,7 @@ pub(super) fn is_safe_segment(value: &str) -> bool {
     !trimmed.is_empty()
         && trimmed != "."
         && trimmed != ".."
+        && (!cfg!(windows) || multicc_core::windows_tools::valid_filename(value))
         && !trimmed.contains(['/', '\\', '\0'])
         && trimmed
             .bytes()

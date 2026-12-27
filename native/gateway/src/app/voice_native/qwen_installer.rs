@@ -42,6 +42,15 @@ fn current_platform_key() -> String {
 
 fn node_artifact(key: &str) -> Option<NodeArtifact> {
     match key {
+        // Official nodejs.org/dist/v24.15.0/SHASUMS256.txt, Windows ZIP archives.
+        "windows-x64" => Some(NodeArtifact {
+            file: "node-v24.15.0-win-x64.zip",
+            sha256: "cc5149eabd53779ce1e7bdc5401643622d0c7e6800ade18928a767e940bb0e62",
+        }),
+        "windows-arm64" => Some(NodeArtifact {
+            file: "node-v24.15.0-win-arm64.zip",
+            sha256: "c9eb7402eda26e2ba7e44b6727fc85a8de56c5095b1f71ebd3062892211aa116",
+        }),
         "darwin-arm64" => Some(NodeArtifact {
             file: "node-v24.15.0-darwin-arm64.tar.gz",
             sha256: "372331b969779ab5d15b949884fc6eaf88d5afe87bde8ba881d6400b9100ffc4",
@@ -60,6 +69,26 @@ fn node_artifact(key: &str) -> Option<NodeArtifact> {
         }),
         _ => None,
     }
+}
+
+fn node_paths(dir: &Path, windows: bool) -> (PathBuf, PathBuf) {
+    let (node, lib) = if windows {
+        (dir.join("node.exe"), dir.to_owned())
+    } else {
+        (dir.join("bin/node"), dir.join("lib"))
+    };
+    (node, lib.join("node_modules/npm/bin/npm-cli.js"))
+}
+
+pub(super) fn node_search_path(node: &Path) -> std::ffi::OsString {
+    let inherited = std::env::var_os("PATH");
+    std::env::join_paths(
+        node.parent()
+            .map(Path::to_owned)
+            .into_iter()
+            .chain(inherited.iter().flat_map(std::env::split_paths)),
+    )
+    .unwrap_or_else(|_| inherited.unwrap_or_default())
 }
 
 #[derive(Debug, Clone)]
@@ -148,15 +177,12 @@ impl QwenAudioInstaller {
             || directory.contains('/')
             || directory.contains('\\')
             || directory.contains("..")
+            || (cfg!(windows) && !multicc_core::windows_tools::valid_filename(directory))
         {
             return None;
         }
         let base = self.versions_dir().join(directory);
-        let node_path = if cfg!(windows) {
-            base.join("node").join("node.exe")
-        } else {
-            base.join("node").join("bin").join("node")
-        };
+        let (node_path, _) = node_paths(&base.join("node"), cfg!(windows));
         let package_root = base
             .join("app")
             .join("node_modules")
@@ -376,8 +402,23 @@ impl QwenAudioInstaller {
         let node_dir = stage.join("node");
         fs::create_dir_all(&node_dir)
             .map_err(|_| InstallerError::from_code("archive_extract_failed"))?;
-        let extract = tokio::process::Command::new("tar")
-            .arg("-xzf")
+        // Windows ships bsdtar with ZIP support. A GNU tar ahead of it on
+        // PATH (e.g. from developer tools) cannot unpack the Windows archive.
+        #[cfg(windows)]
+        let tar = PathBuf::from(
+            std::env::var_os("SystemRoot")
+                .ok_or_else(|| InstallerError::from_code("archive_extract_failed"))?,
+        )
+        .join("System32")
+        .join("tar.exe");
+        #[cfg(not(windows))]
+        let tar = "tar";
+        let extract = tokio::process::Command::new(tar)
+            .arg(if artifact.file.ends_with(".zip") {
+                "-xf"
+            } else {
+                "-xzf"
+            })
             .arg(&archive)
             .arg("--strip-components=1")
             .arg("-C")
@@ -404,19 +445,8 @@ impl QwenAudioInstaller {
         state_file::write_json_atomic(&app_dir.join("package.json"), &pkg_manifest)
             .map_err(|_| InstallerError::from_code("package_install_failed"))?;
 
-        let node_bin_dir = node_dir.join("bin");
-        let node_path = node_bin_dir.join("node");
-        let npm_cli = node_dir
-            .join("lib")
-            .join("node_modules")
-            .join("npm")
-            .join("bin")
-            .join("npm-cli.js");
-        let path_env = format!(
-            "{}:{}",
-            node_bin_dir.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
+        let (node_path, npm_cli) = node_paths(&node_dir, cfg!(windows));
+        let path_env = node_search_path(&node_path);
         let install_out = tokio::process::Command::new(&node_path)
             .arg(&npm_cli)
             .args([
@@ -547,4 +577,33 @@ fn executable_mode(meta: &fs::Metadata) -> bool {
 #[cfg(not(unix))]
 fn executable_mode(_meta: &fs::Metadata) -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_node_artifacts_match_the_zip_layout() {
+        for arch in ["x64", "arm64"] {
+            let artifact = node_artifact(&format!("windows-{arch}")).unwrap();
+            assert_eq!(
+                artifact.file,
+                format!("node-v{QWEN_AUDIO_NODE_VERSION}-win-{arch}.zip")
+            );
+            assert_eq!(artifact.sha256.len(), 64);
+        }
+        assert!(node_artifact("windows-x86").is_none());
+        let root = std::env::temp_dir().join("MultiCC 语音");
+        let (node, npm) = node_paths(&root, true);
+        assert_eq!(node, root.join("node.exe"));
+        assert_eq!(npm, root.join("node_modules/npm/bin/npm-cli.js"));
+        assert_eq!(
+            std::env::split_paths(&node_search_path(&node)).next(),
+            Some(root.clone())
+        );
+        let (node, npm) = node_paths(&root, false);
+        assert_eq!(node, root.join("bin/node"));
+        assert_eq!(npm, root.join("lib/node_modules/npm/bin/npm-cli.js"));
+    }
 }

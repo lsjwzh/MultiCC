@@ -35,9 +35,38 @@ function Check([string]$what, [bool]$ok) {
 $work = Join-Path $Fixture 'work'
 $legacy = Join-Path $work 'MultiCC'
 $target = Join-Path $Fixture 'target'
-$userData = Join-Path $Fixture 'userdata'
+$userData = Join-Path $Fixture ('userdata ' + [char]0x4E2D + [char]0x6587)
 $fakeCommand = Join-Path $Fixture 'fake-multicc.ps1'
-Set-Content -LiteralPath $fakeCommand -Value "Write-Output '$(Join-Path $userData 'multicc.env')'"
+Set-Content -LiteralPath $fakeCommand -Encoding UTF8 -Value "Write-Output '$(Join-Path $userData 'multicc.env')'"
+
+Write-Host 'Get-InstallWorkDirectory'
+$stage = Get-InstallWorkDirectory ($target + [IO.Path]::DirectorySeparatorChar) $legacy
+Check 'staging and target share a parent' ((Split-Path -Parent $stage) -eq $Fixture)
+Check 'concurrent attempts get different paths' ((Get-InstallWorkDirectory $target '') -ne $stage)
+$rejected = $false
+try { Get-InstallWorkDirectory $target $Fixture } catch { $rejected = $_.Exception.Message -like '*-From*' }
+Check 'does not copy the staging directory into itself' $rejected
+$rejected = $false
+try { Get-InstallWorkDirectory ([IO.Path]::GetPathRoot($target)) '' } catch { $rejected = $_.Exception.Message -like '*root*' }
+Check 'rejects a volume root' $rejected
+
+# Exercise the actual redirected native process path on the POSIX test host.
+if ([IO.Path]::DirectorySeparatorChar -eq '/') {
+    $resources = Join-Path $Fixture 'Resources'
+    [IO.Directory]::CreateDirectory($resources) | Out-Null
+    $cli = Join-Path $resources 'multicc-standalone.exe'
+    $env:MULTICC_FIXTURE_CONFIG = Join-Path $userData 'multicc.env'
+    [IO.File]::WriteAllText($cli, @'
+#!/bin/sh
+[ "$1" = config ] && [ "$2" = path ] || exit 1
+echo "$MULTICC_FIXTURE_CONFIG"
+'@)
+    & chmod +x $cli
+}
+
+$encoding = [Console]::OutputEncoding
+Check 'config path keeps Unicode' ((Get-MultiCCConfigPath $fakeCommand) -eq (Join-Path $userData 'multicc.env'))
+Check 'restores the console encoding' ([Console]::OutputEncoding.CodePage -eq $encoding.CodePage)
 
 Write-Host 'Find-LegacyElsewhere'
 Set-Location -LiteralPath $work

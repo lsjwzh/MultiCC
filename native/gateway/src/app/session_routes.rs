@@ -183,6 +183,17 @@ pub(crate) async fn prepare_terminal_restart(app: &App, id: &str) -> Result<Valu
 /// environment on the TerminalSpec owned by the PTY caller.
 pub(crate) fn terminal_command_for_session<'a>(
     record: &'a Value,
+    options: TerminalOptions<'a>,
+) -> Result<TerminalCommand, String> {
+    let command = provider_terminal_command(record, options)?;
+    if cfg!(windows) {
+        return command.for_windows_pty();
+    }
+    Ok(command)
+}
+
+fn provider_terminal_command<'a>(
+    record: &'a Value,
     mut options: TerminalOptions<'a>,
 ) -> Result<TerminalCommand, String> {
     if let Some(flow) = record["loginFlow"].as_str() {

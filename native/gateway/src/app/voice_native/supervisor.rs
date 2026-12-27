@@ -382,19 +382,14 @@ impl QwenAudioSupervisor {
             });
         }
 
-        let node_bin_dir = runtime
-            .node_path
-            .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let path_env = if node_bin_dir.is_empty() {
-            std::env::var("PATH").unwrap_or_default()
-        } else {
-            format!(
-                "{node_bin_dir}:{}",
-                std::env::var("PATH").unwrap_or_default()
-            )
-        };
+        let path_env = super::qwen_installer::node_search_path(&runtime.node_path);
+
+        #[cfg(windows)]
+        for key in ["SystemRoot", "windir", "ComSpec", "PATHEXT", "USERPROFILE"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
 
         let acp_command = self.gateway_bin();
         let acp_args = serde_json::to_string(&["voice-acp-agent"]).unwrap_or_else(|_| "[]".into());
