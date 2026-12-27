@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:xterm/xterm.dart';
 
@@ -99,6 +100,22 @@ class _TerminalScreenState extends State<TerminalScreen> {
     _terminal.ctrlArmed.value = false;
     _terminal.textInput(macro.text);
     if (macro.sendEnter) _terminal.keyInput(TerminalKey.enter);
+  }
+
+  /// Paste the local clipboard into the remote PTY without submitting it.
+  /// Keeping this on the same textInput path as the IME preserves multi-line
+  /// paste behavior and the terminal's normal output callback.
+  Future<void> _pasteClipboard() async {
+    try {
+      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      final text = data?.text;
+      if (text == null || text.isEmpty) return;
+      _terminal.ctrlArmed.value = false;
+      _terminal.textInput(text);
+    } catch (_) {
+      // Clipboard access can be denied by the platform. The terminal remains
+      // usable through the regular keyboard in that case.
+    }
   }
 
   Future<void> _manageMacros() async {
@@ -378,6 +395,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
               voiceEnabled: _connState == TerminalConnectionState.connected,
               terminal: _terminal,
               ctrlArmed: _terminal.ctrlArmed,
+              onPaste: _pasteClipboard,
               macros: _macros,
               onMacro: _sendMacro,
               onEditMacros: _manageMacros,
@@ -666,11 +684,15 @@ class TerminalKeyBar extends StatelessWidget {
   /// 传了才在最左显示麦克风键（语音输入）；[voiceEnabled] 是连接态门禁。
   final VoiceComposerController? voice;
   final bool voiceEnabled;
+  /// Reads the local clipboard and inserts it into the terminal. Kept as a
+  /// callback so the bar remains easy to exercise without a full screen.
+  final VoidCallback? onPaste;
   const TerminalKeyBar({
     super.key,
     required this.terminal,
     this.voice,
     this.voiceEnabled = true,
+    this.onPaste,
     this.ctrlArmed,
     this.macros = const [],
     this.onMacro,
@@ -699,6 +721,8 @@ class TerminalKeyBar extends StatelessWidget {
                   _Key('⌫', () => terminal.keyInput(TerminalKey.backspace),
                       repeat: true),
                   _Key('Enter', () => terminal.keyInput(TerminalKey.enter)),
+                  if (onPaste != null)
+                    _Key('粘贴', onPaste!, tooltip: '粘贴本机剪贴板'),
                   // Ctrl+C 留成一颗实体键：中断跑飞的命令是安全操作，不该要两步。
                   _Key(
                     'Ctrl+C',
