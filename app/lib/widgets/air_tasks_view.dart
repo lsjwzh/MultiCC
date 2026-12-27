@@ -161,7 +161,6 @@ class _AirTasksViewState extends State<AirTasksView>
   bool _capacityError = false;
   bool _loading = false, _submitting = false, _foreground = true;
   bool _openingTerminal = false;
-  bool _creatingTerminal = false;
   bool _reclaiming = false;
   bool _pushing = false;
   bool _committing = false;
@@ -351,6 +350,14 @@ class _AirTasksViewState extends State<AirTasksView>
     });
   }
 
+  SessionManager? _maybeSessionManager() {
+    try {
+      return context.read<SessionManager>();
+    } on ProviderNotFoundException {
+      return null;
+    }
+  }
+
   /// 点击后立即显示加载页，再解析可续接的会话；只读记录回到原来的会话。
   Future<void> _open(AirTask task) => _openTask(task.id);
 
@@ -363,8 +370,12 @@ class _AirTasksViewState extends State<AirTasksView>
     _tourKey.currentState?.handOffToChat();
     final mgr = context.read<SessionManager>();
     final task = _data?.tasks.where((task) => task.id == taskId).firstOrNull;
+    final dirName = task != null
+        ? (_data?.directoryOf(task.dirId)?.name ?? '')
+        : '';
     final opened = await mgr.openChatAfterLoad(
       title: task?.title ?? t('chatOpeningTask'),
+      dirName: dirName,
       load: () => _service.openTaskSession(
         taskId,
         cachedSession: (id) =>
@@ -567,24 +578,15 @@ class _AirTasksViewState extends State<AirTasksView>
     ),
   );
 
-  /// Terminal 模式点开一行：先换出会话对象，再开终端页。
-  ///
-  /// 三级兜底，因为终端记录不在 `/api/sessions` 的常规可见列表里：先看已经加载
-  /// 的会话表（最完整，带 cwd），再按 id 拉一次，最后用快照里那四个字段自己拼
-  /// 一个 —— `TerminalScreen` 要的就是 id 和 label，不该因为查不到元数据就打不开。
+  /// Terminal 模式点开一行：直接用已知会话或快照字段立即可用，不等一次额外的
+  /// `/api/sessions` 网络往返 —— `TerminalScreen` 要的就是 id 和 label。
   Future<void> _openTerminal(AirSession entry) async {
     _closeDrawer();
     if (_openingTerminal) return;
     _openingTerminal = true;
     try {
-      final mgr = context.read<SessionManager>();
-      var session = mgr.sessions.where((s) => s.id == entry.id).firstOrNull;
-      if (session == null) {
-        final fetched = await SessionService(
-          settings: widget.settings,
-        ).fetchSessions();
-        session = fetched.where((s) => s.id == entry.id).firstOrNull;
-      }
+      final mgr = _maybeSessionManager();
+      final session = mgr?.sessions.where((s) => s.id == entry.id).firstOrNull;
       final target = session ?? entry.toSession();
       if (!mounted) return;
       await Navigator.of(context).push(
@@ -681,8 +683,10 @@ class _AirTasksViewState extends State<AirTasksView>
 
   /// 描述一段话就建一个任务，并把这段话作为第一条消息发出去。三步的顺序不能
   /// 换：角色绑定只对下一条消息生效，而下一条消息正是这一条（同 Web Air）。
-  /// 返回是否**整条链路都成了**：任务建出来不算，第一条消息也得确认送达 ——
-  /// 只有全成才算这一份草稿已经交出去，输入区那边才可以清空重来。
+  ///
+  /// 在有 [SessionManager] 的完整应用壳内，点击提交后**立即**打开会话壳并在
+  /// 会话内展示用户刚发出的首条消息与创建进度，不再卡在新建弹层或输入区等待网络
+  /// 往返；失败时留在会话内提供一键重试、容量清理和「返回修改（保留草稿）」。
   Future<bool> _createFromComposer({
     String? targetDirectoryId,
     required String text,
@@ -694,10 +698,13 @@ class _AirTasksViewState extends State<AirTasksView>
   }) async {
     final dirId = targetDirectoryId ?? _directoryId;
     if (dirId == null || _submitting) return false;
-    final title = text
+    final rawTitle = text
         .split(RegExp(r'\n'))
         .firstWhere((line) => line.trim().isNotEmpty, orElse: () => text)
         .trim();
+    final clippedTitle = rawTitle.length > 120
+        ? rawTitle.substring(0, 120)
+        : rawTitle;
     // 指纹要把线路也包进来：同一次重试（内容一模一样）沿用旧的幂等键，换了
     // 线路或角色再点就是另一次创建（同 Web Air 的 fingerprint）。
     _attempt = AirCreateAttempt.forFingerprint(
@@ -707,6 +714,155 @@ class _AirTasksViewState extends State<AirTasksView>
       _attempt,
     );
     final attempt = _attempt!;
+    final needsAgyAccount =
+        runtime.agyAccountId.isNotEmpty &&
+        (cli == 'agy' ||
+            runtime.providerSelection?.candidates.any(
+                  (row) => row.cli == 'agy',
+                ) ==
+                true);
+    // 建任务成功之后可能还要补一次「同步到全部同 CLI 任务」或首条消息提示；
+    // 先把 messenger 捏在手上。
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    final mgr = _maybeSessionManager();
+
+    // 完整应用壳：立刻进入会话并在会话内推进创建链路，不再阻塞在新建界面。
+    if (mgr != null) {
+      _tourKey.currentState?.handOffToChat();
+      _attempt = null;
+      _lastCreateHandedOff = true;
+      setState(() {
+        _error = '';
+        _lastCreateError = '';
+        _capacityError = false;
+      });
+      final dirName = _data?.directoryOf(dirId)?.name ?? '';
+      String? created;
+      var configured = false;
+      unawaited(
+        mgr.openChatAfterLoad(
+          title: clippedTitle,
+          dirName: dirName,
+          initialUserText: text,
+          initialUserClientMsgId: attempt.sendId,
+          initialStatus: t('chatCreatingTask'),
+          isCapacityError: (error) => error is AirTaskCapacityException,
+          onOpenCapacityCleanup: () {
+            if (!mounted) return;
+            unawaited(
+              showAirTaskRetentionDialog(
+                context,
+                service: _service,
+                directoryId: dirId,
+                onChanged: _refresh,
+              ),
+            );
+          },
+          onEditDraft: () {
+            mgr.cancelPendingChatOpen();
+            if (!mounted) return;
+            unawaited(
+              _newTask(
+                preferDirectoryId: dirId,
+                initialText: text,
+                initialRuntime: runtime,
+                initialRoles: roles,
+                initialUnattended: unattended,
+              ),
+            );
+          },
+          loadTask: (updateStatus) async {
+            if (created == null) {
+              updateStatus(t('chatCreatingTask'));
+              created = await _service.createTask(
+                dirId: dirId,
+                title: clippedTitle,
+                clientMsgId: attempt.createId,
+                assigneeEmployeeId: assigneeEmployeeId,
+                cli: cli,
+                runtime: runtime.toCreateBody(),
+              );
+              if (runtime.syncSubagentDefaults && messenger != null) {
+                unawaited(
+                  runSubagentSyncAfterSave(
+                    messenger: messenger,
+                    settings: widget.settings,
+                    httpClient: widget.httpClient,
+                    cli: cli,
+                    subagent: runtime.subagent,
+                  ),
+                );
+              }
+            }
+            final taskId = created!;
+            if (!configured && (roles.isNotEmpty || needsAgyAccount)) {
+              updateStatus(t('chatConfiguringTask'));
+              await Future.wait([
+                if (roles.isNotEmpty)
+                  _service.updateRoles(
+                    taskId,
+                    expectedVersion: 0,
+                    bindings: roles,
+                    clientMsgId: '${attempt.createId}-roles',
+                  ),
+                if (needsAgyAccount)
+                  _service.patchSessionCliAccounts(
+                    taskId.startsWith('tsk_')
+                        ? 'task-${taskId.substring(4)}'
+                        : taskId,
+                    {'agy': runtime.agyAccountId},
+                  ),
+              ]);
+              configured = true;
+            }
+            updateStatus(t('chatSendingFirstMessage'));
+            Object? firstMessageError;
+            final sendFuture = _service
+                .sendFirstMessage(
+                  taskId: taskId,
+                  text: text,
+                  clientMsgId: attempt.sendId,
+                  unattended: unattended,
+                )
+                .then<bool>(
+                  (_) => true,
+                  onError: (Object err) {
+                    firstMessageError = err;
+                    return false;
+                  },
+                );
+            final sessionFuture = _service.openTaskSession(
+              taskId,
+              cachedSession: (id) =>
+                  mgr.sessions.where((session) => session.id == id).firstOrNull,
+            );
+            final results = await Future.wait<Object?>([
+              sendFuture,
+              sessionFuture,
+            ]);
+            final firstMessageSent = results[0] == true;
+            final session = results[1]! as Session;
+            unawaited(_store?.rememberTask(taskId));
+            unawaited(_refresh());
+            if (!firstMessageSent && firstMessageError != null) {
+              messenger?.showSnackBar(
+                SnackBar(
+                  content: Text('任务已创建，但第一条消息未确认送达：$firstMessageError'),
+                ),
+              );
+            }
+            return PendingChatResolution(
+              session,
+              seedInitialUserText: firstMessageSent,
+              initialUserClientMsgId: attempt.sendId,
+            );
+          },
+        ),
+      );
+      return true;
+    }
+
+    // 独立挂载（无 SessionManager，如单测宿主）：保留原内联链路。
     _lastCreateHandedOff = false;
     setState(() {
       _submitting = true;
@@ -715,22 +871,15 @@ class _AirTasksViewState extends State<AirTasksView>
       _capacityError = false;
     });
     String? created;
-    // 建任务成功之后可能还要补一次「同步到全部同 CLI 任务」；那一刻这一层可能
-    // 已经切走 / 关闭，先把 messenger 捏在手上。
-    final messenger = ScaffoldMessenger.maybeOf(context);
     try {
       created = await _service.createTask(
         dirId: dirId,
-        title: title.length > 120 ? title.substring(0, 120) : title,
+        title: clippedTitle,
         clientMsgId: attempt.createId,
         assigneeEmployeeId: assigneeEmployeeId,
         cli: cli,
-        // 线路跟着创建一起写下去：任务建好之后再补，第一条消息已经按默认
-        // 线路发出去了。
         runtime: runtime.toCreateBody(),
       );
-      // 任务这套设置已经落盘，同步才有意义；不挡第一条消息，失败也只弹一句，
-      // 任务和它自己的配置都留着。
       if (runtime.syncSubagentDefaults && messenger != null) {
         unawaited(
           runSubagentSyncAfterSave(
@@ -742,24 +891,23 @@ class _AirTasksViewState extends State<AirTasksView>
           ),
         );
       }
-      // 角色要在第一条消息之前写下去：绑定说的是「下一条消息」，而下一条正是
-      // 紧接着要发的那条（同 Web Air 的顺序）。
-      if (roles.isNotEmpty) {
-        await _service.updateRoles(
-          created,
-          expectedVersion: 0,
-          bindings: roles,
-          clientMsgId: '${attempt.createId}-roles',
-        );
-      }
-      if (runtime.agyAccountId.isNotEmpty &&
-          (cli == 'agy' || runtime.providerSelection?.candidates.any((row) => row.cli == 'agy') == true)) {
-        final sessionId = created.startsWith('tsk_')
-            ? 'task-${created.substring(4)}'
-            : created;
-        await _service.patchSessionCliAccounts(sessionId, {
-          'agy': runtime.agyAccountId,
-        });
+      if (roles.isNotEmpty || needsAgyAccount) {
+        await Future.wait([
+          if (roles.isNotEmpty)
+            _service.updateRoles(
+              created,
+              expectedVersion: 0,
+              bindings: roles,
+              clientMsgId: '${attempt.createId}-roles',
+            ),
+          if (needsAgyAccount)
+            _service.patchSessionCliAccounts(
+              created.startsWith('tsk_')
+                  ? 'task-${created.substring(4)}'
+                  : created,
+              {'agy': runtime.agyAccountId},
+            ),
+        ]);
       }
       await _service.sendFirstMessage(
         taskId: created,
@@ -768,31 +916,22 @@ class _AirTasksViewState extends State<AirTasksView>
         unattended: unattended,
       );
       _attempt = null;
-      await _refresh();
+      unawaited(_refresh());
       if (!mounted) return false;
       setState(() => _submitting = false);
-      // 整条链路都成了 —— 草稿交出去了。哪怕快照还没反应出这个新任务（服务端有
-      // 延迟），也算交出去了：这一步说的是草稿，不是快照。
       _lastCreateHandedOff = true;
-      final task = _data?.taskOf(created);
-      if (task != null) await _open(task);
       return true;
     } catch (error) {
-      // 任务可能已经建出来了，只是第一条消息没送到：那就还是进去，别让人以为
-      // 白点了。这次尝试作废，内容没变时下一次点击会换一组新的幂等键。
       final taskId = created;
       if (taskId != null) {
         _attempt = null;
-        await _refresh();
+        unawaited(_refresh());
         if (!mounted) return false;
         setState(() {
           _submitting = false;
           _error = '任务已创建，但第一条消息未确认送达：$error';
         });
-        // 任务建出来了，只是第一条消息没送到 —— 这一份同样已经有归属了。
         _lastCreateHandedOff = true;
-        final task = _data?.taskOf(taskId);
-        if (task != null) await _open(task);
       } else {
         if (mounted) {
           setState(() {
@@ -803,7 +942,6 @@ class _AirTasksViewState extends State<AirTasksView>
           });
         }
       }
-      // 这一份草稿没有整条交出去，输入区留着它，重试就是原样再点一次。
       return false;
     }
   }
@@ -815,7 +953,13 @@ class _AirTasksViewState extends State<AirTasksView>
   /// 和输入区那条路是同一条流水线（[_createFromComposer]）：那段话既是任务名也是
   /// 第一条消息，建完直接进去。唯一的区别在写法 —— 手上开着别的任务时，它不必先
   /// 把你送回目录首页。
-  Future<void> _newTask({String? preferDirectoryId}) async {
+  Future<void> _newTask({
+    String? preferDirectoryId,
+    String? initialText,
+    AirTaskRuntime? initialRuntime,
+    List<AirRoleBinding>? initialRoles,
+    Map<String, dynamic>? initialUnattended,
+  }) async {
     final directories =
         _data?.directories.where((directory) => !directory.external).toList() ??
         const <AirDirectory>[];
@@ -836,6 +980,10 @@ class _AirTasksViewState extends State<AirTasksView>
       httpClient: widget.httpClient,
       clis: _data?.clis ?? const [],
       lastRuntime: _data?.lastRuntime,
+      initialText: initialText,
+      initialRuntime: initialRuntime,
+      initialRoles: initialRoles,
+      initialUnattended: initialUnattended,
       errorText: () => _lastCreateError,
       capacityExceeded: () => _capacityError,
       onSubmit:
@@ -2108,11 +2256,11 @@ class _AirTasksViewState extends State<AirTasksView>
           const SizedBox(height: 10),
           FilledButton.icon(
             key: const ValueKey('air-new-terminal-button'),
-            onPressed: dirId == null || _creatingTerminal
+            onPressed: dirId == null
                 ? null
                 : () => unawaited(_createTerminal(dirId)),
             icon: const Icon(Icons.add_rounded, size: 17),
-            label: Text(_creatingTerminal ? '正在新建…' : '新建终端'),
+            label: const Text('新建终端'),
             style: FilledButton.styleFrom(
               backgroundColor: AppColors.accent.withValues(alpha: 0.16),
               foregroundColor: AppColors.accent,
@@ -2221,34 +2369,42 @@ class _AirTasksViewState extends State<AirTasksView>
     if (result == null || !mounted) return;
 
     final mgr = context.read<SessionManager>();
-    setState(() => _creatingTerminal = true);
-    try {
-      final session = await mgr.createSessionInDir(
-        dirId: dirId,
-        cli: result.cli,
-        kind: SessionKind.terminal,
-        label: result.label,
-        model: result.model,
-        provider: result.provider,
-        effort: result.effort,
-        claudeWorkflow: result.claudeWorkflow,
-        preferSubtasks: result.preferSubtasks,
-        agent: result.agent,
-        rolePrompt: result.rolePrompt,
-        cliAccounts: result.cliAccounts,
-      );
-      if (!mounted) return;
-      await Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) =>
-              TerminalScreen(settings: widget.settings, session: session),
+    final dirPath = _data?.directoryOf(dirId)?.path ?? '';
+    final placeholder = Session(
+      id: 'pending-terminal',
+      kind: SessionKind.terminal,
+      cli: result.cli,
+      dirId: dirId,
+      cwd: dirPath,
+      label: result.label?.isNotEmpty == true ? result.label : t('terminalCreating'),
+      createdAt: DateTime.now(),
+    );
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => TerminalScreen.creating(
+          settings: widget.settings,
+          placeholderSession: placeholder,
+          createSession: () async {
+            final created = await mgr.createSessionInDir(
+              dirId: dirId,
+              cli: result.cli,
+              kind: SessionKind.terminal,
+              label: result.label,
+              model: result.model,
+              provider: result.provider,
+              effort: result.effort,
+              claudeWorkflow: result.claudeWorkflow,
+              preferSubtasks: result.preferSubtasks,
+              agent: result.agent,
+              rolePrompt: result.rolePrompt,
+              cliAccounts: result.cliAccounts,
+            );
+            unawaited(_refresh());
+            return created;
+          },
         ),
-      );
-    } catch (error) {
-      if (mounted) setState(() => _error = error.toString());
-    } finally {
-      if (mounted) setState(() => _creatingTerminal = false);
-    }
+      ),
+    );
   }
 
   /// 目录首页（Chat 模式）只保留一层滚动：统计卡、真实任务表头、当前页和代码卡

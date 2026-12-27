@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:xterm/xterm.dart';
 
+import '../i18n.dart';
 import '../models/message.dart';
 import '../providers/session_manager.dart';
 import '../services/session_service.dart';
@@ -19,20 +20,35 @@ import 'memo_screen.dart';
 class TerminalScreen extends StatefulWidget {
   final SettingsService settings;
   final Session session;
+  final Future<Session> Function()? createSession;
 
   const TerminalScreen({
     super.key,
     required this.settings,
     required this.session,
-  });
+  }) : createSession = null;
+
+  /// Open the terminal screen immediately while the server creates the
+  /// underlying terminal session; connects automatically once [createSession]
+  /// resolves, or shows an inline retry control inside the terminal screen.
+  const TerminalScreen.creating({
+    super.key,
+    required this.settings,
+    required Session placeholderSession,
+    required Future<Session> Function() this.createSession,
+  }) : session = placeholderSession;
 
   @override
   State<TerminalScreen> createState() => _TerminalScreenState();
 }
 
 class _TerminalScreenState extends State<TerminalScreen> {
-  late TerminalService _svc;
+  late Session _session;
+  TerminalService? _svc;
+  StreamSubscription<TerminalConnectionState>? _connSub;
   TerminalConnectionState _connState = TerminalConnectionState.disconnected;
+  bool _creating = false;
+  String? _createError;
 
   /// 键盘条上的自定义按键（常用命令存成一颗键）。只在本设备持久化。
   List<TerminalMacro> _macros = const [];
@@ -54,21 +70,60 @@ class _TerminalScreenState extends State<TerminalScreen> {
   @override
   void initState() {
     super.initState();
+    _session = widget.session;
     _voice = VoiceComposerController(
       settings: widget.settings,
       target: _voiceTarget,
     );
     _voiceTarget.addListener(_flushVoiceToTerminal);
     _macros = widget.settings.readTerminalMacros();
-    _svc = TerminalService(
+    if (widget.createSession != null) {
+      unawaited(_runCreateSession());
+    } else {
+      _attachService(_session);
+    }
+  }
+
+  void _attachService(Session session) {
+    _connSub?.cancel();
+    _svc?.dispose();
+    final svc = TerminalService(
       settings: widget.settings,
-      sessionId: widget.session.id,
+      sessionId: session.id,
       terminalOverride: _terminal,
     );
-    _svc.onStateChange.listen((s) {
+    _svc = svc;
+    _connSub = svc.onStateChange.listen((s) {
       if (mounted) setState(() => _connState = s);
     });
-    _svc.connect();
+    svc.connect();
+  }
+
+  Future<void> _runCreateSession() async {
+    final creator = widget.createSession;
+    if (creator == null) return;
+    setState(() {
+      _creating = true;
+      _createError = null;
+      _connState = TerminalConnectionState.connecting;
+    });
+    try {
+      final created = await creator();
+      if (!mounted) return;
+      setState(() {
+        _session = created;
+        _creating = false;
+        _createError = null;
+      });
+      _attachService(created);
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _creating = false;
+        _createError = error.toString();
+        _connState = TerminalConnectionState.disconnected;
+      });
+    }
   }
 
   void _flushVoiceToTerminal() {
@@ -89,7 +144,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
     _voice.dispose();
     _voiceTarget.dispose();
     _controller.dispose();
-    _svc.dispose();
+    _connSub?.cancel();
+    _svc?.dispose();
     _terminal.ctrlArmed.dispose();
     super.dispose();
   }
@@ -291,13 +347,13 @@ class _TerminalScreenState extends State<TerminalScreen> {
         ],
       ),
     );
-    if (ok != true || !mounted) return;
+    if (ok != true || !mounted || _creating || _createError != null) return;
     final messenger = ScaffoldMessenger.of(context);
     messenger.showSnackBar(const SnackBar(content: Text('正在合并 worktree...')));
     try {
       final result = await SessionService(
         settings: widget.settings,
-      ).mergeSession(widget.session.id);
+      ).mergeSession(_session.id);
       final hasConflict =
           result['conflicts'] is List &&
           (result['conflicts'] as List).isNotEmpty;
@@ -316,7 +372,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
       if (hasConflict && mounted) {
         await showConflictDiffDialog(
           context,
-          sessionId: widget.session.id,
+          sessionId: _session.id,
           result: result,
         );
       }
@@ -334,9 +390,15 @@ class _TerminalScreenState extends State<TerminalScreen> {
       appBar: PreferredSize(
         preferredSize: const Size.fromHeight(48),
         child: _TerminalAppBar(
-          session: widget.session,
+          session: _session,
           connState: _connState,
-          onReconnect: _svc.manualReconnect,
+          onReconnect: () {
+            if (_createError != null) {
+              unawaited(_runCreateSession());
+            } else {
+              _svc?.manualReconnect();
+            }
+          },
           onMerge: _confirmMerge,
         ),
       ),
@@ -358,7 +420,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
                         fontSize: 13,
                         fontFamily: 'monospace',
                       ),
-                      autofocus: true,
+                      autofocus: !_creating && _createError == null,
                       backgroundOpacity: 1.0,
                       padding: const EdgeInsets.all(4),
                       // 不开这个，iOS 软键盘的退格键永远敲不到 onDelete（空编辑态
@@ -366,6 +428,66 @@ class _TerminalScreenState extends State<TerminalScreen> {
                       deleteDetection: true,
                     ),
                   ),
+                  if (_creating || _createError != null)
+                    Positioned.fill(
+                      child: ColoredBox(
+                        key: const ValueKey('terminal-creating-overlay'),
+                        color: const Color(0xFFf4f8fd),
+                        child: Center(
+                          child: SingleChildScrollView(
+                            padding: const EdgeInsets.all(24),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (_creating) ...[
+                                  const CircularProgressIndicator(),
+                                  const SizedBox(height: 16),
+                                  Text(
+                                    t('terminalCreating'),
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      color: Color(0xFF20364d),
+                                      fontSize: 14,
+                                    ),
+                                  ),
+                                ] else ...[
+                                  const Icon(
+                                    Icons.error_outline_rounded,
+                                    color: Color(0xFFc62828),
+                                    size: 28,
+                                  ),
+                                  const SizedBox(height: 12),
+                                  Text(
+                                    t('terminalCreateFailed'),
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      color: Color(0xFF20364d),
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Text(
+                                    _createError!,
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      color: Color(0xFF6f8096),
+                                      fontSize: 12.5,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 14),
+                                  TextButton(
+                                    key: const ValueKey('terminal-create-retry'),
+                                    onPressed: _runCreateSession,
+                                    child: Text(t('retry')),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                   // 长按选中文字之后才有东西可点（见 TerminalCopyButton）。
                   Positioned(
                     right: 12,

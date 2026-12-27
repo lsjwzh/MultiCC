@@ -128,6 +128,10 @@ Future<void> showAirNewTaskSheet(
   AirService? service,
   http.Client? httpClient,
   Map<String, dynamic>? lastRuntime,
+  String? initialText,
+  AirTaskRuntime? initialRuntime,
+  List<AirRoleBinding>? initialRoles,
+  Map<String, dynamic>? initialUnattended,
 }) {
   return showModalBottomSheet<void>(
     context: context,
@@ -149,6 +153,10 @@ Future<void> showAirNewTaskSheet(
       service: service,
       httpClient: httpClient,
       lastRuntime: lastRuntime,
+      initialText: initialText,
+      initialRuntime: initialRuntime,
+      initialRoles: initialRoles,
+      initialUnattended: initialUnattended,
     ),
   );
 }
@@ -165,9 +173,17 @@ class _AirNewTaskSheet extends StatefulWidget {
     required this.service,
     required this.httpClient,
     this.lastRuntime,
+    this.initialText,
+    this.initialRuntime,
+    this.initialRoles,
+    this.initialUnattended,
   });
 
   final Map<String, dynamic>? lastRuntime;
+  final String? initialText;
+  final AirTaskRuntime? initialRuntime;
+  final List<AirRoleBinding>? initialRoles;
+  final Map<String, dynamic>? initialUnattended;
   final List<AirDirectory> directories;
   final String initialDirectoryId;
   final SettingsService settings;
@@ -280,6 +296,10 @@ class _AirNewTaskSheetState extends State<_AirNewTaskSheet> {
                 httpClient: widget.httpClient,
                 clis: widget.clis,
                 lastRuntime: widget.lastRuntime,
+                initialText: widget.initialText,
+                initialRuntime: widget.initialRuntime,
+                initialRoles: widget.initialRoles,
+                initialUnattended: widget.initialUnattended,
                 busy: _submitting,
                 autofocus: true,
                 onSubmit: _submit,

@@ -83,6 +83,7 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
   /// `stuck` 徽章 —— 同一个判断，两处各写一份迟早会对不上。
   bool get thinkingIndicatorVisible {
     if (_admissionProgressText != null) return true;
+    if (_seededInitialUserMessage != null && !_historyApplied) return true;
     if (!isStreaming) return false;
     final msgs = messages;
     if (msgs.isEmpty) return true;
@@ -502,6 +503,36 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
   late final StagedSendTracker _stagedTracker = StagedSendTracker(
     onCommit: _commitStagedBubble,
   );
+  /// Optimistic user bubble carried over from an instant task-creation open so
+  /// the newly opened chat never flashes back to a generic loading spinner
+  /// while the WebSocket connects and fetches initial history.
+  ChatMessage? _seededInitialUserMessage;
+
+  void seedInitialUserMessage(String text, {String? clientMsgId}) {
+    if (text.trim().isEmpty || _messages.isNotEmpty) return;
+    final seeded = ChatMessage(
+      role: MessageRole.user,
+      content: text,
+      clientMsgId: (clientMsgId != null && clientMsgId.isNotEmpty)
+          ? clientMsgId
+          : null,
+    );
+    _seededInitialUserMessage = seeded;
+    _messages.add(seeded);
+  }
+
+  void _clearSeededInitialUserMessage() {
+    final seeded = _seededInitialUserMessage;
+    if (seeded == null) return;
+    _messages.remove(seeded);
+    _seededInitialUserMessage = null;
+  }
+
+  static bool _hasConversationMessages(List<dynamic> raw) => raw.any(
+    (item) =>
+        item is Map && (item['role'] == 'user' || item['role'] == 'assistant'),
+  );
+
   bool _historyApplied = false;
 
   // Lazy history pagination state. The initial WS chat_history push carries
@@ -585,11 +616,19 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
     this.onSessionConfigChanged,
     this.historyArchive = false,
     this.taskBoundTaskId,
+    String? initialUserText,
+    String? initialUserClientMsgId,
     QuotaService? quotaService,
   }) : displayName = displayName ?? sessionName,
        dirName = dirName ?? '' {
     _cwd = sessionCwd;
     _cli = initialCli;
+    if (initialUserText != null && initialUserText.isNotEmpty) {
+      seedInitialUserMessage(
+        initialUserText,
+        clientMsgId: initialUserClientMsgId,
+      );
+    }
     // Test seam: vendor quota fetches fire real HTTP against the configured
     // host. A test can inject a stub here so those fetches complete without
     // the network; null keeps the lazy on-first-use construction.
@@ -982,6 +1021,7 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
         }
         final live = isStreaming ? _folder.currentMsg : null;
         final activeTools = Map.of(_folder.activeTools);
+        _clearSeededInitialUserMessage();
         _replaceHistory(reset['messages'] as List? ?? []);
         if (live != null) {
           final replayTail = streamingAssistantTail(_messages);
@@ -1019,8 +1059,12 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
 
       case 'shell_history_update':
         final update = evt.payload as Map;
+        final shellMessages = update['messages'] as List? ?? [];
+        if (_hasConversationMessages(shellMessages)) {
+          _clearSeededInitialUserMessage();
+        }
         _mergeShellPage(
-          update['messages'] as List? ?? [],
+          shellMessages,
           sourceSessionId: update['sourceSessionId']?.toString(),
         );
         notifyListeners();
@@ -1061,11 +1105,17 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
         final replace = _historyApplied || _replaceHistoryOnReconnect;
         _historyApplied = true;
         _replaceHistoryOnReconnect = false;
+        final hasConversation = _hasConversationMessages(history);
+        if (hasConversation) {
+          _clearSeededInitialUserMessage();
+        }
         if (replace && _service.hasShellHistory) {
           _historyGeneration++;
           _mergeShellPage(history);
         } else if (replace) {
-          _replaceHistory(history);
+          if (hasConversation || _seededInitialUserMessage == null) {
+            _replaceHistory(history);
+          }
         } else {
           _replayHistory(history);
         }
@@ -1214,6 +1264,9 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
               }
               if (exact != null) {
                 exact.id = id;
+                if (identical(exact, _seededInitialUserMessage)) {
+                  _seededInitialUserMessage = null;
+                }
                 notifyListeners();
                 break;
               }
@@ -1237,6 +1290,13 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
             if (wantUser && committedMsg != null) {
               final content = (committedMsg['content'] ?? '').toString();
               if (content.isNotEmpty) {
+                if (_seededInitialUserMessage != null &&
+                    _seededInitialUserMessage!.content == content) {
+                  _seededInitialUserMessage!.id = id;
+                  _seededInitialUserMessage = null;
+                  notifyListeners();
+                  break;
+                }
                 _messages.insert(
                   userBubbleInsertIndex(_messages, _folder.currentMsg),
                   ChatMessage(

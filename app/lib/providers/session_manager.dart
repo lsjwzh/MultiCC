@@ -15,12 +15,50 @@ import '../utils/session_status_helpers.dart';
 import '../utils/status_presentation.dart';
 import 'chat_provider.dart';
 
+class PendingChatResolution {
+  const PendingChatResolution(
+    this.session, {
+    this.seedInitialUserText = true,
+    this.initialUserClientMsgId,
+  });
+
+  final Session session;
+  final bool seedInitialUserText;
+  final String? initialUserClientMsgId;
+}
+
 class PendingChatOpen {
-  PendingChatOpen({required this.title, required this.load, this.focusMessageId});
+  PendingChatOpen({
+    required this.title,
+    required this.load,
+    this.dirName = '',
+    this.initialUserText,
+    this.initialUserClientMsgId,
+    this.initialStatus,
+    this.focusMessageId,
+    this.isCapacityError,
+    this.onOpenCapacityCleanup,
+    this.onEditDraft,
+  }) : statusText = initialStatus;
+
   final String title;
-  final Future<Session> Function() load;
+  final String dirName;
+  final String? initialUserText;
+  final String? initialUserClientMsgId;
+  final String? initialStatus;
+  final Future<PendingChatResolution> Function(
+    void Function(String status) updateStatus,
+  )
+  load;
   final String? focusMessageId;
+  final bool Function(Object error)? isCapacityError;
+  final VoidCallback? onOpenCapacityCleanup;
+  final VoidCallback? onEditDraft;
+  String? statusText;
   String? error;
+  bool capacityExceeded = false;
+
+  String get titleLabel => dirName.isNotEmpty ? '$dirName / $title' : title;
 }
 
 class SessionManager extends ChangeNotifier with WidgetsBindingObserver {
@@ -66,26 +104,90 @@ class SessionManager extends ChangeNotifier with WidgetsBindingObserver {
   PendingChatOpen? _pendingChatOpen;
   PendingChatOpen? get pendingChatOpen => _pendingChatOpen;
 
+  bool _skipNextChatSheetEntrance = false;
+  String? _pendingInitialUserSessionId;
+  String? _pendingInitialUserText;
+  String? _pendingInitialUserClientMsgId;
+
+  /// When handing off directly from a full-screen [PendingChatOpen] shell into
+  /// `_ChatSheet`, skip the slide-up entrance so the dashboard never flashes
+  /// underneath between the two views.
+  bool consumeSkipChatSheetEntrance() {
+    final skip = _skipNextChatSheetEntrance;
+    _skipNextChatSheetEntrance = false;
+    return skip;
+  }
+
   /// Paint the destination immediately. Network latency belongs in that page;
   /// a cancelled or superseded request must never reopen a chat when it finishes.
   Future<bool> openChatAfterLoad({
     required String title,
-    required Future<Session> Function() load,
+    Future<Session> Function()? load,
+    Future<PendingChatResolution> Function(
+      void Function(String status) updateStatus,
+    )?
+    loadTask,
+    String dirName = '',
+    String? initialUserText,
+    String? initialUserClientMsgId,
+    String? initialStatus,
     String? focusMessageId,
+    bool Function(Object error)? isCapacityError,
+    VoidCallback? onOpenCapacityCleanup,
+    VoidCallback? onEditDraft,
   }) async {
+    assert(
+      load != null || loadTask != null,
+      'Either load or loadTask must be provided',
+    );
     _cancelPendingNotificationOpen();
+    final loader =
+        loadTask ??
+        ((void Function(String status) _) async =>
+            PendingChatResolution(await load!()));
     final request = PendingChatOpen(
       title: title,
-      load: load,
+      dirName: dirName,
+      initialUserText: initialUserText,
+      initialUserClientMsgId: initialUserClientMsgId,
+      initialStatus: initialStatus,
+      load: loader,
       focusMessageId: focusMessageId,
+      isCapacityError: isCapacityError,
+      onOpenCapacityCleanup: onOpenCapacityCleanup,
+      onEditDraft: onEditDraft,
     );
     _pendingChatOpen = request;
     notifyListeners();
     try {
-      final session = await load();
+      final resolution = await loader((status) {
+        if (!identical(_pendingChatOpen, request) ||
+            request.statusText == status) {
+          return;
+        }
+        request.statusText = status;
+        notifyListeners();
+      });
       if (!identical(_pendingChatOpen, request)) return false;
+      _skipNextChatSheetEntrance = _activeSessionId != resolution.session.id;
+      final seedText = resolution.seedInitialUserText
+          ? request.initialUserText
+          : null;
+      final seedClientMsgId = resolution.seedInitialUserText
+          ? (resolution.initialUserClientMsgId ??
+                request.initialUserClientMsgId)
+          : null;
+      if (seedText != null && seedText.isNotEmpty) {
+        _pendingInitialUserSessionId = resolution.session.id;
+        _pendingInitialUserText = seedText;
+        _pendingInitialUserClientMsgId = seedClientMsgId;
+      } else {
+        _pendingInitialUserSessionId = null;
+        _pendingInitialUserText = null;
+        _pendingInitialUserClientMsgId = null;
+      }
       openSessionWithFocus(
-        session,
+        resolution.session,
         focusMessageId: focusMessageId,
         historyArchive: true,
       );
@@ -97,6 +199,7 @@ class SessionManager extends ChangeNotifier with WidgetsBindingObserver {
     } catch (error) {
       if (!identical(_pendingChatOpen, request)) return false;
       request.error = error.toString();
+      request.capacityExceeded = isCapacityError?.call(error) ?? false;
       notifyListeners();
       return false;
     }
@@ -104,17 +207,27 @@ class SessionManager extends ChangeNotifier with WidgetsBindingObserver {
 
   void cancelPendingChatOpen() {
     _pendingChatOpen = null;
+    _skipNextChatSheetEntrance = false;
     notifyListeners();
   }
 
   void retryPendingChatOpen() {
     final request = _pendingChatOpen;
     if (request == null) return;
-    unawaited(openChatAfterLoad(
-      title: request.title,
-      load: request.load,
-      focusMessageId: request.focusMessageId,
-    ));
+    unawaited(
+      openChatAfterLoad(
+        title: request.title,
+        dirName: request.dirName,
+        initialUserText: request.initialUserText,
+        initialUserClientMsgId: request.initialUserClientMsgId,
+        initialStatus: request.initialStatus,
+        loadTask: request.load,
+        focusMessageId: request.focusMessageId,
+        isCapacityError: request.isCapacityError,
+        onOpenCapacityCleanup: request.onOpenCapacityCleanup,
+        onEditDraft: request.onEditDraft,
+      ),
+    );
   }
 
   /// 对话浮层（`_ChatSheet`）注册的收起入口：除了 Android 返回键，Air 侧栏的 ☰
@@ -374,6 +487,7 @@ class SessionManager extends ChangeNotifier with WidgetsBindingObserver {
     final generation = ++_notificationOpenGeneration;
     _pendingNotificationSessionId = null;
     _pendingChatOpen = null;
+    _skipNextChatSheetEntrance = false;
     _requestNotificationReveal();
 
     // 1. Already-opened chat provider (covers previously opened task-bound
@@ -777,9 +891,26 @@ class SessionManager extends ChangeNotifier with WidgetsBindingObserver {
     if (session.taskBoundTaskId?.isNotEmpty == true) {
       _taskBoundSessionsById[session.id] = session;
     }
+    final initialUserText = _pendingInitialUserSessionId == session.id
+        ? _pendingInitialUserText
+        : null;
+    final initialUserClientMsgId = _pendingInitialUserSessionId == session.id
+        ? _pendingInitialUserClientMsgId
+        : null;
+    if (_pendingInitialUserSessionId == session.id) {
+      _pendingInitialUserSessionId = null;
+      _pendingInitialUserText = null;
+      _pendingInitialUserClientMsgId = null;
+    }
     if (_providers.containsKey(session.id)) {
       final provider = _providers[session.id]!;
       provider.setHistoryArchive(historyArchive);
+      if (initialUserText != null && initialUserText.isNotEmpty) {
+        provider.seedInitialUserMessage(
+          initialUserText,
+          clientMsgId: initialUserClientMsgId,
+        );
+      }
       return provider;
     }
     final provider =
@@ -794,6 +925,8 @@ class SessionManager extends ChangeNotifier with WidgetsBindingObserver {
             initialCli: session.cli,
             historyArchive: historyArchive,
             taskBoundTaskId: session.taskBoundTaskId,
+            initialUserText: initialUserText,
+            initialUserClientMsgId: initialUserClientMsgId,
             onSessionConfigChanged: loadDashboard,
           )
           ..isActive = false
