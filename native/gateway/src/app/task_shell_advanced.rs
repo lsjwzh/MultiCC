@@ -30,7 +30,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 
 use multicc_core::chat_history_file;
@@ -295,8 +295,7 @@ fn task_title(tasks: &TaskStore, task_id: &str) -> Option<String> {
 }
 
 fn git_cmd(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(multicc_core::git_binary::git_program())
-        .current_dir(cwd)
+    let out = multicc_core::git_binary::command_in(cwd)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())

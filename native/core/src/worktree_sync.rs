@@ -9,7 +9,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
     thread,
     time::{Duration, Instant},
 };
@@ -58,32 +58,33 @@ fn outcome(
     }
 }
 
-/// Convert a Windows verbatim path to the ordinary spelling accepted by Git.
-///
-/// `std::fs::canonicalize` commonly returns `\\?\\C:\\...` on Windows. The
-/// filesystem APIs accept that spelling, while Git's path arguments do not.
-pub fn strip_windows_verbatim(path: &Path) -> std::borrow::Cow<'_, Path> {
+pub use crate::git_binary::strip_windows_verbatim;
+
+/// Compare stored checkout claims, including legacy ordinary Windows paths.
+/// Only for detecting other owners, never for authorizing a filesystem action.
+pub fn same_worktree_path(left: &str, right: &str) -> bool {
     #[cfg(windows)]
-    if let Some(text) = path.to_str() {
-        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
-            return std::borrow::Cow::Owned(std::path::PathBuf::from(format!(r"\\{unc}")));
-        }
-        if let Some(drive) = text.strip_prefix(r"\\?\") {
-            let bytes = drive.as_bytes();
-            if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1..3] == *b":\\" {
-                return std::borrow::Cow::Owned(std::path::PathBuf::from(drive));
-            }
-        }
+    {
+        left == right || windows_worktree_key(left) == windows_worktree_key(right)
     }
-    std::borrow::Cow::Borrowed(path)
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_worktree_key(path: &str) -> String {
+    let path = path.replace('/', "\\");
+    crate::git_binary::windows_realpath_text(&path)
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
 }
 
 // Git only touches local refs. Bound every subprocess and drain its pipes on
 // worker threads so neither large output nor a stuck helper can pin admission.
 fn git(cwd: &Path, args: &[&str], env: &BTreeMap<String, String>) -> Result<String, String> {
-    let cwd = strip_windows_verbatim(cwd);
-    let mut child = Command::new(crate::git_binary::git_program())
-        .current_dir(cwd.as_ref())
+    let mut child = crate::git_binary::command_in(cwd)
         .args(["-c", "core.hooksPath=", "-c", "commit.gpgSign=false"])
         .args(args)
         .envs(env)
@@ -503,8 +504,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn git_ok(cwd: &Path, args: &[&str]) -> String {
-        let out = Command::new(crate::git_binary::git_program())
-            .current_dir(cwd)
+        let out = crate::git_binary::command_in(cwd)
             .args([
                 "-c",
                 "user.name=Test",
@@ -523,6 +523,29 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn windows_checkout_claims_match_ordinary_and_verbatim_spellings() {
+        for (plain, canonical) in [
+            (
+                r"c:/项目 repo/.multicc-worktrees/s1/",
+                r"\\?\C:\项目 repo\.multicc-worktrees\s1",
+            ),
+            (r"\\Server\Share\checkout", r"\\?\UNC\server\share\checkout"),
+        ] {
+            assert_eq!(windows_worktree_key(plain), windows_worktree_key(canonical));
+            assert_eq!(same_worktree_path(plain, canonical), cfg!(windows));
+        }
+        assert_ne!(
+            windows_worktree_key(r"C:\repo"),
+            windows_worktree_key(r"D:\repo")
+        );
+        assert_ne!(
+            windows_worktree_key(r"\\a\share"),
+            windows_worktree_key(r"\\b\share")
+        );
+        assert!(!same_worktree_path("repo/a", "repo/ab"));
     }
 
     #[test]
@@ -556,6 +579,7 @@ mod tests {
         let _ = fs::remove_dir_all(&repo);
         fs::create_dir_all(&repo).unwrap();
         git_ok(&repo, &["init", "-b", "main"]);
+        git_ok(&repo, &["config", "core.autocrlf", "false"]);
         git_ok(&repo, &["config", "user.name", "Test"]);
         git_ok(&repo, &["config", "user.email", "test@example.com"]);
         fs::write(repo.join("base.txt"), "v1\n").unwrap();

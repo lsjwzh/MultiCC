@@ -8,7 +8,7 @@ use std::{
     fs::{self, Metadata, OpenOptions},
     io::{self, Read},
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 
@@ -207,9 +207,8 @@ fn observation_failed<T>(_: T) -> String {
 // SIGKILL timeout and a 32MB stdout cap. stderr only ever decorated the
 // error message and was never classified, so it is discarded here.
 fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let mut child = Command::new(crate::git_binary::git_program())
+    let mut child = crate::git_binary::command_in(cwd)
         .args(args)
-        .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "/usr/bin/false")
         .env("SSH_ASKPASS", "/usr/bin/false")
@@ -554,7 +553,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let git = |args: &[&str]| {
-            let status = Command::new("git")
+            let status = std::process::Command::new("git")
                 .args(args)
                 .current_dir(&dir)
                 .env("GIT_EDITOR", "true")

@@ -215,29 +215,10 @@ async fn target_head(
         if !shares_root_commit(source, target).await {
             return Err("WORKTREE_MIGRATION_UNRELATED_REPO".into());
         }
-        let source_raw = source.to_str().ok_or("WORKTREE_MIGRATION_INVALID_SOURCE")?;
-        let source_arg: std::borrow::Cow<'_, str> = {
-            #[cfg(windows)]
-            {
-                if let Some(unc) = source_raw.strip_prefix(r"\\?\UNC\") {
-                    std::borrow::Cow::Owned(format!(r"\\{unc}"))
-                } else if let Some(drive) = source_raw.strip_prefix(r"\\?\") {
-                    let bytes = drive.as_bytes();
-                    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1..3] == *b":\\"
-                    {
-                        std::borrow::Cow::Borrowed(drive)
-                    } else {
-                        std::borrow::Cow::Borrowed(source_raw)
-                    }
-                } else {
-                    std::borrow::Cow::Borrowed(source_raw)
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                std::borrow::Cow::Borrowed(source_raw)
-            }
-        };
+        let source_arg = worktree_sync::strip_windows_verbatim(source);
+        let source_arg = source_arg
+            .to_str()
+            .ok_or("WORKTREE_MIGRATION_INVALID_SOURCE")?;
         git_run(
             target,
             &[
@@ -245,7 +226,7 @@ async fn target_head(
                 "--no-tags",
                 "--no-write-fetch-head",
                 "--",
-                source_arg.as_ref(),
+                source_arg,
                 head,
             ],
         )
@@ -346,10 +327,13 @@ async fn transfer(
             .await
             .map_err(|err| err.to_string())?;
         file.write_all(patch).await.map_err(|err| err.to_string())?;
+        file.flush().await.map_err(|err| err.to_string())?;
         drop(file);
-        let patch = patch_path
+        let patch_arg = worktree_sync::strip_windows_verbatim(&patch_path);
+        let patch = patch_arg
             .to_str()
             .ok_or("WORKTREE_MIGRATION_INVALID_TARGET")?;
+        let index = worktree_sync::strip_windows_verbatim(&index);
         let env = [("GIT_INDEX_FILE", index.as_os_str())];
         git_output_with_env(target, &["read-tree", head], &env).await?;
         git_output_with_env(
@@ -510,7 +494,7 @@ mod tests {
 
     fn run_git(repo: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
-            .current_dir(repo)
+            .current_dir(worktree_sync::strip_windows_verbatim(repo))
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
             .output()
@@ -532,6 +516,47 @@ mod tests {
         sync_fs::write(dir.join(file), content).unwrap();
         run_git(dir, &["add", "."]);
         run_git(dir, &["commit", "-m", "init"]);
+    }
+
+    #[tokio::test]
+    async fn carry_changes_uses_a_separate_index_and_preserves_the_source() {
+        let repo = super::super::tests::init_repo("迁移 patch");
+        let source = super::super::create_worktree(&repo, "source", "main")
+            .await
+            .unwrap();
+        sync_fs::write(source.join("base.txt"), "staged\n").unwrap();
+        run_git(&source, &["add", "base.txt"]);
+        sync_fs::write(source.join("base.txt"), "working\n").unwrap();
+        sync_fs::write(source.join("新 file.txt"), "extra\n").unwrap();
+
+        let prepared = prepare_worktree_migration(WorktreeMigration {
+            source_repo: repo.clone(),
+            source_worktree: source.clone(),
+            source_branch: "multicc/source".into(),
+            target_repo: repo.clone(),
+            target_session_id: "destination".into(),
+            target_base: None,
+            carry_dirty: true,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(run_git(&source, &["show", ":base.txt"]), "staged");
+        assert_eq!(
+            sync_fs::read_to_string(source.join("base.txt")).unwrap(),
+            "working\n"
+        );
+        assert_eq!(run_git(&prepared.path, &["show", ":base.txt"]), "working");
+        assert_eq!(
+            sync_fs::read_to_string(prepared.path.join("新 file.txt")).unwrap(),
+            "extra\n"
+        );
+        assert_eq!(run_git(&repo, &["show", ":base.txt"]), "v1");
+        assert!(!sync_fs::read_dir(repo.join(".git"))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("migration-")));
+        let _ = sync_fs::remove_dir_all(repo);
     }
 
     #[tokio::test]

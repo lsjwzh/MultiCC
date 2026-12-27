@@ -3,21 +3,8 @@
 use super::{digest, fs, hex, Path, OPERATION_MARKERS, SHA256};
 use serde_json::{json, Value};
 
-// libuv's realpath removes the Windows extended-length prefix. Keep that
-// representation for repo IDs and actor-bound Git paths, including UNC roots.
 #[cfg(any(windows, test))]
-fn windows_realpath_text(path: &str) -> std::borrow::Cow<'_, str> {
-    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
-        return format!(r"\\{unc}").into();
-    }
-    if let Some(drive) = path.strip_prefix(r"\\?\") {
-        let bytes = drive.as_bytes();
-        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1..3] == *b":\\" {
-            return drive.into();
-        }
-    }
-    path.into()
-}
+use crate::git_binary::windows_realpath_text;
 
 fn canonical_path(path: &Path) -> std::io::Result<std::path::PathBuf> {
     let path = fs::canonicalize(path)?;

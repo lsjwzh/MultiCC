@@ -216,9 +216,8 @@ pub(crate) async fn git_run_with_credential(
         Some((user, token)) => Some(AskpassGuard::create(user, token)?),
         None => None,
     };
-    let mut cmd = tokio::process::Command::new(multicc_core::git_binary::git_program());
-    cmd.current_dir(cwd)
-        .args(["--no-optional-locks", "-c", "core.fsmonitor=false"]);
+    let mut cmd = tokio::process::Command::from(multicc_core::git_binary::command_in(cwd));
+    cmd.args(["--no-optional-locks", "-c", "core.fsmonitor=false"]);
     if guard.is_some() {
         cmd.args(["-c", "credential.helper="]);
     }

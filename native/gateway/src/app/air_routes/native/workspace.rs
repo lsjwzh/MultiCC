@@ -611,7 +611,10 @@ pub(super) async fn reclaim(app: &Arc<App>, request: &Value) -> Result<Value> {
                 || sessions.iter().any(|other| {
                     other["id"] != record["id"]
                         && (other["workspaceOwnerSessionId"] == record["id"]
-                            || other["worktreePath"] == record["worktreePath"])
+                            || directory_list::same_worktree_path(
+                                &other["worktreePath"],
+                                &record["worktreePath"],
+                            ))
                 })
             {
                 return false;

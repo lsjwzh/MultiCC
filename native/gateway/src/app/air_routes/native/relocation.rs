@@ -75,7 +75,10 @@ async fn relocate(app: &Arc<App>, request: Value) -> Result<Value> {
                     other["id"] != session
                         && (other["workspaceOwnerSessionId"] == session
                             || (truth(&record["worktreePath"])
-                                && other["worktreePath"] == record["worktreePath"]))
+                                && directory_list::same_worktree_path(
+                                    &other["worktreePath"],
+                                    &record["worktreePath"],
+                                )))
                 })
             {
                 return Err(refusal("task_shell_shared"));
@@ -300,10 +303,9 @@ async fn relocate(app: &Arc<App>, request: Value) -> Result<Value> {
             let retired = record["retiredWorktrees"]
                 .as_array_mut()
                 .ok_or("invalid retired worktrees")?;
-            if !retired
-                .iter()
-                .any(|row| row["worktreePath"] == source["worktreePath"])
-            {
+            if !retired.iter().any(|row| {
+                directory_list::same_worktree_path(&row["worktreePath"], &source["worktreePath"])
+            }) {
                 retired.push(
                     json!({"dirId":source["dirId"],"worktreePath":source["worktreePath"],
                     "branch":source["branch"],"reason":"relocate","retiredAt":shared::now()}),

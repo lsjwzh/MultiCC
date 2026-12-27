@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{atomic::AtomicU64, Arc};
 
 use axum::body::Body;
@@ -359,8 +359,7 @@ pub(super) fn collect_referenced_skills(
 
 pub(super) fn read_repo_remote(dir_path: Option<&Path>) -> Option<String> {
     let dir = dir_path.filter(|p| p.is_dir())?;
-    let out = Command::new(multicc_core::git_binary::git_program())
-        .current_dir(dir)
+    let out = multicc_core::git_binary::command_in(dir)
         .args(["remote", "get-url", "origin"])
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
@@ -987,8 +986,7 @@ impl Drop for TempFileGuard {
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new(multicc_core::git_binary::git_program())
-        .current_dir(cwd)
+    multicc_core::git_binary::command_in(cwd)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
@@ -1078,7 +1076,9 @@ pub(super) fn try_create_git_bundle(
         .unwrap_or_else(|_| format!("{}", crate::app::now_ms()));
     let tmp_guard =
         TempFileGuard(std::env::temp_dir().join(format!("multicc-handoff-git-{nonce}.bundle")));
-    let tmp_str = tmp_guard.0.to_string_lossy().into_owned();
+    let tmp_str = multicc_core::git_binary::strip_windows_verbatim(&tmp_guard.0)
+        .to_string_lossy()
+        .into_owned();
     let exclude_base = format!("^{base}");
     let created = run_git(
         worktree,
@@ -1249,7 +1249,9 @@ pub(super) fn restore_git_bundle(
             note: Some(format!("failed to stage git bundle: {err}")),
         };
     }
-    let tmp_str = tmp_guard.0.to_string_lossy().into_owned();
+    let tmp_str = multicc_core::git_binary::strip_windows_verbatim(&tmp_guard.0)
+        .to_string_lossy()
+        .into_owned();
 
     // 1. Verify bundle integrity and prerequisite commits.
     match run_git(worktree, &["bundle", "verify", &tmp_str]) {

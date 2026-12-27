@@ -255,10 +255,9 @@ pub(crate) async fn run(app: Arc<App>, requested_session_id: String) -> Value {
     // owning session is not an active turn and is kept warm.
     if let Ok((_, sessions)) = directory_list::record_snapshot(&app).await {
         let mut busy = false;
-        for row in sessions
-            .iter()
-            .filter(|s| s["worktreePath"] == current["worktreePath"])
-        {
+        for row in sessions.iter().filter(|s| {
+            directory_list::same_worktree_path(&s["worktreePath"], &current["worktreePath"])
+        }) {
             let sid = field(row, "id").unwrap_or_default();
             let runtime = app.native_chat.runtime(sid).await;
             let other_shell_busy =

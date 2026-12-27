@@ -1,7 +1,6 @@
 use std::{
-    ffi::OsStr,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::Arc,
 };
 
@@ -1222,15 +1221,17 @@ fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
     git_with_index(repo, args, None)
 }
 
-fn git_with_index(repo: &Path, args: &[&str], index: Option<&OsStr>) -> Result<String, String> {
-    let mut command = Command::new(multicc_core::git_binary::git_program());
+fn git_with_index(repo: &Path, args: &[&str], index: Option<&Path>) -> Result<String, String> {
+    let mut command = multicc_core::git_binary::command_in(repo);
     command
-        .current_dir(repo)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
     if let Some(index) = index {
-        command.env("GIT_INDEX_FILE", index);
+        command.env(
+            "GIT_INDEX_FILE",
+            worktree_sync::strip_windows_verbatim(index).as_os_str(),
+        );
     }
     let out = command.output().map_err(|e| e.to_string())?;
     if !out.status.success() {
@@ -1274,7 +1275,7 @@ fn backup_worktree(repo: &Path, path: &Path, branch: &str) -> Result<Option<Valu
                     ],
                 )?
             };
-            let index = Some(index.as_os_str());
+            let index = Some(index.as_path());
             git_with_index(path, &["read-tree", &staged], index)?;
             git_with_index(path, &["add", "-A", "--", "."], index)?;
             let tree = git_with_index(path, &["write-tree"], index)?;
@@ -1327,12 +1328,22 @@ fn worktree_disposal(
     rows: &[V],
     force: bool,
 ) -> Result<Option<(PathBuf, PathBuf, String)>, String> {
-    if rows
-        .iter()
-        .any(|row| js::to_serde(row)["workspaceOwnerSessionId"] == record["id"])
-        || record["retiredWorktrees"]
-            .as_array()
-            .is_some_and(|v| !v.is_empty())
+    let owns_checkout = record["worktreePath"]
+        .as_str()
+        .is_some_and(|p| !p.is_empty())
+        && !js::serde::truthy(&record["workspaceOwnerSessionId"]);
+    if rows.iter().any(|row| {
+        let other = js::to_serde(row);
+        other["workspaceOwnerSessionId"] == record["id"]
+            || (owns_checkout
+                && other["id"] != record["id"]
+                && directory_list::same_worktree_path(
+                    &other["worktreePath"],
+                    &record["worktreePath"],
+                ))
+    }) || record["retiredWorktrees"]
+        .as_array()
+        .is_some_and(|v| !v.is_empty())
     {
         return Err(refusal(
             409,

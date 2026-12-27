@@ -357,6 +357,39 @@ async fn backup(
     Ok(result)
 }
 
+/// Only explicit pre-removal failures can release a task's deletion barrier.
+/// Git or worker failures during removal can leave a partially removed tree.
+#[derive(Debug)]
+pub(crate) enum WorktreeRemovalError {
+    Dirty,
+    Unmerged,
+    Backup(String),
+    Preflight(String),
+    Incomplete(String),
+}
+
+impl WorktreeRemovalError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Dirty => "worktree removal refused: dirty".into(),
+            Self::Unmerged => "worktree removal refused: unmerged".into(),
+            Self::Backup(error) | Self::Preflight(error) | Self::Incomplete(error) => error,
+        }
+    }
+}
+
+impl From<String> for WorktreeRemovalError {
+    fn from(error: String) -> Self {
+        Self::Preflight(error)
+    }
+}
+
+impl From<&str> for WorktreeRemovalError {
+    fn from(error: &str) -> Self {
+        Self::Preflight(error.into())
+    }
+}
+
 enum Cleanup {
     Detach,
     Delete { base: String, force: bool },
@@ -367,7 +400,7 @@ async fn cleanup(
     path: PathBuf,
     branch: String,
     action: Cleanup,
-) -> Result<Value, String> {
+) -> Result<Value, WorktreeRemovalError> {
     let id = branch
         .strip_prefix("multicc/")
         .filter(|id| valid_id(id))
@@ -401,7 +434,7 @@ async fn cleanup(
         Ok(meta) if meta.is_dir() && !meta.is_symlink() => true,
         Ok(_) => return Err("worktree path is not a directory".into()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-        Err(err) => return Err(err.to_string()),
+        Err(err) => return Err(err.to_string().into()),
     };
     if present
         && (registered.is_none()
@@ -442,7 +475,7 @@ async fn cleanup(
         .await?
         .is_empty();
     if dirty && !force {
-        return Err("worktree removal refused: dirty".into());
+        return Err(WorktreeRemovalError::Dirty);
     }
     let mut saved = Value::Null;
     if let Some(oid) = &oid {
@@ -451,7 +484,9 @@ async fn cleanup(
             return Err("refusing to remove the base branch".into());
         }
         if force {
-            saved = backup(&repo, &expected, &reference, oid, present).await?;
+            saved = backup(&repo, &expected, &reference, oid, present)
+                .await
+                .map_err(WorktreeRemovalError::Backup)?;
         } else {
             let unique = git_run(
                 &repo,
@@ -459,18 +494,23 @@ async fn cleanup(
             )
             .await?;
             if unique.trim() != "0" {
-                return Err("worktree removal refused: unmerged".into());
+                return Err(WorktreeRemovalError::Unmerged);
             }
         }
     }
-    if registered.is_some() {
-        remove_checkout(&repo, &expected, force).await?;
+    // Once Git starts removal, even a failure may have changed the checkout.
+    async {
+        if registered.is_some() {
+            remove_checkout(&repo, &expected, force).await?;
+        }
+        if let Some(oid) = oid {
+            // A changed ref belongs to a newer operation. Delete only the inspected tip.
+            git_run(&repo, &["update-ref", "-d", &reference, &oid]).await?;
+        }
+        Ok(json!({"ok":true,"removed":true,"backup":saved}))
     }
-    if let Some(oid) = oid {
-        // A changed ref belongs to a newer operation. Delete only the inspected tip.
-        git_run(&repo, &["update-ref", "-d", &reference, &oid]).await?;
-    }
-    Ok(json!({"ok":true,"removed":true,"backup":saved}))
+    .await
+    .map_err(WorktreeRemovalError::Incomplete)
 }
 
 async fn remove_checkout(repo: &Path, path: &Path, force: bool) -> Result<(), String> {
@@ -484,18 +524,6 @@ async fn remove_checkout(repo: &Path, path: &Path, force: bool) -> Result<(), St
     git_run(repo, &args).await.map(|_| ())
 }
 
-pub(crate) async fn remove_worktree(
-    repo: &Path,
-    path: &Path,
-    branch: &str,
-    base_branch: &str,
-    force: bool,
-) -> Result<(), String> {
-    remove_worktree_report(repo, path, branch, base_branch, force)
-        .await
-        .map(|_| ())
-}
-
 pub(crate) async fn remove_worktree_report(
     repo: &Path,
     path: &Path,
@@ -503,6 +531,18 @@ pub(crate) async fn remove_worktree_report(
     base_branch: &str,
     force: bool,
 ) -> Result<Value, String> {
+    remove_worktree(repo, path, branch, base_branch, force)
+        .await
+        .map_err(WorktreeRemovalError::into_message)
+}
+
+pub(crate) async fn remove_worktree(
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+    base_branch: &str,
+    force: bool,
+) -> Result<Value, WorktreeRemovalError> {
     let repo = fs::canonicalize(repo)
         .await
         .map_err(|err| err.to_string())?;
@@ -516,7 +556,7 @@ pub(crate) async fn remove_worktree_report(
         },
     ))
     .await
-    .map_err(|err| err.to_string())?
+    .map_err(|err| WorktreeRemovalError::Incomplete(err.to_string()))?
 }
 
 /// Hibernation snapshots local changes and removes the checkout, keeping its branch.
@@ -536,6 +576,7 @@ pub(crate) async fn detach_worktree(
     ))
     .await
     .map_err(|err| err.to_string())?
+    .map_err(WorktreeRemovalError::into_message)
 }
 
 /// The active task-store owner supplies task checkout locations, including
@@ -736,7 +777,7 @@ mod tests {
 
     fn git_sync(cwd: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
-            .current_dir(cwd)
+            .current_dir(worktree_sync::strip_windows_verbatim(cwd))
             .args([
                 "-c",
                 "user.name=Test",
@@ -757,7 +798,7 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
-    fn init_repo(tag: &str) -> PathBuf {
+    pub(super) fn init_repo(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -771,6 +812,7 @@ mod tests {
         git_sync(&dir, &["init", "-b", "main"]);
         // The wake-sync rebase runs without the per-call identity this helper
         // passes, and CI runners have no global one.
+        git_sync(&dir, &["config", "core.autocrlf", "false"]);
         git_sync(&dir, &["config", "user.name", "Test"]);
         git_sync(&dir, &["config", "user.email", "test@example.com"]);
         std::fs::write(dir.join("base.txt"), "v1\n").unwrap();
@@ -780,10 +822,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(
-        windows,
-        ignore = "known Windows defect: the gateway hands Git verbatim (\\?\\) canonical paths, so the worktree add fails with wake_sync_git_failed"
-    )]
     async fn restore_worktree_fast_forwards_and_rebases_cleanly_onto_base() {
         let repo = init_repo("rebase");
         let wt = create_worktree(&repo, "s1", "main").await.unwrap();
@@ -821,10 +859,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(
-        windows,
-        ignore = "known Windows defect: the gateway hands Git verbatim (\\?\\) canonical paths, so the worktree add fails with wake_sync_git_failed"
-    )]
     async fn restore_worktree_falls_back_non_destructively_on_conflict() {
         let repo = init_repo("conflict");
         let wt = create_worktree(&repo, "s2", "main").await.unwrap();
