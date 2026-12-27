@@ -516,12 +516,19 @@ class SessionService {
     }
   }
 
-  Future<Map<String, dynamic>> fetchMergeStatus(String id) async {
-    final res = await http
-        .get(
-          Uri.parse(_url('/api/sessions/$id/merge-status')),
-          headers: _headers,
-        )
+  /// Read the current worktree state instead of reusing the gateway's
+  /// stale-while-revalidate card cache. A cached dirty result can otherwise
+  /// keep the chat page's merge banner visible after the worktree is clean.
+  Future<Map<String, dynamic>> fetchMergeStatus(
+    String id, {
+    bool refresh = false,
+  }) async {
+    final uri = Uri.parse(_url('/api/sessions/$id/merge-status'))
+        .replace(queryParameters: refresh ? const {'refresh': '1'} : null);
+    final client = httpClient;
+    final res = await (client != null
+            ? client.get(uri, headers: _headers)
+            : http.get(uri, headers: _headers))
         .timeout(const Duration(seconds: 10));
     final body = jsonDecode(res.body);
     final map = body is Map<String, dynamic> ? body : <String, dynamic>{};
