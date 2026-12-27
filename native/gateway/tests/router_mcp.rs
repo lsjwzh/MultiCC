@@ -198,9 +198,16 @@ struct StdioMcp {
 
 impl StdioMcp {
     fn start(endpoint: SocketAddr, token: &str) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_multicc-gateway"))
-            .arg(COMMAND)
-            .env_clear()
+        let mut command = Command::new(env!("CARGO_BIN_EXE_multicc-gateway"));
+        command.arg(COMMAND).env_clear();
+        // Without SystemRoot, Winsock fails before the capability reaches the router.
+        #[cfg(windows)]
+        for key in ["SystemRoot", "windir"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        let mut child = command
             .env("MULTICC_BASE_URL", format!("http://{endpoint}"))
             .env("MULTICC_ROUTER_CAPABILITY", token)
             .env("MULTICC_IMAGE_BRIDGE", "0")
@@ -262,10 +269,6 @@ impl StdioMcp {
 }
 
 #[tokio::test]
-#[cfg_attr(
-    windows,
-    ignore = "known Windows defect: a forged capability is refused as router_error instead of invalid_capability"
-)]
 async fn stdio_loopback_persists_task_and_dispatch_and_rejects_unauthorized_requests() {
     let root = FixtureRoot::create();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

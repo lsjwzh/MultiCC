@@ -122,39 +122,7 @@ pub fn unpack(buffer: Vec<u8>, dir: PathBuf) -> Result<(), String> {
             ) {
                 return Err(format!("unsafe zip entry name: {}", entry.name));
             }
-            if cfg!(windows)
-                && (part.contains(':')
-                    || part.ends_with([' ', '.'])
-                    || matches!(
-                        part.split('.')
-                            .next()
-                            .unwrap_or("")
-                            .to_ascii_uppercase()
-                            .as_str(),
-                        "CON"
-                            | "PRN"
-                            | "AUX"
-                            | "NUL"
-                            | "COM1"
-                            | "COM2"
-                            | "COM3"
-                            | "COM4"
-                            | "COM5"
-                            | "COM6"
-                            | "COM7"
-                            | "COM8"
-                            | "COM9"
-                            | "LPT1"
-                            | "LPT2"
-                            | "LPT3"
-                            | "LPT4"
-                            | "LPT5"
-                            | "LPT6"
-                            | "LPT7"
-                            | "LPT8"
-                            | "LPT9"
-                    ))
-            {
+            if cfg!(windows) && !crate::windows_tools::valid_filename(part) {
                 return Err(format!("unsafe zip entry name: {}", entry.name));
             }
             target.push(part);

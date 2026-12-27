@@ -36,7 +36,7 @@ use regex::Regex;
 use reqwest::header::{HeaderName, HeaderValue};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use super::{Call, Error, Turn};
@@ -1931,6 +1931,16 @@ fn register_image_artifact(app: &App, artifact_id: &str, url: &str, turn: &Turn)
     }
 }
 
+// Send prompts as UTF-8 data, then close stdin to signal EOF. A Windows npm
+// shim cannot carry embedded newlines or a 16K prompt through cmd.exe.
+async fn send_image_prompt(
+    mut input: impl tokio::io::AsyncWrite + Unpin,
+    prompt: &str,
+) -> std::io::Result<()> {
+    input.write_all(prompt.as_bytes()).await?;
+    input.shutdown().await
+}
+
 async fn generate_image(app: &Arc<App>, turn: &Turn, args: &Value) -> Result<Value, Error> {
     let Some(prompt_raw) = args.get("prompt").and_then(Value::as_str) else {
         return Err(invalid(
@@ -2132,6 +2142,17 @@ async fn generate_image(app: &Arc<App>, turn: &Turn, args: &Value) -> Result<Val
             }
         }
     }
+    #[cfg(windows)]
+    {
+        // Keep Winsock and npm shims working after env_clear, without
+        // exposing the user's real profile or credentials to this run.
+        for key in ["SystemRoot", "windir", "ComSpec", "PATHEXT"] {
+            if let Ok(value) = std::env::var(key) {
+                env.insert(key.into(), value);
+            }
+        }
+        env.insert("USERPROFILE".into(), run_dir.to_string_lossy().into_owned());
+    }
     env.insert("HOME".into(), run_dir.to_string_lossy().into_owned());
     env.insert(
         "CODEX_HOME".into(),
@@ -2162,11 +2183,10 @@ async fn generate_image(app: &Arc<App>, turn: &Turn, args: &Value) -> Result<Val
         cmd.arg("--image");
         cmd.arg(input_path);
     }
-    cmd.arg(&full_prompt);
+    cmd.arg("-").stdin(Stdio::piped());
     cmd.current_dir(&run_dir);
     cmd.env_clear();
     cmd.envs(&env);
-    cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::null());
     cmd.kill_on_drop(true);
@@ -2179,7 +2199,15 @@ async fn generate_image(app: &Arc<App>, turn: &Turn, args: &Value) -> Result<Val
         )
     })?;
 
-    match tokio::time::timeout(IMAGE_TIMEOUT, child.wait()).await {
+    let run = async {
+        let input = child
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("missing Codex stdin"))?;
+        send_image_prompt(input, &full_prompt).await?;
+        child.wait().await
+    };
+    match tokio::time::timeout(IMAGE_TIMEOUT, run).await {
         Ok(Ok(status)) if status.success() => {}
         Ok(Ok(_)) | Ok(Err(_)) => {
             return Err(Error::new(
@@ -2337,6 +2365,20 @@ mod tests {
         let expanded = expand_json_placeholders(&args["json"], &vars);
         assert_eq!(expanded["nested"][0], "a/b+c");
         assert_eq!(expanded["nested"][1]["extra"], "x");
+    }
+
+    #[tokio::test]
+    async fn image_prompt_exceeds_cmd_limit_and_keeps_newlines_and_shell_characters() {
+        let prompt = "中文 & %PATH% | \"quoted\"\r\n".repeat(650);
+        assert!(prompt.encode_utf16().count() > 8191);
+        let (writer, mut reader) = tokio::io::duplex(512);
+        let mut received = String::new();
+        tokio::try_join!(
+            send_image_prompt(writer, &prompt),
+            reader.read_to_string(&mut received)
+        )
+        .unwrap();
+        assert_eq!(received, prompt);
     }
 
     #[test]

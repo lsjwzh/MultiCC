@@ -375,6 +375,37 @@ pub struct TerminalCommand {
     pub args: Vec<OsString>,
 }
 
+pub const TERMINAL_BATCH_COMMAND: &str = "terminal-batch";
+
+pub fn is_batch_script(program: &OsStr) -> bool {
+    Path::new(program)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+impl TerminalCommand {
+    /// ConPTY starts a program via CreateProcessW. Route npm batch shims
+    /// through the gateway so std::process handles cmd.exe argument escaping.
+    pub fn for_windows_pty(mut self) -> Result<Self, String> {
+        if !Path::new(&self.executable).is_absolute() {
+            if let Some(path) = resolve_explicit_runnable(
+                &self.executable,
+                std::env::var_os("PATH").as_deref(),
+                std::env::var_os("PATHEXT").as_deref(),
+            ) {
+                self.executable = path.into_os_string();
+            }
+        }
+        if is_batch_script(&self.executable) {
+            let gateway = std::env::current_exe().map_err(|e| e.to_string())?;
+            self.args
+                .splice(0..0, [TERMINAL_BATCH_COMMAND.into(), self.executable]);
+            self.executable = gateway.into_os_string();
+        }
+        Ok(self)
+    }
+}
+
 #[derive(Default)]
 pub struct TerminalOptions<'a> {
     pub cli: &'a str,
@@ -654,6 +685,42 @@ pub fn is_resolved_runnable(command: &OsStr) -> bool {
     let path_var = std::env::var_os("PATH");
     let pathext = std::env::var_os("PATHEXT");
     find_on_path(name, path_var.as_deref(), pathext.as_deref()).is_some()
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::*;
+
+    #[test]
+    fn windows_pty_keeps_batch_arguments_separate_and_exe_direct() {
+        for ext in ["CmD", "bat", "exe"] {
+            let path = std::env::temp_dir().join(format!("测试 dir/cli.{ext}"));
+            let opts = TerminalOptions {
+                cli: "codex",
+                executable: Some(path.as_os_str()),
+                model: Some("example & model"),
+                ..Default::default()
+            };
+            for cmd in [
+                terminal_command(opts).unwrap(),
+                login_terminal_command("codex-login", Some(path.as_os_str()))
+                    .unwrap()
+                    .unwrap(),
+            ] {
+                let original_args = cmd.args.clone();
+                let planned = cmd.for_windows_pty().unwrap();
+                if ext == "exe" {
+                    assert_eq!(planned.executable, path);
+                    assert_eq!(planned.args, original_args);
+                } else {
+                    assert_eq!(planned.executable, std::env::current_exe().unwrap());
+                    assert_eq!(planned.args[0], TERMINAL_BATCH_COMMAND);
+                    assert_eq!(planned.args[1], path);
+                    assert_eq!(planned.args[2..], original_args);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(all(test, unix))]

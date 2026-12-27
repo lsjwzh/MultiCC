@@ -28,6 +28,24 @@ launches; the listening log reports the actual port."
 }
 
 fn main() {
+    #[cfg(windows)]
+    {
+        use multicc_gateway::cli_bin::{is_batch_script, TERMINAL_BATCH_COMMAND};
+        let mut args = std::env::args_os().skip(1);
+        if args.next().is_some_and(|arg| arg == TERMINAL_BATCH_COMMAND) {
+            let Some(script) = args.next().filter(|path| is_batch_script(path)) else {
+                eprintln!("expected a terminal .cmd or .bat script");
+                std::process::exit(2);
+            };
+            match std::process::Command::new(script).args(args).status() {
+                Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+                Err(error) => {
+                    eprintln!("could not start terminal script: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some(multicc_core::turn_hook::COMMAND) {
         turn_hook::run();

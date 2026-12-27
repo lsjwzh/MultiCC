@@ -185,7 +185,7 @@ function Test-LegacyInstall([string]$Root) {
     $package = Join-Path $Root 'package.json'
     if (Test-Path -LiteralPath $package -PathType Leaf) {
         try {
-            $name = [string](Get-Content -LiteralPath $package -Raw | ConvertFrom-Json).name
+            $name = [string](Get-Content -LiteralPath $package -Encoding UTF8 -Raw | ConvertFrom-Json).name
             if ($name -eq 'multicc') { return $true }
         } catch {
             # An unreadable package.json is not evidence of anything.
@@ -201,7 +201,7 @@ function Test-LegacyInstall([string]$Root) {
 function Read-LegacyEnv([string]$Root) {
     $envFile = Join-Path $Root '.env'
     if (-not (Test-Path -LiteralPath $envFile -PathType Leaf)) { return }
-    foreach ($line in (Get-Content -LiteralPath $envFile -ErrorAction SilentlyContinue)) {
+    foreach ($line in (Get-Content -LiteralPath $envFile -Encoding UTF8 -ErrorAction SilentlyContinue)) {
         if ($line -match '^ACCESS_TOKEN=(.*)$') { $script:legacyToken = $Matches[1].Trim() }
         elseif ($line -match '^PORT=(.*)$') { $script:legacyPort = $Matches[1].Trim() }
     }
@@ -261,7 +261,7 @@ function Assert-Bundle([string]$Root) {
     if (-not (Test-Path -LiteralPath (Join-Path $Root 'Resources\multicc-standalone.exe') -PathType Leaf)) {
         throw 'Standalone package is incomplete: missing Resources\multicc-standalone.exe'
     }
-    $manifest = Get-Content -LiteralPath (Join-Path $Root 'Resources\bundle-manifest.json') -Raw | ConvertFrom-Json
+    $manifest = Get-Content -LiteralPath (Join-Path $Root 'Resources\bundle-manifest.json') -Encoding UTF8 -Raw | ConvertFrom-Json
     if ([string]$manifest.version -ne $script:ResolvedVersion) {
         throw "Package version $($manifest.version) does not match requested $script:ResolvedVersion"
     }
@@ -390,6 +390,29 @@ function Show-AdoptOffer([string]$Root) {
     Write-Host "       Include it later with: -AdoptData '$Root'"
 }
 
+function Get-MultiCCConfigPath([string]$Command) {
+    # The native CLI writes UTF-8 to a pipe. Windows PowerShell 5.1 otherwise
+    # decodes it with the console code page, corrupting non-ASCII user names.
+    $nativeCli = Join-Path (Split-Path -Parent $Command) 'Resources\multicc-standalone.exe'
+    if (-not (Test-Path -LiteralPath $nativeCli -PathType Leaf)) {
+        return (& $Command config path 2>$null | Out-String).Trim()
+    }
+    $info = [Diagnostics.ProcessStartInfo]::new($nativeCli, 'config path')
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+    $cli = [Diagnostics.Process]::Start($info)
+    try {
+        $output = $cli.StandardOutput.ReadToEnd()
+        $cli.WaitForExit()
+        if ($cli.ExitCode -ne 0) { return '' }
+        return $output.Trim()
+    } finally {
+        $cli.Dispose()
+    }
+}
+
 # Copy the old data out of the source installation into the new data directory.
 # The source is read, never written, and the destination is only ever an empty
 # directory: if something is already in there it is either a second MultiCC or a
@@ -403,7 +426,7 @@ function Copy-LegacyDataAcross([string]$Command, [string]$Source) {
     # userData is whatever directory the CLI keeps multicc.env in
     # (desktop/lib/desktop-env.js). Asking the CLI keeps this right on every
     # platform instead of re-deriving the per-user path here.
-    $envFile = (& $Command config path 2>$null | Out-String).Trim()
+    $envFile = Get-MultiCCConfigPath $Command
     if ([string]::IsNullOrWhiteSpace($envFile)) {
         Write-Warn 'Could not work out where this release keeps its data; nothing was copied.'
         Write-Info "Your data is untouched in $Source."
@@ -456,13 +479,32 @@ function Invoke-MultiCC([string[]]$Arguments, [switch]$IgnoreFailure) {
     return $code
 }
 
+function Get-InstallWorkDirectory([string]$Target, [string]$Source) {
+    # Move-Item cannot rename a directory across volumes. Stage beside the
+    # target even when TEMP points to a different drive.
+    $directory = [IO.DirectoryInfo]::new($Target)
+    if ($null -eq $directory.Parent) {
+        throw 'Choose an installation directory below the drive or share root.'
+    }
+    $workDir = Join-Path $directory.Parent.FullName ("multicc-install-" + [Guid]::NewGuid().ToString('N'))
+    if ($Source -and $Source -notmatch '^https?://' -and [IO.Directory]::Exists([IO.Path]::GetFullPath($Source))) {
+        $prefix = [IO.Path]::GetFullPath($Source).TrimEnd([char[]]'\/') + [IO.Path]::DirectorySeparatorChar
+        if ($workDir.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Choose an installation directory outside the -From source directory.'
+        }
+    }
+    return $workDir
+}
+
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     $InstallDir = Join-Path $env:USERPROFILE 'MultiCC'
 }
 $InstallDir = [IO.Path]::GetFullPath($InstallDir)
+$work = Get-InstallWorkDirectory $InstallDir $From
+$InstallDir = $InstallDir.TrimEnd([char[]]'\/')
+$parent = Split-Path -Parent $InstallDir
 $ResolvedVersion = Get-ReleaseVersion $Version
 $asset = "multicc-standalone-$ResolvedVersion-win32-x64.zip"
-$work = Join-Path ([IO.Path]::GetTempPath()) ("multicc-install-" + [Guid]::NewGuid().ToString('N'))
 $archive = Join-Path $work $asset
 $checksum = "$archive.sha256"
 $extract = Join-Path $work 'extract'
@@ -508,7 +550,6 @@ Write-Host "MultiCC Windows One-Click Installer (v$ResolvedVersion)" -Foreground
 Write-Host 'No Node, npm, git, Visual Studio or administrator access required.'
 
 try {
-    $parent = Split-Path -Parent $InstallDir
     [IO.Directory]::CreateDirectory($parent) | Out-Null
     $lockPath = Join-Path $parent ('.' + (Split-Path -Leaf $InstallDir) + '.upgrade-lock')
     # Web and terminal updates may select the same target. Keep the lock
@@ -662,7 +703,7 @@ try {
         # one that already has content.
         $legacyEnvFile = Join-Path $legacyDir '.env'
         if (Test-Path -LiteralPath $legacyEnvFile -PathType Leaf) {
-            $targetEnv = (& $MultiCCCommand config path 2>$null | Out-String).Trim()
+            $targetEnv = Get-MultiCCConfigPath $MultiCCCommand
             if (-not [string]::IsNullOrWhiteSpace($targetEnv)) {
                 $targetEmpty = (-not (Test-Path -LiteralPath $targetEnv -PathType Leaf)) -or
                     ((Get-Item -LiteralPath $targetEnv).Length -eq 0)
@@ -758,7 +799,7 @@ try {
     }
     # Resolved for the summary whatever the answer was: a "no" is only useful if
     # the user leaves knowing where their history is and where it would have to go.
-    $legacyDataDest = (& $MultiCCCommand config path 2>$null | Out-String).Trim()
+    $legacyDataDest = Get-MultiCCConfigPath $MultiCCCommand
     if (-not [string]::IsNullOrWhiteSpace($legacyDataDest)) {
         $legacyDataDest = Join-Path (Split-Path -Parent $legacyDataDest) 'data'
     }

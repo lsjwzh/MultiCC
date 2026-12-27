@@ -1,5 +1,6 @@
 //! Session environment collection/restore. Call filesystem operations on a worker.
 use crate::js::serde::{js_string, truthy, utf16_prefix};
+use crate::windows_tools::valid_filename;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -83,12 +84,17 @@ pub fn safe_relative(v: &Value) -> Option<String> {
     Some(if parts.is_empty() {
         ".".into()
     } else {
-        parts.join(std::path::MAIN_SEPARATOR_STR)
+        // Archive keys and walk_skill always use '/', including on Windows.
+        parts.join("/")
     })
 }
 pub fn safe_memory(v: &Value) -> Option<String> {
     let raw = text(v);
-    if raw.is_empty() || raw.starts_with('.') || raw.contains(['/', '\\', '\0']) {
+    if raw.is_empty()
+        || raw.starts_with('.')
+        || raw.contains(['/', '\\', '\0'])
+        || (cfg!(windows) && !valid_filename(&raw))
+    {
         None
     } else {
         Some(raw)
@@ -97,6 +103,7 @@ pub fn safe_memory(v: &Value) -> Option<String> {
 pub fn skill_name(v: &Value) -> Option<String> {
     let raw = text(v).trim().to_owned();
     if !(3..=64).contains(&raw.encode_utf16().count())
+        || (cfg!(windows) && !valid_filename(&raw))
         || !raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
@@ -370,6 +377,21 @@ fn skill_restore_lock(root: &Path) -> io::Result<Arc<Mutex<()>>> {
     locks.insert(root, Arc::downgrade(&lock));
     Ok(lock)
 }
+// Validate the entire payload before creating the skill. A file may also
+// conflict with the parent directory of another file, in either input order.
+fn valid_windows_skill_paths<'a>(paths: impl Iterator<Item = &'a str>) -> bool {
+    let mut files = HashSet::new();
+    for path in paths {
+        if !path.split('/').all(valid_filename) || !files.insert(path.to_uppercase()) {
+            return false;
+        }
+    }
+    files.iter().all(|path| {
+        path.match_indices('/')
+            .all(|(i, _)| !files.contains(&path[..i]))
+    })
+}
+
 fn restore_skill(skill: &Value, root: &Path, limits: &Limits) -> io::Result<Value> {
     let Some(name) = skill_name(&skill["name"]) else {
         return Ok(
@@ -388,6 +410,11 @@ fn restore_skill(skill: &Value, root: &Path, limits: &Limits) -> io::Result<Valu
             );
         };
         payload.insert(rel, (f["encoding"] == "base64", text(&f["content"])));
+    }
+    if cfg!(windows) && !valid_windows_skill_paths(payload.keys().map(String::as_str)) {
+        return Ok(
+            json!({"name":name,"status":"rejected","note":"unsafe or conflicting Windows file paths"}),
+        );
     }
     if !payload.contains_key("SKILL.md") {
         return Ok(json!({"name":name,"status":"rejected","note":"bundle skill has no SKILL.md"}));
@@ -890,6 +917,37 @@ mod migration_tests {
                     })));
             }
         }
+    }
+
+    #[test]
+    fn windows_skill_paths_reject_device_names_and_case_collisions() {
+        for other in [
+            "references/NUL.txt",
+            "references/guide.",
+            "references/guide.txt:info",
+            "REFERENCES/GUIDE.TXT",
+            "References",
+        ] {
+            assert!(!valid_windows_skill_paths(
+                ["SKILL.md", "references/guide.txt", other].into_iter()
+            ));
+        }
+        assert!(valid_windows_skill_paths(
+            ["SKILL.md", "references/guide.txt", "references/说明.md"].into_iter()
+        ));
+    }
+
+    #[test]
+    fn repeated_nested_skill_import_is_identical() {
+        let fixture = Fixture::new();
+        let skills = json!([{"name":"nested-skill","files":[
+            {"rel":"SKILL.md","content":"example"},
+            {"rel":"references/readme.md","content":"reference"}
+        ]}]);
+        let restore = || restore_skills(&skills, &fixture.0, &Limits::default());
+        assert_eq!(restore()[0]["status"], "installed");
+        assert_eq!(restore()[0]["status"], "identical");
+        assert!(!fixture.0.join("nested-skill-imported").exists());
     }
 
     fn skill_payload(content: &str) -> Value {

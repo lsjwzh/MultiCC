@@ -19,8 +19,10 @@
 // tested — under plain Node, same rule as the rest of desktop/lib.
 
 const crypto = require('crypto');
+const { once } = require('events');
 const fs = require('fs');
 const path = require('path');
+const { pipeline } = require('stream/promises');
 
 const RELEASES_API = 'https://api.github.com/repos/lsjwzh/MultiCC/releases/latest';
 // Listed in the order the web UI's progress panel expects them; the panel
@@ -113,16 +115,11 @@ async function downloadToFile({ url, destPath, fetchImpl, onProgress = () => {},
   }
   const total = Number(response.headers && response.headers.get && response.headers.get('content-length')) || 0;
   const hash = crypto.createHash('sha256');
-  const out = fs.createWriteStream(destPath);
   const reader = response.body && typeof response.body.getReader === 'function' ? response.body.getReader() : null;
   if (!reader) throw new DesktopUpdateError('DESKTOP_DOWNLOAD_FAILED', 'response has no readable body');
 
   let received = 0;
-  const write = chunk => new Promise((resolve, reject) => {
-    out.write(chunk, error => (error ? reject(error) : resolve()));
-  });
-
-  try {
+  async function* chunks() {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -130,21 +127,20 @@ async function downloadToFile({ url, destPath, fetchImpl, onProgress = () => {},
       const chunk = Buffer.from(value);
       received += chunk.length;
       hash.update(chunk);
-      await write(chunk);
+      yield chunk;
       onProgress({
         received,
         total,
         percent: total ? Math.min(100, Math.round((received / total) * 100)) : null,
       });
     }
+  }
+  try {
+    // Handle open/write errors from the start and close the file before NSIS runs.
+    await pipeline(chunks(), fs.createWriteStream(destPath));
   } catch (error) {
-    out.destroy();
     throw error instanceof DesktopUpdateError ? error : new DesktopUpdateError('DESKTOP_DOWNLOAD_FAILED', error.message, error);
   }
-  await new Promise((resolve, reject) => {
-    out.end(() => resolve());
-    out.on('error', reject);
-  });
   return { received, digest: hash.digest('hex') };
 }
 
@@ -358,7 +354,7 @@ function createDesktopUpdater(rawDeps = {}) {
   // Spawn the post-quit installer detached so it survives this process exiting.
   // mac/Linux go through /bin/sh -c with a supplied script; Windows runs the
   // downloaded NSIS installer, which closes the running app and relaunches.
-  function spawnInstaller({ target, downloadedPath }) {
+  async function spawnInstaller({ target, downloadedPath }) {
     const logFile = pathImpl.join(workDir, 'install.log');
     const child = (() => {
       if (target.kind === 'win') {
@@ -374,8 +370,10 @@ function createDesktopUpdater(rawDeps = {}) {
     if (!child || typeof child.unref !== 'function') {
       throw new DesktopUpdateError('DESKTOP_INSTALL_SPAWN_FAILED', 'could not start the installer');
     }
+    // spawn() can return a ChildProcess and report EACCES asynchronously.
+    // events.once also rejects on 'error', before we schedule an app quit.
+    await once(child, 'spawn');
     child.unref();
-    return child;
   }
 
   async function start({ version = null } = {}) {
@@ -452,9 +450,9 @@ function createDesktopUpdater(rawDeps = {}) {
       // 4) Hand off to the post-quit installer, then quit so it can swap.
       begin('install-app', target.kind);
       try {
-        spawnInstaller({ target, downloadedPath });
+        await spawnInstaller({ target, downloadedPath });
       } catch (error) {
-        throw fail('install-app', error.code || 'DESKTOP_INSTALL_SPAWN_FAILED', error.message);
+        throw fail('install-app', 'DESKTOP_INSTALL_SPAWN_FAILED', error.message);
       }
       finish('install-app', target.kind);
 

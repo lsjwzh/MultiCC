@@ -21,6 +21,7 @@ fn safe_bundle_memory_name(name: &str) -> bool {
         && !name.starts_with('.')
         && !name.contains(['/', '\\', '\0'])
         && !name.contains("..")
+        && (!cfg!(windows) || multicc_core::windows_tools::valid_filename(name))
 }
 
 pub(in crate::app::session_routes) struct ExportedBundle {
@@ -609,18 +610,29 @@ pub(in crate::app::session_routes) async fn import_bundle_with_zip(
                     }
                 }
             }
+            let mut skipped_session_files = Vec::new();
             if !raw_memory.is_empty() {
                 if let Some(target_dir) = session_mem_dir.as_deref() {
                     std::fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
                     for (name, content) in raw_memory {
                         if !safe_bundle_memory_name(&name) {
+                            skipped_session_files
+                                .push(json!({"name":name,"reason":"unsafe file name"}));
                             continue;
                         }
                         let Some(text_content) = content.as_str() else {
                             continue;
                         };
+                        let target = target_dir.join(&name);
+                        // On case-insensitive volumes this can already be a previously
+                        // restored file with a different spelling, including task memory.
+                        if cfg!(windows) && target.try_exists().map_err(|e| e.to_string())? {
+                            skipped_session_files
+                                .push(json!({"name":name,"reason":"already exists locally"}));
+                            continue;
+                        }
                         multicc_core::state_file::write_text_atomic(
-                            &target_dir.join(&name),
+                            &target,
                             text_content,
                             0o600,
                             0o700,
@@ -630,13 +642,13 @@ pub(in crate::app::session_routes) async fn import_bundle_with_zip(
                     }
                 }
             }
-            if !written_session_files.is_empty() {
+            if !written_session_files.is_empty() || !skipped_session_files.is_empty() {
                 if let Some(report_obj) = memory_scopes_report.as_object_mut() {
                     report_obj.insert(
                         "session".to_owned(),
                         json!({
                             "written": written_session_files,
-                            "skipped": [],
+                            "skipped": skipped_session_files,
                         }),
                     );
                 }
@@ -843,5 +855,8 @@ mod tests {
         assert!(!safe_bundle_memory_name("sub\\dir.md"));
         assert!(!safe_bundle_memory_name("bad\0name"));
         assert!(!safe_bundle_memory_name(&"a".repeat(129)));
+        for name in ["NUL.md", "name.", "notes:stream", "report?.md"] {
+            assert_eq!(safe_bundle_memory_name(name), !cfg!(windows));
+        }
     }
 }

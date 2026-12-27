@@ -272,15 +272,13 @@ async fn terminal_restart_record(app: &App, id: &str) -> Result<Value, String> {
     Ok(record)
 }
 
-pub(super) fn terminal_restart_spec(record: &Value) -> Result<TerminalSpec, String> {
-    let flow = record["loginFlow"].as_str();
+fn check_direct_account(record: &Value) -> Result<(), String> {
     let cli = text(&record["cli"]);
-    if flow.is_none()
-        && (record["provider"]
-            .as_str()
-            .is_some_and(|provider| !matches!(provider, "" | "_default_"))
-            || !record["providerSelection"].is_null()
-            || js::serde::truthy(&record["cliAccounts"][cli]))
+    if record["provider"]
+        .as_str()
+        .is_some_and(|provider| !matches!(provider, "" | "_default_"))
+        || !record["providerSelection"].is_null()
+        || js::serde::truthy(&record["cliAccounts"][cli])
     {
         return Err(refusal(
             409,
@@ -289,6 +287,14 @@ pub(super) fn terminal_restart_spec(record: &Value) -> Result<TerminalSpec, Stri
                 "error":"The configured terminal provider or account needs a resolved launch environment",
             }),
         ));
+    }
+    Ok(())
+}
+
+pub(super) fn terminal_restart_spec(record: &Value) -> Result<TerminalSpec, String> {
+    let flow = record["loginFlow"].as_str();
+    if flow.is_none() {
+        check_direct_account(record)?;
     }
     let command = super::super::terminal_command_for_session(record, TerminalOptions::default())?;
     let mut env = Vec::new();
@@ -566,7 +572,9 @@ async fn launch_managed_terminal(
         TerminalBackend::Direct
     };
 
-    if matches!(cli, "claude" | "codex") {
+    // The hook runtime verifies POSIX executable identities and permissions.
+    // A direct ConPTY session has no hook epoch or tmux lease.
+    if cfg!(unix) && matches!(cli, "claude" | "codex") {
         let now_ms = multicc_core::auth_runtime::now_ms().max(0.0) as u64;
         let data_root = app.data_root.clone();
         let hook_bin = app.data_root.join("turn-hooks/bin");
@@ -673,6 +681,24 @@ async fn launch_managed_terminal(
         }
     }
 
+    if cli == "codex" {
+        // Account isolation is independent of the POSIX hook runtime.
+        let app = Arc::clone(app);
+        let sid = id.to_owned();
+        let record = record.clone();
+        let (home, _) = blocking(move || {
+            let now = multicc_core::auth_runtime::now_ms().max(0.0) as u64;
+            let prepared = prepare_codex_terminal_home(&app, &sid, &record, now)?;
+            if prepared.1.is_none() {
+                check_direct_account(&record)?;
+            }
+            Ok(prepared)
+        })
+        .await?;
+        env.push(("CODEX_HOME".into(), Some(home.into_os_string())));
+    } else if cli == "claude" {
+        check_direct_account(record)?;
+    }
     let spec = TerminalSpec {
         program: base_command.executable,
         args: base_command.args,
@@ -764,6 +790,20 @@ pub(in crate::app::session_routes) async fn attach_or_start_terminal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_terminal_never_falls_back_to_an_unselected_account() {
+        assert!(check_direct_account(&json!({"cli":"claude","provider":"_default_"})).is_ok());
+        for record in [
+            json!({"cli":"claude","provider":"custom"}),
+            json!({"cli":"claude","cliAccounts":{"claude":"personal"}}),
+            json!({"cli":"codex","providerSelection":{"id":"custom"}}),
+        ] {
+            assert!(check_direct_account(&record)
+                .unwrap_err()
+                .contains("terminal_account_route_unavailable"));
+        }
+    }
 
     #[test]
     fn login_terminal_spec_and_flow_cover_supported_clis() {

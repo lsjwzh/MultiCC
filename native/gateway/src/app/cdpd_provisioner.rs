@@ -292,8 +292,14 @@ where
 {
     let mut out = BTreeMap::new();
     for (key, value) in vars {
-        let key = key.into();
-        if DAEMON_ENV_KEEP.contains(&key.as_str()) || key.starts_with("MULTICC_CDP_") {
+        let mut key = key.into();
+        if cfg!(windows) {
+            key.make_ascii_uppercase();
+        }
+        if DAEMON_ENV_KEEP.contains(&key.as_str())
+            || key.starts_with("MULTICC_CDP_")
+            || (cfg!(windows) && matches!(key.as_str(), "COMSPEC" | "WINDIR" | "PATHEXT"))
+        {
             out.insert(key, value.into());
         }
     }
@@ -694,6 +700,22 @@ mod tests {
         );
         assert!(!filtered.contains_key("ANTHROPIC_API_KEY"));
         assert!(!filtered.contains_key("ACCESS_TOKEN"));
+    }
+
+    #[test]
+    fn daemon_env_uses_platform_key_comparison() {
+        let env = filter_daemon_env([
+            ("Path", "tools"),
+            ("ComSpec", "cmd.exe"),
+            ("Access_Token", "private"),
+        ]);
+        if cfg!(windows) {
+            assert_eq!(env["PATH"], "tools");
+            assert_eq!(env["COMSPEC"], "cmd.exe");
+            assert_eq!(env.len(), 2);
+        } else {
+            assert!(env.is_empty());
+        }
     }
 
     #[test]
