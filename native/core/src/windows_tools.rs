@@ -169,9 +169,13 @@ mod tests {
             Self(root)
         }
         fn codex(&self, version: &str) -> PathBuf {
+            // Join segment by segment: discovery walks OpenAI/Codex/bin per
+            // segment, and the String comparison is separator-sensitive.
             let exe = self
                 .0
-                .join("OpenAI/Codex/bin")
+                .join("OpenAI")
+                .join("Codex")
+                .join("bin")
                 .join(version)
                 .join("codex.exe");
             fs::create_dir_all(exe.parent().unwrap()).unwrap();
