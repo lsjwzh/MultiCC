@@ -1575,35 +1575,18 @@ async fn reconcile_unverified_stop_locked(
     if let Some((writer, delivery)) = recovery.shell {
         let mut completed = false;
         match writer.stop(true, Some(&end)).await {
-            Ok(()) => {
-                let fresh_record = session.lock().await.stored.record.clone();
-                match turn_runtime::transition(
-                    app,
-                    id,
-                    &fresh_record,
-                    json!({"action":"completeNativeWriter","turnId":end.id}),
-                )
-                .await
-                {
-                    Ok(()) => match delivery.complete(&end).await {
-                        Ok(()) => {
-                            end.report_unattended(app, id).await;
-                            shell::publish_queue_snapshot(app, id).await;
-                            completed = true;
-                        }
-                        Err(error) => {
-                            eprintln!(
-                                "[multicc-gateway] unverified stop delivery complete failed ({id}): {error}"
-                            );
-                        }
-                    },
-                    Err(error) => {
-                        eprintln!(
-                            "[multicc-gateway] unverified stop writer complete failed ({id}): {error}"
-                        );
-                    }
+            Ok(()) => match delivery.complete(&end).await {
+                Ok(()) => {
+                    end.report_unattended(app, id).await;
+                    shell::publish_queue_snapshot(app, id).await;
+                    completed = true;
                 }
-            }
+                Err(error) => {
+                    eprintln!(
+                        "[multicc-gateway] unverified stop delivery complete failed ({id}): {error}"
+                    );
+                }
+            },
             Err(error) => {
                 eprintln!(
                     "[multicc-gateway] unverified stop workspace release failed ({id}): {error}"
@@ -1965,7 +1948,7 @@ impl Active {
 /// Only warn a connecting client about an unverified writer fence when neither
 /// an active turn nor the task-shell pump owns the session. Task-shell turns
 /// clear `state.active` in `finish()` before `writer.stop()`/`park()` (which
-/// scans worktree revisions) and `completeNativeWriter` finish clearing
+/// scans worktree revisions) and atomic delivery completion finish clearing
 /// `nativeWriter`, so `state.shell_worker == true` is a normal teardown window.
 fn should_report_unverified_writer_on_attach(
     has_active: bool,
@@ -1989,7 +1972,7 @@ mod attach_writer_fence_tests {
         }));
         assert!(
             !should_report_unverified_writer_on_attach(false, true, &with_writer),
-            "task-shell teardown owns nativeWriter until completeNativeWriter finishes"
+            "task-shell teardown owns nativeWriter until delivery completion"
         );
         assert!(
             !should_report_unverified_writer_on_attach(true, false, &with_writer),

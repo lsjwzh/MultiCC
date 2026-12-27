@@ -158,6 +158,77 @@ fn start_claim(schedule: &mut V, item: &V, at: f64) -> Result<bool> {
     Ok(true)
 }
 
+/// Repair the gap left by older gateways between clearing a native writer
+/// and completing its schedule. The terminal verdict must already be owned
+/// by SQLite. The transcript only identifies which delivered attempt ended.
+fn recover_completed_delivery(
+    db: &Connection,
+    schedule: &mut V,
+    input: &Value,
+    snapshot: &Value,
+    category: &V,
+    pending: &V,
+    at: i64,
+) -> Result<()> {
+    let proof = &input["completedDelivery"];
+    let state = field(schedule, "state");
+    if input["standalone"] != true
+        || !proof.is_object()
+        || !(is(&state, "assessing") || is(&state, "running"))
+        || !is(&field(category, "classifyState"), "D")
+        || snapshot["activeTurnJson"] != "null"
+        || truthy(&field(category, "nativeWriter"))
+        || truthy(&field(category, "residentWriter"))
+        || crate::session_question::is_open(pending)
+    {
+        return Ok(());
+    }
+    let (Some(session), Some(task), Some(turn), Some(delivery), Some(ended)) = (
+        input["sessionId"].as_str(),
+        input["taskId"].as_str(),
+        proof["turnId"].as_str(),
+        proof["deliveryId"].as_str(),
+        proof["endedAt"].as_f64(),
+    ) else {
+        return Ok(());
+    };
+    let active = field(schedule, "active");
+    if turn.is_empty()
+        || delivery.is_empty()
+        || !is(&field(category, "userInputSignalTurnId"), turn)
+        || proof["taskId"] != task
+        || !is(&field(&active, "taskId"), task)
+        || !is(&field(&active, "deliveryId"), delivery)
+        || truthy(&field(&active, "originDispatchId"))
+        || ended > at as f64
+    {
+        return Ok(());
+    }
+    let row = super::standalone::row(db, "outbox", delivery)?;
+    if !is(&field(&row, "sessionId"), session)
+        || field(&row, "nativeClaim") != V::Bool(true)
+        || !is(&field(&row, "state"), "delivered")
+        || !matches!(field(&row, "attempts"), V::Number(n) if n > 0.0)
+        || field(&row, "attempts") != field(&active, "attempt")
+        || !matches!(field(&row, "deliveredAt"), V::Number(t) if t > 0.0 && t <= ended)
+    {
+        return Ok(());
+    }
+    let observed =
+        crate::js::from_serde(&json!({"classifyState":"D","taskId":task,"endedAt":ended}));
+    let (recovered, _) = super::schedule_recover::transition(
+        session,
+        Some(schedule.clone()),
+        &observed,
+        at as f64,
+        false,
+    )?;
+    if !truthy(&field(&recovered, "active")) {
+        *schedule = recovered;
+    }
+    Ok(())
+}
+
 /// Pick from the same FIFO as admission. Older work is left for its owner;
 /// the gateway may claim only work it admitted for this specific task.
 pub(super) fn claim_chat(store: &mut Store, input: &Value) -> Result<Value> {
@@ -265,6 +336,17 @@ pub(super) fn claim_chat(store: &mut Store, input: &Value) -> Result<Value> {
         return Ok(Value::Null);
     }
     queue.retain(|entry| js_to_number(&field(entry, "availableAt")) <= at as f64);
+    if !queue.is_empty() {
+        recover_completed_delivery(
+            &tx,
+            &mut schedule,
+            input,
+            &snapshot,
+            &category,
+            &pending,
+            at,
+        )?;
+    }
     let selected = select(&queue, &schedule, &pending, &category, at)?;
     let Some(mut item) = queue
         .into_iter()
@@ -790,6 +872,197 @@ mod tests {
         .unwrap();
         tx.commit().unwrap();
         (tmp, store)
+    }
+
+    #[test]
+    fn delayed_insert_recovers_only_the_proven_finished_delivery() {
+        let (_tmp, mut store) = open_store_with_pending("stale-assessment", json!(null));
+        let db = store.conn().unwrap();
+        let write = |collection, id, value: serde_json::Value| {
+            super::write_record_json(db, collection, id, &value.to_string()).unwrap();
+        };
+        write(
+            "outbox",
+            "e1",
+            json!({"id":"e1","sessionId":"s1","sequence":1,
+            "state":"pending","attempts":0,"availableAt":80,
+            "payload":{"type":"wait.resolved","mode":"delay","deliveryText":"other"}}),
+        );
+        write(
+            "outbox",
+            "old",
+            json!({"id":"old","sessionId":"s1","sequence":2,
+            "state":"delivered","nativeClaim":true,"attempts":1,"deliveredAt":55,"payload":{"taskId":"t1"}}),
+        );
+        write(
+            "outbox",
+            "w",
+            json!({"id":"w","sessionId":"s1","sequence":3,
+            "state":"pending","attempts":0,"availableAt":80,
+            "payload":{"type":"wait.resolved","mode":"delay","deliveryText":"resume"}}),
+        );
+        write(
+            "sessionSchedules",
+            "s1",
+            json!({"sessionId":"s1","state":"assessing",
+            "active":{"entryId":"old","deliveryId":"old","taskId":"t1","startedAt":55,"attempt":1},
+            "classifyState":"P"}),
+        );
+        let category =
+            json!({"classifyState":"D","userInputSignalTurnId":"turn_1","lastTurnEndedAt":null});
+        let set_category = |store: &Store, value: &serde_json::Value| {
+            store.conn().unwrap().execute(
+                "UPDATE orchestration_session_work_state SET category_json=?1 WHERE session_id='s1'",
+                [value.to_string()],
+            ).unwrap();
+        };
+        set_category(&store, &category);
+        let inserted = store
+            .request(
+                "schedulerQueueChange",
+                &json!({"sessionId":"s1","action":"insert_queued","entryId":"w","at":90}),
+            )
+            .unwrap();
+        assert_eq!(inserted["ok"], true);
+        let command = json!({"standalone":true,"sessionId":"s1","taskId":"t1","workerId":"worker","at":100,
+            "completedDelivery":{"turnId":"turn_1","taskId":"t1","deliveryId":"old","endedAt":70}});
+        for (name, bad) in [
+            ("turnId", json!("other")),
+            ("deliveryId", json!("other")),
+            ("taskId", json!("other")),
+            ("endedAt", json!(54)),
+            ("endedAt", json!(101)),
+        ] {
+            let mut invalid = command.clone();
+            invalid["completedDelivery"][name] = bad;
+            assert!(
+                store
+                    .request("scheduleClaimChat", &invalid)
+                    .unwrap()
+                    .is_null(),
+                "{name}"
+            );
+        }
+        for (name, value) in [
+            (
+                "nativeWriter",
+                json!({"turnId":"turn_1","transport":"stopped"}),
+            ),
+            ("residentWriter", json!({"guardTurnId":"turn_1"})),
+            ("classifyState", json!("P")),
+        ] {
+            let mut blocked = category.clone();
+            blocked[name] = value;
+            set_category(&store, &blocked);
+            assert!(
+                store
+                    .request("scheduleClaimChat", &command)
+                    .unwrap()
+                    .is_null(),
+                "{name}"
+            );
+        }
+        set_category(&store, &category);
+        let set_turn = |store: &Store, turn: &str, pending: &str| {
+            store.conn().unwrap().execute(
+                "UPDATE orchestration_session_work_state SET active_turn_json=?1,pending_question_json=?2 WHERE session_id='s1'",
+                [turn, pending],
+            ).unwrap();
+        };
+        set_turn(&store, r#"{"_activeTurn":{"turnId":"turn_1"}}"#, "null");
+        assert!(store
+            .request("scheduleClaimChat", &command)
+            .unwrap()
+            .is_null());
+        set_turn(&store, "null", r#"{"requestId":"q"}"#);
+        assert!(store
+            .request("scheduleClaimChat", &command)
+            .unwrap()
+            .is_null());
+        set_turn(&store, "null", "null");
+        let picked = store.request("scheduleClaimChat", &command).unwrap();
+        assert_eq!(picked["entryId"], "w");
+        assert_eq!(picked["attempt"], 1.0);
+        let schedule =
+            super::super::standalone::row(store.conn().unwrap(), "sessionSchedules", "s1").unwrap();
+        let schedule = crate::js::to_serde(&schedule);
+        assert_eq!(schedule["active"]["entryId"], "w");
+        assert_eq!(schedule["lastDecision"]["action"], "superseded");
+        assert!(schedule["priorityEntryId"].is_null());
+        assert!(store
+            .request("scheduleClaimChat", &command)
+            .unwrap()
+            .is_null());
+    }
+
+    #[test]
+    fn completing_a_native_writer_and_its_schedule_is_atomic() {
+        let (_tmp, mut store) = open_store_with_pending("atomic-writer", json!(null));
+        let db = store.conn().unwrap();
+        super::write_record_json(
+            db,
+            "sessionSchedules",
+            "s1",
+            &json!({
+                "sessionId":"s1","state":"running","active":{
+                    "entryId":"old","deliveryId":"old","taskId":"t1","attempt":1}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let category =
+            json!({"classifyState":"D","nativeWriter":{"turnId":"turn_1","transport":"stopped"}});
+        db.execute(
+            "UPDATE orchestration_session_work_state SET category_json=?1",
+            [category.to_string()],
+        )
+        .unwrap();
+        let op = "scheduleCompleteAtomicExperimental";
+        let command = json!({"sessionId":"s1","at":100,"updatedAt":100,"expectedTaskIdJson":"\"t1\"",
+            "expectedDeliveryId":"old","expectedAttempt":1,"expectedNativeWriterTurnId":"turn_1",
+            "dispatchOutcome":{"turnId":"turn_1","status":"completed"},"reasonJson":"\"succeeded\"",
+            "awaitingRequestIdJson":"null","classifyStateJson":"\"D\""});
+        let mut stale = command.clone();
+        stale["expectedNativeWriterTurnId"] = json!("turn_2");
+        stale["dispatchOutcome"]["turnId"] = json!("turn_2");
+        assert!(store.request(op, &stale).unwrap()["resultJson"]
+            .as_str()
+            .unwrap()
+            .contains("writer_lease_stale"));
+        store
+            .conn()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_schedule BEFORE UPDATE ON orchestration_session_schedules
+             BEGIN SELECT RAISE(ABORT, 'reject schedule'); END;",
+            )
+            .unwrap();
+        assert!(store
+            .request(op, &command)
+            .unwrap_err()
+            .contains("reject schedule"));
+        let saved =
+            super::session_work_state::snapshot_encoded(store.conn().unwrap(), "s1").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(saved["categoryJson"].as_str().unwrap())
+                .unwrap(),
+            category
+        );
+        store
+            .conn()
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_schedule")
+            .unwrap();
+        let response = store.request(op, &command).unwrap();
+        let result: serde_json::Value =
+            serde_json::from_str(response["resultJson"].as_str().unwrap()).unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["schedule"]["state"], "idle");
+        let saved =
+            super::session_work_state::snapshot_encoded(store.conn().unwrap(), "s1").unwrap();
+        let category: serde_json::Value =
+            serde_json::from_str(saved["categoryJson"].as_str().unwrap()).unwrap();
+        assert!(category["nativeWriter"].is_null());
     }
 
     #[test]
