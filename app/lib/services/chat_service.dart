@@ -203,9 +203,9 @@ class ChatService {
     } on ChatSessionGoneException catch (e) {
       if (!_disposed && generation == _connectGeneration) _markGone(e.code);
       return;
-    } catch (_) {
+    } catch (e) {
       // Web 的 `ticket exchange failed — retry scheduled`。
-      dbg('ws', 'ticket exchange failed — retry scheduled');
+      dbg('ws', 'ticket exchange failed ($e) — retry scheduled');
       if (!_disposed && generation == _connectGeneration) _scheduleReconnect();
       return;
     }
@@ -229,9 +229,9 @@ class ChatService {
         (raw) {
           if (attempt.isCurrent && _channel == channel) _onMessage(raw);
         },
-        onError: (_) {
+        onError: (Object e) {
           if (attempt.isCurrent && _channel == channel) {
-            dbg('ws', 'socket error');
+            dbg('ws', 'socket error ($e)');
             _scheduleReconnect();
           }
         },
@@ -276,12 +276,13 @@ class ChatService {
             }
             _emit('state_change', _state);
           })
-          .catchError((_) {
+          .catchError((Object e) {
             if (_disposed || !attempt.isCurrent || _channel != channel) return;
+            dbg('ws', 'handshake failed ($e)');
             _scheduleReconnect();
           });
-    } catch (_) {
-      dbg('ws', 'socket error — (握手/建连失败)');
+    } catch (e) {
+      dbg('ws', 'socket error — (握手/建连失败: $e)');
       if (!_disposed && attempt.isCurrent) _scheduleReconnect();
     }
   }

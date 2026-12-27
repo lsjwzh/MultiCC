@@ -8,10 +8,12 @@ import 'package:url_launcher/url_launcher.dart';
 import '../i18n.dart';
 import '../models/message.dart';
 import '../services/background_service.dart';
+import '../services/connection_diagnostic_service.dart';
 import '../services/connection_probe_service.dart';
 import '../services/settings_service.dart';
 import '../services/update_service.dart';
 import '../theme.dart';
+import '../widgets/connection_diagnostic_banner.dart';
 import '../widgets/lan_discovery_picker.dart';
 import '../widgets/named_back_button.dart';
 import '../widgets/model_picker.dart';
@@ -52,12 +54,16 @@ class SettingsScreen extends StatefulWidget {
   final SettingsService settings;
   final SettingsInitialSection initialSection;
   final SettingsPanel? panel;
+  final ConnectionProbeService? probeService;
+  final ConnectionDiagnosticService? diagnosticService;
 
   const SettingsScreen({
     super.key,
     required this.settings,
     this.initialSection = SettingsInitialSection.global,
     this.panel,
+    this.probeService,
+    this.diagnosticService,
   });
 
   @override
@@ -76,7 +82,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late bool _keepAlive;
   late double _fontScale;
   bool _savingServer = false;
+  bool _diagnosingServer = false;
+  int _diagGen = 0;
   String? _serverStatus;
+  ConnectionDiagnosticReport? _diagnosticReport;
+  ConnectionDiagnosticService? _ownedDiagnosticService;
 
   // Goal precheck config (server-side, read/written via /api/settings/goal)
   static const List<String> _goalDimKeys = [
@@ -150,6 +160,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   void dispose() {
+    _diagGen++;
+    _ownedDiagnosticService?.close();
     _hostCtrl.dispose();
     _tokenCtrl.dispose();
     _goalMinCtrl.dispose();
@@ -281,26 +293,79 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
+  static bool _shouldAutoDiagnose(ConnectionProbeFailure failure) =>
+      failure == ConnectionProbeFailure.unreachable ||
+      failure == ConnectionProbeFailure.notMulticc ||
+      failure == ConnectionProbeFailure.notReady;
+
+  Future<ConnectionDiagnosticReport?> _runServerDiagnostic({
+    String? hostOverride,
+    String? tokenOverride,
+  }) async {
+    final host = (hostOverride ?? _hostCtrl.text).trim();
+    if (host.isEmpty) {
+      if (mounted) {
+        setState(() => _serverStatus = t('serverAddressRequired'));
+      }
+      return null;
+    }
+    final token = (tokenOverride ?? _tokenCtrl.text).trim();
+    final gen = ++_diagGen;
+    if (mounted) setState(() => _diagnosingServer = true);
+    final svc =
+        widget.diagnosticService ??
+        (_ownedDiagnosticService ??= ConnectionDiagnosticService());
+    try {
+      final report = await svc.diagnose(host: host, token: token);
+      if (!mounted || gen != _diagGen) return null;
+      setState(() {
+        _diagnosingServer = false;
+        _diagnosticReport = report;
+      });
+      return report;
+    } catch (_) {
+      if (mounted && gen == _diagGen) {
+        setState(() => _diagnosingServer = false);
+      }
+      return null;
+    }
+  }
+
   Future<void> _saveServer() async {
     final host = _hostCtrl.text.trim();
     if (host.isEmpty) {
-      setState(() => _serverStatus = t('serverAddressRequired'));
+      setState(() {
+        _serverStatus = t('serverAddressRequired');
+        _diagGen++;
+        _diagnosingServer = false;
+        _diagnosticReport = null;
+      });
       return;
     }
+    _diagGen++;
     setState(() {
       _savingServer = true;
+      _diagnosingServer = false;
       _serverStatus = null;
+      _diagnosticReport = null;
     });
     final token = _tokenCtrl.text.trim();
-    final probe = ConnectionProbeService();
+    final probe = widget.probeService ?? ConnectionProbeService();
     final result = await probe.probe(host: host, token: token);
-    probe.close();
+    if (widget.probeService == null) probe.close();
     if (!mounted) return;
     if (!result.ok) {
+      final failure = result.failure!;
       setState(() {
         _savingServer = false;
-        _serverStatus = _connectionError(result.failure!);
+        _serverStatus = _connectionError(failure);
       });
+      if (_shouldAutoDiagnose(failure) &&
+          (widget.diagnosticService != null || widget.probeService == null)) {
+        unawaited(
+          _runServerDiagnostic(hostOverride: host, tokenOverride: token),
+        );
+      }
       return;
     }
     await widget.settings.save(host: result.normalizedHost, token: token);
@@ -561,6 +626,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   style: const TextStyle(color: AppColors.danger, fontSize: 13),
                 ),
               ],
+              if (_diagnosingServer || _diagnosticReport != null) ...[
+                const SizedBox(height: 10),
+                ConnectionDiagnosticCard(
+                  report: _diagnosticReport,
+                  running: _diagnosingServer,
+                  onRerun: () => _runServerDiagnostic(),
+                ),
+              ],
               const SizedBox(height: 16),
               SizedBox(
                 width: double.infinity,
@@ -579,6 +652,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           t('saveAndReconnect'),
                           style: const TextStyle(fontWeight: FontWeight.w700),
                         ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  key: const ValueKey('settings-diagnose-connection'),
+                  onPressed: (_savingServer || _diagnosingServer)
+                      ? null
+                      : () => unawaited(_runServerDiagnostic()),
+                  icon: const Icon(Icons.troubleshoot_rounded, size: 17),
+                  label: Text(t('connDiagRunAction')),
                 ),
               ),
             ],
