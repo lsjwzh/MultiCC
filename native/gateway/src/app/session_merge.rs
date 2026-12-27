@@ -57,6 +57,15 @@ fn card_change_signature(state: &Value) -> (bool, u64) {
     (dirty, ahead)
 }
 
+fn workspace_probe_pending(session: &Value) -> bool {
+    // The session row gets its path before `git worktree add` finishes. Do not
+    // inspect that path until the lifecycle has published the awake state.
+    matches!(
+        session["workspaceState"].as_str(),
+        Some("planned" | "hibernating" | "thawing")
+    )
+}
+
 impl Cache {
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
@@ -95,6 +104,13 @@ impl Cache {
 
     pub(crate) fn store(&self, id: &str, state: &Value) {
         if id.is_empty() {
+            return;
+        }
+        if state["reason"] == "loading" {
+            let removed = self.entries.lock().unwrap().remove(id).is_some();
+            if removed {
+                self.notify_change();
+            }
             return;
         }
         let changed = {
@@ -153,6 +169,14 @@ impl Cache {
             return json!({"mergeReady":false,"dirty":false,"ahead":0,"behind":0,"reason":"no-worktree"});
         }
         let mut entries = self.entries.lock().unwrap();
+        if workspace_probe_pending(session) {
+            let removed = entries.remove(&id).is_some();
+            drop(entries);
+            if removed {
+                self.notify_change();
+            }
+            return loading_merge_state();
+        }
         entries.retain(|_, v| v.pending || v.requested.elapsed() < Duration::from_secs(900));
         if let Some(e) = entries.get(&id) {
             if e.pending || e.requested.elapsed() < Duration::from_secs(180) {
@@ -184,14 +208,21 @@ impl Cache {
             let probed = next.clone();
             let changed = {
                 let mut entries = cache.entries.lock().unwrap();
-                if let Some(entry) = entries.get_mut(&id).filter(|e| e.requested == requested) {
-                    let prev_sig = card_change_signature(&entry.state);
+                if entries.get(&id).is_some_and(|e| e.requested == requested) {
+                    let prev_sig = entries
+                        .get(&id)
+                        .map(|entry| card_change_signature(&entry.state))
+                        .unwrap_or((false, 0));
                     let next_sig = card_change_signature(&next);
-                    *entry = Entry {
-                        requested: Instant::now(),
-                        state: next,
-                        pending: false,
-                    };
+                    if next["reason"] == "loading" {
+                        entries.remove(&id);
+                    } else if let Some(entry) = entries.get_mut(&id) {
+                        *entry = Entry {
+                            requested: Instant::now(),
+                            state: next,
+                            pending: false,
+                        };
+                    }
                     prev_sig != next_sig
                 } else {
                     false
@@ -267,6 +298,9 @@ pub(super) async fn probe(d: &Value, s: &Value) -> Value {
     if tree.is_empty() || branch.is_empty() {
         return state;
     }
+    if workspace_probe_pending(s) {
+        return loading_merge_state();
+    }
     let tree = Path::new(tree);
     let current = match read_head_branch(repo) {
         Some(branch) => branch,
@@ -339,4 +373,57 @@ pub(super) async fn probe(d: &Value, s: &Value) -> Value {
             .await
             .is_none();
     json!({"mergeReady":(dirty||content)&&current==base,"dirty":dirty,"ahead":ahead,"behind":behind,"baseBranch":base,"branch":branch,"baseCheckedOut":current==base,"conflict":false})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_states_during_checkout_are_pending() {
+        for state in ["planned", "hibernating", "thawing"] {
+            assert!(workspace_probe_pending(&json!({"workspaceState": state})));
+        }
+        assert!(!workspace_probe_pending(
+            &json!({"workspaceState": "awake"})
+        ));
+    }
+
+    #[tokio::test]
+    async fn probe_does_not_report_checkout_intermediate_files_as_dirty() {
+        let session = json!({
+            "id": "s1",
+            "workspaceState": "planned",
+            "worktreePath": "/tmp/not-materialized-yet",
+            "branch": "multicc/s1"
+        });
+        let state = probe(
+            &json!({"path": "/tmp/repository", "baseBranch": "main"}),
+            &session,
+        )
+        .await;
+        assert_eq!(state["reason"], "loading");
+        assert_eq!(state["dirty"], false);
+        assert_eq!(state["mergeReady"], false);
+    }
+
+    #[tokio::test]
+    async fn cache_drops_old_dirty_state_while_workspace_is_pending() {
+        let cache = Arc::new(Cache::default());
+        cache.store(
+            "s1",
+            &json!({"mergeReady": true, "dirty": true, "ahead": 0}),
+        );
+        let state = cache.get(
+            &json!({
+                "id": "s1",
+                "workspaceState": "planned",
+                "worktreePath": "/tmp/not-materialized-yet",
+                "branch": "multicc/s1"
+            }),
+            &json!({"path": "/tmp/repository"}),
+        );
+        assert_eq!(state["reason"], "loading");
+        assert_eq!(state["dirty"], false);
+    }
 }
