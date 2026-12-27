@@ -11,6 +11,24 @@
 @media(max-width:980px){.sidebar{width:218px;flex-basis:218px}.quick-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.content-grid{grid-template-columns:1fr}.guide-panel{display:none}}
 @media(max-width:680px){.app{display:block}.sidebar{position:fixed;inset:0 auto 0 0;width:min(290px,85vw);z-index:20;transform:translateX(-105%);transition:.22s;box-shadow:16px 0 40px #18314b1a}.sidebar.open{transform:none}.nav-mobile{display:grid;place-items:center;width:36px;height:36px;border:1px solid var(--line);background:#fff;border-radius:11px}.main{padding:18px 16px 34px}.topbar{margin-bottom:26px}.crumb{display:none}.hero{display:block;margin-bottom:21px}.hero h1{font-size:31px}.hero p{font-size:13px}.hero-actions{margin-top:18px}.hero-actions .primary{flex:1}.welcome{align-items:flex-start;padding:14px}.welcome button{font-size:11px}.quick-grid{gap:9px;margin-bottom:25px}.quick-card{padding:14px;min-height:118px}.quick-card .qicon{margin-bottom:12px}.section-head h2{font-size:16px}.panel-head{padding:16px}.task{padding:14px 8px}.task-status{display:none}}
 </style>
+<style>
+/* 视觉整理：保留原有 DOM 与交互，只收紧节奏和层级。 */
+:root{--ink:#172033;--muted:#718096;--line:#e7ebf2;--blue:#2878e7;--blue-soft:#edf5ff;--shadow:0 14px 36px rgba(27,53,88,.07)}
+body{background:#f6f8fb;color:var(--ink)}
+.app{min-height:100vh}
+.sidebar{width:224px;flex-basis:224px;padding:22px 14px 16px;background:rgba(255,255,255,.94);border-right:1px solid #e9edf3;gap:18px}
+.brand{padding:0 10px;margin-bottom:8px}.brand-mark{width:32px;height:32px;border-radius:10px}.brand strong{font-size:15px}.brand small{font-size:10px}
+.nav-title{padding:0 12px;font-size:10px}.nav{gap:3px}.nav button{min-height:40px;border-radius:10px;padding:7px 12px;font-size:13px}.nav button.active{box-shadow:inset 3px 0 #2878e7}
+.sidebar-bottom{padding:12px;font-size:11px}
+.main{width:calc(100% - 224px);max-width:1480px;margin:0 auto;padding:24px clamp(24px,3.5vw,52px) 42px}
+.topbar{margin-bottom:24px}.crumb{font-size:12px;color:#8a99ad}.topbar-actions{gap:8px}.icon-btn,.avatar{width:34px;height:34px;border-radius:10px}
+.hero{align-items:center;gap:24px;margin-bottom:24px;padding:18px 0 10px}.eyebrow{font-size:10px;letter-spacing:.14em;margin-bottom:9px}.hero h1{font-size:clamp(30px,3.4vw,40px);letter-spacing:-1.5px;line-height:1.16;margin-bottom:10px}.hero p{font-size:14px;line-height:1.65;max-width:560px}.hero-actions{justify-content:flex-end;white-space:nowrap}.primary{padding:11px 16px;border-radius:10px}.secondary{padding:9px 13px;border-radius:10px}
+.welcome{border-radius:14px;padding:13px 16px;margin-bottom:24px;box-shadow:0 8px 24px rgba(32,66,105,.04)}.welcome-mark{width:32px;height:32px;border-radius:10px}.welcome strong{font-size:13px}.welcome p{font-size:11px}
+.section-head{margin-bottom:11px}.section-head h2{font-size:16px}.section-head p{font-size:11px}.quick-grid{gap:10px;margin-bottom:26px}.quick-card{min-height:116px;border-radius:13px;padding:15px;box-shadow:0 5px 18px rgba(34,57,91,.035)}.quick-card .qicon{width:31px;height:31px;border-radius:10px;margin-bottom:13px}.quick-card strong{font-size:12px}.quick-card span{font-size:11px}
+.content-grid{gap:14px}.panel{border-radius:14px;box-shadow:0 5px 18px rgba(34,57,91,.035)}.panel-head{padding:15px 17px 12px}.panel-head h3{font-size:13px}.task-list{padding:3px 7px}.task{padding:14px 10px}.task-copy strong{font-size:12px}.task-copy small,.task-status{font-size:10px}.guide{padding:17px}.guide-step{margin-bottom:15px}.guide-step strong{font-size:11px}.guide-step p{font-size:10px}.activity{padding:14px 17px}.activity-row{padding:9px 0}
+@media(min-width:1200px){.hero{min-height:176px}.hero-copy{padding-left:2px}.welcome{margin-bottom:22px}}
+@media(max-width:680px){.sidebar{width:min(280px,86vw)}.main{width:100%;padding:16px 15px 30px}.hero{padding-top:8px}.hero-actions{justify-content:flex-start}.hero h1{font-size:31px}.quick-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.quick-card{min-height:112px}.welcome{margin-bottom:22px}}
+</style>
 </head>
 <body>
 <div class="app">
