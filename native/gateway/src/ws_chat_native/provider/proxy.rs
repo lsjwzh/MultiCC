@@ -536,7 +536,12 @@ pub(super) async fn forward(State(state): State<Arc<ProxyState>>, req: Request) 
     let mut hop: usize = 0;
     let mut stripped_thinking_for_hop = false;
     let mut pruned_on_upstream_413 = false;
+    let mut retried_same_provider_network = false;
     let mut last_fault_reason = String::from("rate_limit");
+    let live_app = match resolver.as_ref() {
+        Some(ProxyFailoverResolver::Live(ctx)) => Some(ctx.app.as_ref()),
+        _ => None,
+    };
 
     loop {
         let (
@@ -601,6 +606,7 @@ pub(super) async fn forward(State(state): State<Arc<ProxyState>>, req: Request) 
             Ok(plan) => plan,
             Err(error) => return upstream_error(error),
         };
+        let planned_url = planned["plan"]["url"].as_str().map(ToOwned::to_owned);
         let exchange = match Exchange::new(planned["plan"].to_string()) {
             Ok(exchange) => exchange,
             Err(error) => return upstream_error(error),
@@ -611,25 +617,87 @@ pub(super) async fn forward(State(state): State<Arc<ProxyState>>, req: Request) 
         } {
             Ok(value) => value,
             Err(error) => {
+                let now_ms = auth_runtime::now_ms();
+                let current_target =
+                    crate::ws_chat_native::network_guard::resolve_provider_egress(
+                        live_app,
+                        current_provider.protocol,
+                        selected_provider,
+                        planned_url.as_deref(),
+                    )
+                    .await;
+                let mut fault_report = multicc_core::route_health::FaultReport {
+                    cli: current_provider.protocol.to_string(),
+                    provider_id: selected_provider_id.clone(),
+                    provider_name: Some(selected_provider_name.clone()),
+                    model: (!current_model.is_empty())
+                        .then(|| current_model.clone())
+                        .or_else(|| current_provider.model.clone()),
+                    category: Some("network".to_string()),
+                    message: Some(error.clone()),
+                    egress_key: Some(current_target.egress_key.clone()),
+                    ..Default::default()
+                };
+                let net_diag =
+                    crate::ws_chat_native::network_guard::diagnose_network_failure(
+                        Some(&current_provider.data_root),
+                        &fault_report,
+                        &current_target,
+                        now_ms,
+                    )
+                    .await;
+                if net_diag.is_network_fault {
+                    fault_report.network_scope = Some(net_diag.scope.as_str().to_string());
+                }
                 let analysis = multicc_core::route_health::record_failure(
                     Some(&current_provider.data_root),
-                    &multicc_core::route_health::FaultReport {
-                        cli: current_provider.protocol.to_string(),
-                        provider_id: selected_provider_id.clone(),
-                        provider_name: Some(selected_provider_name.clone()),
-                        model: (!current_model.is_empty())
-                            .then(|| current_model.clone())
-                            .or_else(|| current_provider.model.clone()),
-                        message: Some(error.clone()),
-                        ..Default::default()
-                    },
-                    auth_runtime::now_ms(),
+                    &fault_report,
+                    now_ms,
                 );
+                // 本机断网：绝不热切，避免把候选池全打爆。
+                if net_diag.block_failover {
+                    state.fault_recorded.store(true, Ordering::Release);
+                    return upstream_error(error);
+                }
+                // 预检显示出口此刻已通且未触发关联熔断：先原地短退避重试 1 次保住 Prompt Cache。
+                if net_diag.should_retry_same_provider
+                    && !retried_same_provider_network
+                    && !analysis.correlated_egress_fault
+                {
+                    retried_same_provider_network = true;
+                    tokio::select! {
+                        _ = stopped.changed() => return StatusCode::GONE.into_response(),
+                        _ = tokio::time::sleep(Duration::from_millis(800)) => {}
+                    }
+                    continue;
+                }
+                let require_diff_egress =
+                    net_diag.require_different_egress || analysis.correlated_egress_fault;
                 if failover_enabled && hop < MAX_PROXY_FAILOVER_HOPS {
                     if let Some(res) = resolver.as_ref() {
-                        if let Some(next_p) =
-                            pick_next_proxy_claude_provider(res, &mut tried_ids).await
-                        {
+                        let mut picked = None;
+                        for _ in 0..8 {
+                            let Some(cand) =
+                                pick_next_proxy_claude_provider(res, &mut tried_ids).await
+                            else {
+                                break;
+                            };
+                            let cand_target = cand.egress_target(live_app).await;
+                            let viable = crate::ws_chat_native::network_guard::candidate_viable_for_network_failover(
+                                Some(&current_provider.data_root),
+                                &current_target.egress_key,
+                                &cand_target,
+                                net_diag.is_network_fault,
+                                require_diff_egress,
+                                auth_runtime::now_ms(),
+                            )
+                            .await;
+                            if viable {
+                                picked = Some(cand);
+                                break;
+                            }
+                        }
+                        if let Some(next_p) = picked {
                             last_fault_reason = analysis.kind.as_str().to_owned();
                             let next_model = resolved_proxy_claude_model(&next_p, &original_model);
                             current_body = original_body.clone();
@@ -640,6 +708,7 @@ pub(super) async fn forward(State(state): State<Arc<ProxyState>>, req: Request) 
                             current_model = next_model;
                             current_provider = next_p;
                             stripped_thinking_for_hop = false;
+                            retried_same_provider_network = false;
                             hop += 1;
                             continue;
                         }
@@ -821,13 +890,22 @@ pub(super) async fn forward(State(state): State<Arc<ProxyState>>, req: Request) 
             }
             prefetched = Some(error_body.data);
         } else if status.is_success() {
-            multicc_core::route_health::record_success(
+            let ok_egress = crate::ws_chat_native::network_guard::resolve_provider_egress(
+                live_app,
+                current_provider.protocol,
+                selected_provider,
+                planned_url.as_deref(),
+            )
+            .await
+            .egress_key;
+            multicc_core::route_health::record_success_with_egress(
                 Some(&current_provider.data_root),
                 current_provider.protocol,
                 &selected_provider_id,
                 (!current_model.is_empty())
                     .then_some(current_model.as_str())
                     .or(current_provider.model.as_deref()),
+                Some(ok_egress.as_str()),
                 auth_runtime::now_ms(),
             );
             if hop > 0 {

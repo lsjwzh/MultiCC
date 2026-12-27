@@ -331,6 +331,7 @@ pub(super) async fn run_turn(
         let mut mid_turn_continuation_hops: u32 = 0;
         let mut retried_session_resume = false;
         let mut retried_agy_missing_conversation = false;
+        let mut retried_same_provider_network = false;
         let mut current_runner = launched.runner;
         let mut current_relay = launched.relay;
         let mut current_provider = launched.provider.take();
@@ -613,6 +614,19 @@ pub(super) async fn run_turn(
 
             // Inspect whether this failed attempt can safely recover in-turn.
             if parked_resident.is_some() || !attempt_result.writer_stopped {
+                if matches!(attempt_result.outcome, chat_turn_host::Outcome::Result(_)) {
+                    if let Some(provider) = current_provider.as_ref() {
+                        let ok_egress = provider.egress_target(Some(app)).await.egress_key;
+                        multicc_core::route_health::record_success_with_egress(
+                            Some(&app.data_root),
+                            &multicc_core::cli_capability::name_of(&store::text(&active_record, "cli")),
+                            &provider.id,
+                            provider.model.as_deref(),
+                            Some(ok_egress.as_str()),
+                            auth_runtime::now_ms(),
+                        );
+                    }
+                }
                 break Ok(attempt_result);
             }
             let Some(mut failure) = ({
@@ -624,6 +638,19 @@ pub(super) async fn run_turn(
                     .and_then(|a| a.error.clone());
                 inspect_attempt_failure(&attempt_result.outcome, observed_err)
             }) else {
+                if matches!(attempt_result.outcome, chat_turn_host::Outcome::Result(_)) {
+                    if let Some(provider) = current_provider.as_ref() {
+                        let ok_egress = provider.egress_target(Some(app)).await.egress_key;
+                        multicc_core::route_health::record_success_with_egress(
+                            Some(&app.data_root),
+                            &multicc_core::cli_capability::name_of(&store::text(&active_record, "cli")),
+                            &provider.id,
+                            provider.model.as_deref(),
+                            Some(ok_egress.as_str()),
+                            auth_runtime::now_ms(),
+                        );
+                    }
+                }
                 break Ok(attempt_result);
             };
 
@@ -733,15 +760,47 @@ pub(super) async fn run_turn(
                 elapsed_ms,
                 now,
             );
-            let safety = multicc_core::auto_provider_policy::failover_safety_of(&json!({
-                "decision": js::to_serde(&decision),
-                "attempt": {
-                    "replayFence": fence,
-                    "visibleOutputObserved": fence == "visible_output",
-                    "toolIntentObserved": fence == "tool_intent",
-                    "sideEffectObserved": fence == "tool_intent",
-                }
-            }));
+            let decision_cat = decision
+                .get("error")
+                .and_then(|e| optional_text(e, "category"));
+            let decision_http_status = decision
+                .get("error")
+                .and_then(|e| e.get("httpStatus"))
+                .and_then(|v| match v {
+                    V::Number(n) if n.is_finite() && *n > 0.0 => Some(*n as u16),
+                    _ => None,
+                });
+            let current_egress_target = match current_provider.as_ref() {
+                Some(provider) => provider.egress_target(Some(app)).await,
+                None => super::network_guard::EgressTarget {
+                    upstream_url: None,
+                    proxy_url: None,
+                    egress_key: "direct".to_string(),
+                },
+            };
+            let mut fault_report = multicc_core::route_health::FaultReport {
+                cli: active_cli_canonical.clone(),
+                provider_id: active_provider_id.clone(),
+                provider_name: (!active_provider_name.is_empty())
+                    .then_some(active_provider_name.clone()),
+                model: active_model.clone(),
+                http_status: decision_http_status,
+                category: decision_cat,
+                code: failure.code.clone(),
+                message: (!failure.detail.is_empty()).then_some(failure.detail.clone()),
+                egress_key: Some(current_egress_target.egress_key.clone()),
+                ..Default::default()
+            };
+            let mut network_diag = super::network_guard::diagnose_network_failure(
+                Some(&app.data_root),
+                &fault_report,
+                &current_egress_target,
+                now,
+            )
+            .await;
+            if network_diag.is_network_fault {
+                fault_report.network_scope = Some(network_diag.scope.as_str().to_string());
+            }
             if active_cli_canonical == "opencode" {
                 if let Some(limit_info) =
                     cli_runner::opencode_log::rate_limit_info_from_error(&failure.detail, now)
@@ -769,33 +828,37 @@ pub(super) async fn run_turn(
                 && !multicc_core::api_error_policy::is_session_id_in_use(&failure.detail)
                 && !is_agy_missing_conversation
             {
-                let cat = decision
-                    .get("error")
-                    .and_then(|e| optional_text(e, "category"));
-                let http_status = decision
-                    .get("error")
-                    .and_then(|e| e.get("httpStatus"))
-                    .and_then(|v| match v {
-                        V::Number(n) if n.is_finite() && *n > 0.0 => Some(*n as u16),
-                        _ => None,
-                    });
-                multicc_core::route_health::record_failure(
+                let analysis = multicc_core::route_health::record_failure(
                     Some(&app.data_root),
-                    &multicc_core::route_health::FaultReport {
-                        cli: active_cli_canonical.clone(),
-                        provider_id: active_provider_id.clone(),
-                        provider_name: (!active_provider_name.is_empty())
-                            .then_some(active_provider_name),
-                        model: active_model,
-                        http_status,
-                        category: cat,
-                        code: failure.code.clone(),
-                        message: (!failure.detail.is_empty()).then_some(failure.detail.clone()),
-                        ..Default::default()
-                    },
+                    &fault_report,
                     now,
                 );
+                if analysis.correlated_egress_fault && network_diag.is_network_fault {
+                    network_diag.require_different_egress = true;
+                    if network_diag.scope != multicc_core::route_health::NetworkFaultScope::LocalOffline
+                        && network_diag.scope != multicc_core::route_health::NetworkFaultScope::ProxyDown
+                    {
+                        network_diag.scope =
+                            multicc_core::route_health::NetworkFaultScope::EgressDegraded;
+                    }
+                    if network_diag.user_hint.is_none() {
+                        network_diag.user_hint = Some(format!(
+                            "检测到同一出站网络（{}）下多条线路连续网络失败，已暂停同出口切换并回滚误罚。",
+                            current_egress_target.egress_key
+                        ));
+                    }
+                }
             }
+            let safety = multicc_core::auto_provider_policy::failover_safety_of(&json!({
+                "decision": js::to_serde(&decision),
+                "networkScope": network_diag.policy_scope_hint(),
+                "attempt": {
+                    "replayFence": fence,
+                    "visibleOutputObserved": fence == "visible_output",
+                    "toolIntentObserved": fence == "tool_intent",
+                    "sideEffectObserved": fence == "tool_intent",
+                }
+            }));
             let is_mid_turn_continuation = fence != "none";
             if !is_mid_turn_continuation {
                 // Recovery A: Claude launched with `--session-id` when the transcript
@@ -977,6 +1040,75 @@ pub(super) async fn run_turn(
                 }
             }
 
+            // Recovery A3: 首字前网络/超时瞬断且预检确认当前出口已恢复连通 ->
+            // 先在原线路做 1 次短退避重试（1.5s），尽量保住 Prompt Cache 与会话连贯性，
+            // 避免因短暂 Wi-Fi 漫游/代理规则重载就盲目切换 Provider。
+            if !is_mid_turn_continuation
+                && network_diag.is_network_fault
+                && network_diag.should_retry_same_provider
+                && !network_diag.block_failover
+                && !network_diag.require_different_egress
+                && !retried_same_provider_network
+                && attempt_no == 1
+                && safety["ok"] == true
+            {
+                retried_same_provider_network = true;
+                let (tx, mut rx) = oneshot::channel();
+                let still_active = {
+                    let mut state = session.lock().await;
+                    if let Some(active) = state.active.as_mut().filter(|a| a.id == turn_id) {
+                        if active.cancel_source.is_some() || active.cancel.is_none() {
+                            false
+                        } else {
+                            active.error = None;
+                            active.observed_roles = usage::ObservedRoles::default();
+                            active.cancel = Some(tx);
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if !still_active {
+                    break Ok(chat_turn_host::RunResult {
+                        outcome: chat_turn_host::Outcome::Cancelled,
+                        writer_stopped: true,
+                    });
+                }
+                tokio::select! {
+                    _ = &mut rx => {
+                        break Ok(chat_turn_host::RunResult {
+                            outcome: chat_turn_host::Outcome::Cancelled,
+                            writer_stopped: true,
+                        });
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(1_500)) => {}
+                }
+                let retry_relay = current_provider
+                    .as_ref()
+                    .and_then(|p| p.cli_relay(app.public_port()));
+                if let Some((retry_runner, retry_proxy, retry_contract)) = build_failover_runner(
+                    app,
+                    id,
+                    session,
+                    &active_record,
+                    launched.role_prompt.as_deref(),
+                    current_provider.as_ref(),
+                    retry_relay.as_ref(),
+                )
+                .await
+                {
+                    current_cancelled = rx;
+                    current_runner = retry_runner;
+                    current_relay = retry_relay;
+                    current_proxy = retry_proxy;
+                    current_contract = retry_contract;
+                    continue;
+                }
+                // 若重建 runner 失败，退出循环避免悬挂未使用的 receiver。
+                break Ok(attempt_result);
+            }
+
             // Recovery B: In-turn provider failover.
             // - When `fence == "none"`, replay the original prompt on the next line.
             // - When `fence != "none"` (partial output or tool side effects already
@@ -991,16 +1123,53 @@ pub(super) async fn run_turn(
                 {
                     break Ok(attempt_result);
                 }
+                // 中途断流时，若原出口本身正常且无法证明是单上游故障（transport_transient），
+                // 不应盲目跨线路做上下文续写，交由用户确认或重试。
+                let cont_net_scope = if network_diag.is_network_fault
+                    && !network_diag.block_failover
+                    && !network_diag.require_different_egress
+                    && network_diag.scope
+                        == multicc_core::route_health::NetworkFaultScope::TransportTransient
+                {
+                    Some("unverified_network")
+                } else {
+                    network_diag.policy_scope_hint()
+                };
                 let cont_safety =
                     multicc_core::auto_provider_policy::mid_turn_continuation_safety_of(&json!({
                         "decision": js::to_serde(&decision),
+                        "networkScope": cont_net_scope,
                     }));
                 if cont_safety["ok"] != true {
+                    if let Some(hint) = network_diag.user_hint.as_deref() {
+                        host.publish(
+                            id,
+                            value(json!({
+                                "type": "system",
+                                "subtype": "warning",
+                                "message": hint,
+                            })),
+                            false,
+                        );
+                    }
                     break Ok(attempt_result);
                 }
                 cont_safety
             } else {
                 if attempt_no >= max_failover_attempts || safety["ok"] != true {
+                    if safety["ok"] != true {
+                        if let Some(hint) = network_diag.user_hint.as_deref() {
+                            host.publish(
+                                id,
+                                value(json!({
+                                    "type": "system",
+                                    "subtype": "warning",
+                                    "message": hint,
+                                })),
+                                false,
+                            );
+                        }
+                    }
                     break Ok(attempt_result);
                 }
                 safety
@@ -1025,24 +1194,74 @@ pub(super) async fn run_turn(
             {
                 attempted_provider_ids.push(active_provider_id);
             }
-            let Some(next_provider) = resolve_failover_provider(
-                app,
-                id,
-                session,
-                prompt,
-                &base_provider_prompt,
-                &mut provider_prompt,
-                &mut active_record,
-                &mut launched.record,
-                &active_cli_canonical,
-                &attempted_provider_ids,
-                &mut attempted_clis,
-                mid_turn_ctx.as_ref(),
-            )
-            .await
-            else {
+            let require_different_egress = network_diag.require_different_egress
+                || effective_safety["requireDifferentEgress"] == true;
+            let mut resolved_next_provider = None;
+            let mut skipped_by_network_guard = false;
+            for _ in 0..6 {
+                let Some(cand_opt) = resolve_failover_provider(
+                    app,
+                    id,
+                    session,
+                    prompt,
+                    &base_provider_prompt,
+                    &mut provider_prompt,
+                    &mut active_record,
+                    &mut launched.record,
+                    &active_cli_canonical,
+                    &attempted_provider_ids,
+                    &mut attempted_clis,
+                    mid_turn_ctx.as_ref(),
+                )
+                .await
+                else {
+                    break;
+                };
+                if network_diag.is_network_fault {
+                    if let Some(cand) = cand_opt.as_ref() {
+                        let cand_target = cand.egress_target(Some(app)).await;
+                        let viable = super::network_guard::candidate_viable_for_network_failover(
+                            Some(&app.data_root),
+                            &current_egress_target.egress_key,
+                            &cand_target,
+                            true,
+                            require_different_egress,
+                            auth_runtime::now_ms(),
+                        )
+                        .await;
+                        if !viable {
+                            skipped_by_network_guard = true;
+                            if !cand.id.is_empty()
+                                && !attempted_provider_ids.iter().any(|p| p == &cand.id)
+                            {
+                                attempted_provider_ids.push(cand.id.clone());
+                            }
+                            continue;
+                        }
+                    }
+                }
+                resolved_next_provider = Some(cand_opt);
+                break;
+            }
+            let Some(next_provider) = resolved_next_provider else {
+                if skipped_by_network_guard || network_diag.require_different_egress {
+                    let msg = network_diag.user_hint.unwrap_or_else(|| {
+                        "检测到当前出站网络或备选线路均不可达，已停止自动切线以避免无效切换。"
+                            .to_string()
+                    });
+                    host.publish(
+                        id,
+                        value(json!({
+                            "type": "system",
+                            "subtype": "warning",
+                            "message": msg,
+                        })),
+                        false,
+                    );
+                }
                 break Ok(attempt_result);
             };
+            retried_same_provider_network = false;
 
             let next_attempt_no = attempt_no + 1;
             let mut next_route = match host.route_attempt(

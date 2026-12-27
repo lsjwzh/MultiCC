@@ -108,6 +108,24 @@ impl Provider {
         stream_idle_timeout_ms_of(&self.provider)
     }
 
+    /// 解析当前线路的出站网络域（上游 URL、代理地址、归一化 `egress_key`）。
+    pub(in crate::ws_chat_native) async fn egress_target(
+        &self,
+        app: Option<&crate::app::App>,
+    ) -> crate::ws_chat_native::network_guard::EgressTarget {
+        #[cfg(test)]
+        let explicit = self.official_base_url.as_deref();
+        #[cfg(not(test))]
+        let explicit: Option<&str> = None;
+        crate::ws_chat_native::network_guard::resolve_provider_egress(
+            app,
+            self.protocol,
+            &self.provider,
+            explicit,
+        )
+        .await
+    }
+
     /// Only for a one-way in-memory spawn-contract digest. This includes the
     /// credentials so credential rotation forces a resident process recycle.
     pub(super) fn resident_contract(&self) -> Value {
@@ -958,6 +976,7 @@ impl Provider {
         });
 
         let now = auth_runtime::now_ms();
+        let any_cooling_egress = multicc_core::route_health::has_cooling_egress(Some(root), now);
         let limit_entries = load_limit_entries(root);
         let mut healthy = Vec::new();
         let mut cooling = Vec::new();
@@ -969,11 +988,20 @@ impl Provider {
             if is_candidate_exhausted(&limit_entries, lane, &id, effective_model.as_deref(), now) {
                 continue;
             }
-            let health = multicc_core::route_health::evaluate_route(
+            let egress_key = if any_cooling_egress {
+                provider_catalog::lookup(root, home, lane, &id)
+                    .ok()
+                    .flatten()
+                    .map(|row| crate::ws_chat_native::network_guard::quick_egress_key(lane, &row))
+            } else {
+                None
+            };
+            let health = multicc_core::route_health::evaluate_route_with_egress(
                 Some(root),
                 lane,
                 &id,
                 effective_model.as_deref(),
+                egress_key.as_deref(),
                 now,
             );
             if health.state == "cooling_down" {
