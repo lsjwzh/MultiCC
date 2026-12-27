@@ -92,6 +92,15 @@ pub(super) fn extract_fault_report(
         .or_else(|| field(Some(decision), "delayMs"))
         .and_then(Value::as_f64)
         .filter(|n| n.is_finite() && *n > 0.0);
+    let egress_key = field(Some(err), "egressKey")
+        .or_else(|| field(Some(attempt), "egressKey"))
+        .or_else(|| current.and_then(|c| field(Some(c), "egressKey")))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let network_scope = field(Some(err), "networkScope")
+        .or_else(|| field(Some(decision), "networkScope"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
     Some(FaultReport {
         cli: cli.to_string(),
         provider_id,
@@ -102,6 +111,8 @@ pub(super) fn extract_fault_report(
         code,
         message,
         retry_after_ms,
+        egress_key,
+        network_scope,
     })
 }
 

@@ -1389,8 +1389,27 @@ pub(super) fn build_smart_candidates_for_pool(
             entry.as_ref(),
             now as f64,
         );
-        let route_health_sig =
-            multicc_core::route_health::evaluate_route(Some(root), &lane, id, None, now);
+        let egress_key = if multicc_core::route_health::has_cooling_egress(Some(root), now) {
+            list.iter()
+                .find(|p| p["id"].as_str() == Some(id))
+                .map(|p| crate::ws_chat_native::network_guard::quick_egress_key(&lane, p))
+                .or_else(|| {
+                    Some(crate::ws_chat_native::network_guard::quick_egress_key(
+                        &lane,
+                        &Value::Null,
+                    ))
+                })
+        } else {
+            None
+        };
+        let route_health_sig = multicc_core::route_health::evaluate_route_with_egress(
+            Some(root),
+            &lane,
+            id,
+            None,
+            egress_key.as_deref(),
+            now,
+        );
         let mut pool_models: Vec<String> = model.iter().cloned().collect();
         pool_models.extend(model_options.iter().cloned());
         let blocked_models =
@@ -1890,13 +1909,27 @@ pub(super) fn choose(
                     multicc_core::route_health::sync_limit_entry(Some(root), "claude", &id, e, now);
                 }
                 let model_opt = c["model"].as_str().map(ToOwned::to_owned);
-                // 线路级信号只看 provider/CLI 层（model=None）；型号级阻断落到
+                let egress_key = if multicc_core::route_health::has_cooling_egress(Some(root), now)
+                {
+                    let row = providers
+                        .get(idx)
+                        .and_then(|p| p.as_ref())
+                        .map(|p| &p.provider)
+                        .unwrap_or(&Value::Null);
+                    Some(crate::ws_chat_native::network_guard::quick_egress_key(
+                        "claude", row,
+                    ))
+                } else {
+                    None
+                };
+                // 线路级信号只看 provider/CLI/共享出口层（model=None）；型号级阻断落到
                 // blocked_models，默认型号坏掉不会牵连整条线路。
-                let route_health_sig = multicc_core::route_health::evaluate_route(
+                let route_health_sig = multicc_core::route_health::evaluate_route_with_egress(
                     Some(root),
                     "claude",
                     &id,
                     None,
+                    egress_key.as_deref(),
                     now,
                 );
                 let models: Vec<String> = providers

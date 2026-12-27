@@ -952,13 +952,30 @@ fn replay_fence_closed(request: &Value) -> bool {
         .any(|key| field(attempt, key).truthy())
 }
 
+fn request_network_scope<'a>(request: &'a Value, error: Option<&'a Map<String, Value>>) -> &'a str {
+    request
+        .get("networkScope")
+        .and_then(Value::as_str)
+        .or_else(|| error.and_then(|e| e.get("networkScope")).and_then(Value::as_str))
+        .map(str::trim)
+        .unwrap_or("")
+}
+
 pub fn failover_safety_of(request: &Value) -> Value {
     let refuse = |reason: &str| json!({ "ok": false, "reason": reason });
     let decision = request.get("decision").and_then(Value::as_object);
-    let Some(error) = decision
+    let error = decision
         .and_then(|d| d.get("error"))
-        .and_then(Value::as_object)
-    else {
+        .and_then(Value::as_object);
+    let network_scope = request_network_scope(request, error);
+    match network_scope {
+        "local_offline" => return refuse("local_network_offline"),
+        "correlated_egress_fault" | "same_egress_blocked" => {
+            return refuse("egress_network_unavailable");
+        }
+        _ => {}
+    }
+    let Some(error) = error else {
         return if replay_fence_closed(request) {
             refuse("provider_replay_fence_closed")
         } else {
@@ -987,6 +1004,13 @@ pub fn failover_safety_of(request: &Value) -> Value {
     if replay_fence_closed(request) {
         return refuse("provider_replay_fence_closed");
     }
+    if matches!(network_scope, "proxy_down" | "egress_degraded") {
+        return json!({
+            "ok": true,
+            "reason": "failover_egress_switch",
+            "requireDifferentEgress": true
+        });
+    }
     let provider_fault = PROVIDER_FAULT_CATEGORIES
         .iter()
         .any(|name| category.is(name));
@@ -1010,10 +1034,18 @@ pub fn failover_safety_of(request: &Value) -> Value {
 pub fn mid_turn_continuation_safety_of(request: &Value) -> Value {
     let refuse = |reason: &str| json!({ "ok": false, "reason": reason });
     let decision = request.get("decision").and_then(Value::as_object);
-    let Some(error) = decision
+    let error = decision
         .and_then(|d| d.get("error"))
-        .and_then(Value::as_object)
-    else {
+        .and_then(Value::as_object);
+    let network_scope = request_network_scope(request, error);
+    match network_scope {
+        "local_offline" => return refuse("local_network_offline"),
+        "correlated_egress_fault" | "same_egress_blocked" => {
+            return refuse("egress_network_unavailable");
+        }
+        _ => {}
+    }
+    let Some(error) = error else {
         return refuse("missing_error_classification");
     };
     let error = Some(error);
@@ -1023,6 +1055,18 @@ pub fn mid_turn_continuation_safety_of(request: &Value) -> Value {
     };
     if NON_FAILOVER_CATEGORIES.iter().any(|name| category.is(name)) {
         return refuse("category_not_failoverable");
+    }
+    if network_scope == "unverified_network"
+        && (category.is("network") || category.is("timeout"))
+    {
+        return refuse("network_handoff_unverified");
+    }
+    if matches!(network_scope, "proxy_down" | "egress_degraded") {
+        return json!({
+            "ok": true,
+            "reason": "mid_turn_continuation_egress_switch",
+            "requireDifferentEgress": true
+        });
     }
     let status = field(error, "httpStatus").number();
     let status_u16 = if status.is_finite() && status.trunc() == status && status > 0.0 {
@@ -1499,5 +1543,57 @@ mod tests {
             mid_turn_continuation_safety_of(&json!({ "decision": {} }))["ok"],
             json!(false)
         );
+    }
+
+    #[test]
+    fn network_scope_gates_prevent_blind_failover_while_allowing_cross_egress_switch() {
+        let base_attempt = json!({
+            "replayFence": "none",
+            "visibleOutputObserved": false,
+            "toolIntentObserved": false,
+            "sideEffectObserved": false,
+        });
+        let net_decision = json!({
+            "error": { "category": "network", "phase": "connect" }
+        });
+
+        let offline = failover_safety_of(&json!({
+            "decision": net_decision,
+            "networkScope": "local_offline",
+            "attempt": base_attempt,
+        }));
+        assert_eq!(offline["ok"], json!(false));
+        assert_eq!(offline["reason"], json!("local_network_offline"));
+
+        let correlated = failover_safety_of(&json!({
+            "decision": net_decision,
+            "networkScope": "correlated_egress_fault",
+            "attempt": base_attempt,
+        }));
+        assert_eq!(correlated["ok"], json!(false));
+        assert_eq!(correlated["reason"], json!("egress_network_unavailable"));
+
+        let proxy_down = failover_safety_of(&json!({
+            "decision": net_decision,
+            "networkScope": "proxy_down",
+            "attempt": base_attempt,
+        }));
+        assert_eq!(proxy_down["ok"], json!(true));
+        assert_eq!(proxy_down["reason"], json!("failover_egress_switch"));
+        assert_eq!(proxy_down["requireDifferentEgress"], json!(true));
+
+        let mid_unverified = mid_turn_continuation_safety_of(&json!({
+            "decision": { "error": { "category": "network" } },
+            "networkScope": "unverified_network",
+        }));
+        assert_eq!(mid_unverified["ok"], json!(false));
+        assert_eq!(mid_unverified["reason"], json!("network_handoff_unverified"));
+
+        let mid_proxy_down = mid_turn_continuation_safety_of(&json!({
+            "decision": { "error": { "category": "network" } },
+            "networkScope": "proxy_down",
+        }));
+        assert_eq!(mid_proxy_down["ok"], json!(true));
+        assert_eq!(mid_proxy_down["requireDifferentEgress"], json!(true));
     }
 }
