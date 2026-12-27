@@ -235,10 +235,14 @@ pub(crate) async fn run_fast_forward_only_after_turn(
     retry_fast_forward_only(app, requested_session_id, true).await
 }
 
-/// Run one `ff-only` sync pass, retrying briefly while locks stay contended.
-/// A completed attempt (including skip outcomes such as dirty or ahead)
-/// returns immediately; only `None` (contention or changed eligibility)
-/// retries, so a quiet clean-behind worktree still converges.
+/// Run one `ff-only` sync pass, retrying briefly while the attempt cannot
+/// make progress. `None` (contention or changed eligibility) retries; a
+/// completed attempt returns immediately, EXCEPT a transient `wake_sync_dirty`
+/// skip right after a turn: the winding-down shell worker can still be
+/// flushing its final writes when turn finalization spawns this sync, and a
+/// single dirty pass would then skip the fast-forward permanently with no
+/// later re-trigger. A legitimately dirty worktree simply stays dirty across
+/// the bounded retries and is returned as-is.
 async fn retry_fast_forward_only(
     app: Arc<App>,
     requested_session_id: String,
@@ -252,7 +256,8 @@ async fn retry_fast_forward_only(
             allow_self_shell_worker,
         )
         .await;
-        if last.is_some() {
+        let transiently_dirty = matches!(&last, Some(res) if res.code == Some("wake_sync_dirty"));
+        if last.is_some() && !transiently_dirty {
             return last;
         }
         if attempt < FF_ONLY_ATTEMPTS {
@@ -260,7 +265,7 @@ async fn retry_fast_forward_only(
         }
     }
     eprintln!(
-        "[multicc] background ff-only sync {requested_session_id} skipped after {FF_ONLY_ATTEMPTS} attempts (locks stayed contended)"
+        "[multicc] background ff-only sync {requested_session_id} skipped after {FF_ONLY_ATTEMPTS} attempts (locks or turn wind-down stayed busy)"
     );
     last
 }
