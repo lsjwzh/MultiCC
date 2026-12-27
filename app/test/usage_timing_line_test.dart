@@ -155,4 +155,35 @@ void main() {
     );
     expect(find.text('🕐 07:08:09'), findsOneWidget);
   });
+
+  testWidgets('user bubble timing uses legible light text on blue bubble, right-aligned', (
+    tester,
+  ) async {
+    final now = DateTime.now();
+    await pumpBubble(
+      tester,
+      message: ChatMessage(
+        role: MessageRole.user,
+        content: '继续',
+        timestamp: DateTime(now.year, now.month, now.day, 16, 4, 34),
+      ),
+    );
+    final timingFinder = find.text('🕐 16:04:34');
+    expect(timingFinder, findsOneWidget);
+    final textWidget = tester.widget<Text>(timingFinder);
+    final fg = textWidget.style?.color;
+    expect(fg, isNotNull);
+    // Composite fg over the user bubble's #0965cf background and check WCAG AA (>= 4.5:1).
+    const bg = Color(0xFF0965cf);
+    final blended = Color.alphaBlend(fg!, bg);
+    final lumA = blended.computeLuminance();
+    final lumB = bg.computeLuminance();
+    final ratio = (lumA > lumB ? (lumA + 0.05) / (lumB + 0.05) : (lumB + 0.05) / (lumA + 0.05));
+    expect(ratio, greaterThanOrEqualTo(4.5));
+
+    final align = tester.widget<Align>(
+      find.ancestor(of: timingFinder, matching: find.byType(Align)).first,
+    );
+    expect(align.alignment, Alignment.centerRight);
+  });
 }

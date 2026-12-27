@@ -201,8 +201,10 @@ test('an assistant bubble quotes its exact source, not the rendered markdown', (
 });
 
 test('a bubble with no provenance still quotes as the current conversation', () => {
-  const node = fakeNode({ classes: ['msg', 'user'], dataset: { msgId: 'm1' }, text: '就这样' });
+  const timing = fakeNode({ classes: ['msg-timing'], text: '🕰 16:04:34' });
+  const node = fakeNode({ classes: ['msg', 'user'], dataset: { msgId: 'm1' }, text: '就这样', children: [timing] });
   const block = quote.fromNode(node, zhT);
+  assert.ok(!block.includes('16:04:34'), 'user bubble timing line must not leak into quoted body');
   assert.ok(block.startsWith('> 【引用】本会话 · 你 · '), block);
   assert.equal(block.split('\n').slice(1).join('\n'), '> 就这样');
 });

@@ -476,7 +476,9 @@
       line.className = 'msg-timing';
       // flex-wrap mirrors .msg-usage: the clock and the duration wrap onto a
       // second line on a narrow bubble instead of being pushed past its edge.
-      line.style.cssText = 'font-size:11px;color:var(--chat-muted);display:flex;flex-wrap:wrap;gap:10px;padding:1px 0;';
+      // Color stays in CSS (.msg-timing / .msg.user > .msg-timing) so themes
+      // and bubble surfaces own contrast without !important overrides.
+      line.style.cssText = 'font-size:11px;display:flex;flex-wrap:wrap;gap:10px;padding:1px 0;';
       if (hasTimestamp) {
         const date = new Date(timestamp);
         const clock = [date.getHours(), date.getMinutes(), date.getSeconds()]
@@ -488,7 +490,10 @@
         const day = [date.getMonth() + 1, date.getDate()]
           .map(value => String(value).padStart(2, '0')).join('-');
         const shown = sameDay ? clock : `${sameYear ? '' : `${date.getFullYear()}-`}${day} ${clock}`;
-        metric(line, '', `🕰 ${shown}`, tt('usageTimingTooltipReply', '回复时间'));
+        const clockTip = message && message.role === 'user'
+          ? tt('usageTimingTooltipSend', '发送时间')
+          : tt('usageTimingTooltipReply', '回复时间');
+        metric(line, '', `🕰 ${shown}`, clockTip);
       }
       if (hasDuration) metric(line, '', `⏱ ${fmtDuration(duration)}`, tt('usageTimingTooltipDuration', '本次交互耗时'));
       return line;

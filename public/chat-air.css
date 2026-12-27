@@ -14,6 +14,9 @@ body.air-chat {
   --chat-text: #31465b;
   --chat-heading: #20364d;
   --chat-muted: var(--air-muted);
+  /* 用户气泡底色是浅冰蓝 #edf5fd，辅助元信息（时间戳、任务归因尾注）必须走独立深灰蓝令牌，
+     避免与浅底糊在一起；对比度 ~5.3:1，与白底助手卡片上的 --chat-muted (~5.2:1) 保持一致。 */
+  --chat-user-muted: #516880;
   --chat-blue: #1267b5;
   --chat-success: #20734f;
   --chat-warning: #895c15;

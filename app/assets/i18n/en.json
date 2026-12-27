@@ -3594,6 +3594,7 @@
   "usageSessionTotalTitle": "Billed usage accumulated over the whole session (including cache reads counted again on every request), not current context occupancy.",
   "usageTimingTooltipDuration": "Time this exchange took",
   "usageTimingTooltipReply": "Reply time",
+  "usageTimingTooltipSend": "Sent time",
   "usageTurnBilledDetail": "fresh input {fresh} · cache read {read} · cache write {write} · output {out}",
   "usageTurnBilledTitle": "This is the billing figure: every API request in a turn counts the resident prefix again as a cache read, so it is far larger than context occupancy.",
   "usageTurnDurationTitle": "Wall-clock time from submission to the end of the turn, plus the CLI's internal round trips.",

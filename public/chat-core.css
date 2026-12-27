@@ -255,15 +255,19 @@
       opacity: .58;
       user-select: none;
     }
+    .msg-timing {
+      color: var(--chat-muted);
+    }
     .msg.user > .msg-task-tail {
       margin-left: auto;
-      color: #fff;
+      color: var(--chat-user-muted, var(--chat-muted));
       text-align: right;
-      opacity: .52;
+      opacity: .72;
     }
     .msg.user > .msg-timing {
-      color: rgba(255, 255, 255, .72) !important;
+      color: var(--chat-user-muted, var(--chat-muted));
       justify-content: flex-end;
+      margin-top: 4px;
     }
     .msg.system-msg {
       align-self: center;
