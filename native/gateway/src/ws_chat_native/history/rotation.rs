@@ -5,7 +5,7 @@ use multicc_core::{
     quota_guard,
 };
 use serde_json::json;
-use std::{path::Path, process::Command};
+use std::path::Path;
 
 pub(in crate::ws_chat_native) fn pending_rotation(record: &V) -> Option<&V> {
     record.get("pendingCliHandoff").filter(|handoff| {
@@ -42,9 +42,8 @@ fn rotation_event(plan: &V) -> Option<V> {
 
 fn git_snapshot(cwd: &Path, record: &V) -> V {
     let git = |args: &[&str]| {
-        let output = Command::new(multicc_core::git_binary::git_program())
+        let output = multicc_core::git_binary::command_in(cwd)
             .arg("--no-optional-locks")
-            .current_dir(cwd)
             .args(args)
             .output()
             .ok()?;

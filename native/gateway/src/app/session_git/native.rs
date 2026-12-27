@@ -184,7 +184,7 @@ async fn transaction(app: Arc<App>, params: Value) -> Result<Value, String> {
     let mut has_owner = false;
     for session in sessions
         .iter()
-        .filter(|s| s["worktreePath"] == row["worktreePath"])
+        .filter(|s| directory_list::same_worktree_path(&s["worktreePath"], &row["worktreePath"]))
     {
         has_owner = true;
         if active(&app, session).await {
@@ -202,7 +202,7 @@ async fn transaction(app: Arc<App>, params: Value) -> Result<Value, String> {
     let force = params["force"] == true;
     let result = if operation == "task-cleanup" {
         let task_id = field(&params, "taskId").ok_or("task id missing")?;
-        if conflicting_task_owner(&app, task_id, tree).await? {
+        if conflicting_task_owner(&app, task_id, &row["worktreePath"]).await? {
             return Ok(
                 json!({"result":{"ok":false,"blocked":true,"reasons":["workspace-referenced"],
                 "error":"worktree is referenced by another task"}}),
@@ -268,7 +268,7 @@ async fn transaction(app: Arc<App>, params: Value) -> Result<Value, String> {
     Ok(json!({"result":result}))
 }
 
-async fn conflicting_task_owner(app: &App, id: &str, tree: &Path) -> Result<bool, String> {
+async fn conflicting_task_owner(app: &App, id: &str, tree: &Value) -> Result<bool, String> {
     let root = app.data_root.clone();
     let id = id.to_owned();
     let tree = tree.to_owned();
@@ -276,7 +276,7 @@ async fn conflicting_task_owner(app: &App, id: &str, tree: &Path) -> Result<bool
         let board = tasks::read_board(&root)?;
         Ok(board["tasks"].as_object().is_some_and(|rows| {
             rows.iter().any(|(key, row)| {
-                key != &id && field(row, "worktreePath").is_some_and(|path| Path::new(path) == tree)
+                key != &id && directory_list::same_worktree_path(&row["worktreePath"], &tree)
             })
         }))
     })

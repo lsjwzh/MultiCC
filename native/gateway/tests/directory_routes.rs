@@ -57,27 +57,8 @@ struct Gateway {
     port: u16,
 }
 
-#[cfg(windows)]
 fn plain_path(path: PathBuf) -> PathBuf {
-    // `canonicalize` answers `\\?\C:\...`; Git rejects verbatim paths.
-    use std::path::{Component, Prefix};
-    let mut components = path.components();
-    match components.next() {
-        Some(Component::Prefix(prefix)) => match prefix.kind() {
-            Prefix::VerbatimDisk(disk) => {
-                let mut plain = PathBuf::from(format!("{}:\\", disk as char));
-                plain.extend(components);
-                plain
-            }
-            _ => path,
-        },
-        _ => path,
-    }
-}
-
-#[cfg(not(windows))]
-fn plain_path(path: PathBuf) -> PathBuf {
-    path
+    multicc_core::git_binary::strip_windows_verbatim(&path).into_owned()
 }
 
 fn path_text(path: &Path) -> &str {
@@ -1135,11 +1116,182 @@ async fn directory_delete_refuses_a_connected_session_and_leaves_it_usable() {
     .expect("chat did not answer after refusal");
 }
 
+fn task_checkout(tag: &str) -> (Gateway, PathBuf, String, String) {
+    let gateway = Gateway::start(tag);
+    let repo = gateway.repo("项目 with spaces");
+    let dir = gateway.register(&repo, "Project");
+    let created = gateway
+        .post(
+            "/api/air/tasks",
+            json!({
+                "dirId":dir["id"], "title":"Backup retry", "clientMsgId":"retry-1"
+            }),
+        )
+        .json(200);
+    let task = created["taskId"].as_str().unwrap().to_owned();
+    let session = created["sessionId"].as_str().unwrap().to_owned();
+    gateway.checkout(&repo, &session);
+    (gateway, repo, task, session)
+}
+
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "known Windows defect: the session operation in this flow answers 500 'session operation failed'"
-)]
+fn task_delete_keeps_the_barrier_only_after_removal_starts() {
+    let (mut gateway, repo, task, session) = task_checkout("task-lock");
+    let wt = repo.join(WORKTREES).join(&session);
+    let url = format!("/api/task-board/tasks/{task}");
+    let branch = format!("multicc/{session}");
+
+    // Mismatched registration is rejected before any removal.
+    gateway.git(&wt, &["checkout", "--detach", "HEAD"]);
+    let refused = gateway.request("DELETE", &url, None).json(409);
+    assert_eq!(refused["error"], "task_workspace_unverifiable");
+    assert_ne!(
+        gateway.state("task_board")["tasks"][&task]["deleting"],
+        true
+    );
+    assert!(wt.exists());
+    gateway.git(&wt, &["checkout", &branch]);
+
+    // A locked ref fails *after* Git has removed the checkout.
+    let lock = repo.join(".git/refs/heads").join(format!("{branch}.lock"));
+    fs::write(&lock, "lock the ref").unwrap();
+    let partial = gateway.request("DELETE", &url, None).json(409);
+    assert_eq!(partial["error"], "task_workspace_unverifiable");
+    assert!(!wt.exists());
+    assert_eq!(
+        gateway.state("task_board")["tasks"][&task]["deleting"],
+        true
+    );
+    fs::remove_file(lock).unwrap();
+
+    // A subsequent backup failure must preserve the earlier operation's barrier.
+    gateway.restart();
+    let backups = repo.join(".git/multicc-backups");
+    fs::write(&backups, "block backup directory creation").unwrap();
+    let retry = gateway
+        .request("DELETE", &url, Some(json!({"force":true})))
+        .json(409);
+    assert_eq!(retry["error"], "task_workspace_backup_failed");
+    assert_eq!(
+        gateway.state("task_board")["tasks"][&task]["deleting"],
+        true
+    );
+    fs::remove_file(backups).unwrap();
+    assert_eq!(
+        gateway.request("DELETE", &url, None).json(200)["deleted"],
+        true
+    );
+}
+
+#[test]
+fn failed_task_backup_releases_the_delete_barrier_and_allows_retry() {
+    let (gateway, repo, task, session) = task_checkout("task-backup");
+    let wt = repo.join(WORKTREES).join(&session);
+    let url = format!("/api/task-board/tasks/{task}");
+    let file = wt.join("子目录").join("keep me.txt");
+    fs::create_dir(file.parent().unwrap()).unwrap();
+    fs::write(&file, "untracked content").unwrap();
+    let branch = format!("refs/heads/multicc/{session}");
+    let original = gateway.git(&repo, &["rev-parse", &branch]);
+    let backups = repo.join(".git/multicc-backups");
+    fs::write(&backups, "block backup directory creation").unwrap();
+    let refused = gateway.request("DELETE", &url, None).json(409);
+    assert_eq!(refused["error"], "task_workspace_dirty");
+    let failed = gateway
+        .request("DELETE", &url, Some(json!({"force":true})))
+        .json(409);
+    assert_eq!(
+        failed["error"],
+        "task_workspace_backup_failed",
+        "{}",
+        gateway.log()
+    );
+    let board = gateway.state("task_board");
+    assert_eq!(board["tasks"][&task]["id"], task);
+    assert_ne!(board["tasks"][&task]["deleting"], true);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "untracked content");
+    assert_eq!(gateway.git(&repo, &["rev-parse", &branch]), original);
+    gateway.get(&format!("/api/sessions/{session}")).json(200);
+
+    fs::remove_file(&backups).unwrap();
+    let deleted = gateway
+        .request("DELETE", &url, Some(json!({"force":true})))
+        .json(200);
+    assert_eq!(deleted["deleted"], true);
+    assert!(!wt.exists());
+    let backup = fs::read_dir(backups)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        fs::read_to_string(backup.join("untracked/子目录/keep me.txt")).unwrap(),
+        "untracked content"
+    );
+    let bundle = backup.join("repository.bundle");
+    gateway.git(&repo, &["bundle", "verify", path_text(&bundle)]);
+    let refs = gateway.git(&repo, &["bundle", "list-heads", path_text(&bundle)]);
+    assert!(refs.starts_with(&format!("{original} refs/multicc/backups/{session}/")));
+}
+
+#[test]
+fn forced_session_delete_backs_up_staged_working_and_untracked_files() {
+    let mut gateway = Gateway::new("session-backup");
+    let repo = gateway.repo("项目 with spaces");
+    let wt = gateway.checkout(&repo, "owner");
+    let row = shell_record("owner", &wt.canonicalize().unwrap(), "terminal");
+    gateway.seed("directories", &directory_rows(&repo));
+    gateway.seed("sessions", &json!([row]));
+    fs::write(wt.join("work.txt"), "staged").unwrap();
+    gateway.git(&wt, &["add", "work.txt"]);
+    fs::write(wt.join("work.txt"), "working").unwrap();
+    fs::write(wt.join("新 file.txt"), "extra").unwrap();
+    gateway.launch(false, false);
+    let deleted = gateway
+        .request("DELETE", "/api/sessions/owner?force=1", None)
+        .json(200);
+    let reference = deleted["backup"]["ref"].as_str().unwrap();
+    assert!(!wt.exists());
+    for (object, content) in [
+        ("^:work.txt", "staged"),
+        (":work.txt", "working"),
+        (":新 file.txt", "extra"),
+    ] {
+        assert_eq!(
+            gateway.git(&repo, &["show", &format!("{reference}{object}")]),
+            content
+        );
+    }
+    assert!(gateway.git(&repo, &["status", "--porcelain"]).is_empty());
+    assert!(!fs::read_dir(repo.join(".git"))
+        .unwrap()
+        .flatten()
+        .any(|entry| entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("multicc-session-backup-")));
+}
+
+#[test]
+fn shared_checkout_blocks_forced_deletion_across_path_spellings() {
+    let mut gateway = Gateway::new("shared");
+    let repo = gateway.repo("project");
+    let wt = gateway.checkout(&repo, "owner");
+    let owner = shell_record("owner", &wt.canonicalize().unwrap(), "terminal");
+    let peer = shell_record("peer", &wt, "terminal");
+    gateway.seed("directories", &directory_rows(&repo));
+    gateway.seed("sessions", &json!([owner, peer]));
+    gateway.launch(false, false);
+    let result = gateway
+        .request("DELETE", "/api/sessions/owner?force=1", None)
+        .json(409);
+    assert_eq!(result["code"], "shell_workspace_referenced");
+    assert!(wt.is_dir());
+    gateway.get("/api/sessions/owner").json(200);
+}
+
+#[test]
 fn forced_delete_retains_parent_during_git_cleanup_failure_and_retries_after_restart() {
     let mut gateway = Gateway::start("delete-recovery");
     let repo = gateway.repo("project");
@@ -1154,7 +1306,10 @@ fn forced_delete_retains_parent_during_git_cleanup_failure_and_retries_after_res
         .json(200);
     let session = joined["id"].as_str().unwrap();
     let worktree = repo.join(WORKTREES).join(session);
-    assert_eq!(joined["worktreePath"], json!(worktree));
+    assert_eq!(
+        plain_path(PathBuf::from(joined["worktreePath"].as_str().unwrap())),
+        worktree
+    );
     assert!(worktree.is_dir());
     fs::write(worktree.join("untracked.txt"), "keep this after retry\n").unwrap();
     // A file at the backup parent makes directory creation fail regardless of
@@ -1192,7 +1347,7 @@ fn forced_delete_retains_parent_during_git_cleanup_failure_and_retries_after_res
         .unwrap();
     assert_eq!(
         directory["_pendingSessionCleanup"][session]["checkout"]["path"],
-        json!(worktree)
+        joined["worktreePath"]
     );
     assert!(worktree.join("untracked.txt").is_file());
 
@@ -1255,10 +1410,6 @@ fn forced_delete_retains_parent_during_git_cleanup_failure_and_retries_after_res
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "known Windows defect: the orphan scanner never removes an eligible checkout"
-)]
 fn orphan_scanner_removes_an_unclaimed_checkout_and_preserves_record_claims() {
     let mut gateway = Gateway::new("orphans");
     let repo = gateway.repo("project");
@@ -1274,7 +1425,14 @@ fn orphan_scanner_removes_an_unclaimed_checkout_and_preserves_record_claims() {
     // The real daemon's first sweep is scheduled 45 seconds after startup.
     // Observing an eligible peer disappear proves the sweep actually ran.
     let deadline = Instant::now() + Duration::from_secs(65);
-    while orphan.exists() {
+    let registered = |path: &Path| {
+        gateway
+            .git(&repo, &["worktree", "list", "--porcelain"])
+            .lines()
+            .filter_map(|line| line.strip_prefix("worktree "))
+            .any(|listed| Path::new(listed) == path)
+    };
+    while orphan.exists() || registered(&orphan) {
         assert!(
             Instant::now() < deadline,
             "eligible orphan was never removed\n{}",
@@ -1282,16 +1440,13 @@ fn orphan_scanner_removes_an_unclaimed_checkout_and_preserves_record_claims() {
         );
         thread::sleep(Duration::from_millis(125));
     }
-    let list = gateway.git(&repo, &["worktree", "list", "--porcelain"]);
     for owned in [&current, &retained] {
         assert!(owned.is_dir(), "owner checkout {owned:?} disappeared");
-        assert!(list
-            .lines()
-            .any(|line| line == format!("worktree {}", owned.display())));
+        assert!(
+            registered(owned),
+            "owner checkout {owned:?} lost its registration"
+        );
     }
-    assert!(!list
-        .lines()
-        .any(|line| line == format!("worktree {}", orphan.display())));
     assert_eq!(
         gateway.get("/api/sessions/current").json(200)["dirId"],
         "d1"

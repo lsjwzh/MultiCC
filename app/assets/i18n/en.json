@@ -1852,6 +1852,7 @@
   "airErrUnmergedMove": "There are commits not yet merged into the base branch. Merge them in the task details first, then move.",
   "airErrWorkspaceDirty": "The workspace still has uncommitted changes; confirm again before deleting.",
   "airErrWorkspaceUnmerged": "The workspace has commits not merged into the base branch; confirm again before deleting.",
+  "airErrWorkspaceBackupFailed": "Deletion stopped because the workspace backup failed. Check disk space and repository write permissions, then retry.",
   "airErrWorkspaceUnverifiable": "Cannot verify that the workspace is safe to delete. Check the repository, task branch and workspace state, then retry.",
   "airExpand": "Expand",
   "airExpandLayer": "Expand overlay",

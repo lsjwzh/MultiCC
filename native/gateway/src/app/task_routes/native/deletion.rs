@@ -2,13 +2,14 @@ use super::{
     board, busy_queue, mutation_fenced, now, persist, read_board, records, reject, store,
     store_call, text, truth,
 };
+use crate::app::directory_list::WorktreeRemovalError;
 use crate::{
     app::{directory_list, session_routes, App},
     terminal::TerminalStatus,
     ws_chat_native::lifecycle,
 };
 use multicc_core::{
-    chat_history_file, js,
+    chat_history_file, git_binary, js,
     task_domain::{array, num, objects, MAX_TASKS_PER_DIRECTORY},
     task_store::TaskStore,
 };
@@ -123,8 +124,7 @@ impl Tree {
             {
                 return Err(err);
             }
-            let status = std::process::Command::new(multicc_core::git_binary::git_program())
-                .current_dir(&expected)
+            let status = git_binary::command_in(&expected)
                 .args([
                     "status",
                     "--porcelain",
@@ -153,15 +153,13 @@ impl Tree {
         }
         if !force {
             let branch = format!("refs/heads/{}", self.branch);
-            let found = std::process::Command::new(multicc_core::git_binary::git_program())
-                .current_dir(&repo)
+            let found = git_binary::command_in(&repo)
                 .args(["show-ref", "--verify", "--quiet", &branch])
                 .status()
                 .map_err(|_| err)?;
             if found.success() {
                 let range = format!("refs/heads/{}..{branch}", self.base);
-                let ahead = std::process::Command::new(multicc_core::git_binary::git_program())
-                    .current_dir(&repo)
+                let ahead = git_binary::command_in(&repo)
                     .args(["rev-list", "--count", &range, "--"])
                     .output()
                     .map_err(|_| err)?;
@@ -178,14 +176,16 @@ impl Tree {
         Ok(())
     }
 
-    async fn remove(self, force: bool) -> Result<(), String> {
+    async fn remove(self, force: bool) -> Result<(), WorktreeRemovalError> {
         directory_list::remove_worktree(&self.repo, &self.path, &self.branch, &self.base, force)
             .await
+            .map(|_| ())
     }
 }
 
 struct DeletePlan {
     ids: Vec<Value>,
+    rollback_ids: Vec<Value>,
     sessions: Vec<Value>,
     trees: Vec<Tree>,
 }
@@ -300,14 +300,15 @@ fn prepare(
         .chain(members.iter().map(|task| (*task, board::dir(&state, task))))
     {
         let path = text(&row["worktreePath"]);
-        if path.is_empty() || !paths.insert(path) {
+        if path.is_empty() || !paths.insert(git_binary::strip_windows_verbatim(Path::new(path))) {
             continue;
         }
-        if others.iter().any(|task| task["worktreePath"] == path)
-            || rows.iter().any(|record| {
-                record["worktreePath"] == path && !ids.contains(&record["taskBoundTaskId"])
-            })
-        {
+        if others.iter().any(|task| {
+            directory_list::same_worktree_path(&task["worktreePath"], &row["worktreePath"])
+        }) || rows.iter().any(|record| {
+            directory_list::same_worktree_path(&record["worktreePath"], &row["worktreePath"])
+                && !ids.contains(&record["taskBoundTaskId"])
+        }) {
             return Ok(Err(reject(409, "shell_workspace_referenced")));
         }
         match Tree::from(row, &dirs, &dir) {
@@ -321,6 +322,12 @@ fn prepare(
             Err(_) => return Ok(Err(reject(409, "task_workspace_unverifiable"))),
         }
     }
+    // A retry may already be protecting a partially deleted lineage.
+    let rollback_ids = members
+        .iter()
+        .filter(|task| task["deleting"] != true)
+        .map(|task| task["id"].clone())
+        .collect();
     if let Some(previous) = paused_plan {
         if ids != previous.ids
             || trees != previous.trees
@@ -342,6 +349,7 @@ fn prepare(
     }
     Ok(Ok(DeletePlan {
         ids,
+        rollback_ids,
         sessions,
         trees,
     }))
@@ -480,18 +488,17 @@ async fn delete_paused(app: &Arc<App>, request: Value) -> Result<Value, String> 
         };
     for (removed, tree) in plan.trees.into_iter().enumerate() {
         if let Err(error) = tree.remove(force).await {
-            eprintln!("[multicc/task-delete] {error}");
-            let reason = if error.contains("dirty") {
-                "task_workspace_dirty"
-            } else if error.contains("unmerged") {
-                "task_workspace_unmerged"
-            } else {
-                "task_workspace_unverifiable"
+            let (reason, before_removal) = match &error {
+                WorktreeRemovalError::Dirty => ("task_workspace_dirty", true),
+                WorktreeRemovalError::Unmerged => ("task_workspace_unmerged", true),
+                WorktreeRemovalError::Backup(_) => ("task_workspace_backup_failed", true),
+                WorktreeRemovalError::Preflight(_) => ("task_workspace_unverifiable", true),
+                WorktreeRemovalError::Incomplete(_) => ("task_workspace_unverifiable", false),
             };
-            if removed == 0 && matches!(reason, "task_workspace_dirty" | "task_workspace_unmerged")
-            {
+            eprintln!("[multicc/task-delete] {reason}: {}", error.into_message());
+            if removed == 0 && before_removal && !plan.rollback_ids.is_empty() {
                 let root = app.data_root.clone();
-                let ids = plan.ids;
+                let ids = plan.rollback_ids;
                 tokio::task::spawn_blocking(move || {
                     let mut board = read_board(&root)?;
                     board::apply(
@@ -521,13 +528,16 @@ async fn delete_paused(app: &Arc<App>, request: Value) -> Result<Value, String> 
             let path = &latest["worktreePath"];
             if !same_session(latest, &expected)
                 || remaining.iter().any(|task| {
-                    linked(task, latest) || (truth(path) && task["worktreePath"] == *path)
+                    linked(task, latest)
+                        || (truth(path)
+                            && directory_list::same_worktree_path(&task["worktreePath"], path))
                 })
                 || tables.sessions.values().map(js::to_serde).any(|row| {
                     row["id"] != latest["id"]
                         && !ids.contains(&row["taskBoundTaskId"])
                         && (row["workspaceOwnerSessionId"] == latest["id"]
-                            || (truth(path) && row["worktreePath"] == *path))
+                            || (truth(path)
+                                && directory_list::same_worktree_path(&row["worktreePath"], path)))
                 })
                 || history_cites(&root, latest, &remaining, &ids)?
             {

@@ -33,8 +33,7 @@ pub async fn git(repo: &Path, args: &[&str], limit: usize, raw: bool) -> Value {
         Ok(bytes)
     }
     let run = async {
-        let mut child = Command::new(crate::git_binary::git_program())
-            .current_dir(repo)
+        let mut child = Command::from(crate::git_binary::command_in(repo))
             .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -263,7 +262,8 @@ impl Checkout {
         let temp = std::env::temp_dir().join(id);
         fs::create_dir(&temp).await.map_err(|e| e.to_string())?;
         let path = temp.join("integration");
-        let Some(checkout) = path.to_str() else {
+        let checkout = crate::git_binary::strip_windows_verbatim(&path);
+        let Some(checkout) = checkout.to_str() else {
             let _ = fs::remove_dir(&temp).await;
             return Err("invalid integration worktree path".into());
         };

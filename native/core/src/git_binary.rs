@@ -416,6 +416,42 @@ pub fn resolve_git_binary(home: Option<&Path>) -> Option<PathBuf> {
     )
 }
 
+// libuv's realpath removes the Windows extended-length prefix. Keep that
+// representation for repo IDs and actor-bound Git paths, including UNC roots.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_realpath_text(path: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}").into();
+    }
+    if let Some(drive) = path.strip_prefix(r"\\?\") {
+        let bytes = drive.as_bytes();
+        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1..3] == *b":\\" {
+            return drive.into();
+        }
+    }
+    path.into()
+}
+
+/// Git for Windows accepts ordinary drive and UNC names. Keep canonical paths
+/// for filesystem operations, converting only Git arguments, environment and cwd.
+pub fn strip_windows_verbatim(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(windows)]
+    if let Some(text) = path.to_str() {
+        return match windows_realpath_text(text) {
+            std::borrow::Cow::Borrowed(s) => std::borrow::Cow::Borrowed(Path::new(s)),
+            std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(PathBuf::from(s)),
+        };
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
+/// Build both synchronous commands and the base for Tokio Git commands.
+pub fn command_in(cwd: &Path) -> Command {
+    let mut cmd = Command::new(git_program());
+    cmd.current_dir(strip_windows_verbatim(cwd));
+    cmd
+}
+
 /// Returns the best available Git executable path, falling back to bare `"git"`
 /// so callers still surface the standard OS error when no Git is installed.
 pub fn git_program() -> PathBuf {

@@ -27,7 +27,16 @@ pub(super) use worktrees::repo_lock;
 pub(crate) use worktrees::{
     create_worktree, detach_worktree, prepare_worktree_migration, remove_worktree,
     remove_worktree_report, restore_worktree, validate_worktree, OrphanScanner, WorktreeMigration,
+    WorktreeRemovalError,
 };
+
+/// Compare ownership claims only. Keep record revision checks byte-exact.
+pub(crate) fn same_worktree_path(left: &Value, right: &Value) -> bool {
+    match (left.as_str(), right.as_str()) {
+        (Some(a), Some(b)) => multicc_core::worktree_sync::same_worktree_path(a, b),
+        _ => left == right,
+    }
+}
 
 const PUSH_FRESH_TTL: Duration = Duration::from_secs(60);
 const PUSH_STALE_TTL: Duration = Duration::from_secs(600);
@@ -132,9 +141,7 @@ pub(super) async fn git_output_with_env(
     args: &[&str],
     env: &[(&str, &OsStr)],
 ) -> Result<Vec<u8>, String> {
-    let cwd = multicc_core::worktree_sync::strip_windows_verbatim(cwd);
-    let child = tokio::process::Command::new(multicc_core::git_binary::git_program())
-        .current_dir(cwd.as_ref())
+    let child = tokio::process::Command::from(multicc_core::git_binary::command_in(cwd))
         .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")

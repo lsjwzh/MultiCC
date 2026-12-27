@@ -114,7 +114,7 @@ async fn worktree_busy(
     };
     for row in sessions
         .iter()
-        .filter(|s| s["worktreePath"] == *worktree_path)
+        .filter(|s| directory_list::same_worktree_path(&s["worktreePath"], worktree_path))
     {
         let sid = field(row, "id").unwrap_or_default();
         if ignore_session_id == Some(sid) {
