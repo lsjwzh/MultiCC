@@ -238,6 +238,9 @@ async fn state(app: &App, task: &Value) -> Result<Value, String> {
         .as_ref()
         .and_then(|state| state.active.as_ref())
         .map(|turn| turn.id.clone());
+    let latest_turn = current
+        .as_ref()
+        .and_then(|state| super::frames::latest_turn_id(&state.stored));
     let live = current.as_ref().map(|state| state.stored.record.clone());
     let owner = app.session_records()?;
     let root = app.data_root.clone();
@@ -257,8 +260,11 @@ async fn state(app: &App, task: &Value) -> Result<Value, String> {
     let Some(question) = question else {
         return Ok(json!({"busy":false}));
     };
+    let latest_turn =
+        latest_turn.or_else(|| store::optional_text(&question.category, "userInputSignalTurnId"));
     Ok(json!({"busy":active_turn.is_some(),"taskId":task["id"],
         "turnId":active_turn.or_else(|| store::optional_text(&question.pending,"turnId")),
+        "latestTurnId":latest_turn,
         "pending":js::to_serde(&question.pending)}))
 }
 
@@ -397,15 +403,21 @@ async fn deliver_reserved(
     }
     let mut queue_frame = None;
     if receipt["payload"]["intent"] == "cancel" {
-        if current.active.as_ref().map(|turn| turn.id.as_str())
-            != receipt["payload"]["turnId"].as_str()
-            || !current
-                .active
-                .as_mut()
-                .and_then(super::Active::take_cancel)
-                .is_some_and(|cancel| cancel.send(()).is_ok())
-        {
-            return Err(refusal("stale_control", 409));
+        let requested_turn = receipt["payload"]["turnId"].as_str();
+        match current.active.as_mut() {
+            Some(active) if Some(active.id.as_str()) == requested_turn => {
+                match active.request_cancel() {
+                    super::CancelSignal::Signalled
+                    | super::CancelSignal::AlreadyCancelling
+                    | super::CancelSignal::AlreadyEnded => {}
+                }
+            }
+            Some(_) => return Err(refusal("stale_control", 409)),
+            None => {
+                if super::frames::latest_turn_id(&current.stored).as_deref() != requested_turn {
+                    return Err(refusal("stale_control", 409));
+                }
+            }
         }
     } else {
         let root = app.data_root.clone();

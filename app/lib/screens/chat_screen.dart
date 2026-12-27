@@ -816,7 +816,10 @@ class _ChatViewState extends State<ChatView> {
     final livenessLine = chatLivenessDeservesLine(
       _liveness?['state'] as String?,
     );
-    final classifyActions = classifyBarActions(provider.classifyState);
+    final classifyActions = classifyBarActions(
+      provider.classifyState,
+      isStreaming: provider.isStreaming,
+    );
     return Scaffold(
       backgroundColor: const Color(0xFFf4f8fd),
       body: SafeArea(

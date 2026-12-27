@@ -2115,3 +2115,157 @@ async fn smart_routing_next_turn_starts_off_the_line_that_failed_and_records_the
         "error recorded: {last:#}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_task_shell_cancel_is_idempotent_on_duplicate_and_ended_turns_but_fences_newer_turns(
+) {
+    let gateway = Gateway::start_native();
+    let path = "/ws/chat?session=bound&shell=shell-bound";
+    let mut socket = gateway.connect_with(path, &[]).await;
+    let init = until(&mut socket, "system").await;
+    assert_eq!(init["is_streaming"], false);
+    assert!(init["activeTurnId"].is_null(), "{init}");
+    until(&mut socket, "session_queue").await;
+
+    // 1) Start Turn 1 ("hold") and verify reconnect init carries activeTurnId.
+    send_text(
+        &mut socket,
+        r#"{"type":"user_message","taskShell":true,"clientMsgId":"cancel-hold-1","text":"hold"}"#,
+    )
+    .await;
+    until(&mut socket, "task_shell_routed").await;
+    let turn1 = until(&mut socket, "stream_start").await["turnId"].clone();
+    until(&mut socket, "stream_event").await;
+
+    drop(socket);
+    let mut socket = gateway.connect_with(path, &[]).await;
+    let live_init = until(&mut socket, "system").await;
+    assert_eq!(live_init["is_streaming"], true);
+    assert_eq!(live_init["activeTurnId"], turn1);
+    until(&mut socket, "session_queue").await;
+
+    // 2) Cancel with wrong turnId while Turn 1 is live -> must reject with stale_control.
+    send_text(
+        &mut socket,
+        r#"{"type":"cancel","taskShell":true,"clientMsgId":"cancel-wrong","turnId":"wrong-turn"}"#,
+    )
+    .await;
+    let wrong_err = loop {
+        let Message::Text(raw) = next_data(&mut socket).await else {
+            panic!("expected stale_control error");
+        };
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        if frame["type"] == "error" {
+            break frame;
+        }
+    };
+    assert_eq!(wrong_err["code"], "stale_control");
+    assert_eq!(wrong_err["clientMsgId"], "cancel-wrong");
+
+    // 3) Duplicate rapid cancels for the same live Turn 1 must both settle idempotently
+    //    without returning stale_control ("The task has moved to another turn").
+    send_text(
+        &mut socket,
+        &serde_json::json!({"type":"cancel","taskShell":true,"clientMsgId":"cancel-t1-a","turnId":turn1})
+            .to_string(),
+    )
+    .await;
+    send_text(
+        &mut socket,
+        &serde_json::json!({"type":"cancel","taskShell":true,"clientMsgId":"cancel-t1-b","turnId":turn1})
+            .to_string(),
+    )
+    .await;
+    let mut routed_ids = Vec::new();
+    let mut saw_stream_end = false;
+    while routed_ids.len() < 2 || !saw_stream_end {
+        let Message::Text(raw) = next_data(&mut socket).await else {
+            panic!("expected text frame during duplicate cancel");
+        };
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        match frame["type"].as_str() {
+            Some("task_shell_routed") => {
+                assert_eq!(frame["decision"], "cancel", "{frame}");
+                routed_ids.push(frame["clientMsgId"].as_str().unwrap().to_owned());
+            }
+            Some("stream_end") => saw_stream_end = true,
+            Some("error") => panic!("duplicate cancel must not fail: {frame}"),
+            _ => {}
+        }
+    }
+    assert!(routed_ids.contains(&"cancel-t1-a".to_owned()));
+    assert!(routed_ids.contains(&"cancel-t1-b".to_owned()));
+
+    // 4) Session is now idle (Turn 1 already ended). Another cancel for Turn 1
+    //    must settle idempotently and return a stream_end sync frame rather than
+    //    emitting stale_control ("The task has moved to another turn").
+    send_text(
+        &mut socket,
+        &serde_json::json!({"type":"cancel","taskShell":true,"clientMsgId":"cancel-t1-ended","turnId":turn1})
+            .to_string(),
+    )
+    .await;
+    let mut saw_ended_route = false;
+    let mut saw_ended_sync = false;
+    while !saw_ended_route || !saw_ended_sync {
+        let Message::Text(raw) = next_data(&mut socket).await else {
+            panic!("expected text frame during ended-turn cancel");
+        };
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        match frame["type"].as_str() {
+            Some("task_shell_routed") if frame["clientMsgId"] == "cancel-t1-ended" => {
+                assert_eq!(frame["decision"], "cancel");
+                saw_ended_route = true;
+            }
+            Some("stream_end") if frame["turnId"] == turn1 => {
+                saw_ended_sync = true;
+            }
+            Some("error") => panic!("already-ended cancel must not return error: {frame}"),
+            _ => {}
+        }
+    }
+
+    // 5) Start Turn 2 ("hold"): a stale cancel naming Turn 1 MUST still be fenced
+    //    with stale_control so Turn 2 is never killed by an obsolete turn id.
+    send_text(
+        &mut socket,
+        r#"{"type":"user_message","taskShell":true,"clientMsgId":"cancel-hold-2","text":"hold"}"#,
+    )
+    .await;
+    until(&mut socket, "task_shell_routed").await;
+    let turn2 = until(&mut socket, "stream_start").await["turnId"].clone();
+    assert_ne!(turn2, turn1);
+    until(&mut socket, "stream_event").await;
+
+    send_text(
+        &mut socket,
+        &serde_json::json!({"type":"cancel","taskShell":true,"clientMsgId":"cancel-stale-t1","turnId":turn1})
+            .to_string(),
+    )
+    .await;
+    let stale_err = loop {
+        let Message::Text(raw) = next_data(&mut socket).await else {
+            panic!("expected stale_control error for Turn 1 while Turn 2 is active");
+        };
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        if frame["type"] == "error" {
+            break frame;
+        }
+    };
+    assert_eq!(stale_err["code"], "stale_control");
+    assert_eq!(stale_err["clientMsgId"], "cancel-stale-t1");
+
+    // Clean up Turn 2 using its real turnId.
+    send_text(
+        &mut socket,
+        &serde_json::json!({"type":"cancel","taskShell":true,"clientMsgId":"cancel-t2-ok","turnId":turn2})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(
+        until(&mut socket, "task_shell_routed").await["decision"],
+        "cancel"
+    );
+    until(&mut socket, "stream_end").await;
+}

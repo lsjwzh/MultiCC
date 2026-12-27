@@ -49,6 +49,11 @@
     const makeClientMsgId = options.makeClientMsgId || (() => `shell-${Date.now()}`);
     let enabled = false;
     let controlTurnId = null;
+    // Live active turn identity eligible for cancel controls. Distinct from
+    // `controlTurnId` / `pendingQuestionTurnId`, which can outlive a turn to
+    // answer a pending question after `is_streaming` returns to false.
+    let activeTurnId = null;
+    let pendingQuestionTurnId = null;
     // 已经交给 socket、还没等到路由回执的那几条（浏览器 clientMsgId → 原文）。
     // 回执要回答两件事：这条是哪个浏览器身份，以及它所属的任务现在跑在哪个
     // 会话里 —— 所以在这之前它自己的回显只能压着（见下面 buffered）。但那是
@@ -159,10 +164,30 @@
       return events;
     }
 
+    function cleanTurnId(value) {
+      return typeof value === 'string' && value.trim() ? value.trim() : null;
+    }
+
     function ingest(message) {
-      if (typeof message?.turnId === 'string' && message.turnId) controlTurnId = message.turnId;
+      const incomingTurnId = cleanTurnId(message?.turnId);
+      if (incomingTurnId) controlTurnId = incomingTurnId;
       if (message?.type === 'system' && message.subtype === 'init' && 'is_streaming' in message) {
         enabled = message.taskShell === true;
+        if ('activeTurnId' in message) {
+          activeTurnId = cleanTurnId(message.activeTurnId);
+        } else {
+          activeTurnId = message.is_streaming === true ? incomingTurnId : null;
+        }
+      } else if (['stream_start', 'message_start', 'provider_route_event', 'stream_event'].includes(message?.type)) {
+        if (incomingTurnId) activeTurnId = incomingTurnId;
+      } else if (message?.type === 'stream_end' || message?.type === 'result') {
+        if (!incomingTurnId || !activeTurnId || incomingTurnId === activeTurnId) {
+          activeTurnId = null;
+        }
+      } else if (message?.type === 'user_input_required') {
+        pendingQuestionTurnId = incomingTurnId || controlTurnId;
+      } else if (message?.type === 'user_input_resolved') {
+        pendingQuestionTurnId = null;
       }
       if (message?.type === 'session_queue') latestQueue = message;
       if (unmappedReceipt(message)) { buffered.push(message); return { events: [] }; }
@@ -185,8 +210,10 @@
         return { events, routeSessionId: message.sessionId ? String(message.sessionId) : '' };
       }
       if (message?.type === 'error' && awaiting.has(text(message.clientMsgId))) {
+        const errClientId = text(message.clientMsgId);
+        const pending = awaiting.get(errClientId);
         const receiptId = text(message.receiptId);
-        awaiting.delete(text(message.clientMsgId));
+        awaiting.delete(errClientId);
         const failedReceipt = receiptId.startsWith('sr_') ? receiptId : `sr_${receiptId}`;
         // A reconnect page may contain older, unmapped receipts. A failed new
         // send must not discard those already committed messages.
@@ -202,6 +229,11 @@
           }
           return true;
         });
+        // A cancel that raced with turn completion / advancement is already
+        // settled on the server; suppress raw stale_control error noise.
+        if (pending?.type === 'cancel' && message.code === 'stale_control') {
+          return { events };
+        }
         return { events: [...events, remap(message)] };
       }
       return { events: [remap(message)] };
@@ -211,12 +243,16 @@
       if (!enabled || !['user_message', 'cancel'].includes(payload?.type)) return rawSend(payload);
       const message = { ...payload, taskShell: true };
       if (message.type === 'cancel') {
-        if (!controlTurnId) return false;
-        message.turnId = controlTurnId;
+        if (!activeTurnId) return false;
+        for (const pending of awaiting.values()) {
+          if (pending?.type === 'cancel' && pending.turnId === activeTurnId) return true;
+        }
+        message.turnId = activeTurnId;
         message.clientMsgId = message.clientMsgId || makeClientMsgId();
       } else if (message.userInputRequestId) {
-        if (!controlTurnId) return false;
-        message.turnId = controlTurnId;
+        const answerTurnId = pendingQuestionTurnId || controlTurnId;
+        if (!answerTurnId) return false;
+        message.turnId = answerTurnId;
       }
       const clientMsgId = text(message.clientMsgId);
       awaiting.set(clientMsgId, message);
@@ -242,7 +278,7 @@
     }
     function state() {
       const first = awaiting.values().next();
-      return { enabled, controlTurnId, pending: first.done ? null : { ...first.value } };
+      return { enabled, controlTurnId, activeTurnId, pending: first.done ? null : { ...first.value } };
     }
     return Object.freeze({ ingest, replayPending, send, state });
   }

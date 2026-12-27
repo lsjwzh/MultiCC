@@ -249,6 +249,16 @@ struct Active {
     unverified_recovery: Option<UnverifiedRecovery>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CancelSignal {
+    /// First cancellation request for this active turn; signal delivered.
+    Signalled,
+    /// This exact active turn is already being cancelled (idempotent join).
+    AlreadyCancelling,
+    /// Turn runner channel already closed without a recorded cancellation.
+    AlreadyEnded,
+}
+
 impl Active {
     fn take_cancel(&mut self) -> Option<oneshot::Sender<()>> {
         self.take_cancel_for("manual_cancel")
@@ -259,6 +269,26 @@ impl Active {
         let cancel = self.cancel.take()?;
         self.cancel_source = Some(source);
         Some(cancel)
+    }
+
+    fn request_cancel(&mut self) -> CancelSignal {
+        self.request_cancel_for("manual_cancel")
+    }
+
+    fn request_cancel_for(&mut self, source: &'static str) -> CancelSignal {
+        drop(self.router_lease.take());
+        if let Some(cancel) = self.cancel.take() {
+            self.cancel_source = Some(source);
+            if cancel.send(()).is_ok() {
+                CancelSignal::Signalled
+            } else {
+                CancelSignal::AlreadyEnded
+            }
+        } else if self.cancel_source.is_some() {
+            CancelSignal::AlreadyCancelling
+        } else {
+            CancelSignal::AlreadyEnded
+        }
     }
 }
 
@@ -1151,17 +1181,18 @@ async fn input(
                 }
                 Err(error) => Ok(Err(Rejection::state("task_shell_failed", error))),
             };
-            let (frame, queue_frame) = match replay {
-                Ok(Ok(Some(frame))) => (frame, None),
-                Ok(Err(error)) => (error.frame(client_id), None),
-                Err(error) => (
+            let outcome = match replay {
+                Ok(Ok(Some(frame))) => shell::SubmitOutcome::frame(frame),
+                Ok(Err(error)) => shell::SubmitOutcome::frame(error.frame(client_id)),
+                Err(error) => shell::SubmitOutcome::frame(
                     Rejection::state("task_shell_failed", error.to_string()).frame(client_id),
-                    None,
                 ),
                 Ok(Ok(None)) => {
                     submit_from_shell(app, id, session, shell_route, &input_message, shared).await
                 }
             };
+            let frame = outcome.frame;
+            let queue_frame = outcome.queue_frame;
             let queued =
                 if kind != "cancel" && frame.get("type") == Some(&V::from("task_shell_routed")) {
                     optional_text(&frame, "sessionId").zip(optional_text(&frame, "taskId"))
@@ -1169,6 +1200,9 @@ async fn input(
                     None
                 };
             host.send(connection, frame);
+            for sync in outcome.sync_frames {
+                host.send(connection, sync);
+            }
             if let Some((execution, task)) = queued {
                 if let Some(queue_frame) = queue_frame {
                     host.publish(&execution, queue_frame, false);
@@ -1215,14 +1249,14 @@ async fn submit_from_shell(
     route: ShellRoute<'_>,
     message: &V,
     shared: bool,
-) -> (V, Option<V>) {
+) -> shell::SubmitOutcome {
     let Some(shell_id) = route.id.filter(|_| !shared) else {
         return shell::submit(app, addressed, session, route, message, None).await;
     };
     let intent = multicc_core::task_shell::chat::intent(message);
     let (task, target) = match shell::linked_target(app, shell_id, addressed, intent).await {
         Ok(found) => found,
-        Err(error) => return (shell::delivery_error(&error), None),
+        Err(error) => return shell::SubmitOutcome::frame(shell::delivery_error(&error)),
     };
     let target_session = if target == addressed {
         Arc::clone(session)
@@ -1230,7 +1264,7 @@ async fn submit_from_shell(
         let _lifecycle = app.native_chat.lock_lifecycle(&target).await;
         match app.native_chat.session(app, &target).await {
             Ok(session) => session,
-            Err(error) => return (shell::delivery_error(&error), None),
+            Err(error) => return shell::SubmitOutcome::frame(shell::delivery_error(&error)),
         }
     };
     shell::submit(app, &target, &target_session, route, message, Some(&task)).await

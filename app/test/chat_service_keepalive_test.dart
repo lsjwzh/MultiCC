@@ -662,4 +662,77 @@ void main() {
     });
   });
 
+  test(
+    'task-shell cancel ignores idle historical turnIds, deduplicates, and suppresses raced stale_control',
+    () async {
+      await setupSettings();
+      fakeAsync((async) {
+        final (service, channels) = makeService();
+        final events = <ChatEvent>[];
+        service.events.listen(events.add);
+        service.connect();
+        async.flushMicrotasks();
+
+        // Idle init with a historical turnId: cancel must be an idempotent no-op
+        // (never send a stale cancel or emit an error).
+        channels.single.incoming.add(
+          jsonEncode({
+            'type': 'system',
+            'subtype': 'init',
+            'is_streaming': false,
+            'session': 'chat one',
+            'taskShell': true,
+            'turnId': 'turn-old-ended',
+            'activeTurnId': null,
+          }),
+        );
+        async.flushMicrotasks();
+        expect(service.cancel(), isFalse);
+        expect(channels.single.sent, isEmpty);
+        expect(events.where((e) => e.type == 'error'), isEmpty);
+
+        // Live turn starts; even with a queued user_message awaiting route ACK,
+        // cancel binds to the live turnId and deduplicates double taps.
+        channels.single.incoming.add(
+          jsonEncode({'type': 'stream_start', 'turnId': 'turn-live-1'}),
+        );
+        async.flushMicrotasks();
+        expect(service.send('queued follow-up'), isNotNull);
+        expect(service.shellInputAwaitingConfirm, isTrue);
+        final sentBeforeCancel = channels.single.sent.length;
+        expect(service.cancel(), isTrue);
+        expect(channels.single.sent.length, sentBeforeCancel + 1);
+        final cancelFrame =
+            jsonDecode(channels.single.sent.last) as Map<String, dynamic>;
+        expect(cancelFrame['type'], 'cancel');
+        expect(cancelFrame['taskShell'], isTrue);
+        expect(cancelFrame['turnId'], 'turn-live-1');
+        // Second tap while cancel is already in flight is a no-op.
+        expect(service.cancel(), isFalse);
+        expect(channels.single.sent.length, sentBeforeCancel + 1);
+
+        // Raced stale_control for that pending cancel clears it without emitting
+        // a raw error event to the transcript.
+        channels.single.incoming.add(
+          jsonEncode({
+            'type': 'error',
+            'code': 'stale_control',
+            'error': 'The task has moved to another turn',
+            'clientMsgId': cancelFrame['clientMsgId'],
+            'notDelivered': true,
+          }),
+        );
+        async.flushMicrotasks();
+        expect(events.where((e) => e.type == 'error'), isEmpty);
+
+        // After stream_end, activeTurnId is cleared so cancel refuses again.
+        channels.single.incoming.add(
+          jsonEncode({'type': 'stream_end', 'turnId': 'turn-live-1'}),
+        );
+        async.flushMicrotasks();
+        expect(service.cancel(), isFalse);
+        service.dispose();
+      });
+    },
+  );
 }

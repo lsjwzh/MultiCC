@@ -1918,9 +1918,11 @@ test('classify bar reveals turn-success for W and cancel-task for P', () => {
   const cancelBtn = new FakeElement('button'); ids.set('ac-cancel-task', cancelBtn);
   const marks = [];
   const cancels = [];
+  let streaming = false;
   const liveUi = liveUiApi.createLiveUi({
     document,
     messagesEl: new FakeElement('div'),
+    isStreaming: () => streaming,
     onMarkTurnSucceeded: () => marks.push(1),
     onCancelTask: () => cancels.push(1),
   });
@@ -1934,12 +1936,25 @@ test('classify bar reveals turn-success for W and cancel-task for P', () => {
   assert.deepEqual(marks, [1]);
   assert.equal(markBtn.disabled, true);
 
-  liveUi.renderAuxClassify('实现登录', 'implementing', 'P');
+  // P while NOT streaming (e.g. assessing / Aux outage / stranded schedule):
+  // never expose a cancel button when no live turn is running.
+  liveUi.renderAuxClassify('实现登录', 'verifying', 'P');
   assert.equal(bar.classList.contains('can-mark-done'), false);
+  assert.equal(bar.classList.contains('can-cancel-task'), false);
+
+  // Flipping into live streaming exposes the cancel pill without needing a new task_state.
+  streaming = true;
+  liveUi.syncClassifyCancelAffordance();
   assert.equal(bar.classList.contains('can-cancel-task'), true);
   cancelBtn.click();
   assert.deepEqual(cancels, [1]);
   assert.equal(cancelBtn.disabled, true);
+
+  // Ending streaming hides the cancel pill and re-enables the button even if classifyState stays P.
+  streaming = false;
+  liveUi.syncClassifyCancelAffordance();
+  assert.equal(bar.classList.contains('can-cancel-task'), false);
+  assert.equal(cancelBtn.disabled, false);
 
   liveUi.renderAuxClassify('', 'idle', 'W');
   assert.equal(bar.classList.contains('show'), false);

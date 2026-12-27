@@ -70,11 +70,21 @@ class ChatService {
   // from the dying CLI process can't flip isStreaming back on. Cleared when a
   // new turn begins (send) or the stream truly ends (stream_end/result/error).
   bool _cancelRequested = false;
+  String? _cancelledTurnId;
   String? _pendingUserInputRequestId;
+  String? _pendingUserInputTurnId;
   String? _executionSessionName;
   bool _usesTaskShell = false;
   String? _controlTurnId;
+  // Live running turn identity eligible for cancel controls. Distinct from
+  // `_controlTurnId` / `_pendingUserInputTurnId`, which may carry a finished
+  // turn's id for answering a pending question while `isStreaming == false`.
+  String? _activeTurnId;
   Map<String, dynamic>? _pendingShellInput;
+  // Dedicated in-flight slot for task-shell cancel so a queued user message
+  // never blocks cancelling the running turn, and a duplicate cancel tap
+  // deduplicates cleanly instead of emitting a false error.
+  Map<String, dynamic>? _pendingCancelMessage;
   // 投递确认（task_shell_routed）丢失时 _pendingShellInput 会永远非空，之后每次
   // send() 都在下面直接 return null —— socket 明明是通的，用户却只看到「连接中断，
   // 请重试」，且重试多少次都发不出去（服务端一条 queued 都没有）。确认帧正常几秒
@@ -252,6 +262,10 @@ class ChatService {
               _pendingShellInputAt = DateTime.now();
               channel.sink.add(jsonEncode(pendingShellInput));
             }
+            final pendingCancelMessage = _pendingCancelMessage;
+            if (pendingCancelMessage != null) {
+              channel.sink.add(jsonEncode(pendingCancelMessage));
+            }
             // Flush a cancel that was requested while disconnected — the server
             // never saw it, so the CLI process is still running.
             if (_pendingCancel) {
@@ -425,14 +439,38 @@ class ChatService {
     return true;
   }
 
+  static String? _nonEmptyString(dynamic value) {
+    if (value is! String) return null;
+    final trimmed = value.trim();
+    return trimmed.isEmpty ? null : trimmed;
+  }
+
   void _handleMessage(Map<String, dynamic> msg) {
     final type = msg['type'] as String? ?? '';
-    if (msg['turnId'] is String) _controlTurnId = msg['turnId'] as String;
+    final incomingTurnId = _nonEmptyString(msg['turnId']);
+    if (incomingTurnId != null) _controlTurnId = incomingTurnId;
     if (_shouldBufferUnmappedShellReceipt(msg)) {
       _shellAdmissionEvents.add(msg);
       return;
     }
     msg = _remapShellEvent(msg);
+    if (type == 'error' && _pendingCancelMessage != null) {
+      final errClientId = msg['clientMsgId']?.toString();
+      final cancelClientId = _pendingCancelMessage?['clientMsgId']?.toString();
+      if (errClientId != null &&
+          errClientId.isNotEmpty &&
+          errClientId == cancelClientId) {
+        _pendingCancelMessage = null;
+        if (msg['code']?.toString() == 'stale_control') {
+          // The cancelled turn already finished or advanced on the server;
+          // suppress raw stale_control error spam and let live turn/task_state
+          // frames own the current UI state.
+          _cancelRequested = false;
+          _cancelledTurnId = null;
+          return;
+        }
+      }
+    }
     if (type == 'error' && _pendingShellInput != null) {
       final errClientId = msg['clientMsgId']?.toString();
       final pendingClientId = _pendingShellInput?['clientMsgId']?.toString();
@@ -454,7 +492,18 @@ class ChatService {
         if (clientId != null && receiptId != null) {
           _shellClientIds[receiptId] = clientId;
         }
-        _setPendingShellInput(null);
+        final matchesPendingCancel =
+            clientId != null &&
+            clientId.isNotEmpty &&
+            clientId == _pendingCancelMessage?['clientMsgId']?.toString();
+        if (matchesPendingCancel) {
+          _pendingCancelMessage = null;
+        }
+        if (clientId == null ||
+            clientId.isEmpty ||
+            clientId == _pendingShellInput?['clientMsgId']?.toString()) {
+          _setPendingShellInput(null);
+        }
         final next = msg['sessionId']?.toString();
         final buffered = List<Map<String, dynamic>>.from(_shellAdmissionEvents);
         _shellAdmissionEvents.clear();
@@ -463,6 +512,11 @@ class ChatService {
           _sessionId = null;
           initialSessionId = null;
           _controlTurnId = null;
+          _activeTurnId = null;
+          _pendingUserInputTurnId = null;
+          _pendingCancelMessage = null;
+          _cancelledTurnId = null;
+          _setPendingShellInput(null);
           isStreaming = false;
           _emit('task_shell_routed', msg);
           _wsAuth.invalidate();
@@ -487,6 +541,14 @@ class ChatService {
           _sessionId = (msg['session_id'] ?? msg['session'] ?? _sessionId)
               ?.toString();
           final serverStreaming = msg['is_streaming'] == true;
+          if (msg.containsKey('activeTurnId')) {
+            _activeTurnId = _nonEmptyString(msg['activeTurnId']);
+          } else {
+            _activeTurnId = serverStreaming ? incomingTurnId : null;
+          }
+          if (!serverStreaming) {
+            _cancelledTurnId = null;
+          }
           if (serverStreaming != isStreaming) {
             isStreaming = serverStreaming;
           }
@@ -517,6 +579,9 @@ class ChatService {
         break;
 
       case 'provider_route_event':
+        if (!_cancelRequested && incomingTurnId != null) {
+          _activeTurnId = incomingTurnId;
+        }
         _emit('provider_route_event', msg);
         break;
 
@@ -537,6 +602,9 @@ class ChatService {
         break;
 
       case 'stream_event':
+        if (!_cancelRequested && incomingTurnId != null) {
+          _activeTurnId = incomingTurnId;
+        }
         final evt = msg['event'];
         if (evt is Map<String, dynamic>) {
           _handleStreamEvent(evt);
@@ -582,11 +650,30 @@ class ChatService {
       case 'result':
         isStreaming = false;
         _cancelRequested = false;
+        if (incomingTurnId == null ||
+            _activeTurnId == null ||
+            incomingTurnId == _activeTurnId) {
+          _activeTurnId = null;
+          _pendingCancelMessage = null;
+          _cancelledTurnId = null;
+        }
         _emit('result', msg);
         break;
 
       case 'stream_start':
-        if (!_cancelRequested) isStreaming = true;
+        if (_cancelRequested &&
+            incomingTurnId != null &&
+            _cancelledTurnId != null &&
+            incomingTurnId != _cancelledTurnId) {
+          // A genuinely new turn superseded the previous cancel.
+          _cancelRequested = false;
+          _cancelledTurnId = null;
+          _pendingCancelMessage = null;
+        }
+        if (!_cancelRequested) {
+          isStreaming = true;
+          if (incomingTurnId != null) _activeTurnId = incomingTurnId;
+        }
         _emit('stream_start', msg);
         break;
 
@@ -602,6 +689,8 @@ class ChatService {
         }
         isStreaming = false;
         _cancelRequested = false;
+        _activeTurnId = null;
+        _cancelledTurnId = null;
         _emit('error', msg['error']?.toString() ?? 'Unknown error');
         break;
 
@@ -623,6 +712,13 @@ class ChatService {
         // button + thinking bubble while the web client has already ended.
         isStreaming = false;
         _cancelRequested = false;
+        if (incomingTurnId == null ||
+            _activeTurnId == null ||
+            incomingTurnId == _activeTurnId) {
+          _activeTurnId = null;
+          _pendingCancelMessage = null;
+          _cancelledTurnId = null;
+        }
         _emit('stream_end', msg);
         break;
 
@@ -702,6 +798,7 @@ class ChatService {
 
       case 'user_input_required':
         _pendingUserInputRequestId = msg['requestId']?.toString();
+        _pendingUserInputTurnId = incomingTurnId ?? _controlTurnId;
         _emit('user_input_required', msg);
         break;
 
@@ -710,6 +807,7 @@ class ChatService {
         // 幂等：requestId 不匹配（本窗口已先消费）则 _emit 仍转发但 provider 侧 no-op。
         if (msg['requestId']?.toString() == _pendingUserInputRequestId) {
           _pendingUserInputRequestId = null;
+          _pendingUserInputTurnId = null;
         }
         _emit('user_input_resolved', msg);
         break;
@@ -858,7 +956,7 @@ class ChatService {
           : null;
       if (pendingRequestId != null && pendingRequestId.isNotEmpty) {
         payload['userInputRequestId'] = pendingRequestId;
-        payload['turnId'] = _controlTurnId;
+        payload['turnId'] = _pendingUserInputTurnId ?? _controlTurnId;
       }
       if (_pendingShellInput != null) {
         final waiting = DateTime.now().difference(
@@ -871,8 +969,12 @@ class ChatService {
       }
       if (_usesTaskShell) _setPendingShellInput(payload);
       _channel!.sink.add(jsonEncode(payload));
-      if (pendingRequestId != null) _pendingUserInputRequestId = null;
+      if (pendingRequestId != null) {
+        _pendingUserInputRequestId = null;
+        _pendingUserInputTurnId = null;
+      }
       _cancelRequested = false; // New turn — clear any stale cancel guard
+      _cancelledTurnId = null;
       return id;
     } catch (_) {
       _scheduleReconnect();
@@ -881,44 +983,50 @@ class ChatService {
   }
 
   /// Cancel the in-flight CLI turn. Mirrors the web client's cancelStreaming():
-  ///   • If connected, send `{type:'cancel'}` immediately (idempotent on the
-  ///     server — safe even if the turn already ended).
-  ///   • If disconnected, set `_pendingCancel` so the cancel is flushed on the
-  ///     next successful reconnect — the CLI process keeps running until then.
-  ///   • Always flip `isStreaming = false` locally so the UI (stop → send
-  ///     button) reacts instantly, instead of waiting for a server `result`
-  ///     that may never come if the socket died mid-stream.
-  void cancel() {
+  ///   • Returns `true` only when a live streaming turn is actually cancelled
+  ///     (or queued for cancellation on reconnect); returns `false` as an
+  ///     idempotent no-op when idle or already cancelling.
+  ///   • In task-shell mode, binds strictly to `_activeTurnId` (never a dead
+  ///     historical turn id) and uses a dedicated pending-cancel slot so an
+  ///     in-flight queued user message never blocks cancellation.
+  ///   • Flips `isStreaming = false` locally so the UI (stop → send button and
+  ///     classify bar cancel pill) reacts immediately.
+  bool cancel() {
     if (_usesTaskShell) {
-      if (_pendingShellInput != null || _controlTurnId == null) {
-        _emit('error', '任务投递或回合尚未确认，请重连后重试。');
-        return;
+      if (_pendingCancelMessage != null) return false;
+      final turnId = _activeTurnId;
+      if (!isStreaming || turnId == null || turnId.isEmpty) {
+        isStreaming = false;
+        return false;
       }
-      final message = _cancelMessage();
-      _setPendingShellInput(message);
+      final message = _cancelMessage(turnId);
+      _pendingCancelMessage = message;
       if (_channel != null && _state == ChatConnectionState.connected) {
         _channel!.sink.add(jsonEncode(message));
       }
       _cancelRequested = true;
+      _cancelledTurnId = turnId;
       isStreaming = false;
-      return;
+      return true;
     }
+    final wasStreaming = isStreaming;
     if (_channel != null && _state == ChatConnectionState.connected) {
       try {
         _channel!.sink.add(jsonEncode({'type': 'cancel'}));
       } catch (_) {}
       _pendingCancel = false;
-      _cancelRequested = true; // Guard against late events from the dying CLI
-    } else {
+      if (wasStreaming) _cancelRequested = true; // Guard against late events from the dying CLI
+    } else if (wasStreaming) {
       _pendingCancel = true;
     }
     isStreaming = false;
+    return wasStreaming;
   }
 
-  Map<String, dynamic> _cancelMessage() => {
+  Map<String, dynamic> _cancelMessage(String turnId) => {
     'type': 'cancel',
     'taskShell': true,
-    'turnId': _controlTurnId,
+    'turnId': turnId,
     'clientMsgId':
         'app-cancel-${DateTime.now().microsecondsSinceEpoch}-${_messageSequence++}',
   };

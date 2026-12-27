@@ -2736,12 +2736,16 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
   }
 
   /// Cancel the in-flight response. Matches the web client's cancelStreaming():
-  /// sends the cancel signal (or queues it for reconnect) AND finalizes the
-  /// streaming bubble locally + shows a "已取消" system message, so the user
-  /// gets instant feedback instead of waiting for a server `result` that may
-  /// never arrive if the socket died mid-stream.
+  /// only sends the cancel signal, finalizes the streaming bubble, and adds a
+  /// "已取消" system message when a live turn is actually running. Clicking
+  /// cancel while idle (or double-tapping an already-cancelling turn) is an
+  /// idempotent no-op instead of spamming stale cancel requests.
   void cancel() {
-    _service.cancel();
+    final cancelled = _service.cancel();
+    if (!cancelled) {
+      notifyListeners();
+      return;
+    }
     _attachKnownUsageToInterruptedTail();
     _finishStreaming();
     _addSystemMsg(t('cancelled'));

@@ -134,19 +134,34 @@ test('a pre-restart server route table keeps the bound full chat page', async ()
   assert.equal(await resolve({ taskId: 'task-one', fetch }), '/chat.html?session=bound');
 });
 
-test('transparent shell transport wraps work, answers and cancel with turn identity', () => {
+test('transparent shell transport wraps work, answers and cancel with active turn identity', () => {
   const sent = [];
   let sequence = 0;
   const adapter = createTransportAdapter({ send: value => (sent.push(value), true), makeClientMsgId: () => `cancel-${++sequence}` });
+  // Idle init with a historical turnId: answers can still reference the turn,
+  // but cancel must refuse when no turn is actively streaming.
   adapter.ingest({ type: 'system', subtype: 'init', is_streaming: false, taskShell: true, turnId: 'turn-1' });
+  assert.equal(adapter.send({ type: 'cancel' }), false);
+  assert.equal(sent.length, 0);
   assert.equal(adapter.send({ type: 'user_message', text: 'work', clientMsgId: 'c1' }), true);
   assert.deepEqual(sent.pop(), { type: 'user_message', text: 'work', clientMsgId: 'c1', taskShell: true });
   adapter.ingest({ type: 'task_shell_routed', clientMsgId: 'c1', receiptId: 'sr_1', sessionId: 'same' });
   assert.equal(adapter.send({ type: 'user_message', text: 'answer', clientMsgId: 'c2', userInputRequestId: 'q1' }), true);
   assert.deepEqual(sent.pop(), { type: 'user_message', text: 'answer', clientMsgId: 'c2', userInputRequestId: 'q1', taskShell: true, turnId: 'turn-1' });
   adapter.ingest({ type: 'task_shell_routed', clientMsgId: 'c2', receiptId: 'sr_2', sessionId: 'same' });
+  // Live turn starts: cancel binds to the active turn and deduplicates double-clicks.
+  adapter.ingest({ type: 'stream_start', turnId: 'turn-2' });
   assert.equal(adapter.send({ type: 'cancel' }), true);
-  assert.deepEqual(sent.pop(), { type: 'cancel', taskShell: true, turnId: 'turn-1', clientMsgId: 'cancel-1' });
+  assert.deepEqual(sent.pop(), { type: 'cancel', taskShell: true, turnId: 'turn-2', clientMsgId: 'cancel-1' });
+  assert.equal(adapter.send({ type: 'cancel' }), true);
+  assert.equal(sent.length, 0, 'duplicate in-flight cancel must not send a second frame');
+  // Raced stale_control for a pending cancel clears awaiting without emitting raw error noise.
+  const raced = adapter.ingest({ type: 'error', code: 'stale_control', error: 'The task has moved to another turn', clientMsgId: 'cancel-1' });
+  assert.deepEqual(raced.events, []);
+  assert.equal(adapter.state().pending, null);
+  // stream_end clears activeTurnId so cancel refuses again until a new turn starts.
+  adapter.ingest({ type: 'stream_end', turnId: 'turn-2' });
+  assert.equal(adapter.send({ type: 'cancel' }), false);
 });
 
 test('shell receipts buffer until acknowledgement, remap client identity and replay idempotently', () => {

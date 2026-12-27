@@ -26,7 +26,23 @@ fn stale_cursor() -> String {
 }
 
 fn check_control(payload: &Value, state: &Value) -> Result<()> {
-    if state.is_null() || state["turnId"] != payload["turnId"] {
+    let intent = text(&payload["intent"]);
+    if state.is_null() {
+        return Err(fail(
+            "stale_control",
+            "The task has moved to another turn",
+            409,
+        ));
+    }
+    let turn_matches = if intent == "cancel" && state["busy"] == Value::Bool(false) {
+        // When no turn is actively running, a cancel targeting the session's
+        // latest ended turn is an idempotent no-op rather than a stale control
+        // for a different turn; only a newer turn constitutes "moved to another turn".
+        !state["latestTurnId"].is_null() && state["latestTurnId"] == payload["turnId"]
+    } else {
+        state["turnId"] == payload["turnId"]
+    };
+    if !turn_matches {
         return Err(fail(
             "stale_control",
             "The task has moved to another turn",
@@ -35,7 +51,7 @@ fn check_control(payload: &Value, state: &Value) -> Result<()> {
     }
     let pending = &state["pending"];
     let unresolved = !pending.is_null() && !js::serde::truthy(&pending["resolved"]);
-    match text(&payload["intent"]) {
+    match intent {
         "answer"
             if !unresolved
                 || pending["requestId"] != payload["requestId"]
@@ -592,7 +608,11 @@ impl TaskStore {
             {
                 return Err(conflict("chat_route_unavailable"));
             }
-            if intent == Intent::Cancel && facts["state"]["taskId"] != id {
+            if intent == Intent::Cancel
+                && facts["state"]["busy"] != Value::Bool(false)
+                && !facts["state"]["taskId"].is_null()
+                && facts["state"]["taskId"] != id
+            {
                 return Err(fail("stale_control", "The task has moved to another turn", 409));
             }
             let indexed = &facts["board"]["tasks"][id];
@@ -733,5 +753,69 @@ impl TaskStore {
             decision,
             input.get("clientMsgId").cloned().unwrap_or(V::Undefined),
         )))
+    }
+}
+
+#[cfg(test)]
+mod cancel_control_tests {
+    use super::*;
+
+    #[test]
+    fn cancel_control_allows_matching_active_and_latest_ended_turns_but_rejects_newer_turns() {
+        let cancel_t1 = json!({"intent": "cancel", "taskId": "tsk_1", "turnId": "turn_1"});
+        assert!(check_control(
+            &cancel_t1,
+            &json!({"busy": true, "turnId": "turn_1", "taskId": "tsk_1", "latestTurnId": "turn_0"})
+        )
+        .is_ok());
+
+        // Different live turn running -> must fence with stale_control.
+        let active_moved = check_control(
+            &cancel_t1,
+            &json!({"busy": true, "turnId": "turn_2", "taskId": "tsk_1", "latestTurnId": "turn_1"}),
+        )
+        .unwrap_err();
+        assert!(active_moved.contains("stale_control"), "{active_moved}");
+
+        // No turn running, requested turn is the latest ended turn -> idempotent OK.
+        assert!(check_control(
+            &cancel_t1,
+            &json!({"busy": false, "turnId": null, "taskId": null, "latestTurnId": "turn_1"})
+        )
+        .is_ok());
+
+        // No turn running, but a newer turn already ran -> stale_control.
+        let ended_moved = check_control(
+            &cancel_t1,
+            &json!({"busy": false, "turnId": null, "taskId": null, "latestTurnId": "turn_2"}),
+        )
+        .unwrap_err();
+        assert!(ended_moved.contains("stale_control"), "{ended_moved}");
+
+        // No turn running and no latestTurnId -> stale_control.
+        let no_turn = check_control(
+            &cancel_t1,
+            &json!({"busy": false, "turnId": null, "taskId": null, "latestTurnId": null}),
+        )
+        .unwrap_err();
+        assert!(no_turn.contains("stale_control"), "{no_turn}");
+
+        // Answer control keeps checking state.turnId + pending question identity.
+        let answer_t1 = json!({
+            "intent": "answer",
+            "taskId": "tsk_1",
+            "turnId": "turn_1",
+            "requestId": "req_1"
+        });
+        assert!(check_control(
+            &answer_t1,
+            &json!({
+                "busy": false,
+                "turnId": "turn_1",
+                "latestTurnId": "turn_1",
+                "pending": {"requestId": "req_1", "taskId": "tsk_1", "resolved": false}
+            })
+        )
+        .is_ok());
     }
 }
