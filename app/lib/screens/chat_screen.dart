@@ -53,6 +53,7 @@ import '../widgets/tour_overlay.dart';
 import '../widgets/unattended_sheet.dart';
 import '../widgets/worktree_status.dart';
 import '../widgets/chat_session_gone_banner.dart';
+import '../widgets/connection_diagnostic_banner.dart';
 import 'chat_width_dialog.dart';
 import 'memo_screen.dart';
 import 'memory_screen.dart';
@@ -942,6 +943,27 @@ class _ChatViewState extends State<ChatView> {
                             if (provider.sessionGone)
                               ChatSessionGoneBanner(
                                 onClose: () => _closeGoneSession(provider),
+                              ),
+                            if (!provider.sessionGone &&
+                                provider.connectionState !=
+                                    ChatConnectionState.connected &&
+                                (provider.diagnosingConnection ||
+                                    provider.connectionDiagnostic != null))
+                              Padding(
+                                padding: const EdgeInsets.fromLTRB(
+                                  12,
+                                  8,
+                                  12,
+                                  4,
+                                ),
+                                child: ConnectionDiagnosticCard(
+                                  compact: true,
+                                  report: provider.connectionDiagnostic,
+                                  running: provider.diagnosingConnection,
+                                  onRetry: provider.reconnect,
+                                  onRerun: () => provider
+                                      .runConnectionDiagnostic(force: true),
+                                ),
                               ),
                             // 回合实时读数（服务端 liveness）：working/stalled
                             // 才有信息量，idle/unknown 是静息态，不占位置。
@@ -2301,6 +2323,9 @@ class _ChatMessageListState extends State<ChatMessageList> {
       return ChatLoadingView(
         onRetry: provider.reconnect,
         status: provider.statusText,
+        diagnosticReport: provider.connectionDiagnostic,
+        diagnosing: provider.diagnosingConnection,
+        onRerunDiagnostic: () => provider.runConnectionDiagnostic(force: true),
       );
     }
     final admissionProgress = provider.admissionProgressText;

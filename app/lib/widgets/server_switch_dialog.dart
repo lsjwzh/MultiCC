@@ -1,16 +1,26 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../i18n.dart';
+import '../services/connection_diagnostic_service.dart';
 import '../services/connection_probe_service.dart';
 import '../services/settings_service.dart';
+import 'connection_diagnostic_banner.dart';
 
 /// Only returns a verified connection. Cancelling or a failed probe never
 /// changes the current server; the shell owns saving and reconnecting.
 class ServerSwitchDialog extends StatefulWidget {
-  const ServerSwitchDialog({super.key, required this.settings, this.probe});
+  const ServerSwitchDialog({
+    super.key,
+    required this.settings,
+    this.probe,
+    this.diagnosticService,
+  });
 
   final SettingsService settings;
   final ConnectionProbeService? probe;
+  final ConnectionDiagnosticService? diagnosticService;
 
   @override
   State<ServerSwitchDialog> createState() => _ServerSwitchDialogState();
@@ -20,24 +30,62 @@ class _ServerSwitchDialogState extends State<ServerSwitchDialog> {
   late final _host = TextEditingController(text: widget.settings.host);
   late final _token = TextEditingController(text: widget.settings.token);
   late final _probe = widget.probe ?? ConnectionProbeService();
+  late final ConnectionDiagnosticService? _diagnostic =
+      widget.diagnosticService ??
+      (widget.probe == null ? ConnectionDiagnosticService() : null);
   bool _busy = false;
+  bool _diagnosing = false;
+  int _diagGen = 0;
   String? _error;
+  ConnectionDiagnosticReport? _diagnosticReport;
 
   @override
   void dispose() {
+    _diagGen++;
     _host.dispose();
     _token.dispose();
     if (widget.probe == null) _probe.close();
+    if (widget.diagnosticService == null) _diagnostic?.close();
     super.dispose();
+  }
+
+  static bool _shouldAutoDiagnose(ConnectionProbeFailure failure) =>
+      failure == ConnectionProbeFailure.unreachable ||
+      failure == ConnectionProbeFailure.notMulticc ||
+      failure == ConnectionProbeFailure.notReady;
+
+  Future<ConnectionDiagnosticReport?> _runDiagnostics(
+    String host,
+    String token,
+  ) async {
+    final svc = _diagnostic;
+    if (svc == null || host.trim().isEmpty) return null;
+    final gen = ++_diagGen;
+    if (mounted) setState(() => _diagnosing = true);
+    try {
+      final report = await svc.diagnose(host: host, token: token);
+      if (!mounted || gen != _diagGen) return null;
+      setState(() {
+        _diagnosing = false;
+        _diagnosticReport = report;
+      });
+      return report;
+    } catch (_) {
+      if (mounted && gen == _diagGen) setState(() => _diagnosing = false);
+      return null;
+    }
   }
 
   Future<void> _connect() async {
     if (_busy) return;
     final host = _host.text.trim();
     final token = _token.text.trim();
+    _diagGen++;
     setState(() {
       _busy = true;
+      _diagnosing = false;
       _error = null;
+      _diagnosticReport = null;
     });
     ConnectionProbeResult result;
     try {
@@ -55,9 +103,10 @@ class _ServerSwitchDialogState extends State<ServerSwitchDialog> {
       );
       return;
     }
+    final failure = result.failure!;
     setState(() {
       _busy = false;
-      _error = t(switch (result.failure!) {
+      _error = t(switch (failure) {
         ConnectionProbeFailure.invalidAddress => 'connectErrorInvalidAddress',
         ConnectionProbeFailure.insecureAddress => 'connectErrorInsecureAddress',
         ConnectionProbeFailure.unreachable => 'connectErrorUnreachable',
@@ -67,6 +116,9 @@ class _ServerSwitchDialogState extends State<ServerSwitchDialog> {
         ConnectionProbeFailure.incompatible => 'connectErrorIncompatible',
       });
     });
+    if (_shouldAutoDiagnose(failure)) {
+      unawaited(_runDiagnostics(host, token));
+    }
   }
 
   @override
@@ -101,10 +153,13 @@ class _ServerSwitchDialogState extends State<ServerSwitchDialog> {
                     ? null
                     : (index) {
                         if (index == null) return;
+                        _diagGen++;
                         setState(() {
                           _host.text = history[index].host;
                           _token.text = history[index].token;
                           _error = null;
+                          _diagnosing = false;
+                          _diagnosticReport = null;
                         });
                       },
               ),
@@ -118,10 +173,15 @@ class _ServerSwitchDialogState extends State<ServerSwitchDialog> {
               autocorrect: false,
               decoration: InputDecoration(labelText: t('serverAddress')),
               // A manually entered host must not receive the old host's token.
-              onChanged: (_) => setState(() {
-                _token.clear();
-                _error = null;
-              }),
+              onChanged: (_) {
+                _diagGen++;
+                setState(() {
+                  _token.clear();
+                  _error = null;
+                  _diagnosing = false;
+                  _diagnosticReport = null;
+                });
+              },
             ),
             const SizedBox(height: 16),
             TextField(
@@ -143,6 +203,17 @@ class _ServerSwitchDialogState extends State<ServerSwitchDialog> {
                 child: Text(
                   _error!,
                   style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ),
+            if (_diagnosing || _diagnosticReport != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 10),
+                child: ConnectionDiagnosticCard(
+                  compact: true,
+                  report: _diagnosticReport,
+                  running: _diagnosing,
+                  onRerun: () =>
+                      _runDiagnostics(_host.text.trim(), _token.text.trim()),
                 ),
               ),
           ],

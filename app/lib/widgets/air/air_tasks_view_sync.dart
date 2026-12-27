@@ -1,12 +1,71 @@
 part of '../air_tasks_view.dart';
 
 extension _AirTasksViewSync on _AirTasksViewState {
+  void _clearConnectionDiagnostic() {
+    _diagGen++;
+    _diagnosingConnection = false;
+    _connectionDiagnostic = null;
+  }
+
+  Future<ConnectionDiagnosticReport?> _runConnectionDiagnostic({
+    bool force = false,
+  }) async {
+    if (!mounted) return null;
+    final host = widget.settings.host.trim();
+    if (host.isEmpty || widget.settings.isDemo) return null;
+    // Skip real network probes inside mock-client tests unless explicitly wired.
+    if (!force &&
+        widget.diagnosticService == null &&
+        widget.httpClient != null) {
+      return null;
+    }
+    if (_diagnosingConnection && !force) return _connectionDiagnostic;
+    if (!force &&
+        _lastDiagAt != null &&
+        DateTime.now().difference(_lastDiagAt!) <
+            _AirTasksViewState._autoDiagCooldown) {
+      return _connectionDiagnostic;
+    }
+    final gen = ++_diagGen;
+    _updateMobile(() => _diagnosingConnection = true);
+    final svc =
+        widget.diagnosticService ??
+        (_ownedDiagnosticService ??= ConnectionDiagnosticService());
+    try {
+      final report = await svc.diagnose(
+        host: host,
+        token: widget.settings.token,
+      );
+      if (!mounted || gen != _diagGen) return null;
+      _lastDiagAt = DateTime.now();
+      _updateMobile(() {
+        _diagnosingConnection = false;
+        _connectionDiagnostic = _sync.status == 'live' && _error.isEmpty
+            ? null
+            : report;
+      });
+      return _connectionDiagnostic;
+    } catch (_) {
+      if (mounted && gen == _diagGen) {
+        _updateMobile(() => _diagnosingConnection = false);
+      }
+      return null;
+    }
+  }
+
   void _syncChanged() {
+    if (!mounted) return;
+    if (_sync.status == 'offline') {
+      unawaited(_runConnectionDiagnostic());
+    }
     final result = _sync.snapshot;
-    if (!mounted || result == null) return;
+    if (result == null) return;
     _updateMobile(() {
       _data = result;
-      if (!_capacityError && _sync.status != 'offline') _error = '';
+      if (!_capacityError && _sync.status != 'offline') {
+        _error = '';
+        _clearConnectionDiagnostic();
+      }
       if (result.directoryOf(_directoryId) == null) {
         _directoryId = result.directories.firstOrNull?.id;
       }
@@ -121,6 +180,7 @@ extension _AirTasksViewSync on _AirTasksViewState {
       _updateMobile(() {
         _data = result;
         if (!_capacityError) _error = '';
+        _clearConnectionDiagnostic();
         if (result.directoryOf(_directoryId) == null) {
           _directoryId = result.directories.isEmpty
               ? null
@@ -146,7 +206,12 @@ extension _AirTasksViewSync on _AirTasksViewState {
       // 引导等数据到位再开始：早一步锚点还不存在，会走成「找不到目标就往下跳」。
       _maybeStartTour();
     } catch (error) {
-      if (mounted) _updateMobile(() => _error = error.toString());
+      if (mounted) {
+        _updateMobile(() => _error = error.toString());
+        if (!_capacityError) {
+          unawaited(_runConnectionDiagnostic());
+        }
+      }
     } finally {
       _loading = false;
     }

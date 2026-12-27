@@ -13,6 +13,7 @@ import '../models/vendor_quota.dart';
 import '../services/chat_debug_log.dart';
 import '../services/chat_service.dart';
 import '../services/chat_shell_view.dart';
+import '../services/connection_diagnostic_service.dart';
 import '../services/shell_history_merge.dart';
 import '../services/notification_service.dart';
 import '../services/quota_service.dart';
@@ -75,6 +76,60 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
   // 源会话已被删除（任务从任务板删掉）：不再重连，聊天页改为提示并给出关闭入口。
   bool _sessionGone = false;
   bool get sessionGone => _sessionGone;
+
+  ConnectionDiagnosticService? _diagnosticService;
+  ConnectionDiagnosticService? _ownedDiagnosticService;
+  ConnectionDiagnosticReport? _connectionDiagnostic;
+  ConnectionDiagnosticReport? get connectionDiagnostic => _connectionDiagnostic;
+  bool _diagnosingConnection = false;
+  bool get diagnosingConnection => _diagnosingConnection;
+  int _diagGen = 0;
+  DateTime? _lastDiagAt;
+  static const Duration _autoDiagCooldown = Duration(seconds: 25);
+
+  /// Runs a layered network diagnostic against the current MultiCC host.
+  /// Automatically triggered after repeated reconnect failures, or manually
+  /// from the diagnostic banner/sheet.
+  Future<ConnectionDiagnosticReport?> runConnectionDiagnostic({
+    bool force = false,
+  }) async {
+    if (_disposed || _sessionGone) return null;
+    final host = settings.host.trim();
+    if (host.isEmpty || settings.isDemo) return null;
+    if (_diagnosingConnection && !force) return _connectionDiagnostic;
+    if (!force &&
+        _lastDiagAt != null &&
+        DateTime.now().difference(_lastDiagAt!) < _autoDiagCooldown) {
+      return _connectionDiagnostic;
+    }
+
+    final gen = ++_diagGen;
+    _diagnosingConnection = true;
+    notifyListeners();
+
+    final svc =
+        _diagnosticService ??
+        (_ownedDiagnosticService ??= ConnectionDiagnosticService());
+    try {
+      final report = await svc.diagnose(host: host, token: settings.token);
+      if (_disposed || gen != _diagGen) return null;
+      _diagnosingConnection = false;
+      _lastDiagAt = DateTime.now();
+      if (_connectionState == ChatConnectionState.connected) {
+        _connectionDiagnostic = null;
+      } else {
+        _connectionDiagnostic = report;
+      }
+      notifyListeners();
+      return _connectionDiagnostic;
+    } catch (_) {
+      if (!_disposed && gen == _diagGen) {
+        _diagnosingConnection = false;
+        notifyListeners();
+      }
+      return null;
+    }
+  }
 
   bool get isStreaming => _service.isStreaming;
 
@@ -619,6 +674,7 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
     String? initialUserText,
     String? initialUserClientMsgId,
     QuotaService? quotaService,
+    ConnectionDiagnosticService? diagnosticService,
   }) : displayName = displayName ?? sessionName,
        dirName = dirName ?? '' {
     _cwd = sessionCwd;
@@ -633,6 +689,7 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
     // host. A test can inject a stub here so those fetches complete without
     // the network; null keeps the lazy on-first-use construction.
     _quotaService = quotaService;
+    _diagnosticService = diagnosticService;
     _restoreRuntimeCache();
     _initService();
   }
@@ -819,12 +876,18 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
         if (_connectionState == ChatConnectionState.connected) {
           _reconnectAttempt = 0;
           _statusText = 'Connected';
+          _diagGen++;
+          _diagnosingConnection = false;
+          _connectionDiagnostic = null;
         }
         notifyListeners();
         break;
 
       case 'session_gone':
         _sessionGone = true;
+        _diagGen++;
+        _diagnosingConnection = false;
+        _connectionDiagnostic = null;
         notifyListeners();
         break;
 
@@ -844,6 +907,13 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
         final delay = (1 << (_reconnectAttempt - 1)).clamp(1, 15);
         _statusText = 'Reconnecting in ${delay}s…';
         notifyListeners();
+        // Auto-diagnose after the first retry also fails, so transient
+        // wake-from-background blips don't flash a banner.
+        if (_reconnectAttempt >= 2 &&
+            !_diagnosingConnection &&
+            _connectionDiagnostic == null) {
+          unawaited(runConnectionDiagnostic());
+        }
         break;
 
       case 'system_init':
@@ -2982,6 +3052,8 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
   @override
   void dispose() {
     _disposed = true;
+    _diagGen++;
+    _ownedDiagnosticService?.close();
     _usageExpiryTimer?.cancel();
     _bgSweepTimer?.cancel();
     _dispatchQueueTimer?.cancel();

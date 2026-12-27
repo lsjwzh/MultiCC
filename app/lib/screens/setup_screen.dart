@@ -1,16 +1,26 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../i18n.dart';
+import '../services/connection_diagnostic_service.dart';
 import '../services/connection_probe_service.dart';
 import '../services/demo/demo_mode.dart';
 import '../services/settings_service.dart';
+import '../widgets/connection_diagnostic_banner.dart';
 import '../widgets/lan_discovery_picker.dart';
 import '../widgets/computer_spaces_shell.dart';
 
 class SetupScreen extends StatefulWidget {
   final SettingsService settings;
   final ConnectionProbeService? probeService;
-  const SetupScreen({super.key, required this.settings, this.probeService});
+  final ConnectionDiagnosticService? diagnosticService;
+  const SetupScreen({
+    super.key,
+    required this.settings,
+    this.probeService,
+    this.diagnosticService,
+  });
 
   @override
   State<SetupScreen> createState() => _SetupScreenState();
@@ -22,8 +32,12 @@ class _SetupScreenState extends State<SetupScreen> {
   late List<ServerHistoryEntry> _history;
   late final bool _isFirstConnection;
   late final ConnectionProbeService _probe;
+  late final ConnectionDiagnosticService? _diagnostic;
   bool _saving = false;
+  bool _diagnosing = false;
+  int _diagGen = 0;
   String? _error;
+  ConnectionDiagnosticReport? _diagnosticReport;
 
   @override
   void initState() {
@@ -33,14 +47,52 @@ class _SetupScreenState extends State<SetupScreen> {
     _history = widget.settings.serverHistory;
     _isFirstConnection = !widget.settings.isConfigured;
     _probe = widget.probeService ?? ConnectionProbeService();
+    _diagnostic =
+        widget.diagnosticService ??
+        (widget.probeService == null ? ConnectionDiagnosticService() : null);
   }
 
   @override
   void dispose() {
+    _diagGen++;
     if (widget.probeService == null) _probe.close();
+    if (widget.diagnosticService == null) _diagnostic?.close();
     _hostCtrl.dispose();
     _tokenCtrl.dispose();
     super.dispose();
+  }
+
+  static bool _shouldAutoDiagnose(ConnectionProbeFailure failure) =>
+      failure == ConnectionProbeFailure.unreachable ||
+      failure == ConnectionProbeFailure.notMulticc ||
+      failure == ConnectionProbeFailure.notReady;
+
+  Future<ConnectionDiagnosticReport?> _runDiagnostics(
+    String host,
+    String token,
+  ) async {
+    final svc = _diagnostic;
+    if (svc == null || host.trim().isEmpty) return null;
+    final gen = ++_diagGen;
+    if (mounted) setState(() => _diagnosing = true);
+    try {
+      final report = await svc.diagnose(host: host, token: token);
+      if (!mounted || gen != _diagGen) return null;
+      setState(() {
+        _diagnosing = false;
+        _diagnosticReport = report;
+      });
+      return report;
+    } catch (_) {
+      if (mounted && gen == _diagGen) setState(() => _diagnosing = false);
+      return null;
+    }
+  }
+
+  void _clearDiagnostic() {
+    _diagGen++;
+    _diagnosing = false;
+    _diagnosticReport = null;
   }
 
   String _norm(String v) =>
@@ -55,22 +107,30 @@ class _SetupScreenState extends State<SetupScreen> {
   Future<void> _save() async {
     final host = _hostCtrl.text.trim();
     if (host.isEmpty) {
-      setState(() => _error = t('serverAddressRequired'));
+      setState(() {
+        _error = t('serverAddressRequired');
+        _clearDiagnostic();
+      });
       return;
     }
     setState(() {
       _saving = true;
       _error = null;
+      _clearDiagnostic();
     });
     final token = _tokenCtrl.text.trim();
     FocusManager.instance.primaryFocus?.unfocus();
     final result = await _probe.probe(host: host, token: token);
     if (!mounted) return;
     if (!result.ok) {
+      final failure = result.failure!;
       setState(() {
         _saving = false;
-        _error = _messageFor(result.failure!);
+        _error = _messageFor(failure);
       });
+      if (_shouldAutoDiagnose(failure)) {
+        unawaited(_runDiagnostics(host, token));
+      }
       return;
     }
     await widget.settings.save(host: result.normalizedHost, token: token);
@@ -273,6 +333,7 @@ class _SetupScreenState extends State<SetupScreen> {
                             _hostCtrl.text = e.host;
                             _tokenCtrl.text = e.token;
                             _error = null;
+                            _clearDiagnostic();
                           }),
                         ),
                         const SizedBox(height: 16),
@@ -284,7 +345,10 @@ class _SetupScreenState extends State<SetupScreen> {
                         controller: _hostCtrl,
                         hint: 'http://192.168.1.100:3456',
                         keyboardType: TextInputType.url,
-                        onChanged: (_) => setState(() => _error = null),
+                        onChanged: (_) => setState(() {
+                          _error = null;
+                          _clearDiagnostic();
+                        }),
                       ),
                       const SizedBox(height: 8),
                       LanDiscoveryPicker(
@@ -294,6 +358,7 @@ class _SetupScreenState extends State<SetupScreen> {
                           // untouched.
                           _hostCtrl.text = server.httpUrl;
                           _error = null;
+                          _clearDiagnostic();
                         }),
                       ),
                       const SizedBox(height: 16),
@@ -304,7 +369,10 @@ class _SetupScreenState extends State<SetupScreen> {
                         controller: _tokenCtrl,
                         hint: t('optionalIfUnset'),
                         obscure: true,
-                        onChanged: (_) => setState(() => _error = null),
+                        onChanged: (_) => setState(() {
+                          _error = null;
+                          _clearDiagnostic();
+                        }),
                       ),
 
                       if (_error != null) ...[
@@ -342,6 +410,18 @@ class _SetupScreenState extends State<SetupScreen> {
                                 ),
                               ],
                             ),
+                          ),
+                        ),
+                      ],
+
+                      if (_diagnosing || _diagnosticReport != null) ...[
+                        const SizedBox(height: 10),
+                        ConnectionDiagnosticCard(
+                          report: _diagnosticReport,
+                          running: _diagnosing,
+                          onRerun: () => _runDiagnostics(
+                            _hostCtrl.text.trim(),
+                            _tokenCtrl.text.trim(),
                           ),
                         ),
                       ],

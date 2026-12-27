@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 
 import '../i18n.dart';
 import '../models/message.dart';
+import '../services/connection_diagnostic_service.dart';
 import '../theme.dart';
+import 'connection_diagnostic_banner.dart';
 import 'message_bubble.dart';
 import 'thinking_indicator.dart';
 
@@ -26,6 +28,9 @@ class ChatLoadingView extends StatelessWidget {
     this.onClose,
     this.onOpenCapacityCleanup,
     this.onEditDraft,
+    this.diagnosticReport,
+    this.diagnosing = false,
+    this.onRerunDiagnostic,
   });
 
   final String? title;
@@ -38,6 +43,9 @@ class ChatLoadingView extends StatelessWidget {
   final VoidCallback? onClose;
   final VoidCallback? onOpenCapacityCleanup;
   final VoidCallback? onEditDraft;
+  final ConnectionDiagnosticReport? diagnosticReport;
+  final bool diagnosing;
+  final Future<ConnectionDiagnosticReport?> Function()? onRerunDiagnostic;
 
   String get _headerLabel {
     final tTitle = title ?? '';
@@ -85,6 +93,18 @@ class ChatLoadingView extends StatelessWidget {
                 error!,
                 textAlign: TextAlign.center,
                 style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ],
+            if (diagnosing || diagnosticReport != null) ...[
+              const SizedBox(height: 14),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 420),
+                child: ConnectionDiagnosticCard(
+                  compact: true,
+                  report: diagnosticReport,
+                  running: diagnosing,
+                  onRerun: onRerunDiagnostic,
+                ),
               ),
             ],
             const SizedBox(height: 16),

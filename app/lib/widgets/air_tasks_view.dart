@@ -23,6 +23,7 @@ import '../screens/task_graph_screen.dart';
 import '../screens/terminal_screen.dart';
 import '../services/air_service.dart';
 import '../services/air_sync_service.dart';
+import '../services/connection_diagnostic_service.dart';
 import '../services/session_service.dart';
 import '../services/settings_service.dart';
 import '../services/update_service.dart';
@@ -55,6 +56,7 @@ import 'air/air_mobile_setup.dart';
 import '../screens/air_settings_screen.dart';
 import '../screens/machine_settings_screen.dart';
 import 'create_session_dialog.dart';
+import 'connection_diagnostic_banner.dart';
 import 'computer_spaces_shell.dart';
 
 import 'tour_overlay.dart';
@@ -90,11 +92,13 @@ class AirTasksView extends StatefulWidget {
   /// 知道当前开着的是哪一层、也知道它什么时候滑完，所以这件事交给宿主；这里只负责
   /// 等它回来再开抽屉。不提供 = 直接开。
   final Future<void> Function()? beforeOpenNavigation;
+  final ConnectionDiagnosticService? diagnosticService;
 
   const AirTasksView({
     super.key,
     required this.settings,
     this.httpClient,
+    this.diagnosticService,
     this.onSwitchServer,
     this.onOpenDestination,
     this.onOpenVoiceCall,
@@ -159,6 +163,12 @@ class _AirTasksViewState extends State<AirTasksView>
   String _error = '';
   String _lastCreateError = '';
   bool _capacityError = false;
+  ConnectionDiagnosticService? _ownedDiagnosticService;
+  ConnectionDiagnosticReport? _connectionDiagnostic;
+  bool _diagnosingConnection = false;
+  int _diagGen = 0;
+  DateTime? _lastDiagAt;
+  static const Duration _autoDiagCooldown = Duration(seconds: 30);
   bool _loading = false, _submitting = false, _foreground = true;
   bool _openingTerminal = false;
   bool _reclaiming = false;
@@ -269,6 +279,8 @@ class _AirTasksViewState extends State<AirTasksView>
 
   @override
   void dispose() {
+    _diagGen++;
+    _ownedDiagnosticService?.close();
     _taskPageScroll.dispose();
     _directorySearch.dispose();
     _sync.dispose();
@@ -2053,7 +2065,18 @@ class _AirTasksViewState extends State<AirTasksView>
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (_error.isNotEmpty)
+          if (_diagnosingConnection || _connectionDiagnostic != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+              child: ConnectionDiagnosticCard(
+                compact: true,
+                report: _connectionDiagnostic,
+                running: _diagnosingConnection,
+                onRetry: () => unawaited(_refresh()),
+                onRerun: () => _runConnectionDiagnostic(force: true),
+              ),
+            )
+          else if (_error.isNotEmpty)
             Container(
               width: double.infinity,
               color: AppColors.dangerSoft,

@@ -340,7 +340,18 @@ extension _AirMobileShell on _AirTasksViewState {
       ),
       body: Column(
         children: [
-          if (_error.isNotEmpty)
+          if (_diagnosingConnection || _connectionDiagnostic != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
+              child: ConnectionDiagnosticCard(
+                compact: true,
+                report: _connectionDiagnostic,
+                running: _diagnosingConnection,
+                onRetry: () => unawaited(_refresh()),
+                onRerun: () => _runConnectionDiagnostic(force: true),
+              ),
+            )
+          else if (_error.isNotEmpty)
             Padding(
               padding: const EdgeInsets.all(12),
               child: Text(
