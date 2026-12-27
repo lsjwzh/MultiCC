@@ -82,11 +82,15 @@ class SessionService {
   // ── Sessions ──────────────────────────────────────────────────────────────
 
   Future<List<Session>> fetchSessions() async {
-    final res = await http
-        .get(Uri.parse(_url('/api/sessions')), headers: _headers)
-        .timeout(const Duration(seconds: 10));
+    final uri = Uri.parse(_url('/api/sessions'));
+    final client = httpClient;
+    final res =
+        await (client != null
+                ? client.get(uri, headers: _headers)
+                : http.get(uri, headers: _headers))
+            .timeout(const Duration(seconds: 10));
     if (res.statusCode != 200) throw Exception('${res.statusCode}');
-    final list = jsonDecode(res.body) as List;
+    final list = jsonDecode(utf8.decode(res.bodyBytes)) as List;
     return list
         .map((j) => Session.fromJson(j as Map<String, dynamic>))
         .toList();
@@ -124,10 +128,28 @@ class SessionService {
             DateTime.tryParse(j['createdAt']?.toString() ?? '') ??
             DateTime.now(),
         taskBoundTaskId: marker,
+        autoCommit: j['autoCommit'] != false,
       );
     } catch (_) {
       return null;
     }
+  }
+
+  /// Best-effort visit/seen signal when jumping straight into a task-bound
+  /// session (e.g. from an OS notification tap) so the server clears
+  /// `task.attention` just like opening the task from the Air list.
+  Future<void> markTaskVisited(String taskId) async {
+    if (taskId.isEmpty) return;
+    final uri = Uri.parse(
+      _url('/api/air/tasks/${Uri.encodeComponent(taskId)}/open'),
+    );
+    try {
+      final client = httpClient;
+      await (client != null
+              ? client.get(uri, headers: _headers)
+              : http.get(uri, headers: _headers))
+          .timeout(const Duration(seconds: 10));
+    } catch (_) {}
   }
 
   Future<SessionCliConfig> fetchSessionCliConfig(String id) async {
@@ -1143,11 +1165,15 @@ class SessionService {
   // ── Directories ──────────────────────────────────────────────────────────
 
   Future<List<Directory>> fetchDirectories() async {
-    final res = await http
-        .get(Uri.parse(_url('/api/directories')), headers: _headers)
-        .timeout(const Duration(seconds: 10));
+    final uri = Uri.parse(_url('/api/directories'));
+    final client = httpClient;
+    final res =
+        await (client != null
+                ? client.get(uri, headers: _headers)
+                : http.get(uri, headers: _headers))
+            .timeout(const Duration(seconds: 10));
     if (res.statusCode != 200) throw Exception('${res.statusCode}');
-    final list = jsonDecode(res.body) as List;
+    final list = jsonDecode(utf8.decode(res.bodyBytes)) as List;
     return list
         .map((j) => Directory.fromJson(j as Map<String, dynamic>))
         .toList();

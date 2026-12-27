@@ -43,8 +43,14 @@ class FcmBridge(private val context: Context, messenger: BinaryMessenger) {
                         }
                         TaskNotifications.activeSession = call.argument<String>("activeSession") ?: ""
                         ready = true
-                        pendingTap?.let { channel.invokeMethod("tap", it) }; pendingTap = null
+                        val tap = pendingTap
+                        pendingTap = null
                         result.success(true)
+                        if (tap != null) {
+                            Handler(Looper.getMainLooper()).post {
+                                channel.invokeMethod("tap", tap)
+                            }
+                        }
                     }
                     "token" -> {
                         val state = initialize(context)
@@ -89,8 +95,11 @@ class FcmBridge(private val context: Context, messenger: BinaryMessenger) {
 
     fun tap(intent: Intent?) {
         val session = intent?.getStringExtra("multicc_session") ?: return
-        val data = mapOf("sessionId" to session, "binding" to (intent.getStringExtra("multicc_binding") ?: ""))
         intent.removeExtra("multicc_session")
+        val binding = intent.getStringExtra("multicc_binding") ?: ""
+        intent.removeExtra("multicc_binding")
+        if (session.isEmpty()) return
+        val data = mapOf("sessionId" to session, "binding" to binding)
         if (ready) channel.invokeMethod("tap", data) else pendingTap = data
     }
 

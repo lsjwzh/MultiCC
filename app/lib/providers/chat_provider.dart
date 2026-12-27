@@ -2460,11 +2460,15 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
       isInBackground: isInBackground,
     )) {
       final who = titleLabel;
+      final payload = NotificationService.encodePayload(
+        sessionName,
+        machineId: settings.machineId,
+      );
       NotificationService.show(
         title: 'MultiCC · $who: $title',
         body: detail.isNotEmpty ? detail : who,
-        id: sessionName.hashCode,
-        payload: sessionName,
+        id: payload.hashCode,
+        payload: payload,
       );
     }
   }
