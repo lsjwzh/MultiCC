@@ -9,6 +9,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -306,7 +307,12 @@ pub fn save_config(state_dir: &Path, cfg: &SshTunnelConfig) -> io::Result<()> {
 }
 
 pub fn current_username() -> String {
-    for key in ["USER", "LOGNAME"] {
+    let keys: &[&str] = if cfg!(windows) {
+        &["USERNAME", "USER", "LOGNAME"]
+    } else {
+        &["USER", "LOGNAME", "USERNAME"]
+    };
+    for key in keys {
         if let Ok(val) = std::env::var(key) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
@@ -314,6 +320,7 @@ pub fn current_username() -> String {
             }
         }
     }
+    #[cfg(unix)]
     if let Ok(output) = Command::new("id").arg("-un").output() {
         if output.status.success() {
             let text = String::from_utf8_lossy(&output.stdout).trim().to_string();

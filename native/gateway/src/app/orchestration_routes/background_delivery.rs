@@ -741,10 +741,23 @@ async fn probe(
             }
             return Some(String::from_utf8_lossy(&bytes).into_owned());
         }
-        let mut process = Command::new("/bin/sh");
+        let poll_cmd = meta["pollCmd"].as_str()?;
+        #[cfg(windows)]
+        let mut process = {
+            use std::os::windows::process::CommandExt;
+            let mut c = Command::new("cmd.exe");
+            c.args(["/D", "/S", "/C"]);
+            c.as_std_mut().raw_arg(format!("\"{poll_cmd}\""));
+            c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            c
+        };
+        #[cfg(not(windows))]
+        let mut process = {
+            let mut c = Command::new("/bin/sh");
+            c.arg("-c").arg(poll_cmd);
+            c
+        };
         process
-            .arg("-c")
-            .arg(meta["pollCmd"].as_str()?)
             .current_dir(
                 meta["cwd"]
                     .as_str()

@@ -970,8 +970,12 @@ fn spawn_system_browser(url: &str) -> Result<Option<u32>, std::io::Error> {
         c.arg(url);
         c
     } else if cfg!(windows) {
-        let mut c = tokio::process::Command::new("cmd");
-        c.args(["/C", "start", "", url]);
+        // Avoid `cmd /C start` because `&` in OAuth query strings is interpreted
+        // as a command separator by cmd.exe and flashes a console window.
+        let mut c = tokio::process::Command::new("rundll32.exe");
+        c.args(["url.dll,FileProtocolHandler", url]);
+        #[cfg(windows)]
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         c
     } else {
         let mut c = tokio::process::Command::new("xdg-open");

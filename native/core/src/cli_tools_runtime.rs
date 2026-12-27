@@ -102,6 +102,9 @@ fn cmd_env(cli: &str) -> Option<&'static str> {
 pub fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
+fn cmd_quote(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
 fn is_claude_sdk_binary(cmd: &str, real: &str) -> bool {
     sdk_packages(OS, ARCH).any(|package| {
         let suffix = Path::new(&package).join(sdk_executable(OS));
@@ -136,20 +139,17 @@ fn native_upgrade(
         let marker = v.replace('/', sep);
         real.contains(&marker) || cmd.contains(&marker)
     });
+    let quote = if sep == "\\" { cmd_quote } else { shell_quote };
     // The SDK binary can bootstrap a versioned user install without npm. It
     // stays in the package, so an explicit pin to it must still be reported.
     if target == "claude" {
         if let Some(ver) = version {
             if native || (sep == "/" && is_claude_sdk_binary(cmd, real)) {
-                return Some(format!(
-                    "{} install --force {}",
-                    shell_quote(cmd),
-                    shell_quote(ver)
-                ));
+                return Some(format!("{} install --force {}", quote(cmd), quote(ver)));
             }
         }
     }
-    native.then(|| format!("{} {}", shell_quote(cmd), sub))
+    native.then(|| format!("{} {}", quote(cmd), sub))
 }
 fn hint(log: &str) -> Value {
     let value = if TLS.is_match(log) {
@@ -584,14 +584,23 @@ impl Runtime {
                     .as_ref()
                     .map(|v| present(&v["registry"][&target]))
                     .unwrap_or(Value::Null);
-                let mut paths = vec![
-                    text(input, "path"),
-                    "/opt/homebrew/bin".into(),
-                    "/usr/local/bin".into(),
-                    text(input, "localBin"),
-                ];
+                let windows = input["sep"]
+                    .as_str()
+                    .map(|sep| sep == "\\")
+                    .unwrap_or(cfg!(windows));
+                let mut paths = if windows {
+                    vec![text(input, "path"), text(input, "localBin")]
+                } else {
+                    vec![
+                        text(input, "path"),
+                        "/opt/homebrew/bin".into(),
+                        "/usr/local/bin".into(),
+                        text(input, "localBin"),
+                    ]
+                };
                 paths.retain(|path| !path.is_empty());
-                let mut patch = json!({"PATH": paths.join(":")});
+                let delimiter = if windows { ";" } else { ":" };
+                let mut patch = json!({"PATH": paths.join(delimiter)});
                 if truthy(&registry) {
                     patch["npm_config_registry"] = registry.clone();
                 }
@@ -1371,5 +1380,54 @@ mod tests {
         assert!(s(&hint(log)).contains("Node.js"));
         assert!(s(&hint("npm warn EBADENGINE Unsupported engine")).contains("engines.node"));
         assert_eq!(hint("added 3 packages"), Value::Null);
+    }
+
+    #[test]
+    fn windows_install_environment_and_native_upgrade_use_semicolon_and_double_quotes() {
+        let mut rt = Runtime::new(json!({
+            "supported":["claude","codex"],
+            "specs":{"claude":{"auto":true,"command":"npm i -g @anthropic-ai/claude-code"}},
+            "catalog":[
+                {"id":"claude","canonical":"claude","family":"claude","terminal":true,"bundled":false,"engines":[]},
+                {"id":"codex","canonical":"codex","family":"codex","terminal":true,"bundled":false,"engines":[]}
+            ]
+        }));
+        let win_env = rt.data_request(
+            "installEnvironment",
+            &json!({
+                "cli": "claude",
+                "path": r"C:\Windows\System32;C:\Program Files\nodejs",
+                "localBin": r"C:\Users\pan\.local\bin",
+                "sep": "\\"
+            }),
+        );
+        assert_eq!(
+            win_env["patch"]["PATH"],
+            json!(r"C:\Windows\System32;C:\Program Files\nodejs;C:\Users\pan\.local\bin")
+        );
+        let upgrade = native_upgrade(
+            r"C:\Users\pan\.local\bin\claude.exe",
+            r"C:\Users\pan\.local\bin\claude.exe",
+            "claude",
+            "\\",
+            Some("2.1.358"),
+        )
+        .unwrap();
+        assert_eq!(
+            upgrade,
+            r#""C:\Users\pan\.local\bin\claude.exe" install --force "2.1.358""#
+        );
+        let opencode_upgrade = native_upgrade(
+            r"C:\Users\pan\.opencode\bin\opencode.exe",
+            r"C:\Users\pan\.opencode\bin\opencode.exe",
+            "opencode",
+            "\\",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            opencode_upgrade,
+            r#""C:\Users\pan\.opencode\bin\opencode.exe" upgrade"#
+        );
     }
 }

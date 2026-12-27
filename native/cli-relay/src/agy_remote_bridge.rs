@@ -117,6 +117,7 @@ fn resolve_or_create_machine_id(explicit: Option<&str>) -> String {
     }
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
         .map(PathBuf::from);
     let id_file = home.map(|h| h.join(".multicc").join("remote-machine-id"));
     if let Some(path) = &id_file {

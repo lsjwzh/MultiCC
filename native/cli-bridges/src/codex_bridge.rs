@@ -600,6 +600,8 @@ pub async fn serve(args: &[String]) -> i32 {
     // app-server shares the bridge's group and `-pid` would signal the bridge.
     #[cfg(unix)]
     command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     for config in &options.configs {
         if !config.is_empty() {
             command.args(["-c", config]);

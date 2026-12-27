@@ -269,4 +269,4 @@ fn read_file(path: &Path) -> io::Result<fs::File> {
 }
 
 #[cfg(windows)]
-mod junction;
+pub(crate) mod junction;

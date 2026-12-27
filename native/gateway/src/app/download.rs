@@ -97,10 +97,27 @@ pub fn resolve(cwd: &str, path: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
+/// Strip the RFC 8089 leading slash from Windows drive URIs like `/C:/Users/...`.
+#[cfg(any(windows, test))]
+fn normalize_windows_file_uri_path(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && matches!(bytes[3], b'/' | b'\\')
+    {
+        &path[1..]
+    } else {
+        path
+    }
+}
+
 /// win32 `path.resolve` is approximated by the OS's own absolutization.
 #[cfg(windows)]
 pub fn resolve(cwd: &str, path: &str) -> String {
-    let joined = std::path::Path::new(cwd).join(path);
+    let normalized = normalize_windows_file_uri_path(path);
+    let joined = std::path::Path::new(cwd).join(normalized);
     std::path::absolute(&joined)
         .unwrap_or(joined)
         .to_string_lossy()
@@ -193,24 +210,49 @@ pub async fn download(app: &App, ctx: &RequestCtx) -> Response<Body> {
     express::json(ctx, 404, &json!({ "error": "文件不存在" }), &[])
 }
 
-/// The `code` an fs error carries (`err.code`), and the status send's
-/// `onStatError` gives it.
-pub(super) fn fs_error(error: &std::io::Error) -> (u16, &'static str) {
-    let raw = error.raw_os_error().unwrap_or(0);
-    let name_too_long = if cfg!(target_os = "linux") { 36 } else { 63 };
+#[cfg(any(windows, test))]
+fn windows_fs_error_code(raw: i32, kind: std::io::ErrorKind) -> (u16, &'static str) {
+    // Win32 system error codes (avoid matching Unix errno numbers on Windows).
     match raw {
-        2 => (404, "ENOENT"),
-        20 => (404, "ENOTDIR"),
-        _ if raw == name_too_long && cfg!(unix) => (404, "ENAMETOOLONG"),
-        1 => (500, "EPERM"),
-        13 => (500, "EACCES"),
-        21 => (500, "EISDIR"),
-        24 => (500, "EMFILE"),
-        _ => match error.kind() {
+        2 | 3 => (404, "ENOENT"),     // ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
+        123 => (404, "ENOENT"),       // ERROR_INVALID_NAME
+        206 => (404, "ENAMETOOLONG"), // ERROR_FILENAME_EXCED_RANGE
+        267 => (404, "ENOTDIR"),      // ERROR_DIRECTORY
+        5 => (500, "EACCES"),         // ERROR_ACCESS_DENIED
+        4 => (500, "EMFILE"),         // ERROR_TOO_MANY_OPEN_FILES
+        _ => match kind {
             std::io::ErrorKind::NotFound => (404, "ENOENT"),
             std::io::ErrorKind::PermissionDenied => (500, "EACCES"),
             _ => (500, "EIO"),
         },
+    }
+}
+
+/// The `code` an fs error carries (`err.code`), and the status send's
+/// `onStatError` gives it.
+pub(super) fn fs_error(error: &std::io::Error) -> (u16, &'static str) {
+    let raw = error.raw_os_error().unwrap_or(0);
+    #[cfg(windows)]
+    {
+        windows_fs_error_code(raw, error.kind())
+    }
+    #[cfg(not(windows))]
+    {
+        let name_too_long = if cfg!(target_os = "linux") { 36 } else { 63 };
+        match raw {
+            2 => (404, "ENOENT"),
+            20 => (404, "ENOTDIR"),
+            _ if raw == name_too_long && cfg!(unix) => (404, "ENAMETOOLONG"),
+            1 => (500, "EPERM"),
+            13 => (500, "EACCES"),
+            21 => (500, "EISDIR"),
+            24 => (500, "EMFILE"),
+            _ => match error.kind() {
+                std::io::ErrorKind::NotFound => (404, "ENOENT"),
+                std::io::ErrorKind::PermissionDenied => (500, "EACCES"),
+                _ => (500, "EIO"),
+            },
+        }
     }
 }
 
@@ -470,5 +512,42 @@ mod tests {
         // Bytes that are not UTF-8.
         assert_eq!(decoded_candidate("/h/%E7%A4.png"), None);
         assert_eq!(decoded_candidate("/h/%2B+").as_deref(), Some("/h/++"));
+    }
+
+    #[test]
+    fn windows_file_uri_paths_and_win32_fs_errors_map_cleanly() {
+        assert_eq!(
+            normalize_windows_file_uri_path("/C:/Users/pan/a.png"),
+            "C:/Users/pan/a.png"
+        );
+        assert_eq!(
+            normalize_windows_file_uri_path(r"/d:\work\file.txt"),
+            r"d:\work\file.txt"
+        );
+        assert_eq!(
+            normalize_windows_file_uri_path("/Users/pan/a.png"),
+            "/Users/pan/a.png"
+        );
+        assert_eq!(
+            windows_fs_error_code(206, std::io::ErrorKind::Other),
+            (404, "ENAMETOOLONG")
+        );
+        assert_eq!(
+            windows_fs_error_code(123, std::io::ErrorKind::Other),
+            (404, "ENOENT")
+        );
+        assert_eq!(
+            windows_fs_error_code(267, std::io::ErrorKind::Other),
+            (404, "ENOTDIR")
+        );
+        // Win32 ERROR_BAD_UNIT (20) must not be mistaken for Unix ENOTDIR.
+        assert_eq!(
+            windows_fs_error_code(20, std::io::ErrorKind::Other),
+            (500, "EIO")
+        );
+        assert_eq!(
+            windows_fs_error_code(5, std::io::ErrorKind::PermissionDenied),
+            (500, "EACCES")
+        );
     }
 }

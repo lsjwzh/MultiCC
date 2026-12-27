@@ -419,6 +419,8 @@ async fn probe_local_version(state: &CliToolsState, cmd: String) -> Value {
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
     command.kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
     let raw = match tokio::time::timeout(VERSION_PROBE_TIMEOUT, command.output()).await {
         Ok(Ok(output)) => {
@@ -782,15 +784,29 @@ fn random_job_id() -> String {
     format!("cli-install_{hex}")
 }
 
-async fn build_child_env(app: &App, patch: &Value) -> HashMap<String, String> {
-    let mut env: HashMap<String, String> = std::env::vars().collect();
+fn apply_env_patch(env: &mut HashMap<String, String>, patch: &Value, case_insensitive: bool) {
     if let Some(map) = patch.as_object() {
         for (key, value) in map {
             if let Some(text) = value.as_str() {
+                if case_insensitive {
+                    if let Some(existing_key) = env
+                        .keys()
+                        .find(|existing| existing.eq_ignore_ascii_case(key))
+                        .cloned()
+                    {
+                        env.insert(existing_key, text.to_owned());
+                        continue;
+                    }
+                }
                 env.insert(key.clone(), text.to_owned());
             }
         }
     }
+}
+
+async fn build_child_env(app: &App, patch: &Value) -> HashMap<String, String> {
+    let mut env: HashMap<String, String> = std::env::vars().collect();
+    apply_env_patch(&mut env, patch, cfg!(windows));
     if !outbound_proxy::has_proxy_env(&env) {
         if let Ok(probe_url) = reqwest::Url::parse("https://registry.npmjs.org/") {
             if let Ok(proxy) = app.outbound.proxy_for_url(&probe_url).await {
@@ -866,12 +882,14 @@ async fn handle_install_or_upgrade(
         .join(".local/bin")
         .to_string_lossy()
         .into_owned();
+    let sep = std::path::MAIN_SEPARATOR.to_string();
     let environment = state.request(
         "installEnvironment",
         &json!({
             "cli": cli,
             "path": current_path,
             "localBin": local_bin,
+            "sep": sep,
         }),
     );
     let target = environment["target"].as_str().unwrap_or(&cli).to_owned();
@@ -904,7 +922,6 @@ async fn handle_install_or_upgrade(
         .as_deref()
         .or_else(|| (target == "claude").then_some(claude_lane::SUPPORTED_CLI_VERSION));
 
-    let sep = std::path::MAIN_SEPARATOR.to_string();
     let native = state.request(
         "nativeUpgrade",
         &json!({
@@ -1002,11 +1019,17 @@ fn spawn_install_job(
     timeout_ms: u64,
 ) {
     tokio::spawn(async move {
-        let mut cmd = if cfg!(windows) {
-            let mut c = Command::new("cmd");
-            c.args(["/C", &command_text]);
+        #[cfg(windows)]
+        let mut cmd = {
+            use std::os::windows::process::CommandExt;
+            let mut c = Command::new("cmd.exe");
+            c.args(["/D", "/S", "/C"]);
+            c.as_std_mut().raw_arg(format!("\"{command_text}\""));
+            c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
             c
-        } else {
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
             let mut c = Command::new("bash");
             c.args(["-c", &command_text]);
             c
@@ -1320,5 +1343,24 @@ mod tests {
         assert_eq!(reply["response"]["body"]["ok"], true);
         assert!(reply["response"]["body"]["specs"]["claude"]["auto"] == true);
         assert!(reply["response"]["body"]["specs"]["zcode"]["auto"] == false);
+    }
+
+    #[test]
+    fn apply_env_patch_avoids_duplicate_path_casing_on_windows() {
+        let mut env = HashMap::from([
+            ("Path".to_owned(), r"C:\Windows\System32".to_owned()),
+            ("USERPROFILE".to_owned(), r"C:\Users\pan".to_owned()),
+        ]);
+        apply_env_patch(
+            &mut env,
+            &json!({ "PATH": r"C:\Windows\System32;C:\Users\pan\.local\bin" }),
+            true,
+        );
+        assert_eq!(env.len(), 2);
+        assert!(!env.contains_key("PATH"));
+        assert_eq!(
+            env.get("Path").map(String::as_str),
+            Some(r"C:\Windows\System32;C:\Users\pan\.local\bin")
+        );
     }
 }

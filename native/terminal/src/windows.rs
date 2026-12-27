@@ -25,7 +25,11 @@ pub(super) struct Child {
     job: OwnedHandle,
 }
 
-pub(super) struct Reader(mpsc::Receiver<io::Result<Vec<u8>>>);
+pub(super) struct Reader {
+    rx: mpsc::Receiver<io::Result<Vec<u8>>>,
+    pending: Vec<u8>,
+    offset: usize,
+}
 pub(super) struct Writer {
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     input: Arc<Mutex<Box<dyn Write + Send>>>,
@@ -106,7 +110,11 @@ pub(super) async fn spawn(spec: TerminalSpec) -> io::Result<Process> {
         Ok(Process {
             pid,
             child: Child { inner: child, job },
-            reader: Reader(receiver),
+            reader: Reader {
+                rx: receiver,
+                pending: Vec::new(),
+                offset: 0,
+            },
             writer: Writer {
                 master: Arc::new(Mutex::new(pair.master)),
                 input: Arc::new(Mutex::new(input)),
@@ -138,11 +146,30 @@ fn stream(mut output: Box<dyn Read + Send>, sender: mpsc::Sender<io::Result<Vec<
 
 impl Reader {
     pub async fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        match self.0.recv().await {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        if self.offset < self.pending.len() {
+            let remaining = &self.pending[self.offset..];
+            let count = remaining.len().min(bytes.len());
+            bytes[..count].copy_from_slice(&remaining[..count]);
+            self.offset += count;
+            if self.offset >= self.pending.len() {
+                self.pending.clear();
+                self.offset = 0;
+            }
+            return Ok(count);
+        }
+        match self.rx.recv().await {
             None => Ok(0),
             Some(Ok(frame)) => {
-                bytes[..frame.len()].copy_from_slice(&frame);
-                Ok(frame.len())
+                let count = frame.len().min(bytes.len());
+                bytes[..count].copy_from_slice(&frame[..count]);
+                if count < frame.len() {
+                    self.pending = frame;
+                    self.offset = count;
+                }
+                Ok(count)
             }
             Some(Err(error)) => Err(error),
         }

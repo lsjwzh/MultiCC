@@ -24,7 +24,7 @@ extern "system" {
         overlapped: *mut c_void,
     ) -> i32;
 }
-pub(super) fn create(target: &Path, link: &Path) -> io::Result<()> {
+pub(crate) fn create(target: &Path, link: &Path) -> io::Result<()> {
     let display: Vec<u16> = target.as_os_str().encode_wide().collect();
     let extended: Vec<u16> = r"\\?\".encode_utf16().collect();
     let unc: Vec<u16> = r"\\".encode_utf16().collect();

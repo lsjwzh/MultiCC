@@ -17,6 +17,59 @@ impl Drop for ProcessGroup {
         }
     }
 }
+#[cfg(windows)]
+struct WindowsJob {
+    handle: Option<std::os::windows::io::OwnedHandle>,
+}
+#[cfg(windows)]
+impl WindowsJob {
+    fn new_for_child(child: &tokio::process::Child) -> Option<Self> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        let raw_process = child.raw_handle()?;
+        let raw_job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if raw_job.is_null() {
+            return None;
+        }
+        let job = unsafe { OwnedHandle::from_raw_handle(raw_job) };
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            )
+        } == 0
+        {
+            return None;
+        }
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), raw_process) } == 0 {
+            return None;
+        }
+        Some(Self { handle: Some(job) })
+    }
+    fn disarm(&mut self) {
+        self.handle = None;
+    }
+}
+#[cfg(windows)]
+impl Drop for WindowsJob {
+    fn drop(&mut self) {
+        if let Some(job) = self.handle.take() {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+            unsafe {
+                TerminateJobObject(job.as_raw_handle(), 1);
+            }
+        }
+    }
+}
 const LIMIT: usize = 4 * 1024 * 1024;
 async fn output(stream: impl AsyncRead + Unpin, data: &mut Vec<u8>) -> std::io::Result<()> {
     stream.take((LIMIT + 1) as u64).read_to_end(data).await?;
@@ -62,8 +115,11 @@ exit "$status"
     };
     #[cfg(windows)]
     let mut shell = {
+        use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd.exe");
-        c.stdin(Stdio::null()).args(["/D", "/S", "/C", command]);
+        c.stdin(Stdio::null()).args(["/D", "/S", "/C"]);
+        c.as_std_mut().raw_arg(format!("\"{command}\""));
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         c
     };
     let child = shell
@@ -81,6 +137,8 @@ exit "$status"
     let stderr = child.stderr.take().expect("piped stderr");
     #[cfg(unix)]
     let mut group = ProcessGroup(child.id());
+    #[cfg(windows)]
+    let mut job = WindowsJob::new_for_child(&child);
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let wait = tokio::time::timeout(Duration::from_millis(timeout), async {
         tokio::try_join!(
@@ -94,6 +152,8 @@ exit "$status"
         _ = cancel.changed() => {
             #[cfg(unix)]
             drop(group);
+            #[cfg(windows)]
+            drop(job);
             let _ = child.kill().await;
             return None;
         }
@@ -105,11 +165,17 @@ exit "$status"
             {
                 group.0 = None;
             }
+            #[cfg(windows)]
+            if let Some(ref mut j) = job {
+                j.disarm();
+            }
             (status.code().unwrap_or(1), false)
         }
         failed => {
             #[cfg(unix)]
             drop(group);
+            #[cfg(windows)]
+            drop(job);
             let _ = child.kill().await;
             (1, failed.is_err())
         }

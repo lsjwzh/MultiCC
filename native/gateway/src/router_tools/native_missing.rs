@@ -561,11 +561,17 @@ async fn run_with_secrets_inner(
     }
 
     let started = Instant::now();
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", command]);
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("cmd.exe");
+        c.args(["/D", "/S", "/C"]);
+        c.as_std_mut().raw_arg(format!("\"{command}\""));
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         c
-    } else {
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
         let mut c = Command::new("bash");
         c.args(["-c", command]);
         c

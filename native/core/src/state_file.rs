@@ -149,6 +149,47 @@ impl WriteFailure {
     }
 }
 
+#[cfg(windows)]
+fn is_transient_windows_rename_error(error: &io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    matches!(
+        error.raw_os_error(),
+        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+    )
+}
+
+#[cfg(any(windows, test))]
+fn retry_rename_with<F, P>(mut op: F, is_transient: P) -> io::Result<()>
+where
+    F: FnMut() -> io::Result<()>,
+    P: Fn(&io::Error) -> bool,
+{
+    const BACKOFF_MS: [u64; 6] = [5, 10, 20, 40, 80, 120];
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt < BACKOFF_MS.len() && is_transient(&error) => {
+                std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        retry_rename_with(|| fs::rename(from, to), is_transient_windows_rename_error)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
+}
+
 /// `writeTextAtomic(target, text, { mode, dirMode })`.
 pub fn write_text_atomic(target: &Path, text: &str, mode: u32, dir_mode: u32) -> io::Result<()> {
     write_bytes_atomic(target, text.as_bytes(), mode, dir_mode)
@@ -263,7 +304,7 @@ pub fn write_bytes_atomic_with(
         drop(handle);
         before_rename()
             .map_err(|error| WriteFailure::new(WriteStage::BeforeRename, error, target))?;
-        fs::rename(&temp, target).map_err(|error| WriteFailure {
+        rename_replacing(&temp, target).map_err(|error| WriteFailure {
             stage: WriteStage::Rename,
             error,
             path: temp.clone(),
@@ -340,7 +381,7 @@ fn replace_tail_cow_before_rename(
         drop(file);
         before_rename()
             .map_err(|error| WriteFailure::new(WriteStage::BeforeRename, error, target))?;
-        fs::rename(&temp, target).map_err(|error| WriteFailure {
+        rename_replacing(&temp, target).map_err(|error| WriteFailure {
             stage: WriteStage::Rename,
             error,
             path: temp.clone(),
@@ -445,6 +486,36 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_rename_recovers_from_transient_errors_and_stops_on_permanent_errors() {
+        let mut attempts = 0usize;
+        retry_rename_with(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "av scan"))
+                } else {
+                    Ok(())
+                }
+            },
+            |err| err.kind() == io::ErrorKind::PermissionDenied,
+        )
+        .unwrap();
+        assert_eq!(attempts, 3);
+
+        let mut permanent_attempts = 0usize;
+        let err = retry_rename_with(
+            || {
+                permanent_attempts += 1;
+                Err(io::Error::new(io::ErrorKind::NotFound, "missing"))
+            },
+            |err| err.kind() == io::ErrorKind::PermissionDenied,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(permanent_attempts, 1);
     }
 
     #[test]
