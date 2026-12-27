@@ -288,16 +288,9 @@ async fn backup(
         .map_err(|err| err.to_string())?;
     git_run(repo, &["update-ref", &backup_ref, oid]).await?;
     let bundle = dir.join("repository.bundle");
-    git_run(
-        repo,
-        &[
-            "bundle",
-            "create",
-            bundle.to_str().ok_or("invalid backup path")?,
-            &backup_ref,
-        ],
-    )
-    .await?;
+    let bundle_arg = worktree_sync::strip_windows_verbatim(&bundle);
+    let bundle_arg = bundle_arg.to_str().ok_or("invalid backup path")?;
+    git_run(repo, &["bundle", "create", bundle_arg, &backup_ref]).await?;
     let mut result = json!({"ref":backup_ref, "bundle":bundle, "patch":null, "backupDir":dir});
     if !present {
         return Ok(result);
@@ -481,6 +474,7 @@ async fn cleanup(
 }
 
 async fn remove_checkout(repo: &Path, path: &Path, force: bool) -> Result<(), String> {
+    let path = worktree_sync::strip_windows_verbatim(path);
     let path = path.to_str().ok_or("invalid worktree path")?;
     let mut args = vec!["worktree", "remove"];
     if force {
@@ -708,7 +702,8 @@ impl OrphanScanner {
                     if claimed.contains(&entry.path) {
                         continue;
                     }
-                    let Some(path) = entry.path.to_str() else {
+                    let path = worktree_sync::strip_windows_verbatim(&entry.path);
+                    let Some(path) = path.to_str() else {
                         row["removeError"] = json!("invalid worktree path");
                         orphans.push(row);
                         continue;

@@ -58,7 +58,11 @@ fn outcome(
     }
 }
 
-fn strip_windows_verbatim(path: &Path) -> std::borrow::Cow<'_, Path> {
+/// Convert a Windows verbatim path to the ordinary spelling accepted by Git.
+///
+/// `std::fs::canonicalize` commonly returns `\\?\\C:\\...` on Windows. The
+/// filesystem APIs accept that spelling, while Git's path arguments do not.
+pub fn strip_windows_verbatim(path: &Path) -> std::borrow::Cow<'_, Path> {
     #[cfg(windows)]
     if let Some(text) = path.to_str() {
         if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
@@ -519,6 +523,25 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn keeps_plain_git_paths_unchanged() {
+        let path = Path::new("workspace/repository.bundle");
+        assert_eq!(strip_windows_verbatim(path).as_ref(), path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn strips_verbatim_windows_git_paths() {
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\C:\workspace\repository.bundle")).as_ref(),
+            Path::new(r"C:\workspace\repository.bundle")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\UNC\server\share\repository.bundle")).as_ref(),
+            Path::new(r"\\server\share\repository.bundle")
+        );
     }
 
     fn init_repo_with_worktree(tag: &str, branch: &str) -> (PathBuf, PathBuf) {

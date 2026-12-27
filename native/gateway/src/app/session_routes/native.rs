@@ -1302,6 +1302,7 @@ fn backup_worktree(repo: &Path, path: &Path, branch: &str) -> Result<Option<Valu
 
 fn remove_checkout(repo: &Path, path: &Path, branch: &str, force: bool) -> Result<(), String> {
     if path.try_exists().map_err(|e| e.to_string())? {
+        let path = worktree_sync::strip_windows_verbatim(path);
         let path = path.to_str().ok_or("invalid worktree path")?;
         let mut args = vec!["worktree", "remove"];
         if force {
