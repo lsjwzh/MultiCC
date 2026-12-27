@@ -720,7 +720,7 @@ class _UserBubble extends StatelessWidget {
                   // format as assistant replies so both sides of a turn show
                   // when they were persisted.
                   if (_TimingLine.hasContent(message.timestamp, null))
-                    _TimingLine(timestamp: message.timestamp),
+                    _TimingLine(timestamp: message.timestamp, isUser: true),
                   _TaskAttributionTail(message: message, isUser: true),
                 ],
               ),
@@ -1538,7 +1538,17 @@ class _TimingLine extends StatelessWidget {
   /// 这条回复的模型归属，贴在这一行的**最右端**（不额外占一行：🕐/⏱ 右边本来
   /// 就是空的）。null = 没有归属，或者归属已经贴在轨迹文案行上了。
   final ModelAttribution? attribution;
-  const _TimingLine({this.timestamp, this.durationMs, this.attribution});
+
+  /// 用户气泡底色是深蓝 [AppColors.accentDark]（#0965cf），必须用高对比度
+  /// 浅色字并右对齐；助手气泡白底用常规灰蓝 [AppColors.muted]。
+  final bool isUser;
+
+  const _TimingLine({
+    this.timestamp,
+    this.durationMs,
+    this.attribution,
+    this.isUser = false,
+  });
 
   /// 一段测出来的墙钟时间：走 utils/format.dart 的 [formatDuration]（web 那侧
   /// chat-live-ui / chat-history-view 同一份）。
@@ -1557,6 +1567,9 @@ class _TimingLine extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final parts = <Widget>[];
+    final textColor = isUser
+        ? Colors.white.withValues(alpha: 0.88)
+        : AppColors.muted;
 
     if (timestamp != null) {
       final hh = timestamp!.hour.toString().padLeft(2, '0');
@@ -1576,7 +1589,7 @@ class _TimingLine extends StatelessWidget {
       parts.add(
         Text(
           '🕐 $date$hh:$mm:$ss',
-          style: const TextStyle(color: Color(0xFF6f8096), fontSize: 11),
+          style: TextStyle(color: textColor, fontSize: 11),
         ),
       );
     }
@@ -1585,7 +1598,7 @@ class _TimingLine extends StatelessWidget {
       parts.add(
         Text(
           '⏱ ${_fmtDuration(durationMs!)}',
-          style: const TextStyle(color: Color(0xFF6f8096), fontSize: 11),
+          style: TextStyle(color: textColor, fontSize: 11),
         ),
       );
     }
@@ -1597,23 +1610,26 @@ class _TimingLine extends StatelessWidget {
     // Wrap for the same reason the usage line above wraps: a large text-scale
     // factor or a long duration must push the clock onto its own line rather
     // than overflow the bubble.
-    final line = Wrap(spacing: 10, runSpacing: 2, children: parts);
-    final segments = modelAttributionSegments(attribution);
-    return Padding(
-      padding: const EdgeInsets.only(top: 4),
-      // 有归属时这一行变成「时钟/时长 …… 归属」：两段都 Flexible，窄屏各自
-      // 让位；spaceBetween 把余量全给中间，归属因此顶在这一行的最右端。
-      child: segments.isEmpty
-          ? line
-          : Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Flexible(child: line),
-                const SizedBox(width: 10),
-                Flexible(child: ModelAttributionLabel(segments: segments)),
-              ],
-            ),
+    final line = Wrap(
+      alignment: isUser ? WrapAlignment.end : WrapAlignment.start,
+      spacing: 10,
+      runSpacing: 2,
+      children: parts,
     );
+    final segments = modelAttributionSegments(attribution);
+    final child = segments.isEmpty
+        ? (isUser
+            ? Align(alignment: Alignment.centerRight, child: line)
+            : line)
+        : Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Flexible(child: line),
+              const SizedBox(width: 10),
+              Flexible(child: ModelAttributionLabel(segments: segments)),
+            ],
+          );
+    return Padding(padding: const EdgeInsets.only(top: 4), child: child);
   }
 }
 

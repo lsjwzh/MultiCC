@@ -1529,3 +1529,45 @@ test('pendingAnswerAnchor ignores stale unkeyed assistant bubbles above committe
   const liveTail = view.createAssistantBubble(true);
   assert.equal(view.pendingAnswerAnchor({ currentElement: liveTail }), liveTail);
 });
+
+test('user bubble timing & task tail stay legible on light Air surface (WCAG AA)', () => {
+  const coreCss = fs.readFileSync(path.join(__dirname, '..', 'public', 'chat-core.css'), 'utf8');
+  const airCss = fs.readFileSync(path.join(__dirname, '..', 'public', 'chat-air.css'), 'utf8');
+
+  const userTimingRule = coreCss.match(/\.msg\.user\s*>\s*\.msg-timing\s*\{([^}]*)\}/);
+  const userTailRule = coreCss.match(/\.msg\.user\s*>\s*\.msg-task-tail\s*\{([^}]*)\}/);
+  assert.ok(userTimingRule, '.msg.user > .msg-timing rule exists');
+  assert.ok(userTailRule, '.msg.user > .msg-task-tail rule exists');
+  assert.doesNotMatch(userTimingRule[1], /!important/, 'timing color must not use !important');
+  assert.doesNotMatch(userTimingRule[1], /255,\s*255,\s*255|#fff/i, 'user timing must not hardcode white');
+  assert.doesNotMatch(userTailRule[1], /255,\s*255,\s*255|#fff/i, 'user task tail must not hardcode white');
+  assert.match(userTimingRule[1], /var\(--chat-user-muted/, 'user timing consumes --chat-user-muted token');
+  assert.match(userTailRule[1], /var\(--chat-user-muted/, 'user task tail consumes --chat-user-muted token');
+
+  const timingStyle = LIVE_UI_SOURCE.match(/function buildTimingLine[\s\S]*?line\.style\.cssText\s*=\s*'([^']*)'/);
+  assert.ok(timingStyle && !/\bcolor\s*:/.test(timingStyle[1]),
+    'buildTimingLine leaves color to CSS instead of inlining color:');
+
+  const hexToLum = (hex) => {
+    const clean = hex.replace('#', '');
+    const rgb = [0, 2, 4].map(i => parseInt(clean.slice(i, i + 2), 16) / 255)
+      .map(c => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+  };
+  const contrast = (a, b) => {
+    const [hi, lo] = [hexToLum(a), hexToLum(b)].sort((x, y) => y - x);
+    return (hi + 0.05) / (lo + 0.05);
+  };
+
+  const bgMatch = airCss.match(/\.air-chat\s+\.msg\.user\s*\{[^}]*background:\s*(#[0-9a-fA-F]{6})/);
+  const fgMatch = airCss.match(/--chat-user-muted:\s*(#[0-9a-fA-F]{6})/);
+  assert.ok(bgMatch && fgMatch, 'Air user bubble background and --chat-user-muted hex tokens exist');
+  const ratio = contrast(bgMatch[1], fgMatch[1]);
+  assert.ok(ratio >= 4.5, `expected WCAG AA contrast >= 4.5 for ${fgMatch[1]} on ${bgMatch[1]}, got ${ratio.toFixed(2)}`);
+
+  const { view } = usageAwareFixture();
+  const userNode = view.renderMessage({ id: 'u-ts', role: 'user', content: 'hi', ts: 1_700_000_000_000 });
+  const userTiming = userNode.querySelector('.msg-timing');
+  assert.ok(userTiming, 'user message renders timing line');
+  assert.equal(userTiming.children[0].title, '发送时间');
+});
