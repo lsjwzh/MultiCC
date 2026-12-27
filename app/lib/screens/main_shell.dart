@@ -44,6 +44,7 @@ class _MainShellState extends State<MainShell> {
   late final DashboardWorkspaceStore _workspaceStore;
   late final DashboardWorkspaceCoordinator _workspaceCoordinator;
   SessionManager? _workspaceManager;
+  int _lastRevealSeq = 0;
 
   @override
   void initState() {
@@ -60,6 +61,7 @@ class _MainShellState extends State<MainShell> {
     final mgr = context.read<SessionManager>();
     if (identical(_workspaceManager, mgr)) return;
     _workspaceManager = mgr;
+    _lastRevealSeq = mgr.notificationRevealSeq;
     _workspaceCoordinator.attach(
       source: mgr,
       readDirectoryIds: () => mgr.directories.map((dir) => dir.id),
@@ -84,19 +86,29 @@ class _MainShellState extends State<MainShell> {
     final mgr = context.watch<SessionManager>();
     final active = mgr.activeProvider;
 
-    // A notification tap resolved to a terminal session — push its screen once
-    // this frame is done (can't navigate during build).
+    // A notification tap may need to dismiss pushed screens (e.g. Settings,
+    // Terminal, Task Graph) so the opened chat or target terminal is visible.
+    final revealSeq = mgr.notificationRevealSeq;
+    final needsReveal = revealSeq != _lastRevealSeq;
     final pendingTerm = mgr.pendingTerminalSession;
-    if (pendingTerm != null) {
+    if (needsReveal || pendingTerm != null) {
+      _lastRevealSeq = revealSeq;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || mgr.pendingTerminalSession != pendingTerm) return;
-        mgr.clearPendingTerminal();
-        Navigator.of(context).push(
-          MaterialPageRoute(
-            builder: (_) =>
-                TerminalScreen(settings: widget.settings, session: pendingTerm),
-          ),
-        );
+        if (!mounted) return;
+        if (needsReveal) {
+          Navigator.maybeOf(context)?.popUntil((route) => route.isFirst);
+        }
+        if (pendingTerm != null && mgr.pendingTerminalSession == pendingTerm) {
+          mgr.clearPendingTerminal();
+          Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => TerminalScreen(
+                settings: widget.settings,
+                session: pendingTerm,
+              ),
+            ),
+          );
+        }
       });
     }
 

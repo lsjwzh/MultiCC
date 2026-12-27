@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/widgets.dart';
+import 'package:http/http.dart' as http;
 
 import '../models/message.dart';
 import '../services/auto_commit.dart';
@@ -37,6 +38,10 @@ class SessionManager extends ChangeNotifier with WidgetsBindingObserver {
   final Map<String, ChatProvider> _providers = {};
   Map<String, ChatProvider> get allProviders => Map.unmodifiable(_providers);
 
+  /// Task-bound hidden sessions opened in this run (absent from `/api/sessions`),
+  /// kept so dashboard refreshes can backfill their directory display name.
+  final Map<String, Session> _taskBoundSessionsById = {};
+
   /// Auto-commit switch for sessions that the fleet list never carries.
   /// Task-bound hidden sessions are 1:1-owned by a board task and deliberately
   /// absent from `/api/sessions`, so a lookup there always missed and the
@@ -68,6 +73,7 @@ class SessionManager extends ChangeNotifier with WidgetsBindingObserver {
     required Future<Session> Function() load,
     String? focusMessageId,
   }) async {
+    _cancelPendingNotificationOpen();
     final request = PendingChatOpen(
       title: title,
       load: load,
@@ -282,8 +288,25 @@ class SessionManager extends ChangeNotifier with WidgetsBindingObserver {
   DateTime? _backgroundedAt;
 
   /// A notification tap arrived for a session not yet in [_sessions] (e.g. cold
-  /// start). Consumed once the dashboard finishes loading.
+  /// start or task-bound hidden session).
   String? _pendingNotificationSessionId;
+  int _notificationOpenGeneration = 0;
+  bool _resolvingPendingNotification = false;
+
+  /// Monotonically increments on every notification tap so [MainShell] (and
+  /// [ComputerSpacesShell] via [onNotificationReveal]) can dismiss pushed
+  /// routes / overview mode and reveal the destination task.
+  int _notificationRevealSeq = 0;
+  int get notificationRevealSeq => _notificationRevealSeq;
+
+  /// Optional host hook invoked on notification tap (e.g. [ComputerSpacesShell]
+  /// switching back from overview or another computer slot).
+  final VoidCallback? onNotificationReveal;
+
+  /// Optional host hook for forwarding a local notification that originated
+  /// from a remote computer slot (`machine:<machineId>:<sessionId>`).
+  final void Function(String machineId, String sessionId)?
+  onRemoteNotificationTap;
 
   /// A tapped notification resolved to a terminal session — it can't be shown
   /// inline like a chat, so MainShell pushes the TerminalScreen for it.
@@ -294,10 +317,18 @@ class SessionManager extends ChangeNotifier with WidgetsBindingObserver {
   bool _disposed = false;
   late final FcmService fcm;
 
-  SessionManager({required this.settings}) {
+  SessionManager({
+    required this.settings,
+    http.Client? httpClient,
+    this.onNotificationReveal,
+    this.onRemoteNotificationTap,
+  }) {
     fcm = FcmService(settings: settings, onTap: openSessionFromNotification);
     if (!settings.isMachineScoped) fcm.start();
-    _sessionService = SessionService(settings: settings);
+    _sessionService = SessionService(
+      settings: settings,
+      httpClient: httpClient,
+    );
     WidgetsBinding.instance.addObserver(this);
     loadDashboard();
     _refreshTimer = Timer.periodic(
@@ -306,34 +337,155 @@ class SessionManager extends ChangeNotifier with WidgetsBindingObserver {
     );
     // Route notification taps to the matching session (chat opens inline,
     // terminal gets pushed by MainShell). Flushes any cold-start payload now.
-    if (!settings.isMachineScoped) NotificationService.setSelectHandler(openSessionFromNotification);
+    if (!settings.isMachineScoped) {
+      NotificationService.setSelectHandler(openSessionFromNotification);
+    }
   }
 
   // ── Notification tap routing ───────────────────────────────────────────────
 
-  /// Open the session a tapped notification points at. If it isn't loaded yet
-  /// (cold start before the dashboard fetch returns), remember it and let
-  /// [loadDashboard] open it once the list arrives.
-  void openSessionFromNotification(String sessionId) {
-    if (_disposed) return;
-    Session? match;
-    for (final s in _sessions) {
-      if (s.id == sessionId) {
-        match = s;
-        break;
-      }
+  void _cancelPendingNotificationOpen() {
+    if (_pendingNotificationSessionId != null || _resolvingPendingNotification) {
+      _pendingNotificationSessionId = null;
+      _notificationOpenGeneration++;
     }
-    if (match == null) {
-      _pendingNotificationSessionId = sessionId;
-      loadDashboard();
+  }
+
+  void _requestNotificationReveal() {
+    _notificationRevealSeq++;
+    onNotificationReveal?.call();
+    notifyListeners();
+  }
+
+  /// Open the session (fleet or task-bound hidden) a tapped notification points
+  /// at. Task-bound sessions are deliberately excluded from `/api/sessions`, so
+  /// a fleet miss resolves directly via `GET /api/sessions/:id` in parallel
+  /// with refreshing the dashboard.
+  void openSessionFromNotification(String rawPayload) {
+    if (_disposed || rawPayload.isEmpty) return;
+    final parsed = NotificationService.parsePayload(rawPayload);
+    if (parsed.machineId != null && parsed.machineId != settings.machineId) {
+      onRemoteNotificationTap?.call(parsed.machineId!, parsed.sessionId);
       return;
     }
-    _activateSession(match);
+    final sessionId = parsed.sessionId;
+    if (sessionId.isEmpty) return;
+
+    final generation = ++_notificationOpenGeneration;
+    _pendingNotificationSessionId = null;
+    _pendingChatOpen = null;
+    _requestNotificationReveal();
+
+    // 1. Already-opened chat provider (covers previously opened task-bound
+    //    hidden sessions as well as fleet chats) — switch immediately.
+    final existing = _providers[sessionId];
+    if (existing != null) {
+      switchToSession(sessionId);
+      final taskId = existing.taskBoundTaskId;
+      if (taskId != null && taskId.isNotEmpty) {
+        unawaited(_sessionService.markTaskVisited(taskId));
+      }
+      return;
+    }
+
+    // 2. Loaded fleet session (chat or terminal).
+    for (final s in _sessions) {
+      if (s.id == sessionId) {
+        _activateSession(s);
+        return;
+      }
+    }
+
+    // 3. Not in _providers and not in _sessions: either a task-bound hidden
+    //    session (absent from /api/sessions) or a fleet session on cold start
+    //    before loadDashboard() completes.
+    _pendingNotificationSessionId = sessionId;
+    unawaited(_resolveNotificationSession(sessionId, generation));
+  }
+
+  Future<void> _resolveNotificationSession(
+    String sessionId,
+    int generation,
+  ) async {
+    _resolvingPendingNotification = true;
+    try {
+      final dashboardFuture = loadDashboard();
+      final bound = await _sessionService.fetchTaskBoundSession(sessionId);
+      if (_disposed || generation != _notificationOpenGeneration) return;
+      if (_pendingNotificationSessionId != sessionId) return;
+      if (bound != null) {
+        _pendingNotificationSessionId = null;
+        _activateTaskBoundSession(bound);
+        return;
+      }
+
+      await dashboardFuture;
+      if (_disposed || generation != _notificationOpenGeneration) return;
+      if (_pendingNotificationSessionId != sessionId) return;
+
+      for (final s in _sessions) {
+        if (s.id == sessionId) {
+          _pendingNotificationSessionId = null;
+          _activateSession(s);
+          return;
+        }
+      }
+
+      // If the server is reachable, retry task-bound lookup once in case the
+      // first request hit a wake-from-background network hiccup.
+      if (_sessionsError == null) {
+        final retryBound = await _sessionService.fetchTaskBoundSession(
+          sessionId,
+        );
+        if (_disposed || generation != _notificationOpenGeneration) return;
+        if (_pendingNotificationSessionId != sessionId) return;
+        _pendingNotificationSessionId = null;
+        if (retryBound != null) {
+          _activateTaskBoundSession(retryBound);
+        }
+      }
+    } finally {
+      if (generation == _notificationOpenGeneration) {
+        _resolvingPendingNotification = false;
+      }
+    }
+  }
+
+  Future<void> _resolvePendingTaskBoundAfterDashboard(
+    String sessionId,
+    int generation,
+  ) async {
+    _resolvingPendingNotification = true;
+    try {
+      final bound = await _sessionService.fetchTaskBoundSession(sessionId);
+      if (_disposed || generation != _notificationOpenGeneration) return;
+      if (_pendingNotificationSessionId != sessionId) return;
+      _pendingNotificationSessionId = null;
+      if (bound != null) {
+        _activateTaskBoundSession(bound);
+      }
+    } finally {
+      if (generation == _notificationOpenGeneration) {
+        _resolvingPendingNotification = false;
+      }
+    }
+  }
+
+  void _activateTaskBoundSession(Session session) {
+    openSession(session, historyArchive: true);
+    switchToSession(session.id);
+    final taskId = session.taskBoundTaskId;
+    if (taskId != null && taskId.isNotEmpty) {
+      unawaited(_sessionService.markTaskVisited(taskId));
+    }
   }
 
   void _activateSession(Session session) {
     if (session.isChat) {
-      openSession(session);
+      openSession(
+        session,
+        historyArchive: session.taskBoundTaskId?.isNotEmpty == true,
+      );
       switchToSession(session.id);
     } else {
       // Terminals live in a pushed route; hand it to MainShell to navigate.
@@ -409,6 +561,17 @@ class SessionManager extends ChangeNotifier with WidgetsBindingObserver {
           dirName: _dirNameFor(s.dirId),
         );
       }
+      for (final s in _taskBoundSessionsById.values) {
+        final provider = _providers[s.id];
+        if (provider == null) continue;
+        final dir = _dirNameFor(s.dirId);
+        if (dir.isNotEmpty) {
+          provider.setDisplayName(
+            provider.displayName,
+            dirName: dir,
+          );
+        }
+      }
       _loadingSessions = false;
       _sessionsError = null;
       notifyListeners();
@@ -416,12 +579,22 @@ class SessionManager extends ChangeNotifier with WidgetsBindingObserver {
       // its session now that it (hopefully) exists.
       final pendingId = _pendingNotificationSessionId;
       if (pendingId != null) {
+        var matched = false;
         for (final s in _sessions) {
           if (s.id == pendingId) {
             _pendingNotificationSessionId = null;
             _activateSession(s);
+            matched = true;
             break;
           }
+        }
+        if (!matched && !_resolvingPendingNotification) {
+          unawaited(
+            _resolvePendingTaskBoundAfterDashboard(
+              pendingId,
+              _notificationOpenGeneration,
+            ),
+          );
         }
       }
     } catch (e) {
@@ -526,11 +699,15 @@ class SessionManager extends ChangeNotifier with WidgetsBindingObserver {
     final outcome = classifyNotificationWord(
       liveStatus(sessionId)?.classifyState ?? state,
     );
+    final payload = NotificationService.encodePayload(
+      sessionId,
+      machineId: settings.machineId,
+    );
     NotificationService.show(
       title: 'MultiCC · $who: $outcome',
       body: message.isNotEmpty ? message : who,
-      id: sessionId.hashCode,
-      payload: sessionId,
+      id: payload.hashCode,
+      payload: payload,
     );
   }
 
@@ -597,6 +774,9 @@ class SessionManager extends ChangeNotifier with WidgetsBindingObserver {
     // task-bound sessions that the fleet list never returns — remember it
     // before the header asks. Fleet rows keep the list as the source of truth.
     _autoCommitById[session.id] = session.autoCommit;
+    if (session.taskBoundTaskId?.isNotEmpty == true) {
+      _taskBoundSessionsById[session.id] = session;
+    }
     if (_providers.containsKey(session.id)) {
       final provider = _providers[session.id]!;
       provider.setHistoryArchive(historyArchive);
@@ -624,6 +804,10 @@ class SessionManager extends ChangeNotifier with WidgetsBindingObserver {
 
   /// Switch the visible chat session.
   void switchToSession(String id) {
+    if (_pendingNotificationSessionId != null &&
+        _pendingNotificationSessionId != id) {
+      _cancelPendingNotificationOpen();
+    }
     _pendingChatOpen = null;
     if (_activeSessionId != null && _providers.containsKey(_activeSessionId!)) {
       _providers[_activeSessionId!]!.isActive = false;

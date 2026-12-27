@@ -240,6 +240,41 @@ class NotificationService {
     if (granted != null) _permissionGranted = granted;
   }
 
+  /// Encodes a notification tap payload. Local sessions keep plain [sessionId]
+  /// for backwards compatibility with FCM and existing callers; remote-machine
+  /// notifications carry their machine scope so tapping returns to that slot.
+  static String encodePayload(String sessionId, {String? machineId}) =>
+      (machineId != null && machineId.isNotEmpty)
+          ? 'machine:$machineId:$sessionId'
+          : sessionId;
+
+  /// Parses a notification tap payload into `(machineId, sessionId)`.
+  static ({String? machineId, String sessionId}) parsePayload(String payload) {
+    if (payload.startsWith('machine:')) {
+      final rest = payload.substring('machine:'.length);
+      final sep = rest.indexOf(':');
+      if (sep > 0 && sep + 1 < rest.length) {
+        return (
+          machineId: rest.substring(0, sep),
+          sessionId: rest.substring(sep + 1),
+        );
+      }
+    }
+    return (machineId: null, sessionId: payload);
+  }
+
+  /// Test hook: simulate a notification tap payload arriving through the
+  /// local-notifications callback without needing a live platform channel.
+  @visibleForTesting
+  static void debugDeliverTap(String payload) {
+    _onResponse(
+      NotificationResponse(
+        notificationResponseType: NotificationResponseType.selectedNotification,
+        payload: payload,
+      ),
+    );
+  }
+
   static void _onResponse(NotificationResponse resp) {
     final p = resp.payload;
     if (p == null || p.isEmpty) return;

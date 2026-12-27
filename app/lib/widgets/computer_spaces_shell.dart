@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'dart:ui' show lerpDouble;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:http/http.dart' as http;
 import 'package:provider/provider.dart';
 
@@ -39,6 +40,8 @@ class _DesktopSlot {
   ManagedComputer machine;
   final SettingsService settings;
   final navigator = GlobalKey<NavigatorState>();
+  SessionManager? manager;
+  String? pendingNotificationSessionId;
 }
 
 class _ComputerSpacesShellState extends State<ComputerSpacesShell>
@@ -55,6 +58,7 @@ class _ComputerSpacesShellState extends State<ComputerSpacesShell>
   bool _inOverview = false, _pressed = false;
   double _page = 0;
   int _refreshGeneration = 0, _statusGeneration = 0;
+  ({String machineId, String sessionId})? _pendingRemoteNotification;
 
   String _key(ManagedComputer machine) => machine.local ? 'local' : machine.id;
 
@@ -121,6 +125,15 @@ class _ComputerSpacesShellState extends State<ComputerSpacesShell>
         }
         _touch(_active);
       });
+      final pendingRemote = _pendingRemoteNotification;
+      if (pendingRemote != null &&
+          machines.any((m) => m.id == pendingRemote.machineId)) {
+        _pendingRemoteNotification = null;
+        _openRemoteNotificationNow(
+          pendingRemote.machineId,
+          pendingRemote.sessionId,
+        );
+      }
       if (_inOverview) unawaited(_refreshStatuses());
     } catch (_) {
       // The entry desktop is usable even on old servers or a failed request.
@@ -171,8 +184,69 @@ class _ComputerSpacesShellState extends State<ComputerSpacesShell>
 
   void switchToMachine(ManagedComputer machine) {
     if (!_machines.any((m) => _key(m) == _key(machine))) return;
+    _pendingRemoteNotification = null;
     setState(() { _active = machine; _touch(machine); });
     exitOverview();
+  }
+
+  void _revealSlot(String slotId) {
+    if (!mounted) return;
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _revealSlotNow(slotId),
+      );
+      return;
+    }
+    _revealSlotNow(slotId);
+  }
+
+  void _revealSlotNow(String slotId) {
+    if (!mounted) return;
+    _pendingRemoteNotification = null;
+    Navigator.maybeOf(context)?.popUntil((route) => route.isFirst);
+    final target = _machines.where((m) => _key(m) == slotId).firstOrNull;
+    if (target != null) {
+      switchToMachine(target);
+    } else {
+      exitOverview();
+    }
+    _slots[slotId]?.navigator.currentState?.popUntil((route) => route.isFirst);
+  }
+
+  void _openRemoteNotification(String machineId, String sessionId) {
+    if (!mounted) return;
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _openRemoteNotificationNow(machineId, sessionId),
+      );
+      return;
+    }
+    _openRemoteNotificationNow(machineId, sessionId);
+  }
+
+  void _openRemoteNotificationNow(String machineId, String sessionId) {
+    if (!mounted) return;
+    final target = _machines.where((m) => m.id == machineId).firstOrNull;
+    if (target == null) {
+      _pendingRemoteNotification = (
+        machineId: machineId,
+        sessionId: sessionId,
+      );
+      return;
+    }
+    _pendingRemoteNotification = null;
+    final slotId = _key(target);
+    _revealSlotNow(slotId);
+    final slot = _slots[slotId];
+    if (slot == null) return;
+    final mgr = slot.manager;
+    if (mgr != null) {
+      mgr.openSessionFromNotification(sessionId);
+    } else {
+      slot.pendingNotificationSessionId = sessionId;
+    }
   }
 
   Future<void> openAddMachineDialog(BuildContext context,
@@ -287,7 +361,22 @@ class _ComputerSpacesShellState extends State<ComputerSpacesShell>
                       child: Navigator(key: slot.navigator,
                         onGenerateRoute: (_) => MaterialPageRoute<void>(builder: (_) =>
                           ChangeNotifierProvider(
-                            create: (_) => SessionManager(settings: slot.settings),
+                            create: (_) {
+                              final mgr = SessionManager(
+                                settings: slot.settings,
+                                onNotificationReveal: () => _revealSlot(id),
+                                onRemoteNotificationTap: slot.machine.local
+                                    ? _openRemoteNotification
+                                    : null,
+                              );
+                              slot.manager = mgr;
+                              final pending = slot.pendingNotificationSessionId;
+                              if (pending != null) {
+                                slot.pendingNotificationSessionId = null;
+                                mgr.openSessionFromNotification(pending);
+                              }
+                              return mgr;
+                            },
                             child: MainShell(settings: slot.settings),
                           )),
                       ),
