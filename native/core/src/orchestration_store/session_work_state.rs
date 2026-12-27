@@ -1110,17 +1110,9 @@ pub(super) fn question_transition(connection: &mut Connection, input: &Value) ->
         put(&mut category, "nativeWriter", writer)?;
         json!({"ok":true})
     } else if action == JsValue::string("completeNativeWriter") {
-        let writer = field(&category, "nativeWriter");
-        let transport = field(&writer, "transport");
-        if field(&writer, "turnId") != field(&request, "turnId")
-            || (transport != JsValue::string("stopped") && transport != JsValue::string("parked"))
-            || (transport == JsValue::string("parked")
-                && !resident_matches_writer(&category, &writer))
-            || truthy(&field(&active, "_activeTurn"))
-        {
+        if !complete_native_writer(&mut category, &active, &field(&request, "turnId"))? {
             return Ok(json!({"result":{"ok":false,"code":"writer_lease_stale"}}));
         }
-        put(&mut category, "nativeWriter", JsValue::Null)?;
         json!({"ok":true})
     } else if action == JsValue::string("finishNative") {
         let turn_id = field(&request, "turnId");
@@ -1161,6 +1153,9 @@ pub(super) fn question_transition(connection: &mut Connection, input: &Value) ->
             "classifyState",
             JsValue::from(classification),
         )?;
+        // Recovery reads this owner row, even when sessions.json already has
+        // the end time. Keep the verdict and its timestamp together.
+        put(&mut category, "lastTurnEndedAt", at.clone())?;
         encoded.active_turn_json = "null".into();
         json!({"ok":true,"waiting":waiting})
     } else if action == JsValue::string("resolve") {
@@ -1246,6 +1241,26 @@ pub(super) fn question_transition(connection: &mut Connection, input: &Value) ->
     let notification_json = record::encode(&notification)?;
     tx.commit().map_err(err)?;
     Ok(json!({"result":result,"snapshot":saved,"notificationJson":notification_json}))
+}
+
+/// Used by both the legacy transition and atomic task-shell completion.
+pub(super) fn complete_native_writer(
+    category: &mut JsValue,
+    active: &JsValue,
+    turn: &JsValue,
+) -> Result<bool> {
+    let writer = field(category, "nativeWriter");
+    let transport = field(&writer, "transport");
+    if !truthy(turn)
+        || field(&writer, "turnId") != *turn
+        || (transport != JsValue::string("stopped") && transport != JsValue::string("parked"))
+        || (transport == JsValue::string("parked") && !resident_matches_writer(category, &writer))
+        || truthy(&field(active, "_activeTurn"))
+    {
+        return Ok(false);
+    }
+    put(category, "nativeWriter", JsValue::Null)?;
+    Ok(true)
 }
 
 fn valid_native_turn(turn: &JsValue) -> bool {
@@ -1479,6 +1494,7 @@ mod tests {
             true
         );
         let state = read(&db, &json!({"sessionId":"s"})).unwrap();
+        assert_eq!(state["category"]["lastTurnEndedAt"], 1);
         assert_eq!(
             state["category"]["residentWriter"]["guardTurnId"],
             "turn_one"

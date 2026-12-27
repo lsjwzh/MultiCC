@@ -910,7 +910,7 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
                 super::turn_runtime::publish_unverified(&app, &id, &error);
                 return;
             }
-            let next = claim(&app, &id, &task, &worker, state.stored.record.clone()).await;
+            let next = claim(&app, &id, &task, &worker, &state.stored).await;
             let mut delivery = match next {
                 Ok(Some(delivery)) => delivery,
                 Ok(None) => {
@@ -1010,29 +1010,16 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
                     };
                     match writer_result {
                         Ok(()) if end.stopped || end.parked => {
-                            let record = session.lock().await.stored.record.clone();
-                            match super::turn_runtime::transition(
-                                &app,
-                                &id,
-                                &record,
-                                json!({"action":"completeNativeWriter","turnId":end.id}),
-                            )
-                            .await
-                            {
-                                Ok(()) => {
-                                    let completion = delivery.complete(&end).await;
-                                    if completion.is_ok() {
-                                        if end.parked {
-                                            super::schedule_claude_resident_reap(
-                                                &app, &id, &session, &end.id,
-                                            );
-                                        }
-                                        end.report_unattended(&app, &id).await;
-                                    }
-                                    completion
+                            let completion = delivery.complete(&end).await;
+                            if completion.is_ok() {
+                                if end.parked {
+                                    super::schedule_claude_resident_reap(
+                                        &app, &id, &session, &end.id,
+                                    );
                                 }
-                                Err(error) => Err(error),
+                                end.report_unattended(&app, &id).await;
                             }
+                            completion
                         }
                         Ok(()) => Err("writer_stop_unverified".into()),
                         Err(error) => Err(error),
@@ -1091,13 +1078,34 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
     });
 }
 
+/// Older gateways could clear the writer without completing the schedule.
+/// Only the latest exchange can corroborate such a completion. Never send
+/// transcript contents to the scheduler or search past an unfinished turn.
+fn completed_delivery(messages: &[V]) -> Option<Value> {
+    let row = messages
+        .iter()
+        .rev()
+        .find(|row| super::is_role(row, "assistant") || super::is_role(row, "user"))?;
+    let ended = multicc_core::task_state_reconcile::latest_success_assistant_ts_from_js(
+        std::slice::from_ref(row),
+    )?;
+    Some(json!({
+        "turnId":store::optional_text(row, "turnId")?,
+        "taskId":store::optional_text(row, "taskId")?,
+        "deliveryId":store::optional_text(row, "deliveryId")?,
+        "endedAt":ended
+    }))
+}
+
 async fn claim(
     app: &App,
     id: &str,
     task: &str,
     worker: &str,
-    record: V,
+    stored: &store::Stored,
 ) -> Result<Option<Delivery>, String> {
+    let record = stored.record.clone();
+    let completed = completed_delivery(&stored.messages);
     let (root, id, task, worker) = (
         app.data_root.clone(),
         id.to_owned(),
@@ -1125,6 +1133,7 @@ async fn claim(
             "scheduleClaimChat",
             &json!({
                 "sessionId":id,"taskId":task,"workerId":worker,"at":now(),"standalone":true,
+                "completedDelivery":completed,
                 "initial":{"category":js::to_serde(&facts.category),"pendingQuestion":js::to_serde(&facts.pending)}
             }),
         )?;
@@ -1358,6 +1367,7 @@ impl Delivery {
                 self.complete_outcome(
                     "failed",
                     None,
+                    None,
                     json!({
                         "status":"failed","source":"dispatch_start_failed","error":reason,
                     }),
@@ -1390,7 +1400,7 @@ impl Delivery {
         if failed {
             outcome = Self::describe_failure(outcome, end);
         }
-        self.complete_outcome(end.phase, end.awaiting.as_deref(), outcome)
+        self.complete_outcome(end.phase, end.awaiting.as_deref(), Some(&end.id), outcome)
             .await
     }
 
@@ -1432,17 +1442,25 @@ impl Delivery {
         &self,
         phase: &str,
         awaiting: Option<&str>,
+        writer_turn: Option<&str>,
         outcome: Value,
     ) -> Result<(), String> {
         let classify_state =
             super::turn_finalization::classify_and_run_state(phase, awaiting.is_some(), None).0;
-        let result = response(self.change("scheduleCompleteAtomicExperimental", json!({
+        let mut command = json!({
             "expectedTaskIdJson":json!(self.task).to_string(),
             "expectedDeliveryId":self.entry,"expectedAttempt":self.attempt,
             "dispatchOutcome":outcome,
             "reasonJson":json!(phase).to_string(),"awaitingRequestIdJson":json!(awaiting).to_string(),
             "classifyStateJson":json!(classify_state).to_string()
-        })).await?)?;
+        });
+        if let Some(turn) = writer_turn {
+            command["expectedNativeWriterTurnId"] = json!(turn);
+        }
+        let result = response(
+            self.change("scheduleCompleteAtomicExperimental", command)
+                .await?,
+        )?;
         if result["ok"] != true {
             return Err(required(&result, "code")?.into());
         }
@@ -1711,6 +1729,25 @@ pub(super) async fn blocking<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_latest_finished_exchange_can_recover_a_delivery() {
+        let message = json!({"role":"assistant","taskId":"task","turnId":"turn_1",
+            "deliveryId":"d1","ts":42,"content":"done"});
+        let ok = js::from_serde(&message);
+        assert_eq!(
+            completed_delivery(std::slice::from_ref(&ok)),
+            Some(json!({
+                "taskId":"task","turnId":"turn_1","deliveryId":"d1","endedAt":42.0
+            }))
+        );
+        for flag in ["error", "partial", "_interim", "inherited"] {
+            let mut invalid = message.clone();
+            invalid[flag] = json!(true);
+            assert!(completed_delivery(&[ok.clone(), js::from_serde(&invalid)]).is_none());
+        }
+        assert!(completed_delivery(&[ok, js::from_serde(&json!({"role":"user"}))]).is_none());
+    }
 
     #[test]
     fn unattended_recovery_detection_matches_payload_client_msg_id_on_sr_receipts() {

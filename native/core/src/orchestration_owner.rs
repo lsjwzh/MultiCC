@@ -18,7 +18,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 /// Incremented whenever owner semantics change, even if framing is unchanged.
-pub const OWNER_PROTOCOL_VERSION: u32 = 33;
+pub const OWNER_PROTOCOL_VERSION: u32 = 34;
 
 /// Maximum time to wait for the owner to answer one framed request.
 ///

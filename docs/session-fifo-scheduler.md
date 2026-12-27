@@ -96,6 +96,12 @@ queue events.
 - Duplicate completion is harmless after the active reference is cleared.
 - A recovered `D` completes only when its task/timestamp facts correlate to the
   current active entry. A stale or missing verdict returns to assessment.
+- Native chat stores the turn end time with its verdict and releases the
+  stopped or parked writer in the same transaction that completes the delivery.
+  For older rows with a recorded `D` and a stranded active delivery, the next
+  claim can use the latest complete assistant reply to verify the turn, task,
+  delivery and time against the acknowledged attempt. An active turn, a writer
+  or an open question prevents this repair.
 - Pending outbox entries alone never fabricate a legacy active task. Only an
   explicit recovered non-D classify fact can rebuild one.
 - Delivery recovery may briefly hold a lease while acknowledgement is settled,
@@ -113,9 +119,9 @@ Every action requires `{ "confirm": true }`.
 - Skip/cancel/resolve record an explicit operator decision before advancing.
 - `cancel_queued` removes one pending queue entry; the UI exposes this as a
   close icon rather than a textual “cancel” action.
-- `insert_queued` promotes one pending entry to the queue head and immediately
-  ticks the pump. It never interrupts active work or bypasses classify; it
-  starts immediately only when the classify gate already permits a normal item.
+- `insert_queued` promotes one pending entry to the queue head and wakes the
+  scheduler. Native chat requests cancellation of a running turn. The priority
+  entry stays pending until the scheduler can safely claim it.
 - `reorder_queued` moves one pending entry to a new position
   (`{ entryId, toIndex }`, or `direction: "up" | "down"`). It is ordering only:
   no cancel, no tick, and it leaves the admission `sequence` of every entry

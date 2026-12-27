@@ -911,6 +911,27 @@ fn complete_inner(
         JsValue::String(_) => old_category.clone(),
         _ => return Err(err("invalid session work category")),
     };
+    // Clearing the writer in a separate owner request used to leave a
+    // delivered entry active forever if the gateway lost that reply.
+    if let Some(turn) = input.get("expectedNativeWriterTurnId") {
+        let active = record::parse(
+            snapshot["activeTurnJson"]
+                .as_str()
+                .ok_or("invalid active turn")?,
+        )?;
+        if !atomic
+            || !input["expectedDeliveryId"].is_string()
+            || !turn.is_string()
+            || input["dispatchOutcome"]["turnId"] != *turn
+            || !session_work_state::complete_native_writer(
+                &mut category,
+                &active,
+                &crate::js::from_serde(turn),
+            )?
+        {
+            return Ok(json!({"resultJson":r#"{"ok":false,"code":"writer_lease_stale"}"#}));
+        }
+    }
     if matches!(category, JsValue::String(_)) {
         category = class.clone();
     } else {
