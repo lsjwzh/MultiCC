@@ -596,13 +596,29 @@ fn commit_impl(
             object.keys().any(|key| {
                 !matches!(
                     key.as_str(),
-                    "expectedRevision" | "expectedDataVersion" | "at" | "updatedAt" | "facts"
+                    "expectedRevision"
+                        | "expectedDataVersion"
+                        | "at"
+                        | "updatedAt"
+                        | "facts"
+                        | "skipSessionIds"
                 )
             })
         })
     {
         return Err(err("unsupported owned recovery parameter"));
     }
+    let skip_sessions: std::collections::HashSet<&str> = match input.get("skipSessionIds") {
+        None | Some(serde_json::Value::Null) => std::collections::HashSet::new(),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .ok_or_else(|| err("invalid skipSessionIds entry"))
+            })
+            .collect::<Result<std::collections::HashSet<_>>>()?,
+        Some(_) => return Err(err("invalid skipSessionIds parameter")),
+    };
     let expected_revision = input["expectedRevision"]
         .as_u64()
         .ok_or_else(|| err("expectedRevision required"))?;
@@ -693,6 +709,9 @@ fn commit_impl(
                         .as_str()
                         .ok_or_else(|| err("invalid owned recovery category"))?,
                 )?;
+                if skip_sessions.contains(session) {
+                    continue;
+                }
                 if matches!(category.get("nativeWriter"), Some(JsValue::Object(_))) {
                     continue;
                 }
@@ -1210,6 +1229,98 @@ mod tests {
             "frozen"
         );
         drop(external);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn owned_commit_skip_session_ids_leaves_live_running_session_unfrozen() {
+        let mut random = [0_u8; 12];
+        getrandom::fill(&mut random).unwrap();
+        let name = random
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let dir = std::env::temp_dir().join(format!("multicc-recover-skip-{name}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("orchestration.sqlite");
+        let mut store = super::super::Store::open(
+            path.to_str().unwrap(),
+            None,
+            1,
+            RetentionPolicy::default(),
+        )
+        .unwrap();
+        let live_sched = json!({
+            "sessionId": "live-sess",
+            "state": "running",
+            "classifyState": "P",
+            "active": {"entryId": "e1", "taskId": "t1", "startedAt": 100}
+        });
+        let dead_sched = json!({
+            "sessionId": "dead-sess",
+            "state": "running",
+            "classifyState": "E",
+            "active": {"entryId": "e2", "taskId": "t2", "startedAt": 100}
+        });
+        {
+            let db = store.conn().unwrap();
+            super::super::write_record_json(db, "sessionSchedules", "live-sess", &live_sched.to_string()).unwrap();
+            super::super::write_record_json(db, "sessionSchedules", "dead-sess", &dead_sched.to_string()).unwrap();
+        }
+        let prepared = owned_prepare(
+            &mut store,
+            &json!({
+                "entries": [
+                    {
+                        "sessionId": "dead-sess",
+                        "initial": {
+                            "pendingQuestionJson": "null",
+                            "activeTurnJson": "null",
+                            "categoryJson": r#"{"classifyState":"E","recoveryRecordType":null}"#
+                        }
+                    },
+                    {
+                        "sessionId": "live-sess",
+                        "initial": {
+                            "pendingQuestionJson": "null",
+                            "activeTurnJson": r#"{"_currentTaskId":"t1"}"#,
+                            "categoryJson": r#"{"classifyState":"P","startedAt":100,"recoveryRecordType":null}"#
+                        }
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+        assert!(prepared["sessions"].as_array().unwrap().is_empty());
+
+        let command = json!({
+            "expectedRevision": prepared["state"]["revision"],
+            "expectedDataVersion": prepared["dataVersion"],
+            "at": 500,
+            "updatedAt": 500,
+            "facts": prepared["facts"],
+            "skipSessionIds": ["live-sess"]
+        });
+        owned_commit(&mut store, &command).unwrap();
+
+        let live_after = serde_json::from_str::<serde_json::Value>(
+            &super::super::record::get_json(store.conn().unwrap(), "sessionSchedules", "live-sess", &[])
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let dead_after = serde_json::from_str::<serde_json::Value>(
+            &super::super::record::get_json(store.conn().unwrap(), "sessionSchedules", "dead-sess", &[])
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(live_after["state"], "running", "live session must not be frozen");
+        assert!(live_after["active"].is_object());
+        assert_eq!(dead_after["state"], "idle", "dead session must still be recovered");
+        assert!(dead_after["active"].is_null());
+
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
