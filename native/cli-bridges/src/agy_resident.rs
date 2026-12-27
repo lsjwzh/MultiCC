@@ -98,11 +98,23 @@ impl Process {
             cmd.args(["--input-format", "stream-json"])
                 .stdin(Stdio::piped());
         }
-        let mut child = cmd
-            .stdout(Stdio::piped())
+        cmd.stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        // A just-copied script can transiently reject exec with ETXTBSY on
+        // some filesystems; the busy state lasts milliseconds, so retry
+        // briefly instead of failing the whole delivery.
+        let mut attempts = 0;
+        let mut child = loop {
+            match cmd.spawn() {
+                Ok(child) => break child,
+                Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy && attempts < 20 => {
+                    attempts += 1;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(err) => return Err(err),
+            }
+        };
         let (tx, lines) = mpsc::channel(32);
         tokio::spawn(collect(child.stdout.take().unwrap(), false, tx.clone()));
         tokio::spawn(collect(child.stderr.take().unwrap(), true, tx));
