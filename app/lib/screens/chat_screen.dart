@@ -594,7 +594,7 @@ class _ChatViewState extends State<ChatView> {
     try {
       final status = await SessionService(
         settings: widget.settings,
-      ).fetchMergeStatus(sessionId, refresh: true);
+      ).fetchMergeStatus(sessionId);
       if (!mounted || _polledSession != sessionId) return;
       setState(() => _mergeStatus = status);
       _maybeWarnBehind();
