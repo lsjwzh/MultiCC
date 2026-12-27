@@ -1244,13 +1244,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("multicc-recover-skip-{name}"));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("orchestration.sqlite");
-        let mut store = super::super::Store::open(
-            path.to_str().unwrap(),
-            None,
-            1,
-            RetentionPolicy::default(),
-        )
-        .unwrap();
+        let mut store =
+            super::super::Store::open(path.to_str().unwrap(), None, 1, RetentionPolicy::default())
+                .unwrap();
         let live_sched = json!({
             "sessionId": "live-sess",
             "state": "running",
@@ -1265,8 +1261,20 @@ mod tests {
         });
         {
             let db = store.conn().unwrap();
-            super::super::write_record_json(db, "sessionSchedules", "live-sess", &live_sched.to_string()).unwrap();
-            super::super::write_record_json(db, "sessionSchedules", "dead-sess", &dead_sched.to_string()).unwrap();
+            super::super::write_record_json(
+                db,
+                "sessionSchedules",
+                "live-sess",
+                &live_sched.to_string(),
+            )
+            .unwrap();
+            super::super::write_record_json(
+                db,
+                "sessionSchedules",
+                "dead-sess",
+                &dead_sched.to_string(),
+            )
+            .unwrap();
         }
         let prepared = owned_prepare(
             &mut store,
@@ -1305,20 +1313,36 @@ mod tests {
         owned_commit(&mut store, &command).unwrap();
 
         let live_after = serde_json::from_str::<serde_json::Value>(
-            &super::super::record::get_json(store.conn().unwrap(), "sessionSchedules", "live-sess", &[])
-                .unwrap()
-                .unwrap(),
+            &super::super::record::get_json(
+                store.conn().unwrap(),
+                "sessionSchedules",
+                "live-sess",
+                &[],
+            )
+            .unwrap()
+            .unwrap(),
         )
         .unwrap();
         let dead_after = serde_json::from_str::<serde_json::Value>(
-            &super::super::record::get_json(store.conn().unwrap(), "sessionSchedules", "dead-sess", &[])
-                .unwrap()
-                .unwrap(),
+            &super::super::record::get_json(
+                store.conn().unwrap(),
+                "sessionSchedules",
+                "dead-sess",
+                &[],
+            )
+            .unwrap()
+            .unwrap(),
         )
         .unwrap();
-        assert_eq!(live_after["state"], "running", "live session must not be frozen");
+        assert_eq!(
+            live_after["state"], "running",
+            "live session must not be frozen"
+        );
         assert!(live_after["active"].is_object());
-        assert_eq!(dead_after["state"], "idle", "dead session must still be recovered");
+        assert_eq!(
+            dead_after["state"], "idle",
+            "dead session must still be recovered"
+        );
         assert!(dead_after["active"].is_null());
 
         drop(store);

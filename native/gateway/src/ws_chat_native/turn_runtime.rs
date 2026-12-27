@@ -736,10 +736,8 @@ fn holder_pid(holder: &V) -> Option<u32> {
 async fn finish_reap(app: &App, fenced_sessions: &HashSet<String>, min_age_ms: Option<i64>) {
     let root = app.data_root.clone();
     let fenced = fenced_sessions.clone();
-    if let Err(error) = shell::blocking(move || {
-        reclaim_orphan_workspace_leases(&root, &fenced, min_age_ms)
-    })
-    .await
+    if let Err(error) =
+        shell::blocking(move || reclaim_orphan_workspace_leases(&root, &fenced, min_age_ms)).await
     {
         eprintln!("[multicc-gateway] orphan workspace lease reclaim failed: {error}");
     }
@@ -1364,12 +1362,16 @@ mod tests {
 
         let tasks = shell::task_store(&root).expect("reopen task store");
         assert_eq!(
-            tasks.delivery_record("workspace:lease", "ws_fresh").unwrap()["state"],
+            tasks
+                .delivery_record("workspace:lease", "ws_fresh")
+                .unwrap()["state"],
             "running",
             "fresh lease must stay untouched during periodic reclaim"
         );
         assert_eq!(
-            tasks.delivery_record("workspace:lease", "ws_stale").unwrap()["state"],
+            tasks
+                .delivery_record("workspace:lease", "ws_stale")
+                .unwrap()["state"],
             "released",
             "stale orphan lease must be reclaimed"
         );
