@@ -850,11 +850,21 @@ class AirQuickComposer extends StatefulWidget {
     this.autofocus = false,
     this.docked = false,
     this.lastRuntime,
+    this.initialText,
+    this.initialRuntime,
+    this.initialRoles,
+    this.initialUnattended,
   });
 
   /// 快照里的最近一次运行时（`AirSnapshot.lastRuntime`）。新任务的线路从它起步，
   /// 用户在胶囊里自己改过就不再被后台刷新覆盖（同 Web quickRuntimeDirty）。
   final Map<String, dynamic>? lastRuntime;
+
+  /// 创建失败后从会话页点「返回修改」时带回来的草稿，免得用户重打一遍。
+  final String? initialText;
+  final AirTaskRuntime? initialRuntime;
+  final List<AirRoleBinding>? initialRoles;
+  final Map<String, dynamic>? initialUnattended;
 
   /// 角色库（`/api/agent-presets`）要走服务地址和令牌，角色编辑器需要它。
   final SettingsService settings;
@@ -938,6 +948,36 @@ class _AirQuickComposerState extends State<AirQuickComposer> {
     );
     _runtime = AirTaskRuntime(cli: cli);
     _followLastRuntime();
+    if (widget.initialText != null && widget.initialText!.isNotEmpty) {
+      _controller.text = widget.initialText!;
+      _controller.selection = TextSelection.collapsed(
+        offset: _controller.text.length,
+      );
+      if (widget.docked) _expanded = true;
+    }
+    if (widget.initialRuntime != null) {
+      _runtime = widget.initialRuntime!;
+      _runtimeDirty = true;
+    }
+    if (widget.initialRoles != null && widget.initialRoles!.isNotEmpty) {
+      _roles = List<AirRoleBinding>.from(widget.initialRoles!);
+    }
+    if (widget.initialUnattended != null &&
+        widget.initialUnattended!.isNotEmpty) {
+      _unattended = true;
+      final goal = widget.initialUnattended!['goal'];
+      if (goal is String && goal.isNotEmpty) {
+        _unattendedGoalCtrl.text = goal;
+      }
+      final criteria = widget.initialUnattended!['criteria'];
+      if (criteria is List && criteria.isNotEmpty) {
+        _unattendedCriteriaCtrl.text = criteria.map((e) => '$e').join('\n');
+      }
+      final maxMin = widget.initialUnattended!['maxDurationMinutes'];
+      if (maxMin is num && maxMin > 0) {
+        _unattendedDurationCtrl.text = '${maxMin.toInt()}';
+      }
+    }
     // 新任务默认从「最近用过的那套」起步，那套常常是某份预设的池子：药丸要
     // 说出预设名，所以先把跨端共享的预设表取回来，取到/变了就重画。
     runConfigPresetCatalog.addListener(_onPresetCatalog);

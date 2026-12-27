@@ -149,9 +149,15 @@ class _MainShellState extends State<MainShell> {
               Positioned.fill(
                 child: ChatLoadingView(
                   title: pending.title,
+                  dirName: pending.dirName,
+                  initialUserText: pending.initialUserText,
+                  status: pending.statusText,
                   error: pending.error,
+                  capacityExceeded: pending.capacityExceeded,
                   onRetry: mgr.retryPendingChatOpen,
                   onClose: mgr.cancelPendingChatOpen,
+                  onOpenCapacityCleanup: pending.onOpenCapacityCleanup,
+                  onEditDraft: pending.onEditDraft,
                 ),
               ),
           ],
@@ -206,22 +212,27 @@ class _ChatSheetState extends State<_ChatSheet>
   @override
   void initState() {
     super.initState();
+    final mgr = context.read<SessionManager>();
+    final skipEntrance = mgr.consumeSkipChatSheetEntrance();
     _anim = AnimationController(
       vsync: this,
       lowerBound: 0,
       upperBound: 1,
+      value: skipEntrance ? 1.0 : 0.0,
       duration: const Duration(milliseconds: 260),
     );
     // Entrance: 直接从屏幕下沿升到满屏（默认展开，没有「盖内容区」的中间位）。
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        _anim.animateTo(1.0, curve: Curves.easeOutCubic);
-      }
-    });
+    // 若刚从全屏的 PendingChatOpen 无缝接管过来，则直接满屏，避免底下的首页闪一下。
+    if (!skipEntrance) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _anim.animateTo(1.0, curve: Curves.easeOutCubic);
+        }
+      });
+    }
     // 返回键、以及首页的 ☰ 要「先收对话再干下一件事」时走这条路（见
     // SessionManager.requestCloseChat）：直接把 activeSession 清掉，这一层会被
     // 从树上抽走 —— 它是「啪」地消失，不是滑下去。
-    final mgr = context.read<SessionManager>();
     _mgr = mgr;
     mgr.chatCollapseHandler = _collapse;
   }
