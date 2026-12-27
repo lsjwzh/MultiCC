@@ -54,24 +54,70 @@ pub fn is_service_log_name(name: &str) -> bool {
 }
 
 pub fn read_latest_log_diagnosis(dir: &Path) -> Option<(&'static str, &'static str, String)> {
-    let mut latest: Option<String> = None;
-    for entry in std::fs::read_dir(dir).ok()? {
-        let Ok(entry) = entry else { continue };
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if !is_service_log_name(&name) {
-            continue;
-        }
-        if latest.as_ref().is_none_or(|prev| name > *prev) {
-            latest = Some(name);
-        }
-    }
-    let file = dir.join(latest?);
+    let latest = sorted_service_log_names(dir)?.into_iter().next()?;
+    let file = dir.join(latest);
     let bytes = std::fs::read(file).ok()?;
     let content = String::from_utf8_lossy(&bytes);
     let (code, reason, detail) = diagnosis(&JsString::from(content.as_ref()))?;
     Some((code, reason, detail.to_string_lossy()))
+}
+
+fn sorted_service_log_names(dir: &Path) -> Option<Vec<String>> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name().into_string().ok()?;
+            is_service_log_name(&name).then_some(name)
+        })
+        .collect();
+    names.sort_by(|a, b| b.cmp(a));
+    Some(names)
+}
+
+/// Inspect a single `natfrp-service` log body for whether `tunnel_name`'s most
+/// recent lifecycle event is an automatic shutdown by SakuraLauncher.
+///
+/// Returns `Some(true)` if the tunnel was auto-closed (`隧道持续启动失败, 已关闭该隧道`
+/// or `由于出现严重错误, 已关闭该隧道`) with no subsequent start (`开始加载隧道配置`).
+/// Returns `Some(false)` if the tunnel was started more recently (e.g. a user later
+/// restarted or manually stopped it). Returns `None` if this log has no decisive event
+/// for `tunnel_name`.
+pub fn tunnel_auto_closed_in_log(content: &str, tunnel_name: &str) -> Option<bool> {
+    let name = tunnel_name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let marker = format!(" Tunnel/{name} ");
+    for line in content.lines().rev().take(2000) {
+        if !line.contains(&marker) {
+            continue;
+        }
+        if line.contains("隧道持续启动失败, 已关闭该隧道")
+            || line.contains("由于出现严重错误, 已关闭该隧道")
+        {
+            return Some(true);
+        }
+        if line.contains("开始加载隧道配置") {
+            return Some(false);
+        }
+    }
+    None
+}
+
+pub fn read_latest_tunnel_auto_closed(dir: &Path, tunnel_name: &str) -> bool {
+    let Some(names) = sorted_service_log_names(dir) else {
+        return false;
+    };
+    for name in names.into_iter().take(2) {
+        let Ok(bytes) = std::fs::read(dir.join(name)) else {
+            continue;
+        };
+        let content = String::from_utf8_lossy(&bytes);
+        if let Some(closed) = tunnel_auto_closed_in_log(&content, tunnel_name) {
+            return closed;
+        }
+    }
+    false
 }
 
 pub fn parse_launcher_token_json(raw: &str) -> Option<String> {
@@ -139,11 +185,33 @@ pub async fn diagnose_dir_bounded(
 pub async fn read_launcher_token_bounded(path: PathBuf, timeout: Duration) -> Option<String> {
     run_bounded_fs(path, timeout, read_launcher_token_file).await
 }
-const PATTERNS: [(&str, &str, &str); 4] = [
+
+pub async fn was_tunnel_auto_closed_bounded(
+    dir: PathBuf,
+    tunnel_name: String,
+    timeout: Duration,
+) -> bool {
+    run_bounded_fs(dir, timeout, move |path| {
+        Some(read_latest_tunnel_auto_closed(path, &tunnel_name))
+    })
+    .await
+    .unwrap_or(false)
+}
+const PATTERNS: [(&str, &str, &str); 6] = [
     (
         "流量已耗尽",
         "traffic_exhausted",
         "SakuraFrp 流量耗尽（签到或购买流量后重启隧道）",
+    ),
+    (
+        "只允许中国内地客户端",
+        "region_blocked",
+        "SakuraFrp 节点仅允许中国内地 IP，疑似走了代理（请将 frpc 与相关域名设为直连）",
+    ),
+    (
+        "隧道持续启动失败",
+        "startup_failed_closed",
+        "SakuraFrp 隧道连续启动失败已被自动关闭",
     ),
     (
         "登录节点失败",
@@ -325,5 +393,67 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(recovered, Some("ok"));
+    }
+
+    #[test]
+    fn diagnosis_detects_region_blocked_and_startup_failed_closed() {
+        let region = JsString::from(
+            "frpc[macair_ssh|Info] 该节点只允许中国内地客户端启动隧道，当前 IP 103.151.173.201 不符合要求 [-3]\n\
+             2026-12-25 20:02:34 Error Tunnel/macair_ssh 由于出现严重错误, 已关闭该隧道\n\
+             2026-12-25 20:02:34 Info Tunnel/macair_ssh frpc 已退出\n",
+        );
+        let (code, reason, detail) = diagnosis(&region).expect("should detect region_blocked");
+        assert_eq!(code, "region_blocked");
+        assert!(reason.contains("中国内地"));
+        assert!(detail.to_string_lossy().contains("103.151.173.201"));
+
+        let closed = JsString::from(
+            "2026-12-27 15:20:38 Warn Tunnel/multicc 隧道配置加载失败: tls: failed\n\
+             2026-12-27 15:20:38 Error Tunnel/multicc 隧道持续启动失败, 已关闭该隧道\n",
+        );
+        let (code, reason, _) = diagnosis(&closed).expect("should detect startup_failed_closed");
+        assert_eq!(code, "startup_failed_closed");
+        assert!(reason.contains("自动关闭"));
+    }
+
+    #[test]
+    fn tunnel_auto_closed_distinguishes_auto_close_from_manual_stop_and_other_tunnels() {
+        // Case 1: Startup failed auto-close.
+        let startup_fail = "\
+2026-12-27 15:19:16 Info Tunnel/multicc 开始加载隧道配置
+2026-12-27 15:20:38 Error Tunnel/multicc 隧道持续启动失败, 已关闭该隧道
+";
+        assert_eq!(tunnel_auto_closed_in_log(startup_fail, "multicc"), Some(true));
+        assert_eq!(tunnel_auto_closed_in_log(startup_fail, "multicc2"), None);
+        assert_eq!(tunnel_auto_closed_in_log(startup_fail, "macprocn"), None);
+
+        // Case 2: Fatal error auto-close followed by frpc exit.
+        let fatal = "\
+2026-12-25 19:00:00 Info Tunnel/macair_ssh 开始加载隧道配置
+2026-12-25 20:02:34 Error Tunnel/macair_ssh 由于出现严重错误, 已关闭该隧道
+2026-12-25 20:02:34 Info Tunnel/macair_ssh frpc 已退出
+";
+        assert_eq!(tunnel_auto_closed_in_log(fatal, "macair_ssh"), Some(true));
+
+        // Case 3: Auto-closed earlier, then manually restarted and later manually stopped.
+        let manual_stop = "\
+2026-12-27 15:20:38 Error Tunnel/multicc 隧道持续启动失败, 已关闭该隧道
+2026-12-27 16:39:28 Info Tunnel/multicc 开始加载隧道配置
+2026-12-27 17:00:00 Info Tunnel/multicc frpc 已退出
+";
+        assert_eq!(tunnel_auto_closed_in_log(manual_stop, "multicc"), Some(false));
+
+        // Case 4: Across midnight log rotation, falls back to previous day's log.
+        let dir = temp_dir("multicc-sakura-autoclosed");
+        std::fs::write(dir.join("natfrp-service.20261226.log"), startup_fail).unwrap();
+        std::fs::write(
+            dir.join("natfrp-service.20261227.log"),
+            "2026-12-27 00:01:00 Info Tunnel/macprocn 开始加载隧道配置\n",
+        )
+        .unwrap();
+        assert!(read_latest_tunnel_auto_closed(&dir, "multicc"));
+        assert!(!read_latest_tunnel_auto_closed(&dir, "macprocn"));
+        assert!(!read_latest_tunnel_auto_closed(&dir, "other_pc_tunnel"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
