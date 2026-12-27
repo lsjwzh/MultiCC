@@ -113,6 +113,41 @@ pub(super) fn history_page(
     (page, has_more, scoped, appended_live_tail, token_usage)
 }
 
+pub(super) fn latest_turn_id(stored: &super::Stored) -> Option<String> {
+    stored
+        .record
+        .get("taskState")
+        .and_then(|task| optional_text(task, "userInputSignalTurnId"))
+        .or_else(|| {
+            stored
+                .messages
+                .iter()
+                .rev()
+                .find_map(|row| optional_text(row, "turnId"))
+        })
+}
+
+pub(super) fn reconciled_task_state_seed(
+    stored: &super::Stored,
+    schedule_truth: Option<&SessionScheduleTruth>,
+    work_category: Option<&V>,
+    streaming: bool,
+) -> Option<V> {
+    let persisted_serde = stored.record.get("taskState").map(js::to_serde);
+    let work_category_serde = work_category.map(js::to_serde);
+    let latest_ts = task_state_reconcile::latest_success_assistant_ts_from_js(&stored.messages);
+    let reconciled = task_state_reconcile::reconcile_task_state(
+        persisted_serde.as_ref(),
+        schedule_truth,
+        work_category_serde.as_ref(),
+        streaming,
+        latest_ts,
+    );
+    let reconciled_js = (!reconciled.is_null()).then(|| js::from_serde(&reconciled));
+    let seed_facts = task_state_facts_for(stored, reconciled_js.as_ref());
+    chat_task_state_frame::seed(reconciled_js.as_ref(), &seed_facts)
+}
+
 // The opening burst carries every stream handle the chat frame needs in one hop.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn initial_frames(
@@ -130,19 +165,8 @@ pub(super) async fn initial_frames(
     let record = &stored.record;
     let cli = store::cli(record);
     let streaming = session.active.is_some();
-    let persisted_task = record.get("taskState");
-    let turn_id = session
-        .active
-        .as_ref()
-        .map(|active| active.id.clone())
-        .or_else(|| persisted_task.and_then(|task| optional_text(task, "userInputSignalTurnId")))
-        .or_else(|| {
-            stored
-                .messages
-                .iter()
-                .rev()
-                .find_map(|row| optional_text(row, "turnId"))
-        });
+    let active_turn_id = session.active.as_ref().map(|active| active.id.clone());
+    let turn_id = active_turn_id.clone().or_else(|| latest_turn_id(stored));
     let route = session
         .active
         .as_ref()
@@ -274,6 +298,7 @@ pub(super) async fn initial_frames(
     let mut frames = vec![value(json!({
         "type":"system", "subtype":"init", "cwd":stored.cwd, "session":id, "session_id":id,
         "cli":cli, "is_streaming":streaming, "taskShell":task_shell, "turnId":turn_id,
+        "activeTurnId":active_turn_id,
         "model":optional_text(&record,"model"), "effectiveModel":effective_model,
         "effort":optional_text(&record,"effort"), "effectiveEffort":effective_effort,
         "agent":optional_text(&record,"agent"), "providerRouteProtocolVersion":1,
@@ -286,19 +311,7 @@ pub(super) async fn initial_frames(
     let (page, has_more, scoped, appended_live_tail, token_usage) =
         history_page(id, session, archive, shell_history);
     let fitted = chat_history_frame::fit(&page, has_more, &Default::default());
-    let persisted_serde = stored.record.get("taskState").map(js::to_serde);
-    let work_category_serde = work_category.map(js::to_serde);
-    let latest_ts = task_state_reconcile::latest_success_assistant_ts_from_js(&stored.messages);
-    let reconciled = task_state_reconcile::reconcile_task_state(
-        persisted_serde.as_ref(),
-        schedule_truth,
-        work_category_serde.as_ref(),
-        streaming,
-        latest_ts,
-    );
-    let reconciled_js = (!reconciled.is_null()).then(|| js::from_serde(&reconciled));
-    let seed_facts = task_state_facts_for(stored, reconciled_js.as_ref());
-    let seed = chat_task_state_frame::seed(reconciled_js.as_ref(), &seed_facts);
+    let seed = reconciled_task_state_seed(stored, schedule_truth, work_category, streaming);
     let facts = chat_connect_replay::Facts {
         replay_messages: fitted.messages.len(),
         // A scoped page can merge durable rows from multiple executions, so a

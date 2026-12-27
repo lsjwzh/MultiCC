@@ -337,19 +337,25 @@ Widget classifyChip(SessionStatus? live, {bool showLabel = true}) {
 bool chatLivenessDeservesLine(String? state) =>
     state == 'working' || state == 'stalled';
 
-/// 分类条右侧两个动作药丸的显隐规则，一字对齐 web 的
-/// `can-mark-done = (state|P)==='W'` / `can-cancel-task = (state|P)==='P'`
-/// （public/chat-live-ui.js:366-367）。
+/// 分类条右侧两个动作药丸的显隐规则，对齐 web 的
+/// `can-mark-done = (state|P)==='W'` / `can-cancel-task = isStreaming && (state|P)==='P'`
+/// （public/chat-live-ui.js）。
 ///
 /// W（等待用户）给的是「✓ 执行成功」——一轮跑完了、在等人，用户可以替它收尾；
-/// P（处理中）给的是「✕ 取消」——让人在助手还在跑时能直接叫停。其余状态
-/// （D 完成 / E 出错 / B 后台等待 / C 历史续跑）两个按钮都不给：跑完了没什么可
-/// 取消的，出错了该走重试而不是标记成功。缺省（null/空）按 web 的 `|| 'P'`
-/// 兜底成 P —— 尚无判定时按钮给的是「能叫停」，不是「已完成」。
-({bool canMarkDone, bool canCancelTask}) classifyBarActions(String? state) {
+/// P（处理中）仅在真有在途回合（[isStreaming] == true）时给「✕ 取消」——
+/// classifyState 是异步语义读数，在 assessing、Aux 故障或调度恢复前可能停留在
+/// P，但此时并无可中止的在途回合，绝不能露出指向历史 turnId 的假取消按钮。
+/// 其余状态（D 完成 / E 出错 / B 后台等待 / C 历史续跑）两个按钮都不给。
+({bool canMarkDone, bool canCancelTask}) classifyBarActions(
+  String? state, {
+  bool isStreaming = false,
+}) {
   final s = (state ?? '').trim().toUpperCase();
   final normalized = s.isEmpty ? 'P' : s;
-  return (canMarkDone: normalized == 'W', canCancelTask: normalized == 'P');
+  return (
+    canMarkDone: normalized == 'W',
+    canCancelTask: isStreaming && normalized == 'P',
+  );
 }
 
 /// A small liveness pill for the chat status strip. `verdict` is the parsed

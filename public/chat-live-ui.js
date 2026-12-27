@@ -252,6 +252,11 @@
     // (goalState only; the letter stays D, the TaskBoard lifecycle untouched).
     const onMarkGoalAchieved = opts.onMarkGoalAchieved || null;
     const onCancelTask = opts.onCancelTask || null;
+    // Live streaming predicate owned by the host turn lifecycle: classifyState
+    // 'P' alone can persist during assessing, Aux outage, or stranded schedule
+    // recovery when no turn is actually running. The cancel pill only acts on
+    // a live in-flight turn.
+    const isStreamingFn = typeof opts.isStreaming === 'function' ? opts.isStreaming : null;
     // 「需要交互」→「达成目标」不占状态条位置：桌面悬停、触屏长按状态标签，
     // 浮出一个确认小窗（#ac-goal-pop，position:fixed 挂在 body 下，不被状态条
     // 的 overflow 裁掉），点「确认」才改。只在 bar 带 can-mark-goal 时生效。
@@ -756,6 +761,7 @@
       const normalizedGoal = String(goal || '').trim();
       if (!normalizedGoal) {
         bar.classList.remove('show', 'can-mark-done', 'can-mark-goal', 'can-cancel-task', 'aux-stale');
+        if (_cancelTaskBtn) _cancelTaskBtn.disabled = false;
         return;
       }
       const goalEl = doc.getElementById('ac-goal');
@@ -817,9 +823,19 @@
       const canMarkGoal = statusRegistry().succeededGoalTone?.(display.status, freshness?.goalState) === 'interact';
       bar.classList.toggle('can-mark-goal', canMarkGoal);
       goalPop.sync(canMarkGoal);
-      bar.classList.toggle('can-cancel-task', (classifyState || 'P') === 'P');
-      if ((classifyState || 'P') !== 'P' && _cancelTaskBtn) _cancelTaskBtn.disabled = false;
+      syncClassifyCancelAffordance();
       bar.classList.add('show');
+    }
+
+    function syncClassifyCancelAffordance() {
+      const bar = doc.getElementById('aux-classify-bar');
+      if (!bar) return;
+      const goal = String(lastVerdict?.goal || '').trim();
+      const isP = (lastVerdict?.classifyState || 'P') === 'P';
+      const streaming = isStreamingFn ? Boolean(isStreamingFn()) : false;
+      const canCancel = Boolean(goal) && isP && streaming;
+      bar.classList.toggle('can-cancel-task', canCancel);
+      if (!canCancel && _cancelTaskBtn) _cancelTaskBtn.disabled = false;
     }
 
     // Persistent transport-level liveness pill in the chat header. `verdict` is
@@ -2060,6 +2076,7 @@
       removeStreamTail,
       classifyDisplay,
       renderAuxClassify,
+      syncClassifyCancelAffordance,
       applyAuxVerdictStaleness,
       renderLiveness,
       pushDanmaku,

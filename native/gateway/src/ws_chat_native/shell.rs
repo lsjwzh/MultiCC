@@ -489,6 +489,22 @@ impl Default for AdmittedReceipt {
     }
 }
 
+pub(super) struct SubmitOutcome {
+    pub frame: V,
+    pub queue_frame: Option<V>,
+    pub sync_frames: Vec<V>,
+}
+
+impl SubmitOutcome {
+    pub(super) fn frame(frame: V) -> Self {
+        Self {
+            frame,
+            queue_frame: None,
+            sync_frames: Vec::new(),
+        }
+    }
+}
+
 pub(super) async fn submit(
     app: &Arc<App>,
     id: &str,
@@ -496,24 +512,26 @@ pub(super) async fn submit(
     route: ShellRoute<'_>,
     message: &V,
     control_task: Option<&str>,
-) -> (V, Option<V>) {
+) -> SubmitOutcome {
     let client_id = message.get("clientMsgId").cloned().unwrap_or(V::Undefined);
     let intent = chat::intent(message);
     if intent != Intent::Cancel {
         if let Err(error) = super::air_workspace::restore(app, id).await {
-            return (
-                submit_error("session_workspace_unavailable", &error, &client_id),
-                None,
-            );
+            return SubmitOutcome::frame(submit_error(
+                "session_workspace_unavailable",
+                &error,
+                &client_id,
+            ));
         }
     }
     let _lifecycle = app.native_chat.lock_lifecycle(id).await;
     let mut state = session.lock().await;
     if let Err(error) = lifecycle::refresh_chat(app, id, &mut state).await {
-        return (
-            submit_error("session_state_unavailable", &error, &client_id),
-            None,
-        );
+        return SubmitOutcome::frame(submit_error(
+            "session_state_unavailable",
+            &error,
+            &client_id,
+        ));
     }
     if state
         .active
@@ -527,10 +545,11 @@ pub(super) async fn submit(
     let owner = match app.session_records() {
         Ok(owner) => owner,
         Err(error) => {
-            return (
-                submit_error("session_state_unavailable", &error, &client_id),
-                None,
-            )
+            return SubmitOutcome::frame(submit_error(
+                "session_state_unavailable",
+                &error,
+                &client_id,
+            ));
         }
     };
     if !supported(&state) {
@@ -540,25 +559,25 @@ pub(super) async fn submit(
         } else {
             "Task shell delivery is unavailable".into()
         };
-        return (
-            submit_error("chat_route_unavailable", &detail, &client_id),
-            None,
-        );
+        return SubmitOutcome::frame(submit_error("chat_route_unavailable", &detail, &client_id));
     }
     let id = id.to_owned();
     let shell = route.id.map(ToOwned::to_owned);
     let control_task = control_task.map(ToOwned::to_owned);
+    let latest_turn = super::frames::latest_turn_id(&state.stored);
     let mut active = json!({"busy":state.active.is_some(),
         "turnId":state.active.as_ref().map(|turn| &turn.id),
-        "taskId":state.active.as_ref().and_then(|turn| turn.task.as_ref())
+        "taskId":state.active.as_ref().and_then(|turn| turn.task.as_ref()),
+        "latestTurnId":latest_turn
     });
     let root = app.data_root.clone();
     if matches!(intent, Intent::Work | Intent::Answer) {
         if let Err(error) = Provider::load(app, &state.stored.record, None).await {
-            return (
-                submit_error("chat_provider_unavailable", &error, &client_id),
-                None,
-            );
+            return SubmitOutcome::frame(submit_error(
+                "chat_provider_unavailable",
+                &error,
+                &client_id,
+            ));
         }
     }
     let submit_root = root.clone();
@@ -599,6 +618,7 @@ pub(super) async fn submit(
     })
     .await;
     let mut queue_frame = None;
+    let mut sync_frames = Vec::new();
     let err_client_id = client_id.clone();
     let result = match result {
         Ok((receipt, admitted)) => {
@@ -607,39 +627,118 @@ pub(super) async fn submit(
                     .publish(&id, super::value(admitted.notification), false);
             }
             queue_frame = admitted.queue_frame;
+            let mut already_ended_cancel = false;
+            let requested_cancel_turn = (intent == Intent::Cancel)
+                .then(|| receipt["payload"]["turnId"].as_str().map(ToOwned::to_owned))
+                .flatten();
             if intent == Intent::Cancel && receipt["status"] != "accepted" {
-                let cancelled = state.active.as_mut().and_then(super::Active::take_cancel);
-                if !cancelled.is_some_and(|cancelled| cancelled.send(()).is_ok()) {
-                    return (
-                        chat::Rejection::new("stale_control", "The task has moved to another turn")
+                match state.active.as_mut() {
+                    Some(active)
+                        if requested_cancel_turn.as_deref() == Some(active.id.as_str()) =>
+                    {
+                        match active.request_cancel() {
+                            super::CancelSignal::Signalled
+                            | super::CancelSignal::AlreadyCancelling => {}
+                            super::CancelSignal::AlreadyEnded => {
+                                already_ended_cancel = true;
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        let receipt_id = receipt["id"].as_str().unwrap_or_default().to_owned();
+                        if !receipt_id.is_empty() {
+                            let detail = json!({
+                                "code":"stale_control",
+                                "message":"The task has moved to another turn",
+                                "status":409
+                            });
+                            let reject_root = root.clone();
+                            let _ = blocking(move || {
+                                task_store(&reject_root)?
+                                    .settle_receipt(&json!({"receiptId":receipt_id,"error":detail}))
+                            })
+                            .await;
+                        }
+                        return SubmitOutcome::frame(
+                            chat::Rejection::new(
+                                "stale_control",
+                                "The task has moved to another turn",
+                            )
                             .frame(client_id),
-                        None,
-                    );
+                        );
+                    }
+                    None => {
+                        already_ended_cancel = true;
+                    }
                 }
             }
-            blocking(move || {
+            let sync_root = root.clone();
+            let sync_id = id.clone();
+            let sync_record = already_ended_cancel.then(|| state.stored.record.clone());
+            let settled = blocking(move || {
                 let receipt_id = required(&receipt, "id")?;
                 let settled = task_store(&root)?
                     .settle_receipt(&json!({"receiptId":receipt_id,"sessionId":id}))?;
-                Ok(chat::routed_frame(
+                let frame = chat::routed_frame(
                     required(&receipt, "shellId")?,
                     receipt_id,
                     required(&receipt, "taskId")?,
                     &id,
                     required(&settled["result"], "decision")?,
                     client_id,
-                ))
+                );
+                let sync_snapshot = if let Some(record) = sync_record {
+                    let orchestration_file = sync_root.join("orchestration.sqlite");
+                    orchestration_store::chat_connect_snapshot(&orchestration_file, &sync_id)
+                        .ok()
+                        .and_then(|(saved_question, _queue, schedule_truth)| {
+                            let question =
+                                super::question::from_saved(&record, saved_question).ok()?;
+                            Some((schedule_truth, question.category))
+                        })
+                } else {
+                    None
+                };
+                Ok((frame, sync_snapshot))
             })
-            .await
+            .await;
+            match settled {
+                Ok((frame, sync_snapshot)) => {
+                    if already_ended_cancel {
+                        let mut end_frame = json!({"type":"stream_end"});
+                        if let Some(turn_id) = requested_cancel_turn.as_deref() {
+                            end_frame["turnId"] = json!(turn_id);
+                        }
+                        sync_frames.push(super::value(end_frame));
+                        let (schedule_truth, work_category) = match sync_snapshot {
+                            Some((schedule_truth, category)) => (schedule_truth, Some(category)),
+                            None => (None, None),
+                        };
+                        if let Some(seed) = super::frames::reconciled_task_state_seed(
+                            &state.stored,
+                            schedule_truth.as_ref(),
+                            work_category.as_ref(),
+                            false,
+                        ) {
+                            sync_frames.push(seed);
+                        }
+                    }
+                    Ok(frame)
+                }
+                Err(error) => Err(error),
+            }
         }
         Err(error) => Err(error),
     };
     match result {
-        Ok(frame) => (frame, queue_frame),
-        Err(error) => (
-            attach_submit_client(delivery_error(&error), &err_client_id),
-            None,
-        ),
+        Ok(frame) => SubmitOutcome {
+            frame,
+            queue_frame,
+            sync_frames,
+        },
+        Err(error) => {
+            SubmitOutcome::frame(attach_submit_client(delivery_error(&error), &err_client_id))
+        }
     }
 }
 

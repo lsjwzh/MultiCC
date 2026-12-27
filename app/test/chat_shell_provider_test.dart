@@ -166,4 +166,106 @@ void main() {
       }
     },
   );
+
+  test(
+    'ChatProvider.cancel is a no-op when idle even if classifyState is P and deduplicates when streaming',
+    () async {
+      final previousHttpOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final sockets = <WebSocket>[];
+      final received = <Map<String, dynamic>>[];
+      server.listen((request) async {
+        if (WebSocketTransformer.isUpgradeRequest(request)) {
+          final socket = await WebSocketTransformer.upgrade(request);
+          sockets.add(socket);
+          socket.listen((raw) {
+            if (raw is String) {
+              received.add(jsonDecode(raw) as Map<String, dynamic>);
+            }
+          });
+          socket.add(
+            jsonEncode({
+              'type': 'system',
+              'subtype': 'init',
+              'is_streaming': false,
+              'session_id': 'native-id',
+              'taskShell': true,
+              'turnId': 'turn-old',
+              'activeTurnId': null,
+              'cli': 'codex',
+            }),
+          );
+          socket.add(
+            jsonEncode({
+              'type': 'task_state',
+              'goal': '发布版本',
+              'phase': 'verifying',
+              'classifyState': 'P',
+            }),
+          );
+          socket.add(
+            jsonEncode({'type': 'chat_history', 'messages': [], 'hasMore': false}),
+          );
+          return;
+        }
+        await request.drain<void>();
+        final Object data;
+        if (request.uri.path == '/api/task-shells') {
+          data = {'id': 'shell'};
+        } else if (request.uri.path.endsWith('/chat')) {
+          data = {'activeSessionId': 'source'};
+        } else if (request.uri.path.endsWith('/ws-ticket')) {
+          data = {'ticket': 'local-fixture', 'path': '/ws/chat'};
+        } else {
+          data = <String, dynamic>{};
+        }
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(jsonEncode(data));
+        await request.response.close();
+      });
+      SharedPreferences.setMockInitialValues({});
+      final settings = await SettingsService.getInstance();
+      await settings.save(host: 'http://127.0.0.1:${server.port}', token: '');
+      final provider = ChatProvider(
+        settings: settings,
+        sessionName: 'source',
+        sessionCwd: '/fixture',
+        initialCli: SessionCli.codex,
+        quotaService: FixtureQuota(settings),
+      );
+      try {
+        await until(() => provider.historyApplied && provider.classifyState == 'P');
+        expect(provider.isStreaming, isFalse);
+
+        // Idle cancel while classifyState == P must neither send cancel nor append 已取消.
+        provider.cancel();
+        provider.cancel();
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(received.where((m) => m['type'] == 'cancel'), isEmpty);
+        expect(provider.messages, isEmpty);
+
+        // Live turn starts -> cancel sends exactly one cancel and adds one system message.
+        sockets.last.add(
+          jsonEncode({'type': 'stream_start', 'turnId': 'turn-live'}),
+        );
+        await until(() => provider.isStreaming);
+        provider.cancel();
+        provider.cancel();
+        await until(() => received.any((m) => m['type'] == 'cancel'));
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        final cancels = received.where((m) => m['type'] == 'cancel').toList();
+        expect(cancels.length, 1);
+        expect(cancels.single['turnId'], 'turn-live');
+        expect(provider.messages.length, 1);
+      } finally {
+        provider.dispose();
+        for (final socket in sockets) {
+          await socket.close();
+        }
+        await server.close(force: true);
+        HttpOverrides.global = previousHttpOverrides;
+      }
+    },
+  );
 }

@@ -20,35 +20,48 @@ void main() {
   setUpAll(() => I18n.init('zh'));
 
   group('classifyBarActions', () {
-    test('W 只给执行成功，P 只给取消', () {
-      expect(classifyBarActions('W'), (
+    test('W 只给执行成功，P 仅在流式执行中给取消', () {
+      expect(classifyBarActions('W', isStreaming: true), (
         canMarkDone: true,
         canCancelTask: false,
       ));
-      expect(classifyBarActions('P'), (
+      expect(classifyBarActions('P', isStreaming: true), (
         canMarkDone: false,
         canCancelTask: true,
+      ));
+      expect(classifyBarActions('P', isStreaming: false), (
+        canMarkDone: false,
+        canCancelTask: false,
+      ));
+      // 默认 isStreaming = false：无在途回合时即使 classifyState 为 P 也不露取消。
+      expect(classifyBarActions('P'), (
+        canMarkDone: false,
+        canCancelTask: false,
       ));
     });
 
     test('大小写不敏感', () {
       expect(classifyBarActions('w').canMarkDone, isTrue);
-      expect(classifyBarActions('p').canCancelTask, isTrue);
+      expect(classifyBarActions('p', isStreaming: true).canCancelTask, isTrue);
+      expect(classifyBarActions('p', isStreaming: false).canCancelTask, isFalse);
     });
 
     test('其余状态两个都不给', () {
       for (final state in ['D', 'C', 'B', 'E']) {
-        final actions = classifyBarActions(state);
+        final actions = classifyBarActions(state, isStreaming: true);
         expect(actions.canMarkDone, isFalse, reason: state);
         expect(actions.canCancelTask, isFalse, reason: state);
       }
     });
 
-    test('缺省按 web 的 || P 兜底：能给的是「能叫停」而不是「已完成」', () {
+    test('缺省按 web 的 || P 兜底：仅在流式执行中给「能叫停」，绝不给「已完成」', () {
       for (final state in [null, '', '  ']) {
-        final actions = classifyBarActions(state);
-        expect(actions.canCancelTask, isTrue, reason: '$state');
-        expect(actions.canMarkDone, isFalse, reason: '$state');
+        final streamingActions = classifyBarActions(state, isStreaming: true);
+        expect(streamingActions.canCancelTask, isTrue, reason: '$state');
+        expect(streamingActions.canMarkDone, isFalse, reason: '$state');
+        final idleActions = classifyBarActions(state, isStreaming: false);
+        expect(idleActions.canCancelTask, isFalse, reason: '$state');
+        expect(idleActions.canMarkDone, isFalse, reason: '$state');
       }
     });
   });

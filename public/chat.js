@@ -636,6 +636,7 @@ const chatLiveUi = window.MultiCCChatLiveUi.createLiveUi({
   onMarkTurnSucceeded: markTurnSucceeded,
   onMarkGoalAchieved: markGoalAchieved,
   onCancelTask: cancelTaskFromBar,
+  isStreaming: () => isStreaming,
   // A stalled verdict is deliberately user-actionable only. The click sends
   // the same canonical cancel control as the normal Stop button; the next
   // message can then start a fresh turn.
@@ -1012,7 +1013,11 @@ async function markGoalAchieved() {
   }
 }
 function cancelTaskFromBar() {
-  if (!cancelStreaming()) addSystemMsg('正在取消…');  // cancelStreaming() already says it when a turn is live
+  if (!isStreaming) {
+    chatLiveUi.syncClassifyCancelAffordance?.();
+    return;
+  }
+  cancelStreaming();
 }
 function attachUsageLine(bubbleEl, usage, roleBreakdown) {
   return chatLiveUi.attachUsageLine(bubbleEl, usage, roleBreakdown);
@@ -1246,6 +1251,7 @@ function updateUI() {
   sendBtn.disabled = !connected;
   sendBtn.style.display = 'flex';
   cancelBtn.classList.toggle('show', isStreaming);
+  chatLiveUi.syncClassifyCancelAffordance?.();
   inputEl.disabled = !connected;
   pendingUserInputController.setConnected();
   syncTokenRate();
