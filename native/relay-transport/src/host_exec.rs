@@ -310,11 +310,17 @@ async fn handle_exec(
     };
 
     let timeout_ms = clamp_timeout_ms(req.timeout_ms);
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", &req.command]);
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("cmd.exe");
+        c.args(["/D", "/S", "/C"]);
+        c.as_std_mut().raw_arg(format!("\"{}\"", req.command));
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         c
-    } else {
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
         let mut c = Command::new("/bin/sh");
         c.args(["-c", &req.command]);
         c

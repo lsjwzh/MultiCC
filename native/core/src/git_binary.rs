@@ -418,8 +418,7 @@ pub fn resolve_git_binary(home: Option<&Path>) -> Option<PathBuf> {
 
 // libuv's realpath removes the Windows extended-length prefix. Keep that
 // representation for repo IDs and actor-bound Git paths, including UNC roots.
-#[cfg(any(windows, test))]
-pub(crate) fn windows_realpath_text(path: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn strip_windows_verbatim_str(path: &str) -> std::borrow::Cow<'_, str> {
     if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{unc}").into();
     }
@@ -430,6 +429,11 @@ pub(crate) fn windows_realpath_text(path: &str) -> std::borrow::Cow<'_, str> {
         }
     }
     path.into()
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn windows_realpath_text(path: &str) -> std::borrow::Cow<'_, str> {
+    strip_windows_verbatim_str(path)
 }
 
 /// Git for Windows accepts ordinary drive and UNC names. Keep canonical paths
@@ -449,6 +453,11 @@ pub fn strip_windows_verbatim(path: &Path) -> std::borrow::Cow<'_, Path> {
 pub fn command_in(cwd: &Path) -> Command {
     let mut cmd = Command::new(git_program());
     cmd.current_dir(strip_windows_verbatim(cwd));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
     cmd
 }
 

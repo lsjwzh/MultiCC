@@ -49,6 +49,7 @@ fn capture(req: &Value) -> Result<Value, &'static str> {
     let text = path.to_string_lossy();
     if !path.is_absolute()
         || text.starts_with(r"\\")
+        || text.starts_with("//")
         || text.get(2..).is_some_and(|s| s.contains(':'))
         || path.components().any(|c| matches!(c, Component::ParentDir))
     {

@@ -377,6 +377,29 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+#[cfg(any(windows, test))]
+fn windows_cmd_quote(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
+
+fn render_start_command(start_cmd: &str, token: &str, port: u64, windows: bool) -> String {
+    let quoted_token = if windows {
+        #[cfg(any(windows, test))]
+        {
+            windows_cmd_quote(token)
+        }
+        #[cfg(not(any(windows, test)))]
+        {
+            shell_quote(token)
+        }
+    } else {
+        shell_quote(token)
+    };
+    start_cmd
+        .replace("{authtoken}", &quoted_token)
+        .replace("{port}", &port.to_string())
+}
+
 async fn run_bounded_output(
     program: &Path,
     args: &[&str],
@@ -532,9 +555,7 @@ async fn restart_cli_provider(
         }
     }
 
-    let rendered = start_cmd
-        .replace("{authtoken}", &shell_quote(token))
-        .replace("{port}", &port.to_string());
+    let rendered = render_start_command(start_cmd, token, port, cfg!(windows));
     let log_file = std::env::temp_dir().join(format!("multicc-{provider}.log"));
     let log_display = log_file.to_string_lossy().into_owned();
 
@@ -566,22 +587,38 @@ async fn restart_cli_provider(
     }
     #[cfg(not(unix))]
     {
-        let _ = (&bin, &rendered);
-        let status = tokio::time::timeout(
-            Duration::from_secs(15),
-            Command::new("cmd")
-                .args(["/C", "start", "/B", &rendered])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status(),
-        )
-        .await
-        .map_err(|_| (500, "后台启动超时".to_owned()))?
-        .map_err(|e| (500, redact_secret(&format!("后台启动失败: {e}"), token)))?;
-        if !status.success() {
-            return Err((400, "后台启动失败".to_owned()));
+        let _ = &bin;
+        let sink = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_file)
+            .map_err(|e| (500, format!("打开隧道日志失败: {e}")))?;
+        let stderr_sink = sink
+            .try_clone()
+            .map_err(|e| (500, format!("打开隧道日志失败: {e}")))?;
+        let mut cmd = Command::new("cmd.exe");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.args(["/D", "/S", "/C"]);
+            cmd.as_std_mut().raw_arg(format!("\"{rendered}\""));
+            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
         }
+        #[cfg(not(windows))]
+        {
+            cmd.args(["/C", &rendered]);
+        }
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(sink))
+            .stderr(Stdio::from(stderr_sink))
+            .spawn()
+            .map_err(|e| (500, redact_secret(&format!("后台启动失败: {e}"), token)))?;
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
     }
 
     Ok(format!(
@@ -1043,5 +1080,27 @@ mod monitor_tests {
         assert!(!rt.record_probe("b", true, DEFAULT_FAIL_THRESHOLD));
         assert_eq!(rt.fail_streak, 0);
         assert!(rt.record_probe("b", false, 1));
+    }
+
+    #[test]
+    fn render_start_command_uses_windows_double_quotes_for_authtoken() {
+        assert_eq!(
+            render_start_command(
+                "natapp -authtoken={authtoken} -port={port}",
+                "tok-123",
+                3000,
+                true
+            ),
+            r#"natapp -authtoken="tok-123" -port=3000"#
+        );
+        assert_eq!(
+            render_start_command(
+                "natapp -authtoken={authtoken} -port={port}",
+                "tok-123",
+                3000,
+                false
+            ),
+            "natapp -authtoken='tok-123' -port=3000"
+        );
     }
 }

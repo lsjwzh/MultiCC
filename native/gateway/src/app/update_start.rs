@@ -70,6 +70,9 @@ fn handoff(launcher: &Path, request: worker::Request, force: bool) -> io::Result
         )?;
         writeln!(log, "__MULTICC_UPDATE_PLAN__ fetch verify install")?;
         log.sync_all()?;
+        // Close the staging log handle before renaming; Windows rejects
+        // renaming a file that still has an open handle (ERROR_SHARING_VIOLATION).
+        drop(log);
         fs::rename(output, &request.log)?;
         published = true;
         let output = fs::OpenOptions::new().append(true).open(&request.log)?;

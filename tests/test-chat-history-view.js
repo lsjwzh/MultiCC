@@ -1571,3 +1571,32 @@ test('user bubble timing & task tail stay legible on light Air surface (WCAG AA)
   assert.ok(userTiming, 'user message renders timing line');
   assert.equal(userTiming.children[0].title, '发送时间');
 });
+
+test('fixupLocalFileLinks strips RFC 8089 leading slash on Windows file:///C:/ URIs', () => {
+  const sandbox = {
+    location: { origin: 'http://127.0.0.1:3000' },
+    window: { withToken: url => url },
+    URL,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(LINKS_SOURCE, sandbox);
+
+  const makeLink = (href, text) => ({
+    dataset: {},
+    href,
+    title: '',
+    textContent: text,
+    getAttribute(name) { return name === 'href' ? href : null; },
+  });
+  const winUri = makeLink('file:///C:/Users/pan/report.png', 'file:///C:/Users/pan/report.png');
+  const unixUri = makeLink('file:///Users/pan/report.png', 'report.png');
+  const bareWin = makeLink('C:\\Users\\pan\\notes.md', 'notes.md');
+  const root = { querySelectorAll: () => [winUri, unixUri, bareWin] };
+
+  sandbox.window.MultiCCChatLocalLinks.fixupLocalFileLinks(root);
+  assert.equal(winUri.href, '/api/download?path=' + encodeURIComponent('C:/Users/pan/report.png'));
+  assert.equal(winUri.title, 'C:/Users/pan/report.png');
+  assert.equal(winUri.textContent, 'C:/Users/pan/report.png');
+  assert.equal(unixUri.href, '/api/download?path=' + encodeURIComponent('/Users/pan/report.png'));
+  assert.equal(bareWin.href, '/api/download?path=' + encodeURIComponent('C:\\Users\\pan\\notes.md'));
+});

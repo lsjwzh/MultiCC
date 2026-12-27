@@ -75,7 +75,7 @@ fn mirror_skills(home: &Path, global: &Path) -> io::Result<()> {
     }
     let skills = home.join("skills");
     match fs::symlink_metadata(&skills) {
-        Ok(st) if st.is_symlink() => {
+        Ok(st) if is_windows_or_unix_link(&st) => {
             if fs::canonicalize(&skills).ok() == Some(fs::canonicalize(global)?) {
                 return Ok(());
             }
@@ -83,8 +83,9 @@ fn mirror_skills(home: &Path, global: &Path) -> io::Result<()> {
             fs::remove_file(&skills)?;
             #[cfg(windows)]
             {
-                use std::os::windows::fs::FileTypeExt;
-                if st.file_type().is_symlink_dir() {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+                if st.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
                     fs::remove_dir(&skills)?;
                 } else {
                     fs::remove_file(&skills)?;
@@ -109,7 +110,23 @@ fn mirror_skills(home: &Path, global: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        std::os::windows::fs::symlink_dir(global, skills)
+        // NTFS directory junctions work without Administrator privileges or Developer Mode.
+        let target = fs::canonicalize(global).unwrap_or_else(|_| global.to_path_buf());
+        crate::codex_homes::junction::create(&target, &skills)
+            .or_else(|_| std::os::windows::fs::symlink_dir(global, &skills))
+    }
+}
+
+fn is_windows_or_unix_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.is_symlink()
     }
 }
 pub fn codex(

@@ -1233,15 +1233,10 @@ fn ensure_host_skills_link(home: &Path, account_dir: &Path) {
     }
     #[cfg(windows)]
     {
-        if std::os::windows::fs::symlink_dir(&src, &dst).is_err() {
-            let _ = std::process::Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(&dst)
-                .arg(&src)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+        // Use a native NTFS junction (no Developer Mode required, no cmd.exe console flash).
+        let target = fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
+        if crate::codex_homes::junction::create(&target, &dst).is_err() {
+            let _ = std::os::windows::fs::symlink_dir(&src, &dst);
         }
     }
 }

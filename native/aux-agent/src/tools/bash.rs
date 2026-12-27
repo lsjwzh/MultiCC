@@ -132,8 +132,11 @@ pub async fn run(ctx: &ToolContext, args: &Value) -> ToolOutput {
     };
     #[cfg(windows)]
     let mut cmd = {
-        let mut c = tokio::process::Command::new("cmd");
-        c.arg("/C").arg(command);
+        use std::os::windows::process::CommandExt;
+        let mut c = tokio::process::Command::new("cmd.exe");
+        c.args(["/D", "/S", "/C"]);
+        c.as_std_mut().raw_arg(format!("\"{command}\""));
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         c
     };
 

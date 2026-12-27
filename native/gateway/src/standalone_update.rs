@@ -189,6 +189,8 @@ async fn install(req: &Request, log: &mut File) -> Result<()> {
         let script = req.stage.join("install.ps1");
         async_fs::write(&script, include_bytes!("../../../install.ps1")).await?;
         let mut command = Command::new("powershell.exe");
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         command
             .args([
                 "-NoProfile",

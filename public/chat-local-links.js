@@ -27,7 +27,10 @@
       const p = stripServerOrigin(raw);
       if (!_LOCAL_LINK_RE.test(p)) return;
       link.dataset.fileFixed = '1';
-      const path = p.replace(/^file:\/\//, '');
+      // Windows RFC 8089 file:///C:/... URIs carry a leading slash before the drive letter.
+      const path = p
+        .replace(/^file:\/\/\/(?=[A-Za-z]:[\\/])/, '')
+        .replace(/^file:\/\//, '');
       link.href = withToken('/api/download?path=' + encodeURIComponent(path));
       // If the link text is the whole origin-prefixed URL, trim it to the file path;
       // an already-short label (file name) stays as-is.

@@ -251,21 +251,38 @@ fn agy_executable() -> PathBuf {
     if let Some(cmd) = std::env::var_os("AGY_CMD").filter(|v| !v.is_empty()) {
         return cmd.into();
     }
-    let name = if cfg!(windows) { "agy.exe" } else { "agy" };
-    let mut candidates = Vec::new();
-    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        candidates.push(PathBuf::from(home).join(".local/bin").join(name));
+    let names: &[&str] = if cfg!(windows) {
+        &["agy.exe", "agy.cmd", "agy.bat"]
+    } else {
+        &["agy"]
+    };
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
+    {
+        dirs.push(PathBuf::from(home).join(".local/bin"));
+    }
+    if cfg!(windows) {
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(local_app).join("agy/bin"));
+        }
     }
     if cfg!(target_os = "macos") {
-        candidates.extend([
-            PathBuf::from("/opt/homebrew/bin/agy"),
-            PathBuf::from("/usr/local/bin/agy"),
+        dirs.extend([
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
         ]);
     }
-    candidates
-        .into_iter()
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| name.into())
+    for dir in dirs {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    names[0].into()
 }
 pub async fn agy_query(
     pin: HashMap<String, String>,
@@ -279,6 +296,8 @@ pub async fn agy_query(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let mut stdin = child.stdin.take().ok_or("missing stdin")?;
     let mut reader = BufReader::new(child.stdout.take().ok_or("missing stdout")?).lines();

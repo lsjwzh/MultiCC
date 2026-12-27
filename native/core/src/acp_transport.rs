@@ -193,15 +193,17 @@ async fn read_acp_line<R: AsyncBufRead + Unpin>(
 
 /// Start one ACP agent. stderr stays attached to the parent, as in the Node bridge.
 pub fn spawn(options: SpawnOptions) -> std::io::Result<(Client, mpsc::UnboundedReceiver<Event>)> {
-    let mut child = Command::new(&options.binary)
-        .args(&options.args)
+    let mut cmd = Command::new(&options.binary);
+    cmd.args(&options.args)
         .current_dir(&options.cwd)
         .env_remove(crate::writer_group::WRITER_GUARD_FD_ENV)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let mut child = cmd.spawn()?;
     let mut stdin = child.stdin.take().expect("piped ACP stdin");
     let stdout = child.stdout.take().expect("piped ACP stdout");
     let (commands, mut controls) = mpsc::unbounded_channel();

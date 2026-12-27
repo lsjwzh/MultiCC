@@ -204,10 +204,13 @@ fn inspect_host_env(ctx: &ToolContext) -> Value {
             .unwrap_or(0);
         let server_log_exists = root.join("logs").join("server.log").is_file()
             || ctx.cwd.join("logs").join("server.log").is_file();
-        let home = ctx
-            .home_dir
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()));
+        let home = ctx.home_dir.clone().unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+                .map(PathBuf::from)
+                .unwrap_or_default()
+        });
         let cdpd_port_file = home.join(".multicc").join("cdpd").join("active-port");
         multicc = json!({
             "dataRootExists": root.is_dir(),
@@ -407,10 +410,13 @@ fn inspect_providers(ctx: &ToolContext, raw_target: &str) -> Result<Value, Strin
         .data_root
         .as_deref()
         .ok_or("MultiCC data_root is not configured for provider_check")?;
-    let home = ctx
-        .home_dir
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()));
+    let home = ctx.home_dir.clone().unwrap_or_else(|| {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+            .unwrap_or_default()
+    });
     let filter_id = raw_target.trim();
     let rows = provider_catalog::list(root, &home, "")
         .map_err(|()| "failed to read provider catalog".to_string())?;

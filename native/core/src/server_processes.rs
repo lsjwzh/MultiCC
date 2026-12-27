@@ -70,7 +70,17 @@ fn output(mut cmd: Command, timeout: Duration) -> io::Result<String> {
 pub fn table() -> io::Result<Vec<Record>> {
     if cfg!(windows) {
         let mut cmd = Command::new("powershell.exe");
-        cmd.args(["-NoProfile","-NonInteractive","-Command","Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CreationDate,CommandLine | ConvertTo-Json -Compress"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CreationDate,CommandLine | ConvertTo-Json -Compress",
+        ]);
         let raw = output(cmd, Duration::from_secs(10))?;
         let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(io::Error::other)?;
         let items = if let Some(items) = parsed.as_array() {
@@ -152,12 +162,32 @@ fn gateway_args(r: &Record, current: u32) -> Option<String> {
 pub fn gateway_needs_cwd(r: &Record, current: u32) -> bool {
     gateway_args(r, current).is_some()
 }
+fn normalize_compare_path(path: &str, windows: bool) -> String {
+    if !windows {
+        return path.to_owned();
+    }
+    let stripped = crate::git_binary::strip_windows_verbatim_str(path);
+    stripped.replace('/', "\\").to_ascii_lowercase()
+}
+
+fn contains_cwd_flag(args: &str, root_dir: &str, windows: bool) -> bool {
+    if !windows {
+        return format!(" {args} ").contains(&format!(" --cwd {root_dir} "));
+    }
+    let norm_args = normalize_compare_path(args, true);
+    let norm_root = normalize_compare_path(root_dir, true);
+    format!(" {norm_args} ").contains(&format!(" --cwd {norm_root} "))
+}
+
 pub fn gateway(r: &Record, c: &Config, current: u32, dir: Option<&str>) -> bool {
     let Some(args) = gateway_args(r, current) else {
         return false;
     };
-    dir == Some(c.root_dir.as_str())
-        || format!(" {args} ").contains(&format!(" --cwd {} ", c.root_dir))
+    let dir_matches = dir.is_some_and(|d| {
+        normalize_compare_path(d, cfg!(windows))
+            == normalize_compare_path(&c.root_dir, cfg!(windows))
+    });
+    dir_matches || contains_cwd_flag(&args, &c.root_dir, cfg!(windows))
 }
 // Preserve the legacy short circuit: only a serve-mode gateway or relative
 // Node entry can inspect cwd. Absolute Node entries do not need an OS lookup.
@@ -291,8 +321,14 @@ fn signal(r: &Record, name: &str, snapshot: &[Record]) -> io::Result<bool> {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let mut command = Command::new("taskkill.exe");
-        command.args(["/PID", &r.pid.to_string()]);
+        command
+            .args(["/PID", &r.pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         if name == "SIGKILL" {
             command.arg("/F");
         }
@@ -418,7 +454,8 @@ pub fn stop(c: &Config, current: u32, grace: Duration) -> io::Result<Vec<String>
     ))
 }
 pub fn root_config(root: &Path, exec_path: String) -> io::Result<Config> {
-    let root = std::fs::canonicalize(root)?;
+    let canonical = std::fs::canonicalize(root)?;
+    let root = crate::git_binary::strip_windows_verbatim(&canonical).into_owned();
     Ok(Config {
         root_dir: root.to_string_lossy().into_owned(),
         entry: PathBuf::from(&root)
@@ -427,4 +464,28 @@ pub fn root_config(root: &Path, exec_path: String) -> io::Result<Config> {
             .into_owned(),
         exec_path,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_cwd_flag_matches_case_insensitively_and_without_verbatim_prefix() {
+        assert!(contains_cwd_flag(
+            r"serve --cwd C:\Users\Pan\MultiCC --stdin-lifeline",
+            r"\\?\c:\users\pan\multicc",
+            true
+        ));
+        assert!(contains_cwd_flag(
+            "serve --cwd C:/Users/Pan/MultiCC --no-node",
+            r"C:\Users\pan\MultiCC",
+            true
+        ));
+        assert!(!contains_cwd_flag(
+            r"serve --cwd C:\Users\Pan\Other",
+            r"C:\Users\Pan\MultiCC",
+            true
+        ));
+    }
 }
