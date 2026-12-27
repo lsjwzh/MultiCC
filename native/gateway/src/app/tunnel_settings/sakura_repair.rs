@@ -50,8 +50,15 @@ struct Update {
 
 struct Target {
     id: i32,
+    name: String,
     remote: u16,
     local: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalMode {
+    RestartEnabled,
+    ReenableAutoClosed,
 }
 
 fn resolve(
@@ -93,15 +100,22 @@ fn resolve(
                 .is_some_and(|h| h.eq_ignore_ascii_case(host))
         }
     });
-    let id = candidates
-        .next()
-        .and_then(|t| id_text(&t["id"]).parse::<i32>().ok())
+    let matched = candidates.next().ok_or(NO_TARGET)?;
+    let id = id_text(&matched["id"])
+        .parse::<i32>()
+        .ok()
         .filter(|id| *id > 0)
         .ok_or(NO_TARGET)?;
     if candidates.next().is_some() {
         return Err(NO_TARGET);
     }
-    Ok(Target { id, remote, local })
+    let name = matched["name"].as_str().unwrap_or_default().to_owned();
+    Ok(Target {
+        id,
+        name,
+        remote,
+        local,
+    })
 }
 
 async fn target(home: &Path, pc: &Value) -> Result<Target> {
@@ -196,25 +210,39 @@ async fn set_enabled(client: &mut Client, id: i32, enabled: bool) -> Result<()> 
     Ok(())
 }
 
-fn check_local(t: &Tunnel, target: &Target) -> Result<()> {
+fn check_local(t: &Tunnel, target: &Target, auto_closed: bool) -> Result<LocalMode> {
     if t.id != target.id
-        || !t.enabled
         || t.kind != "tcp"
         || t.local_port != i32::from(target.local)
         || t.remote != target.remote.to_string()
-        || !matches!(t.state, 2 | 4)
     {
         return Err(NO_LOCAL);
     }
-    Ok(())
+    if t.enabled && matches!(t.state, 2 | 4) {
+        return Ok(LocalMode::RestartEnabled);
+    }
+    if !t.enabled && matches!(t.state, 0 | 4) && auto_closed {
+        return Ok(LocalMode::ReenableAutoClosed);
+    }
+    Err(NO_LOCAL)
 }
 
-async fn inspect(home: &Path, target: &Target) -> Result<(Client, Streaming<Update>)> {
+async fn inspect(home: &Path, target: &Target) -> Result<(Client, Streaming<Update>, LocalMode)> {
     let mut client = connect(home).await?;
     let mut stream = events(&mut client).await?;
     let t = wait_for(&mut stream, target.id, |_| true).await?;
-    check_local(&t, target)?;
-    Ok((client, stream))
+    let auto_closed = if !t.enabled && matches!(t.state, 0 | 4) && !target.name.is_empty() {
+        sakura_launcher::was_tunnel_auto_closed_bounded(
+            sakura_launcher::default_log_dir(home),
+            target.name.clone(),
+            sakura_launcher::DEFAULT_FS_PROBE_TIMEOUT,
+        )
+        .await
+    } else {
+        false
+    };
+    let mode = check_local(&t, target, auto_closed)?;
+    Ok((client, stream, mode))
 }
 
 async fn cycle(mut client: Client, mut stream: Streaming<Update>, id: i32) -> Result<String> {
@@ -238,18 +266,34 @@ async fn cycle(mut client: Client, mut stream: Streaming<Update>, id: i32) -> Re
     Ok(format!("已单独重启樱花隧道 {id}，等待公网复检"))
 }
 
+async fn reenable(mut client: Client, mut stream: Streaming<Update>, id: i32) -> Result<String> {
+    let started = timeout(Duration::from_secs(12), async {
+        set_enabled(&mut client, id, true).await?;
+        wait_for(&mut stream, id, |t| t.enabled && t.state == 2).await
+    })
+    .await;
+    if !matches!(started, Ok(Ok(_))) {
+        return Err("未确认目标隧道恢复运行，请检查 SakuraLauncher");
+    }
+    Ok(format!(
+        "检测到樱花隧道 {id} 被启动器自动关闭，已重新开启并等待公网复检"
+    ))
+}
+
 pub(super) async fn restart(home: &Path, pc: &Value) -> Result<String> {
     if sakura_launcher_app(home, pc["startCmd"].as_str()).is_none() {
         return Err(NO_LAUNCHER);
     }
     let target = target(home, pc).await?;
-    let (client, stream) = timeout(Duration::from_secs(4), inspect(home, &target))
+    let (client, stream, mode) = timeout(Duration::from_secs(6), inspect(home, &target))
         .await
         .map_err(|_| NO_LOCAL)??;
     // A disconnected HTTP caller must not strand a stopped tunnel.
-    tokio::spawn(cycle(client, stream, target.id))
-        .await
-        .map_err(|_| NO_LAUNCHER)?
+    let task = match mode {
+        LocalMode::RestartEnabled => tokio::spawn(cycle(client, stream, target.id)),
+        LocalMode::ReenableAutoClosed => tokio::spawn(reenable(client, stream, target.id)),
+    };
+    task.await.map_err(|_| NO_LAUNCHER)?
 }
 
 #[cfg(test)]
@@ -261,12 +305,14 @@ mod tests {
     fn exact_binding_and_local_enablement_are_required() {
         let records =
             json!({"domain":"test.nyat.app","records":[{"rr":"web","type":"CNAME","tunnel":42}]});
-        let web = json!({"id":42,"type":"tcp","node":14,"remote":"21169","local_port":3000});
-        let tunnels = json!([{"id":9,"type":"tcp","remote":"21169","local_port":3000},
-            {"id":8,"type":"tcp","node":14,"remote":"13137","local_port":8388},web]);
+        let web =
+            json!({"id":42,"name":"multicc","type":"tcp","node":14,"remote":"21169","local_port":3000});
+        let tunnels = json!([{"id":9,"name":"other","type":"tcp","remote":"21169","local_port":3000},
+            {"id":8,"name":"ssh","type":"tcp","node":14,"remote":"13137","local_port":8388},web]);
         let host = "web.test.nyat.app";
         let target = resolve(host, 21169, 3000, &tunnels, &records).unwrap();
         assert_eq!(target.id, 42);
+        assert_eq!(target.name, "multicc");
         assert!(resolve(host, 21169, 3000, &json!([web, web]), &records).is_err());
         assert!(resolve("other.test.nyat.app", 21169, 3000, &tunnels, &records).is_err());
         assert!(resolve(host, 13137, 8388, &tunnels, &records).is_err());
@@ -290,12 +336,21 @@ mod tests {
             kind: "tcp".into(),
             remote: "21169".into(),
         };
-        check_local(&local, &target).unwrap();
+        assert_eq!(
+            check_local(&local, &target, false).unwrap(),
+            LocalMode::RestartEnabled
+        );
         local.enabled = false;
-        assert!(check_local(&local, &target).is_err());
+        local.state = 0;
+        assert!(check_local(&local, &target, false).is_err());
+        assert_eq!(
+            check_local(&local, &target, true).unwrap(),
+            LocalMode::ReenableAutoClosed
+        );
         local.enabled = true;
+        local.state = 2;
         local.id = 8;
-        assert!(check_local(&local, &target).is_err());
+        assert!(check_local(&local, &target, true).is_err());
     }
 
     #[tokio::test]
@@ -383,6 +438,80 @@ mod tests {
         let stream = events(&mut client).await.unwrap();
         cycle(client, stream, 42).await.unwrap();
         assert_eq!(requests.try_recv().unwrap(), (2, 42, false));
+        assert_eq!(requests.try_recv().unwrap(), (2, 42, true));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn reenable_only_turns_on_the_auto_closed_id() {
+        use axum::{body::Body, http::Response};
+        use http_body_util::BodyExt;
+        use hyper::service::service_fn;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use prost::Message;
+
+        fn frame(update: &Update) -> Vec<u8> {
+            let mut data = vec![0];
+            data.extend((update.encoded_len() as u32).to_be_bytes());
+            update.encode(&mut data).unwrap();
+            data
+        }
+
+        let (server, client) = tokio::io::duplex(8192);
+        let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let mock = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+            let tx = tx.clone();
+            async move {
+                let bytes = match req.uri().path() {
+                    "/NatfrpService/StreamTunnels" => {
+                        let mut data = vec![];
+                        for (id, enabled) in [(8, true), (42, true)] {
+                            data.extend(frame(&Update {
+                                action: 2,
+                                tunnel: Some(Tunnel {
+                                    id,
+                                    enabled,
+                                    state: 2,
+                                    ..Default::default()
+                                }),
+                            }));
+                        }
+                        data
+                    }
+                    "/NatfrpService/UpdateTunnel" => {
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        let update = Update::decode(&body[5..]).unwrap();
+                        let t = update.tunnel.as_ref().unwrap();
+                        tx.send((update.action, t.id, t.enabled)).unwrap();
+                        frame(&update)
+                    }
+                    _ => panic!("unexpected RPC"),
+                };
+                Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .header("content-type", "application/grpc")
+                        .header("grpc-status", "0")
+                        .body(Body::from(bytes))
+                        .unwrap(),
+                )
+            }
+        });
+        tokio::spawn(
+            hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(server), mock),
+        );
+        let mut client = Some(client);
+        let channel = Endpoint::from_static("http://localhost")
+            .connect_with_connector(tower::service_fn(move |_| {
+                let client = client.take().unwrap();
+                async move { Ok::<_, std::io::Error>(TokioIo::new(client)) }
+            }))
+            .await
+            .unwrap();
+        let mut client = Grpc::new(channel);
+        let stream = events(&mut client).await.unwrap();
+        let msg = reenable(client, stream, 42).await.unwrap();
+        assert!(msg.contains("自动关闭"));
         assert_eq!(requests.try_recv().unwrap(), (2, 42, true));
         assert!(requests.try_recv().is_err());
     }
