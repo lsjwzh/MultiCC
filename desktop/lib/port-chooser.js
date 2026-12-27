@@ -6,7 +6,18 @@
 
 const net = require('net');
 
-const DEFAULT_PORT = Number.parseInt(process.env.MULTICC_DESKTOP_PORT || '3000', 10) || 3000;
+const DEFAULT_PORT = 3000;
+
+function desktopPorts(dotenv, override = process.env.MULTICC_DESKTOP_PORT) {
+  const explicit = String(override || '').trim();
+  const raw = explicit || String(dotenv.PORT || '').trim();
+  const port = raw ? Number(raw) : DEFAULT_PORT;
+  if (raw && (!/^\d+$/.test(raw) || port < 1 || port > 65535)) {
+    throw Object.assign(new Error(`Invalid port: ${raw} (1-65535)`), { code: 'EINVALIDPORT' });
+  }
+  const pinned = explicit || (raw && /^(1|true|yes|on)$/i.test(String(dotenv.PORT_PINNED || '').trim()));
+  return { startPort: port, pinnedPort: pinned ? port : null };
+}
 const LOOPBACK_HOST = '127.0.0.1';
 
 function probeSingleHost(port, host) {
@@ -21,6 +32,7 @@ function probeSingleHost(port, host) {
 
 async function probePort(port, host = LOOPBACK_HOST) {
   const trimmed = String(host || LOOPBACK_HOST).trim();
+  if (trimmed === 'localhost') return probeSingleHost(port, LOOPBACK_HOST);
   if (trimmed === '0.0.0.0') {
     // On macOS/BSD SO_REUSEADDR lets 0.0.0.0 bind even while another process
     // holds 127.0.0.1:<port>; probe loopback too so local clients are never shadowed.
@@ -77,5 +89,5 @@ async function selectPort({
 }
 
 module.exports = {
-  DEFAULT_PORT, LOOPBACK_HOST, PortUnavailableError, findFreePort, probePort, selectPort,
+  DEFAULT_PORT, LOOPBACK_HOST, PortUnavailableError, desktopPorts, findFreePort, probePort, selectPort,
 };

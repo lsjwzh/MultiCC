@@ -7,12 +7,13 @@
 // in Resources. The window loads the loopback backend and its local splash
 // and error pages.
 
-const { app, BrowserWindow, Menu, shell } = require('electron');
+const { app, BrowserWindow, Menu, shell, screen, dialog } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const childProcess = require('child_process');
 
-const { DEFAULT_PORT, selectPort } = require('./lib/port-chooser');
+const { shellPages, withinDirectory, windowSize, fitBounds } = require('./lib/window-layout');
+const { desktopPorts, selectPort } = require('./lib/port-chooser');
 const {
   resolveDesktopEnv, buildChildEnv, readEnvValues, resolveListenerHosts, ensureWritableDirs, gatewayLaunch,
 } = require('./lib/desktop-env');
@@ -21,15 +22,16 @@ const { reclaimOrphan } = require('./lib/orphan-reclaim');
 const { createDesktopUpdater, resolveInstallTarget } = require('./lib/desktop-updater');
 
 // ── Single instance ─────────────────────────────────────────────────────────
+if (process.platform === 'win32') app.setAppUserModelId('io.github.lsjwzh.multicc');
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-    }
+    if (!mainWindow || mainWindow.isDestroyed() || isQuitting) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
   });
 }
 
@@ -97,29 +99,43 @@ function createDesktopUpdaterInstance() {
 }
 
 // ── System language ─────────────────────────────────────────────────────────
-// The web UI picks its language from `navigator.language` (public/i18n.js), and
-// Chromium derives that from this process's locale. Electron resolves LANG/LC_*
-// for us through app.getLocale(), so pinning the Chromium switch to it is what
-// makes the packaged app follow the system language: Chinese systems stay
-// Chinese, and a C/en locale gets the English interface the AppImage catalog
-// requires. Without this the packaged app can sit on Chromium's en-US default
-// whatever the system says (which would silently flip Chinese users to English).
-// Must run before app is ready; every locale the shell shows (?lang= on the
-// splash/error pages) reads from the same value.
-const systemLocale = (() => {
+// Windows exposes app.getLocale() only after ready. Forcing the pre-ready
+// fallback into Chromium would lock the shell and web UI to English.
+let systemLocale;
+function readLocale() {
   try { return app.getLocale() || 'en-US'; } catch (_) { return 'en-US'; }
-})();
-try { app.commandLine.appendSwitch('lang', systemLocale); } catch (_) {}
+}
+if (process.platform !== 'win32') {
+  systemLocale = readLocale();
+  app.commandLine.appendSwitch('lang', systemLocale);
+}
 
 // ── Window ──────────────────────────────────────────────────────────────────
-const SPLASH_URL = `file://${path.join(__dirname, 'assets', 'splash.html')}?lang=${encodeURIComponent(systemLocale)}`;
+const pages = shellPages(path.join(__dirname, 'assets'));
+function showSplash() { loadPage(pages.splash({ lang: systemLocale })); }
+
+function fitWindow() {
+  const win = mainWindow;
+  if (!win || win.isDestroyed() || win.isMinimized() || win.isFullScreen()) return;
+  const bounds = win.getBounds();
+  const { workArea } = screen.getDisplayMatching(bounds);
+  const { minWidth, minHeight } = windowSize(workArea);
+  win.setMinimumSize(minWidth, minHeight);
+  if (!win.isMaximized()) win.setBounds(fitBounds(bounds, workArea));
+}
+
+function loadPage(url) {
+  const win = mainWindow;
+  if (!win || win.isDestroyed() || isQuitting) return;
+  win.loadURL(url).catch(error => {
+    // A fast startup can replace splash.html before its load has completed.
+    if (error.code !== 'ERR_ABORTED' && !win.isDestroyed()) logLine(`page load failed: ${error.message}`);
+  });
+}
 
 function createWindow() {
-  mainWindow = new BrowserWindow({
-    width: 1440,
-    height: 900,
-    minWidth: 980,
-    minHeight: 620,
+  const win = new BrowserWindow({
+    ...windowSize(screen.getPrimaryDisplay().workArea),
     backgroundColor: '#101218',
     title: 'MultiCC',
     autoHideMenuBar: true,
@@ -132,11 +148,13 @@ function createWindow() {
       devTools: !app.isPackaged,
     },
   });
-  mainWindow.once('ready-to-show', () => mainWindow.show());
-  wireSecurity(mainWindow);
-  mainWindow.on('closed', () => { mainWindow = null; });
-  mainWindow.loadURL(SPLASH_URL);
-  return mainWindow;
+  mainWindow = win;
+  win.once('ready-to-show', () => { if (!win.isDestroyed() && !isQuitting) win.show(); });
+  wireSecurity(win);
+  win.on('closed', () => { if (mainWindow === win) mainWindow = null; });
+  if (process.platform === 'win32') win.on('restore', fitWindow);
+  showSplash();
+  return win;
 }
 
 function isAllowedPage(url) {
@@ -144,7 +162,7 @@ function isAllowedPage(url) {
     const parsed = new URL(url);
     if (parsed.protocol === 'file:') {
       // Only our own asset pages, never arbitrary disk files.
-      return path.resolve(decodeURIComponent(parsed.pathname)).startsWith(path.join(__dirname, 'assets'));
+      return pages.allows(parsed);
     }
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
       return currentOrigin && parsed.origin === currentOrigin;
@@ -165,15 +183,20 @@ function wireSecurity(win) {
     return { action: 'deny' };
   });
   // Block navigation away from the two allowed local origins.
-  win.webContents.on('will-navigate', (event, url) => {
-    if (!isAllowedPage(url)) event.preventDefault();
-  });
+  for (const eventName of ['will-navigate', 'will-redirect']) {
+    win.webContents.on(eventName, (event, url) => {
+      if (!isAllowedPage(url)) event.preventDefault();
+    });
+  }
   // No geolocation/camera/notifications prompts from a local tool UI.
   win.webContents.session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
 }
 
 // ── Error page ──────────────────────────────────────────────────────────────
 function showError(failure, origin) {
+  if (isQuitting) return;
+  currentOrigin = null;
+  showingMigration = false;
   if (!mainWindow) createWindow();
   const params = new URLSearchParams({
     reason: (failure && failure.reason) || 'unknown',
@@ -188,7 +211,7 @@ function showError(failure, origin) {
     dataDir: desktopEnv ? desktopEnv.dataRoot : '',
     origin: origin || '',
   });
-  mainWindow.loadURL(`file://${path.join(__dirname, 'assets', 'error.html')}?${params}`);
+  loadPage(pages.error(params));
 }
 
 // ── Supervisor phases ───────────────────────────────────────────────────────
@@ -196,33 +219,48 @@ function showError(failure, origin) {
 // stand-in answers with a self-refreshing progress page (shown once).
 let showingMigration = false;
 function handlePhase(phase, info) {
+  if (isQuitting) return;
   if (phase === 'migrating') {
-    if (mainWindow && !showingMigration) mainWindow.loadURL(`${info.origin}/`);
+    currentOrigin = new URL(info.origin).origin;
+    if (!showingMigration) loadPage(`${info.origin}/`);
     showingMigration = true;
   } else if (phase === 'ready') {
     showingMigration = false;
-    currentOrigin = info.origin;
+    currentOrigin = new URL(info.origin).origin;
     logLine(`backend ready at ${info.origin}`);
-    if (mainWindow) mainWindow.loadURL(`${info.origin}/`);
+    loadPage(`${info.origin}/`);
   } else if (phase === 'failed') {
     logLine(`backend failed: ${info.reason}`);
     showError(info.failure, supervisor ? supervisor.getState().origin : null);
   } else if (phase === 'respawning') {
     logLine(`backend exited (code=${info.code} signal=${info.signal}); restarting…`);
-    if (mainWindow && currentOrigin) mainWindow.loadURL(`${currentOrigin}/`);
+    currentOrigin = null;
+    showingMigration = false;
+    showSplash();
   }
 }
 
 // ── Boot / retry ────────────────────────────────────────────────────────────
-async function startBackend() {
-  if (startingNewRun) return;
+async function startBackend({ retry = false } = {}) {
+  if (isQuitting || startingNewRun || (supervisor && supervisor.getState().state !== 'failed')) return;
   startingNewRun = true;
   try {
+    if (retry) showSplash();
+    if (supervisor) {
+      await supervisor.stop();
+      supervisor = null;
+      if (isQuitting) return;
+    }
     const reclaim = await reclaimOrphan({
       infoFile: desktopEnv.runtimeInfoFile,
       spawn: childProcess.spawn,
       logger: { log: logLine, error: logLine, warn: logLine },
     });
+    if (isQuitting) return;
+    if (reclaim.reason === 'unkillable') {
+      showError({ reason: 'previous-backend', message: `PID ${reclaim.pid}` });
+      return;
+    }
     if (reclaim.reclaimed) logLine(`reclaimed previous backend (${reclaim.method})`);
 
     const launch = gatewayLaunch({ serverDir: desktopEnv.serverDir, packaged: app.isPackaged });
@@ -233,20 +271,10 @@ async function startBackend() {
     // desktop shell ignored PORT in its config and always started on the first
     // free port from 3000.
     const dotenv = readEnvValues(desktopEnv.envFile);
-    const configuredPort = Number.parseInt(dotenv.PORT, 10);
-    const configuredValid = Number.isInteger(configuredPort) && configuredPort > 0 && configuredPort <= 65535;
-    const envPortRaw = process.env.MULTICC_DESKTOP_PORT;
-    const pinnedPort = envPortRaw !== undefined && envPortRaw !== ''
-      ? Number.parseInt(envPortRaw, 10)
-      : configuredValid && /^(1|true|yes|on)$/i.test(String(dotenv.PORT_PINNED || '').trim())
-        ? configuredPort
-        : null;
+    const { startPort, pinnedPort } = desktopPorts(dotenv);
     const { bindHost, connectHost } = resolveListenerHosts({ baseEnv: process.env, dotenv });
-    const port = await selectPort({
-      pinnedPort,
-      startPort: configuredValid ? configuredPort : DEFAULT_PORT,
-      host: bindHost,
-    });
+    const port = await selectPort({ pinnedPort, startPort, host: bindHost });
+    if (isQuitting) return;
     logLine(`starting backend on ${bindHost}:${port}${pinnedPort !== null ? ' (pinned)' : ''} (${launch.command})`);
     supervisor = createBackendSupervisor({
       spawn: childProcess.spawn,
@@ -273,7 +301,12 @@ async function startBackend() {
     await supervisor.start({ port });
   } catch (error) {
     logLine(`startup failed: ${error.message}`);
-    showError({ reason: error.code === 'GATEWAY_MISSING' ? 'missing-backend' : 'spawn-error', message: error.message }, null);
+    const reason = {
+      GATEWAY_MISSING: 'missing-backend',
+      EPORTUNAVAILABLE: 'port-in-use',
+      EINVALIDPORT: 'invalid-port',
+    }[error.code] || 'spawn-error';
+    showError({ reason, message: error.message }, null);
   } finally {
     startingNewRun = false;
   }
@@ -289,7 +322,7 @@ async function stopEverything() {
 
 // ── IPC from splash/error pages ─────────────────────────────────────────────
 function wireIpc() {
-  const { ipcMain, dialog } = require('electron');
+  const { ipcMain } = require('electron');
   ipcMain.handle('desktop:version', () => app.getVersion());
   // Answer the preload's synchronous capability probe before any page loads:
   // the web UI uses it to decide between the in-app update flow and the
@@ -307,27 +340,29 @@ function wireIpc() {
     }
   });
   ipcMain.on('desktop:retry', () => {
-    logLine('retry requested from error page');
-    if (mainWindow) mainWindow.loadURL(SPLASH_URL);
-    if (supervisor && supervisor.getState().state === 'failed') supervisor = null;
-    startBackend();
+    startBackend({ retry: true });
   });
-  ipcMain.on('desktop:open-logs', async () => {
-    const dir = desktopEnv ? desktopEnv.logsDir : null;
-    if (!dir) return;
-    fs.mkdirSync(dir, { recursive: true });
-    const first = fs.readdirSync(dir).filter(f => f.endsWith('.log')).sort().pop();
-    if (first) await shell.openPath(path.join(dir, first));
-    else await shell.openPath(dir);
-  });
-  ipcMain.on('desktop:open-data', async () => {
-    if (desktopEnv) { fs.mkdirSync(desktopEnv.dataRoot, { recursive: true }); await shell.openPath(desktopEnv.dataRoot); }
-  });
+  async function openLocation(dir, logs = false) {
+    try {
+      await fs.promises.mkdir(dir, { recursive: true });
+      let target = dir;
+      if (logs) {
+        const latest = (await fs.promises.readdir(dir)).filter(name => /^server-.*\.log$/.test(name)).sort().pop();
+        if (latest) target = path.join(dir, latest);
+      }
+      const error = await shell.openPath(target);
+      if (error) throw new Error(error);
+    } catch (error) {
+      dialog.showErrorBox('MultiCC', error.message);
+    }
+  }
+  ipcMain.on('desktop:open-logs', () => openLocation(desktopEnv.logsDir, true));
+  ipcMain.on('desktop:open-data', () => openLocation(desktopEnv.dataRoot));
   ipcMain.on('desktop:quit', () => app.quit());
   // Dialog bridge for the error page (kept out of the sandboxed renderer).
   ipcMain.handle('desktop:reveal', async (_event, targetPath) => {
     const allowed = [desktopEnv.logsDir, desktopEnv.dataRoot, desktopEnv.envFile, path.dirname(desktopEnv.envFile)];
-    if (!allowed.some(root => targetPath && path.resolve(targetPath).startsWith(path.resolve(root)))) return false;
+    if (!allowed.some(root => withinDirectory(root, targetPath))) return false;
     await shell.showItemInFolder(path.resolve(targetPath));
     return true;
   });
@@ -336,13 +371,14 @@ function wireIpc() {
 // ── Lifecycle ───────────────────────────────────────────────────────────────
 if (gotLock) {
   app.on('before-quit', (event) => {
+    event.preventDefault();
     if (isQuitting) return;
     isQuitting = true;
-    event.preventDefault();
     stopEverything().finally(() => app.exit(0));
   });
 
   app.whenReady().then(async () => {
+    systemLocale ||= readLocale();
     desktopEnv = resolveDesktopEnv({
       isPackaged: app.isPackaged,
       resourcesPath: process.resourcesPath,
@@ -350,6 +386,10 @@ if (gotLock) {
     });
     ensureWritableDirs(desktopEnv);
     supervisorLog = fs.createWriteStream(path.join(desktopEnv.logsDir, 'supervisor.log'), { flags: 'a' });
+    supervisorLog.on('error', error => {
+      supervisorLog = null;
+      console.warn(`[desktop] supervisor log unavailable: ${error.message}`);
+    });
     logLine(`desktop shell starting (mode=${desktopEnv.mode}, app=${app.getVersion()}, electron=${process.versions.electron})`);
 
     // macOS keeps its application/edit menus (Cmd+C/V/Q depend on them);
@@ -363,10 +403,18 @@ if (gotLock) {
     }
 
     wireIpc();
-    createDesktopUpdaterInstance();
     createWindow();
-    app.on('activate', () => { if (!mainWindow) createWindow(); });
+    if (process.platform === 'win32') {
+      screen.on('display-removed', fitWindow);
+      screen.on('display-metrics-changed', fitWindow);
+    }
+    app.on('activate', () => { if (!mainWindow && !isQuitting) createWindow(); });
     await startBackend();
+  }).catch(error => {
+    logLine(`desktop initialization failed: ${error.message}`);
+    if (isQuitting) return;
+    dialog.showErrorBox(/^zh/i.test(systemLocale) ? 'MultiCC 启动失败' : 'MultiCC failed to start', error.message);
+    app.quit();
   });
 
   app.on('window-all-closed', () => app.quit());

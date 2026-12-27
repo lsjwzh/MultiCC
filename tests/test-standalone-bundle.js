@@ -12,7 +12,8 @@ const fs = require('fs');
 const os = require('os');
 const net = require('net');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { execFile, spawnSync } = require('child_process');
+const { promisify } = require('node:util');
 
 const ROOT = path.resolve(__dirname, '..');
 const FIXTURE = path.join(ROOT, 'tests', 'fixtures', 'desktop-fixture-server.js');
@@ -313,6 +314,11 @@ test('every Windows script is written with CRLF line endings', () => {
   for (const name of ['multicc.cmd', 'Start-MultiCC.cmd', 'Stop-MultiCC.cmd', 'Status-MultiCC.cmd']) {
     const written = fs.readFileSync(path.join(bundleDir, name), 'utf8');
     assert.ok(!/(^|[^\r])\n/.test(written), `${name} must be CRLF`);
+    const command = name === 'multicc.cmd' ? '' : name.split('-')[0].toLowerCase() + ' ';
+    assert.ok(written.includes(`"%~dp0Resources\\multicc-standalone.exe" ${command}%*`));
+    assert.doesNotMatch(written, /^call /im, 'CALL expands percent signs in installation paths twice');
+    assert.match(written, /setlocal DisableDelayedExpansion/i);
+    assert.match(written, /exit \/b %errorlevel%/);
   }
   assert.match(bundleScript.multiccWrapperWindows(), /exit \/b %errorlevel%/,
     'the wrapper propagates the native launcher exit code');
@@ -423,8 +429,12 @@ test('native multicc-standalone CLI supervises a fixture gateway, respects pinne
   assert.equal(runCli(['config', 'set', 'ACCESS_TOKEN', 'secret123']).status, 0);
   assert.equal(runCli(['config', 'get', 'PORT']).stdout.trim(), String(port));
 
-  const started = runCli(['start', '--no-open']);
-  assert.equal(started.status, 0, `${started.stdout}\n${started.stderr}`);
+  // Two near-simultaneous shortcut launches must converge on the same gateway.
+  const launch = () => promisify(execFile)(cliPath, ['start', '--no-open'], {
+    env: { ...env, READY_DELAY_MS: '500' }, timeout: 30_000,
+  });
+  const launches = await Promise.all([launch(), launch()]);
+  for (const { stdout } of launches) assert.ok(stdout.includes(`http://127.0.0.1:${port}`));
   assert.equal(
     fs.readFileSync(hostCapture, 'utf8'),
     '<unset>',

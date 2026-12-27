@@ -170,9 +170,9 @@ function windowsScript(content) {
 function windowsCommandScript({ subcommand }) {
   return `@echo off
 rem MultiCC standalone: multicc ${subcommand}. Keep this file next to Resources\\.
-setlocal
-set "HERE=%~dp0"
-call "%HERE%multicc.cmd" ${subcommand} %*
+setlocal DisableDelayedExpansion
+"%~dp0Resources\\multicc-standalone.exe" ${subcommand} %*
+exit /b %errorlevel%
 `;
 }
 
@@ -189,7 +189,7 @@ exec "$HERE/${rel}/multicc-standalone" "$@"
 
 function multiccWrapperWindows() {
   return `@echo off
-setlocal
+setlocal DisableDelayedExpansion
 "%~dp0Resources\\multicc-standalone.exe" %*
 exit /b %errorlevel%
 `;

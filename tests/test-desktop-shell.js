@@ -29,7 +29,7 @@ const FIXTURE = path.join(ROOT, 'tests', 'fixtures', 'desktop-fixture-server.js'
 const FOREGROUND_SUPERVISOR = path.join(ROOT, 'tests', 'fixtures', 'desktop-foreground-supervisor.js');
 
 const {
-  PortUnavailableError, findFreePort, probePort, selectPort,
+  PortUnavailableError, desktopPorts, findFreePort, probePort, selectPort,
 } = require(path.join(DESKTOP, 'lib', 'port-chooser.js'));
 const { waitForReadiness } = require(path.join(DESKTOP, 'lib', 'health-probe.js'));
 const desktopEnv = require(path.join(DESKTOP, 'lib', 'desktop-env.js'));
@@ -95,6 +95,7 @@ test('port-chooser skips a bound port and finds the next free one', async () => 
   await new Promise(resolve => blocker.listen(0, '127.0.0.1', resolve));
   const busy = blocker.address().port;
   assert.equal(await probePort(busy, '127.0.0.1'), false);
+  assert.equal(await probePort(busy, 'localhost'), false);
   assert.equal(await probePort(busy, '0.0.0.0'), false,
     'wildcard probe must also treat a loopback-bound port as busy');
   const free = await findFreePort(busy);
@@ -129,6 +130,16 @@ test('an explicit port is pinned and a taken one fails instead of walking forwar
 
 // ── unit: health-probe ──────────────────────────────────────────────────────
 
+test('port-chooser rejects malformed port numbers before starting a backend', () => {
+  assert.deepEqual(desktopPorts({ PORT: '3921', PORT_PINNED: '1' }, ''), { startPort: 3921, pinnedPort: 3921 });
+  assert.deepEqual(desktopPorts({ PORT: '3921' }, ''), { startPort: 3921, pinnedPort: null });
+  assert.deepEqual(desktopPorts({ PORT: '3921' }, '3922'), { startPort: 3922, pinnedPort: 3922 });
+  for (const invalid of ['3000abc', '0', '3000.1', '0x1111', '65536']) {
+    assert.throws(() => desktopPorts({ PORT: invalid }, ''), { code: 'EINVALIDPORT' });
+    assert.throws(() => desktopPorts({}, invalid), { code: 'EINVALIDPORT' });
+  }
+});
+
 function fakeRes(status) {
   return { status, arrayBuffer: async () => new ArrayBuffer(0) };
 }
@@ -154,6 +165,24 @@ test('health-probe resolves on 200 and retries through refusals', async () => {
     }),
     error => error.code === 'READY_TIMEOUT',
   );
+});
+
+test('health-probe ignores a different service on the selected port, including migration responses', async () => {
+  const responses = [
+    fakeRes(200),
+    { ...fakeRes(200), headers: new Headers({ 'x-multicc-gateway-pid': '88' }) },
+    migrationRes({ state: 'failed', error: { message: 'wrong service' } }),
+    { ...fakeRes(200), headers: new Headers({ 'x-multicc-gateway-pid': '77' }) },
+  ];
+  const result = await waitForReadiness({
+    origin: 'http://127.0.0.1:1', expectedPid: 77, intervalMs: 1, timeoutMs: 1500,
+    fetchImpl: async (_url, options) => {
+      assert.equal(options.redirect, 'error');
+      return responses.shift();
+    },
+  });
+  assert.equal(result.status, 200);
+  assert.equal(responses.length, 0);
 });
 
 function migrationRes(migration) {
@@ -234,7 +263,7 @@ test('supervisor waits through advancing workspace recovery, stops on replay, an
         if (req.url === '/api/desktop-shutdown') { res.end(); setTimeout(() => process.exit(), 20); return; }
         if (req.url !== '/readyz') { res.writeHead(404).end(); return; }
         if (current === 0) beginRecovery();
-        res.writeHead(current === 4 ? 200 : 503).end();
+        res.writeHead(current === 4 ? 200 : 503, { 'x-multicc-gateway-pid': String(process.pid) }).end();
       });
       server.listen(0, '127.0.0.1', () => process.send(server.address().port));
     `;
@@ -593,7 +622,47 @@ test('supervisor: never-ready child is killed, failure reported with tail', asyn
   const st = sup.getState();
   // No zombie: the stuck child was torn down with the whole tree.
   await waitFor(() => !pidAlive(st.childPid), { what: 'stuck child killed' });
+  await sup.waitForExit(2000);
+  assert.equal(sup.getState().state, 'failed');
+  assert.equal(phases.some(p => p.phase === 'respawning'), false);
   await sup.stop();
+});
+
+test('supervisor: async spawn failure has no probe or drain and logging failures stay recoverable', async t => {
+  const dir = tmpdir('desktop-denied-');
+  // Opening a directory as the log file fails asynchronously even as root.
+  fs.mkdirSync(path.join(dir, 'server-1970-01-01T00-00-00-000Z.log'));
+  const warnings = [];
+  const requests = [];
+  const { sup, phases } = makeSupervisor({
+    command: path.join(dir, 'missing.exe'), logsDir: dir,
+    opts: {
+      now: () => 0, healthTimeoutMs: 100,
+      logger: { error() {}, warn: text => warnings.push(text) },
+      fetchImpl: async url => { requests.push(url); return fakeRes(200); },
+    },
+  });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  await sup.start({ port: 39111 });
+  await waitFor(() => warnings.length && sup.getState().state === 'failed');
+  assert.match(warnings[0], /server log unavailable/);
+  assert.equal(sup.getState().failure.reason, 'spawn-error');
+  assert.equal(phases.filter(p => p.phase === 'failed').length, 1);
+  await sup.stop();
+  assert.deepEqual(requests, []);
+});
+
+test('supervisor: quitting during startup closes stdin without posting to an unverified port', async () => {
+  const dir = tmpdir('desktop-quit-');
+  const requests = [];
+  const { sup } = makeSupervisor({
+    args: ['-e', 'process.stdin.resume()'], logsDir: dir,
+    opts: { drainGraceMs: 2000, fetchImpl: async url => { requests.push(url); return fakeRes(200); } },
+  });
+  await sup.start({ port: 39112 });
+  await sup.stop();
+  assert.equal(sup.getState().state, 'stopped');
+  assert.deepEqual(requests, ['http://127.0.0.1:39112/readyz']);
 });
 
 test('supervisor: stop() after an already-exited never-ready child returns promptly', async () => {
@@ -608,8 +677,10 @@ test('supervisor: stop() after an already-exited never-ready child returns promp
     runtimeInfoFile: path.join(dir, 'desktop-runtime.json'),
     spawn: (cmd, args, opts) => {
       const child = spawn(cmd, args, opts);
-      captured = child;
-      child.once('exit', () => exitedResolve());
+      if (cmd === process.execPath) {
+        captured = child;
+        child.once('exit', () => exitedResolve());
+      }
       return child;
     },
     opts: { healthTimeoutMs: 1_200, drainGraceMs: 20_000, restartBackoffMs: 60_000 },
@@ -625,9 +696,14 @@ test('supervisor: stop() after an already-exited never-ready child returns promp
   // those two fields mistakes the corpse for a live child and parks on the
   // drain grace timer — unref'd, so the loop drained with stop() still pending
   // and node:test cancelled the rest of this file.
-  await Promise.race([exited, waitFor(() => captured && captured.signalCode !== null, { timeoutMs: 10_000, what: 'child exit' })]);
-  assert.equal(captured.signalCode, 'SIGKILL', 'tree kill is a signal death');
-  assert.equal(captured.exitCode, null, 'signal death leaves exitCode null');
+  await Promise.race([exited, waitFor(() => captured && (captured.signalCode !== null || captured.exitCode !== null),
+    { timeoutMs: 10_000, what: 'child exit' })]);
+  if (process.platform === 'win32') {
+    assert.notEqual(captured.exitCode, null, 'taskkill terminates the child with an exit code');
+  } else {
+    assert.equal(captured.signalCode, 'SIGKILL', 'tree kill is a signal death');
+    assert.equal(captured.exitCode, null, 'signal death leaves exitCode null');
+  }
 
   const startedAt = Date.now();
   await sup.stop();
@@ -711,6 +787,33 @@ test('Rust backend exits when its supervisor disappears', { timeout: 90_000 }, a
     await assert.rejects(httpGet(`http://127.0.0.1:${port}/readyz`), 'the port is released');
   } finally {
     try { host.kill('SIGKILL'); } catch (_) {}
+  }
+});
+
+test('orphan-reclaim: stale or changed PID and remote URLs cannot trigger an unrelated shutdown or tree kill', async t => {
+  const dir = tmpdir('desktop-stale-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const infoFile = path.join(dir, 'runtime.json');
+  const pid = process.ppid;
+  for (const [origin, firstMatches, expected] of [
+    ['http://example.org:5000', false, []],
+    ['http://127.0.0.1:5000', false, ['GET']],
+    ['http://[::1]:5000', true, ['GET', 'POST', 'GET']],
+  ]) {
+    fs.writeFileSync(infoFile, JSON.stringify({ pid, port: 5000, origin }));
+    const actions = [];
+    const result = await reclaimOrphan({
+      infoFile, drainMs: 0, killWaitMs: 0,
+      killTree: () => actions.push('KILL'),
+      fetchImpl: async (url, options) => {
+        actions.push(options.method || 'GET');
+        assert.equal(options.redirect, 'error');
+        const claimed = firstMatches && actions.length === 1 ? pid : pid + 1;
+        return new Response('', { headers: { 'x-multicc-gateway-pid': String(claimed) } });
+      },
+    });
+    assert.equal(result.reason, firstMatches ? 'unkillable' : 'stale');
+    assert.deepEqual(actions, expected);
   }
 });
 
@@ -963,6 +1066,35 @@ test('desktop-stage-standalone stages the same Resources tree a package ships', 
   for (const bundleOnly of ['multicc', 'multicc.cmd', 'MultiCC.app']) {
     assert.equal(fs.existsSync(path.join(staged, bundleOnly)), false, `${bundleOnly} belongs to a package, not the shell`);
   }
+});
+
+test('window-layout: Windows drive and UNC pages with reserved URL characters stay inside the shell', () => {
+  const { shellPages, withinDirectory } = require('../desktop/lib/window-layout');
+  for (const dir of [String.raw`C:\用户\安装 100%#\assets`, String.raw`\\Server\Shared\用户 #1\assets`]) {
+    const pages = shellPages(dir, true);
+    const splash = pages.splash({ lang: 'zh-CN' });
+    const error = pages.error({ message: 'C:#% & ?中文' });
+    assert.ok(pages.allows(splash));
+    assert.ok(pages.allows(error));
+    assert.equal(new URL(error).searchParams.get('message'), 'C:#% & ?中文');
+    assert.equal(new URL(splash).hash, '');
+    assert.equal(pages.allows(splash.replace('/assets/', '/assets-other/')), false);
+    assert.equal(pages.allows(splash.replace('splash.html', 'index.html')), false);
+    assert.equal(withinDirectory(dir, dir + '\\app.log', path.win32), true);
+    assert.equal(withinDirectory(dir, dir + '-backup', path.win32), false);
+    assert.equal(withinDirectory(dir, 'D:\\other', path.win32), false);
+  }
+});
+
+test('window-layout: high scaling and unplugging a display keep the window inside the work area', () => {
+  const { windowSize, fitBounds } = require('../desktop/lib/window-layout');
+  const small = { x: 0, y: 40, width: 911, height: 472 };
+  assert.deepEqual(windowSize(small), { width: 911, height: 472, minWidth: 911, minHeight: 472 });
+  assert.deepEqual(windowSize({ width: 1920, height: 1080 }), { width: 1440, height: 900, minWidth: 980, minHeight: 620 });
+  assert.deepEqual(fitBounds({ x: -1920, y: -500, width: 1440, height: 900 }, small), small);
+  const second = { x: -1920, y: 0, width: 1920, height: 1020 };
+  const bounds = { x: -1500, y: 20, width: 1050, height: 720 };
+  assert.deepEqual(fitBounds(bounds, second), bounds);
 });
 
 test('main.js: hardened window, single instance, local-only navigation', () => {

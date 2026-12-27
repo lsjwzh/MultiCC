@@ -30,6 +30,55 @@ fn alive(pid: u32) -> bool {
         .is_ok_and(|exited| !exited)
 }
 
+// A process that started after the PID file was published cannot own it.
+// Use filesystem FILETIME directly to avoid local time and float conversions.
+#[cfg(windows)]
+fn started_after_record(pid: u32, record: &Path) -> Option<bool> {
+    use std::os::windows::{
+        fs::MetadataExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    };
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    let written = fs::metadata(record).ok()?.last_write_time();
+    // SAFETY: the read-only process handle is closed exactly once by OwnedHandle.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: the handle and all four output buffers remain live through the call.
+    if unsafe {
+        GetProcessTimes(
+            handle.as_raw_handle(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let started = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+    // FAT last-write times can be rounded to two-second boundaries.
+    Some(started > written.saturating_add(20_000_000))
+}
+
+fn recorded_process_alive(pid: u32, _home: &Path, _file: &str) -> bool {
+    #[cfg(windows)]
+    if started_after_record(pid, &_home.join(_file)) == Some(true) {
+        return false;
+    }
+    alive(pid)
+}
+
 fn lock(home: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -87,14 +136,14 @@ async fn claim(home: &Path) -> Result<Owner<'_>> {
     let stale = runtime_file(home);
     if let Some(pid) = pid_value(&stale["pid"]) {
         let until = Instant::now() + STOP_TIMEOUT;
-        while alive(pid) && Instant::now() < until {
+        while recorded_process_alive(pid, home, RUNTIME_FILE) && Instant::now() < until {
             time::sleep(TICK).await;
         }
-        if alive(pid) {
+        if recorded_process_alive(pid, home, RUNTIME_FILE) {
             return Err(format!("previous backend {pid} is still alive").into());
         }
     }
-    if let Some(pid) = pid_file(home).filter(|pid| alive(*pid)) {
+    if let Some(pid) = pid_file(home).filter(|pid| recorded_process_alive(*pid, home, PID_FILE)) {
         return Err(format!("previous launcher {pid} is still alive").into());
     }
     let owner = Owner { home, _lock: lock };
@@ -182,7 +231,9 @@ fn connect_origin(bind_host: &str, port: u16) -> String {
 
 fn port_available(bind_host: &str, port: u16) -> bool {
     let trimmed = bind_host.trim();
-    if trimmed == "0.0.0.0" {
+    if trimmed == "localhost" {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+    } else if trimmed == "0.0.0.0" {
         // On macOS/BSD SO_REUSEADDR lets 0.0.0.0 bind even while another process
         // holds 127.0.0.1:<port>; probe loopback too so local clients are never shadowed.
         TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
@@ -478,10 +529,14 @@ fn origin_url(info: &Value) -> Option<String> {
 async fn running(layout: &Layout, http: &reqwest::Client) -> Value {
     let info = runtime_file(&layout.user_data);
     let pid = pid_value(&info["pid"]);
-    let owner = pid_file(&layout.user_data).filter(|pid| alive(*pid));
+    let owner = pid_file(&layout.user_data)
+        .filter(|pid| recorded_process_alive(*pid, &layout.user_data, PID_FILE));
     let mut healthy = false;
     let mut url = None;
-    if let Some((pid, origin)) = pid.zip(origin_url(&info)).filter(|(pid, _)| alive(*pid)) {
+    if let Some((pid, origin)) = pid
+        .zip(origin_url(&info))
+        .filter(|(pid, _)| recorded_process_alive(*pid, &layout.user_data, RUNTIME_FILE))
+    {
         healthy = ready(http, &origin, pid).await;
         url = Some(origin);
     }
@@ -503,6 +558,8 @@ pub async fn report(layout: &Layout, args: &Args) -> Result<u8> {
                 "starting"
             };
             println!("MultiCC {} {phase} at {url}", layout.text("version"));
+        } else if state["starting"] == true {
+            println!("MultiCC {} is starting", layout.text("version"));
         } else {
             println!("MultiCC {} is not running", layout.text("version"));
         }
@@ -520,10 +577,13 @@ pub async fn report(layout: &Layout, args: &Args) -> Result<u8> {
 }
 
 pub fn print_pids(layout: &Layout) {
-    if let Some(pid) = pid_file(&layout.user_data).filter(|pid| alive(*pid)) {
+    if let Some(pid) = pid_file(&layout.user_data)
+        .filter(|pid| recorded_process_alive(*pid, &layout.user_data, PID_FILE))
+    {
         println!("{pid}");
     }
-    if let Some(pid) = pid_value(&runtime_file(&layout.user_data)["pid"]).filter(|pid| alive(*pid))
+    if let Some(pid) = pid_value(&runtime_file(&layout.user_data)["pid"])
+        .filter(|pid| recorded_process_alive(*pid, &layout.user_data, RUNTIME_FILE))
     {
         println!("{pid}");
     }
@@ -553,6 +613,43 @@ pub async fn stop(layout: &Layout) -> Result<()> {
     Err("launcher did not stop".into())
 }
 
+// A second shortcut click can arrive after __supervise took its lock but
+// before the gateway bound its port. Wait for that owner, without stopping it.
+async fn join_existing(layout: &Layout, args: &Args, http: &reqwest::Client) -> Result<Option<u8>> {
+    let deadline = Instant::now() + START_TIMEOUT;
+    loop {
+        let state = running(layout, http).await;
+        if state["running"] == true {
+            let origin = state["url"].as_str().ok_or("missing gateway URL")?;
+            if args
+                .port
+                .is_some_and(|port| !origin.ends_with(&format!(":{port}")))
+            {
+                return Err(format!(
+                    "MultiCC is already running at {origin}; restart to change its port"
+                )
+                .into());
+            }
+            if !args.no_open && !args.foreground {
+                open_browser(origin)?;
+            }
+            println!("MultiCC is already running at {origin}");
+            return Ok(Some(0));
+        }
+        if state["launcherPid"].is_null() {
+            return Ok(None);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "another launcher is still starting; see {}",
+                layout.logs().display()
+            )
+            .into());
+        }
+        time::sleep(TICK).await;
+    }
+}
+
 pub async fn start(layout: &Layout, args: &Args) -> Result<u8> {
     if args.command == "restart" {
         stop(layout).await?;
@@ -561,23 +658,8 @@ pub async fn start(layout: &Layout, args: &Args) -> Result<u8> {
     if args.command == "__supervise" {
         return supervise(layout, args, &http).await;
     }
-    let existing = running(layout, &http).await;
-    if existing["running"] == true {
-        let origin = existing["url"].as_str().unwrap_or_default();
-        if args
-            .port
-            .is_some_and(|port| !origin.ends_with(&format!(":{port}")))
-        {
-            return Err(format!(
-                "MultiCC is already running at {origin}; restart to change its port"
-            )
-            .into());
-        }
-        if !args.no_open && !args.foreground {
-            open_browser(origin)?;
-        }
-        println!("MultiCC is already running at {origin}");
-        return Ok(0);
+    if let Some(code) = join_existing(layout, args, &http).await? {
+        return Ok(code);
     }
     if args.foreground || args.command == "__app" {
         return supervise(layout, args, &http).await;
@@ -612,6 +694,11 @@ pub async fn start(layout: &Layout, args: &Args) -> Result<u8> {
             return Ok(0);
         }
         if let Some(status) = child.try_wait()? {
+            // Simultaneous launches can both pass the initial check. The
+            // winner owns the lock; the other caller can use its gateway.
+            if let Some(code) = join_existing(layout, args, &http).await? {
+                return Ok(code);
+            }
             let code = exit_code(status);
             eprintln!(
                 "[multicc] launcher exited ({code}); see {}",
@@ -621,8 +708,18 @@ pub async fn start(layout: &Layout, args: &Args) -> Result<u8> {
         }
         time::sleep(TICK).await;
     }
-    // Let the child close its pipe and reap the gateway before returning.
-    stop(layout).await?;
+    // Never call the general stop loop here: it follows a changing owner
+    // and could shut down a different instance that won the startup race.
+    if let Some(pid) = child
+        .id()
+        .filter(|pid| pid_file(&layout.user_data) == Some(*pid))
+    {
+        write_state(
+            &layout.user_data.join(STOP_FILE),
+            pid.to_string().as_bytes(),
+        )?;
+        let _ = time::timeout(STOP_TIMEOUT + Duration::from_secs(3), child.wait()).await;
+    }
     Err(format!("startup timed out; see {}", layout.logs().display()).into())
 }
 
@@ -690,11 +787,29 @@ mod tests {
         assert_eq!(origin_url(&json!({"origin": "ftp://127.0.0.1:21"})), None);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn reused_windows_pid_cannot_own_an_older_record() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("multicc-pid-record-{pid}"));
+        fs::create_dir_all(&dir).unwrap();
+        let record = dir.join(PID_FILE);
+        let file = File::create(&record).unwrap();
+        assert!(recorded_process_alive(pid, &dir, PID_FILE));
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+        drop(file);
+        assert!(!recorded_process_alive(pid, &dir, PID_FILE));
+        fs::remove_file(record).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn wildcard_port_probe_detects_loopback_listener() {
         let blocker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = blocker.local_addr().unwrap().port();
         assert!(!port_available("0.0.0.0", port));
+        assert!(!port_available("localhost", port));
         drop(blocker);
     }
 }

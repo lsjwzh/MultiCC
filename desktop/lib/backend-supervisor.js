@@ -33,7 +33,8 @@ function unrefTimer(timer) { if (timer && typeof timer.unref === 'function') tim
 // process.kill(-pid) rather than child.kill(), child.killed stays false too.
 // Testing only exitCode/killed therefore mistakes a corpse for a live child.
 function isChildLive(child) {
-  return !!child && child.exitCode === null && child.signalCode === null && !child.killed;
+  return Number.isInteger(child?.pid) && child.pid > 0
+    && child.exitCode === null && child.signalCode === null && !child.killed;
 }
 
 // Kill a whole process tree. POSIX: the child is spawned detached (own process
@@ -159,6 +160,8 @@ function createBackendSupervisor(rawDeps) {
   }
 
   function fail(reason, message) {
+    if (state === 'failed') return;
+    healthAbort?.abort();
     failure = { reason, message: message || reason, tail: getLogTail(), at: new Date(now()).toISOString() };
     state = 'failed';
     logger.error(`[supervisor] failed: ${reason}: ${message || ''}`);
@@ -216,6 +219,7 @@ function createBackendSupervisor(rawDeps) {
     try {
       await waitForReadiness({
         origin,
+        expectedPid: child.pid,
         fetchImpl,
         intervalMs: 400,
         timeoutMs: opts.healthTimeoutMs,
@@ -230,10 +234,10 @@ function createBackendSupervisor(rawDeps) {
       // Still alive but never turned ready: our own child, so tear it down
       // before reporting — never leave a half-booted server holding the port.
       const stuckPid = child ? child.pid : null;
-      if (stuckPid) killProcessTree(stuckPid, { spawn, signal: 'SIGKILL' });
       const recovery = workspaceProgress;
       const detail = recovery ? ` (workspace ${recovery.phase}: ${recovery.completed}/${recovery.total})` : '';
       fail('not-ready', `server did not become ready: ${error.message}${detail}`);
+      if (stuckPid) killProcessTree(stuckPid, { spawn, signal: 'SIGKILL' });
       return;
     }
     if (controller.signal.aborted || stopRequested || state !== 'starting') return;
@@ -248,8 +252,12 @@ function createBackendSupervisor(rawDeps) {
     const stamp = new Date(now()).toISOString().replace(/[:.]/g, '-');
     closeLogStream();
     try {
-      logStream = fs.createWriteStream(path.join(logsDir, `server-${stamp}.log`), { flags: 'a' });
-      unrefTimer(logStream);
+      const stream = fs.createWriteStream(path.join(logsDir, `server-${stamp}.log`), { flags: 'a' });
+      stream.on('error', error => {
+        if (logStream === stream) logStream = null;
+        logger.warn(`[supervisor] server log unavailable: ${error.message}`);
+      });
+      logStream = stream;
     } catch (_) { logStream = null; }
     appendRing(`[supervisor] starting server (attempt ${attempts + 1}${respawn ? ', respawn' : ''}) on port ${port}\n`);
 
@@ -284,8 +292,8 @@ function createBackendSupervisor(rawDeps) {
       progressAt = Date.now();
       onPhase('workspace-recovery', { port, origin, attempt: attempts, recovery });
     });
-    child.stdout.on('data', chunk => { appendRing(chunk); if (state === 'starting') readProgress(chunk); });
-    child.stderr.on('data', appendRing);
+    child.stdout?.on('data', chunk => { appendRing(chunk); if (state === 'starting') readProgress(chunk); });
+    child.stderr?.on('data', appendRing);
     child.on('error', error => {
       if (currentChild !== child || state === 'stopping' || stopRequested) return;
       fail('spawn-error', error.message);
@@ -294,7 +302,8 @@ function createBackendSupervisor(rawDeps) {
     child.on('exit', (code, signal) => {
       if (currentChild === child) handleExit(code, signal);
     });
-    probeHealth(() => progressAt);
+    // spawn() can report ENOENT/EACCES asynchronously without assigning a pid.
+    if (isChildLive(child)) probeHealth(() => progressAt);
   }
 
   function handleExit(code, signal) {
@@ -311,6 +320,9 @@ function createBackendSupervisor(rawDeps) {
       onPhase('stopped', { code, signal });
       return;
     }
+    // A readiness timeout already reported failure and killed this child.
+    // Keep the error page stable until the user explicitly retries.
+    if (state === 'failed') return;
     // A clean exit from a server that was ready is a *requested* restart, not a
     // crash: /api/restart in desktop mode is documented as "exit gracefully and
     // let the supervisor respawn us", and gracefulShutdown always exits 0. It
@@ -377,7 +389,14 @@ function createBackendSupervisor(rawDeps) {
     spawnChild({ respawn: false });
   }
 
-  async function stop() {
+  // Quitting while Retry is waiting for a failed child must share its drain.
+  let stopping = null;
+  function stop() {
+    if (!stopping) stopping = stopChild().finally(() => { stopping = null; });
+    return stopping;
+  }
+
+  async function stopChild() {
     stopRequested = true;
     if (respawnTimer) { clearTimeout(respawnTimer); respawnTimer = null; }
     if (healthAbort) { healthAbort.abort(); healthAbort = null; }
@@ -393,20 +412,24 @@ function createBackendSupervisor(rawDeps) {
     // 1) Ask the server to drain gracefully over HTTP. In desktop mode it
     //    flushes in-flight chat turns and exits — including on Windows, where
     //    a SIGINT cannot reach a child process at all.
-    const controller = new AbortController();
-    const timer = unrefTimer(setTimeout(() => controller.abort(), opts.shutdownPostTimeoutMs));
     let drainRequested = false;
-    try {
-      const res = await fetchImpl(`${origin}/api/desktop-shutdown`, {
-        method: 'POST',
-        signal: controller.signal,
-      });
-      drainRequested = res.ok;
-      await res.arrayBuffer();
-    } catch (_) {
-      // A gateway that is still starting may only respond to its stdin lifeline.
-    } finally {
-      clearTimeout(timer);
+    // Before the PID-verified ready response this port may belong to another app.
+    if (previousState === 'ready') {
+      const controller = new AbortController();
+      const timer = unrefTimer(setTimeout(() => controller.abort(), opts.shutdownPostTimeoutMs));
+      try {
+        const res = await fetchImpl(`${origin}/api/desktop-shutdown`, {
+          method: 'POST',
+          redirect: 'error',
+          signal: controller.signal,
+        });
+        drainRequested = res.ok;
+        await res.arrayBuffer();
+      } catch (_) {
+        // Fall back to closing the stdin lifeline.
+      } finally {
+        clearTimeout(timer);
+      }
     }
     if (!drainRequested && isChildLive(liveChild)) liveChild.stdin?.end();
     await waitForExit(opts.drainGraceMs);
@@ -421,6 +444,10 @@ function createBackendSupervisor(rawDeps) {
         killProcessTree(pid, { spawn, platform: 'win32' });
       }
       await waitForExit(grace);
+    }
+    if (isChildLive(liveChild)) {
+      state = 'failed';
+      throw new Error(`backend pid ${pid} is still running`);
     }
     closeLogStream();
     clearRuntimeInfo();

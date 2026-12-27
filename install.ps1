@@ -87,11 +87,24 @@ function Install-DesktopShortcut([string]$Root) {
     }
     if ([string]::IsNullOrWhiteSpace($desktop)) { throw 'Desktop folder is unavailable.' }
     New-Item -ItemType Directory -Path $desktop -Force | Out-Null
-    $shortcutPath = Join-Path $desktop 'MultiCC.lnk'
-    $target = Join-Path $Root 'multicc.cmd'
+    $shortcutPath = Join-Path $desktop 'MultiCC Standalone.lnk'
+    $oldLink = Join-Path $desktop 'MultiCC.lnk'
+    $target = Join-Path $Root 'Resources\multicc-standalone.exe'
+    $wrapper = Join-Path $Root 'multicc.cmd'
     $shell = New-Object -ComObject WScript.Shell
+    # The Electron installer owns MultiCC.lnk too. Only repair our own old link.
+    if (Test-Path -LiteralPath $oldLink -PathType Leaf) {
+        $oldTarget = $shell.CreateShortcut($oldLink).TargetPath
+        if ($oldTarget -eq $wrapper -or $oldTarget -eq $target) { $shortcutPath = $oldLink }
+    }
     $shortcut = $shell.CreateShortcut($shortcutPath)
+    if ((Test-Path -LiteralPath $shortcutPath -PathType Leaf) -and
+        $shortcut.TargetPath -ne $wrapper -and $shortcut.TargetPath -ne $target) {
+        throw "Shortcut belongs to another installation: $shortcutPath"
+    }
+    if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { $target = $wrapper }
     $shortcut.TargetPath = $target
+    $shortcut.Arguments = 'start'
     $shortcut.WorkingDirectory = $Root
     $shortcut.Description = 'Start MultiCC'
     $shortcut.Save()
