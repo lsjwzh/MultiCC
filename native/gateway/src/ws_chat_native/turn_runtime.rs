@@ -522,21 +522,38 @@ pub(super) async fn recover(app: &App) -> Result<Vec<(String, Value)>, String> {
         )
         .await?;
     }
-    finish_reap(app, &fenced_sessions).await;
+    finish_reap(app, &fenced_sessions, None).await;
     Ok(recovered)
 }
 
 /// Periodic counterpart of [`recover`] for a running gateway. Only sessions
-/// whose pending/resident writer holder is provably dead (no live pid on the
-/// writer or its workspace lease) and whose lease stopped moving for longer
-/// than [`DEAD_WRITER_MIN_AGE_MS`] are reaped; live holders and fresh records
-/// are left untouched so the reaper never races the normal turn flow.
+/// that are NOT owned in memory by this gateway (no active turn, shell pump,
+/// resident lane, or in-progress lifecycle section), whose pending/resident
+/// writer holder is provably dead (no live pid or held guard flock on the
+/// writer or its workspace lease), and whose lease stopped moving for longer
+/// than [`DEAD_WRITER_MIN_AGE_MS`] are reaped. Live holders and fresh records
+/// are left untouched and added to `fenced_sessions` so the reaper never races
+/// the normal turn teardown window (including `finish()` + `writer.stop()`).
 pub(super) async fn recover_dead(app: &App) -> Result<Vec<(String, Value)>, String> {
     let writers = scan_pending_writers(app).await?;
     let mut recovered = Vec::new();
-    let mut fenced_sessions = HashSet::new();
+    let mut fenced_sessions = app.native_chat.owned_session_ids().await;
     for (id, record, writer, resident) in writers {
+        if fenced_sessions.contains(&id) {
+            continue;
+        }
+        let Some(_lifecycle) = app.native_chat.try_lock_lifecycle(&id) else {
+            fenced_sessions.insert(id);
+            continue;
+        };
+        // Re-check after acquiring the lifecycle lock to eliminate TOCTOU races
+        // with concurrent turn admission or shell::wake.
+        if app.native_chat.is_in_memory_owned(&id).await {
+            fenced_sessions.insert(id);
+            continue;
+        }
         if !holder_provably_dead(app, &writer, &resident).await {
+            fenced_sessions.insert(id);
             continue;
         }
         reap_session(
@@ -550,7 +567,8 @@ pub(super) async fn recover_dead(app: &App) -> Result<Vec<(String, Value)>, Stri
         )
         .await?;
     }
-    finish_reap(app, &fenced_sessions).await;
+    fenced_sessions.extend(app.native_chat.owned_session_ids().await);
+    finish_reap(app, &fenced_sessions, Some(DEAD_WRITER_MIN_AGE_MS)).await;
     Ok(recovered)
 }
 
@@ -623,10 +641,10 @@ async fn reap_session(
 }
 
 /// A pending/resident writer is reapable by [`recover_dead`] when no live
-/// process can still own it and its workspace lease stopped moving long
-/// enough ago that the stop handshake had every chance to finish. Anything
-/// uncertain returns false — the session stays fenced for the next gateway
-/// start instead of being recovered unsafely.
+/// process or guard flock can still own it and its workspace lease stopped
+/// moving long enough ago that the stop handshake and teardown had every
+/// chance to finish. Anything uncertain returns false — the session stays
+/// fenced instead of being recovered unsafely.
 async fn holder_provably_dead(app: &App, writer: &Option<V>, resident: &Option<V>) -> bool {
     let now = shell::now();
     for holder in writer.iter().chain(resident.iter()) {
@@ -637,12 +655,30 @@ async fn holder_provably_dead(app: &App, writer: &Option<V>, resident: &Option<V
                 return false;
             }
         }
+        // If the writer's flock guard is still held by any process, the turn
+        // or its teardown is still live.
+        if let Some(guard_turn) = store::optional_text(holder, "guardTurnId")
+            .or_else(|| store::optional_text(holder, "turnId"))
+        {
+            if let Ok(path) = ChatWriter::path(&app.data_root, &guard_turn) {
+                match shell::blocking(move || {
+                    ChatWriter::held(&path).map_err(|error| error.to_string())
+                })
+                .await
+                {
+                    Ok(true) | Err(_) => return false,
+                    Ok(false) => {}
+                }
+            }
+        }
         let Some(workspace) = holder
             .get("workspaceWriter")
             .filter(|value| matches!(value, V::Object(_)))
         else {
             // Without a workspace lease there is no freshness signal; only a
-            // writer whose stop was already initiated may be recovered.
+            // writer whose stop was already initiated (and is not owned in
+            // memory, checked by recover_dead under the lifecycle lock) may be
+            // recovered.
             if store::text(holder, "transport") != "stopped" {
                 return false;
             }
@@ -661,22 +697,29 @@ async fn holder_provably_dead(app: &App, writer: &Option<V>, resident: &Option<V
             Ok(lease) => lease,
             Err(_) => return false, // unreadable lease: stay fenced
         };
-        if let Some(pid) = lease.get("pid").and_then(parse_valid_pid) {
-            if writer_group::alive(pid) {
-                return false;
-            }
-        }
-        match lease.get("updatedAt").and_then(Value::as_i64) {
-            Some(updated_at) if now - updated_at > DEAD_WRITER_MIN_AGE_MS => {}
-            // Lease still moving (or of unknown age): not provably stuck yet.
-            Some(_) | None => {
-                if store::text(holder, "transport") != "stopped" {
-                    return false;
-                }
-            }
+        if !workspace_lease_provably_stale(&lease, now) {
+            return false;
         }
     }
     true
+}
+
+/// Checks whether a workspace lease record is provably stale for periodic
+/// dead-writer reaping: no live PID and stationary for longer than
+/// [`DEAD_WRITER_MIN_AGE_MS`]. Crucially, `transport == "stopped"` must NOT
+/// bypass this age check because every normal task-shell turn sets
+/// `transport = "stopped"` during `finish()` + `writer.stop()` teardown.
+fn workspace_lease_provably_stale(lease: &Value, now: i64) -> bool {
+    if let Some(pid) = lease.get("pid").and_then(parse_valid_pid) {
+        if writer_group::alive(pid) {
+            return false;
+        }
+    }
+    let last_touch = lease
+        .get("updatedAt")
+        .and_then(Value::as_i64)
+        .or_else(|| lease.get("acquiredAt").and_then(Value::as_i64));
+    matches!(last_touch, Some(ts) if now.saturating_sub(ts) > DEAD_WRITER_MIN_AGE_MS)
 }
 
 fn holder_pid(holder: &V) -> Option<u32> {
@@ -690,11 +733,13 @@ fn holder_pid(holder: &V) -> Option<u32> {
     }
 }
 
-async fn finish_reap(app: &App, fenced_sessions: &HashSet<String>) {
+async fn finish_reap(app: &App, fenced_sessions: &HashSet<String>, min_age_ms: Option<i64>) {
     let root = app.data_root.clone();
     let fenced = fenced_sessions.clone();
-    if let Err(error) =
-        shell::blocking(move || reclaim_orphan_workspace_leases(&root, &fenced)).await
+    if let Err(error) = shell::blocking(move || {
+        reclaim_orphan_workspace_leases(&root, &fenced, min_age_ms)
+    })
+    .await
     {
         eprintln!("[multicc-gateway] orphan workspace lease reclaim failed: {error}");
     }
@@ -711,14 +756,17 @@ fn parse_valid_pid(value: &Value) -> Option<u32> {
 /// example a pre-upgrade Node.js `stream` writer or a crash before
 /// `nativeWriter` persistence) whose process/process-group is provably gone.
 /// Never weakens writer fencing: any live PID, null-PID active writer,
-/// unrecovered session, or employee fence keeps the workspace pinned.
+/// unrecovered/live session in `fenced_sessions`, fresh lease (when
+/// `min_age_ms` is set), or employee fence keeps the workspace pinned.
 fn reclaim_orphan_workspace_leases(
     root: &Path,
     fenced_sessions: &HashSet<String>,
+    min_age_ms: Option<i64>,
 ) -> Result<usize, String> {
     let mut tasks = shell::task_store(root)?;
     let raw = tasks.run(&json!({"op":"list","kind":"workspace:lease"}).to_string())?;
     let leases: Vec<Value> = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    let now = shell::now();
     let mut reclaimed = 0usize;
     for lease in leases {
         let state = lease["state"].as_str().unwrap_or("");
@@ -727,6 +775,14 @@ fn reclaim_orphan_workspace_leases(
             "reserved" | "materializing" | "starting" | "running" | "parked" | "uncertain"
         ) {
             continue;
+        }
+        if let Some(min_age) = min_age_ms {
+            let last_touch = lease["updatedAt"]
+                .as_i64()
+                .or_else(|| lease["acquiredAt"].as_i64());
+            if last_touch.is_none_or(|ts| now.saturating_sub(ts) <= min_age) {
+                continue;
+            }
         }
         let workspace_id = lease["workspaceId"].as_str().unwrap_or("");
         let lease_id = lease["id"].as_str().unwrap_or("");
@@ -1183,7 +1239,7 @@ mod tests {
 
         let mut fenced = HashSet::new();
         fenced.insert("sess-fenced".to_owned());
-        let reclaimed = reclaim_orphan_workspace_leases(&root, &fenced).expect("reclaim");
+        let reclaimed = reclaim_orphan_workspace_leases(&root, &fenced, None).expect("reclaim");
         assert_eq!(reclaimed, 2);
 
         let tasks = shell::task_store(&root).expect("reopen task store");
@@ -1222,6 +1278,101 @@ mod tests {
             "running"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn periodic_reaper_skips_fresh_leases_even_with_dead_pid() {
+        let nonce = multicc_core::random_id::random_uuid_v4().expect("nonce");
+        let root = std::env::temp_dir().join(format!("multicc-periodic-reaper-{nonce}"));
+        std::fs::create_dir_all(&root).expect("create root");
+        let mut tasks = shell::task_store(&root).expect("open task store");
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .expect("spawn short-lived child");
+        let dead_pid = child.id();
+        let _ = child.wait();
+
+        let now = shell::now();
+        // Fresh lease (just created 5s ago) — simulates a turn in normal
+        // `finish()` / `writer.stop()` teardown after the CLI process exited.
+        let fresh_lease = json!({
+            "id": "lease-fresh",
+            "workspaceId": "ws_fresh",
+            "sessionId": "sess-fresh",
+            "requestId": "req-fresh",
+            "operationId": "op-fresh",
+            "epoch": "e1",
+            "state": "running",
+            "generation": 1,
+            "pid": dead_pid,
+            "materializing": false,
+            "acquiredAt": now - 5_000,
+            "updatedAt": now - 5_000,
+        });
+        assert!(
+            !workspace_lease_provably_stale(&fresh_lease, now),
+            "fresh lease must not be considered provably stale"
+        );
+        // Stale lease (older than DEAD_WRITER_MIN_AGE_MS with dead PID).
+        let stale_lease = json!({
+            "id": "lease-stale",
+            "workspaceId": "ws_stale",
+            "sessionId": "sess-stale",
+            "requestId": "req-stale",
+            "operationId": "op-stale",
+            "epoch": "e2",
+            "state": "reserved",
+            "generation": 1,
+            "pid": Value::Null,
+            "materializing": false,
+            "acquiredAt": now - DEAD_WRITER_MIN_AGE_MS - 60_000,
+            "updatedAt": now - DEAD_WRITER_MIN_AGE_MS - 60_000,
+        });
+        assert!(
+            workspace_lease_provably_stale(&stale_lease, now),
+            "lease stationary longer than DEAD_WRITER_MIN_AGE_MS with no live pid is stale"
+        );
+
+        for (ws, op, lease) in [
+            ("ws_fresh", "op-fresh", &fresh_lease),
+            ("ws_stale", "op-stale", &stale_lease),
+        ] {
+            tasks
+                .run(
+                    &json!({"op":"set","kind":"workspace:lease","id":ws,"body":lease.to_string()})
+                        .to_string(),
+                )
+                .expect("set lease");
+            tasks
+                .run(
+                    &json!({"op":"set","kind":"workspace:operation","id":op,"body":lease.to_string()})
+                        .to_string(),
+                )
+                .expect("set op");
+        }
+        drop(tasks);
+
+        let reclaimed =
+            reclaim_orphan_workspace_leases(&root, &HashSet::new(), Some(DEAD_WRITER_MIN_AGE_MS))
+                .expect("periodic reclaim");
+        assert_eq!(reclaimed, 1, "only stale orphan lease should be reclaimed");
+
+        let tasks = shell::task_store(&root).expect("reopen task store");
+        assert_eq!(
+            tasks.delivery_record("workspace:lease", "ws_fresh").unwrap()["state"],
+            "running",
+            "fresh lease must stay untouched during periodic reclaim"
+        );
+        assert_eq!(
+            tasks.delivery_record("workspace:lease", "ws_stale").unwrap()["state"],
+            "released",
+            "stale orphan lease must be reclaimed"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

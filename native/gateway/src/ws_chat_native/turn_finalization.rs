@@ -525,7 +525,24 @@ pub(super) async fn finish(
                 error_frame("session_work_owner_unavailable", &error),
                 false,
             );
-            state.active = Some(turn);
+            if owner_already_closed_turn(&error) {
+                // Orchestration has already settled or moved past this turn
+                // (e.g. `turn_not_active` / `writer_lease_stale`). Re-inserting
+                // `turn` into `state.active` can never succeed on retry and
+                // would permanently wedge the session in `working/in_flight`.
+                host.hub.clear_replay(id);
+                host.publish(
+                    id,
+                    turn.attribute(value(json!({"type":"stream_end","turnId":turn_id}))),
+                    false,
+                );
+            } else {
+                // Transient owner error: keep `turn` fenced in memory ONLY as
+                // `unverified_stop` so the background reconciler / wake path
+                // retries finalization instead of leaking `state.active`.
+                turn.unverified_stop = true;
+                state.active = Some(turn);
+            }
             return ("failed", None, content, None, None);
         }
     };
@@ -883,6 +900,17 @@ async fn settle_outcome(
         completed_context_usage,
         completed_ledger_update,
     }
+}
+
+fn owner_already_closed_turn(error: &str) -> bool {
+    let trimmed = error.trim();
+    if matches!(trimmed, "turn_not_active" | "writer_lease_stale") {
+        return true;
+    }
+    serde_json::from_str::<Value>(trimmed)
+        .ok()
+        .and_then(|value| value.get("code").and_then(Value::as_str).map(str::to_owned))
+        .is_some_and(|code| matches!(code.as_str(), "turn_not_active" | "writer_lease_stale"))
 }
 
 async fn transition_question_owner(
@@ -1476,6 +1504,19 @@ async fn save_assistant(
     end: AssistantEnd<'_>,
     (cumulative, epoch): (&V, &V),
 ) -> Result<(), String> {
+    // Idempotency guard: if a previous finalization attempt persisted this
+    // turn's assistant row before failing transiently in Stage 2, a later
+    // reconciler retry must not append a duplicate assistant bubble.
+    if state
+        .stored
+        .messages
+        .iter()
+        .rev()
+        .take(8)
+        .any(|row| is_role(row, "assistant") && store::text(row, "turnId") == turn.id)
+    {
+        return Ok(());
+    }
     if content.is_empty()
         && turn.tools.is_empty()
         && (!matches!(end, AssistantEnd::Completed(..)) || turn.delivery.is_none())
@@ -1821,5 +1862,22 @@ mod tests {
         }
         assert!(!is_user_manual_cancel(Some("shutdown")));
         assert!(!is_user_manual_cancel(None));
+    }
+
+    #[test]
+    fn owner_already_closed_turn_recognizes_terminal_owner_codes_only() {
+        assert!(owner_already_closed_turn(
+            r#"{"ok":false,"code":"turn_not_active"}"#
+        ));
+        assert!(owner_already_closed_turn(
+            r#"{"ok":false,"code":"writer_lease_stale"}"#
+        ));
+        assert!(owner_already_closed_turn("turn_not_active"));
+        assert!(owner_already_closed_turn("writer_lease_stale"));
+        assert!(!owner_already_closed_turn(
+            r#"{"ok":false,"code":"writer_stop_unverified"}"#
+        ));
+        assert!(!owner_already_closed_turn("database is locked"));
+        assert!(!owner_already_closed_turn(""));
     }
 }

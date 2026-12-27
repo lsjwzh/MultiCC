@@ -389,6 +389,54 @@ impl Host {
         active
     }
 
+    /// Non-blocking check for whether this gateway process currently owns an
+    /// active turn, task-shell worker, resident CLI lane, or lifecycle section
+    /// for `id`. A contented session mutex is conservatively treated as owned
+    /// so background recovery never races a live turn transition.
+    pub(crate) async fn is_in_memory_owned(&self, id: &str) -> bool {
+        let Some(session) = self.loaded(id).await else {
+            return false;
+        };
+        let owned = match session.try_lock() {
+            Ok(state) => {
+                state.active.is_some()
+                    || state.shell_worker
+                    || state.resident_claude.is_some()
+                    || state.lifecycle_busy.load(Ordering::Acquire)
+            }
+            Err(_) => true,
+        };
+        owned
+    }
+
+    /// Collects every session id currently owned in memory by this gateway
+    /// process (including sessions whose mutex is currently held).
+    pub(crate) async fn owned_session_ids(&self) -> std::collections::HashSet<String> {
+        let cells: Vec<(String, Arc<Mutex<Session>>)> = self
+            .sessions
+            .lock()
+            .await
+            .iter()
+            .filter_map(|(id, cell)| cell.get().cloned().map(|s| (id.clone(), s)))
+            .collect();
+        let mut owned = std::collections::HashSet::new();
+        for (id, session) in cells {
+            let is_owned = match session.try_lock() {
+                Ok(state) => {
+                    state.active.is_some()
+                        || state.shell_worker
+                        || state.resident_claude.is_some()
+                        || state.lifecycle_busy.load(Ordering::Acquire)
+                }
+                Err(_) => true,
+            };
+            if is_owned {
+                owned.insert(id);
+            }
+        }
+        owned
+    }
+
     pub(crate) async fn active_session_ids(&self) -> std::collections::HashSet<String> {
         let cells: Vec<(String, Arc<Mutex<Session>>)> = self
             .sessions
@@ -1354,6 +1402,8 @@ pub(crate) async fn recover_shell_queue(
     let root = app.data_root.clone();
     let owner = app.session_records()?;
     let scheduler = app.orchestration.clone();
+    let live_owned = app.native_chat.owned_session_ids().await;
+    let live_owned_for_blocking = live_owned.clone();
     let (candidates, recovered) = shell::blocking(move || scheduler.with(|queue| {
         let all = store::records(&owner)?;
         let mut prepared = queue.request("scheduleRecoverOwnedPrepareExperimental", &json!({"entries":[]}))?;
@@ -1374,9 +1424,15 @@ pub(crate) async fn recover_shell_queue(
             return Err(format!("schedule recovery backfill refused: {}", prepared["sessions"]));
         }
         let at = shell::now();
-        queue.request("scheduleRecoverOwnedCommitExperimental", &json!({
+        let mut commit_cmd = json!({
             "expectedRevision":prepared["state"]["revision"],"expectedDataVersion":prepared["dataVersion"],
-            "at":at,"updatedAt":at,"facts":prepared["facts"]}))?;
+            "at":at,"updatedAt":at,"facts":prepared["facts"]});
+        if !live_owned_for_blocking.is_empty() {
+            let mut skip: Vec<&str> = live_owned_for_blocking.iter().map(String::as_str).collect();
+            skip.sort_unstable();
+            commit_cmd["skipSessionIds"] = json!(skip);
+        }
+        queue.request("scheduleRecoverOwnedCommitExperimental", &commit_cmd)?;
         let candidates = queue.request("dispatchRecoveryCandidates", &Value::Null)?;
         let mut outcomes = Vec::new();
         for candidate in candidates.as_array().into_iter().flatten() {
@@ -1397,6 +1453,9 @@ pub(crate) async fn recover_shell_queue(
                 continue;
             }
             let id = store::text(record, "id");
+            if live_owned_for_blocking.contains(&id) {
+                continue;
+            }
             let task = tasks.chat_task_for_session(&id)?;
             let Some(task_id) = task["id"].as_str() else { continue; };
             let frame = multicc_core::orchestration_store::chat_queue_snapshot(

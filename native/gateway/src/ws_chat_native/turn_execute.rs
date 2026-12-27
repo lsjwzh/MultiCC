@@ -1206,6 +1206,7 @@ pub(super) async fn run_turn(
     };
 
     let usage_durable = matches!(&result.outcome, chat_turn_host::Outcome::Result(event) if event["usage"].is_object());
+    let recovery_outcome = result.outcome.clone();
     let (phase, awaiting, text, unattended, failure) =
         finish(app, id, session, &turn_id, result.outcome).await;
     let finalized = !session
@@ -1214,6 +1215,34 @@ pub(super) async fn run_turn(
         .active
         .as_ref()
         .is_some_and(|active| active.id == turn_id);
+    if !finalized {
+        let needs_direct_reconciler = {
+            let mut state = session.lock().await;
+            if let Some(active) = state.active.as_mut().filter(|active| active.id == turn_id) {
+                active.unverified_stop = true;
+                if active.unverified_recovery.is_none() {
+                    active.unverified_recovery = Some(UnverifiedRecovery {
+                        outcome: recovery_outcome,
+                        prior_guard: prior_guard.clone(),
+                        attempt_id: launched.attempt_id.clone(),
+                        shell: scheduled
+                            .map(|(writer, delivery)| (writer.clone(), delivery.clone())),
+                    });
+                }
+                scheduled.is_none()
+            } else {
+                false
+            }
+        };
+        if needs_direct_reconciler {
+            spawn_unverified_reconciler(
+                Arc::clone(app),
+                id.to_owned(),
+                Arc::clone(session),
+                turn_id.clone(),
+            );
+        }
+    }
     if finalized && !parked {
         turn_runtime::remove_guard(app, &turn_id).await;
         if let Some(guard) = prior_guard.as_deref().filter(|guard| *guard != turn_id) {
