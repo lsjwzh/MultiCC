@@ -230,10 +230,19 @@
       const text = typed + (paths.length ? t('airQuickAttachments', { paths: paths.join(' ') }) : '');
       const runtime = { cli: quickCli() };
       for (const key of ['provider', 'providerSelection', 'model', 'effort', 'claudeWorkflow', 'preferSubtasks']) {
-        if (quickRuntime[key]) runtime[key] = quickRuntime[key];
+        // 未动过胶囊时只带真值（员工默认照常填充）；用户在 run-config 里明确
+        // 保存过（dirty）时连 null 一起带上——null 是「用该 CLI 默认」的显式
+        // 意图，必须能覆盖指派员工的存档默认（如被切走的旧 CLI 模型）。
+        if (quickRuntime[key] !== undefined && (quickRuntime[key] || quickRuntimeDirty)) {
+          runtime[key] = quickRuntime[key] ?? null;
+        }
       }
       tierNudge?.collectQuick(runtime);
-      if (!quickRuntime.subagentInherited && !quickRuntime.subagent?.inherited && (quickRuntime.subagent || quickRuntimeDirty)) runtime.subagent = quickRuntime.subagent || null;
+      if (quickRuntimeDirty && quickRuntime.subagentInherited) {
+        // 明确选「跟随主线路」同样是显式意图：发 null 覆盖员工存档的
+        // subagent，不能让后端在同 CLI 指派时继承存档值。
+        runtime.subagent = null;
+      } else if (!quickRuntime.subagentInherited && !quickRuntime.subagent?.inherited && (quickRuntime.subagent || quickRuntimeDirty)) runtime.subagent = quickRuntime.subagent || null;
       const unattended = $('quick-task-unattended').checked ? window.MultiCCAirUnattended?.collect?.(text) || null : null;
       const assigneeEmployeeId = window.MultiCCAirEmployeePicker?.selectedId?.() || null;
       const fingerprint = JSON.stringify([targetDirectoryId, text, runtime, quickRoles, unattended, assigneeEmployeeId]);
@@ -268,7 +277,8 @@
         window.MultiCCAirEmployeePicker?.reset?.();
         quickRoles = [];
         tierNudge?.resetQuick();
-        quickRuntimeDirty = false;
+        // quickRuntimeDirty 保持不变：在 run-config 里明确保存过的选择
+        //（含显式 null）对同一 composer 的后续任务继续生效；切机器时才重置。
         renderQuickPills();
         window.MultiCCAttachmentPreview?.clearContainer ? window.MultiCCAttachmentPreview.clearContainer($('quick-task-files')) : $('quick-task-files').replaceChildren();
         $('quick-task-form').dispatchEvent(new CustomEvent('air:quick-task-created'));
@@ -303,7 +313,7 @@
     }
 
     function resetRouteOnMachineChanged() {
-      for (const k of ['cli', 'provider', 'providerName', 'agyAccountName', 'model', 'cliAccounts']) delete quickRuntime[k];
+      for (const k of ['cli', 'provider', 'providerName', 'providerSelection', 'agyAccountName', 'model', 'effort', 'cliAccounts']) delete quickRuntime[k];
       quickRuntimeDirty = false;
       tierNudge?.resetQuick();
       renderQuickPills();
