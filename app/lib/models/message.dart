@@ -110,6 +110,7 @@ class MessageUsage {
   final int outputTokens;
   final int cacheReadTokens;
   final int cacheCreationTokens;
+  final bool estimated;
   final int? contextTokens;
   final int? contextWindow;
 
@@ -130,6 +131,7 @@ class MessageUsage {
     this.outputTokens = 0,
     this.cacheReadTokens = 0,
     this.cacheCreationTokens = 0,
+    this.estimated = false,
     this.contextTokens,
     this.contextWindow,
     this.savedMainTokens,
@@ -140,12 +142,30 @@ class MessageUsage {
       inputTokens + outputTokens + cacheReadTokens + cacheCreationTokens;
   bool get isEmpty => total == 0;
 
+  /// Some replayed role splits only carry the estimate flag on the result.
+  /// Keep the main role and its detail sheet consistent without changing sub roles.
+  RoleTokenBreakdown? get displayBreakdown {
+    final split = roleBreakdown;
+    if (!estimated || split == null || split.main.estimated) return split;
+    return RoleTokenBreakdown(
+      main: RoleTokenBucket(
+        inputTokens: split.main.inputTokens,
+        outputTokens: split.main.outputTokens,
+        estimated: true,
+        cacheUnknown: true,
+      ),
+      sub: split.sub,
+      mainByProvider: split.mainByProvider,
+      subByProvider: split.subByProvider,
+    );
+  }
+
   /// The rows the usage line shows, same rule as the web: 主 is the role
   /// split's main bucket (or the plain usage when the split has none); 辅 only
   /// when the sub-agents ran on a separately configured model — otherwise their
   /// work is the main model's usage and folds into 主.
   ({RoleTokenBucket? main, RoleTokenBucket? sub}) get displayRoles {
-    final split = roleBreakdown;
+    final split = displayBreakdown;
     var main = split?.main;
     if (main == null || main.isEmpty) {
       main = RoleTokenBucket(
@@ -153,6 +173,8 @@ class MessageUsage {
         outputTokens: outputTokens,
         cacheRead: cacheReadTokens,
         cacheWrite: cacheCreationTokens,
+        estimated: estimated,
+        cacheUnknown: estimated,
       );
     }
     var sub = split?.sub;
@@ -163,6 +185,8 @@ class MessageUsage {
         outputTokens: main.outputTokens + sub.outputTokens,
         cacheRead: main.cacheRead + sub.cacheRead,
         cacheWrite: main.cacheWrite + sub.cacheWrite,
+        estimated: main.estimated || sub.estimated,
+        cacheUnknown: main.cacheUnknown || sub.cacheUnknown,
       );
       sub = null;
     }
@@ -183,6 +207,7 @@ class MessageUsage {
 
   factory MessageUsage.fromJson(Map<String, dynamic> json) {
     return MessageUsage(
+      estimated: isWeb2ApiEstimate(json),
       contextTokens: (json['context_tokens'] as num?)?.toInt(),
       contextWindow: (json['context_window'] as num?)?.toInt(),
       inputTokens: (json['input_tokens'] as num?)?.toInt() ?? 0,

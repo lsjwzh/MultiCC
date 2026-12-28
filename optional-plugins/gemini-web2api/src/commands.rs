@@ -2,7 +2,7 @@
 //!
 //! 常驻时 MultiCC 把 `/api/plugins/<id>/run` 转给常驻进程：启停/绑定类命令投递给监督循环异步执行（毫秒级返回，
 //! 面板随后轮询 status）；status 读监督循环最近一轮快照。按次运行（无状态）时只读文件与现场探活，
-//! doctor / isolation-status 两条纯检查命令在两种模式都能跑。
+//! doctor / isolation-status / quota 等纯检查命令在两种模式都能跑。
 
 use crate::client;
 use crate::config::Config;
@@ -474,6 +474,18 @@ fn forward_set(ctx: &Ctx, enabled: bool) -> Result<Value, String> {
 pub fn run(ctx: &Ctx, command: &str, input: &Value) -> Result<Value, String> {
     match command {
         "status" => Ok(status(ctx)),
+        "quota" => {
+            let cfg = ctx.config();
+            if let Some(shared) = &ctx.shared {
+                let mut quota = shared.quota.get(&cfg)?;
+                if let Some(enabled) = shared.state()["runtimeConfig"]["multiTurn"].as_bool() {
+                    quota["multiTurn"] = json!(enabled);
+                }
+                Ok(quota)
+            } else {
+                client::quota::fetch(&cfg)
+            }
+        }
         "config-get" => Ok(json!({ "config": ctx.config().redacted_json() })),
         "config-set" => config_set(ctx, input),
         "start" => action(ctx, Action::Start),

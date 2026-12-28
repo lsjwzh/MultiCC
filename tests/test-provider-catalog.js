@@ -142,6 +142,19 @@ test('catalog grouping, lookup and model options are deterministic', () => {
   assert.equal(catalog.formatUsageWindow({ inputTokens: 1200, outputTokens: 4 }), '入(含缓存):1.2K/出:4');
 });
 
+test('unreported cache stays unattributed even when zero counters are present', () => {
+  const bucket = {
+    inputTokens: 1200, freshInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
+    outputTokens: 4, unattributedInputTokens: 1200, breakdownKnown: false,
+  };
+  const { stats } = catalog.normalizeCatalog({
+    stats: [{ providerId: 'line', ...bucket, today: bucket }],
+  });
+  assert.equal(stats[0].today.breakdownKnown, false);
+  assert.equal(catalog.formatUsageWindow(stats[0].today), '入(含缓存):1.2K/出:4');
+  assert.equal(catalog.formatUsageCumulative(stats[0]), '输入含缓存 1.2K');
+});
+
 test('disabled machine logins are management-only and never hide numbered accounts', () => {
   const terminal = { id: 'claude-official', appType: 'claude', authToken: 'secret' };
   const independent = { id: 'claude-official-0123456789abcdef', appType: 'claude' };

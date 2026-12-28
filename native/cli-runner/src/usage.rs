@@ -153,7 +153,7 @@ impl History {
     pub fn total(&self) -> V {
         super::value(
             Counts {
-                known: true,
+                known: self.counts.turns == 0 || self.counts.known,
                 ..self.counts
             }
             .bucket(),
@@ -246,19 +246,21 @@ impl Counts {
     }
 
     fn result(value: &Value) -> Option<Self> {
-        let fresh = count(&value["input_tokens"]);
+        let reported = count(&value["input_tokens"]);
         let read = count(&value["cache_read_input_tokens"]);
         let write = count(&value["cache_creation_input_tokens"]);
-        let input = sum(sum(fresh, read), write);
+        let input = sum(sum(reported, read), write);
+        // 未拆分的整段输入仍计入消耗，不能将其归为新增或缓存命中。
+        let known = value["breakdownKnown"] != false;
         let output = count(&value["output_tokens"]);
         (input != 0 || output != 0).then_some(Self {
             input,
-            fresh,
+            fresh: if known { reported } else { 0 },
             read,
             write,
             output,
             turns: 1,
-            known: true,
+            known,
         })
     }
 
@@ -412,10 +414,20 @@ pub fn windows(root: &Path, session: &str, provider: &str) -> Result<Value, Stri
 
 pub fn role(usage: &Value, provider: &str, name: &str, model: &Value) -> Option<Value> {
     let counts = Counts::result(usage)?;
+    let mut main = role_bucket(counts);
+    if !counts.known {
+        main["inputTokens"] = json!(counts.input);
+        main["breakdownKnown"] = json!(false);
+        if usage["usageSource"] == "gemini-web2api" {
+            main["usageSource"] = usage["usageSource"].clone();
+        }
+    }
+    let mut row = main.clone();
+    row["providerId"] = json!(provider);
+    row["name"] = json!(name);
+    row["model"] = model.clone();
     Some(json!({
-        "main":{"inputTokens":counts.fresh,"outputTokens":counts.output,"cacheWrite":counts.write,"cacheRead":counts.read},
-        "mainByProvider":[{"providerId":provider,"name":name,"model":model,
-            "inputTokens":counts.fresh,"outputTokens":counts.output,"cacheWrite":counts.write,"cacheRead":counts.read}],
+        "main":main,"mainByProvider":[row],
         "sub":null,"subByProvider":[]
     }))
 }
@@ -587,4 +599,39 @@ impl ObservedRoles {
 
 fn role_bucket(counts: Counts) -> Value {
     json!({"inputTokens":counts.fresh,"outputTokens":counts.output,"cacheWrite":counts.write,"cacheRead":counts.read})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web2api_unsplit_usage_preserves_totals_without_claiming_fresh_or_cached_input() {
+        let usage = json!({"usageSource":"gemini-web2api","breakdownKnown":false,
+            "input_tokens":103_000,"output_tokens":500,"cache_read_input_tokens":0});
+        let mut history = History::default();
+        history.observe(
+            &js::from_serde(&json!({"role":"assistant","usage":usage})),
+            true,
+        );
+        let totals = js::to_serde(&history.total());
+        assert_eq!(totals["breakdownKnown"], false);
+        assert_eq!(totals["inputTokens"].as_f64(), Some(103_000.0));
+        let role = role(&usage, "p", "Web2API", &json!("gemini")).unwrap();
+        assert_eq!(role["main"]["inputTokens"], 103_000);
+        assert_eq!(role["main"]["breakdownKnown"], false);
+        assert_eq!(role["mainByProvider"][0]["usageSource"], "gemini-web2api");
+        let mut bucket = Value::Null;
+        update(&mut bucket, Counts::result(&usage).unwrap());
+        assert_eq!(bucket["freshInputTokens"], 0);
+        assert_eq!(bucket["breakdownKnown"], false);
+        let known = json!({"input_tokens":250,"cache_read_input_tokens":5000,"output_tokens":10});
+        update(&mut bucket, Counts::result(&known).unwrap());
+        let window = Counts::from_bucket(&bucket).window();
+        assert_eq!(window["consumedInputTokens"], 108_250);
+        assert_eq!(window["unattributedInputTokens"], 103_000);
+        assert_eq!(window["freshInputTokens"], 250);
+        assert_eq!(window["cacheReadTokens"], 5000);
+        assert_eq!(window["outputTokens"], 510);
+    }
 }

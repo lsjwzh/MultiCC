@@ -50,18 +50,24 @@ class ContextReadout {
     int window = 0,
   }) {
     final measured = turn?.contextTokens ?? 0;
-    final effectiveWindow = (turn?.contextWindow ?? 0) > 0 ? turn!.contextWindow! : window;
+    final effectiveWindow = (turn?.contextWindow ?? 0) > 0
+        ? turn!.contextWindow!
+        : window;
     if (measured > 0) {
-      return ContextReadout(tokens: measured, window: effectiveWindow, exact: true,
-          usable: effectiveWindow <= 0 || measured <= effectiveWindow);
+      return ContextReadout(
+        tokens: measured,
+        window: effectiveWindow,
+        exact: turn?.estimated != true,
+        usable: effectiveWindow <= 0 || measured <= effectiveWindow,
+      );
     }
     final exact = _resident(request);
     if (exact > 0) {
       return ContextReadout(
         tokens: exact,
         window: window,
-        exact: true,
-        usable: true,
+        exact: request?.estimated != true,
+        usable: request?.estimated != true || window <= 0 || exact <= window,
       );
     }
     if (turn == null || turn.total <= 0) {
@@ -72,7 +78,7 @@ class ContextReadout {
       return ContextReadout(
         tokens: billed,
         window: window,
-        exact: true,
+        exact: !turn.estimated,
         usable: true,
       );
     }
@@ -85,4 +91,3 @@ class ContextReadout {
     );
   }
 }
-

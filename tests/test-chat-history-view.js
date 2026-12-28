@@ -762,6 +762,30 @@ function usageAwareFixture() {
   });
 }
 
+test('Web2API estimates survive history, role splits and live usage deltas', () => {
+  const { view } = usageAwareFixture();
+  const usage = {
+    usageSource: 'gemini-web2api', breakdownKnown: false,
+    input_tokens: 9273, output_tokens: 26,
+  };
+  const line = (id, data) => view.renderMessage({ id, role: 'assistant', content: 'done', ...data })
+    .querySelector('.msg-usage');
+  const history = line('history', { usage });
+  assert.match(history.textContent, /主↑入 ≈9\.3k↓出 ≈26缓存未上报/);
+  assert.match(history.title, /输入 ≈9,273 · 输出 ≈26 · 缓存未上报/);
+  assert.doesNotMatch(history.title, /缓存读|缓存写/);
+  const split = line('split', { usage, roleUsage: {
+    main: { inputTokens: 9273, outputTokens: 26, breakdownKnown: false },
+    sub: { inputTokens: 10, outputTokens: 20, cacheRead: 412 },
+  } });
+  assert.match(split.textContent, /主↑入 ≈9\.3k↓出 ≈26缓存未上报辅↑入 10↓出 20♻读 412♻写 0/);
+  const live = liveUiApi.accumulateLiveUsage(usage, null, 'start');
+  liveUiApi.accumulateLiveUsage({ output_tokens: 59 }, live, 'delta');
+  assert.match(line('live', { roleUsage: { main: live } }).textContent, /↓出 ≈59缓存未上报/);
+  const reported = line('reported', { usage: { ...usage, breakdownKnown: true, cache_read_input_tokens: 99 } });
+  assert.match(reported.textContent, /↑入 9\.3k↓出 26♻读 99/);
+});
+
 test('token usage and wall-clock timing render as independent sibling lines', () => {
   const { view } = usageAwareFixture();
   const usageOf = node => node.querySelectorAll('.msg-usage');

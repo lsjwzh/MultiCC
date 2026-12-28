@@ -1264,43 +1264,54 @@ class _TokenUsageLine extends StatelessWidget {
     // row, plus a 辅 row only for a separately configured sub model — each
     // with fresh ↑入/↓出 and ♻读/♻写 cache.
     final roles = usage.displayRoles;
-    final breakdown = usage.roleBreakdown;
-    Widget row(String label, RoleTokenBucket b, {Widget? trailing}) => Wrap(
-      spacing: 6,
-      runSpacing: 4,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      children: [
-        Text(
-          label,
-          style: const TextStyle(
-            color: Color(0xFF6f8096),
-            fontSize: 10.5,
-            fontWeight: FontWeight.w600,
+    final breakdown = usage.displayBreakdown;
+    Widget row(String label, RoleTokenBucket b, {Widget? trailing}) {
+      final prefix = b.estimated ? '≈' : '';
+      return Wrap(
+        spacing: 6,
+        runSpacing: 4,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Text(
+            label,
+            style: const TextStyle(
+              color: Color(0xFF6f8096),
+              fontSize: 10.5,
+              fontWeight: FontWeight.w600,
+            ),
           ),
-        ),
-        _UsageBadge(
-          label: '↑入',
-          value: _fmtSaved(b.inputTokens),
-          color: const Color(0xFF1267b5),
-        ),
-        _UsageBadge(
-          label: '↓出',
-          value: _fmtSaved(b.outputTokens),
-          color: const Color(0xFF2ba67a),
-        ),
-        _UsageBadge(
-          label: '♻读',
-          value: _fmtSaved(b.cacheRead),
-          color: const Color(0xFFa85a25),
-        ),
-        _UsageBadge(
-          label: '♻写',
-          value: _fmtSaved(b.cacheWrite),
-          color: const Color(0xFF6d4fd1),
-        ),
-        ?trailing,
-      ],
-    );
+          _UsageBadge(
+            label: '↑入',
+            value: prefix + _fmtSaved(b.inputTokens),
+            color: const Color(0xFF1267b5),
+          ),
+          _UsageBadge(
+            label: '↓出',
+            value: prefix + _fmtSaved(b.outputTokens),
+            color: const Color(0xFF2ba67a),
+          ),
+          if (b.cacheUnknown)
+            Text(
+              t('usageCacheUnreported'),
+              style: const TextStyle(color: Color(0xFF6f8096), fontSize: 11),
+            )
+          else ...[
+            _UsageBadge(
+              label: '♻读',
+              value: _fmtSaved(b.cacheRead),
+              color: const Color(0xFFa85a25),
+            ),
+            _UsageBadge(
+              label: '♻写',
+              value: _fmtSaved(b.cacheWrite),
+              color: const Color(0xFF6d4fd1),
+            ),
+          ],
+          ?trailing,
+        ],
+      );
+    }
+
     final detail = breakdown != null && !breakdown.isEmpty
         ? _RoleDetailChip(breakdown: breakdown)
         : null;
@@ -1473,6 +1484,7 @@ class _RoleBucketView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final prefix = bucket.estimated ? '≈' : '';
     String group(int n) => n.toString().replaceAllMapped(
       RegExp(r'\B(?=(\d{3})+(?!\d))'),
       (m) => ',',
@@ -1496,10 +1508,15 @@ class _RoleBucketView extends StatelessWidget {
           ),
           const SizedBox(height: 4),
           Text(
-            '${t('roleTokenInput')} ${group(bucket.inputTokens)}'
-            '  ${t('roleTokenOutput')} ${group(bucket.outputTokens)}'
-            '  ${t('roleTokenCacheRead')} ${group(bucket.cacheRead)}'
-            '  ${t('roleTokenCacheWrite')} ${group(bucket.cacheWrite)}',
+            bucket.cacheUnknown
+                ? t('usageNoCacheDetail', {
+                    'input': prefix + group(bucket.inputTokens),
+                    'output': prefix + group(bucket.outputTokens),
+                  })
+                : '${t('roleTokenInput')} ${group(bucket.inputTokens)}'
+                      '  ${t('roleTokenOutput')} ${group(bucket.outputTokens)}'
+                      '  ${t('roleTokenCacheRead')} ${group(bucket.cacheRead)}'
+                      '  ${t('roleTokenCacheWrite')} ${group(bucket.cacheWrite)}',
             style: const TextStyle(
               color: Color(0xFF6f8096),
               fontSize: 12,

@@ -36,6 +36,9 @@
   .grid { display: grid; grid-template-columns: 150px 1fr; gap: 6px 12px; }
   .grid dt { color: var(--muted); }
   .grid dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+  #quotaRows dd { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  #quotaRows progress { width: 96px; max-width: 100%; accent-color: var(--pass); }
+  #quotaRows progress.low { accent-color: var(--warn); }
   .ok { color: var(--pass); font-weight: 700; }
   .bad { color: var(--fail); font-weight: 700; }
   .warnTxt { color: var(--warn); font-weight: 700; }
@@ -106,6 +109,19 @@
   <p class="hint" data-zh="启用转发后客户端走本插件：直连 127.0.0.1 转发端口，或经 MultiCC 的 /services/gemini-web2api/ 路由进来，不再直连 8083。keeper 的 Cookie 同步与插件探活仍直连 8083。"
      data-en="With forwarding on, clients go through this plugin: directly to the 127.0.0.1 forward port, or via the MultiCC /services/gemini-web2api/ route. Cookie sync and health checks still talk to 8083 directly.">
     启用转发后客户端走本插件：直连 127.0.0.1 转发端口，或经 MultiCC 的 /services/gemini-web2api/ 路由进来，不再直连 8083。keeper 的 Cookie 同步与插件探活仍直连 8083。
+  </p>
+</div>
+
+<div class="card">
+  <div class="row">
+    <h2 data-zh="Gemini 余量" data-en="Gemini quota">Gemini 余量</h2>
+    <button type="button" id="btnQuota" data-zh="刷新余量" data-en="Refresh quota">刷新余量</button>
+    <span class="hint" id="quotaStatus" role="status"></span>
+  </div>
+  <dl class="grid" id="quotaRows"></dl>
+  <p class="hint" data-zh="余量来自 Gemini 用量页。Web2API 按完整输入和输出估算 Token，未上报缓存命中量。多轮会话开关不能反映缓存命中情况。"
+     data-en="Quota comes from the Gemini usage page. Web2API estimates tokens from the full input and output. It does not report cache hits. Multi-turn mode cannot indicate a cache hit.">
+    余量来自 Gemini 用量页。Web2API 按完整输入和输出估算 Token，未上报缓存命中量。多轮会话开关不能反映缓存命中情况。
   </p>
 </div>
 
@@ -250,6 +266,14 @@
     direct: { zh: '直连（未配置隔离身份）', en: 'Direct (no isolation identity)' },
     forwardOff: { zh: '未启用（直连 8083）', en: 'Disabled (direct 8083)' },
     forwardBad: { zh: '异常', en: 'Problem' },
+    multiTurn: { zh: '多轮会话', en: 'Multi-turn' },
+    quotaLoading: { zh: '正在查询余量…', en: 'Checking quota…' },
+    quotaUpdated: { zh: '{time} 更新 · 缓存 30 秒', en: 'Updated {time} · cached for 30 seconds' },
+    quotaFailed: { zh: '暂时无法读取余量，请检查服务和登录状态。', en: 'Quota unavailable. Check the service and sign-in status.' },
+    '5h': { zh: '5 小时余量', en: '5-hour remaining' },
+    weekly: { zh: '每周余量', en: 'Weekly remaining' },
+    overage_credits: { zh: '额外积分', en: 'Extra credits' },
+    quotaReset: { zh: '{time} 重置', en: 'Resets {time}' },
     footer: { zh: '插件版本 {version} · 数据目录 {dir}', en: 'Plugin {version} · Data dir {dir}' },
   };
   function t(key, vars) {
@@ -354,6 +378,7 @@
       ('timeout=' + (r.requestTimeoutSec != null ? r.requestTimeoutSec + 's' : '?') +
        ' · retry=' + (r.retryAttempts != null ? r.retryAttempts : '?') + '/' + (r.retryOnTimeout ? 'on' : 'off') +
        ' · idle=' + (r.streamIdleTimeoutSec != null ? r.streamIdleTimeoutSec + 's' : '?') +
+       ' · ' + t('multiTurn') + '=' + (r.multiTurn == null ? '?' : (r.multiTurn ? t('yes') : t('no'))) +
        ' · strictProxy=' + (r.strictProxyBinding ? 'on' : 'off') + ' · fallbackDirect=' + (r.fallbackDirect ? 'on' : 'off') +
        (r.error ? ' · ' + r.error : '')));
 
@@ -431,6 +456,45 @@
     } catch (e) {
       showError(e.message || t('unknownErr'));
       return null;
+    }
+  }
+
+  async function refreshQuota() {
+    var button = $('btnQuota'), status = $('quotaStatus'), rows = $('quotaRows');
+    if (button.disabled) return;
+    button.disabled = true;
+    text(status, t('quotaLoading'));
+    try {
+      var data = await run('quota');
+      rows.replaceChildren();
+      data.buckets.forEach(function (bucket) {
+        var label = document.createElement('dt'), value = document.createElement('dd');
+        text(label, t(bucket.window));
+        if (bucket.window === 'overage_credits') {
+          text(value, bucket.remaining.toLocaleString(LOCALE));
+        } else {
+          var left = 100 - bucket.used_percent;
+          var meter = document.createElement('progress');
+          meter.max = 100;
+          meter.value = left;
+          meter.classList.toggle('low', left <= 20);
+          meter.setAttribute('aria-label', label.textContent);
+          value.append(meter, left.toLocaleString(LOCALE, { maximumFractionDigits: 1 }) + '%');
+          if (bucket.resets_at) {
+            var reset = document.createElement('span');
+            reset.className = 'hint';
+            text(reset, t('quotaReset', { time: epochText(bucket.resets_at) }));
+            value.append(reset);
+          }
+        }
+        rows.append(label, value);
+      });
+      text(status, t('quotaUpdated', { time: timeText(data.fetchedAt) }));
+    } catch (e) {
+      rows.replaceChildren();
+      text(status, LANG === 'zh' && e.message ? e.message : t('quotaFailed'));
+    } finally {
+      button.disabled = false;
     }
   }
 
@@ -527,6 +591,7 @@
     var poll = num('fPollSecs'); if (poll != null) patch.pollSecs = poll;
     try {
       var data = await run('config-set', patch);
+      refreshQuota();
       formTouched = false;
       if (data && data.config) fillForm(data.config); else await refresh(true);
       $('saveHint').textContent = t('saved');
@@ -547,6 +612,7 @@
   $('btnBind').addEventListener('click', function () { act('isolation-bind'); });
   $('btnUnbind').addEventListener('click', function () { act('isolation-unbind'); });
   $('btnRefresh').addEventListener('click', function () { refresh(true); refreshLogs(); });
+  $('btnQuota').addEventListener('click', refreshQuota);
   $('btnForwardOn').addEventListener('click', function () { act('forward-enable'); });
   $('btnForwardOff').addEventListener('click', function () { act('forward-disable'); });
   $('btnLogs').addEventListener('click', refreshLogs);
@@ -554,6 +620,7 @@
 
   refresh(true);
   refreshLogs();
+  refreshQuota();
   setInterval(function () { refresh(false); }, 5000);
   setInterval(refreshLogs, 15000);
 })();

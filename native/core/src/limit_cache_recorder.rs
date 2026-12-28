@@ -175,14 +175,15 @@ fn dto_prepare(input: &JsValue) -> JsValue {
                 ("previous", "strict".into()),
             ]);
         }
-        if eq(prop(dto, "provider"), "claude") && matches!(prop(dto, "windows"), JsValue::Array(_))
+        if (eq(prop(dto, "provider"), "claude") || eq(prop(dto, "provider"), "gemini-web2api"))
+            && matches!(prop(dto, "windows"), JsValue::Array(_))
         {
             let rows = rows(prop(dto, "windows"));
             if arr(&rows).is_empty() {
                 return JsValue::Null;
             }
             return object(vec![
-                ("mode", "claude".into()),
+                ("mode", prop(dto, "provider").clone()),
                 ("previous", "strict".into()),
                 ("rows", rows),
             ]);
@@ -246,7 +247,7 @@ fn dto_finish(input: &JsValue) -> JsValue {
             );
             record("window".into(), summary, &bar, at.clone(), true)
         }
-        "claude" => {
+        "claude" | "gemini-web2api" => {
             let rows = prop(stage, "rows");
             let main = arr(rows)
                 .iter()
@@ -255,7 +256,7 @@ fn dto_finish(input: &JsValue) -> JsValue {
             let fetched = or(prop(dto, "fetchedAt"), at.clone());
             let summary = object(vec![
                 ("kind", "window".into()),
-                ("provider", "claude".into()),
+                ("provider", prop(stage, "mode").clone()),
                 ("status", prop(dto, "status").clone()),
                 ("window", prop(main, "window").clone()),
                 ("usedPercentage", prop(main, "usedPercent").clone()),
@@ -263,7 +264,12 @@ fn dto_finish(input: &JsValue) -> JsValue {
                 ("observedAtMs", fetched.clone()),
                 (
                     "windows",
-                    merge_windows(rows, previous_windows(input), js_to_number(at)),
+                    // Web2API 每次返回当前账号的完整快照，切换账号后不能沿用旧窗口。
+                    if eq(prop(stage, "mode"), "gemini-web2api") {
+                        rows.clone()
+                    } else {
+                        merge_windows(rows, previous_windows(input), js_to_number(at))
+                    },
                 ),
             ]);
             let bar = view(

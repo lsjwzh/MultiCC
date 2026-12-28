@@ -282,7 +282,16 @@ async fn fetch_one(
         }
         return Ok(failure);
     };
-    let fetched_at = super::now_ms();
+    let now = super::now_ms();
+    // 插件会短时复用同一次 Google 读数，保留真实采样时间。
+    let fetched_at = if strategy == super::web2api::ID {
+        dto["fetchedAt"]
+            .as_i64()
+            .filter(|at| (1..=now).contains(at))
+            .unwrap_or(now)
+    } else {
+        now
+    };
     dto["fetchedAt"] = json!(fetched_at);
     let bar = multicc_core::js::to_serde(&multicc_core::quota_bar_view::provider_balance(
         &multicc_core::js::JsValue::string(strategy),
@@ -291,8 +300,15 @@ async fn fetch_one(
         super::now_ms() as f64,
     ));
     let mut success = json!({ "ok":true, "providerId":id, "appType":actual_type, "strategy":strategy, "dto":dto, "bar":bar, "fetchedAt":fetched_at });
-    if let Ok(recorded) = store::call(&app, json!({ "op":"record", "appType":actual_type, "id":id, "result":success, "now":fetched_at })).await {
-        if !recorded["snapshot"].is_null() { success["snapshot"] = recorded["snapshot"].clone(); }
+    if let Ok(recorded) = store::call(
+        &app,
+        json!({ "op":"record", "appType":actual_type, "id":id, "result":success, "now":now }),
+    )
+    .await
+    {
+        if !recorded["snapshot"].is_null() {
+            success["snapshot"] = recorded["snapshot"].clone();
+        }
     }
     // 余额刷新完成后立即同步线路健康上下文（充值恢复后即时解除旧的额度/故障冷却）
     let refresh_entry = json!({

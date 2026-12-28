@@ -121,6 +121,7 @@ pub mod voice_gateway;
 pub mod voice_native;
 pub mod voice_routes;
 pub mod voice_runtime;
+pub(crate) mod web2api;
 pub(crate) mod web_push;
 pub(crate) mod workspace_stream;
 

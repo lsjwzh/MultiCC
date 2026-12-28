@@ -213,6 +213,69 @@ fn external() -> Vec<(&'static str, &'static str)> {
     vec![("X-Forwarded-For", EXTERNAL_IP), ("X-Access-Token", TOKEN)]
 }
 
+#[cfg(unix)]
+#[test]
+fn web2api_balance_uses_resident_quota_and_replays_the_cached_windows() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let gateway = Gateway::start("web2api", |_, data| {
+        let dir = data.join("plugins/gemini-web2api");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("plugin.json"),
+            json!({
+                "id":"gemini-web2api","name":"Gemini Web2API","version":"0.3.4",
+                "engine":{"type":"command","resident":true,"binary":"fixture"},
+                "commands":["quota"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let script = dir.join("fixture");
+        fs::write(&script, r#"#!/bin/sh
+echo '{"event":"hello","version":"0.3.4"}'
+while IFS= read -r request; do
+  case "$request" in
+    *sk-fixture*) exit 1 ;;
+    *'"command":"quota"'*) ;;
+    *) continue ;;
+  esac
+  id=$(printf '%s' "$request" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  printf '{"id":%s,"ok":true,"data":{"buckets":[{"window":"5h","used_percent":12},{"window":"weekly","used_percent":64}]}}\n' "$id"
+done
+"#).unwrap();
+        fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(data.join("providers.json"), json!([{
+            "id":"local-line","appType":"codex","name":"Local","apiFormat":"openai_responses",
+            "settingsConfig":{"auth":{"OPENAI_API_KEY":"sk-fixture"},
+                "config":"model = \"gemini-4-neon\"\nmodel_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"http://127.0.0.1:3000/services/gemini-web2api/v1\"\nwire_api = \"responses\"\n"}
+        }]).to_string()).unwrap();
+    });
+    let path = "/api/providers/codex/local-line/balance";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let result = loop {
+        let result = gateway.exchange("GET", path, &local(), &[]).json();
+        if result["ok"] == true || Instant::now() >= deadline {
+            break result;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(result["ok"], true, "{result}\n{}", gateway.log());
+    assert_eq!(result["dto"]["provider"], "gemini-web2api");
+    let cached = gateway
+        .exchange("GET", &format!("{path}?cached=1"), &local(), &[])
+        .json();
+    assert_eq!(cached["cached"], true);
+    for view in [&result, &result["snapshot"], &cached] {
+        let text = view["bar"]["text"].as_str().unwrap();
+        assert!(
+            text.contains("5h 88%") && text.contains("1wk 36%"),
+            "{view}"
+        );
+        assert_eq!(view["dto"]["kind"], "window");
+    }
+}
+
 #[test]
 fn no_node_channels_recheck_reads_native_session_states() {
     let gateway = Gateway::start("no-node-recheck", |_dir, data| {

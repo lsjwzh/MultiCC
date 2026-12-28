@@ -12,18 +12,27 @@
 // configured sub model, a 辅 row (fresh in/out + cache read/write each). The
 // app's detail sheet adds the per-provider split of the sub work.
 
+/// Missing cache counters alone do not imply estimated token counts.
+bool isWeb2ApiEstimate(Map<dynamic, dynamic> usage) =>
+    usage['usageSource'] == 'gemini-web2api' &&
+    usage['breakdownKnown'] == false;
+
 /// One role's (or one provider's) accumulated token bucket.
 class RoleTokenBucket {
   final int inputTokens;
   final int outputTokens;
   final int cacheWrite;
   final int cacheRead;
+  final bool cacheUnknown;
+  final bool estimated;
 
   const RoleTokenBucket({
     this.inputTokens = 0,
     this.outputTokens = 0,
     this.cacheWrite = 0,
     this.cacheRead = 0,
+    this.cacheUnknown = false,
+    this.estimated = false,
   });
 
   int get total => inputTokens + outputTokens + cacheWrite + cacheRead;
@@ -38,6 +47,8 @@ class RoleTokenBucket {
       outputTokens: readNum(json['outputTokens']),
       cacheWrite: readNum(json['cacheWrite']),
       cacheRead: readNum(json['cacheRead']),
+      cacheUnknown: json['breakdownKnown'] == false,
+      estimated: isWeb2ApiEstimate(json),
     );
   }
 }

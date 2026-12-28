@@ -904,9 +904,12 @@ pub fn provider_balance(strategy: &V, dto: &V, fetched: &V, now: f64) -> V {
         return V::Null;
     }
     let weekly = js::js_to_number(get(dto, "weeklyUtilization")) * 100.0;
-    if get(dto, "provider") == &V::from("claude") && !array(get(dto, "windows")).is_empty() {
+    if (get(dto, "provider") == &V::from("claude")
+        || get(dto, "provider") == &V::from("gemini-web2api"))
+        && !array(get(dto, "windows")).is_empty()
+    {
         return provider_limit(
-            &obj!("kind"=>"claude","summary"=>obj!("windows"=>field(dto,"windows")),"fetchedAt"=>fetched.clone()),
+            &obj!("kind"=>field(dto,"provider"),"summary"=>obj!("windows"=>field(dto,"windows")),"fetchedAt"=>fetched.clone()),
             now,
         );
     }

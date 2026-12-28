@@ -131,6 +131,12 @@ fn operation(app: &App, input: Value) -> Result<Value, String> {
     match op {
         "facts" => {
             let mut target = provider_routing::targets::balance(&provider, id);
+            if target.is_null()
+                && super::super::web2api::Endpoint::of(&provider).is_some_and(|e| e.configured(app))
+            {
+                target =
+                    json!({"providerId":id,"appType":kind,"strategy":super::super::web2api::ID});
+            }
             if target.is_object() {
                 target["egressIpAllowlist"] = provider["egressIpAllowlist"].clone();
             }

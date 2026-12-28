@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+pub mod quota;
+
 pub fn parse_env_file(text: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for raw_line in text.lines() {
@@ -57,6 +59,7 @@ fn api_key(cfg: &Config) -> Result<String, String> {
 fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .try_proxy_from_env(false)
+        .redirects(0)
         .timeout_connect(Duration::from_secs(5))
         .timeout(Duration::from_secs(15))
         .build()
@@ -172,7 +175,7 @@ pub fn keeper_account(cfg: &Config) -> Result<Value, String> {
     Ok(json!({ "found": false, "label": cfg.keeper_label }))
 }
 
-/// 运行期设置摘要（只挑与超时/重试/严格绑定相关的非密钥项）。
+/// 运行期设置摘要（只挑与会话、超时、重试和严格绑定相关的非密钥项）。
 pub fn runtime_config(cfg: &Config) -> Result<Value, String> {
     let token = admin_token(cfg)?;
     let (code, body, text) = request("GET", &url(cfg, "/admin/api/config"), Some(&token), None)?;
@@ -182,6 +185,7 @@ pub fn runtime_config(cfg: &Config) -> Result<Value, String> {
     let config = body.get("config").cloned().unwrap_or(Value::Null);
     let pick = |key: &str| config.get(key).cloned().unwrap_or(Value::Null);
     Ok(json!({
+        "multiTurn": config.get("multi_turn").and_then(Value::as_bool),
         "requestTimeoutSec": pick("request_timeout_sec"),
         "retryAttempts": pick("retry_attempts"),
         "retryOnTimeout": pick("retry_on_timeout"),
