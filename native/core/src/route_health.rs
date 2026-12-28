@@ -1804,7 +1804,8 @@ pub fn record_success_with_egress(
     now_ms: f64,
 ) -> bool {
     with_ledger_mut(data_root, true, |ledger| {
-        let changed = ledger.record_success_with_egress(cli, provider_id, model, egress_key, now_ms);
+        let changed =
+            ledger.record_success_with_egress(cli, provider_id, model, egress_key, now_ms);
         (changed, changed)
     })
 }
@@ -1871,7 +1872,9 @@ pub fn evaluate_egress(
     egress_key: &str,
     now_ms: f64,
 ) -> RouteHealthSignal {
-    with_ledger_read(data_root, |ledger| ledger.evaluate_egress(egress_key, now_ms))
+    with_ledger_read(data_root, |ledger| {
+        ledger.evaluate_egress(egress_key, now_ms)
+    })
 }
 
 /// 快速检查当前账本是否存在任意处于冷却期中的出站网络域（`scope == "egress"`）。
@@ -1879,9 +1882,7 @@ pub fn evaluate_egress(
 pub fn has_cooling_egress(data_root: Option<&Path>, now_ms: f64) -> bool {
     with_ledger_read(data_root, |ledger| {
         ledger.records.values().any(|rec| {
-            rec.scope == "egress"
-                && rec.consecutive_failures > 0
-                && rec.cooldown_until_ms > now_ms
+            rec.scope == "egress" && rec.consecutive_failures > 0 && rec.cooldown_until_ms > now_ms
         })
     })
 }
@@ -2831,14 +2832,8 @@ mod tests {
             "healthy"
         );
         // 共享出口短冷却生效，同出口的第 3 条线路自动暂避
-        let third_same_egress = ledger.evaluate_route_with_context(
-            "claude",
-            "p-c",
-            None,
-            None,
-            Some(ek),
-            t0 + 9_000.0,
-        );
+        let third_same_egress =
+            ledger.evaluate_route_with_context("claude", "p-c", None, None, Some(ek), t0 + 9_000.0);
         assert_eq!(third_same_egress.state, "cooling_down");
         assert!(third_same_egress.hard_blocked);
 

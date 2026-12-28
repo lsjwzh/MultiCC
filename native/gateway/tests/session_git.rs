@@ -330,12 +330,13 @@ while IFS= read -r line; do
                     printf 'uncommitted worktree content\n' > dirty_work.txt
                     ;;
                 *'advance-main-mid-turn'*)
-                    if [ -f "$HOME/main-repo-path.txt" ]; then
-                        main_repo=$(cat "$HOME/main-repo-path.txt")
-                        printf 'mid-turn main update\n' > "$main_repo/mid_turn.txt"
-                        git -C "$main_repo" add mid_turn.txt
-                        git -C "$main_repo" commit -m "mid-turn main advance" >/dev/null 2>&1
-                    fi
+                    : > "$HOME/turn-started" || exit 1
+                    attempts=0
+                    until [ -f "$HOME/main-advanced" ]; do
+                        attempts=$((attempts + 1))
+                        [ "$attempts" -le 300 ] || exit 1
+                        sleep 0.05
+                    done
                     ;;
             esac
             printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}'
@@ -395,11 +396,6 @@ done
             )
             .unwrap();
             fs::write(state.join("sessions.json"), "[]").unwrap();
-            fs::write(
-                state.join("main-repo-path.txt"),
-                repo.to_string_lossy().as_bytes(),
-            )
-            .unwrap();
 
             let binary = dir.join("claude-fixture");
             fs::write(&binary, FAKE_CLAUDE).unwrap();
@@ -420,7 +416,6 @@ done
                 .env("HOME", &state)
                 .env("MULTICC_DATA_DIR", &state)
                 .env("MULTICC_CLAUDE_BIN", &binary)
-                .env("TEST_MAIN_REPO", &repo)
                 .env("GIT_AUTHOR_NAME", "Test")
                 .env("GIT_AUTHOR_EMAIL", "test@example.com")
                 .env("GIT_COMMITTER_NAME", "Test")
@@ -438,49 +433,8 @@ done
                 port: 0,
                 child,
             };
-            let deadline = Instant::now() + Duration::from_secs(20);
-            loop {
-                let log_text = fs::read_to_string(gw.dir.join("gateway.log")).unwrap_or_default();
-                if let Some(port) = log_text.lines().find_map(|line| {
-                    line.split("listening on 127.0.0.1:")
-                        .nth(1)?
-                        .split_whitespace()
-                        .next()?
-                        .parse()
-                        .ok()
-                }) {
-                    gw.port = port;
-                    break;
-                }
-                assert!(
-                    gw.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
-                    "{log_text}"
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            loop {
-                if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", gw.port)) {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    if stream
-                        .write_all(
-                            b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                        )
-                        .is_ok()
-                    {
-                        let mut reply = Vec::new();
-                        let _ = stream.read_to_end(&mut reply);
-                        if reply.starts_with(b"HTTP/1.1 200") {
-                            break;
-                        }
-                    }
-                }
-                assert!(
-                    gw.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
-                    "{}",
-                    fs::read_to_string(gw.dir.join("gateway.log")).unwrap_or_default()
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            gw.port =
+                common::wait_for_loopback_gateway(&mut gw.child, &gw.dir, Duration::from_secs(20));
             gw
         }
 
@@ -1080,6 +1034,20 @@ done
             .await
             .unwrap();
 
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !gw.state.join("turn-started").exists() {
+            assert!(Instant::now() < deadline, "fixture did not start the turn");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let initial_head = git_ok(&wt, &["rev-parse", "HEAD"]);
+        assert_eq!(initial_head, git_ok(&gw.repo, &["rev-parse", "HEAD"]));
+        fs::write(gw.repo.join("mid_turn.txt"), "mid-turn main update\n").unwrap();
+        git_ok(&gw.repo, &["add", "mid_turn.txt"]);
+        git_ok(&gw.repo, &["commit", "-m", "mid-turn main advance"]);
+        let main_head = git_ok(&gw.repo, &["rev-parse", "HEAD"]);
+        assert_ne!(initial_head, main_head);
+        fs::write(gw.state.join("main-advanced"), "").unwrap();
+
         let mut saw_stream_end = false;
         let mut saw_synced_merge_status = false;
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -1097,7 +1065,6 @@ done
             saw_synced_merge_status,
             "expected post-turn ff-only to publish merge_status behind=0"
         );
-        let main_head = git_ok(&gw.repo, &["rev-parse", "HEAD"]);
         assert_eq!(git_ok(&wt, &["rev-parse", "HEAD"]), main_head);
         assert_eq!(
             fs::read_to_string(wt.join("mid_turn.txt")).unwrap(),

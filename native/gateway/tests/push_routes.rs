@@ -32,11 +32,6 @@ fn unique(tag: &str) -> PathBuf {
     ))
 }
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
-
 struct Response {
     status: u16,
     headers: Vec<(String, String)>,
@@ -76,12 +71,12 @@ impl Gateway {
             fs::create_dir_all(path).unwrap();
         }
         setup(&dir, &data);
-        let port = free_port();
         let log = fs::File::create(dir.join("gateway.log")).unwrap();
         let mut command = Command::new(GATEWAY_BIN);
         command
             .arg("serve")
             .arg("--no-node")
+            .arg("--ephemeral-loopback")
             .arg("--cwd")
             .arg(&dir)
             .env_clear()
@@ -89,8 +84,6 @@ impl Gateway {
                 "PATH",
                 std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
             )
-            .env("HOST", "127.0.0.1")
-            .env("PORT", port.to_string())
             .env("ACCESS_TOKEN", TOKEN)
             .env("HOME", &home)
             .env("MULTICC_DATA_DIR", &data)
@@ -113,20 +106,16 @@ impl Gateway {
         }
         common::configure_gateway_command(&mut command);
         let child = command.spawn().expect("spawn standalone multicc-gateway");
-        let mut gateway = Self { dir, port, child };
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            if let Ok(Some(status)) = gateway.child.try_wait() {
-                panic!(
-                    "standalone gateway exited early ({status})\n{}",
-                    gateway.log()
-                );
-            }
-            if Instant::now() >= deadline {
-                panic!("standalone gateway never bound port\n{}", gateway.log());
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let mut gateway = Self {
+            dir,
+            port: 0,
+            child,
+        };
+        gateway.port = common::wait_for_loopback_gateway(
+            &mut gateway.child,
+            &gateway.dir,
+            Duration::from_secs(15),
+        );
         gateway
     }
 
@@ -160,7 +149,9 @@ impl Gateway {
         wire.extend_from_slice(payload);
         stream.write_all(&wire).unwrap();
         let mut reply = Vec::new();
-        stream.read_to_end(&mut reply).unwrap();
+        stream
+            .read_to_end(&mut reply)
+            .unwrap_or_else(|error| panic!("{method} {url} failed: {error}\n{}", self.log()));
         let split = reply
             .windows(4)
             .position(|window| window == b"\r\n\r\n")

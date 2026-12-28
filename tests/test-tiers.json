@@ -380,6 +380,11 @@
       "lane": "flutter"
     },
     {
+      "path": "app/test/connection_diagnostic_test.dart",
+      "tier": "flow",
+      "lane": "flutter"
+    },
+    {
       "path": "app/test/connection_probe_service_test.dart",
       "tier": "flow",
       "lane": "flutter"
@@ -540,6 +545,11 @@
       "lane": "flutter"
     },
     {
+      "path": "app/test/instant_task_create_test.dart",
+      "tier": "flow",
+      "lane": "flutter"
+    },
+    {
       "path": "app/test/lan_discovery_picker_test.dart",
       "tier": "other",
       "lane": "flutter"
@@ -637,6 +647,11 @@
     {
       "path": "app/test/notification_foreground_test.dart",
       "tier": "core",
+      "lane": "flutter"
+    },
+    {
+      "path": "app/test/notification_tap_routing_test.dart",
+      "tier": "flow",
       "lane": "flutter"
     },
     {
