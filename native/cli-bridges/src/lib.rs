@@ -14,5 +14,6 @@ pub mod cli_relay_skills;
 pub mod codex_bridge;
 pub mod router_mcp;
 pub mod voice_acp_agent;
+pub mod windows_registry;
 pub mod zcode_bridge;
 pub mod zcode_terminal;
