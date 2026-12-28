@@ -722,7 +722,13 @@ fn task_defaults_switching_cli_drops_cli_bound_fields_unless_explicit() {
     // 字段必须丢弃，不能拼出 claude + codex 模型的错配元组。
     let null_cli = task_policy::task_defaults(&employee, &json!({ "cli": null })).unwrap();
     assert_eq!(null_cli["runtime"]["cli"], "claude");
-    for key in ["model", "provider", "providerSelection", "effort", "subagent"] {
+    for key in [
+        "model",
+        "provider",
+        "providerSelection",
+        "effort",
+        "subagent",
+    ] {
         assert!(
             null_cli["runtime"].get(key).is_none(),
             "{key} must not survive a null cli"
@@ -737,8 +743,7 @@ fn task_defaults_switching_cli_drops_cli_bound_fields_unless_explicit() {
             "runtime": { "model": "gpt-orphan", "effort": "high" }
         }))
         .unwrap();
-    let orphan_switched =
-        task_policy::task_defaults(&orphan, &json!({ "cli": "agy" })).unwrap();
+    let orphan_switched = task_policy::task_defaults(&orphan, &json!({ "cli": "agy" })).unwrap();
     assert_eq!(orphan_switched["runtime"]["cli"], "agy");
     assert!(orphan_switched["runtime"].get("model").is_none());
     assert!(orphan_switched["runtime"].get("effort").is_none());
