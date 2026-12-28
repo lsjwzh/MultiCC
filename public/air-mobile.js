@@ -89,6 +89,13 @@
     document.body.dataset.airView = ctx.mode;
     $('air-mobile-top').hidden = !primary;
     $('air-mobile-dock').hidden = !primary;
+    // 手机主页面没有侧栏。移动同一个按钮，保留能力探测结果和点击处理。
+    const screen = $('air-remote-screen');
+    const onTop = mobile.matches && primary;
+    if (screen && screen.parentElement !== $(onTop ? 'air-mobile-top' : 'sidebar')) {
+      if (onTop) $('air-mobile-settings').before(screen);
+      else $('schedules').after(screen);
+    }
     const dir = ctx.data.directories.find(item => item.id === ctx.directoryId);
     const overview = ctx.mode === 'overview';
     $('air-mobile-project').hidden = overview;

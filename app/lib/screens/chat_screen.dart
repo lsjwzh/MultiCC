@@ -467,9 +467,7 @@ class _ChatViewState extends State<ChatView> {
   /// 或这一次探测失败都保持入口可见 —— 进去了页面自己会说原因，比一次抖动
   /// 就把功能藏掉强。
   Future<void> _probeRemoteScreen() async {
-    final svc = RemoteScreenService(settings: widget.settings);
-    final supported = await svc.supportsRemoteScreen();
-    svc.dispose();
+    final supported = await RemoteScreenService.probeSupport(widget.settings);
     if (!mounted || supported != false) return;
     setState(() => _remoteScreenSupported = false);
   }

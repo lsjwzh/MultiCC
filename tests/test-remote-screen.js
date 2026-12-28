@@ -485,6 +485,74 @@ function webHarness() {
   return { context, probe: window.probe };
 }
 
+test('Air screen control opens on demand in view-only mode without a chat', async () => {
+  const html = fs.readFileSync('public/air.html', 'utf8');
+  assert.match(html, /id="sidebar"[\s\S]*?id="air-remote-screen"[^>]*aria-haspopup="dialog"[\s\S]*?<\/aside>/);
+  assert.match(html, /data-embedded src="chat-remote-screen\.js"/);
+  const { window, document, input } = inputHarness();
+  input.dispose();
+  const create = document.createElement;
+  document.createElement = tag => Object.assign(create(tag), {
+    append(...nodes) { this.children.push(...nodes); },
+    prepend(...nodes) { this.children.unshift(...nodes); },
+    replaceChildren(...nodes) { this.children = nodes; },
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+  });
+  document.body = create('body');
+  document.currentScript = { hasAttribute: attr => attr === 'data-embedded' };
+  const entry = create('button');
+  entry.hidden = true;
+  document.getElementById = id => id === 'air-remote-screen' ? entry : null;
+  window.MultiCCMachineScope = { name: 'Work Mac' };
+  const requests = [];
+  const fetch = async (url, options) => {
+    requests.push([url, options?.method || 'GET']);
+    const data = url.endsWith('capabilities') ? { supported: true } : { applicable: true, screenRecording: false };
+    return { ok: true, json: async () => data };
+  };
+  require('node:vm').runInNewContext(fs.readFileSync('public/chat-remote-screen.js', 'utf8'), {
+    window, document, fetch, clearTimeout, clearInterval, setInterval, setTimeout,
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(entry.hidden, false);
+  assert.deepEqual(requests, [['/api/remote-screen/capabilities', 'GET']]);
+  assert.equal(document.body.children.length, 0);
+  try {
+    await entry._listeners.get('click')[0]();
+    const dialog = document.body.children[0];
+    assert.equal(dialog.tagName, 'DIALOG');
+    assert.equal(dialog.open, true);
+    assert.equal(dialog.classList.contains('rs-control'), false);
+    const all = node => [node, ...node.children.flatMap(all)];
+    const nodes = all(dialog);
+    assert.match(nodes.find(n => n.className === 'rs-title').textContent, /Work Mac/);
+    assert.doesNotMatch(nodes.find(n => n.className === 'rs-hint').textContent, /标注/);
+    assert.ok(requests.some(([url]) => url === '/api/system/agent-permissions'));
+    dialog.oncancel({ preventDefault() {} });
+    assert.equal(dialog.open, false);
+    assert.ok(requests.every(([, method]) => method === 'GET'));
+  } finally {
+    window.MultiCCRemoteScreen.close();
+  }
+});
+
+test('Air only hides screen control when the platform explicitly lacks support', async () => {
+  for (const supported of [false, null]) {
+    let entry = { hidden: true, addEventListener() {}, remove() { entry = null; } };
+    const document = {
+      readyState: 'complete', currentScript: { hasAttribute: () => true },
+      getElementById: id => id === 'air-remote-screen' ? entry : null,
+    };
+    require('node:vm').runInNewContext(fs.readFileSync('public/chat-remote-screen.js', 'utf8'), {
+      window: { MultiCCRemoteInput: {} }, document,
+      fetch: async () => ({ ok: supported !== null, json: async () => ({ supported }) }),
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(entry?.hidden === false, supported !== false);
+  }
+});
+
 test('http adapter streams before lift and coalesces motion behind a slow request', async () => {
   const { context, probe } = webHarness();
   const state = {

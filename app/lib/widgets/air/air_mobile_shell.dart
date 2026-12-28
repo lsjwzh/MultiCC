@@ -268,6 +268,7 @@ extension _AirMobileShell on _AirTasksViewState {
           ),
         ),
         actions: [
+          _screenControlButton(),
           IconButton(
             key: const ValueKey('air-mobile-settings'),
             tooltip: '设置',

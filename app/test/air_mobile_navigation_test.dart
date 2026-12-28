@@ -9,6 +9,7 @@ import 'package:multicc_app/services/machine_service.dart';
 import 'package:multicc_app/services/onboarding_store.dart';
 import 'package:multicc_app/services/settings_service.dart';
 import 'package:multicc_app/screens/air_settings_screen.dart';
+import 'package:multicc_app/screens/remote_screen_screen.dart';
 import 'package:multicc_app/screens/settings_screen.dart';
 import 'package:multicc_app/widgets/air_tasks_view.dart';
 import 'package:multicc_app/widgets/air/air_schedules.dart';
@@ -70,6 +71,83 @@ void main() {
       200,
       headers: {'content-type': 'application/json'},
     );
+  });
+
+  testWidgets('手机和宽屏都能从空控制台只看当前电脑，返回仍在控制台', (tester) async {
+    final config = (await settings()).forMachine('machine_a', '工作电脑');
+    final probes = <String>[];
+    final transport = MockClient((req) async {
+      final path = req.url.path;
+      if (path.endsWith('/api/remote-screen/capabilities')) {
+        probes.add(path);
+        return http.Response('{"supported":true}', 200);
+      }
+      if (path.endsWith('/api/air')) {
+        return http.Response(
+          '{"ok":true,"directories":[],"tasks":[],"sessions":[]}',
+          200,
+        );
+      }
+      return http.Response(path.endsWith('/api/cron') ? '[]' : '{}', 200);
+    });
+    addTearDown(transport.close);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.view.physicalSize = const Size(360, 800);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AirTasksView(settings: config, httpClient: transport),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final button = find.byTooltip('屏幕控制');
+    expect(button.hitTestable(), findsOneWidget);
+    await tester.tap(button);
+    await tester.pumpAndSettle();
+    final screen = tester.widget<RemoteScreenScreen>(
+      find.byType(RemoteScreenScreen),
+    );
+    expect(screen.settings, same(config));
+    expect(screen.initialControl, isFalse);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byType(RemoteScreenScreen), findsNothing);
+    expect(find.byType(NavigationBar), findsOneWidget);
+    tester.view.physicalSize = const Size(1024, 768);
+    await tester.pumpAndSettle();
+    expect(button.hitTestable(), findsOneWidget);
+    expect(probes, [
+      '/api/machines/machine_a/proxy/api/remote-screen/capabilities',
+    ]);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('只有明确不支持的电脑才隐藏屏幕控制', (tester) async {
+    final config = await settings();
+    for (final supported in [false, null]) {
+      final transport = MockClient((req) async {
+        if (req.url.path == '/api/remote-screen/capabilities') {
+          return http.Response(
+            '{"supported":$supported}',
+            supported == null ? 503 : 200,
+          );
+        }
+        return http.Response(req.url.path == '/api/cron' ? '[]' : '{}', 200);
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AirTasksView(settings: config, httpClient: transport),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byTooltip('屏幕控制'),
+        supported == false ? findsNothing : findsOneWidget,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+      transport.close();
+    }
   });
 
   testWidgets('手机导航保留项目、任务、五类设置和原生服务连接入口', (tester) async {

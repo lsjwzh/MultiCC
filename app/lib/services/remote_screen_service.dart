@@ -48,6 +48,7 @@ class RemoteScreenService {
   }) : _wsAuth = WsTicketConnectionGate(wsTicketClient ?? WsTicketClient()),
        _connectChannel = channelFactory ?? _connectWithTimeout,
        _http = httpClient ?? http.Client(),
+       _ownsHttp = httpClient == null,
        _h264Factory = h264DecoderFactory ?? PlatformH264Decoder.create,
        _lanResolver = lanResolver ?? RemoteLanResolver(),
        _rtcPeerFactory = rtcPeerFactory ?? FlutterRtcPeer.create,
@@ -70,6 +71,7 @@ class RemoteScreenService {
   final WsTicketConnectionGate _wsAuth;
   final WebSocketChannel Function(Uri) _connectChannel;
   final http.Client _http;
+  final bool _ownsHttp;
   final H264Decoder? Function() _h264Factory;
   final RemoteLanResolver _lanResolver;
   final RtcPeerFactory _rtcPeerFactory;
@@ -592,6 +594,22 @@ class RemoteScreenService {
     }
   }
 
+  /// Air 和聊天入口共用一次性探测。只读能力，不连接画面或请求控制。
+  static Future<bool?> probeSupport(
+    SettingsService settings, {
+    http.Client? httpClient,
+  }) async {
+    final probe = RemoteScreenService(
+      settings: settings,
+      httpClient: httpClient,
+    );
+    try {
+      return await probe.supportsRemoteScreen();
+    } finally {
+      probe.dispose();
+    }
+  }
+
   /// 这台机器上的桌面 Agent 到底能不能做远程屏幕
   /// （`GET /api/remote-screen/capabilities`，画像见 `native/remote/src/host.rs`）。
   ///
@@ -904,6 +922,6 @@ class RemoteScreenService {
     unawaited(_frames.close());
     unawaited(_modeCtrl.close());
     linkPath.dispose();
-    _http.close();
+    if (_ownsHttp) _http.close();
   }
 }
