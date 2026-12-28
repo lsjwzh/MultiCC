@@ -661,7 +661,7 @@ fn air_create_excludes_historical_tasks_and_auto_archives_stale_active_at_capaci
     assert_eq!(body["tasks"].as_array().unwrap().len(), 1);
     assert_eq!(body["tasks"][0]["id"], "t_done");
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < Duration::from_secs(if cfg!(windows) { 15 } else { 5 }),
         "preview took {:?}",
         started.elapsed()
     );

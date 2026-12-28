@@ -31,6 +31,7 @@ test('管理页更新员工列表后，旧的异步列表响应不能覆盖新�
 test('员工任务读取服务端总数并分页，过期响应不能覆盖另一名员工', async () => {
   class Element {
     constructor(tag) { this.tagName = tag; this.children = []; this.style = {}; this.hidden = false; this.disabled = false; this._text = ''; }
+    get options() { return this.children; }
     set textContent(v) { this._text = String(v); this.children = []; }
     get textContent() { return this._text + this.children.map(child => child.textContent || '').join(''); }
     append(...nodes) { this.children.push(...nodes); }

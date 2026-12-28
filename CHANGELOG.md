@@ -2,7 +2,10 @@
 
 All notable changes to MultiCC are documented in this file.
 
-## Unreleased
+## v2.27.25 - Parallelized release pipeline, employee route presets, and chat project file links (2026-12-29)
+
+- **Accelerate CI and release workflows**: split `rust-kernels` into parallel parity and sharded `cargo-nextest` gateway test jobs on `macos-15`, consolidate 64 gateway integration test binaries into 2, auto-trigger Rust preflight on release bumps to `main`, and stabilize Windows concurrency and employee picker tests.
+- **Update optional `gemini-web2api` plugin**: improve proxy handling and supervisor lifecycle resilience.
 
 - **Open project files from chat on Web and Flutter**. Relative Markdown links and images now use the session’s working directory, including for history with an available worktree. Web opens supported files in the attachment preview. External URLs and MultiCC routes keep their usual behavior.
 - **Preset the employee default route with smart routing first**: the virtual employee editor's default route is now a dropdown with an explicit "smart routing" option plus provider routes from `/api/providers` filtered by the chosen CLI family (Web falls back to free text when the catalog is unavailable; Flutter mirrors the same dropdown), so users pick presets instead of typing route IDs.
