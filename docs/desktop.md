@@ -127,6 +127,8 @@ npm run test:desktop    # 桌面壳全部单元/静态测试（node:test）
 
 两项测试门禁、Rust kernels 和五个平台构建全部通过后，发布任务才创建或更新 GitHub Release。发布说明由核心任务从该 tag 的 `CHANGELOG.md` 提取。APK 上传任务直接依赖桌面发布和 Android 签名构建。测试失败时，并行构建继续，制品保留在 Actions 中供诊断。生产输入更改后，须用修复后的提交构建并通过完整门禁。`workflow_dispatch` 可手动验证桌面与服务打包，产物保留在 Actions 中。
 
+准备正式发版时，先把候选提交推到默认分支，再用 `gh workflow run rust-kernels.yml --ref main` 启动 Rust 预检。确认运行对应候选的完整 SHA，等待三平台 Rust 测试和无 Node 运行时四项通过。推 tag 后，发布工作流会读取同仓库默认分支上该 SHA 的最新手动 Rust 预检。若该次尝试四项均通过，运行摘要会链接原预检。预检缺失、未通过、仅重跑部分作业或查询失败时，本次完整运行 Rust 门禁。核心测试、全新安装、正式签名与打包仍随 tag 执行。
+
 Release 包含三个平台的 5 个桌面安装包、五个目标的 standalone 和 service 归档、对应的 `.sha256`、`SHA256SUMS.txt`、各平台的签名状态，以及 Android APK 和两个校验文件。standalone 和 service 归档以平台与架构区分，Windows 使用 ZIP，其余使用 tar.gz。
 
 ### 签名密钥配置

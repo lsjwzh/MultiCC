@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
+const { verifiedAttemptPath, preflightJobsPassed } = require('../scripts/release-rust-evidence');
 const { buildPlan, parseArgs, RELEASE_CORE_LANES } = require('../scripts/run-test-tier');
 
 const root = path.join(__dirname, '..');
@@ -196,4 +197,66 @@ test('CI and release workflows guard against runaway hangs and duplicate Cargo r
   assert.match(desktop, /publish-apk:[\s\S]*?needs: \[release, android-apk\]/);
   assert.doesNotMatch(desktop, /gh run list|等待桌面与 standalone 发布完成/);
   assert.doesNotMatch(read('.github/workflows/release.yml'), /core-tests:|clean-install:/);
+});
+
+test('a tag can only reuse the latest successful Rust preflight for its exact commit', () => {
+  const expected = { repository: 'example/MultiCC', branch: 'main', commit: 'a'.repeat(40) };
+  const evidence = {
+    id: 42,
+    run_attempt: 2,
+    path: '.github/workflows/rust-kernels.yml',
+    event: 'workflow_dispatch',
+    repository: { full_name: expected.repository },
+    head_repository: { full_name: expected.repository },
+    head_branch: expected.branch,
+    head_sha: expected.commit,
+    status: 'completed',
+    conclusion: 'success',
+  };
+  assert.equal(verifiedAttemptPath(evidence, expected), '42/attempts/2');
+  assert.equal(verifiedAttemptPath(undefined, expected), '');
+  for (const wrong of [
+    { id: '42\nrun_id=43' },
+    { run_attempt: 0 },
+    { path: '.github/workflows/ci.yml' },
+    { event: 'pull_request' },
+    { repository: { full_name: 'other/MultiCC' } },
+    { head_repository: { full_name: 'other/MultiCC' } },
+    { head_branch: 'release' },
+    { head_sha: 'b'.repeat(40) },
+    { status: 'in_progress' },
+    { conclusion: 'failure' },
+    { conclusion: 'cancelled' },
+  ]) {
+    assert.equal(verifiedAttemptPath({ ...evidence, ...wrong }, expected), '', JSON.stringify(wrong));
+  }
+
+  const proofStep = { name: 'Record default branch dispatch', status: 'completed', conclusion: 'success' };
+  const jobState = { run_attempt: 2, status: 'completed', conclusion: 'success' };
+  const jobs = [
+    { ...jobState, name: 'parity (macos-latest)' },
+    { ...jobState, name: 'parity (ubuntu-24.04)' },
+    { ...jobState, name: 'parity (windows-latest)' },
+    { ...jobState, name: 'node-free-runtime', steps: [proofStep] },
+  ];
+  assert.equal(preflightJobsPassed(jobs, 2), true);
+  assert.equal(preflightJobsPassed(jobs.slice(1), 2), false);
+  assert.equal(preflightJobsPassed(jobs, 1), false);
+  assert.equal(preflightJobsPassed([...jobs.slice(0, 3), { ...jobs[3], steps: [] }], 2), false);
+  assert.equal(preflightJobsPassed([...jobs.slice(0, 3), {
+    ...jobs[3], steps: [{ ...proofStep, conclusion: 'skipped' }],
+  }], 2), false);
+  assert.equal(preflightJobsPassed([{ ...jobs[0], conclusion: 'failure' }, ...jobs.slice(1)], 2), false);
+
+  const desktop = read('.github/workflows/desktop-release.yml');
+  assert.match(desktop, /rust-kernels:\s+uses: \.\/\.github\/workflows\/rust-kernels\.yml\s+with:\s+reuse_release_preflight: true/);
+  assert.match(desktop, /needs: \[core-tests, clean-install, rust-kernels, build\]/);
+  const rust = read('.github/workflows/rust-kernels.yml');
+  assert.match(rust, /if: inputs\.reuse_release_preflight && github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/v'\)/);
+  assert.match(rust, /name: Record default branch dispatch\s+if: github\.event_name == 'workflow_dispatch' && github\.ref == format\('refs\/heads\/\{0\}', github\.event\.repository\.default_branch\)/);
+  for (const jobName of ['parity', 'node-free-runtime']) {
+    const job = rust.match(new RegExp(`^  ${jobName}:\\n(?:[ ]{4}[^\\n]+\\n)+`, 'm'))?.[0];
+    assert.match(job, /needs: release-preflight/);
+    assert.match(job, /!cancelled\(\) && \(needs\.release-preflight\.result != 'success' \|\| needs\.release-preflight\.outputs\.evidence_path == ''\)/);
+  }
 });
