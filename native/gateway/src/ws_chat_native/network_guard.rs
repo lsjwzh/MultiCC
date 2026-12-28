@@ -468,13 +468,14 @@ pub(in crate::ws_chat_native) async fn candidate_viable_for_network_failover(
     if route_health::evaluate_egress(data_root, &candidate_target.egress_key, now_ms).hard_blocked {
         return false;
     }
-    if is_network_fault && !is_loopback_egress_key(&candidate_target.egress_key) {
-        if matches!(
+    if is_network_fault
+        && !is_loopback_egress_key(&candidate_target.egress_key)
+        && matches!(
             probe_target_reachable(candidate_target).await,
             TargetProbe::ProxyUnreachable | TargetProbe::UpstreamUnreachable
-        ) {
-            return false;
-        }
+        )
+    {
+        return false;
     }
     true
 }
