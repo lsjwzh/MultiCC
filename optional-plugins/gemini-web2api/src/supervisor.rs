@@ -98,6 +98,9 @@ struct LoopState {
     since: HashMap<String, Instant>,
     alerted: HashSet<String>,
     last_isolation_action: Value,
+    /// 已在本次进程生命周期内为已绑定身份拉起并对账过动态出口端口，避免机器重启后沿用死端口。
+    isolation_ensured_identity: String,
+    last_isolation_ensure_at: Option<Instant>,
 }
 
 fn evaluate_alert(
@@ -144,9 +147,19 @@ fn do_bind(cfg: &Config) -> Result<Value, String> {
         return Err("egress 没有返回代理地址".to_string());
     }
     let name = cfg.isolation_proxy_name();
-    let pool = client::proxies(cfg)?;
-    let proxy_id = match pool.iter().find(|p| p.get("name").and_then(Value::as_str) == Some(name.as_str())) {
-        Some(existing) => existing.get("id").and_then(Value::as_i64).unwrap_or(0),
+    let proxy_id = match client::find_proxy_raw(cfg, &name)? {
+        Some((existing_id, existing_url, enabled, fail_count))
+            if existing_id > 0 && existing_url == proxy_url && enabled && fail_count == 0 =>
+        {
+            existing_id
+        }
+        Some((existing_id, _, _, _)) => {
+            // 机器重启或隔离出口重拉起后动态端口可能已变，或者旧条目曾累计失败：重建条目刷新 URL 与健康度。
+            if existing_id > 0 {
+                let _ = client::delete_proxy(cfg, existing_id);
+            }
+            client::create_proxy(cfg, &name, &proxy_url)?
+        }
         None => client::create_proxy(cfg, &name, &proxy_url)?,
     };
     if proxy_id == 0 {
@@ -229,6 +242,8 @@ fn handle_action(shared: &Shared, ls: &mut LoopState, action: Action) -> bool {
         Action::BindIsolation => {
             ls.last_isolation_action = match do_bind(&cfg) {
                 Ok(detail) => {
+                    ls.isolation_ensured_identity = cfg.isolation_identity.trim().to_string();
+                    ls.last_isolation_ensure_at = Some(Instant::now());
                     log::info(&format!("隔离出口已绑定：{}（代理 URL {})", cfg.isolation_proxy_name(), detail.get("proxyUrl").and_then(Value::as_str).unwrap_or("")));
                     json!({ "action": "bind", "ok": true, "at": epoch_secs(), "detail": detail })
                 }
@@ -239,6 +254,7 @@ fn handle_action(shared: &Shared, ls: &mut LoopState, action: Action) -> bool {
             };
         }
         Action::UnbindIsolation => {
+            ls.isolation_ensured_identity.clear();
             ls.last_isolation_action = match do_unbind(&cfg) {
                 Ok(detail) => {
                     log::info("隔离出口已解绑");
@@ -340,6 +356,36 @@ fn tick(shared: &Shared, ls: &mut LoopState) {
                 if let Some(entry) = pool.iter().find(|p| p.get("id").and_then(Value::as_i64) == Some(bound_id)) {
                     bound_proxy = entry.clone();
                     isolation_bound = entry.get("name").and_then(Value::as_str) == Some(cfg.isolation_proxy_name().as_str());
+                }
+            }
+        }
+    }
+    // 已绑定隔离出口时：进程首次巡检（如机器重启后）或代理条目累计报错时，自动重拉起出口并同步最新动态端口。
+    if health_ok && !identity.is_empty() && isolation_bound {
+        let proxy_fails = bound_proxy.get("failCount").and_then(Value::as_i64).unwrap_or(0);
+        let need_ensure = ls.isolation_ensured_identity != identity || proxy_fails > 0;
+        let cooldown_ok = ls
+            .last_isolation_ensure_at
+            .map(|t| t.elapsed() >= Duration::from_secs(60))
+            .unwrap_or(true);
+        if need_ensure && cooldown_ok {
+            ls.last_isolation_ensure_at = Some(Instant::now());
+            match do_bind(&cfg) {
+                Ok(detail) => {
+                    ls.isolation_ensured_identity = identity.clone();
+                    log::info(&format!(
+                        "已对账隔离出口动态端口：{}（代理 URL {}）",
+                        cfg.isolation_proxy_name(),
+                        detail.get("proxyUrl").and_then(Value::as_str).unwrap_or("")
+                    ));
+                    if let Ok(pool) = client::proxies(&cfg) {
+                        if let Some(entry) = pool.iter().find(|p| p.get("name").and_then(Value::as_str) == Some(cfg.isolation_proxy_name().as_str())) {
+                            bound_proxy = entry.clone();
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::throttled("isolation-ensure", &format!("对账隔离出口失败：{e}"), Duration::from_secs(120));
                 }
             }
         }
@@ -495,6 +541,8 @@ pub fn run(shared: Arc<Shared>, rx: Receiver<Action>) {
         since: HashMap::new(),
         alerted: HashSet::new(),
         last_isolation_action: Value::Null,
+        isolation_ensured_identity: String::new(),
+        last_isolation_ensure_at: None,
     };
     loop {
         if shared.stopping.load(Ordering::SeqCst) {
