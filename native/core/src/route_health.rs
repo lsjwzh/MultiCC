@@ -917,7 +917,7 @@ impl RouteHealthLedger {
     fn prune_recent_network_window(&mut self, now_ms: f64) {
         self.recent_network_failures.retain(|entry| {
             let age = now_ms - entry.ts_ms;
-            age.is_finite() && age >= -5_000.0 && age <= CORRELATED_NETWORK_WINDOW_MS
+            age.is_finite() && (-5_000.0..=CORRELATED_NETWORK_WINDOW_MS).contains(&age)
         });
     }
 
