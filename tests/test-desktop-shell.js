@@ -1268,7 +1268,7 @@ test('macOS Agent staging reuses cached prebuilt binary only when source hash ma
 
 test('desktop-release workflow: three native runners, publishes before Android, secrets only as env', () => {
   const wf = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'desktop-release.yml'), 'utf8');
-  for (const os of ['macos-15', 'windows-latest', 'ubuntu-24.04', 'ubuntu-24.04-arm']) {
+  for (const os of ['macos-26', 'windows-latest', 'ubuntu-24.04', 'ubuntu-24.04-arm']) {
     assert.ok(wf.includes(os), `matrix must include ${os}`);
   }
   assert.match(wf, /tags:\s*\['v\*\.\*\.\*'\]/);
