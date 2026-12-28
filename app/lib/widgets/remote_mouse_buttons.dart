@@ -33,6 +33,7 @@ class _RemoteMouseButtonsState extends State<RemoteMouseButtons> {
     return TextButtonTheme(
       data: TextButtonThemeData(
         style: TextButton.styleFrom(
+          foregroundColor: const Color(0xff92caff),
           minimumSize: const Size(0, 44),
           padding: const EdgeInsets.symmetric(horizontal: 4),
           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -118,7 +119,12 @@ class _RemoteMouseButtonsState extends State<RemoteMouseButtons> {
                         onPointerCancel: (e) => _endWheel(e.pointer),
                         child: SizedBox(
                           height: 44,
-                          child: Center(child: Text('↕ ${t('rsMouseWheel')}')),
+                          child: Center(
+                            child: Text(
+                              '↕ ${t('rsMouseWheel')}',
+                              style: const TextStyle(color: Color(0xffdce6f1)),
+                            ),
+                          ),
                         ),
                       ),
                     ),

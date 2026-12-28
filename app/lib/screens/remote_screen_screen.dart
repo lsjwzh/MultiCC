@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:flutter/gestures.dart' show kDoubleTapTimeout;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart'
@@ -218,6 +219,10 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   String? _wakeMessage;
   bool _control = false;
   bool get _canInput => _control && !_halted;
+  bool get _canStartControl =>
+      !_halted &&
+      (_permGate == null ||
+          RemoteScreenService.desktopPermissionsReady(_permGate!));
   bool _hadControl = false;
   bool _halted = false;
   String? _statusErr;
@@ -379,7 +384,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   /// 放大后的取景器：点在画面上时，手指上方放大 2.4×，用来精确落点。
   bool _loupe = true;
 
-  /// 状态 HUD：常驻内容只有错误与「画面冻住」；正常读数出现几秒后淡出。
+  /// 网络读数与手势提示短暂显示，只看状态和告警单独保持可见。
   bool _hudOn = true;
   Timer? _hudTimer;
 
@@ -656,9 +661,13 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   DateTime? _lastFrameAt;
 
   // ── 操作开关 ──
-  void _setControl(bool on) {
+  void _setControl(bool on, {bool? mouseMode}) {
+    if (on && !_canStartControl) return;
+    // 只看时已落下的手指不能在开启操作后变成远端输入。
+    _cancelGestures();
     setState(() {
       _control = on;
+      if (mouseMode != null) _rememberMouseMode(mouseMode);
       if (!on) _panel = null;
     });
     if (on) {
@@ -671,7 +680,6 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
       _rightOnce = false;
       _cancelKeyboardInput();
       _releaseStickyAll(rebuild: false);
-      _cancelGestures();
     }
   }
 
@@ -748,7 +756,10 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
       ..source = geo.src
       ..visible = _visibleSource(geo.src)
       ..viewScale = _xform.value.getMaxScaleOnAxis()
-      ..mode = _mouseMode ? RemoteTouchMode.trackpad : RemoteTouchMode.direct
+      // 只看时只平移视野，避免抬指后画出一个不能移动的本地鼠标。
+      ..mode = _canInput && _mouseMode
+          ? RemoteTouchMode.trackpad
+          : RemoteTouchMode.direct
       ..inputEnabled = _canInput
       ..rightOnce = _rightOnce;
   }
@@ -1060,9 +1071,15 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
 
   void _toggleMouseMode() {
     _cancelGestures();
-    setState(() => _mouseMode = !_mouseMode);
+    setState(() => _rememberMouseMode(!_mouseMode));
+    _armHud();
+  }
+
+  void _rememberMouseMode(bool mouseMode) {
+    if (_mouseMode == mouseMode) return;
+    _mouseMode = mouseMode;
     SharedPreferences.getInstance().then(
-      (prefs) => prefs.setBool(_mouseModePref, _mouseMode),
+      (prefs) => prefs.setBool(_mouseModePref, mouseMode),
     );
   }
 
@@ -1142,12 +1159,11 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     if (wasOff) setState(() => _hudOn = true);
     _hudTimer = Timer(const Duration(seconds: 4), () {
       if (!mounted) return;
-      if (_statusErr != null || _frameAgeShown) return; // 告警常驻
       setState(() => _hudOn = false);
     });
   }
 
-  // 侧栏保留返回、模式、键盘、更多；底部快捷条常驻模式与复制两步入口。
+  // 侧栏的模式和键盘只在可操作时出现。
   List<RemoteRailEntry> _railEntries() => [
     RemoteRailEntry(
       id: 'back',
@@ -1608,40 +1624,94 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   Widget _quickTools() => Material(
     color: const Color(0xE6161b26),
     borderRadius: BorderRadius.circular(22),
-    child: Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        TextButton.icon(
-          key: const ValueKey('rs-input-mode'),
-          onPressed: _toggleMouseMode,
-          icon: Icon(_mouseMode ? Icons.mouse : Icons.touch_app, size: 18),
-          label: Text(t(_mouseMode ? 'rsMouseMode' : 'rsTouchMode')),
+    child: AnimatedSwitcher(
+      duration: kDoubleTapTimeout,
+      switchInCurve: const Interval(0.35, 1, curve: Curves.easeOut),
+      switchOutCurve: const Interval(0.65, 1, curve: Curves.easeIn),
+      // 两组按钮用不同的 key，切换时在两组按钮范围内拦住连点，避免点穿到桌面。
+      layoutBuilder: (current, previous) => AbsorbPointer(
+        absorbing: previous.isNotEmpty,
+        child: Stack(
+          alignment: Alignment.centerLeft,
+          children: [...previous, if (current != null) current],
         ),
-        ValueListenableBuilder<_CursorMark?>(
-          valueListenable: _cursorMark,
-          builder: (_, mark, child) => _touch.dragReady
-              ? Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 6),
-                  child: Text(t('rsDragReady')),
-                )
-              : const SizedBox.shrink(),
-        ),
-        if (_control)
-          IconButton(
-            key: const ValueKey('rs-copy-selection'),
-            tooltip: t('rsCopyRemote'),
-            onPressed: _copyRemoteSelection,
-            icon: const Icon(Icons.copy_rounded, size: 20),
-          ),
-        if (_control)
-          IconButton(
-            key: const ValueKey('rs-take-clipboard'),
-            tooltip: t('rsClipReadRemote'),
-            onPressed: _readRemoteClipboard,
-            icon: const Icon(Icons.download_rounded, size: 20),
-          ),
-      ],
+      ),
+      child: _control ? _inputTools() : _startTools(),
     ),
+  );
+
+  Widget _startTools() => Wrap(
+    key: const ValueKey('rs-start-tools'),
+    children: [
+      FilledButton.icon(
+        style: FilledButton.styleFrom(
+          backgroundColor: const Color(0xff92caff),
+          foregroundColor: const Color(0xff082442),
+          minimumSize: const Size(0, 48),
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+        ),
+        onPressed: () => _setControl(true, mouseMode: true),
+        icon: const Icon(Icons.mouse, size: 18),
+        label: Text(t('rsEnableMouseControl')),
+      ),
+      TextButton.icon(
+        style: TextButton.styleFrom(
+          foregroundColor: const Color(0xffcbe5ff),
+          minimumSize: const Size(0, 48),
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+        ),
+        onPressed: () => _setControl(true, mouseMode: false),
+        icon: const Icon(Icons.touch_app, size: 18),
+        label: Text(t('rsEnableTouchControl')),
+      ),
+    ],
+  );
+
+  Widget _inputTools() => Wrap(
+    key: const ValueKey('rs-active-tools'),
+    crossAxisAlignment: WrapCrossAlignment.center,
+    children: [
+      TextButton.icon(
+        key: const ValueKey('rs-input-mode'),
+        style: TextButton.styleFrom(foregroundColor: const Color(0xff92caff)),
+        onPressed: _toggleMouseMode,
+        icon: Icon(_mouseMode ? Icons.mouse : Icons.touch_app, size: 18),
+        label: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(t(_mouseMode ? 'rsMouseMode' : 'rsTouchMode')),
+            const SizedBox(width: 4),
+            const Icon(Icons.swap_horiz_rounded, size: 16),
+          ],
+        ),
+      ),
+      ValueListenableBuilder<_CursorMark?>(
+        valueListenable: _cursorMark,
+        builder: (_, mark, child) => _touch.dragReady
+            ? Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                child: Text(
+                  t('rsDragReady'),
+                  style: const TextStyle(color: Color(0xff91e6c2)),
+                ),
+              )
+            : const SizedBox.shrink(),
+      ),
+      IconButton(
+        key: const ValueKey('rs-copy-selection'),
+        color: const Color(0xffdce6f1),
+        tooltip: t('rsCopyRemote'),
+        onPressed: _copyRemoteSelection,
+        icon: const Icon(Icons.copy_rounded, size: 20),
+      ),
+      IconButton(
+        key: const ValueKey('rs-take-clipboard'),
+        color: const Color(0xffdce6f1),
+        tooltip: t('rsClipReadRemote'),
+        onPressed: _readRemoteClipboard,
+        icon: const Icon(Icons.download_rounded, size: 20),
+      ),
+    ],
   );
 
   /// 本平台做不了远程屏幕时的整页。只留标题栏 + 一句原因：这页原本的
@@ -1753,13 +1823,17 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
               ),
             ),
           ),
-          if (!_boxSelOn && !_keyOpen)
+          if (!_boxSelOn && !_keyOpen && _canStartControl)
             Positioned(
               left: safe.left + 10,
+              right: safe.right + 10,
               bottom: keyTaken + safe.bottom + 10,
-              child: _quickTools(),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: _quickTools(),
+              ),
             ),
-          if (_control && _mouseMode && !_boxSelOn)
+          if (_canInput && _mouseMode && !_boxSelOn)
             Positioned(
               right: safe.right + 10,
               bottom: keyTaken + safe.bottom + 58,
@@ -1767,7 +1841,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
             ),
           if (_panel != null) _panelOverlay(media, safe, actions, phone),
           // 悬浮操作台：非模态，舞台的单指语义不受它影响。
-          if (_control &&
+          if (_canInput &&
               _podVisible &&
               !_mouseMode &&
               !_boxSelOn &&
@@ -1826,14 +1900,13 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     );
   }
 
-  // 只看模式下 HUD 常驻：「只看 / 操作」是**状态**，所以开关长在状态上。
-  // 原先这件事挂在侧栏「指针」图标上，一个图标随状态换语义（没操作权时是
-  // 「取操作权」、有操作权时是「操作台开关」）—— 方案的立意正是消灭模式歧义。
-  bool get _hudVisible =>
-      _statusErr != null || _frameAgeShown || _hudOn || !_control;
+  bool get _showStats => _statusErr != null || _frameAgeShown || _hudOn;
+  bool get _hudVisible => _showStats || (!_control && _canStartControl);
 
   /// 顶部 HUD：正常读数出现几秒就淡出；错误与「画面冻住」常驻。
   Widget _hud() {
+    // 只看提示常驻，正常读数淡出后不再随码率重建。
+    if (!_showStats) return _hudBody(null, null);
     final source = _svc.source;
     final h264 = source is RemoteScreenH264 ? source : null;
     if (_svc.mode != RemoteScreenMode.live || h264 == null) {
@@ -1849,12 +1922,13 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   }
 
   Widget _hudBody(RemoteRateStats? net, RemoteLinkPath? path) {
-    final bits = _statusBits(net, path);
     final err = _statusErr != null;
     final warn = !err && _frameAgeShown && _inputSinceFrame;
+    final viewOnly = !_control && _canStartControl;
+    final showGuide = _canInput && _hudOn && !_boxSelOn && !err && !warn;
     return GestureDetector(
       key: const ValueKey('rs-hud'),
-      onTap: _control
+      onTap: !viewOnly
           ? () => setState(() {
               _panel = 'more';
               _ime.enabled = false;
@@ -1862,12 +1936,12 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
               _keyOpen = false;
               FocusManager.instance.primaryFocus?.unfocus();
             })
-          : () {
-              _setControl(true);
-              _armHud();
-            },
+          : () => _setControl(true),
       child: Container(
-        constraints: const BoxConstraints(maxWidth: 330),
+        constraints: BoxConstraints(
+          maxWidth: 330,
+          minHeight: viewOnly ? 44 : 0,
+        ),
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
         decoration: BoxDecoration(
           color: const Color(0xCC161b26),
@@ -1877,23 +1951,70 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
                 ? const Color(0x99e07a7a)
                 : warn
                 ? const Color(0x99e0b45a)
+                : viewOnly
+                ? const Color(0xff7c6540)
                 : const Color(0xFF2a3242),
           ),
         ),
-        child: Text(
-          bits.join('  ·  '),
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
-          textAlign: TextAlign.center,
-          style: TextStyle(
-            fontSize: 11.5,
-            color: err
-                ? const Color(0xFFe07a7a)
-                : warn
-                ? const Color(0xFFe0b45a)
-                : const Color(0xFF9fb0c6),
-          ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            if (viewOnly || showGuide) _controlHint(viewOnly),
+            if (_showStats)
+              Text(
+                _statusBits(net, path).join('  ·  '),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: err
+                      ? const Color(0xFFe07a7a)
+                      : warn
+                      ? const Color(0xFFe0b45a)
+                      : const Color(0xFF9fb0c6),
+                ),
+              ),
+          ],
         ),
+      ),
+    );
+  }
+
+  Widget _controlHint(bool viewOnly) {
+    final accent = viewOnly ? const Color(0xffffd18a) : const Color(0xff91e6c2);
+    final modeIcon = _mouseMode ? Icons.mouse : Icons.touch_app;
+    final label = viewOnly
+        ? t('rsViewOnlyTap', {
+            'mode': t(_mouseMode ? 'rsMouseMode' : 'rsTouchMode'),
+          })
+        : t(_mouseMode ? 'rsMouseGuide' : 'rsTouchGuide');
+    return Semantics(
+      liveRegion: true,
+      button: viewOnly,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            viewOnly ? Icons.visibility_outlined : modeIcon,
+            size: 17,
+            color: accent,
+          ),
+          const SizedBox(width: 6),
+          Flexible(
+            child: Text(
+              label,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: accent,
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          if (viewOnly) Icon(Icons.chevron_right, size: 18, color: accent),
+        ],
       ),
     );
   }
@@ -2093,7 +2214,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
       const Divider(color: Color(0xFF2a3242), height: 16),
       _panelButton(
         _control ? t('rsToViewOnly') : t('rsToControl'),
-        () => _setControl(!_control),
+        _control || _canStartControl ? () => _setControl(!_control) : null,
       ),
     ];
   }
@@ -2277,12 +2398,11 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
         : _svc.fallbackHeight;
     final netLabel = _netLabel(net, path);
     return <String>[
-      if (!_control) t('rsViewOnlyTap'),
       if (w > 0 && h > 0) '$w×$h',
       _modeLabel,
       if (netLabel != null) netLabel,
       if (_boxSelOn) t('rsBoxSelHint'),
-      if (_podVisible && _control) t('rsPadTag'),
+      if (_podVisible && _canInput && !_mouseMode) t('rsPadTag'),
       if (_svc.mode == RemoteScreenMode.live && _statusErr == null)
         if (_frameAgeShown)
           t('rsFrameAge', {'s': '$_frameAge'})
