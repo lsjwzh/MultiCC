@@ -2208,3 +2208,215 @@ async fn codex_proxy_prunes_oversized_tool_images_and_retries_upstream_413() {
     srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn resolved_proxy_codex_model_remaps_foreign_and_compaction_models() {
+    let gemini_catalog = vec![
+        "gemini-4-neon".to_owned(),
+        "gemini-4-carbon".to_owned(),
+        "gemini-4-hydrogen".to_owned(),
+    ];
+    // Cross-provider model_downshift compaction leaks gpt-6.2-sol -> remap to active Gemini model.
+    assert_eq!(
+        resolved_proxy_codex_model("gpt-6.2-sol", Some("gemini-4-neon"), &gemini_catalog, true),
+        Some("gemini-4-neon".to_owned())
+    );
+    // Non-compaction request with foreign model also remaps when catalog is known.
+    assert_eq!(
+        resolved_proxy_codex_model(
+            "gpt-6.2-sol",
+            Some("gemini-4-carbon"),
+            &gemini_catalog,
+            false
+        ),
+        Some("gemini-4-carbon".to_owned())
+    );
+    // Another model inside the SAME provider's catalog is preserved.
+    assert_eq!(
+        resolved_proxy_codex_model(
+            "gemini-4-neon",
+            Some("gemini-4-carbon"),
+            &gemini_catalog,
+            true
+        ),
+        None
+    );
+    // Matching model stays unchanged.
+    assert_eq!(
+        resolved_proxy_codex_model(
+            "gemini-4-neon",
+            Some("gemini-4-neon"),
+            &gemini_catalog,
+            false
+        ),
+        None
+    );
+    // Unrestricted custom relay (empty catalog): normal custom model passes through,
+    // while stale compaction model still remaps to the turn's target model.
+    assert_eq!(
+        resolved_proxy_codex_model("custom-model", Some("other-model"), &[], false),
+        None
+    );
+    assert_eq!(
+        resolved_proxy_codex_model("gpt-6.2-sol", Some("custom-gemini"), &[], true),
+        Some("custom-gemini".to_owned())
+    );
+    // Empty model falls back to target model.
+    assert_eq!(
+        resolved_proxy_codex_model("", Some("gemini-4-neon"), &[], false),
+        Some("gemini-4-neon".to_owned())
+    );
+
+    let compaction_body = json!({
+        "model": "gpt-6.2-sol",
+        "client_metadata": {
+            "x-codex-turn-metadata": "{\"request_kind\":\"compaction\",\"compaction\":{\"trigger\":\"auto\",\"reason\":\"model_downshift\"}}"
+        }
+    });
+    assert!(is_codex_compaction_request(&compaction_body));
+    assert!(!is_codex_compaction_request(
+        &json!({"model": "gpt-6.2-sol"})
+    ));
+}
+
+#[tokio::test]
+async fn codex_proxy_remaps_stale_model_downshift_compaction_and_strips_gpt_reasoning_context() {
+    let dir = std::env::temp_dir().join(format!(
+        "multicc-codex-model-remap-{}",
+        random_id::prefixed_id("t").unwrap()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let seen_bodies: Arc<tokio::sync::Mutex<Vec<Value>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_bodies);
+
+    let mock = Router::new().fallback(move |req: Request| {
+        let seen = Arc::clone(&seen_clone);
+        async move {
+            let bytes = to_bytes(req.into_body(), MAX_REQUEST).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let model = body["model"].as_str().unwrap_or("");
+            seen.lock().await.push(body.clone());
+            if !model.starts_with("gemini-") {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(json!({"error": {"message": format!("unknown model: {model}")}})),
+                )
+                    .into_response();
+            }
+            (
+                StatusCode::OK,
+                axum::Json(json!({"id": "resp_ok", "model": model})),
+            )
+                .into_response()
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock).await;
+    });
+
+    let gemini_provider = json!({
+        "id": "gemini-web2api",
+        "name": "Gemini 4 Ultra · 本机 Web2API",
+        "appType": "codex",
+        "settingsConfig": {
+            "auth": { "OPENAI_API_KEY": "sk-gemini" },
+            "config": format!(
+                "model = \"gemini-4-neon\"\nmodel_provider = \"custom\"\n[model_providers.custom]\nname = \"custom\"\nbase_url = \"http://{addr}\"\nenv_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\n"
+            ),
+            "modelCatalog": {
+                "models": [
+                    { "model": "gemini-4-neon" },
+                    { "model": "gemini-4-carbon" }
+                ]
+            }
+        }
+    });
+
+    let mut provider = Provider::configured_codex(
+        gemini_provider.clone(),
+        "gemini-web2api".to_owned(),
+        Some("gemini-4-carbon".to_owned()),
+        &dir,
+        &dir,
+    )
+    .unwrap();
+    provider.subagent = Some(Box::new(SubagentTarget {
+        id: "gemini-sub".to_owned(),
+        name: "Gemini Sub".to_owned(),
+        model: "gemini-4-neon".to_owned(),
+        allowed_models: vec!["gemini-4-neon".to_owned(), "gemini-4-carbon".to_owned()],
+        provider: gemini_provider,
+        env: Value::Null,
+        codex_credential: None,
+        claude_official_token: None,
+    }));
+
+    let (proxy, endpoint, token) = provider.start_proxy("sess-codex-remap").await.unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1) Main /responses receives stale gpt-6.2-sol from Codex model_downshift compaction.
+    let resp1 = client
+        .post(format!("{endpoint}/responses"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "model": "gpt-6.2-sol",
+            "reasoning": { "effort": "high", "context": "all_turns" },
+            "client_metadata": {
+                "x-codex-turn-metadata": "{\"request_kind\":\"compaction\",\"compaction\":{\"trigger\":\"auto\",\"reason\":\"model_downshift\",\"phase\":\"pre_turn\"}}"
+            },
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "compact"}]}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+
+    // 2) Subagent /sub/responses also remaps a leaked gpt-6.2-sol model to subagent's Gemini model.
+    let resp2 = client
+        .post(format!("{endpoint}/sub/responses"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "model": "gpt-6.2-sol",
+            "reasoning": { "effort": "medium", "context": "all_turns" },
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "sub"}]}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+
+    // 3) Valid in-catalog model (gemini-4-neon) is forwarded as-is without overwriting.
+    let resp3 = client
+        .post(format!("{endpoint}/responses"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "model": "gemini-4-neon",
+            "reasoning": { "effort": "high", "summary": "auto" },
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp3.status(), StatusCode::OK);
+
+    let seen = seen_bodies.lock().await.clone();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0]["model"], "gemini-4-carbon");
+    assert_eq!(seen[0]["reasoning"]["effort"], "high");
+    assert!(seen[0]["reasoning"].get("context").is_none());
+
+    assert_eq!(seen[1]["model"], "gemini-4-neon");
+    assert_eq!(seen[1]["reasoning"]["effort"], "medium");
+    assert!(seen[1]["reasoning"].get("context").is_none());
+
+    assert_eq!(seen[2]["model"], "gemini-4-neon");
+    assert_eq!(seen[2]["reasoning"]["summary"], "auto");
+
+    drop(proxy);
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

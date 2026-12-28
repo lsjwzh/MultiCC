@@ -100,6 +100,53 @@ pub(super) fn resolved_proxy_claude_model(provider: &Provider, fallback_model: &
     strip_model_context_suffix(raw).to_owned()
 }
 
+/// Detects Codex CLI context-compaction requests (in particular pre-turn
+/// `model_downshift` compaction, where Codex sends the previous turn's
+/// `turn_context.model` to summarize oversized history before switching to a
+/// smaller-window model).
+pub(super) fn is_codex_compaction_request(body: &Value) -> bool {
+    let Some(raw_meta) = body["client_metadata"]["x-codex-turn-metadata"].as_str() else {
+        return false;
+    };
+    let Ok(meta) = serde_json::from_str::<Value>(raw_meta) else {
+        return false;
+    };
+    meta["request_kind"].as_str() == Some("compaction") || meta["compaction"].is_object()
+}
+
+/// Resolves the model id forwarded by the local Codex proxy so a cross-provider
+/// switch cannot leak a previous provider's model (for example `gpt-6.2-sol`
+/// emitted during `model_downshift` compaction) into a different upstream such
+/// as a Gemini Web2API provider.
+///
+/// Returns `Some(mapped)` when `body["model"]` must be rewritten, or `None` to
+/// forward the request model unchanged.
+pub(super) fn resolved_proxy_codex_model(
+    request_model: &str,
+    target_model: Option<&str>,
+    allowed_models: &[String],
+    is_compaction: bool,
+) -> Option<String> {
+    let target = target_model.map(str::trim).filter(|s| !s.is_empty())?;
+    let current = request_model.trim();
+    if current == target {
+        return None;
+    }
+    if current.is_empty() {
+        return Some(target.to_owned());
+    }
+    if !allowed_models.is_empty() {
+        if allowed_models.iter().any(|known| known == current) {
+            return None;
+        }
+        return Some(target.to_owned());
+    }
+    if is_compaction {
+        return Some(target.to_owned());
+    }
+    None
+}
+
 pub(super) fn should_proxy_failover(
     status: StatusCode,
     kind: multicc_core::route_health::FaultKind,
@@ -527,6 +574,49 @@ pub(super) async fn forward(State(state): State<Arc<ProxyState>>, req: Request) 
         if !mapped_model.is_empty() && mapped_model != current_model {
             if let Some(obj) = current_body.as_object_mut() {
                 obj.insert("model".into(), json!(mapped_model));
+                current_raw = current_body.to_string();
+            }
+            current_model = mapped_model;
+        }
+    } else if current_provider.protocol == "codex"
+        && head.method == Method::POST
+        && matches!(path, "responses" | "sub/responses")
+    {
+        let (target_model, allowed_models) = if is_subagent {
+            let sub = current_provider
+                .subagent
+                .as_deref()
+                .expect("subagent checked above");
+            (Some(sub.model.as_str()), sub.allowed_models.as_slice())
+        } else {
+            (
+                current_provider.model.as_deref(),
+                current_provider.allowed_models.as_slice(),
+            )
+        };
+        let is_compaction = is_codex_compaction_request(&current_body);
+        if let Some(mapped_model) =
+            resolved_proxy_codex_model(&current_model, target_model, allowed_models, is_compaction)
+        {
+            eprintln!(
+                "[multicc-gateway] remapped codex proxy model for {} ({}): {} -> {}",
+                state.session,
+                if is_subagent { "subagent" } else { "main" },
+                if current_model.is_empty() {
+                    "<empty>"
+                } else {
+                    current_model.as_str()
+                },
+                mapped_model,
+            );
+            if let Some(obj) = current_body.as_object_mut() {
+                obj.insert("model".into(), json!(mapped_model));
+                // Codex `model_downshift` compaction copies GPT-6.x-only fields
+                // such as `reasoning.context = "all_turns"` from the previous
+                // turn's model; strip it when remapping to another provider's model.
+                if let Some(reasoning) = obj.get_mut("reasoning").and_then(Value::as_object_mut) {
+                    reasoning.remove("context");
+                }
                 current_raw = current_body.to_string();
             }
             current_model = mapped_model;
