@@ -2,10 +2,12 @@
 
 All notable changes to MultiCC are documented in this file.
 
-## v2.27.24 - Live Windows Registry CLI and Codex MSIX discovery (2026-12-28)
+## v2.27.24 - Live Windows Registry CLI discovery, Codex proxy model isolation, and remote screen control polish (2026-12-28)
 
 - **Discover CLIs installed after MultiCC starts on Windows**: add read-only Windows Registry helpers (`multicc_cli_bridges::windows_registry`) to read the latest system and user `PATH` (expanding `%VAR%` references and deduplicating case-insensitively) and query installed OpenAI ChatGPT / Codex MSIX packages without spawning subprocesses, needing admin rights, or enumerating ACL-protected `WindowsApps` directories.
 - **Find Windows Codex CLI across desktop MSIX, staged bin, and npm installs**: extend `multicc_core::windows_tools::discover_tools` and `cli_bin::resolve_codex_bin` to locate bundled `codex.exe` inside `OpenAI.Codex_*` / `OpenAI.ChatGPT-Desktop_*` packages (explicitly ignoring the Electron GUI `Codex.exe`), `%LOCALAPPDATA%\OpenAI\Codex\bin`, `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin` (with prerelease-aware version ordering), and `%APPDATA%\npm`, and wire gateway Windows startup `PATH` preparation directly through `discover_tools`.
+- **Prevent cross-provider Codex model leakage during compaction and switches**: remap mismatched Codex request models (including pre-turn `model_downshift` compaction payloads) in the local Codex proxy to the active provider's target model and strip GPT-6.x-only `reasoning.context` fields when remapping across providers.
+- Upgrade Android and iOS to **2.50.25 (build 229)** with clearer touch/mouse remote-screen control activation prompts and pointer guidance, and split remote-screen painters into a dedicated library part to stay within the source-line budget.
 
 ## v2.27.23 - Multi-CLI local terminal switcher, Aux AI Executor, and Gemini Web2API forwarder (2026-12-28)
 
