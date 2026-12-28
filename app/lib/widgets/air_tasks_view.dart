@@ -17,6 +17,7 @@ import '../screens/memo_screen.dart';
 import '../screens/aux_screen.dart';
 import '../screens/memory_graph_screen.dart';
 import '../screens/push_settings_screen.dart';
+import '../screens/remote_screen_screen.dart';
 import '../screens/settings_screen.dart';
 import '../screens/setup_screen.dart';
 import '../screens/task_graph_screen.dart';
@@ -24,6 +25,7 @@ import '../screens/terminal_screen.dart';
 import '../services/air_service.dart';
 import '../services/air_sync_service.dart';
 import '../services/connection_diagnostic_service.dart';
+import '../services/remote_screen_service.dart';
 import '../services/session_service.dart';
 import '../services/settings_service.dart';
 import '../services/update_service.dart';
@@ -135,6 +137,10 @@ class _AirTasksViewState extends State<AirTasksView>
   );
   late final AirOpsStore _ops = AirOpsStore(
     settings: widget.settings,
+    httpClient: widget.httpClient,
+  );
+  late final Future<bool?> _screenSupport = RemoteScreenService.probeSupport(
+    widget.settings,
     httpClient: widget.httpClient,
   );
   final _scaffoldKey = GlobalKey<ScaffoldState>();
@@ -1574,6 +1580,22 @@ class _AirTasksViewState extends State<AirTasksView>
     await _openTask(taskId);
   }
 
+  // 两种宽度共用同一入口。只有主机明确不支持时才收起，网络错误仍可点开重试。
+  Widget _screenControlButton() => FutureBuilder<bool?>(
+    future: _screenSupport,
+    builder: (context, snapshot) {
+      if (snapshot.data == false) return const SizedBox.shrink();
+      return IconButton(
+        key: const ValueKey('air-remote-screen'),
+        tooltip: t('airScreenControl'),
+        icon: const Icon(Icons.desktop_windows_outlined),
+        onPressed: () => unawaited(
+          _push((_) => RemoteScreenScreen(settings: widget.settings)),
+        ),
+      );
+    },
+  );
+
   Future<void> _push(WidgetBuilder builder) async {
     _closeDrawer();
     await Navigator.of(context).push(
@@ -1986,6 +2008,7 @@ class _AirTasksViewState extends State<AirTasksView>
               onTap: () => _openDestination(WorkspaceDestination.cron),
             ),
           ],
+          _screenControlButton(),
           if (showToolbar)
             _AirToolButton(
               keyName: 'air-tool-refresh',

@@ -2090,6 +2090,8 @@
   // 弹窗（见 openNewTaskComposer）—— 任务名取正文第一行，创建完直接执行。
   $('create').onclick = openNewTaskComposer;
   window.addEventListener('keydown', event => {
+    // 屏幕控制中的按键由远端输入层和原生对话框处理，别让 Esc 或 ⌘K 操作背后的页面。
+    if (document.querySelector('dialog.rs-overlay[open]')) return;
     // ⌘K 是「去某个地方」的入口：目录和任务一起搜，不用先想起来在哪个目录。
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
       event.preventDefault();

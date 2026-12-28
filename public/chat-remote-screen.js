@@ -5,7 +5,7 @@
 (function (global) {
   'use strict';
   if (typeof document === 'undefined') return;
-  // Air opens the screen over a modal project form, exclusively by a user action.
+  // Air opens the screen from its navigation or over a modal project form.
   const embedded = document.currentScript?.hasAttribute('data-embedded');
 
   const tr = (key, fallback, params) => {
@@ -965,21 +965,18 @@
     if (s.peek) s.peek.textContent = (on ? tr('rsControl', '可操作') : tr('rsViewOnly', '只看')) + ' · ' + tr('rsShowToolbar', '展开工具栏');
     placeWheel();
     paintChips();
+    s.keybar.hidden = !on || s.panel !== 'keyboard';
+    s.hint.textContent = on
+      ? tr('rsDesktopInputHint', '点击、拖动和滚轮直接操作远端；“画面”中可放大或移动视野。系统拦截的组合键可通过“键盘”发送。')
+      : global.MultiCCChatAnnotator
+        ? tr('rsViewHint', '只看模式：不会向本机发送任何操作。「✎ 标注」可冻结画面后标注对话')
+        : tr('rsStandaloneViewHint', '当前为只看模式。点击工具栏的「只看」即可操作这台电脑。');
     if (s.rfb) {
       // 流畅模式：noVNC 恒为只看——指针 / 键盘 / 手势全部由 chat-remote-input.js
       // 这一层发（noVNC 自己的手势会把捏合译成 Ctrl+滚轮，还会改写 ⌘/⌥）。
       s.rfb.viewOnly = true;
-      s.keybar.hidden = !on || s.panel !== 'keyboard';
-      s.hint.textContent = on
-        ? tr('rsDesktopInputHint', '点击、拖动和滚轮直接操作远端；“画面”中可放大或移动视野。系统拦截的组合键可通过“键盘”发送。')
-        : tr('rsViewHint', '只看模式：不会向本机发送任何操作。「✎ 标注」可冻结画面后标注对话');
       startHaltPoll(on);
-      return;
     }
-    s.keybar.hidden = !on || s.panel !== 'keyboard';
-    s.hint.textContent = on
-      ? tr('rsDesktopInputHint', '点击、拖动和滚轮直接操作远端；“画面”中可放大或移动视野。系统拦截的组合键可通过“键盘”发送。')
-      : tr('rsViewHint', '只看模式：不会向本机发送任何操作。「✎ 标注」可冻结画面后标注对话');
   }
 
   // 桌面工具按需展开，浮层不改变舞台尺寸，也不接管远端的键鼠输入。
@@ -1362,7 +1359,19 @@
     if (wasControl) void fetch(tok('/api/remote-screen/input'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ op: 'release' }) }).catch(() => {});
   }
 
+  function bindScreenButton(button) {
+    button.addEventListener('click', open);
+    button.hidden = false;
+    // 只有明确不支持才收起入口。探测失败时仍允许用户点开重试。
+    void loadCaps().then(() => { if (unsupported()) button.remove(); });
+  }
+
   function installButton() {
+    if (embedded) {
+      const button = document.getElementById('air-remote-screen');
+      if (button && global.MultiCCRemoteInput) bindScreenButton(button);
+      return;
+    }
     if (document.getElementById('remote-screen-btn')) return;
     const anchor = document.getElementById('notify-btn');
     if (!anchor) return;
@@ -1373,17 +1382,14 @@
     b.dataset.hdrIcon = '🖥';
     b.textContent = tr('rsButton', '屏幕');
     b.title = tr('rsButtonTitle', '实时查看本机屏幕：可标注对话，也可远程操作');
-    b.addEventListener('click', open);
     anchor.before(b);
-    // 本机 agent 做不了就把它收起来（往同一个 server 发一次本地请求，Mac 上无感），
-    // 而不是留一个点开就报错的按钮。探测失败时保留按钮，交给点开后的真实报错说话。
-    void loadCaps().then(() => { if (unsupported()) b.remove(); });
+    bindScreenButton(b);
   }
 
   global.MultiCCRemoteScreen = Object.freeze({ open, close, openMode });
-  if (embedded) return; // No chat toolbar or #rs= URL handlers in the Air shell.
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', installButton);
   else installButton();
+  if (embedded) return; // Air never auto-opens the screen via #rs=.
 
   // ── 直达链接（multicc-human-assist 求助通道的承接）──
   // agent 在聊天消息里发 `#rs=control`（hash 链接：不动 query、不重载，

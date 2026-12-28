@@ -101,6 +101,11 @@
       <svg class="sidebar-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 19c0-3.2 2.9-5.5 6.5-5.5s6.5 2.3 6.5 5.5"/><circle cx="17" cy="9" r="2.5"/><path d="M16.5 13.8c2.3.3 4.5 1.8 4.5 4.7"/></svg><span data-i18n="airEmployees">虚拟员工</span>
     </button>
     <button id="schedules" class="nav-row" type="button"><svg class="sidebar-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></svg><span data-i18n="airScheduledTasks">定时任务</span></button>
+    <button id="air-remote-screen" class="nav-row" type="button" aria-haspopup="dialog" hidden
+            title="查看当前电脑的屏幕，按需开启远程操作" data-i18n-title="airScreenControlTitle">
+      <svg class="sidebar-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4m-4 0h8"/></svg>
+      <span data-i18n="airScreenControl">屏幕控制</span>
+    </button>
 
     <!-- 这里原本是一组「收藏目录」（.favorite-caption 标题 + #favorites 列表），连同
          目录卡上那颗 ☆ 一起撤掉了：工作目录本来就不会很多，一组随时可能空的快捷
@@ -741,7 +746,7 @@
   <!-- chat-ai-config.js 的 OpenCode 原生线路（Zen / Go）靠 loadOpenCodeModels 拉模型表。 -->
   <script src="shared/models.js"></script>
   <script src="chat-ai-config.js"></script>
-  <!-- 目录授权求助复用聊天页的远程屏幕，只在用户点击时连接当前目标电脑。 -->
+  <!-- 屏幕控制与目录授权求助复用聊天页的远程屏幕，只在用户点击时连接当前目标电脑。 -->
   <script defer src="chat-remote-screen-h264.js"></script>
   <script defer src="chat-remote-input.js"></script>
   <script defer data-embedded src="chat-remote-screen.js"></script>
