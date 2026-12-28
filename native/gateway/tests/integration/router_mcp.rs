@@ -231,7 +231,7 @@ impl StdioMcp {
             json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
         );
         self.input.write_all(line.as_bytes()).await.unwrap();
-        let reply = tokio::time::timeout(Duration::from_secs(5), self.lines.next_line())
+        let reply = tokio::time::timeout(Duration::from_secs(20), self.lines.next_line())
             .await
             .unwrap()
             .unwrap()

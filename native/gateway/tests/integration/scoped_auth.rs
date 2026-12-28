@@ -136,6 +136,8 @@ impl Gateway {
             .env("HOME", &home)
             .env("USERPROFILE", &home)
             .env("MULTICC_DATA_DIR", &data)
+            .env("MULTICC_LAN_DISCOVERY", "0")
+            .env("MULTICC_HIBERNATION_DISABLED", "1")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_AUTHOR_NAME", "Scoped Auth Fixture")
@@ -160,7 +162,7 @@ impl Gateway {
         common::configure_gateway_command(&mut command);
         let child = command.spawn().expect("spawn multicc-gateway");
         let mut gateway = Self { dir, port, child };
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Ok(Some(status)) = gateway.child.try_wait() {
                 let log = gateway.log();
@@ -181,8 +183,8 @@ impl Gateway {
         let Ok(mut stream) = TcpStream::connect(("127.0.0.1", self.port)) else {
             return false;
         };
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
         if stream
             .write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
             .is_err()

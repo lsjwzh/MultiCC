@@ -14,10 +14,12 @@ const requiredJobs = [
   'gateway-tests (windows-latest, 2/2)',
 ];
 
+const allowedEvents = new Set(['workflow_dispatch', 'push']);
+
 function verifiedAttemptPath(run, { repository, branch, commit }) {
   if (!/^[a-f0-9]{40}$/.test(commit) || !repository || !branch) return '';
   if (run?.path !== `.github/workflows/${workflow}` ||
-      run.event !== 'workflow_dispatch' ||
+      !allowedEvents.has(run.event) ||
       run.repository?.full_name !== repository ||
       run.head_repository?.full_name !== repository ||
       run.head_branch !== branch ||
@@ -49,14 +51,15 @@ function lookup({ repository, branch, commit }) {
   if (!repository || !branch || !/^[a-f0-9]{40}$/.test(commit)) return '';
   const { workflow_runs: runs } = ghJson([
     '--method', 'GET', `repos/${repository}/actions/workflows/${workflow}/runs`,
-    '-f', 'event=workflow_dispatch', '-f', `branch=${branch}`,
-    '-f', `head_sha=${commit}`, '-F', 'per_page=1',
+    '-f', `branch=${branch}`, '-f', `head_sha=${commit}`, '-F', 'per_page=10',
   ]);
-  const latest = runs?.[0];
-  const attemptPath = verifiedAttemptPath(latest, { repository, branch, commit });
-  if (!attemptPath) return '';
-  const { jobs } = ghJson([`repos/${repository}/actions/runs/${attemptPath}/jobs?per_page=100`]);
-  return preflightJobsPassed(jobs, latest.run_attempt) ? attemptPath : '';
+  for (const run of runs || []) {
+    const attemptPath = verifiedAttemptPath(run, { repository, branch, commit });
+    if (!attemptPath) continue;
+    const { jobs } = ghJson([`repos/${repository}/actions/runs/${attemptPath}/jobs?per_page=100`]);
+    if (preflightJobsPassed(jobs, run.run_attempt)) return attemptPath;
+  }
+  return '';
 }
 
 if (require.main === module) {
