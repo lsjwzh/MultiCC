@@ -1,5 +1,8 @@
 name: Rust kernels
 on:
+  push:
+    branches: [main]
+    paths: ['package.json', 'CHANGELOG.md']
   pull_request:
     paths: ['.cargo/**', 'native/**', 'plugins/**', 'scripts/check-linux-cpu-compat.js', 'scripts/setup-linux-cpu-emulator.sh', 'scripts/fixtures/linux-cpu-*', 'scripts/smoke-no-node-gateway.sh', 'scripts/*rust*', 'scripts/generate-outbound-proxy-corpus.js', 'scripts/generate-account-subscription-fixture.js', 'scripts/generate-provider-limit-history-fixture.js', 'scripts/generate-claude-models-fixture.js', 'scripts/generate-auto-provider-fixtures.js', 'tests/helpers/legacy-*-route.js', 'tests/helpers/legacy-auto-provider-*.js', 'docker/**', 'scripts/build-task-shell-image.js', '.github/workflows/rust-kernels.yml']
   workflow_dispatch:
@@ -326,6 +329,6 @@ jobs:
           fi
           docker run --rm --cap-drop=ALL --security-opt=no-new-privileges multicc-node-free:local --version
       - name: Record default branch dispatch
-        if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-        run: echo 'Rust 预检从默认分支手动启动'
+        if: (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        run: echo "Rust 预检从默认分支（${GITHUB_EVENT_NAME}）启动"
 

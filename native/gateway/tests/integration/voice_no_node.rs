@@ -9,6 +9,7 @@
 //! * `/api/voice/stt` (`voice_not_ready` + multipart `model` injection)
 //! * `multicc-gateway voice-acp-agent` stdio JSON-RPC `initialize` & `session/new`
 
+#[cfg(unix)]
 use crate::common;
 
 // The gateway-backed helpers below are unix-only; keep their imports with them

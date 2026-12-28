@@ -228,6 +228,7 @@ test('a tag can only reuse the latest successful Rust preflight for its exact co
     conclusion: 'success',
   };
   assert.equal(verifiedAttemptPath(evidence, expected), '42/attempts/2');
+  assert.equal(verifiedAttemptPath({ ...evidence, event: 'push' }, expected), '42/attempts/2');
   assert.equal(verifiedAttemptPath(undefined, expected), '');
   for (const wrong of [
     { id: '42\nrun_id=43' },
@@ -272,8 +273,9 @@ test('a tag can only reuse the latest successful Rust preflight for its exact co
   assert.match(desktop, /rust-kernels:\s+uses: \.\/\.github\/workflows\/rust-kernels\.yml\s+with:\s+reuse_release_preflight: true/);
   assert.match(desktop, /needs: \[core-tests, clean-install, rust-kernels, build\]/);
   const rust = read('.github/workflows/rust-kernels.yml');
+  assert.match(rust, /push:\s*\n\s+branches:\s*\[main\]\s*\n\s+paths:\s*\['package\.json',\s*'CHANGELOG\.md'\]/);
   assert.match(rust, /if: inputs\.reuse_release_preflight && github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/v'\)/);
-  assert.match(rust, /name: Record default branch dispatch\s+if: github\.event_name == 'workflow_dispatch' && github\.ref == format\('refs\/heads\/\{0\}', github\.event\.repository\.default_branch\)/);
+  assert.match(rust, /name: Record default branch dispatch\s+if: \(github\.event_name == 'workflow_dispatch' \|\| github\.event_name == 'push'\) && github\.ref == format\('refs\/heads\/\{0\}', github\.event\.repository\.default_branch\)/);
   for (const jobName of ['parity', 'gateway-tests', 'node-free-runtime']) {
     const job = rust.match(new RegExp(`^  ${jobName}:\\n(?:[ ]{4}[^\\n]+\\n)+`, 'm'))?.[0];
     assert.match(job, /needs: release-preflight/);
