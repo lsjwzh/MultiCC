@@ -100,51 +100,140 @@ pub(super) fn resolved_proxy_claude_model(provider: &Provider, fallback_model: &
     strip_model_context_suffix(raw).to_owned()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CodexCompactionMeta {
+    pub phase: Option<String>,
+    pub reason: Option<String>,
+    pub trigger: Option<String>,
+}
+
+impl CodexCompactionMeta {
+    pub(super) fn summary_label(&self, model: &str, remapped_from: Option<&str>) -> String {
+        let stage = match self.phase.as_deref() {
+            Some("pre_turn") => "Codex 预压缩阶段",
+            _ => "Codex 上下文压缩阶段",
+        };
+        let mut details = Vec::new();
+        if let Some(phase) = self.phase.as_deref().filter(|s| !s.is_empty()) {
+            details.push(phase.to_owned());
+        }
+        if let Some(reason) = self.reason.as_deref().filter(|s| !s.is_empty()) {
+            details.push(reason.to_owned());
+        }
+        let model = model.trim();
+        if !model.is_empty() {
+            if let Some(from) = remapped_from
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != model)
+            {
+                details.push(format!("模型: {model}，原请求: {from}"));
+            } else {
+                details.push(format!("模型: {model}"));
+            }
+        }
+        if details.is_empty() {
+            stage.to_owned()
+        } else {
+            format!("{stage}（{}）", details.join(" / "))
+        }
+    }
+}
+
 /// Detects Codex CLI context-compaction requests (in particular pre-turn
 /// `model_downshift` compaction, where Codex sends the previous turn's
 /// `turn_context.model` to summarize oversized history before switching to a
 /// smaller-window model).
-pub(super) fn is_codex_compaction_request(body: &Value) -> bool {
-    let Some(raw_meta) = body["client_metadata"]["x-codex-turn-metadata"].as_str() else {
-        return false;
-    };
-    let Ok(meta) = serde_json::from_str::<Value>(raw_meta) else {
-        return false;
-    };
-    meta["request_kind"].as_str() == Some("compaction") || meta["compaction"].is_object()
-}
-
-/// Resolves the model id forwarded by the local Codex proxy so a cross-provider
-/// switch cannot leak a previous provider's model (for example `gpt-6.2-sol`
-/// emitted during `model_downshift` compaction) into a different upstream such
-/// as a Gemini Web2API provider.
-///
-/// Returns `Some(mapped)` when `body["model"]` must be rewritten, or `None` to
-/// forward the request model unchanged.
-pub(super) fn resolved_proxy_codex_model(
-    request_model: &str,
-    target_model: Option<&str>,
-    allowed_models: &[String],
-    is_compaction: bool,
-) -> Option<String> {
-    let target = target_model.map(str::trim).filter(|s| !s.is_empty())?;
-    let current = request_model.trim();
-    if current == target {
+pub(super) fn parse_codex_compaction_meta(body: &Value) -> Option<CodexCompactionMeta> {
+    let raw_meta = body["client_metadata"]["x-codex-turn-metadata"].as_str()?;
+    let meta = serde_json::from_str::<Value>(raw_meta).ok()?;
+    let is_compaction =
+        meta["request_kind"].as_str() == Some("compaction") || meta["compaction"].is_object();
+    if !is_compaction {
         return None;
     }
-    if current.is_empty() {
-        return Some(target.to_owned());
+    let comp = &meta["compaction"];
+    let clean = |key: &str| {
+        comp[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    Some(CodexCompactionMeta {
+        phase: clean("phase"),
+        reason: clean("reason"),
+        trigger: clean("trigger"),
+    })
+}
+
+/// Remaps the model ONLY for Codex compaction requests whose `model` disagrees
+/// with the active turn's target model (for example `gpt-6.2-sol` leaked by
+/// Codex's `model_downshift` pre-turn compaction after switching providers).
+///
+/// Normal (non-compaction) requests are never gated against a model catalog so
+/// users can freely enter brand-new custom model names before catalogs update.
+pub(super) fn resolved_proxy_codex_compaction_model(
+    request_model: &str,
+    target_model: Option<&str>,
+    compaction: Option<&CodexCompactionMeta>,
+) -> Option<String> {
+    compaction?;
+    let target = target_model.map(str::trim).filter(|s| !s.is_empty())?;
+    if request_model.trim() == target {
+        return None;
     }
-    if !allowed_models.is_empty() {
-        if allowed_models.iter().any(|known| known == current) {
-            return None;
+    Some(target.to_owned())
+}
+
+/// Annotates an upstream error returned during a Codex compaction request so
+/// the user clearly sees that the failure happened during pre-turn/context
+/// compaction rather than a normal turn.
+pub(super) fn annotate_codex_compaction_error_body(
+    raw_body: &str,
+    compaction: &CodexCompactionMeta,
+    model: &str,
+    remapped_from: Option<&str>,
+) -> String {
+    let label = compaction.summary_label(model, remapped_from);
+    let prefix = format!("{label}失败：");
+    if let Ok(mut parsed) = serde_json::from_str::<Value>(raw_body) {
+        if let Some(msg) = parsed
+            .pointer_mut("/error/message")
+            .and_then(|v| v.as_str().map(str::to_owned))
+        {
+            if !msg.starts_with(&prefix) {
+                parsed["error"]["message"] = json!(format!("{prefix}{msg}"));
+            }
+            return parsed.to_string();
         }
-        return Some(target.to_owned());
+        if let Some(msg) = parsed
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        {
+            if !msg.starts_with(&prefix) {
+                parsed["error"] = json!(format!("{prefix}{msg}"));
+            }
+            return parsed.to_string();
+        }
+        if let Some(msg) = parsed
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        {
+            if !msg.starts_with(&prefix) {
+                parsed["message"] = json!(format!("{prefix}{msg}"));
+            }
+            return parsed.to_string();
+        }
     }
-    if is_compaction {
-        return Some(target.to_owned());
+    if raw_body.trim().is_empty() {
+        format!("{label}失败")
+    } else if raw_body.starts_with(&prefix) {
+        raw_body.to_owned()
+    } else {
+        format!("{prefix}{raw_body}")
     }
-    None
 }
 
 pub(super) fn should_proxy_failover(
@@ -569,6 +658,8 @@ pub(super) async fn forward(State(state): State<Arc<ProxyState>>, req: Request) 
     let mut current_model = model;
     let mut current_body = body;
     let mut current_raw = raw;
+    let mut codex_compaction: Option<CodexCompactionMeta> = None;
+    let mut codex_compaction_remapped_from: Option<String> = None;
     if was_hot_switched && head.method == Method::POST && path == "v1/messages" {
         let mapped_model = resolved_proxy_claude_model(&current_provider, &original_model);
         if !mapped_model.is_empty() && mapped_model != current_model {
@@ -582,24 +673,23 @@ pub(super) async fn forward(State(state): State<Arc<ProxyState>>, req: Request) 
         && head.method == Method::POST
         && matches!(path, "responses" | "sub/responses")
     {
-        let (target_model, allowed_models) = if is_subagent {
+        codex_compaction = parse_codex_compaction_meta(&current_body);
+        let target_model = if is_subagent {
             let sub = current_provider
                 .subagent
                 .as_deref()
                 .expect("subagent checked above");
-            (Some(sub.model.as_str()), sub.allowed_models.as_slice())
+            Some(sub.model.as_str())
         } else {
-            (
-                current_provider.model.as_deref(),
-                current_provider.allowed_models.as_slice(),
-            )
+            current_provider.model.as_deref()
         };
-        let is_compaction = is_codex_compaction_request(&current_body);
-        if let Some(mapped_model) =
-            resolved_proxy_codex_model(&current_model, target_model, allowed_models, is_compaction)
-        {
+        if let Some(mapped_model) = resolved_proxy_codex_compaction_model(
+            &current_model,
+            target_model,
+            codex_compaction.as_ref(),
+        ) {
             eprintln!(
-                "[multicc-gateway] remapped codex proxy model for {} ({}): {} -> {}",
+                "[multicc-gateway] remapped codex compaction model for {} ({}): {} -> {}",
                 state.session,
                 if is_subagent { "subagent" } else { "main" },
                 if current_model.is_empty() {
@@ -609,11 +699,14 @@ pub(super) async fn forward(State(state): State<Arc<ProxyState>>, req: Request) 
                 },
                 mapped_model,
             );
+            if !current_model.trim().is_empty() {
+                codex_compaction_remapped_from = Some(current_model.clone());
+            }
             if let Some(obj) = current_body.as_object_mut() {
                 obj.insert("model".into(), json!(mapped_model));
                 // Codex `model_downshift` compaction copies GPT-6.x-only fields
                 // such as `reasoning.context = "all_turns"` from the previous
-                // turn's model; strip it when remapping to another provider's model.
+                // turn's model; strip it when remapping to the active turn model.
                 if let Some(reasoning) = obj.get_mut("reasoning").and_then(Value::as_object_mut) {
                     reasoning.remove("context");
                 }
@@ -803,6 +896,16 @@ pub(super) async fn forward(State(state): State<Arc<ProxyState>>, req: Request) 
                     }
                 }
                 state.fault_recorded.store(true, Ordering::Release);
+                let error = match codex_compaction.as_ref() {
+                    Some(compaction) => format!(
+                        "{}失败：{error}",
+                        compaction.summary_label(
+                            &current_model,
+                            codex_compaction_remapped_from.as_deref()
+                        )
+                    ),
+                    None => error,
+                };
                 return upstream_error(error);
             }
         };
@@ -887,6 +990,16 @@ pub(super) async fn forward(State(state): State<Arc<ProxyState>>, req: Request) 
                         }
                     }
                     state.fault_recorded.store(true, Ordering::Release);
+                    let error = match codex_compaction.as_ref() {
+                        Some(compaction) => format!(
+                            "{}失败：{error}",
+                            compaction.summary_label(
+                                &current_model,
+                                codex_compaction_remapped_from.as_deref()
+                            )
+                        ),
+                        None => error,
+                    };
                     return upstream_error(error);
                 }
             };
@@ -922,9 +1035,17 @@ pub(super) async fn forward(State(state): State<Arc<ProxyState>>, req: Request) 
                 stripped_thinking_for_hop = true;
                 continue;
             }
-            let message = match err_snippet {
+            let raw_message = match err_snippet {
                 Some(snippet) => format!("HTTP {}: {snippet}", status.as_u16()),
                 None => format!("HTTP {}", status.as_u16()),
+            };
+            let message = match codex_compaction.as_ref() {
+                Some(compaction) => format!(
+                    "{}失败（{raw_message}）",
+                    compaction
+                        .summary_label(&current_model, codex_compaction_remapped_from.as_deref())
+                ),
+                None => raw_message,
             };
             let analysis = multicc_core::route_health::record_failure(
                 Some(&current_provider.data_root),
@@ -972,8 +1093,26 @@ pub(super) async fn forward(State(state): State<Arc<ProxyState>>, req: Request) 
                 text.push_str(&decoder.finish());
                 let mut output = redactor.push(&JsString::from_rust_str(&text));
                 output.push(&redactor.flush());
-                let mut response = (status, Body::from(output.to_string_lossy())).into_response();
+                let raw_output = output.to_string_lossy();
+                let (final_body, body_rewritten) = match codex_compaction.as_ref() {
+                    Some(compaction) => (
+                        annotate_codex_compaction_error_body(
+                            &raw_output,
+                            compaction,
+                            &current_model,
+                            codex_compaction_remapped_from.as_deref(),
+                        ),
+                        true,
+                    ),
+                    None => (raw_output, false),
+                };
+                let mut response = (status, Body::from(final_body)).into_response();
                 copy_sanitized_headers(&opened["headers"], &secrets, response.headers_mut());
+                if body_rewritten {
+                    response
+                        .headers_mut()
+                        .remove(axum::http::header::CONTENT_LENGTH);
+                }
                 return response;
             }
             prefetched = Some(error_body.data);

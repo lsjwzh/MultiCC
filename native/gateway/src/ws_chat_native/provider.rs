@@ -46,7 +46,6 @@ pub(super) struct SubagentTarget {
     pub id: String,
     pub name: String,
     pub model: String,
-    pub allowed_models: Vec<String>,
     pub provider: Value,
     pub env: Value,
     pub codex_credential: Option<Value>,
@@ -80,7 +79,6 @@ pub(super) struct Provider {
     pub id: String,
     pub name: String,
     pub model: Option<String>,
-    pub allowed_models: Vec<String>,
     effort: Option<String>,
     claude_workflow: Option<bool>,
     pub revision: String,
@@ -836,7 +834,6 @@ impl Provider {
             id,
             name,
             model,
-            allowed_models: Vec::new(),
             effort: None,
             claude_workflow: None,
             revision,
@@ -860,7 +857,6 @@ impl Provider {
             id: plan.id,
             name: plan.name,
             model: plan.model,
-            allowed_models: Vec::new(),
             effort: None,
             claude_workflow: None,
             revision: plan.revision,
@@ -1204,7 +1200,6 @@ impl Provider {
                 id,
                 name,
                 model,
-                allowed_models: Vec::new(),
                 effort: None,
                 claude_workflow: None,
                 revision,
@@ -1330,7 +1325,6 @@ impl Provider {
             id,
             name,
             model,
-            allowed_models: Vec::new(),
             effort: None,
             claude_workflow: None,
             revision,
@@ -1535,8 +1529,6 @@ impl Provider {
             || provider["builtinOfficial"] == true
             || multicc_core::provider_catalog::is_official_provider_id("codex", Some(&json!(id)))
             || multicc_core::provider_catalog::official_codex(&provider);
-        let allowed_models =
-            multicc_core::provider_catalog::codex_model_options(home, &provider, is_official);
         let model = multicc_core::provider_catalog::resolve_codex_model(
             home,
             &provider,
@@ -1592,7 +1584,6 @@ impl Provider {
             id,
             name,
             model,
-            allowed_models,
             effort: None,
             claude_workflow: None,
             revision,
@@ -1636,7 +1627,6 @@ impl Provider {
                 id: configured.id,
                 name: configured.name,
                 model: resolved_model,
-                allowed_models: Vec::new(),
                 provider: configured.provider,
                 env: configured.env,
                 codex_credential: None,
@@ -1668,7 +1658,6 @@ impl Provider {
                 id: configured.id,
                 name: configured.name,
                 model: resolved_model,
-                allowed_models: configured.allowed_models,
                 provider: configured.provider,
                 env: Value::Null,
                 codex_credential: configured.codex_credential,
