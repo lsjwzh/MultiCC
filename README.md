@@ -247,12 +247,12 @@ The versioned installer below is for the desktop-compatible standalone distribut
 
 ```bash
 # macOS / Linux
-curl -sSL https://raw.githubusercontent.com/lsjwzh/MultiCC/v2.27.24/install.sh | bash
+curl -sSL https://raw.githubusercontent.com/lsjwzh/MultiCC/v2.27.26/install.sh | bash
 ```
 
 ```powershell
 # Windows PowerShell
-irm https://raw.githubusercontent.com/lsjwzh/MultiCC/v2.27.24/install.ps1 | iex
+irm https://raw.githubusercontent.com/lsjwzh/MultiCC/v2.27.26/install.ps1 | iex
 ```
 
 One line, no flags: the tag in the URL *is* the version. The script downloads that

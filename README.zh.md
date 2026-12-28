@@ -241,12 +241,12 @@ HOST=127.0.0.1 ./multicc-service/bin/multicc-gateway serve --cwd "$PWD/multicc-s
 
 ```bash
 # macOS / Linux
-curl -sSL https://raw.githubusercontent.com/lsjwzh/MultiCC/v2.27.24/install.sh | bash
+curl -sSL https://raw.githubusercontent.com/lsjwzh/MultiCC/v2.27.26/install.sh | bash
 ```
 
 ```powershell
 # Windows PowerShell
-irm https://raw.githubusercontent.com/lsjwzh/MultiCC/v2.27.24/install.ps1 | iex
+irm https://raw.githubusercontent.com/lsjwzh/MultiCC/v2.27.26/install.ps1 | iex
 ```
 
 一行命令，没有任何参数：URL 里的 tag **就是**版本。脚本下载该版本的**独立包**——服务端 + 固定版本的 Node 运行时 + 全部生产依赖，一个压缩包；校验 SHA-256、解压到稳定的 `~/MultiCC`（Windows 为 `%USERPROFILE%\MultiCC`）、移除 macOS 下载隔离标记、生成 `ACCESS_TOKEN`、启动服务并自动打开浏览器，同时可选注册为登录自启（macOS `launchd` / Linux systemd user / Windows Startup）。命令结束时界面已经可用；全程不编译任何东西，**目标机器不需要 Node、npm、Homebrew、Visual Studio 或 Xcode**。MultiCC 运行时需要可用的 `git`（每个会话都有独立 worktree）；安装器会检查并在缺失时给出对应平台的最短修复方法。

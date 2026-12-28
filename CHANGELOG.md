@@ -2,6 +2,11 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.26 - Switch macOS release builds to macos-26 with minos floor gate (2026-12-29)
+
+- **Switch macOS release packaging runners to `macos-26`**: move `Package darwin-arm64` and `Package darwin-x64` in `.github/workflows/desktop-release.yml` off the congested `macos-15` hosted pool to avoid 15-minute runner acquisition timeouts (supersedes unreleased tag `v2.27.25`).
+- **Enforce macOS 11.0 deployment target and `minos` gate**: pin `MACOSX_DEPLOYMENT_TARGET=11.0` for macOS release builds and add `scripts/check-macos-minos.js` to verify via `vtool` that all shipped macOS binaries (`multicc-standalone`, Rust companions, plugins, and universal `MultiCCAgent`) stay within `minos <= 11.0`.
+
 ## v2.27.25 - Parallelized release pipeline, employee route presets, and chat project file links (2026-12-29)
 
 - **Accelerate CI and release workflows**: split `rust-kernels` into parallel parity and sharded `cargo-nextest` gateway test jobs on `macos-15`, consolidate 64 gateway integration test binaries into 2, auto-trigger Rust preflight on release bumps to `main`, and stabilize Windows concurrency and employee picker tests.
