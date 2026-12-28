@@ -560,6 +560,7 @@ fn load_dotenv(path: &Path) -> Vec<String> {
 #[cfg(windows)]
 fn prepare_windows_path() {
     let local_app_data = std::env::var("LOCALAPPDATA").ok().filter(|v| !v.is_empty());
+    let app_data = std::env::var("APPDATA").ok().filter(|v| !v.is_empty());
     let mut git_install_paths = Vec::new();
     for var in ["ProgramFiles", "ProgramFiles(x86)"] {
         if let Ok(root) = std::env::var(var) {
@@ -571,32 +572,36 @@ fn prepare_windows_path() {
     if let Some(local) = local_app_data.as_deref() {
         git_install_paths.push(format!("{local}\\Programs\\Git"));
     }
-    let input = serde_json::json!({
-        "localAppData": local_app_data,
-        "gitInstallPaths": git_install_paths,
-    })
-    .to_string();
-    let Ok(raw) = multicc_core::windows_tools::scan(&input) else {
-        return;
-    };
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return;
-    };
-    let Some(dirs) = parsed.get("pathDirs").and_then(serde_json::Value::as_array) else {
-        return;
-    };
+    let discovered =
+        multicc_core::windows_tools::discover_tools(&multicc_core::windows_tools::DiscoveryInput {
+            local_app_data,
+            app_data,
+            git_install_paths,
+            appx_packages: multicc_cli_bridges::windows_registry::openai_appx_packages(),
+        });
     let current_path = std::env::var_os("PATH").unwrap_or_default();
     let mut entries: Vec<std::path::PathBuf> = std::env::split_paths(&current_path).collect();
     let mut changed = false;
-    for dir in dirs.iter().filter_map(serde_json::Value::as_str) {
-        let candidate = std::path::PathBuf::from(dir);
-        if !entries
-            .iter()
-            .any(|existing| existing.to_string_lossy().eq_ignore_ascii_case(dir))
-        {
+    let mut push_dir = |candidate: std::path::PathBuf| {
+        let skip = {
+            let dir_str = candidate.to_string_lossy();
+            dir_str.is_empty()
+                || entries
+                    .iter()
+                    .any(|existing| existing.to_string_lossy().eq_ignore_ascii_case(&dir_str))
+        };
+        if !skip {
             entries.push(candidate);
             changed = true;
         }
+    };
+    if let Some(reg_path) = multicc_cli_bridges::windows_registry::fresh_registry_path() {
+        for candidate in std::env::split_paths(&reg_path) {
+            push_dir(candidate);
+        }
+    }
+    for dir in discovered.path_dirs {
+        push_dir(std::path::PathBuf::from(dir));
     }
     if changed {
         if let Ok(joined) = std::env::join_paths(entries) {

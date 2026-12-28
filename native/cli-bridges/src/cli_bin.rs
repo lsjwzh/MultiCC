@@ -156,6 +156,26 @@ fn resolve_with(
         return hit.into_os_string();
     }
 
+    // 2.5 Windows 实时兜底：读取注册表最新 PATH（覆盖 MultiCC 启动后新装 CLI）
+    //     与全局 npm 目录 `%APPDATA%\npm`。
+    #[cfg(windows)]
+    {
+        if let Some(reg_path) = crate::windows_registry::fresh_registry_path() {
+            if let Some(hit) = find_on_path(stem, Some(reg_path.as_os_str()), pathext) {
+                return hit.into_os_string();
+            }
+        }
+        if let Some(app_data) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            let npm_dir = PathBuf::from(app_data).join("npm");
+            for name in &names {
+                let candidate = npm_dir.join(name);
+                if is_runnable_file(&candidate) {
+                    return candidate.into_os_string();
+                }
+            }
+        }
+    }
+
     // 3. 系统常见安装目录兜底（Finder / Electron / launchd 裁剪 PATH 后的回退）。
     for dir in system_dirs {
         for name in &names {
@@ -332,18 +352,39 @@ pub fn resolve_claude_bin_string() -> String {
     resolve_claude_bin().to_string_lossy().into_owned()
 }
 
+/// 实时探测 Windows 上安装的 OpenAI ChatGPT / Codex 桌面版（含 MSIX / Microsoft Store
+/// `OpenAI.Codex_*`、`OpenAI.ChatGPT-Desktop_*` 内置 `app\resources\codex.exe`）、
+/// `%LOCALAPPDATA%\OpenAI\Codex\bin`、`%LOCALAPPDATA%\Programs\OpenAI\Codex\bin` 与
+/// `%APPDATA%\npm` 中的 `codex` 可执行文件。
+#[cfg(windows)]
+fn discover_windows_codex_live() -> Option<PathBuf> {
+    let input = multicc_core::windows_tools::DiscoveryInput {
+        local_app_data: std::env::var("LOCALAPPDATA").ok().filter(|v| !v.is_empty()),
+        app_data: std::env::var("APPDATA").ok().filter(|v| !v.is_empty()),
+        git_install_paths: Vec::new(),
+        appx_packages: crate::windows_registry::openai_appx_packages(),
+    };
+    let discovered = multicc_core::windows_tools::discover_tools(&input);
+    discovered
+        .codex
+        .map(PathBuf::from)
+        .filter(|path| is_runnable_file(path))
+}
+
 /// 解析本机 `codex` 可执行文件路径。
 ///
 /// 优先级：`MULTICC_CODEX_BIN` > `CODEX_BIN` > `CODEX_CMD` >
 /// `~/.local/bin` / `~/.cargo/bin` / `~/.npm-global/bin` / `~/.npm/bin` >
-/// `PATH` > `/opt/homebrew/bin` / `/usr/local/bin` > 裸命令 `"codex"`。
+/// `PATH` >（Windows：注册表最新 `PATH` / `%APPDATA%\npm` / ChatGPT·Codex 桌面版 MSIX 与
+/// `%LOCALAPPDATA%\OpenAI\Codex\bin` 实时探测）>
+/// `/opt/homebrew/bin` / `/usr/local/bin` > 裸命令 `"codex"`。
 pub fn resolve_codex_bin() -> OsString {
     let explicit = non_empty_trimmed_env(&["MULTICC_CODEX_BIN", "CODEX_BIN", "CODEX_CMD"]);
     let home = user_home_dir();
     let path_var = std::env::var_os("PATH");
     let pathext = std::env::var_os("PATHEXT");
     let system_dirs = non_windows_system_dirs(&["/opt/homebrew/bin", "/usr/local/bin"]);
-    resolve_with(
+    let resolved = resolve_with(
         "codex",
         explicit,
         home.as_deref(),
@@ -351,7 +392,16 @@ pub fn resolve_codex_bin() -> OsString {
         path_var.as_deref(),
         pathext.as_deref(),
         &system_dirs,
-    )
+    );
+    #[cfg(windows)]
+    {
+        if resolved == OsStr::new(&binary_with_exe_suffix("codex")) {
+            if let Some(hit) = discover_windows_codex_live() {
+                return hit.into_os_string();
+            }
+        }
+    }
+    resolved
 }
 
 /// 解析本机 `codex` 可执行文件路径（UTF-8 字符串形式）。
