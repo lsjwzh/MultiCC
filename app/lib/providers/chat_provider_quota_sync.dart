@@ -130,41 +130,68 @@ extension ProviderQuotaSync on ChatProvider {
       _arkQuota = response;
     } else if (data['kind'] == 'kimi') {
       _kimiQuota = response;
-    } else if (_cli.isClaudeFamily && isClaudeProviderBaseUrl(_providerBaseUrl) &&
-        (data['dto'] as Map?)?['kind'] == 'window') {
-      _claudeUsage = response;
-      _activeProviderLimit = null;
     } else {
-      if (_claudeUsage != null && identical(_claudeUsage!['bar'], data['bar'])) {
-        _claudeUsage = null;
-      }
+      // Keep provider data separate from the local Claude subscription. The
+      // current base URL decides which slot displays this window at paint time.
       _activeProviderLimit = data;
     }
     _notifyQuotaChanged();
     return true;
   }
 
-  Future<void> _fetchActiveProviderLimit(
-    int revision,
-    String appType,
-    String providerId,
-  ) async {
-    final inFlightKey = '$revision:$appType:$providerId';
-    if (_providerLimitInFlightKey == inFlightKey) return;
-    _providerLimitInFlightKey = inFlightKey;
+  Map<String, dynamic>? _providerBar(String kind) {
+    final active = _activeProviderLimit;
+    final dto = active?['dto'];
+    if (!_activeProviderMatchesCli || dto is! Map || dto['kind'] != kind) {
+      return null;
+    }
+    return _barOf(active!);
+  }
+
+  VendorQuotaView? _providerBarView(Map<String, dynamic> bar) {
+    if (!_providerLimitLoading) return vendorViewFromBar(bar);
+    // Some balance and relay snapshots have no server-rendered loading state.
+    final states = bar['states'];
+    if (states is! Map || states['loading'] is! Map) {
+      return VendorQuotaView(t('loading'), VendorQuotaColor.gray);
+    }
+    return vendorViewFromBar(bar, state: 'loading');
+  }
+
+  // Passive WS events have no exact provider to query. Only give the bar
+  // a refresh action when we can repeat the query that produced it.
+  Future<void> Function()? get onLimitTap =>
+      !_usesClaudeSlot && _providerBar('window') != null
+      ? refreshProviderLimit
+      : null;
+
+  Future<void> Function()? get onBalanceTap =>
+      _providerBar('balance') != null ? refreshProviderLimit : null;
+
+  Future<void> refreshProviderLimit({bool preferCache = false}) async {
+    final appType = _providerLimitAppType;
+    final providerId = _providerLimitId;
+    if (_disposed || appType.isEmpty || providerId.isEmpty) return;
+    if (_providerLimitLoading || (preferCache && _providerLimitRequest != null)) {
+      return;
+    }
+    final request = Object();
+    _providerLimitRequest = request;
     try {
-      final cached = await _quota.fetchProviderLimitSnapshot(appType, providerId);
-      if (revision != _providerLimitRevision) return;
-      if (cached != null && cached['type'] == 'provider_limit_updated' &&
-          applyProviderLimitSnapshot(cached) && cached['stale'] != true) {
-        return;
+      if (preferCache) {
+        final cached = await _quota.fetchProviderLimitSnapshot(appType, providerId);
+        if (_disposed || _providerLimitRequest != request) return;
+        if (cached != null &&
+            cached['type'] == 'provider_limit_updated' &&
+            applyProviderLimitSnapshot(cached) &&
+            cached['stale'] != true) {
+          return;
+        }
       }
+      _providerLimitLoading = true;
+      _notifyQuotaChanged();
       final data = await _quota.fetchProviderBalance(appType, providerId);
-      if (revision != _providerLimitRevision ||
-          appType != _providerLimitAppType ||
-          providerId != _providerLimitId) {
-        return;
-      }
+      if (_disposed || _providerLimitRequest != request) return;
       // A failed query must NOT erase a good bar. The web's refreshProviderLimit
       // returns on failure without touching the bars, and the server answers a
       // transient upstream failure with its cached last-known-good bar for
@@ -173,15 +200,20 @@ extension ProviderQuotaSync on ChatProvider {
       // Nothing is kept across an identity change: that path clears the field.
       if (data == null || data['ok'] != true) return;
       final snapshot = data['snapshot'];
-      if (snapshot is Map) { applyProviderLimitSnapshot(Map<String, dynamic>.from(snapshot)); return; }
+      if (snapshot is Map) {
+        applyProviderLimitSnapshot(Map<String, dynamic>.from(snapshot));
+        return;
+      }
       if (_providerLimitSnapshot != null) return;
       _activeProviderLimit = data;
-      _notifyQuotaChanged();
     } finally {
-      if (_providerLimitInFlightKey == inFlightKey) {
-        _providerLimitInFlightKey = null;
+      if (_providerLimitRequest == request) {
+        _providerLimitRequest = null;
+        if (_providerLimitLoading) {
+          _providerLimitLoading = false;
+          if (!_disposed) _notifyQuotaChanged();
+        }
       }
     }
   }
-
 }

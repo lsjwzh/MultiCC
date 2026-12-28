@@ -276,6 +276,9 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
     return v ?? const VendorQuotaView('…', VendorQuotaColor.gray);
   }
 
+  bool get _usesClaudeSlot =>
+      _cli.isClaudeFamily && isClaudeProviderBaseUrl(_providerBaseUrl);
+
   /// Claude subscription bar — the scrape's server-rendered bar (already a
   /// 5h + weekly + monthly merge), with the passive 5h event bar as a live
   /// stand-in before the first scrape lands. Only under the claude CLI AND on
@@ -285,20 +288,12 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
   /// routed window bar shows instead. Always non-null when gated in, so the
   /// bar stays a visible tap target (mirrors the web fixed-display fallback).
   VendorQuotaView? get claudeLimitView {
-    if (!_cli.isClaudeFamily) return null;
-    if (!isClaudeProviderBaseUrl(_providerBaseUrl)) return null;
-    final usage = _claudeUsage;
-    if (usage != null) {
-      final v = vendorViewFromBar(_barOf(usage));
-      if (v != null) return v;
-    }
-    if (_rateLimitBar != null) {
-      final v = vendorViewFromBar(_rateLimitBar);
-      if (v != null) return v;
-    }
-    final idle = _idleBar('claude');
+    if (!_usesClaudeSlot) return null;
+    final active = _providerBar('window');
+    if (active != null) return _providerBarView(active);
+    final usage = _claudeUsage == null ? null : _barOf(_claudeUsage!);
     final v = vendorViewFromBar(
-      idle,
+      usage ?? _rateLimitBar ?? _idleBar('claude'),
       state: _claudeUsageFetching
           ? 'fetching'
           : _claudeLoginPending
@@ -317,16 +312,9 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
   /// live stand-in inside [claudeLimitView] — showing it here too would paint
   /// the same window twice.
   VendorQuotaView? get limitView {
-    final active = _activeProviderLimit;
-    final activeDto = active?['dto'];
-    if (activeDto is Map &&
-        activeDto['kind'] == 'window' &&
-        _activeProviderMatchesCli) {
-      // This response belongs to the exact active Provider id. It is more
-      // precise than CLI/provider-name heuristics: a Codex session may be backed
-      // by Codex Official, GLM, or a borrowed account.
-      final view = vendorViewFromBar(_barOf(active!));
-      if (view != null) return view;
+    final active = _providerBar('window');
+    if (active != null) {
+      return _usesClaudeSlot ? null : _providerBarView(active);
     }
     final limit = _usageWindowLimit;
     if (limit == null) return null;
@@ -346,14 +334,8 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
   /// instantly on a cli/provider switch instead of lingering from the previous
   /// context.
   VendorQuotaView? get balanceView {
-    final active = _activeProviderLimit;
-    final activeDto = active?['dto'];
-    if (activeDto is Map &&
-        activeDto['kind'] == 'balance' &&
-        _activeProviderMatchesCli) {
-      final view = vendorViewFromBar(_barOf(active!));
-      if (view != null) return view;
-    }
+    final active = _providerBar('balance');
+    if (active != null) return _providerBarView(active);
     if (!balanceBarVisibleFor(_cli.name, _providerBaseUrl)) return null;
     return vendorViewFromBar(_balanceBar);
   }
@@ -384,16 +366,12 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
         _providerSelection != null) {
       return null;
     }
-    final v = vendorViewFromBar(
-      _codexQuota != null ? _barOf(_codexQuota!) : null,
+    final quota = _codexQuota == null ? null : _barOf(_codexQuota!);
+    final event = _usageWindowLimit?.provider == 'codex' ? _rateLimitBar : null;
+    final cv = vendorViewFromBar(
+      quota ?? event ?? _idleBar('codex'),
+      state: _codexLoading ? 'loading' : null,
     );
-    if (v != null) return v;
-    if (_rateLimitBar != null && _usageWindowLimit?.provider == 'codex') {
-      final ev = vendorViewFromBar(_rateLimitBar);
-      if (ev != null) return ev;
-    }
-    final idle = _idleBar('codex');
-    final cv = vendorViewFromBar(idle, state: _codexLoading ? 'loading' : null);
     return cv ?? const VendorQuotaView('…', VendorQuotaColor.gray);
   }
 
@@ -441,7 +419,7 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
   bool _qoderLoading = false;
   bool _qoderLoginPending = false;
   // Keyed on the host each query was issued for, for the same reason as
-  // _providerLimitInFlightKey: a switch that lands mid-flight must not suppress
+  // _providerLimitRequest: a switch that lands mid-flight must not suppress
   // the new host's query (the old response is dropped by the requestBaseUrl
   // check anyway, so suppressing the new one would blank the bar).
   String? _arkInFlightUrl;
@@ -1822,7 +1800,8 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
     _providerLimitAppType = nextAppType;
     if (changed) {
       _providerLimitRevision += 1;
-      _providerLimitInFlightKey = null;
+      _providerLimitRequest = null;
+      _providerLimitLoading = false;
       _providerLimitSnapshot = null;
       _activeProviderLimit = null;
       // The passive window bar belongs to whichever provider produced it. On a
@@ -2019,15 +1998,7 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
   /// safe to call on any provider change.
   void refreshVendorQuotas() {
     final baseUrl = _providerBaseUrl;
-    if (_providerLimitAppType.isNotEmpty && _providerLimitId.isNotEmpty) {
-      unawaited(
-        _fetchActiveProviderLimit(
-          _providerLimitRevision,
-          _providerLimitAppType,
-          _providerLimitId,
-        ),
-      );
-    }
+    unawaited(refreshProviderLimit(preferCache: true));
     if (isArkBaseUrl(baseUrl)) _fetchArkQuota();
     if (isKimiBaseUrl(baseUrl)) _fetchKimiQuota();
   }
@@ -2047,7 +2018,7 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
   }
 
   // No zhipu slot: its windows come from the active Provider balance query
-  // (_fetchActiveProviderLimit), which polls the same glm-monitor surface the
+  // (refreshProviderLimit), which polls the same glm-monitor surface the
   // removed /api/zhipu/quota route did — a dedicated slot only duplicated the
   // bar (web removed its slot for the same reason).
 
@@ -2070,17 +2041,10 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
 
   int _nowMs() => DateTime.now().millisecondsSinceEpoch;
 
-  // One provider-balance query at a time per provider identity (the web's
-  // providerLimitInFlight): this is fired by every provider change and is
-  // click-reachable from the bar's ⟳, so without the guard a burst stacks
-  // duplicate in-flight requests. Keyed on the identity rather than a bare
-  // boolean: a switch landing while the previous provider's query is still open
-  // must not be suppressed by it — that response belongs to the OLD provider and
-  // the revision check below drops it, so suppressing the new query left the bar
-  // blank until some unrelated event fired one (a bare flag did exactly that on
-  // two provider changes in the same microtask, e.g. the CLI config arriving
-  // immediately before the provider PATCH's own re-learn).
-  String? _providerLimitInFlightKey;
+  // A tap can supersede a cache read. A provider switch invalidates both
+  // phases so a late response cannot repaint or clear the next request.
+  Object? _providerLimitRequest;
+  bool _providerLimitLoading = false;
   Map<String, dynamic>? _providerLimitSnapshot;
 
   /// Fetch the OpenCode Go subscription usage (5h / weekly / monthly) from
@@ -2214,6 +2178,9 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
   /// mirroring the web `claudeBarClick` + `requestQuotaLogin` pair. Any other
   /// tap is just a force-scrape.
   Future<void> handleClaudeQuotaTap() async {
+    if (_usesClaudeSlot && _providerBar('window') != null) {
+      return refreshProviderLimit();
+    }
     final view = claudeLimitView;
     final status = _claudeUsage?['status']?.toString();
     final needsLogin =

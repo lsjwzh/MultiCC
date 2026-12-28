@@ -1,12 +1,15 @@
 import 'dart:async';
 
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:multicc_app/i18n.dart';
 import 'package:multicc_app/models/message.dart';
 import 'package:multicc_app/providers/chat_provider.dart';
 import 'package:multicc_app/services/quota_service.dart';
 import 'package:multicc_app/services/settings_service.dart';
+import 'package:multicc_app/widgets/chat_runtime_panels.dart';
 
 /// Vendor quota fetch stub: the real one hits HTTP against the configured
 /// host, and its terminal notifyListeners() would land on the disposed
@@ -21,6 +24,17 @@ class _StubQuotaService extends QuotaService {
   final snapshotCalls = <String>[];
   final snapshotResponses = <String, Map<String, dynamic>>{};
   final snapshotGateQueues = <String, List<Completer<Map<String, dynamic>?>>>{};
+  final balanceGates = <String, Completer<Map<String, dynamic>?>>{};
+  final claudeCalls = <bool>[];
+
+  @override
+  Future<Map<String, dynamic>?> fetchClaudeUsage({
+    String? session,
+    bool force = false,
+  }) async {
+    claudeCalls.add(force);
+    return null;
+  }
 
   /// ark baseUrl -> response; an unmapped url answers null (an unreachable
   /// host), which is what the existing tests rely on.
@@ -68,7 +82,10 @@ class _StubQuotaService extends QuotaService {
     String appType,
     String providerId,
   ) async {
-    providerBalanceCalls.add('$appType:$providerId');
+    final key = '$appType:$providerId';
+    providerBalanceCalls.add(key);
+    final gate = balanceGates[key];
+    if (gate != null) return gate.future;
     if (failProviderBalance) return null;
     if (providerId == 'deepseek') {
       return {
@@ -116,6 +133,7 @@ class _StubQuotaService extends QuotaService {
 /// ends - flutter_test checks pending timers inside the body.
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  setUpAll(() => I18n.init('zh'));
 
   Future<SettingsService> settings() async {
     SharedPreferences.setMockInitialValues({
@@ -252,6 +270,162 @@ void main() {
       expect(provider.balanceView?.text, 'DeepSeek · ¥12.50');
     },
   );
+
+  testWidgets('点击供应商限额和余额直接查询当前账号，失败后仍可重试', (tester) async {
+    final s = await settings();
+    final quota = _StubQuotaService(s);
+    final provider = ChatProvider(
+      settings: s,
+      sessionName: 'test-session',
+      sessionCwd: '/tmp/x',
+      quotaService: quota,
+    );
+    try {
+      final cached = <String, dynamic>{
+        'type': 'provider_limit_updated',
+        'appType': 'codex',
+        'providerId': 'official',
+        'updatedAt': 100,
+        'stale': false,
+        'dto': {'kind': 'window'},
+        'bar': {
+          'text': '1wk 70% ⟳',
+          'states': {
+            'loading': {'text': '正在查询窗口'},
+          },
+        },
+      };
+      quota.snapshotResponses['codex:official'] = cached;
+      provider.applyCliConfig(
+        const SessionCliConfig(
+          cli: SessionCli.codex,
+          provider: 'official',
+          model: 'm',
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ListenableBuilder(
+              listenable: provider,
+              builder: (_, _) => ChatRuntimeNoticePanel(
+                limit: provider.limitView,
+                balance: provider.balanceView,
+                onLimitTap: provider.onLimitTap,
+                onBalanceTap: provider.onBalanceTap,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(quota.providerBalanceCalls, isEmpty);
+      expect(provider.onBalanceTap, isNull);
+      final window = Completer<Map<String, dynamic>?>();
+      quota.balanceGates['codex:official'] = window;
+      await tester.tap(find.text('1wk 70% ⟳'));
+      await tester.pump();
+      await tester.tap(find.text('正在查询窗口'));
+      expect(quota.snapshotCalls, ['codex:official']);
+      expect(quota.providerBalanceCalls, ['codex:official']);
+      window.complete({
+        'ok': true,
+        'snapshot': {
+          ...cached,
+          'updatedAt': 200,
+          'bar': {'text': '1wk 65% ⟳'},
+        },
+      });
+      await tester.pump();
+      expect(find.text('1wk 65% ⟳'), findsOneWidget);
+
+      provider.applyProviderSwitch(
+        const SessionCliConfig(
+          cli: SessionCli.codex,
+          provider: 'deepseek',
+          providerBaseUrl: 'https://api.deepseek.com/v1',
+          model: 'm',
+        ),
+      );
+      await tester.pump();
+      expect(provider.onLimitTap, isNull);
+      final balance = Completer<Map<String, dynamic>?>();
+      quota.balanceGates['codex:deepseek'] = balance;
+      await tester.tap(find.text('DeepSeek · ¥12.50'));
+      await tester.pump();
+      expect(find.text(t('loading')), findsOneWidget);
+      balance.complete(null);
+      await tester.pump();
+      final retry = Completer<Map<String, dynamic>?>();
+      quota.balanceGates['codex:deepseek'] = retry;
+      await tester.tap(find.text('DeepSeek · ¥12.50'));
+      await tester.pump();
+      retry.complete({
+        'ok': true,
+        'dto': {'kind': 'balance'},
+        'bar': {'text': 'DeepSeek · ¥11.00'},
+      });
+      await tester.pump();
+      expect(find.text('DeepSeek · ¥11.00'), findsOneWidget);
+      expect(quota.snapshotCalls, ['codex:official', 'codex:deepseek']);
+      expect(quota.providerBalanceCalls, [
+        'codex:official',
+        'codex:deepseek',
+        'codex:deepseek',
+        'codex:deepseek',
+      ]);
+    } finally {
+      provider.dispose();
+    }
+  });
+
+  test('手动刷新优先于在途缓存读取，切换后旧请求不覆盖新供应商', () async {
+    final s = await settings();
+    final quota = _StubQuotaService(s);
+    final provider = ChatProvider(
+      settings: s,
+      sessionName: 'test-session',
+      sessionCwd: '/tmp/x',
+      quotaService: quota,
+    );
+    addTearDown(provider.dispose);
+    final cache = Completer<Map<String, dynamic>?>();
+    quota.snapshotGateQueues['codex:official'] = [cache];
+    provider.applyCliConfig(
+      const SessionCliConfig(
+        cli: SessionCli.codex,
+        provider: 'official',
+        model: 'm',
+      ),
+    );
+    provider.applyProviderLimitSnapshot({
+      'appType': 'codex',
+      'providerId': 'official',
+      'dto': {'kind': 'window'},
+      'bar': {'text': '1wk 33%'},
+    });
+    final query = Completer<Map<String, dynamic>?>();
+    quota.balanceGates['codex:official'] = query;
+    final refresh = provider.onLimitTap!();
+    cache.complete(null);
+    await Future<void>.delayed(Duration.zero);
+    expect(quota.providerBalanceCalls, ['codex:official']);
+    provider.applyProviderSwitch(
+      const SessionCliConfig(
+        cli: SessionCli.codex,
+        provider: 'borrowed',
+        model: 'm',
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    query.complete({
+      'ok': true,
+      'dto': {'kind': 'window'},
+      'bar': {'text': '1wk 25%'},
+    });
+    await refresh;
+    expect(provider.limitView?.text, 'Borrowed · 1wk 65%');
+  });
 
   test('a late vendor response cannot repaint the previous provider', () async {
     final s = await settings();
@@ -598,6 +772,11 @@ void main() {
         await Future<void>.delayed(Duration.zero);
       }
       expect(provider.claudeLimitView?.text, '5h 22% · 1wk-ALL 41%');
+      expect(provider.limitView, isNull);
+      expect(provider.onLimitTap, isNull);
+      await provider.handleClaudeQuotaTap();
+      expect(quota.providerBalanceCalls, ['claude:prov-relay-win']);
+      expect(quota.claudeCalls, isNot(contains(true)));
 
       // T2: relay baseUrl hydrates -> snapshot cleanly moves to activeProviderLimit.
       provider.applyCliConfig(
