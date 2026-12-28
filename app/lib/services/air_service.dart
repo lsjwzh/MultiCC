@@ -1281,6 +1281,13 @@ class AirService {
     force ? {'force': true} : null,
   );
 
+  /// 线路目录（员工默认线路下拉用），返回 [{id, appType, name}]。
+  Future<List<Map<String, dynamic>>> providerRoutes() async {
+    final value = await _get('/api/providers');
+    return (value['providers'] as List? ?? const []).whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e)).toList();
+  }
+
   Future<Map<String, dynamic>> previewTaskRetention(String dirId) => _get(
     '/api/task-board/directories/${Uri.encodeComponent(dirId)}/retention',
   );

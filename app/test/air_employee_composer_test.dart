@@ -173,12 +173,13 @@ void main() {
       await tester.tap(find.text('小林')); await tester.pumpAndSettle();
       expect(find.text(t('airEmpLocksTitle')), findsNothing);
       await tester.tap(find.text(t('airEmpEdit'))); await tester.pumpAndSettle();
-      // 默认可见：名称、工作指令，以及 MultiCC 原生的默认 CLI + 默认线路（Provider）。
-      expect(find.byType(TextFormField), findsNWidgets(3));
+      // 默认可见：名称、工作指令，以及 MultiCC 原生的默认 CLI + 默认线路（Provider，下拉含智能选线）。
+      expect(find.byType(TextFormField), findsNWidgets(2));
       expect(find.text(t('airEmpName')), findsOneWidget);
       expect(find.text(t('airEmpPrompt')), findsOneWidget);
       expect(find.text(t('airEmpRuntimeCli')), findsOneWidget);
       expect(find.text(t('airEmpRuntimeProvider')), findsOneWidget);
+      expect(find.text(t('airEmpRuntimeSmart')), findsOneWidget);
       final more = find.text(t('airEmpMoreSettings'));
       await tester.tap(more); await tester.pumpAndSettle();
       expect(find.text(t('airEmpSkillsPolicy')), findsOneWidget);

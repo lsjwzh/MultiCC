@@ -5833,6 +5833,7 @@
   "airEmpRuntimeEffort": "默认推理强度",
   "airEmpRuntimeEffortDefault": "（默认）",
   "airEmpRuntimeProvider": "默认线路 ID",
+  "airEmpRuntimeSmart": "智能选线",
   "airEmpRuntimeProviderPlaceholder": "留空 = 智能选线",
   "airEmpRuntimeHint": "默认运行配置只对新建任务生效；派活时在 composer 里改选 CLI，模型/强度/线路以 composer 为准。",
   "airEmpRuntimeDefault": "默认运行",
