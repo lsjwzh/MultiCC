@@ -184,7 +184,9 @@ test('第三方内核：sha256 校验、解出单文件、gzip 落到平台目�
 test('发版流水线每个平台都在打包前编译插件二进制', () => {
   const workflow = fs.readFileSync(path.join(ROOT, '.github/workflows/desktop-release.yml'), 'utf8');
   const calls = workflow.match(/scripts\/build-plugin-binaries\.js --platform/g) || [];
-  assert.ok(calls.length >= 2, 'standalone 与桌面两条构建线都要调用 build-plugin-binaries.js');
+  assert.equal(calls.length, 1, '同一平台的 standalone 和桌面应共用一次插件构建');
+  assert.ok(workflow.indexOf(calls[0]) < workflow.indexOf('Build standalone package'));
+  assert.ok(workflow.indexOf(calls[0]) < workflow.indexOf('Stage and package desktop'));
   assert.match(workflow, /cargo-zigbuild/);
   assert.match(workflow, /校验插件二进制随包发布/);
 });

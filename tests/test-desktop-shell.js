@@ -1219,7 +1219,7 @@ test('macOS Agent release staging refuses missing identities and stale signed bu
 
 test('desktop-release workflow: three native runners, publishes before Android, secrets only as env', () => {
   const wf = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'desktop-release.yml'), 'utf8');
-  for (const os of ['macos-latest', 'windows-latest', 'ubuntu-latest']) {
+  for (const os of ['macos-latest', 'windows-latest', 'ubuntu-24.04', 'ubuntu-24.04-arm']) {
     assert.ok(wf.includes(os), `matrix must include ${os}`);
   }
   assert.match(wf, /tags:\s*\['v\*\.\*\.\*'\]/);
@@ -1248,21 +1248,18 @@ test('desktop-release workflow: three native runners, publishes before Android, 
   }
   assert.match(wf, /desktop-release-assets\.js/);
   assert.match(wf, /SIGNING-STATUS/, 'unsigned state must be explicit');
-  const desktopJob = wf.split('\n  build:')[1].split('\n  service:')[0];
-  const standaloneJob = wf.split('\n  standalone:')[1].split('\n  release:')[0];
-  for (const job of [desktopJob, standaloneJob]) {
-    assert.match(job, /MULTICC_AGENT_SIGNING_REQUIRED: \$\{\{ github\.event_name == 'push' && '1' \|\| '0' \}\}/);
-    assert.match(job, /setup-release-signing\.sh/);
-    assert.match(job, /verify-release-agent\.sh/);
-    assert.match(job, /always\(\).*matrix\.platform/);
-  }
-  assert.match(desktopJob, /hdiutil attach[\s\S]*?verify-release-agent\.sh "\$dmg_agent"/);
-  assert.match(standaloneJob, /tar -xzf[\s\S]*?verify-release-agent\.sh/);
+  const packageJob = wf.match(/^  build:\n[\s\S]+?(?=^  release:)/m)?.[0];
+  assert.ok(packageJob);
+  assert.match(packageJob, /MULTICC_AGENT_SIGNING_REQUIRED: \$\{\{ github\.event_name == 'push' && '1' \|\| '0' \}\}/);
+  assert.match(packageJob, /setup-release-signing\.sh/);
+  assert.match(packageJob, /Remove macOS Agent signing keychain\s+if: always\(\).*matrix\.platform/);
+  assert.match(packageJob, /hdiutil attach[\s\S]*?verify-release-agent\.sh "\$dmg_agent"/);
+  assert.match(packageJob, /tar -xzf[^\n]+\n\s+bash scripts\/macos-agent\/verify-release-agent\.sh/);
   // One staged app-server tree belongs to one arch: the x64 dmg once shipped an
   // arm64 native ASR binary because a single tree (staged on the arm64 runner)
   // served both mac dmgs. Staging/packaging per arch plus the arch gate is what
   // makes that impossible, so pin all three.
-  assert.match(wf, /for arch in \$\{\{ matrix\.archs \}\}/);
+  assert.match(wf, /arch="\$\{\{ matrix\.arch \}\}"/);
   assert.match(wf, /--arch "\$arch" --platform "\$\{\{ matrix\.native_platform \}\}"/);
   assert.match(wf, /scripts\/native-arch\.js/);
   assert.match(wf, /--expect-arch "\$arch"/);
@@ -1295,9 +1292,10 @@ test('desktop-release workflow: three native runners, publishes before Android, 
   // land on the same release; a failed build blocks publishing instead of
   // shipping a half-populated Release.
   assert.match(wf, /scripts\/standalone-bundle\.js/);
-  assert.match(wf, /needs: \[core-tests, clean-install, rust-kernels, build, standalone, service\]/);
-  const service = wf.slice(wf.indexOf('  service:\n'), wf.indexOf('  standalone:\n'));
-  assert.match(service, /cargo build --locked --release/);
+  assert.match(wf, /needs: \[core-tests, clean-install, rust-kernels, build\]/);
+  const service = packageJob.match(/- name: Assemble the Rust production service[\s\S]+?(?=- uses: actions\/upload-artifact@v4)/)?.[0];
+  assert.ok(service);
+  assert.doesNotMatch(service, /cargo build/);
   assert.match(service, /stage-rust-runtime\.sh/);
   assert.match(service, /production-workers\.py/);
   assert.doesNotMatch(service, /actions\/setup-node|npm (?:ci|install|start)/);

@@ -1,31 +1,15 @@
-name: Release
+name: Android release build
 
 on:
-  push:
-    tags:
-      - 'v*.*.*'
+  workflow_call:
 
 permissions:
-  contents: write
-
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+  contents: read
 
 jobs:
-  core-tests:
-    uses: ./.github/workflows/core-tests.yml
-    permissions:
-      contents: read
-
-  clean-install:
-    uses: ./.github/workflows/clean-install.yml
-    permissions:
-      contents: read
-
-  # 门禁失败只阻断发布，保留并行构建；定位后再决定是否取消。
   android-apk:
     name: 构建并签名 Android APK
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -157,8 +141,6 @@ jobs:
             printf 'MULTICC_APK_EXPECTED_SIGNER_SHA256=%s\n' "$signer"
           } >> "$GITHUB_ENV"
 
-      # Core tests and the clean-install test ran in the two reusable gate jobs.
-      # This runner only restores the dependencies needed to build the APK.
       - name: Install Android build dependencies
         run: |
           set -euo pipefail
@@ -229,91 +211,3 @@ jobs:
           path: public/multicc.apk*
           if-no-files-found: error
           retention-days: 14
-
-  publish-apk:
-    name: 门禁通过后追加官方 APK
-    needs: [core-tests, clean-install, android-apk]
-    runs-on: ubuntu-latest
-    timeout-minutes: 65
-    permissions:
-      contents: write
-      actions: read
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: official-android-apk
-          path: public
-
-      - name: 等待桌面与 standalone 发布完成
-        timeout-minutes: 60
-        shell: bash
-        run: |
-          set -euo pipefail
-          for i in $(seq 1 115); do
-            if gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx 'SHA256SUMS.txt'; then
-              exit 0
-            fi
-            # Fail fast when companion desktop-release has already ended without succeeding
-            # (avoid burning 58 minutes polling a tag whose desktop build already failed).
-            if runs_json="$(gh run list --workflow desktop-release.yml --branch "$GITHUB_REF_NAME" --limit 5 --json status,conclusion,headSha 2>/dev/null)"; then
-              state="$(printf '%s' "$runs_json" | node -e '
-                const runs = JSON.parse(require("node:fs").readFileSync(0, "utf8"))
-                  .filter(r => r.headSha === process.env.GITHUB_SHA);
-                if (!runs.length) { console.log("pending"); process.exit(0); }
-                const active = runs.some(r => r.status !== "completed");
-                const ok = runs.some(r => r.conclusion === "success");
-                console.log((!active && !ok) ? "failed" : "pending");
-              ')"
-              if [ "$state" = "failed" ]; then
-                echo "::error::desktop-release 已结束且未成功，提前中止等待并保留 APK 构建结果"
-                exit 1
-              fi
-            fi
-            sleep 30
-          done
-          echo "::error::桌面与 standalone 尚未发布，保留 APK 构建结果并停止追加"
-          exit 1
-
-      - name: Refuse to replace inconsistent published assets
-        id: existing-release
-        shell: bash
-        run: |
-          set -euo pipefail
-          TAG="$GITHUB_REF_NAME"
-          names="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
-          apk_count="$(printf '%s\n' "$names" | grep -Ec '^multicc\.apk(\.json|\.sha256)?$' || true)"
-          if [ "$apk_count" -eq 0 ]; then
-            echo "matching=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [ "$apk_count" -ne 3 ]; then
-            echo "::error::已发布的 APK 资产不完整，拒绝覆盖"
-            exit 1
-          fi
-
-          existing="$RUNNER_TEMP/existing-release-assets"
-          mkdir -p "$existing"
-          for asset in multicc.apk multicc.apk.json multicc.apk.sha256; do
-            if ! gh release download "$TAG" --pattern "$asset" --dir "$existing"; then
-              echo "::error::Release $TAG already exists but asset $asset is missing"
-              exit 1
-            fi
-            if ! cmp -s "public/$asset" "$existing/$asset"; then
-              echo "::error::Release $TAG already has a different $asset; refusing to overwrite it"
-              exit 1
-            fi
-          done
-          echo "matching=true" >> "$GITHUB_OUTPUT"
-
-      - name: 向已发布版本追加官方 APK
-        if: steps.existing-release.outputs.matching != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          gh release upload "$GITHUB_REF_NAME" \
-            public/multicc.apk \
-            public/multicc.apk.json \
-            public/multicc.apk.sha256
