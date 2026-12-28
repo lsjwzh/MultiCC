@@ -68,8 +68,8 @@ jobs:
           node <<'NODE'
           const fs = require('node:fs');
           const all = [
-            { os: 'macos-15', platform: 'macos', native_platform: 'darwin', arch: 'arm64', target: 'aarch64-apple-darwin', artifact_id: 'macos-arm64', desktop: true },
-            { os: 'macos-15', platform: 'macos', native_platform: 'darwin', arch: 'x64', target: 'x86_64-apple-darwin', artifact_id: 'macos-x64', desktop: true },
+            { os: 'macos-26', platform: 'macos', native_platform: 'darwin', arch: 'arm64', target: 'aarch64-apple-darwin', artifact_id: 'macos-arm64', desktop: true },
+            { os: 'macos-26', platform: 'macos', native_platform: 'darwin', arch: 'x64', target: 'x86_64-apple-darwin', artifact_id: 'macos-x64', desktop: true },
             { os: 'windows-latest', platform: 'windows', native_platform: 'win32', arch: 'x64', target: 'x86_64-pc-windows-msvc', artifact_id: 'windows', desktop: true },
             { os: 'ubuntu-24.04', platform: 'linux', native_platform: 'linux', arch: 'x64', target: 'x86_64-unknown-linux-gnu', artifact_id: 'linux', desktop: true },
             { os: 'ubuntu-24.04-arm', platform: 'linux', native_platform: 'linux', arch: 'arm64', target: 'aarch64-unknown-linux-gnu', artifact_id: 'linux-arm64', desktop: false },
