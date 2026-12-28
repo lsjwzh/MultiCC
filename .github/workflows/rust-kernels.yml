@@ -126,18 +126,14 @@ jobs:
       - name: Test desktop agent control and validation
         shell: bash
         run: cargo test --locked --manifest-path native/Cargo.toml -p multicc-desktop-agent
-      - name: 构建并强制执行原生差分测试
+      - name: 构建并校验 Rust 二进制与插件
         timeout-minutes: 45
         shell: bash
         env:
-          MULTICC_REQUIRE_RUST_TESTS: '1'
           MULTICC_REQUIRE_RUST_BUNDLE: '1'
         run: |
           set -euo pipefail
           node scripts/build-rust-kernels.js
-          MULTICC_RUST_ADDON="$(node -p 'require("node:path").join(process.env.MULTICC_RUST_PREBUILT_DIR, process.platform + "-" + process.arch, "multicc_core.node")')"
-          export MULTICC_RUST_ADDON
-          # 发布链路必须两个产物齐全：模块能 require，远控进程能跑并说出协议版本。
           if [ -f native/remote/Cargo.toml ]; then
             remote_bin=multicc-remote
             if [ "$RUNNER_OS" = "Windows" ]; then remote_bin=multicc-remote.exe; fi
@@ -148,7 +144,6 @@ jobs:
             fi
             "$remote" --version | grep -q '^multicc-remote 1 ' || { echo "::error::$remote --version is not multicc-remote 1"; exit 1; }
           fi
-          # CDP 网关同理：v2.12.0 的安装包就是在这里没人查，悄悄缺了 multicc-cdpd。
           if [ -f native/cdpd/Cargo.toml ]; then
             cdpd_bin=multicc-cdpd
             if [ "$RUNNER_OS" = "Windows" ]; then cdpd_bin=multicc-cdpd.exe; fi
@@ -160,7 +155,6 @@ jobs:
             fi
             "$cdpd" --version | grep -q "^$cdpd_prefix" || { echo "::error::$cdpd --version does not start with '$cdpd_prefix'"; exit 1; }
           fi
-          # Rust 前门同理：三个平台的启动入口都经它启动 node。
           if [ -f native/gateway/Cargo.toml ]; then
             gateway_bin=multicc-gateway
             if [ "$RUNNER_OS" = "Windows" ]; then gateway_bin=multicc-gateway.exe; fi
@@ -172,8 +166,6 @@ jobs:
             fi
             "$gateway" --version | grep -q "^$gateway_prefix" || { echo "::error::$gateway --version does not start with '$gateway_prefix'"; exit 1; }
           fi
-          # The SQLite bundle test stages the complete server, including its
-          # platform plugins. Build those inputs before invoking the real copier.
           if [ "$RUNNER_OS" = "Linux" ]; then
             rustup target add x86_64-unknown-linux-musl
             python3 -m venv "$RUNNER_TEMP/zigbuild"
@@ -181,10 +173,6 @@ jobs:
             export PATH="$RUNNER_TEMP/zigbuild/bin:$PATH"
           fi
           node scripts/build-plugin-binaries.js
-          # test-rust-front-door-fixtures re-runs every frozen-oracle / proxy-corpus
-          # generator in verify mode, so a stale fixture cannot reach a release.
-          # The no-node milestone retired the Node differential oracles that used
-          # to run here; their Rust owners are covered by the cargo suites above.
           node --test tests/test-plugin-binaries.js
 
       - name: 冒烟 Rust 前门 --no-node
@@ -196,7 +184,6 @@ jobs:
           platform_arch="$(node -p 'process.platform+"-"+process.arch')"
           sh scripts/smoke-no-node-gateway.sh "$MULTICC_RUST_PREBUILT_DIR/$platform_arch/multicc-gateway"
 
-      # Rust 前门集成测试放在原生 addon 构建之后，兼容宿主夹具可直接加载本轮产物。
       # 60 integration suites spawn real gateway processes; the Windows runner
       # needs over 15 minutes for them.
       - name: 测试 Rust 前门

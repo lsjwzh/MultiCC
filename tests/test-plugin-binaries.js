@@ -12,6 +12,7 @@ const { spawnSync } = require('node:child_process');
 
 const ROOT = path.resolve(__dirname, '..');
 const build = require('../scripts/build-plugin-binaries');
+const kernels = require('../scripts/build-rust-kernels');
 const { stagePluginBinaries } = require('../scripts/stage-plugin-binaries');
 const { SUPPORTED_ARCHES, SUPPORTED_PLATFORMS } = require('../scripts/standalone-bundle');
 
@@ -100,6 +101,174 @@ test('plugin Cargo builds discover the enclosing repository CPU policy', async t
   const [result] = await build.buildPluginBinaries({ repoRoot: repo, platform: 'linux', arch: 'x64',
     targetDir, run, logger: { log() {} } });
   assert.ok(fs.existsSync(result.binary));
+});
+
+function kernelBuildFixture(context, {
+  platform = 'linux', arch = 'x64', target = 'x86_64-unknown-linux-gnu',
+  header = ELF_X64, addon = false, omit = [], fail = [],
+} = {}) {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mcc-kernel-bins-'));
+  context.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const members = ['core', 'gateway', 'remote', 'cdpd', 'writer-launcher', 'desktop-agent'];
+  if (addon) members.push('addon');
+  const manifest = path.join(repo, 'native', 'Cargo.toml');
+  fs.mkdirSync(path.dirname(manifest));
+  fs.writeFileSync(manifest, `[workspace]\nmembers = ${JSON.stringify(members.filter(member => !omit.includes(member)))}\n`);
+  fs.mkdirSync(path.join(repo, 'scripts'));
+  for (const script of ['build-rust-kernels.js', 'rust-source-cache.js']) {
+    fs.copyFileSync(path.join(ROOT, 'scripts', script), path.join(repo, 'scripts', script));
+  }
+  const targetDir = path.join(repo, 'target');
+  const out = path.join(repo, 'prebuilt');
+  const stageDir = path.join(out, `${platform}-${arch}`);
+  const suffix = platform === 'win32' ? '.exe' : '';
+  const packageBins = {
+    'multicc-core': ['restart-supervisor', 'release-notes'],
+    'multicc-gateway': ['multicc-gateway', 'multicc-standalone'],
+    'multicc-remote': ['multicc-remote'],
+    'multicc-cdpd': ['multicc-cdpd'],
+    'multicc-writer-launcher': ['multicc-writer'],
+    'multicc-desktop-agent': ['multicc-desktop-agent'],
+    'multicc-addon': [],
+  };
+  const versions = {
+    'multicc-remote': '1 0.1.0',
+    'multicc-cdpd': `${kernels.CDPD_PROTOCOL} 0.4.1`,
+    'multicc-gateway': `${kernels.GATEWAY_PROTOCOL} 0.1.0`,
+    'multicc-desktop-agent': '0.1.0',
+  };
+  const calls = [];
+  const run = (command, args, options) => {
+    if (command !== 'cargo') {
+      assert.equal(platform, process.platform);
+      assert.equal(arch, process.arch);
+      assert.deepEqual(args, ['--version']);
+      const name = path.basename(command).split('.')[0];
+      assert.ok(versions[name], name);
+      return { status: 0, stdout: `${name} ${versions[name]}\n` };
+    }
+    const release = args.includes('--release');
+    const prefix = ['build', '--locked', ...(release ? ['--release'] : []), '--manifest-path', manifest, '--target', target];
+    assert.deepEqual(args.slice(0, prefix.length), prefix);
+    assert.equal(options.cwd, repo);
+    assert.equal(options.env.CARGO_TARGET_DIR, targetDir);
+    const selection = args.slice(prefix.length);
+    calls.push({ release, selection });
+    const values = flag => selection.flatMap((arg, index) => arg === flag ? [selection[index + 1]] : []);
+    const packages = values('-p');
+    if (packages.some(pkg => fail.includes(pkg))) return { status: 1 };
+    const availableBins = packages.flatMap(pkg => packageBins[pkg]);
+    const bins = values('--bin');
+    const dir = path.join(targetDir, target, release ? 'release' : 'debug');
+    fs.mkdirSync(dir, { recursive: true });
+    for (const bin of bins.length ? bins : availableBins) {
+      assert.ok(availableBins.includes(bin), bin);
+      fs.writeFileSync(path.join(dir, bin + suffix), header);
+    }
+    if (packages.includes('multicc-addon') && !bins.length) {
+      fs.writeFileSync(path.join(dir, 'libmulticc_addon.so'), header);
+    }
+    return { status: 0 };
+  };
+  return {
+    calls, stageDir,
+    staged: () => fs.readdirSync(stageDir).filter(file => !file.endsWith('.source.json')).sort(),
+    build: (args = [], env = { MULTICC_REQUIRE_RUST_BUNDLE: '1' }) => kernels.build({
+      ...kernels.parseArgs(args, env), repoRoot: repo, platform, arch, targetDir, out, run,
+      probe: file => file.endsWith('.tmp.node'), logger: { log() {}, error() {} },
+    }),
+  };
+}
+
+const KERNEL_PACKAGE_ARGS = ['-p', 'multicc-remote', '-p', 'multicc-cdpd', '-p', 'multicc-gateway', '-p', 'multicc-core'];
+const KERNEL_BIN_ARGS = ['--bin', 'multicc-remote', '--bin', 'multicc-cdpd', '--bin', 'multicc-gateway', '--bin', 'restart-supervisor'];
+const KERNEL_BINS = ['multicc-cdpd', 'multicc-gateway', 'multicc-remote', 'restart-supervisor'];
+
+test('严格 Rust-only CI 构建只调用一次 Cargo，投放前门和伴随进程', context => {
+  const fixture = kernelBuildFixture(context);
+  assert.equal(fixture.build().addon, null);
+  assert.deepEqual(fixture.calls, [{ release: true, selection: [...KERNEL_PACKAGE_ARGS, ...KERNEL_BIN_ARGS] }]);
+  assert.deepEqual(fixture.staged(), KERNEL_BINS);
+  for (const bin of KERNEL_BINS) assert.ok(fs.existsSync(path.join(fixture.stageDir, bin + '.source.json')));
+});
+
+test('严格 Windows dev 构建在同一次 Cargo 调用中加入 desktop agent', context => {
+  const header = Buffer.alloc(72);
+  header.write('MZ');
+  header.writeUInt32LE(0x40, 0x3c);
+  header.write('PE\0\0', 0x40);
+  header.writeUInt16LE(0xaa64, 0x44);
+  const fixture = kernelBuildFixture(context, { platform: 'win32', arch: 'arm64', target: 'aarch64-pc-windows-msvc', header });
+  fixture.build(['--profile', 'dev']);
+  assert.deepEqual(fixture.calls, [{ release: false, selection: [
+    ...KERNEL_PACKAGE_ARGS, '-p', 'multicc-desktop-agent', ...KERNEL_BIN_ARGS, '--bin', 'multicc-desktop-agent',
+  ] }]);
+  const bins = [...KERNEL_BINS, 'multicc-desktop-agent'].sort();
+  assert.deepEqual(fixture.staged(), bins.map(bin => bin + '.exe'));
+});
+
+test('发版继续一次选中 standalone 和 writer，即使 workspace 有旧 addon', context => {
+  const header = Buffer.alloc(8);
+  header.writeUInt32LE(0xfeedfacf);
+  header.writeUInt32LE(0x01000007, 4);
+  const fixture = kernelBuildFixture(context, { platform: 'darwin', target: 'x86_64-apple-darwin', header, addon: true });
+  fixture.build(['--distribution'], {});
+  assert.deepEqual(fixture.calls, [{ release: true, selection: [
+    ...KERNEL_PACKAGE_ARGS, '-p', 'multicc-writer-launcher',
+    '--bin', 'multicc-remote', '--bin', 'multicc-cdpd', '--bin', 'multicc-gateway',
+    '--bin', 'multicc-standalone', '--bin', 'restart-supervisor', '--bin', 'multicc-writer',
+  ] }]);
+  assert.deepEqual(fixture.staged(), [...KERNEL_BINS, 'multicc-standalone', 'multicc-writer'].sort());
+});
+
+test('严格构建跳过未加入 workspace 的可选件', context => {
+  const fixture = kernelBuildFixture(context, { omit: ['remote', 'cdpd'] });
+  fixture.build();
+  assert.deepEqual(fixture.calls, [{ release: true, selection: [
+    '-p', 'multicc-gateway', '-p', 'multicc-core', '--bin', 'multicc-gateway', '--bin', 'restart-supervisor',
+  ] }]);
+  assert.deepEqual(fixture.staged(), ['multicc-gateway', 'restart-supervisor']);
+});
+
+test('严格批量 Cargo 失败时直接报错，独立源码构建允许可选件失败', async context => {
+  await context.test('严格构建', subtest => {
+    const fixture = kernelBuildFixture(subtest, { fail: ['multicc-cdpd'] });
+    assert.throws(() => fixture.build(), /Rust 构建失败.*multicc-cdpd/);
+    assert.equal(fixture.calls.length, 1);
+    assert.equal(fs.existsSync(fixture.stageDir), false);
+  });
+  await context.test('可选源码构建', subtest => {
+    const fixture = kernelBuildFixture(subtest, { fail: ['multicc-remote', 'multicc-cdpd'] });
+    const result = fixture.build([], {});
+    assert.ok(result.remoteError);
+    assert.ok(result.cdpdError);
+    assert.deepEqual(fixture.calls.map(call => call.selection), [
+      ['-p', 'multicc-remote'], ['-p', 'multicc-cdpd'], ['-p', 'multicc-gateway'], ['-p', 'multicc-core'],
+    ]);
+    assert.deepEqual(fixture.staged(), ['multicc-gateway', 'restart-supervisor']);
+  });
+});
+
+test('旧 addon 和各个 only 模式仍逐包调用 Cargo', async context => {
+  await context.test('严格旧 addon 构建', subtest => {
+    const fixture = kernelBuildFixture(subtest, { addon: true });
+    assert.equal(fixture.build().addon, path.join(fixture.stageDir, 'multicc_core.node'));
+    assert.deepEqual(fixture.calls.map(call => call.selection), [
+      ['-p', 'multicc-addon'], ['-p', 'multicc-remote'], ['-p', 'multicc-cdpd'], ['-p', 'multicc-gateway'], ['-p', 'multicc-core'],
+    ]);
+  });
+  for (const [flag, packages, bins] of [
+    ['--remote-only', ['multicc-remote', 'multicc-cdpd'], ['multicc-cdpd', 'multicc-remote']],
+    ['--cdpd-only', ['multicc-cdpd'], ['multicc-cdpd']],
+    ['--gateway-only', ['multicc-gateway', 'multicc-core'], ['multicc-gateway', 'restart-supervisor']],
+  ]) {
+    await context.test(flag, subtest => {
+      const fixture = kernelBuildFixture(subtest);
+      fixture.build([flag]);
+      assert.deepEqual(fixture.calls.map(call => call.selection), packages.map(pkg => ['-p', pkg]));
+      assert.deepEqual(fixture.staged(), bins);
+    });
+  }
 });
 
 test('打包只留目标平台目录，删掉编译缓存', () => {
