@@ -1,11 +1,18 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:multicc_app/i18n.dart';
 import 'package:multicc_app/models/message.dart';
+import 'package:multicc_app/providers/chat_provider.dart';
 import 'package:multicc_app/services/settings_service.dart';
+import 'package:multicc_app/utils/chat_relative_files.dart';
 import 'package:multicc_app/widgets/message_bubble.dart';
+import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 // The task transcript renders through the SAME bubble tree as the session chat
@@ -166,6 +173,75 @@ void main() {
       // 必须写在测试体内：addTearDown 晚于 flutter_test 的 debug 变量不变量检查。
       debugDefaultTargetPlatformOverride = null;
     }
+  });
+
+  test('project-relative links match the Web chat cases', () {
+    final cases =
+        jsonDecode(
+              File('test/fixtures/chat_relative_files.json').readAsStringSync(),
+            )
+            as List;
+    for (final item in cases) {
+      expect(
+        resolveChatRelativeFile(item['href'], item['cwd']),
+        item['path'],
+        reason: item.toString(),
+      );
+    }
+  });
+
+  testWidgets('history links use the session worktree on its own machine', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({'multicc_host': '127.0.0.1:3000'});
+    final settings = await SettingsService.getInstance();
+    final chat = ChatProvider(
+      settings: settings.forMachine('machine_test', '测试电脑'),
+      sessionName: 'history',
+      sessionCwd: '/work/.multicc-worktrees/task-1',
+      historyArchive: true,
+    );
+
+    const channel = MethodChannel('plugins.flutter.io/url_launcher');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    Uri? launched;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'launch') launched = Uri.parse(call.arguments['url']);
+      return true;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    await tester.pumpWidget(
+      ChangeNotifierProvider(
+        create: (_) => chat,
+        child: MaterialApp(
+          home: Scaffold(
+            body: MessageBubble(
+              message: ChatMessage(
+                role: MessageRole.assistant,
+                content: '[查看分镜](脚本/分镜%20v2+1.md#L10)\n\n![封面](图片/a%23b.png)',
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    final image =
+        tester.widget<Image>(find.byType(Image)).image as NetworkImage;
+    final uri = Uri.parse(image.url);
+    expect(uri.path, '/api/machines/machine_test/proxy/api/download');
+    expect(uri.queryParameters, {
+      'path': '/work/.multicc-worktrees/task-1/图片/a#b.png',
+      'inline': '1',
+    });
+
+    await tester.tap(find.text('查看分镜', findRichText: true));
+    await tester.pump();
+    expect(launched?.queryParameters['machine'], 'machine_test');
+    expect(
+      launched?.queryParameters['machineDownload'],
+      '/work/.multicc-worktrees/task-1/脚本/分镜 v2+1.md',
+    );
   });
 
   // 产出链接优化：agent 输出的本地文件链接（裸绝对路径或带 server origin）要

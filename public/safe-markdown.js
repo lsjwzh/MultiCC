@@ -11,7 +11,9 @@
   // Blob/data/file URLs are deliberately excluded. Local image previews are
   // upgraded by trusted host code after sanitization, never accepted from
   // persisted Markdown as an executable/capability-bearing URL.
-  const SAFE_URI = /^(?:(?:https?|mailto|tel):|[^a-z]|[a-z+.-]+(?:[^a-z+.-:]|$))/i;
+  // Preserve relative paths such as scripts/report.md. Only a leading URI
+  // scheme needs an allowlist, per RFC 3986 (a colon after a slash is fine).
+  const SAFE_URI = /^(?:(?:https?|mailto|tel):|(?![a-z][a-z0-9+.-]*:)\S)/i;
   const SANITIZE_CONFIG = Object.freeze({
     USE_PROFILES: Object.freeze({ html: true }),
     FORBID_TAGS: Object.freeze([

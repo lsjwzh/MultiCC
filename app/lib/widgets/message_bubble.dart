@@ -14,10 +14,12 @@ import '../models/role_tokens.dart';
 import '../models/tool_input_view.dart';
 import '../providers/chat_provider.dart';
 import '../services/annotation_inbox.dart';
+import '../services/attachment_picker.dart' show isImageAttachmentPath;
 import '../services/download_ticket_service.dart';
 import '../services/message_quote.dart';
 import '../services/session_service.dart';
 import '../services/settings_service.dart';
+import '../utils/chat_relative_files.dart';
 import '../utils/code_highlight.dart';
 import '../utils/user_message_media.dart';
 import '../screens/remote_screen_screen.dart';
@@ -28,7 +30,8 @@ import 'turn_progress_card.dart';
 
 /// Resolve a markdown link href and open it externally.
 ///
-/// Handles four forms:
+/// Handles five forms:
+///  - a project-relative file resolved from the current session's working directory
 ///  - a local filesystem absolute path (`/Users/…/x.dart`, `file:///…`) — with
 ///    or without the configured server origin prefix — is opened as the file
 ///    itself (streamed through `/api/download`), never as a server URL
@@ -39,7 +42,11 @@ import 'turn_progress_card.dart';
 Future<void> _handleLinkTap(BuildContext context, String? href) async {
   if (href == null || href.trim().isEmpty) return;
   var target = href.trim();
-  final settings = context.read<SettingsService?>() ?? SettingsService.current;
+  final chat = context.read<ChatProvider?>();
+  final settings =
+      chat?.settings ??
+      context.read<SettingsService?>() ??
+      SettingsService.current;
   if (settings != null && settings.isMachineResourcePath(target)) {
     final remote = settings.machineResourceUrl(target);
     if (remote == null) {
@@ -78,7 +85,9 @@ Future<void> _handleLinkTap(BuildContext context, String? href) async {
   // 本地文件链接：agent 可能写裸绝对路径，也可能因为知道 `MULTICC_BASE_URL`
   // 而写 `http://<server>/Users/...`。两者都要打开**文件**本身，而不是在服务器上
   // 找一个不存在的路由（点出去就是 404）。剥掉 origin 后走 `/api/download`。
-  final localPath = localFileLinkPath(target, settings);
+  final localPath =
+      localFileLinkPath(target, settings) ??
+      resolveChatRelativeFile(target, chat?.cwd ?? '');
   if (localPath != null && settings != null) {
     await _openLocalFile(context, localPath, settings);
     return;
@@ -1663,9 +1672,9 @@ bool _isRelativeDownloadImageUrl(String raw) {
 
 /// Build the request for a local-filesystem image routed through the multicc
 /// server. Authentication stays in the header and never enters the image URL.
-MulticcDownloadRequest? _localImageRequest(String rawPath, SettingsService? s) {
+MulticcDownloadRequest? _localImageRequest(String path, SettingsService? s) {
   if (s == null || s.host.trim().isEmpty) return null;
-  final p = _unwrapLocalImagePath(rawPath).trim();
+  final p = path.trim();
   if (p.isEmpty) return null;
   return MulticcDownloadRequest(
     uri: Uri.parse(s.buildHttpUrl('/api/download')).replace(
@@ -1690,22 +1699,35 @@ class _MarkdownContent extends StatelessWidget {
           builders: {'code': _FencedCodeBuilder()},
           sizedImageBuilder: (config) {
             final raw = config.uri.toString();
-            final isLocal =
-                _localImgRe.hasMatch(raw) || _isRelativeDownloadImageUrl(raw);
-            final localRequest = isLocal
-                ? _localImageRequest(
-                    raw,
-                    context.read<SettingsService?>() ?? SettingsService.current,
-                  )
-                : null;
-            final url = isLocal ? localRequest?.uri.toString() : raw;
+            final chat = context.read<ChatProvider?>();
+            final relative = resolveChatRelativeFile(raw, chat?.cwd ?? '');
+            String? localPath;
+            // A decoded %23 or %3F is part of the filename. The attachment
+            // classifier otherwise treats it as a URL fragment or query.
+            if (relative != null &&
+                isImageAttachmentPath(
+                  relative.replaceAll(RegExp(r'[?#]'), '_'),
+                )) {
+              localPath = relative;
+            } else if (_localImgRe.hasMatch(raw) ||
+                _isRelativeDownloadImageUrl(raw)) {
+              localPath = _unwrapLocalImagePath(raw);
+            }
+            final localRequest = localPath == null
+                ? null
+                : _localImageRequest(
+                    localPath,
+                    chat?.settings ??
+                        context.read<SettingsService?>() ??
+                        SettingsService.current,
+                  );
+            final url = localPath == null ? raw : localRequest?.uri.toString();
             if (url == null || url.isEmpty) {
               return _ImageErrorNote(name: config.alt ?? raw);
             }
             return _InlineImage(
               url: url,
-              name:
-                  config.alt ?? (isLocal ? _unwrapLocalImagePath(raw) : 'image'),
+              name: config.alt ?? localPath ?? 'image',
               headers: localRequest?.headers ?? const {},
             );
           },
@@ -2403,7 +2425,7 @@ class _UserMessageImageTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final settings = context.read<SettingsService?>() ?? SettingsService.current;
-    final req = _localImageRequest(ref.path, settings);
+    final req = _localImageRequest(_unwrapLocalImagePath(ref.path), settings);
     final url = req?.uri.toString() ?? _resolveFallbackHttpUrl();
     final headers = req?.headers ?? const <String, String>{};
     final radius = single ? 10.0 : 8.0;

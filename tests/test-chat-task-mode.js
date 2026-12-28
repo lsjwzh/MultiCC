@@ -59,7 +59,7 @@ test('read-only task boot hydrates the original chat renderers without opening a
   const boot = fs.readFileSync(path.join(__dirname, '../public/chat-task-boot.js'), 'utf8');
   const hidden = new Map(), calls = [], rendered = {};
   const snapshot = { task: { title: 'Archived task' }, messages: [{ id: 'm1', role: 'assistant', content: 'done', tools: [{ name: 'Read' }] }], hasMore: true,
-    execution: { queue: { state: 'frozen', queued: [{ entryId: 'q1', text: 'later' }] }, classify: { state: 'D', goal: 'ship', phase: 'done' } } };
+    execution: { cwd: '/work/archive', queue: { state: 'frozen', queued: [{ entryId: 'q1', text: 'later' }] }, classify: { state: 'D', goal: 'ship', phase: 'done' } } };
   const context = { URL, URLSearchParams, _taskId: 'task-old', _params: new URLSearchParams({ task: 'task-old', readOnly: '1', air: '1' }),
     window: { fetch: async (url, init) => { calls.push({ url, init }); return response(snapshot); },
       MultiCCChatSessionQueue: { render: (...args) => { rendered.queue = args; } },
@@ -67,8 +67,9 @@ test('read-only task boot hydrates the original chat renderers without opening a
     document: { body: { classList: { add: value => { rendered.bodyClass = value; } } },
       getElementById: id => { if (!hidden.has(id)) hidden.set(id, { style: {} }); return hidden.get(id); } },
     updateTabIdentity: (...args) => { rendered.identity = args; }, resetHistoryPagination: () => { rendered.reset = true; },
+    updateCwdDisplay: cwd => { rendered.cwd = cwd; },
     chatHistoryView: { clearMessages: () => { rendered.cleared = true; } },
-    chatHistoryStore: { acceptHistory: value => ({ value }) }, applyHistoryPlan: value => { rendered.plan = value; },
+    chatHistoryStore: { acceptHistory: value => ({ value }) }, applyHistoryPlan: value => { rendered.plan = value; rendered.cwdAtRender = rendered.cwd; },
     renderAuxClassify: (...args) => { rendered.classify = args; }, connect: () => assert.fail('read-only history must not open a socket'),
     addSystemMsg: message => assert.fail(message), statusEl: {}, encodeURIComponent,
   };
@@ -76,6 +77,8 @@ test('read-only task boot hydrates the original chat renderers without opening a
   assert.equal(calls[0].url, '/api/task-shell-tasks/task-old/history?limit=50&historyScope=archive');
   assert.equal(rendered.bodyClass, 'chat-read-only');
   assert.deepEqual(rendered.identity, ['Archived task', 'task-old']);
+  assert.equal(rendered.cwdAtRender, '/work/archive');
+  assert.equal(calls.length, 1);
   assert.equal(rendered.plan.value.messages[0].tools[0].name, 'Read');
   assert.equal(rendered.queue[0][0].entryId, 'q1');
   assert.deepEqual(JSON.parse(JSON.stringify(rendered.classify)), ['ship', 'done', 'D', '', { goalState: null, cancelledAt: null, cancelReason: null }]);

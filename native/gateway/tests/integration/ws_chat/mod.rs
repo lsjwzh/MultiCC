@@ -626,6 +626,26 @@ fn add_native_record(gateway: &Gateway, record: Value) {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn task_history_uses_the_execution_worktree_and_survives_its_removal() {
+    let gateway = Gateway::start_native();
+    let worktree = gateway.dir.join("shell-work").canonicalize().unwrap();
+    let history = || {
+        let (status, body) = native_shell_request(
+            &gateway,
+            "GET",
+            "/api/task-shell-tasks/tsk_bound/history?historyScope=archive",
+            Value::Null,
+        );
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+    assert_eq!(history()["execution"]["cwd"], serde_json::json!(worktree));
+    fs::rename(&worktree, gateway.dir.join("moved-worktree")).unwrap();
+    assert!(history()["execution"]["cwd"].is_null());
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn native_shell_registration_is_idempotent_and_rolls_back_an_identity_conflict() {
     let mut gateway = Gateway::start_native();
     gateway.stop_native();

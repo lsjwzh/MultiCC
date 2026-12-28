@@ -1101,8 +1101,8 @@ test('classic host delegates persisted and streaming DOM ownership to the view',
   // clicking them opens the file instead of a 404 server route. The fixup lives
   // in chat-local-links.js (loaded before chat.js); the host injects it into the
   // view and the view calls it on the rendered Markdown root.
-  assert.match(LINKS_SOURCE, /function fixupLocalFileLinks\(root\)/);
-  assert.match(CHAT_SOURCE, /fixupLocalFileLinks: \(window\.MultiCCChatLocalLinks && window\.MultiCCChatLocalLinks\.fixupLocalFileLinks\)/);
+  assert.match(LINKS_SOURCE, /function fixupLocalFileLinks\(root, cwd\)/);
+  assert.match(CHAT_SOURCE, /fixupLocalFileLinks: root => window\.MultiCCChatLocalLinks\?\.fixupLocalFileLinks\(root, chatFileCwd\(\)\)/);
   assert.match(VIEW_SOURCE, /fixupLocalFileLinks\(markdownRoot\)/);
 });
 
@@ -1599,4 +1599,75 @@ test('fixupLocalFileLinks strips RFC 8089 leading slash on Windows file:///C:/ U
   assert.equal(winUri.textContent, 'C:/Users/pan/report.png');
   assert.equal(unixUri.href, '/api/download?path=' + encodeURIComponent('/Users/pan/report.png'));
   assert.equal(bareWin.href, '/api/download?path=' + encodeURIComponent('C:\\Users\\pan\\notes.md'));
+});
+
+test('chat file resolution agrees with the Flutter project-relative file fixtures', () => {
+  const window = {};
+  vm.runInNewContext(LINKS_SOURCE, { window });
+  const { resolveRelativeFilePath } = window.MultiCCChatLocalLinks;
+  const cases = require('../app/test/fixtures/chat_relative_files.json');
+  for (const { cwd, href, path: expected } of cases) {
+    assert.equal(resolveRelativeFilePath(cwd, href), expected, JSON.stringify({ cwd, href }));
+  }
+});
+
+test('chat project file links use the machine-scoped preview and keep a download href', () => {
+  const previews = [];
+  const window = {
+    MultiCCUserMessageMedia: require('../public/shared/user-message-media'),
+    MultiCCMachineScope: { http: url => '/api/machines/test/proxy' + url },
+    MultiCCAttachmentPreview: { open: item => previews.push([item.path, item.kind]) },
+  };
+  vm.runInNewContext(LINKS_SOURCE, { window });
+  const listeners = [];
+  const anchor = {
+    dataset: {},
+    textContent: '查看完整十条新版剧本及分镜',
+    href: 'scripts/%E5%89%A7%E6%9C%AC%20v2.md#L12',
+    getAttribute(name) { return this[name]; },
+    addEventListener(type, fn) { if (type === 'click') listeners.push(fn); },
+  };
+  const root = { querySelectorAll: () => [anchor] };
+  const { fixupLocalFileLinks } = window.MultiCCChatLocalLinks;
+  fixupLocalFileLinks(root, '');
+  assert.equal(anchor.dataset.fileFixed, undefined);
+  const cwd = '/work/.multicc-worktrees/task-01';
+  fixupLocalFileLinks(root, cwd);
+  fixupLocalFileLinks(root, cwd);
+  const file = cwd + '/scripts/剧本 v2.md';
+  assert.equal(anchor.title, file);
+  assert.equal(anchor.textContent, '查看完整十条新版剧本及分镜');
+  assert.equal(anchor.href, '/api/machines/test/proxy/api/download?path=' + encodeURIComponent(file));
+  assert.equal(listeners.length, 1);
+  let prevented = 0;
+  const event = { button: 0, preventDefault: () => { prevented += 1; } };
+  listeners[0]({ ...event, metaKey: true });
+  listeners[0]({ ...event, button: 1 });
+  listeners[0](event);
+  assert.deepEqual(previews, [[file, 'text']]);
+  assert.equal(window.MultiCCChatLocalLinks.relativeFileKind('/work/a.pdf#b.html'), 'text');
+  assert.equal(prevented, 1);
+});
+
+test('project image fixup follows the session cwd, excludes non-images and skips shares', () => {
+  const window = { MultiCCUserMessageMedia: require('../public/shared/user-message-media') };
+  const context = { window, SHARE_MODE: false, _cwd: '/a', withToken: url => url };
+  vm.runInNewContext(LINKS_SOURCE, context);
+  vm.runInNewContext(CHAT_SOURCE.slice(CHAT_SOURCE.indexOf('function chatFileCwd()'),
+    CHAT_SOURCE.indexOf('// Assistant links to local files')), context);
+  function fix(src) {
+    const img = { dataset: {}, src, style: {}, getAttribute: () => src, addEventListener() {} };
+    context.fixupLocalImages({ querySelectorAll: () => [img] });
+    return img.src;
+  }
+  assert.equal(fix('images/test.png'), '/api/download?path=%2Fa%2Fimages%2Ftest.png&inline=1');
+  context._cwd = '/b';
+  assert.equal(fix('images/test.png'), '/api/download?path=%2Fb%2Fimages%2Ftest.png&inline=1');
+  assert.equal(fix('images/test.txt'), 'images/test.txt');
+  assert.equal(fix('images/a.png%23b.html'), 'images/a.png%23b.html');
+  assert.equal(fix('images/a%23b.png'), '/api/download?path=%2Fb%2Fimages%2Fa%23b.png&inline=1');
+  assert.equal(fix('https://example.org/test.png'), 'https://example.org/test.png');
+  context.SHARE_MODE = true;
+  assert.equal(context.chatFileCwd(), '');
+  assert.equal(fix('images/test.png'), 'images/test.png');
 });
