@@ -112,9 +112,18 @@ pub(crate) async fn create_dispatch_target(
             .and_then(Value::as_str)
             .unwrap_or("claude")
             .to_owned();
-        let target_is_codex = matches!(cli_name.as_str(), "codex" | "codex-exp");
-        // Codex uses a separate provider catalog and model defaults.
-        let inherit_shape = !target_is_codex || store::is_codex(source);
+        // Effort/agent shape how the worker works, so they may follow the
+        // source session only within the same CLI family (lane variants such
+        // as claude/claude-exp share a family). Across families the source's
+        // values are exactly the cross-CLI leakage task_defaults drops for
+        // employee defaults; do not reintroduce them from the dispatcher.
+        let source_cli = source
+            .get("cli")
+            .map(js::to_serde)
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let same_cli_family =
+            cli_name.trim_end_matches("-exp") == source_cli.trim_end_matches("-exp");
         let mut runtime = serde_json::Map::new();
         if let Some(value) = selected_cli {
             runtime.insert("cli".into(), value);
@@ -133,7 +142,7 @@ pub(crate) async fn create_dispatch_target(
         // Effort and agent shape *how* the worker works rather than which line
         // it dials, so they still follow the source within the same CLI family.
         for key in ["effort", "agent"] {
-            let inherited = if inherit_shape { source.get(key) } else { None };
+            let inherited = if same_cli_family { source.get(key) } else { None };
             if let Some(value) = spec
                 .get(key)
                 .cloned()

@@ -649,3 +649,100 @@ fn failed_lease_upgrade_rolls_back_schema_and_version() {
     drop(conn);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn task_defaults_switching_cli_drops_cli_bound_fields_unless_explicit() {
+    let mut store = EmployeeStore::open_in_memory().unwrap();
+    let employee = store
+        .create(&json!({
+            "name": "主程序员",
+            "runtime": {
+                "cli": "codex-exp",
+                "provider": "provider-codex",
+                "providerSelection": {"mode": "smart"},
+                "model": "gpt-6.1-terra",
+                "effort": "xhigh",
+                "subagent": {"landscape": true},
+                "preferSubtasks": true
+            }
+        }))
+        .unwrap();
+
+    // 指定了别的 CLI 且没给从属字段时，旧 CLI 的字段必须整组丢弃，
+    // 不能拼出「agy + gpt 模型」的畸形元组；与 CLI 无关的偏好保留。
+    let switched = task_policy::task_defaults(&employee, &json!({ "cli": "agy" })).unwrap();
+    let runtime = &switched["runtime"];
+    assert_eq!(runtime["cli"], "agy");
+    for key in [
+        "model",
+        "provider",
+        "providerSelection",
+        "effort",
+        "subagent",
+        "claudeWorkflow",
+        "agent",
+    ] {
+        assert!(
+            runtime.get(key).is_none(),
+            "{key} must not be inherited across CLI"
+        );
+    }
+    assert_eq!(runtime["preferSubtasks"], true);
+
+    // 本次显式给出的从属字段（新 CLI 自己的模型）保留。
+    let explicit = task_policy::task_defaults(
+        &employee,
+        &json!({ "cli": "agy", "model": "gemini-3-pro-high" }),
+    )
+    .unwrap();
+    assert_eq!(explicit["runtime"]["model"], "gemini-3-pro-high");
+    assert!(explicit["runtime"].get("effort").is_none());
+
+    // 显式 null 也是明确意图：覆盖为 null，而不是继承旧值。
+    let nulled = task_policy::task_defaults(
+        &employee,
+        &json!({ "cli": "agy", "model": null, "effort": null }),
+    )
+    .unwrap();
+    assert!(nulled["runtime"]["model"].is_null());
+    assert!(nulled["runtime"]["effort"].is_null());
+
+    // 同 CLI 不切换时照常继承员工默认。
+    let same = task_policy::task_defaults(&employee, &json!({ "cli": "codex-exp" })).unwrap();
+    assert_eq!(same["runtime"]["model"], "gpt-6.1-terra");
+    assert_eq!(same["runtime"]["provider"], "provider-codex");
+    assert_eq!(same["runtime"]["effort"], "xhigh");
+
+    // 空输入（改派等）继承不变。
+    let empty = task_policy::task_defaults(&employee, &json!({})).unwrap();
+    assert_eq!(empty["runtime"]["cli"], "codex-exp");
+    assert_eq!(empty["runtime"]["model"], "gpt-6.1-terra");
+
+    // 显式 cli:null 不是「没提及」：生效 CLI 回落 claude，旧 CLI 的从属
+    // 字段必须丢弃，不能拼出 claude + codex 模型的错配元组。
+    let null_cli = task_policy::task_defaults(&employee, &json!({ "cli": null })).unwrap();
+    assert_eq!(null_cli["runtime"]["cli"], "claude");
+    for key in ["model", "provider", "providerSelection", "effort", "subagent"] {
+        assert!(
+            null_cli["runtime"].get(key).is_none(),
+            "{key} must not survive a null cli"
+        );
+    }
+
+    // 存档没有 cli 却留有孤儿 model/effort 时，切到任何 CLI 都不能带过去，
+    // 空输入回落 claude 时同样不能。
+    let orphan = store
+        .create(&json!({
+            "name": "无默认线路员工",
+            "runtime": { "model": "gpt-orphan", "effort": "high" }
+        }))
+        .unwrap();
+    let orphan_switched =
+        task_policy::task_defaults(&orphan, &json!({ "cli": "agy" })).unwrap();
+    assert_eq!(orphan_switched["runtime"]["cli"], "agy");
+    assert!(orphan_switched["runtime"].get("model").is_none());
+    assert!(orphan_switched["runtime"].get("effort").is_none());
+    let orphan_default = task_policy::task_defaults(&orphan, &json!({})).unwrap();
+    assert_eq!(orphan_default["runtime"]["cli"], "claude");
+    assert!(orphan_default["runtime"].get("model").is_none());
+}

@@ -32,7 +32,7 @@
     if (styleNode) return styleNode;
     styleNode = document.createElement('style');
     styleNode.textContent = `
-.air-emp { display: grid; gap: 14px; }
+.air-emp { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; min-width: 0; }
 .air-emp-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
 .air-emp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 12px; }
 .air-emp-card { display: grid; gap: 8px; padding: 14px 15px; border: 1px solid var(--hairline); border-radius: 14px; background: #fff; box-shadow: var(--shadow-1); cursor: pointer; }
@@ -46,10 +46,11 @@
 .air-emp-chip { font-size: 10.5px; padding: 2px 7px; border-radius: 6px; background: #f2f6fb; border: 1px solid #e1eaf4; color: #3b516b; }
 .air-emp-chip.is-lock { background: #fff7ed; border-color: #fed7aa; color: #9a3412; }
 .air-emp-chip.is-pending { background: #f1f0ff; border-color: #d4ceff; color: #5b4fe9; font-weight: 600; }
-.air-emp-panel { display: grid; gap: 10px; padding: 14px 16px; border: 1px solid var(--hairline); border-radius: 14px; background: #fff; box-shadow: var(--shadow-1); }
-.air-emp-form { display: grid; gap: 10px; }
-.air-emp-row2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
-.air-emp-field { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+.air-emp-panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; padding: 14px 16px; border: 1px solid var(--hairline); border-radius: 14px; background: #fff; box-shadow: var(--shadow-1); }
+.air-emp-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; }
+.air-emp-row2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 10px; min-width: 0; }
+.air-emp-field { display: grid; gap: 4px; font-size: 12px; color: var(--muted); min-width: 0; }
+.air-emp-form input, .air-emp-form select, .air-emp-form textarea { width: 100%; box-sizing: border-box; min-width: 0; }
 .air-emp-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 11px; border: 1px solid var(--hairline); border-radius: 10px; background: var(--panel-soft); font-size: 12.5px; }
 .air-emp-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 `;
@@ -209,11 +210,74 @@
     const fLocks = make('label', t('airEmpResourceLocks'), 'air-emp-field');
     const iLocks = make('textarea'); iLocks.rows = 2; iLocks.value = formatLocks(cur.resourceLocks); fLocks.append(iLocks);
 
+    // 默认运行配置：一份「原子偏好」——以 CLI 为键，model/effort/provider 都是它的
+    // 从属字段，只在同属一个 CLI 时才有意义。派活时在 composer 里改选 CLI，本次以
+    // composer 为准（后端 task_defaults 跨 CLI 时整组丢弃从属默认，不会拼错配）。
+    const storedRuntime = (cur.runtime && typeof cur.runtime === 'object' && !Array.isArray(cur.runtime)) ? cur.runtime : {};
+    const storedCli = typeof storedRuntime.cli === 'string' ? storedRuntime.cli : '';
+    const runtimeCliOptions = [...new Set([
+      ...(Array.isArray(contextRef?.data?.clis) ? contextRef.data.clis : []),
+      ...(storedCli ? [storedCli] : []),
+    ])];
+    const runtimeRow1 = make('div', null, 'air-emp-row2');
+    const fRCli = make('label', t('airEmpRuntimeCli'), 'air-emp-field');
+    const sRCli = make('select');
+    sRCli.append(new Option(t('airEmpRuntimeNone'), ''));
+    for (const cli of runtimeCliOptions) sRCli.append(new Option(cli, cli));
+    sRCli.value = storedCli;
+    fRCli.append(sRCli);
+    const fRModel = make('label', t('airEmpRuntimeModel'), 'air-emp-field');
+    const iRModel = make('input'); iRModel.value = typeof storedRuntime.model === 'string' ? storedRuntime.model : ''; iRModel.placeholder = t('airEmpRuntimeModelPlaceholder'); fRModel.append(iRModel);
+    runtimeRow1.append(fRCli, fRModel);
+
+    const runtimeRow2 = make('div', null, 'air-emp-row2');
+    const fREffort = make('label', t('airEmpRuntimeEffort'), 'air-emp-field');
+    const sREffort = make('select');
+    sREffort.append(new Option(t('airEmpRuntimeEffortDefault'), ''));
+    for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) sREffort.append(new Option(effort, effort));
+    sREffort.value = ['low', 'medium', 'high', 'xhigh', 'max'].includes(storedRuntime.effort) ? storedRuntime.effort : '';
+    fREffort.append(sREffort);
+    const fRProvider = make('label', t('airEmpRuntimeProvider'), 'air-emp-field');
+    const iRProvider = make('input'); iRProvider.value = typeof storedRuntime.provider === 'string' ? storedRuntime.provider : ''; iRProvider.placeholder = t('airEmpRuntimeProviderPlaceholder'); fRProvider.append(iRProvider);
+    runtimeRow2.append(fREffort, fRProvider);
+
+    // 切换到与存档不同的 CLI 时清空从属字段（原子性：不把旧 CLI 的模型/强度带进新 CLI）。
+    sRCli.onchange = () => {
+      if (sRCli.value !== storedCli) {
+        iRModel.value = '';
+        sREffort.value = '';
+        iRProvider.value = '';
+      }
+    };
+
+    function buildRuntime() {
+      const cli = sRCli.value;
+      if (!cli) return {};
+      const runtime = { cli };
+      if (cli === storedCli) {
+        // 同 CLI：保留表单里没有的存档键（providerSelection/subagent 等），不静默丢失。
+        for (const [key, value] of Object.entries(storedRuntime)) {
+          if (!(key in runtime)) runtime[key] = value;
+        }
+      } else {
+        // 跨 CLI 只保留与具体 CLI 无关的偏好（子任务与无人值守默认不随 CLI 变化）。
+        for (const key of ['preferSubtasks', 'unattendedDefault', 'unattendedMaxMinutes']) {
+          if (storedRuntime[key] !== undefined) runtime[key] = storedRuntime[key];
+        }
+      }
+      const model = iRModel.value.trim();
+      if (model) runtime.model = model; else delete runtime.model;
+      if (sREffort.value) runtime.effort = sREffort.value; else delete runtime.effort;
+      const provider = iRProvider.value.trim();
+      if (provider) runtime.provider = provider; else delete runtime.provider;
+      return runtime;
+    }
+
     const actions = make('div', null, 'air-emp-actions');
     const submit = make('button', t('airEmpSave'), 'primary'); submit.type = 'submit';
     actions.append(submit, btn(t('airEmpCancel'), () => { editing = null; paint(host); }));
 
-    form.append(row1, fPrompt, row2, make('small', t('airEmpSkillsPolicyHint')), make('small', t('airEmpSecretsUnavailable')), fLocks, actions);
+    form.append(row1, fPrompt, row2, make('small', t('airEmpSkillsPolicyHint')), make('small', t('airEmpSecretsUnavailable')), runtimeRow1, runtimeRow2, make('small', t('airEmpRuntimeHint')), fLocks, actions);
     form.onsubmit = async ev => {
       ev.preventDefault();
       const payload = {
@@ -225,6 +289,7 @@
         skillsPolicy: sSp.value,
         allowedSkills: parseCsv(iSkills.value),
         resourceLocks: parseLocks(iLocks.value, cur.resourceLocks),
+        runtime: buildRuntime(),
       };
       try {
         if (isNew) {
@@ -273,6 +338,10 @@
     profile.append(head);
     const chips = make('div', null, 'air-emp-chips');
     chips.append(make('span', emp.skillsPolicy === 'allowlist' ? `Skills: ${(emp.allowedSkills || []).join(', ') || '-'}` : t('airEmpSkillsAll'), 'air-emp-chip'));
+    const empRuntime = emp.runtime || {};
+    if (empRuntime.cli) {
+      chips.append(make('span', `⚙ ${t('airEmpRuntimeDefault')}: ${empRuntime.cli}${empRuntime.model ? ` · ${empRuntime.model}` : ''}${empRuntime.effort ? ` · ${empRuntime.effort}` : ''}`, 'air-emp-chip'));
+    }
     for (const l of (emp.resourceLocks || [])) {
       chips.append(make('span', `🔒 ${l.key}${l.holdOnWaiting ? ' (waiting保锁)' : ''}`, 'air-emp-chip is-lock'));
     }

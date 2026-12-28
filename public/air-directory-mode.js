@@ -346,8 +346,16 @@
         purpose: 'terminal',
         task: { title: translate('airNewTerminal') },
         // 打开时的默认值 = 这个目录最近用过的那套（和 chat 那颗胶囊同一个口径），
-        // 但对话框里每一项都能改。
-        configuration: { ...(ctx.data?.lastRuntime || {}), cli: defaultTerminalCli() },
+        // 但对话框里每一项都能改。CLI 被默认终端 CLI 覆盖时，旧 CLI 的从属
+        // 字段（provider/model/effort…）一并丢弃，不能带进新 CLI 的命名空间。
+        configuration: (() => {
+          const last = { ...(ctx.data?.lastRuntime || {}) };
+          const cli = defaultTerminalCli();
+          if (last.cli && last.cli !== cli) {
+            for (const k of ['provider', 'providerSelection', 'model', 'effort', 'subagent', 'cliAccounts', 'claudeWorkflow']) delete last[k];
+          }
+          return { ...last, cli };
+        })(),
       },
       clis,
       runtime => void create(runtime),

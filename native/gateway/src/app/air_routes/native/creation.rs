@@ -175,7 +175,11 @@ fn planned_record(app: &App, task: &Value, dir: &Value) -> Result<Value> {
         }
     }
     if cli_capability::is_providerless(&effective_cli) {
+        // Providerless lanes never enter provider selection, so a selection
+        // (e.g. inherited from another CLI's defaults) is meaningless here.
+        // model/effort stay: lanes like agy take their own explicit model.
         row.insert("provider".into(), Value::Null);
+        row.insert("providerSelection".into(), Value::Null);
     }
     let defaults = json!({
         "id":id,"dirId":dir["id"],"kind":"chat","cliSessionId":null,"label":task["title"],
