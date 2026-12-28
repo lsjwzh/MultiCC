@@ -43,7 +43,7 @@
 //
 // No corpus case is expected to differ. The host port being down (503
 // rust_backend_unavailable) has no Node-side twin; it is covered by
-// native/gateway/tests/event_routes.rs and docs/gateway.md §9.
+// native/gateway/tests/integration/event_routes.rs and docs/gateway.md §9.
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
@@ -737,10 +737,10 @@ main({
     }
     // The unreachable-host 503 has no Node-side twin (the retired handler had
     // no transport of its own); it must be pinned by the gateway's own suite.
-    const rustTests = path.join(repoRoot, 'native/gateway/tests/event_routes.rs');
+    const rustTests = path.join(repoRoot, 'native/gateway/tests/integration/event_routes.rs');
     if (!fs.existsSync(rustTests)
         || !fs.readFileSync(rustTests, 'utf8').includes('an_unreachable_host_is_the_documented_503')) {
-      problems.push('503 rust_backend_unavailable is not covered by native/gateway/tests/event_routes.rs');
+      problems.push('503 rust_backend_unavailable is not covered by native/gateway/tests/integration/event_routes.rs');
     }
     const mismatches = [];
     for (const [tag, calls] of nodeEffects) {

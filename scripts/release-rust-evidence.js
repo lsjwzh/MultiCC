@@ -3,7 +3,16 @@
 const { execFileSync } = require('node:child_process');
 
 const workflow = 'rust-kernels.yml';
-const parityJobs = ['parity (macos-latest)', 'parity (ubuntu-24.04)', 'parity (windows-latest)'];
+const requiredJobs = [
+  'parity (macos-15)',
+  'parity (ubuntu-24.04)',
+  'parity (windows-latest)',
+  'gateway-tests (macos-15, 1/1)',
+  'gateway-tests (ubuntu-24.04, 1/2)',
+  'gateway-tests (ubuntu-24.04, 2/2)',
+  'gateway-tests (windows-latest, 1/2)',
+  'gateway-tests (windows-latest, 2/2)',
+];
 
 function verifiedAttemptPath(run, { repository, branch, commit }) {
   if (!/^[a-f0-9]{40}$/.test(commit) || !repository || !branch) return '';
@@ -25,7 +34,7 @@ function preflightJobsPassed(jobs, attempt) {
   const passed = jobs.filter(job => job.run_attempt === attempt &&
     job.status === 'completed' && job.conclusion === 'success');
   const runtime = passed.find(job => job.name === 'node-free-runtime');
-  return parityJobs.every(name => passed.some(job => job.name === name)) &&
+  return requiredJobs.every(name => passed.some(job => job.name === name)) &&
     Boolean(runtime?.steps?.some(step => step.name === 'Record default branch dispatch' &&
       step.status === 'completed' && step.conclusion === 'success'));
 }

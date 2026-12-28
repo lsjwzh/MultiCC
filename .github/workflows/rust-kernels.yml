@@ -67,7 +67,7 @@ jobs:
         # Keep the host loader/libc below the amd64v3 baseline used by Ubuntu
         # 26.04; QEMU also executes those libraries under the selected old CPU.
         # Ubuntu 24.04 also supplies GLIBC_2.39 required by the legacy addon.
-        os: [macos-latest, ubuntu-24.04, windows-latest]
+        os: [macos-15, ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -190,16 +190,6 @@ jobs:
           platform_arch="$(node -p 'process.platform+"-"+process.arch')"
           sh scripts/smoke-no-node-gateway.sh "$MULTICC_RUST_PREBUILT_DIR/$platform_arch/multicc-gateway"
 
-      # 70 integration suites spawn real gateway processes; cargo-nextest runs
-      # test binaries concurrently across CPU cores instead of serially.
-      - name: 测试 Rust 前门
-        timeout-minutes: 45
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo nextest run --locked --manifest-path native/Cargo.toml -p multicc-gateway --no-fail-fast
-          cargo test --locked --manifest-path native/Cargo.toml -p multicc-gateway --doc
-
       - name: 验证无 AVX 和无 AVX2 的 Linux CPU
         if: runner.os == 'Linux'
         timeout-minutes: 20
@@ -246,6 +236,56 @@ jobs:
           path: ${{ runner.temp }}/cpu-compat-*.json
           if-no-files-found: warn
           retention-days: 14
+
+  # 将 800+ 个 Rust 前门集成测试从 parity 拆出并行执行：
+  # Linux 与 Windows 拆成 2 个 nextest 分片并发跑，macOS 使用 macos-15 单分片并行。
+  gateway-tests:
+    name: gateway-tests (${{ matrix.os }}, ${{ matrix.partition }})
+    timeout-minutes: 60
+    needs: release-preflight
+    if: ${{ !cancelled() && (needs.release-preflight.result != 'success' || needs.release-preflight.outputs.evidence_path == '') }}
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/native/target
+      CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/native/target
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            partition: '1/1'
+          - os: ubuntu-24.04
+            partition: '1/2'
+          - os: ubuntu-24.04
+            partition: '2/2'
+          - os: windows-latest
+            partition: '1/2'
+          - os: windows-latest
+            partition: '2/2'
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+          shared-key: rust-kernels-gateway-${{ runner.os }}
+          cache-workspace-crates: true
+      - name: 配置并发构建线程
+        shell: bash
+        run: |
+          cpus="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo "${NUMBER_OF_PROCESSORS:-4}")"
+          echo "CARGO_BUILD_JOBS=$cpus" >> "$GITHUB_ENV"
+      - name: 测试 Rust 前门
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.partition }}" = "1/1" ]; then
+            cargo nextest run --locked --manifest-path native/Cargo.toml -p multicc-gateway --no-fail-fast
+          else
+            cargo nextest run --locked --manifest-path native/Cargo.toml -p multicc-gateway --no-fail-fast --partition "count:${{ matrix.partition }}"
+          fi
 
   # Node-free runtime image: build the pure-Rust stage and prove it runs
   # without any Node runtime (server.js has been retired).

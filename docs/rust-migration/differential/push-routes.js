@@ -678,11 +678,11 @@ main({
     }
 
     // The 503 surface has no Node twin and is covered by the live suite only.
-    const suitePath = path.join(__dirname, '../../../native/gateway/tests/push_routes.rs');
+    const suitePath = path.join(__dirname, '../../../native/gateway/tests/integration/push_routes.rs');
     let suiteText = '';
     try { suiteText = fs.readFileSync(suitePath, 'utf8'); } catch (_) {}
     if (!suiteText.includes('host_unreachable_is_the_documented_503')) {
-      problems.push('native/gateway/tests/push_routes.rs lost the 503 coverage test');
+      problems.push('native/gateway/tests/integration/push_routes.rs lost the 503 coverage test');
     }
 
     const rustEffects = new Map();

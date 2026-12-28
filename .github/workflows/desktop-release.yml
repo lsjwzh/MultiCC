@@ -68,8 +68,8 @@ jobs:
           node <<'NODE'
           const fs = require('node:fs');
           const all = [
-            { os: 'macos-latest', platform: 'macos', native_platform: 'darwin', arch: 'arm64', target: 'aarch64-apple-darwin', artifact_id: 'macos-arm64', desktop: true },
-            { os: 'macos-latest', platform: 'macos', native_platform: 'darwin', arch: 'x64', target: 'x86_64-apple-darwin', artifact_id: 'macos-x64', desktop: true },
+            { os: 'macos-15', platform: 'macos', native_platform: 'darwin', arch: 'arm64', target: 'aarch64-apple-darwin', artifact_id: 'macos-arm64', desktop: true },
+            { os: 'macos-15', platform: 'macos', native_platform: 'darwin', arch: 'x64', target: 'x86_64-apple-darwin', artifact_id: 'macos-x64', desktop: true },
             { os: 'windows-latest', platform: 'windows', native_platform: 'win32', arch: 'x64', target: 'x86_64-pc-windows-msvc', artifact_id: 'windows', desktop: true },
             { os: 'ubuntu-24.04', platform: 'linux', native_platform: 'linux', arch: 'x64', target: 'x86_64-unknown-linux-gnu', artifact_id: 'linux', desktop: true },
             { os: 'ubuntu-24.04-arm', platform: 'linux', native_platform: 'linux', arch: 'arm64', target: 'aarch64-unknown-linux-gnu', artifact_id: 'linux-arm64', desktop: false },
@@ -818,12 +818,25 @@ jobs:
             fi
             if [ "$draft" = true ]; then release_args+=(--draft); fi
             gh release edit "$TAG" --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md" "${release_args[@]}"
-            gh release upload "$TAG" desktop-out/* --clobber
           else
             if [ "$PREPARE_RELEASE_TAG" = "$TAG" ]; then release_args+=(--draft); fi
-            gh release create "$TAG" desktop-out/* --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md" "${release_args[@]}"
+            gh release create "$TAG" --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md" "${release_args[@]}"
             draft="$(gh release view "$TAG" --json isDraft --jq .isDraft)"
           fi
+          # 并发上传 35 个桌面 / standalone / service 产物（gh release create 默认逐文件串行上传），
+          # 单文件失败自动重试，随后由下一步全量核验资产齐备。
+          upload_one() {
+            local file="$1"
+            for attempt in 1 2 3; do
+              if gh release upload "$TAG" "$file" --clobber; then return 0; fi
+              echo "::warning::retrying upload ($attempt/3) for $file" >&2
+              sleep $((attempt * 2))
+            done
+            return 1
+          }
+          export -f upload_one
+          export TAG
+          printf '%s\0' desktop-out/* | xargs -0 -n 1 -P 6 bash -c 'upload_one "$1"' _
           printf 'draft=%s\n' "$draft" >> "$GITHUB_OUTPUT"
           echo "uploaded assets:"
           gh release view "$TAG" --json assets -q '.assets[].name'

@@ -59,7 +59,7 @@
 // pasted callback → complete), the write side effects (credential/provider/
 // session journal), both forwarded login routes and the OPTIONS unions. The
 // front-door 503 (host unreachable) cannot be produced with a live stub; it is
-// pinned by native/gateway/tests/account_routes.rs and the guard reads that
+// pinned by native/gateway/tests/integration/account_routes.rs and the guard reads that
 // file to confirm the assertion is still there.
 //
 // The scripted world needs the Rust addon (the frozen modules load the core at
@@ -1020,7 +1020,7 @@ main({
     // The 503 (host unreachable) cannot be produced with a live stub; it is
     // pinned by the gateway integration test. Fail if that pin disappeared.
     try {
-      const suite = fs.readFileSync(path.join(repoPath, 'native/gateway/tests/account_routes.rs'), 'utf8');
+      const suite = fs.readFileSync(path.join(repoPath, 'native/gateway/tests/integration/account_routes.rs'), 'utf8');
       if (!suite.includes('fn host_unreachable_is_a_503')) {
         problems.push('503 pin missing: host_unreachable_is_a_503');
       }
@@ -1028,7 +1028,7 @@ main({
         problems.push('503 pin missing: rust_backend_unavailable');
       }
     } catch (error) {
-      problems.push(`cannot read native/gateway/tests/account_routes.rs: ${error.message}`);
+      problems.push(`cannot read native/gateway/tests/integration/account_routes.rs: ${error.message}`);
     }
 
     const details = path.join(work, 'account-details.json');

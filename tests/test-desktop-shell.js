@@ -1268,7 +1268,7 @@ test('macOS Agent staging reuses cached prebuilt binary only when source hash ma
 
 test('desktop-release workflow: three native runners, publishes before Android, secrets only as env', () => {
   const wf = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'desktop-release.yml'), 'utf8');
-  for (const os of ['macos-latest', 'windows-latest', 'ubuntu-24.04', 'ubuntu-24.04-arm']) {
+  for (const os of ['macos-15', 'windows-latest', 'ubuntu-24.04', 'ubuntu-24.04-arm']) {
     assert.ok(wf.includes(os), `matrix must include ${os}`);
   }
   assert.match(wf, /tags:\s*\['v\*\.\*\.\*'\]/);
@@ -1286,7 +1286,8 @@ test('desktop-release workflow: three native runners, publishes before Android, 
   assert.match(wf, /gh release upload/);
   // Comments explain the rule; the steps themselves must follow it.
   const wfCode = wf.replace(/^\s*#.*$/gm, '');
-  assert.match(wfCode, /gh release create.*desktop-out\/\*/, '桌面与 standalone 一起创建 Release');
+  assert.match(wfCode, /gh release create[^\n]+--notes-file/, '桌面与 standalone 创建 Release');
+  assert.match(wfCode, /desktop-out\/\*[\s\S]*?gh release upload|gh release upload[\s\S]*?desktop-out\/\*/, '并发上传全部 desktop-out 资产');
   assert.doesNotMatch(wfCode, /Wait for the APK/, '桌面发布不等待移动端');
   // Secrets may only appear in env: mappings — never inside run: scripts, where
   // an echo would leak them into logs.
