@@ -283,6 +283,16 @@ fn resolve_codex_session_model(
 }
 
 fn apply_profile(root: &Path, home: &Path, record: &mut Value, body: &Value) -> Result<(), String> {
+    apply_profile_with_smart_backfill(root, home, record, body, true)
+}
+
+fn apply_profile_with_smart_backfill(
+    root: &Path,
+    home: &Path,
+    record: &mut Value,
+    body: &Value,
+    backfill_smart: bool,
+) -> Result<(), String> {
     let cli = record["cli"].as_str().unwrap_or("claude").to_owned();
     let previous_provider = record["provider"].clone();
     for key in ["claudeWorkflow", "preferSubtasks"] {
@@ -386,12 +396,16 @@ fn apply_profile(root: &Path, home: &Path, record: &mut Value, body: &Value) -> 
             .unwrap_or(Value::Null);
     }
     if let Some(value) = body.get("providerSelection") {
-        let enriched = crate::app::run_config_presets::enrich_official_global_smart_selection(
-            root, home, value,
-        );
+        let selection = if backfill_smart {
+            crate::app::run_config_presets::enrich_official_global_smart_selection(
+                root, home, value,
+            )
+        } else {
+            value.clone()
+        };
         let detail =
             multicc_core::auto_provider_config::normalize_stored_provider_selection_detail(
-                &json!({"input":enriched,"facts":multicc_core::provider_misc::routing_facts()})
+                &json!({"input":selection,"facts":multicc_core::provider_misc::routing_facts()})
                     .to_string(),
             )
             .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string()))?;
@@ -653,7 +667,8 @@ fn detach_view(
         return Ok(false);
     }
     let mut candidate = draft.clone();
-    let result = apply_profile(root, home, &mut candidate, &patch);
+    // The route stays in the catalog until all references are detached.
+    let result = apply_profile_with_smart_backfill(root, home, &mut candidate, &patch, false);
     let result = match (result, fallback) {
         (Err(error), Some(manual)) if error.starts_with("HTTP:400:") => {
             candidate = draft.clone();
