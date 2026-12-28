@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -452,9 +452,9 @@ done
     });
 
     // Wait for resident plugin to become ready via GET /api/channels.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let mut ready = false;
-    while Instant::now() < deadline {
+    while std::time::Instant::now() < deadline {
         let ch = gateway.get("/api/channels");
         if ch.status == 200
             && ch
