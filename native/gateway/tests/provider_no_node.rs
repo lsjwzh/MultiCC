@@ -423,6 +423,73 @@ async fn no_node_force_delete_clears_task_slot_saved_and_active_lanes() {
 }
 
 #[tokio::test]
+async fn no_node_force_delete_does_not_backfill_removed_global_smart_candidate() {
+    let gateway = Gateway::start(|root| {
+        fs::write(
+            root.join("data/providers.json"),
+            json!([{"appType":"claude","id":"smart-route","name":"Smart route"}]).to_string(),
+        )
+        .unwrap();
+        let selection = json!({
+            "mode":"auto","presetId":"official:global-smart","routing":{"provider":"smart"},
+            "candidates":[
+                {"providerId":"claude-official","cli":"claude","autoModel":true},
+                {"providerId":"codex-official","cli":"codex","autoModel":true},
+                {"providerId":"smart-route","cli":"claude","autoModel":true}
+            ]
+        });
+        fs::write(
+            root.join("data/sessions.json"),
+            json!([
+                {"id":"smart-task","kind":"chat","cli":"claude","taskExecutionSlot":true,
+                 "providerSelection":selection},
+                {"id":"smart-pending","kind":"chat","cli":"claude",
+                 "pendingConfiguration":{"cli":"claude","fresh":true,
+                                         "profile":{"providerSelection":selection}}}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+    })
+    .await;
+
+    let path = "/api/providers/claude/smart-route";
+    let conflict = gateway.admin_json(Method::DELETE, path, 409).await;
+    let refs = conflict["references"].as_array().unwrap();
+    assert_eq!(conflict["forceable"], true);
+    assert_eq!(refs.len(), 2);
+    assert!(refs.iter().all(|r| r["kind"] == "auto_candidate"));
+
+    let deleted = gateway
+        .admin_json(Method::DELETE, &format!("{path}?force=1"), 200)
+        .await;
+    assert_eq!(deleted["detached"].as_array().unwrap().len(), 2);
+
+    let stored: Value =
+        serde_json::from_slice(&fs::read(gateway.root.join("data/sessions.json")).unwrap())
+            .unwrap();
+    let rows = stored.get("data").unwrap_or(&stored).as_array().unwrap();
+    let slot = rows.iter().find(|r| r["id"] == "smart-task").unwrap();
+    let pending = rows.iter().find(|r| r["id"] == "smart-pending").unwrap();
+    assert_eq!(pending["pendingConfiguration"]["fresh"], true);
+    for selection in [
+        &slot["providerSelection"],
+        &pending["pendingConfiguration"]["profile"]["providerSelection"],
+    ] {
+        assert_eq!(selection["mode"], "auto");
+        assert_eq!(selection["presetId"], "official:global-smart");
+        assert_eq!(selection["routing"]["provider"], "smart");
+        let ids: Vec<_> = selection["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["providerId"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["claude-official", "codex-official"]);
+    }
+}
+
+#[tokio::test]
 async fn no_node_force_delete_blocks_virtual_and_detaches_idle_pending_references() {
     let gateway = Gateway::start(|root| {
         let routes = json!([
