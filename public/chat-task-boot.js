@@ -134,6 +134,8 @@ async function bootChatEntry() {
       const snapshot = await response.json().catch(() => ({}));
       if (!response.ok || snapshot.ok === false) throw new Error(snapshot.message || snapshot.error || snapshot.code || `HTTP ${response.status}`);
       updateTabIdentity(snapshot.task?.title || _taskId, _taskId);
+      // Read-only tasks have no socket to deliver system/init and its cwd.
+      if (snapshot.execution?.cwd) updateCwdDisplay(snapshot.execution.cwd);
       resetHistoryPagination(); chatHistoryView.clearMessages();
       applyHistoryPlan(chatHistoryStore.acceptHistory(snapshot, []));
       const queue = snapshot.execution?.queue || {};

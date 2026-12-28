@@ -4,6 +4,7 @@ All notable changes to MultiCC are documented in this file.
 
 ## Unreleased
 
+- **Open project files from chat on Web and Flutter**. Relative Markdown links and images now use the session’s working directory, including for history with an available worktree. Web opens supported files in the attachment preview. External URLs and MultiCC routes keep their usual behavior.
 - **Preset the employee default route with smart routing first**: the virtual employee editor's default route is now a dropdown with an explicit "smart routing" option plus provider routes from `/api/providers` filtered by the chosen CLI family (Web falls back to free text when the catalog is unavailable; Flutter mirrors the same dropdown), so users pick presets instead of typing route IDs.
 - **Surface the default route (Provider) in the default-visible virtual employee form**: the employee editor now shows the default CLI and default route ID alongside name and work instructions on both Web and Flutter, since MultiCC routes providers natively (unlike CLI-owned model settings); model/effort stay under "More settings", and saving with no default CLI still omits `runtime` so stored values are preserved.
 

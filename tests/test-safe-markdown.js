@@ -53,6 +53,18 @@ test('sanitizer receives strict HTML-only policy before any result reaches the h
   assert.equal(receivedConfig.ALLOWED_URI_REGEXP.test('/api/files?path=safe.png'), true);
 });
 
+test('chat keeps project-relative hrefs and image sources without allowing extra URI schemes', () => {
+  const allowed = safeMarkdown.SANITIZE_CONFIG.ALLOWED_URI_REGEXP;
+  for (const target of [
+    'scripts/十条新版剧本及分镜.md', 'scripts/%E5%89%A7%E6%9C%AC%20v2.md#L12',
+    'output-v2/images/01.png', 'dir1/src/main.rs:10:4', './README.md', '#rs=control',
+  ]) assert.ok(allowed.test(target), target);
+  for (const target of [
+    'JaVaScRiPt:alert(1)', 'data:text/html,hello', 'file:///tmp/doc.md',
+    'foo-bar:docs/report.md', 'x2+test.1:docs/report.md', 'vbscript:msgbox(1)',
+  ]) assert.ok(!allowed.test(target), target);
+});
+
 test('parser or sanitizer exceptions also degrade to escaped source', () => {
   const rendered = safeMarkdown.render(ATTACK, {
     marked: { parse: () => ATTACK },

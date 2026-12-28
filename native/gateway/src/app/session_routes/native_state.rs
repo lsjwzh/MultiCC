@@ -1403,6 +1403,7 @@ pub(crate) async fn runtime_facts(app: &App, record: &Value) -> Result<Value, St
 pub(crate) async fn shell_read(app: &App, request: Value) -> Result<Value, String> {
     let root = app.data_root.clone();
     let home = app.home_dir.clone();
+    let package = app.package_root.clone();
     let owner = app.session_records()?;
     shell::blocking(move || {
         let operation = request["op"].as_str().unwrap_or_default();
@@ -1433,7 +1434,7 @@ pub(crate) async fn shell_read(app: &App, request: Value) -> Result<Value, Strin
         if operation == "task-entry" {
             let db_file = root.join("task-shells.sqlite");
             return multicc_core::task_store::TaskStore::with_pooled_reader(&db_file, |tasks| {
-                task_entry(&root, &owner, tasks, &request)
+                task_entry(&root, &home, &package, &owner, tasks, &request)
             })?
             .ok_or_else(|| "task_not_found".to_owned());
         }
@@ -1784,6 +1785,8 @@ fn task_detail(
 
 fn task_entry(
     root: &Path,
+    home: &Path,
+    package: &Path,
     owner: &SessionRecords,
     tasks: &multicc_core::task_store::TaskStore,
     request: &Value,
@@ -1851,11 +1854,17 @@ fn task_entry(
         }
     }
     let latest_ts = task_state_reconcile::latest_success_assistant_ts_from_values(&rows);
+    let mut cwd = None;
     let classify = match session_id {
         Some(sid) => {
-            let persisted = owner
-                .session(&JsString::from(sid))?
-                .and_then(|record| record.get("taskState").map(js::to_serde));
+            let record = owner.session(&JsString::from(sid))?;
+            // A read-only history has no system/init frame. Use the same session
+            // directory, without redirecting missing worktrees to the main checkout.
+            cwd = record
+                .as_ref()
+                .and_then(|r| store::resolve_cwd(r, root, home, package, sid).ok())
+                .filter(|path| path.is_dir());
+            let persisted = record.and_then(|record| record.get("taskState").map(js::to_serde));
             let schedule = orchestration_store::session_schedule_truth(
                 &root.join("orchestration.sqlite"),
                 sid,
@@ -1886,6 +1895,7 @@ fn task_entry(
         "readOnly": read_only,
         "execution": {
             "sessionId": session_id,
+            "cwd": cwd,
             "ready": task["ready"] == true,
             "classify": classify,
         },

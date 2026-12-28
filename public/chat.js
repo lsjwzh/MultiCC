@@ -189,6 +189,10 @@ if (typeof marked !== 'undefined' && marked.setOptions) {
   });
 }
 
+// Only authenticated chat has access to the execution's working directory.
+// Read it on each render: system/init can switch to a task worktree.
+function chatFileCwd() { return SHARE_MODE ? '' : _cwd; }
+
 // Assistant markdown may reference local-filesystem images, e.g. ![](/tmp/x.png).
 // The browser can't load those directly, so rewrite such <img> to stream through
 // the existing /api/download?inline=1 route — this is how the agent shows images
@@ -201,8 +205,9 @@ function fixupLocalImages(root) {
     img.dataset.imgFixed = '1';
     const raw = img.getAttribute('src') || '';
     img.addEventListener('load', () => chatScrollController?.handleLayoutChange(), { once: true });
-    if (!_LOCAL_IMG_RE.test(raw)) return;
-    const p = raw.replace(/^file:\/\//, '');
+    const relative = window.MultiCCChatLocalLinks?.resolveRelativeFilePath(chatFileCwd(), raw);
+    if (relative ? window.MultiCCChatLocalLinks.relativeFileKind(relative) !== 'image' : !_LOCAL_IMG_RE.test(raw)) return;
+    const p = relative || raw.replace(/^file:\/\//, '');
     const download = withToken('/api/download?path=' + encodeURIComponent(p) + '&inline=1');
     const url = window.MultiCCMachineScope ? window.MultiCCMachineScope.http(download) : download;
     const name = p.split(/[\\/]/).pop();
@@ -553,7 +558,7 @@ const chatHistoryView = window.MultiCCChatHistoryView.createHistoryView({
   messagesEl,
   safeMarkdown: window.MultiCCSafeMarkdown,
   fixupLocalImages,
-  fixupLocalFileLinks: (window.MultiCCChatLocalLinks && window.MultiCCChatLocalLinks.fixupLocalFileLinks) || (() => {}),
+  fixupLocalFileLinks: root => window.MultiCCChatLocalLinks?.fixupLocalFileLinks(root, chatFileCwd()),
   fixupRemoteScreenLinks: (window.MultiCCChatRemoteLinks && window.MultiCCChatRemoteLinks.fixupRemoteScreenLinks) || (() => {}),
   highlightCodeBlocks,
   buildUsageLine,
