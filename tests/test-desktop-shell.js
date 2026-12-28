@@ -1301,6 +1301,8 @@ test('desktop-release workflow: three native runners, publishes before Android, 
   const packageJob = wf.match(/^  build:\n[\s\S]+?(?=^  release:)/m)?.[0];
   assert.ok(packageJob);
   assert.match(packageJob, /MULTICC_AGENT_SIGNING_REQUIRED: \$\{\{ github\.event_name == 'push' && '1' \|\| '0' \}\}/);
+  assert.match(packageJob, /MACOSX_DEPLOYMENT_TARGET=11\.0/);
+  assert.match(packageJob, /scripts\/check-macos-minos\.js --max 11\.0/);
   assert.match(packageJob, /setup-release-signing\.sh/);
   assert.match(packageJob, /Remove macOS Agent signing keychain\s+if: always\(\).*matrix\.platform/);
   assert.match(packageJob, /hdiutil attach[\s\S]*?verify-release-agent\.sh "\$dmg_agent"/);
@@ -1369,4 +1371,55 @@ test('desktop icon is a square PNG of at least 512px', () => {
   const height = icon.readUInt32BE(20);
   assert.ok(width >= 512 && height >= 512, `icon too small: ${width}x${height}`);
   assert.equal(width, height, 'electron-builder wants a square source icon');
+});
+
+test('check-macos-minos parses thin/universal vtool output and enforces the macOS floor', () => {
+  const minos = require(path.join(ROOT, 'scripts', 'check-macos-minos.js'));
+  assert.equal(minos.compareVersions('10.14', '11.0') < 0, true);
+  assert.equal(minos.compareVersions('11.0', '11.0'), 0);
+  assert.equal(minos.compareVersions('26.0', '11.0') > 0, true);
+
+  const universalOut = [
+    '/tmp/MultiCCAgent (architecture arm64):',
+    'Load command 10',
+    '      cmd LC_BUILD_VERSION',
+    ' platform MACOS',
+    '    minos 11.0',
+    '      sdk 26.0',
+    '     tool LD',
+    '  version 1200.0',
+    '/tmp/MultiCCAgent (architecture x86_64):',
+    'Load command 10',
+    '      cmd LC_BUILD_VERSION',
+    ' platform MACOS',
+    '    minos 11.0',
+    '      sdk 26.0',
+  ].join('\n');
+  const parsed = minos.parseVtoolOutput(universalOut);
+  assert.deepEqual(parsed, [
+    { arch: 'arm64', cmd: 'LC_BUILD_VERSION', minos: '11.0', sdk: '26.0' },
+    { arch: 'x86_64', cmd: 'LC_BUILD_VERSION', minos: '11.0', sdk: '26.0' },
+  ]);
+
+  const legacyOut = [
+    'Load command 8',
+    '      cmd LC_VERSION_MIN_MACOSX',
+    '  version 10.15',
+    '      sdk 15.0',
+  ].join('\n');
+  assert.deepEqual(minos.parseVtoolOutput(legacyOut), [
+    { arch: 'single', cmd: 'LC_VERSION_MIN_MACOSX', minos: '10.15', sdk: '15.0' },
+  ]);
+
+  const silent = { log() {}, error() {} };
+  const fakeRunOk = () => ({ status: 0, stdout: universalOut, stderr: '' });
+  const res = minos.verifyMacosMinos({ files: [__filename], maxVersion: '11.0', run: fakeRunOk, logger: silent });
+  assert.equal(res.length, 1);
+
+  const tooHighOut = universalOut.replace('minos 11.0', 'minos 26.0');
+  const fakeRunFail = () => ({ status: 0, stdout: tooHighOut, stderr: '' });
+  assert.throws(
+    () => minos.verifyMacosMinos({ files: [__filename], maxVersion: '11.0', run: fakeRunFail, logger: silent }),
+    /macOS minos exceeds 11\.0: .*\[arm64\] minos 26\.0 > max 11\.0/
+  );
 });
