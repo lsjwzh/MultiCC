@@ -87,10 +87,10 @@ test('tag releases use the manifest core tier instead of the legacy full suite',
 
   const coreWorkflow = read('.github/workflows/core-tests.yml');
   assert.match(coreWorkflow, /npm run test:release:core/);
-  for (const workflow of ['.github/workflows/release.yml', '.github/workflows/desktop-release.yml']) {
-    assert.match(read(workflow), /core-tests:\s+uses: \.\/\.github\/workflows\/core-tests\.yml/,
-      `${workflow} must call the canonical core gate`);
-  }
+  const release = read('.github/workflows/desktop-release.yml');
+  assert.match(release, /core-tests:\s+uses: \.\/\.github\/workflows\/core-tests\.yml/);
+  assert.match(release, /clean-install:\s+uses: \.\/\.github\/workflows\/clean-install\.yml/);
+  assert.match(release, /needs: \[core-tests, clean-install, rust-kernels, build\]/);
 });
 
 test('core runner covers every selected path and expands declared variants', () => {
@@ -141,28 +141,25 @@ test('core runner covers every selected path and expands declared variants', () 
 
 test('desktop Rust paths are initialized after runner allocation', () => {
   const workflow = read('.github/workflows/desktop-release.yml');
-  for (const job of ['build', 'standalone']) {
-    const start = workflow.indexOf('  ' + job + ':\n');
-    assert.ok(start >= 0);
-    const remainder = workflow.slice(start);
-    const nextJob = remainder.slice(1).search(/^  [a-zA-Z][\w-]*:\s*$/m);
-    const block = nextJob < 0 ? remainder : remainder.slice(0, nextJob + 1);
-    const steps = block.indexOf('    steps:');
-    assert.ok(steps >= 0);
-    assert.doesNotMatch(block.slice(0, steps), /\$\{\{\s*runner\./,
-      'runner context is unavailable in job-level env; GitHub rejects the whole workflow');
-    assert.match(block.slice(steps), /MULTICC_RUST_PREBUILT_DIR=\$RUNNER_TEMP\/multicc-rust-prebuilt/);
-    assert.match(block.slice(steps), /CARGO_TARGET_DIR=\$RUNNER_TEMP\/multicc-rust-target/);
-  }
+  const block = workflow.match(/^  build:\n[\s\S]+?(?=^  release:)/m)?.[0];
+  assert.ok(block);
+  const steps = block.indexOf('    steps:');
+  assert.ok(steps >= 0);
+  assert.doesNotMatch(block.slice(0, steps), /\$\{\{\s*runner\./,
+    'runner context is unavailable in job-level env; GitHub rejects the whole workflow');
+  assert.match(block.slice(steps), /MULTICC_RUST_PREBUILT_DIR=\$RUNNER_TEMP\/multicc-rust-prebuilt/);
+  assert.match(block.slice(steps), /CARGO_TARGET_DIR=\$RUNNER_TEMP\/multicc-rust-target/);
+  assert.match(block.slice(steps), /CARGO_BUILD_BUILD_DIR=\$RUNNER_TEMP\/multicc-rust-target/);
 });
 
 test('release publishing extracts notes from the tagged changelog without a language gate', () => {
   const workflow = read('.github/workflows/desktop-release.yml');
   assert.doesNotMatch(workflow, /--generate-notes/);
-  assert.match(workflow, /--bin release-notes -- "\$GITHUB_REF_NAME" CHANGELOG\.md/);
+  assert.match(workflow, /actions\/download-artifact@v4\s+with:\s+name: release-notes/);
   assert.match(workflow, /gh release create[^\n]+--notes-file "\$RUNNER_TEMP\/release-notes\.md"/);
   assert.match(workflow, /gh release edit[^\n]+--notes-file "\$RUNNER_TEMP\/release-notes\.md"/);
-  assert.match(read('.github/workflows/core-tests.yml'), /--bin release-notes --/);
+  assert.match(read('.github/workflows/core-tests.yml'), /--bin release-notes -- "\$GITHUB_REF_NAME" CHANGELOG\.md/);
+  assert.match(read('.github/workflows/core-tests.yml'), /actions\/upload-artifact@v4[\s\S]*?name: release-notes/);
   assert.doesNotMatch(read('.github/workflows/ci.yml'), /publication-policy|ci-commits/);
 });
 
@@ -192,11 +189,11 @@ test('CI and release workflows guard against runaway hangs and duplicate Cargo r
   assert.match(desktop, /artifact_id:\s+macos-x64/);
   assert.match(desktop, /Swatinem\/rust-cache@v2/);
   assert.match(desktop, /build:[\s\S]*?timeout-minutes:\s+\d+/);
-  assert.match(desktop, /service:[\s\S]*?timeout-minutes:\s+\d+/);
-  assert.match(desktop, /standalone:[\s\S]*?timeout-minutes:\s+\d+/);
+  assert.equal(desktop.match(/scripts\/build-rust-kernels\.js --distribution/g)?.length, 1);
+  assert.match(desktop, /stage-rust-runtime\.sh "dist-service\/\$name" "\$MULTICC_RUST_PREBUILT_DIR\/\$PLATFORM-\$ARCH"/);
   assert.match(desktop, /release:[\s\S]*?timeout-minutes:\s+\d+/);
 
-  const release = read('.github/workflows/release.yml');
-  assert.match(release, /publish-apk:[\s\S]*?actions:\s+read/);
-  assert.match(release, /gh run list --workflow desktop-release\.yml/);
+  assert.match(desktop, /publish-apk:[\s\S]*?needs: \[release, android-apk\]/);
+  assert.doesNotMatch(desktop, /gh run list|等待桌面与 standalone 发布完成/);
+  assert.doesNotMatch(read('.github/workflows/release.yml'), /core-tests:|clean-install:/);
 });

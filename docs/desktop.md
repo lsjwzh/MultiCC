@@ -123,7 +123,11 @@ npm run test:desktop    # 桌面壳全部单元/静态测试（node:test）
 
 ### CI 与发布
 
-推 `v*.*.*` tag 后，核心测试、全新安装测试与 macOS/Windows/Ubuntu 构建同时启动。任一测试门禁失败只阻断正式发布，并行构建继续，产物保留在 Actions 中，等待发布负责人定位原因。若只是测试代码或测试环境问题、生产构建输入不变，则保留构建；确认生产代码、依赖或打包配置需要修改后，再取消受影响的运行并重建。原因未明时不自动取消，也不放行发布。修复后仍须通过完整门禁；当前流程不自动跨提交复用旧产物。`desktop-release.yml` 的正式发布任务必须等待两项门禁、全部桌面和 standalone 构建成功，才创建或更新 GitHub Release。Android 在自己的两项门禁和签名构建成功后，向桌面已发布的同一个 Release 追加 APK。也支持 `workflow_dispatch` 手动触发做未发布验证（产物留为 workflow artifact，不上传 Release）。每个 Release 固定包含：三个平台的 5 个安装包 + 各自 `.sha256` + `SHA256SUMS.txt` + 每平台 `SIGNING-STATUS-<platform>.txt`，以及各平台两个架构的 `multicc-standalone-<版本>-<平台>-<架构>.tar.gz`（Windows 为 `.zip`）——同一套 staging 代码，一次构建两种形态。
+推 `v*.*.*` tag 后，`desktop-release.yml` 并行运行核心测试、全新安装测试、Rust kernels、五个目标平台的构建，以及 Android 签名构建。每个目标只编译一次 Rust 服务二进制，使用本次编译的文件组装 service、standalone 和适用平台的 Electron 安装包。
+
+两项测试门禁、Rust kernels 和五个平台构建全部通过后，发布任务才创建或更新 GitHub Release。发布说明由核心任务从该 tag 的 `CHANGELOG.md` 提取。APK 上传任务直接依赖桌面发布和 Android 签名构建。测试失败时，并行构建继续，制品保留在 Actions 中供诊断。生产输入更改后，须用修复后的提交构建并通过完整门禁。`workflow_dispatch` 可手动验证桌面与服务打包，产物保留在 Actions 中。
+
+Release 包含三个平台的 5 个桌面安装包、五个目标的 standalone 和 service 归档、对应的 `.sha256`、`SHA256SUMS.txt`、各平台的签名状态，以及 Android APK 和两个校验文件。standalone 和 service 归档以平台与架构区分，Windows 使用 ZIP，其余使用 tar.gz。
 
 ### 签名密钥配置
 

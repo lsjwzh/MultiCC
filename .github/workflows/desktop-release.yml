@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_BUILD_JOBS: "4"
@@ -47,11 +47,15 @@ jobs:
     permissions:
       contents: read
 
-  # 门禁失败只阻断发布，保留并行构建；定位后再决定是否取消。
+  android-apk:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/release.yml
+    secrets: inherit
+
   build:
-    name: build (${{ matrix.artifact_id }})
+    name: Package ${{ matrix.native_platform }}-${{ matrix.arch }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       MULTICC_REQUIRE_RUST_BUNDLE: '1'
     strategy:
@@ -61,35 +65,48 @@ jobs:
           - os: macos-latest
             platform: macos
             native_platform: darwin
-            # Split arm64 and x64 across parallel macOS runners so desktop
-            # packaging does not run two full Rust+Electron builds serially.
-            archs: "arm64"
+            arch: arm64
+            target: aarch64-apple-darwin
             artifact_id: macos-arm64
+            desktop: true
           - os: macos-latest
             platform: macos
             native_platform: darwin
-            archs: "x64"
+            arch: x64
+            target: x86_64-apple-darwin
             artifact_id: macos-x64
+            desktop: true
           - os: windows-latest
             platform: windows
             native_platform: win32
-            archs: "x64"
+            arch: x64
+            target: x86_64-pc-windows-msvc
             artifact_id: windows
-          # Pin the Linux x64 build/runtime baseline; ubuntu-latest can require AVX2.
+            desktop: true
           - os: ubuntu-24.04
             platform: linux
             native_platform: linux
-            archs: "x64"
+            arch: x64
+            target: x86_64-unknown-linux-gnu
             artifact_id: linux
+            desktop: true
+          - os: ubuntu-24.04-arm
+            platform: linux
+            native_platform: linux
+            arch: arm64
+            target: aarch64-unknown-linux-gnu
+            desktop: false
     steps:
       - uses: actions/checkout@v4
 
       - name: 配置 Rust 构建目录
         shell: bash
         run: |
-          echo "MULTICC_RUST_PREBUILT_DIR=$RUNNER_TEMP/multicc-rust-prebuilt" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/multicc-rust-target" >> "$GITHUB_ENV"
-          echo "CARGO_BUILD_BUILD_DIR=$RUNNER_TEMP/multicc-rust-target" >> "$GITHUB_ENV"
+          {
+            echo "MULTICC_RUST_PREBUILT_DIR=$RUNNER_TEMP/multicc-rust-prebuilt"
+            echo "CARGO_TARGET_DIR=$RUNNER_TEMP/multicc-rust-target"
+            echo "CARGO_BUILD_BUILD_DIR=$RUNNER_TEMP/multicc-rust-target"
+          } >> "$GITHUB_ENV"
 
       - uses: actions/setup-node@v4
         with:
@@ -98,323 +115,27 @@ jobs:
           node-version: 22
 
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "native -> ${{ runner.temp }}/multicc-rust-target"
-          shared-key: desktop-build-${{ matrix.artifact_id }}
-      - name: 准备 Rust 目标标准库
-        shell: bash
-        run: |
-          if [ "${{ matrix.native_platform }}" = darwin ]; then
-            rustup target add aarch64-apple-darwin x86_64-apple-darwin
-          elif [ "${{ matrix.native_platform }}" = linux ]; then
-            # 插件二进制是 musl 静态链接（见 scripts/build-plugin-binaries.js）。
-            rustup target add x86_64-unknown-linux-musl
-            python3 -m venv "$RUNNER_TEMP/zigbuild"
-            "$RUNNER_TEMP/zigbuild/bin/pip" install --quiet cargo-zigbuild ziglang
-            echo "$RUNNER_TEMP/zigbuild/bin" >> "$GITHUB_PATH"
-          fi
-
-      - name: Preflight — desktop version matches root package.json
-        shell: bash
-        run: |
-          set -euo pipefail
-          node -e '
-          const assert = require("node:assert/strict");
-          const root = require("./package.json");
-          const desktop = require("./desktop/package.json");
-          assert.equal(desktop.version, root.version,
-            `desktop/package.json version ${desktop.version} != root ${root.version} — bump both together`);
-          console.log(`versions aligned at ${root.version}`);
-          '
-
-      - name: Install desktop toolchain
-        shell: bash
-        working-directory: desktop
-        run: npm ci --no-audit --no-fund
-
-      - name: Check Windows desktop startup and updates
-        if: matrix.native_platform == 'win32'
-        shell: bash
-        run: |
-          node --test tests/test-desktop-updater.js tests/test-desktop-shell-i18n.js
-          node --test --test-name-pattern="port-chooser|health-probe|window-layout|orphan-reclaim|supervisor: (async spawn|quitting during|never-ready|stop\(\) after)" tests/test-desktop-shell.js
-
-      - name: Check extraResources copies native backend files
-        run: node --test --test-name-pattern="extraResources preserves native backend files" tests/test-desktop-shell.js
-        env:
-          MULTICC_REQUIRE_BUILDER_TEST: '1'
-
-      # Stage → gate → package, once per target arch.
-      #
-      # This has to be a loop, not three separate steps: desktop/package.json
-      # asks electron-builder for both mac arches, and a single staged tree
-      # belongs to one arch only. Staging once on the arm64 runner is exactly
-      # how the x64 dmg once ended up carrying an arm64 binary — it installs
-      # fine, and only the first require() on an Intel Mac fails.
-      - name: Import macOS Agent release signing identity
-        if: matrix.platform == 'macos'
-        shell: bash
-        env:
-          MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
-          MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
-          MULTICC_AGENT_SIGNING_REQUIRED: ${{ github.event_name == 'push' && '1' || '0' }}
-        run: bash scripts/macos-agent/setup-release-signing.sh
-
-      - name: Stage and package per arch
-        shell: bash
-        working-directory: desktop
-        env:
-          # Passed through only when configured; empty values stay unset so
-          # electron-builder builds unsigned instead of failing half-signed.
-          MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
-          MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          set -euo pipefail
-          signing_status="unsigned (code signing not configured for this platform; verify via SHA256SUMS.txt)"
-          identity_args=()
-          if [ "${{ matrix.platform }}" = "macos" ]; then
-            if [ -n "${MAC_CSC_LINK:-}" ]; then
-              export CSC_LINK="$MAC_CSC_LINK"
-              export CSC_KEY_PASSWORD="${MAC_CSC_KEY_PASSWORD:-}"
-              identity_args+=(--config.mac.identity="Developer ID Application" --config.dmg.sign=true)
-              if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
-                signing_status="signed (Developer ID) + notarized"
-              else
-                signing_status="signed (Developer ID), not notarized (APPLE_* secrets incomplete)"
-              fi
-            else
-              # No signing material: keep electron-builder honest about it.
-              identity_args+=(--config.mac.identity=null)
-              echo "::warning::Building UNSIGNED macOS dmg — configure MAC_CSC_LINK / MAC_CSC_KEY_PASSWORD (+ APPLE_* for notarization) secrets to sign."
-              signing_status="unsigned (MAC_CSC_LINK secret not configured)"
-            fi
-          fi
-          echo "DESKTOP_SIGNING_STATUS=$signing_status" >> "$GITHUB_ENV"
-          # 后续打包检查据此决定要不要 codesign --verify 新加的 multicc-remote / multicc-cdpd / multicc-gateway。
-          echo "DESKTOP_SIGNED=$([ -n "${CSC_LINK:-}" ] && echo 1 || echo 0)" >> "$GITHUB_ENV"
-
-          case "${RUNNER_ARCH}" in
-            ARM64) host_arch=arm64 ;;
-            X64) host_arch=x64 ;;
-            *) host_arch=unknown ;;
-          esac
-
-          for arch in ${{ matrix.archs }}; do
-            node ../scripts/build-rust-kernels.js --distribution --platform "${{ matrix.native_platform }}" --arch "$arch"
-            node ../scripts/build-plugin-binaries.js --platform "${{ matrix.native_platform }}" --arch "$arch"
-            # Stage the same Rust backend and assets shipped in the standalone archive.
-            # Cross-arch targets keep the file and architecture checks.
-            verify_flags=""
-            if [ "$host_arch" != "$arch" ]; then
-              verify_flags="--no-verify"
-            fi
-            echo "::group::staging standalone resources for $arch"
-            rm -rf .staging
-            node ../scripts/desktop-stage-standalone.js \
-              --out .staging/resources \
-              --arch "$arch" --platform "${{ matrix.native_platform }}" \
-              $verify_flags
-            echo "::endgroup::"
-
-            echo "::group::arch gate ($arch)"
-            # This scanner also covers other prebuilt assets. The native resource
-            # gate requires each expected Rust executable independently.
-            node ../scripts/native-arch.js \
-              --root .staging/resources/app-server \
-              --expect-arch "$arch" \
-              --expect-platform "${{ matrix.native_platform }}" \
-              --allow-none
-            echo "::endgroup::"
-
-            echo "::group::electron-builder ($arch)"
-            # `--mac --x64` is NOT enough to pin the arch: desktop/package.json
-            # declares `arch` per target, and an explicit config arch list wins
-            # over the CLI flag (verified against electron-builder 26.15.3 —
-            # `--mac --x64` still yields arm64+x64). The `target:arch` form is
-            # the documented way to build exactly one arch.
-            case "${{ matrix.platform }}" in
-              macos) target_args=(--mac "dmg:$arch") ;;
-              windows) target_args=(--win "nsis:$arch") ;;
-              linux) target_args=(--linux "AppImage:$arch" "deb:$arch") ;;
-              *) echo "::error::unknown platform ${{ matrix.platform }}"; exit 1 ;;
-            esac
-            # ${arr[@]+"${arr[@]}"} keeps an empty array from tripping `set -u`
-            # on the bash 3.2 that macOS runners may still use.
-            npx electron-builder --publish never "${target_args[@]}" ${identity_args[@]+"${identity_args[@]}"}
-            echo "::endgroup::"
-
-            if [ "${{ matrix.platform }}" = macos ] && [ -n "${CSC_LINK:-}" ]; then
-              version="$(node -p 'require("./package.json").version')"
-              dmg="dist/multicc-desktop-$version-macos-$arch.dmg"
-              codesign --verify --strict --verbose=2 "$dmg"
-              if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
-                echo "::group::notarize and staple the disk image ($arch)"
-                xcrun notarytool submit "$dmg" --wait --timeout 15m \
-                  --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID"
-                xcrun stapler staple "$dmg"
-                xcrun stapler validate "$dmg"
-                echo "::endgroup::"
-              fi
-            fi
-
-            echo "::group::packaged app carries the Rust backend ($arch)"
-            case "${{ matrix.platform }}" in
-              macos)
-                if [ "$arch" = "arm64" ]; then app_resources="dist/mac-arm64/MultiCC.app/Contents/Resources"
-                else app_resources="dist/mac/MultiCC.app/Contents/Resources"; fi ;;
-              windows) app_resources="dist/win-unpacked/resources" ;;
-              linux) app_resources="dist/linux-unpacked/resources" ;;
-            esac
-            exe_suffix=""
-            if [ "${{ matrix.platform }}" = windows ]; then exe_suffix=.exe; fi
-            companions=("multicc-remote:remote screen" "multicc-cdpd:the browser CDP gateway"
-              "multicc-gateway:the Rust front door" "restart-supervisor:the restart supervisor"
-              "multicc-writer:the task writer")
-            for companion in "${companions[@]}"; do
-              companion_rel="app-server/native/prebuilt/${{ matrix.native_platform }}-$arch/${companion%%:*}$exe_suffix"
-              if [ ! -f "$app_resources/$companion_rel" ]; then
-                echo "::error::$app_resources/$companion_rel is missing from the packaged app — ${companion#*:} would be unavailable"
-                exit 1
-              fi
-              if [ "${{ matrix.platform }}" != windows ] && [ ! -x "$app_resources/$companion_rel" ]; then
-                echo "::error::$app_resources/$companion_rel lost its executable bit during packaging"
-                exit 1
-              fi
-              # macOS: extraResources land inside the .app, so @electron/osx-sign
-              # treats extensionless helper binaries. Prove each was
-              # signed instead of assuming the walk covered it.
-              if [ "${{ matrix.platform }}" = macos ] && [ "${DESKTOP_SIGNED:-0}" = 1 ]; then
-                codesign --verify --strict --verbose=2 "$app_resources/$companion_rel"
-              fi
-            done
-            if [ "${{ matrix.platform }}" = macos ] && [ "${DESKTOP_SIGNED:-0}" = 1 ]; then
-              if [ "$arch" = "arm64" ]; then app_bundle="dist/mac-arm64/MultiCC.app"; else app_bundle="dist/mac/MultiCC.app"; fi
-              codesign --verify --strict --verbose=2 "$app_resources/multicc-standalone"
-              codesign --verify --deep --strict --verbose=2 "$app_bundle"
-            fi
-            if [ "${{ matrix.platform }}" = macos ] && [ -n "${MULTICC_AGENT_RELEASE_IDENTITY:-}" ]; then
-              rel="app-server/scripts/macos-agent/prebuilt/MultiCC Agent.app"
-              staged_agent=".staging/resources/$rel"
-              shipped_agent="$app_resources/$rel"
-              [ -f "$app_resources/app-server/scripts/macos-agent/prebuilt/release-signature-required" ]
-              bash ../scripts/macos-agent/verify-release-agent.sh "$shipped_agent"
-              # The outer signer must not change any part of the sealed Agent.
-              cmp "$staged_agent/Contents/_CodeSignature/CodeResources" "$shipped_agent/Contents/_CodeSignature/CodeResources"
-              staged_hash="$(codesign -dv --verbose=4 "$staged_agent" 2>&1 | sed -n 's/^CDHash=//p')"
-              shipped_hash="$(codesign -dv --verbose=4 "$shipped_agent" 2>&1 | sed -n 's/^CDHash=//p')"
-              [ -n "$staged_hash" ] && [ "$staged_hash" = "$shipped_hash" ]
-              mount="$RUNNER_TEMP/multicc-dmg-$arch"
-              mkdir -p "$mount"
-              hdiutil attach -readonly -nobrowse -mountpoint "$mount" "dist/multicc-desktop-$(node -p 'require("./package.json").version')-macos-$arch.dmg" >/dev/null
-              dmg_agent="$mount/MultiCC.app/Contents/Resources/$rel"
-              if ! [ -f "$mount/MultiCC.app/Contents/Resources/app-server/scripts/macos-agent/prebuilt/release-signature-required" ] || ! bash ../scripts/macos-agent/verify-release-agent.sh "$dmg_agent" || ! cmp "$staged_agent/Contents/_CodeSignature/CodeResources" "$dmg_agent/Contents/_CodeSignature/CodeResources"; then
-                hdiutil detach "$mount" >/dev/null || true
-                exit 1
-              fi
-              dmg_hash="$(codesign -dv --verbose=4 "$dmg_agent" 2>&1 | sed -n 's/^CDHash=//p')"
-              hdiutil detach "$mount" >/dev/null
-              [ -n "$dmg_hash" ] && [ "$staged_hash" = "$dmg_hash" ]
-            fi
-            echo "$app_resources carries the standalone tree"
-            dependency_verify_flags=()
-            if [ "$host_arch" != "$arch" ]; then
-              dependency_verify_flags+=(--no-execute)
-            fi
-            node ../scripts/desktop-verify-resources.js \
-              --resources "$app_resources" \
-              ${dependency_verify_flags[@]+"${dependency_verify_flags[@]}"}
-            echo "::endgroup::"
-          done
-
-      - name: Write sidecars, checksum manifest, signing status
-        shell: bash
-        working-directory: desktop
-        run: |
-          set -euo pipefail
-          node ../scripts/desktop-release-assets.js \
-            --dir dist \
-            --platform "${{ matrix.platform }}" \
-            --version "$(node -p 'require("./package.json").version')" \
-            --signing-status "$DESKTOP_SIGNING_STATUS"
-          # Per-job suffixes so parallel arch artifacts merge without clobbering.
-          mv dist/SHA256SUMS.txt "dist/SHA256SUMS-${{ matrix.artifact_id }}.txt"
-          mv dist/SIGNING-STATUS.txt "dist/SIGNING-STATUS-${{ matrix.artifact_id }}.txt"
-
-      - name: Upload per-OS artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: desktop-${{ matrix.artifact_id }}
-          path: |
-            desktop/dist/*.dmg
-            desktop/dist/*.exe
-            desktop/dist/*.AppImage
-            desktop/dist/*.deb
-            desktop/dist/*.sha256
-            desktop/dist/SHA256SUMS-*.txt
-            desktop/dist/SIGNING-STATUS-*.txt
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Remove macOS Agent signing keychain
-        if: always() && matrix.platform == 'macos'
-        shell: bash
-        run: security delete-keychain "$RUNNER_TEMP/multicc-agent-release.keychain-db" 2>/dev/null || true
-
-  service:
-    name: Rust production service (${{ matrix.platform }}-${{ matrix.arch }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            platform: darwin
-            arch: arm64
-            target: aarch64-apple-darwin
-          - os: macos-latest
-            platform: darwin
-            arch: x64
-            target: x86_64-apple-darwin
-          - os: ubuntu-24.04
-            platform: linux
-            arch: x64
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
-            platform: linux
-            arch: arm64
-            target: aarch64-unknown-linux-gnu
-          - os: windows-latest
-            platform: win32
-            arch: x64
-            target: x86_64-pc-windows-msvc
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: native
-          shared-key: service-${{ matrix.platform }}-${{ matrix.arch }}
+          workspaces: "native -> ${{ runner.temp }}/multicc-rust-target"
+          shared-key: distribution-${{ matrix.native_platform }}-${{ matrix.arch }}
+      - name: Build Rust distribution binaries
+        run: node scripts/build-rust-kernels.js --distribution --platform "${{ matrix.native_platform }}" --arch "${{ matrix.arch }}"
+
       - name: Assemble the Rust production service
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          PLATFORM: ${{ matrix.platform }}
+          PLATFORM: ${{ matrix.native_platform }}
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          cargo build --locked --release --manifest-path native/Cargo.toml --target-dir native/target --target "$TARGET" \
-            --bin multicc-gateway --bin multicc-writer --bin multicc-remote --bin multicc-cdpd --bin restart-supervisor
           version=$(sed -n 's/^  "version": "\([^"]*\)",/\1/p' package.json)
           name="multicc-service-$version-$PLATFORM-$ARCH"
           mkdir -p dist-service
-          sh scripts/stage-rust-runtime.sh "dist-service/$name" "native/target/$TARGET/release"
+          sh scripts/stage-rust-runtime.sh "dist-service/$name" "$MULTICC_RUST_PREBUILT_DIR/$PLATFORM-$ARCH"
           if [ "$PLATFORM" != win32 ] && [ "$(rustc -vV | sed -n 's/^host: //p')" = "$TARGET" ]; then
             python3 docs/rust-migration/differential/production-workers.py "dist-service/$name"
           fi
@@ -432,7 +153,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: service-${{ matrix.platform }}-${{ matrix.arch }}
+          name: service-${{ matrix.native_platform }}-${{ matrix.arch }}
           path: |
             dist-service/*.tar.gz
             dist-service/*.tar.gz.sha256
@@ -441,77 +162,11 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # Standalone packages ship the Rust launcher, server and assets. This is the desktop-compatible
-  # distribution form — install.sh downloads exactly these — and it is also what
-  # the Electron desktop app is a shell around, so a failed build here has to
-  # stop the release rather than publish a Release whose assets are incomplete.
-  standalone:
-    name: standalone package (${{ matrix.platform }}-${{ matrix.arch }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    env:
-      MULTICC_REQUIRE_RUST_BUNDLE: '1'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            platform: darwin
-            arch: arm64
-          - os: macos-latest
-            platform: darwin
-            arch: x64
-          - os: ubuntu-24.04
-            platform: linux
-            arch: x64
-          - os: ubuntu-latest
-            platform: linux
-            arch: arm64
-          - os: windows-latest
-            platform: win32
-            arch: x64
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 配置 Rust 构建目录
-        shell: bash
-        run: |
-          echo "MULTICC_RUST_PREBUILT_DIR=$RUNNER_TEMP/multicc-rust-prebuilt" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/multicc-rust-target" >> "$GITHUB_ENV"
-          echo "CARGO_BUILD_BUILD_DIR=$RUNNER_TEMP/multicc-rust-target" >> "$GITHUB_ENV"
-
-      - uses: actions/setup-node@v4
-        with:
-          # Node runs the package assembly and verification tools.
-          node-version: 22
-
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "native -> ${{ runner.temp }}/multicc-rust-target"
-          shared-key: standalone-${{ matrix.platform }}-${{ matrix.arch }}
-      - name: 构建目标平台 Rust 模块
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ "${{ matrix.platform }}" = darwin ]; then
-            rustup target add aarch64-apple-darwin x86_64-apple-darwin
-          elif [ "${{ matrix.platform }}-${{ matrix.arch }}" = linux-arm64 ]; then
-            rustup target add aarch64-unknown-linux-gnu
-            sudo apt-get update
-            sudo apt-get install -y gcc-aarch64-linux-gnu
-            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
-          fi
-          node scripts/build-rust-kernels.js --distribution --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}"
-
-      # 内置插件（chrome-proxy-launcher 等）的二进制和第三方内核按目标平台现编现下，
-      # 打包时只留这一份（scripts/stage-plugin-binaries.js）。Linux 产物是 musl 静态
-      # 链接，交叉链接靠 cargo-zigbuild，免得 runner 的新 glibc 被带到用户机器上。
       - name: 构建目标平台插件二进制
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ matrix.platform }}" = linux ]; then
+          if [ "${{ matrix.native_platform }}" = linux ]; then
             case "${{ matrix.arch }}" in
               x64) rustup target add x86_64-unknown-linux-musl ;;
               arm64) rustup target add aarch64-unknown-linux-musl ;;
@@ -522,10 +177,10 @@ jobs:
             "$RUNNER_TEMP/zigbuild/bin/pip" install --quiet cargo-zigbuild ziglang
             export PATH="$RUNNER_TEMP/zigbuild/bin:$PATH"
           fi
-          node scripts/build-plugin-binaries.js --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}"
+          node scripts/build-plugin-binaries.js --platform "${{ matrix.native_platform }}" --arch "${{ matrix.arch }}"
 
       - name: Import macOS Agent release signing identity
-        if: matrix.platform == 'darwin'
+        if: matrix.native_platform == 'darwin'
         shell: bash
         env:
           MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
@@ -555,12 +210,12 @@ jobs:
             extra_flags="--no-verify"
           fi
           node scripts/standalone-bundle.js \
-            --platform "${{ matrix.platform }}" \
+            --platform "${{ matrix.native_platform }}" \
             --arch "${{ matrix.arch }}" \
             --out dist-standalone $extra_flags
 
       - name: Verify signed Agent in standalone archive
-        if: matrix.platform == 'darwin' && env.MULTICC_AGENT_RELEASE_IDENTITY != ''
+        if: matrix.native_platform == 'darwin' && env.MULTICC_AGENT_RELEASE_IDENTITY != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -582,14 +237,14 @@ jobs:
         run: |
           set -euo pipefail
           version=$(node -p "require('./package.json').version")
-          bundle="dist-standalone/multicc-standalone-$version-${{ matrix.platform }}-${{ matrix.arch }}"
-          if [ "${{ matrix.platform }}" = darwin ]; then
+          bundle="dist-standalone/multicc-standalone-$version-${{ matrix.native_platform }}-${{ matrix.arch }}"
+          if [ "${{ matrix.native_platform }}" = darwin ]; then
             resources="$bundle/MultiCC.app/Contents/Resources"
           else
             resources="$bundle/Resources"
           fi
           exe_suffix=""
-          if [ "${{ matrix.platform }}" = win32 ]; then exe_suffix=.exe; fi
+          if [ "${{ matrix.native_platform }}" = win32 ]; then exe_suffix=.exe; fi
           case "${RUNNER_ARCH}" in
             ARM64) host_arch=arm64 ;;
             X64) host_arch=x64 ;;
@@ -602,9 +257,9 @@ jobs:
           for companion in "${companions[@]}"; do
             name="${companion%%:*}"
             prefix="${companion#*:}"
-            file="$resources/app-server/native/prebuilt/${{ matrix.platform }}-${{ matrix.arch }}/$name$exe_suffix"
+            file="$resources/app-server/native/prebuilt/${{ matrix.native_platform }}-${{ matrix.arch }}/$name$exe_suffix"
             [ -f "$file" ] || { echo "::error::standalone bundle is missing $file"; exit 1; }
-            if [ "${{ matrix.platform }}" != win32 ] && [ ! -x "$file" ]; then
+            if [ "${{ matrix.native_platform }}" != win32 ] && [ ! -x "$file" ]; then
               echo "::error::$file lost its executable bit before archiving"
               exit 1
             fi
@@ -622,24 +277,26 @@ jobs:
         run: |
           set -euo pipefail
           version=$(node -p "require('./package.json').version")
-          bundle="dist-standalone/multicc-standalone-$version-${{ matrix.platform }}-${{ matrix.arch }}"
-          if [ "${{ matrix.platform }}" = darwin ]; then
+          bundle="dist-standalone/multicc-standalone-$version-${{ matrix.native_platform }}-${{ matrix.arch }}"
+          if [ "${{ matrix.native_platform }}" = darwin ]; then
             resources="$bundle/MultiCC.app/Contents/Resources"
           else
             resources="$bundle/Resources"
           fi
           suffix=""; kernel=meow.gz
-          if [ "${{ matrix.platform }}" = win32 ]; then suffix=.exe; kernel=meow.exe.gz; fi
+          if [ "${{ matrix.native_platform }}" = win32 ]; then suffix=.exe; kernel=meow.exe.gz; fi
           dir="$resources/app-server/plugins/chrome-proxy-launcher/bin"
-          plugin="$dir/${{ matrix.platform }}-${{ matrix.arch }}/chrome-proxy-launcher$suffix"
+          plugin="$dir/${{ matrix.native_platform }}-${{ matrix.arch }}/chrome-proxy-launcher$suffix"
           [ -f "$plugin" ] || { echo "::error::standalone bundle is missing $plugin"; exit 1; }
-          [ -f "$dir/${{ matrix.platform }}-${{ matrix.arch }}/$kernel" ] || { echo "::error::standalone bundle is missing $kernel"; exit 1; }
-          if [ "${{ matrix.platform }}" != win32 ] && [ ! -x "$plugin" ]; then
+          [ -f "$dir/${{ matrix.native_platform }}-${{ matrix.arch }}/$kernel" ] || { echo "::error::standalone bundle is missing $kernel"; exit 1; }
+          if [ "${{ matrix.native_platform }}" != win32 ] && [ ! -x "$plugin" ]; then
             echo "::error::$plugin lost its executable bit before archiving"
             exit 1
           fi
-          extra=$(ls "$dir" | grep -vx "${{ matrix.platform }}-${{ matrix.arch }}" || true)
-          [ -z "$extra" ] || { echo "::error::standalone bundle carries other platforms' plugin binaries: $extra"; exit 1; }
+          for entry in "$dir"/*; do
+            [ "$entry" = "$dir/${{ matrix.native_platform }}-${{ matrix.arch }}" ] ||
+              { echo "::error::standalone bundle carries other platforms' plugin binaries: $entry"; exit 1; }
+          done
 
 
       # The bundle is only "built" until someone boots it. This runs the real
@@ -660,10 +317,10 @@ jobs:
           fi
           version=$(node -p "require('./package.json').version")
           node scripts/standalone-smoke.js \
-            --bundle "dist-standalone/multicc-standalone-$version-${{ matrix.platform }}-${{ matrix.arch }}"
+            --bundle "dist-standalone/multicc-standalone-$version-${{ matrix.native_platform }}-${{ matrix.arch }}"
 
       - name: 验证最终 Linux x64 归档在无 AVX2 CPU 上运行
-        if: matrix.platform == 'linux' && matrix.arch == 'x64'
+        if: matrix.native_platform == 'linux' && matrix.arch == 'x64'
         timeout-minutes: 20
         shell: bash
         run: |
@@ -682,7 +339,7 @@ jobs:
             --report "$RUNNER_TEMP/cpu-compat-bundle.json"
 
       - name: 保存 Linux x64 归档 CPU 验证证据
-        if: always() && matrix.platform == 'linux' && matrix.arch == 'x64'
+        if: always() && matrix.native_platform == 'linux' && matrix.arch == 'x64'
         uses: actions/upload-artifact@v4
         with:
           name: standalone-linux-x64-cpu-compatibility
@@ -695,7 +352,7 @@ jobs:
       # exact user path on windows-latest: verify zip + sidecar, install into a
       # stable directory, configure, boot, query status and stop.
       - name: Smoke the Windows one-click installer
-        if: matrix.platform == 'win32'
+        if: matrix.native_platform == 'win32'
         timeout-minutes: 25
         shell: powershell
         run: |
@@ -745,7 +402,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Stop-MultiCC.cmd failed' }
 
       - name: Dump Windows installer smoke evidence
-        if: always() && matrix.platform == 'win32'
+        if: always() && matrix.native_platform == 'win32'
         shell: powershell
         run: |
           $transcript = Join-Path $env:RUNNER_TEMP 'install-smoke.log'
@@ -768,7 +425,7 @@ jobs:
           # win32 archives itself as a .zip (scripts/zip-archive.js) because a
           # tarball is not a thing Windows users can double-click; macOS/Linux
           # ship .tar.gz. Both land here with their .sha256 sidecar.
-          name: standalone-${{ matrix.platform }}-${{ matrix.arch }}
+          name: standalone-${{ matrix.native_platform }}-${{ matrix.arch }}
           path: |
             dist-standalone/*.tar.gz
             dist-standalone/*.tar.gz.sha256
@@ -777,8 +434,239 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Preflight — desktop version matches root package.json
+        if: matrix.desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const assert = require("node:assert/strict");
+          const root = require("./package.json");
+          const desktop = require("./desktop/package.json");
+          assert.equal(desktop.version, root.version,
+            `desktop/package.json version ${desktop.version} != root ${root.version} — bump both together`);
+          console.log(`versions aligned at ${root.version}`);
+          NODE
+
+      - name: Install desktop toolchain
+        if: matrix.desktop
+        shell: bash
+        working-directory: desktop
+        run: npm ci --no-audit --no-fund
+
+      - name: Check Windows desktop startup and updates
+        if: matrix.native_platform == 'win32'
+        shell: bash
+        run: |
+          node --test tests/test-desktop-updater.js tests/test-desktop-shell-i18n.js
+          node --test --test-name-pattern="port-chooser|health-probe|window-layout|orphan-reclaim|supervisor: (async spawn|quitting during|never-ready|stop\(\) after)" tests/test-desktop-shell.js
+
+      - name: Check extraResources copies native backend files
+        if: matrix.desktop
+        run: node --test --test-name-pattern="extraResources preserves native backend files" tests/test-desktop-shell.js
+        env:
+          MULTICC_REQUIRE_BUILDER_TEST: '1'
+
+      - name: Stage and package desktop
+        if: matrix.desktop
+        shell: bash
+        working-directory: desktop
+        env:
+          # Passed through only when configured; empty values stay unset so
+          # electron-builder builds unsigned instead of failing half-signed.
+          MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          signing_status="unsigned (code signing not configured for this platform; verify via SHA256SUMS.txt)"
+          identity_args=()
+          if [ "${{ matrix.platform }}" = "macos" ]; then
+            if [ -n "${MAC_CSC_LINK:-}" ]; then
+              export CSC_LINK="$MAC_CSC_LINK"
+              export CSC_KEY_PASSWORD="${MAC_CSC_KEY_PASSWORD:-}"
+              identity_args+=(--config.mac.identity="Developer ID Application" --config.dmg.sign=true)
+              if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+                signing_status="signed (Developer ID) + notarized"
+              else
+                signing_status="signed (Developer ID), not notarized (APPLE_* secrets incomplete)"
+              fi
+            else
+              # No signing material: keep electron-builder honest about it.
+              identity_args+=(--config.mac.identity=null)
+              echo "::warning::Building UNSIGNED macOS dmg — configure MAC_CSC_LINK / MAC_CSC_KEY_PASSWORD (+ APPLE_* for notarization) secrets to sign."
+              signing_status="unsigned (MAC_CSC_LINK secret not configured)"
+            fi
+          fi
+          echo "DESKTOP_SIGNING_STATUS=$signing_status" >> "$GITHUB_ENV"
+          # 后续打包检查据此决定要不要 codesign --verify 新加的 multicc-remote / multicc-cdpd / multicc-gateway。
+          echo "DESKTOP_SIGNED=$([ -n "${CSC_LINK:-}" ] && echo 1 || echo 0)" >> "$GITHUB_ENV"
+
+          case "${RUNNER_ARCH}" in
+            ARM64) host_arch=arm64 ;;
+            X64) host_arch=x64 ;;
+            *) host_arch=unknown ;;
+          esac
+
+          arch="${{ matrix.arch }}"
+          # Stage the same Rust backend and assets shipped in the standalone archive.
+          # Cross-arch targets keep the file and architecture checks.
+          verify_flags=""
+          if [ "$host_arch" != "$arch" ]; then
+            verify_flags="--no-verify"
+          fi
+          echo "::group::staging standalone resources for $arch"
+          rm -rf .staging
+          node ../scripts/desktop-stage-standalone.js \
+            --out .staging/resources \
+            --arch "$arch" --platform "${{ matrix.native_platform }}" \
+            $verify_flags
+          echo "::endgroup::"
+
+          echo "::group::arch gate ($arch)"
+          # This scanner also covers other prebuilt assets. The native resource
+          # gate requires each expected Rust executable independently.
+          node ../scripts/native-arch.js \
+            --root .staging/resources/app-server \
+            --expect-arch "$arch" \
+            --expect-platform "${{ matrix.native_platform }}" \
+            --allow-none
+          echo "::endgroup::"
+
+          echo "::group::electron-builder ($arch)"
+          # `--mac --x64` is NOT enough to pin the arch: desktop/package.json
+          # declares `arch` per target, and an explicit config arch list wins
+          # over the CLI flag (verified against electron-builder 26.15.3 —
+          # `--mac --x64` still yields arm64+x64). The `target:arch` form is
+          # the documented way to build exactly one arch.
+          case "${{ matrix.platform }}" in
+            macos) target_args=(--mac "dmg:$arch") ;;
+            windows) target_args=(--win "nsis:$arch") ;;
+            linux) target_args=(--linux "AppImage:$arch" "deb:$arch") ;;
+            *) echo "::error::unknown platform ${{ matrix.platform }}"; exit 1 ;;
+          esac
+          # ${arr[@]+"${arr[@]}"} keeps an empty array from tripping `set -u`
+          # on the bash 3.2 that macOS runners may still use.
+          npx electron-builder --publish never "${target_args[@]}" ${identity_args[@]+"${identity_args[@]}"}
+          echo "::endgroup::"
+
+          if [ "${{ matrix.platform }}" = macos ] && [ -n "${CSC_LINK:-}" ]; then
+            version="$(node -p 'require("./package.json").version')"
+            dmg="dist/multicc-desktop-$version-macos-$arch.dmg"
+            codesign --verify --strict --verbose=2 "$dmg"
+            if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+              echo "::group::notarize and staple the disk image ($arch)"
+              xcrun notarytool submit "$dmg" --wait --timeout 15m \
+                --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID"
+              xcrun stapler staple "$dmg"
+              xcrun stapler validate "$dmg"
+              echo "::endgroup::"
+            fi
+          fi
+
+          echo "::group::packaged app carries the Rust backend ($arch)"
+          case "${{ matrix.platform }}" in
+            macos)
+              if [ "$arch" = "arm64" ]; then app_resources="dist/mac-arm64/MultiCC.app/Contents/Resources"
+              else app_resources="dist/mac/MultiCC.app/Contents/Resources"; fi ;;
+            windows) app_resources="dist/win-unpacked/resources" ;;
+            linux) app_resources="dist/linux-unpacked/resources" ;;
+          esac
+          exe_suffix=""
+          if [ "${{ matrix.platform }}" = windows ]; then exe_suffix=.exe; fi
+          companions=("multicc-remote:remote screen" "multicc-cdpd:the browser CDP gateway"
+            "multicc-gateway:the Rust front door" "restart-supervisor:the restart supervisor"
+            "multicc-writer:the task writer")
+          for companion in "${companions[@]}"; do
+            companion_rel="app-server/native/prebuilt/${{ matrix.native_platform }}-$arch/${companion%%:*}$exe_suffix"
+            if [ ! -f "$app_resources/$companion_rel" ]; then
+              echo "::error::$app_resources/$companion_rel is missing from the packaged app — ${companion#*:} would be unavailable"
+              exit 1
+            fi
+            if [ "${{ matrix.platform }}" != windows ] && [ ! -x "$app_resources/$companion_rel" ]; then
+              echo "::error::$app_resources/$companion_rel lost its executable bit during packaging"
+              exit 1
+            fi
+            # macOS: extraResources land inside the .app, so @electron/osx-sign
+            # treats extensionless helper binaries. Prove each was
+            # signed instead of assuming the walk covered it.
+            if [ "${{ matrix.platform }}" = macos ] && [ "${DESKTOP_SIGNED:-0}" = 1 ]; then
+              codesign --verify --strict --verbose=2 "$app_resources/$companion_rel"
+            fi
+          done
+          if [ "${{ matrix.platform }}" = macos ] && [ "${DESKTOP_SIGNED:-0}" = 1 ]; then
+            if [ "$arch" = "arm64" ]; then app_bundle="dist/mac-arm64/MultiCC.app"; else app_bundle="dist/mac/MultiCC.app"; fi
+            codesign --verify --strict --verbose=2 "$app_resources/multicc-standalone"
+            codesign --verify --deep --strict --verbose=2 "$app_bundle"
+          fi
+          if [ "${{ matrix.platform }}" = macos ] && [ -n "${MULTICC_AGENT_RELEASE_IDENTITY:-}" ]; then
+            rel="app-server/scripts/macos-agent/prebuilt/MultiCC Agent.app"
+            staged_agent=".staging/resources/$rel"
+            shipped_agent="$app_resources/$rel"
+            [ -f "$app_resources/app-server/scripts/macos-agent/prebuilt/release-signature-required" ]
+            bash ../scripts/macos-agent/verify-release-agent.sh "$shipped_agent"
+            # The outer signer must not change any part of the sealed Agent.
+            cmp "$staged_agent/Contents/_CodeSignature/CodeResources" "$shipped_agent/Contents/_CodeSignature/CodeResources"
+            staged_hash="$(codesign -dv --verbose=4 "$staged_agent" 2>&1 | sed -n 's/^CDHash=//p')"
+            shipped_hash="$(codesign -dv --verbose=4 "$shipped_agent" 2>&1 | sed -n 's/^CDHash=//p')"
+            [ -n "$staged_hash" ] && [ "$staged_hash" = "$shipped_hash" ]
+            mount="$RUNNER_TEMP/multicc-dmg-$arch"
+            mkdir -p "$mount"
+            hdiutil attach -readonly -nobrowse -mountpoint "$mount" "dist/multicc-desktop-$(node -p 'require("./package.json").version')-macos-$arch.dmg" >/dev/null
+            dmg_agent="$mount/MultiCC.app/Contents/Resources/$rel"
+            if ! [ -f "$mount/MultiCC.app/Contents/Resources/app-server/scripts/macos-agent/prebuilt/release-signature-required" ] || ! bash ../scripts/macos-agent/verify-release-agent.sh "$dmg_agent" || ! cmp "$staged_agent/Contents/_CodeSignature/CodeResources" "$dmg_agent/Contents/_CodeSignature/CodeResources"; then
+              hdiutil detach "$mount" >/dev/null || true
+              exit 1
+            fi
+            dmg_hash="$(codesign -dv --verbose=4 "$dmg_agent" 2>&1 | sed -n 's/^CDHash=//p')"
+            hdiutil detach "$mount" >/dev/null
+            [ -n "$dmg_hash" ] && [ "$staged_hash" = "$dmg_hash" ]
+          fi
+          echo "$app_resources carries the standalone tree"
+          dependency_verify_flags=()
+          if [ "$host_arch" != "$arch" ]; then
+            dependency_verify_flags+=(--no-execute)
+          fi
+          node ../scripts/desktop-verify-resources.js \
+            --resources "$app_resources" \
+            ${dependency_verify_flags[@]+"${dependency_verify_flags[@]}"}
+          echo "::endgroup::"
+
+      - name: Write sidecars, checksum manifest, signing status
+        if: matrix.desktop
+        shell: bash
+        working-directory: desktop
+        run: |
+          set -euo pipefail
+          node ../scripts/desktop-release-assets.js \
+            --dir dist \
+            --platform "${{ matrix.platform }}" \
+            --version "$(node -p 'require("./package.json").version')" \
+            --signing-status "$DESKTOP_SIGNING_STATUS"
+          # Per-job suffixes so parallel arch artifacts merge without clobbering.
+          mv dist/SHA256SUMS.txt "dist/SHA256SUMS-${{ matrix.artifact_id }}.txt"
+          mv dist/SIGNING-STATUS.txt "dist/SIGNING-STATUS-${{ matrix.artifact_id }}.txt"
+
+      - name: Upload per-OS artifacts
+        if: matrix.desktop
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.artifact_id }}
+          path: |
+            desktop/dist/*.dmg
+            desktop/dist/*.exe
+            desktop/dist/*.AppImage
+            desktop/dist/*.deb
+            desktop/dist/*.sha256
+            desktop/dist/SHA256SUMS-*.txt
+            desktop/dist/SIGNING-STATUS-*.txt
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Remove macOS Agent signing keychain
-        if: always() && matrix.platform == 'darwin'
+        if: always() && matrix.platform == 'macos'
         shell: bash
         run: security delete-keychain "$RUNNER_TEMP/multicc-agent-release.keychain-db" 2>/dev/null || true
 
@@ -787,9 +675,11 @@ jobs:
     # Both producers, not just the installers: a failed standalone build must
     # stop the release instead of publishing a Release whose assets are
     # incomplete.
-    needs: [core-tests, clean-install, rust-kernels, build, standalone, service]
+    needs: [core-tests, clean-install, rust-kernels, build]
+    permissions:
+      contents: write
     # Only real tag pushes publish; workflow_dispatch validates builds only.
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -797,11 +687,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Prepare release notes
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/release-notes-target
-        run: cargo run --locked --quiet --manifest-path native/Cargo.toml -p multicc-core --bin release-notes -- "$GITHUB_REF_NAME" CHANGELOG.md "$RUNNER_TEMP/release-notes.md"
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}
 
       - name: 校验发布标签与主分支
         shell: bash
@@ -908,3 +797,60 @@ jobs:
           }
           console.log(`all desktop assets present on release ${TAG}`);
           NODE
+
+  publish-apk:
+    name: 门禁通过后追加官方 APK
+    needs: [release, android-apk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: official-android-apk
+          path: public
+
+      - name: Refuse to replace inconsistent published assets
+        id: existing-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="$GITHUB_REF_NAME"
+          names="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+          apk_count="$(printf '%s\n' "$names" | grep -Ec '^multicc\.apk(\.json|\.sha256)?$' || true)"
+          if [ "$apk_count" -eq 0 ]; then
+            echo "matching=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$apk_count" -ne 3 ]; then
+            echo "::error::已发布的 APK 资产不完整，拒绝覆盖"
+            exit 1
+          fi
+
+          existing="$RUNNER_TEMP/existing-release-assets"
+          mkdir -p "$existing"
+          for asset in multicc.apk multicc.apk.json multicc.apk.sha256; do
+            if ! gh release download "$TAG" --pattern "$asset" --dir "$existing"; then
+              echo "::error::Release $TAG already exists but asset $asset is missing"
+              exit 1
+            fi
+            if ! cmp -s "public/$asset" "$existing/$asset"; then
+              echo "::error::Release $TAG already has a different $asset; refusing to overwrite it"
+              exit 1
+            fi
+          done
+          echo "matching=true" >> "$GITHUB_OUTPUT"
+
+      - name: 向已发布版本追加官方 APK
+        if: steps.existing-release.outputs.matching != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release upload "$GITHUB_REF_NAME" \
+            public/multicc.apk \
+            public/multicc.apk.json \
+            public/multicc.apk.sha256

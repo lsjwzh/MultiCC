@@ -12,6 +12,7 @@ const windowsInstaller = fs.readFileSync(path.join(ROOT, 'install.ps1'), 'utf8')
 const manager = fs.readFileSync(path.join(ROOT, 'multicc'), 'utf8');
 const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
 const releaseWorkflowPath = path.join(ROOT, '.github', 'workflows', 'release.yml');
+const desktopWorkflowPath = path.join(ROOT, '.github', 'workflows', 'desktop-release.yml');
 const androidGradle = fs.readFileSync(path.join(ROOT, 'app', 'android', 'app', 'build.gradle.kts'), 'utf8');
 const signerPin = fs.readFileSync(path.join(ROOT, 'app', 'android', 'release-cert.sha256'), 'utf8').trim();
 
@@ -70,9 +71,13 @@ assert.match(installer, /--version latest/,
 
 assert.equal(fs.existsSync(releaseWorkflowPath), true, 'release workflow must be version controlled');
 const releaseWorkflow = fs.readFileSync(releaseWorkflowPath, 'utf8');
-assert.match(releaseWorkflow, /^\s*push:\s*[\r\n]+\s*tags:\s*[\r\n]+\s*- ['"]v\*\.\*\.\*['"]/m,
-  'only release tags may trigger APK publication');
-assert.doesNotMatch(releaseWorkflow, /^\s*(pull_request|workflow_dispatch|release):/m,
+const desktopWorkflow = fs.readFileSync(desktopWorkflowPath, 'utf8');
+const apkPublish = desktopWorkflow.slice(desktopWorkflow.indexOf('  publish-apk:\n'));
+assert.match(releaseWorkflow, /^on:\s*\n\s*workflow_call:/m);
+assert.match(desktopWorkflow, /push:\s*\n\s*tags: \['v\*\.\*\.\*'\]/);
+assert.match(desktopWorkflow, /android-apk:\s*\n\s*if: github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/v'\)\s*\n\s*uses: \.\/\.github\/workflows\/release\.yml/,
+  'only release tags may trigger the signed APK build');
+assert.doesNotMatch(releaseWorkflow, /^\s*(push|pull_request|workflow_dispatch|release):/m,
   'APK publication must not have a non-tag trigger');
 assert.match(releaseWorkflow, /\^v\[0-9\]\+\\\.\[0-9\]\+\\\.\[0-9\]\+\$/,
   'the broad Actions tag glob must be narrowed by a strict SemVer check');
@@ -80,7 +85,7 @@ assert.match(releaseWorkflow, /TAG[^\n]+v\$\{?PKG_VERSION\}?/,
   'the release tag must equal package.json version');
 assert.match(releaseWorkflow, /flutter-version:\s*['"]?3\.32\.2/);
 assert.match(releaseWorkflow, /java-version:\s*['"]?17/);
-assert.match(releaseWorkflow, /permissions:[\s\S]*?contents:\s*write/);
+assert.match(apkPublish, /permissions:[\s\S]*?contents:\s*write/);
 for (const secret of [
   'ANDROID_RELEASE_KEYSTORE_BASE64',
   'ANDROID_RELEASE_STORE_PASSWORD',
@@ -90,13 +95,13 @@ for (const secret of [
 ]) {
   assert.ok(releaseWorkflow.includes(`secrets.${secret}`), `release workflow must require ${secret}`);
 }
-assert.match(releaseWorkflow, /gh release upload/);
-assert.doesNotMatch(releaseWorkflow, /gh release create/, '桌面工作流先创建 Release');
-assert.match(releaseWorkflow, /grep -qx 'SHA256SUMS.txt'/, 'APK 等待桌面资产发布');
-assert.match(releaseWorkflow, /apk_count.*-ne 3/, '拒绝覆盖不完整的 APK 资产');
-assert.match(releaseWorkflow, /multicc\.apk\.json/);
-assert.match(releaseWorkflow, /multicc\.apk\.sha256/);
-assert.doesNotMatch(releaseWorkflow, /--clobber/, 'published APK assets must never be destructively replaced');
+assert.match(apkPublish, /gh release upload/);
+assert.doesNotMatch(apkPublish, /gh release create/, '桌面发布任务先创建 Release');
+assert.match(apkPublish, /needs: \[release, android-apk\]/, 'APK 依赖桌面发布和已签名的构建');
+assert.match(apkPublish, /apk_count.*-ne 3/, '拒绝覆盖不完整的 APK 资产');
+assert.match(apkPublish, /multicc\.apk\.json/);
+assert.match(apkPublish, /multicc\.apk\.sha256/);
+assert.doesNotMatch(apkPublish, /--clobber/, 'published APK assets must never be destructively replaced');
 assert.match(signerPin, /^[a-f0-9]{64}$/, 'the official public certificate fingerprint must be pinned');
 assert.match(releaseWorkflow, /release-cert\.sha256/,
   'the workflow must bind its signing secret to the repository certificate pin');
