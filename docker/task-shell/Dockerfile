@@ -1,13 +1,64 @@
-FROM rust:1.98-bookworm AS rust-build
+# syntax=docker/dockerfile:1.7
+FROM rust:1.98-bookworm AS rust-base
 WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends libclang-dev \
     && rm -rf /var/lib/apt/lists/*
+ENV CARGO_TARGET_DIR=/build/native/target \
+    CARGO_BUILD_BUILD_DIR=/build/native/target \
+    CARGO_INCREMENTAL=0
 COPY .cargo ./.cargo
 COPY native ./native
 # gateway embeds the offline price seed via include_str! out of src/pricing.
-COPY src ./src
+COPY src/pricing ./src/pricing
 COPY install.sh install.ps1 ./
-RUN cargo build --locked --release --workspace --manifest-path native/Cargo.toml
+
+# node-free-runtime 只需要 multicc-gateway 和 multicc-writer 两个二进制，
+# 不需要编译 webrtc/remote/cdpd/desktop-agent 等整个 workspace。
+FROM rust-base AS rust-build-node-free
+RUN --mount=type=cache,id=multicc-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=multicc-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=multicc-rust-target-node-free,target=/build/native/target \
+    cargo build --locked --release --manifest-path native/Cargo.toml \
+      -p multicc-gateway --bin multicc-gateway \
+      -p multicc-writer-launcher --bin multicc-writer \
+    && mkdir -p /out \
+    && cp /build/native/target/release/multicc-gateway /build/native/target/release/multicc-writer /out/
+
+# clean-install 只需要打包 standalone 所需的 6 个原生二进制。
+FROM rust-base AS rust-build-clean-install
+RUN --mount=type=cache,id=multicc-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=multicc-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=multicc-rust-target-clean-install,target=/build/native/target \
+    cargo build --locked --release --manifest-path native/Cargo.toml \
+      -p multicc-gateway --bin multicc-gateway --bin multicc-standalone \
+      -p multicc-core --bin restart-supervisor \
+      -p multicc-writer-launcher --bin multicc-writer \
+      -p multicc-remote --bin multicc-remote \
+      -p multicc-cdpd --bin multicc-cdpd \
+    && mkdir -p /out \
+    && cp \
+      /build/native/target/release/multicc-standalone \
+      /build/native/target/release/multicc-writer \
+      /build/native/target/release/multicc-remote \
+      /build/native/target/release/multicc-cdpd \
+      /build/native/target/release/multicc-gateway \
+      /build/native/target/release/restart-supervisor \
+      /out/
+
+FROM rust-base AS rust-build
+RUN --mount=type=cache,id=multicc-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=multicc-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=multicc-rust-target-workspace,target=/build/native/target \
+    cargo build --locked --release --workspace --manifest-path native/Cargo.toml \
+    && mkdir -p /out \
+    && cp /build/native/target/release/multicc-remote \
+      /build/native/target/release/multicc-cdpd \
+      /build/native/target/release/multicc-gateway \
+      /build/native/target/release/multicc-writer \
+      /build/native/target/release/restart-supervisor \
+      /out/ \
+    && if [ -f /build/native/target/release/libmulticc_addon.so ]; then \
+      cp /build/native/target/release/libmulticc_addon.so /out/; fi
 
 # Node-free runtime: only the two Rust executables and the system CA store (rustls
 # reads it for outbound TLS). Nothing in this image provides Node, and the front
@@ -20,8 +71,8 @@ FROM debian:bookworm-slim AS node-free-runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --create-home --home-dir /var/lib/multicc --shell /bin/false multicc
-COPY --from=rust-build /build/native/target/release/multicc-gateway /usr/local/bin/multicc-gateway
-COPY --from=rust-build /build/native/target/release/multicc-writer /usr/local/bin/multicc-writer
+COPY --from=rust-build-node-free /out/multicc-gateway /usr/local/bin/multicc-gateway
+COPY --from=rust-build-node-free /out/multicc-writer /usr/local/bin/multicc-writer
 COPY scripts/smoke-no-node-gateway.sh /usr/local/lib/multicc/smoke-no-node-gateway.sh
 # Exit codes are the binaries' own documented contract: gateway with no
 # arguments prints usage and exits 2; writer with no arguments exits 64 (EX_USAGE).
@@ -66,12 +117,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 FROM tools AS clean-install
 WORKDIR /candidate
 COPY . .
-COPY --from=rust-build /build/native/target/release/multicc-standalone /tmp/multicc-standalone
-COPY --from=rust-build /build/native/target/release/multicc-writer /tmp/multicc-writer
-COPY --from=rust-build /build/native/target/release/multicc-remote /tmp/multicc-remote
-COPY --from=rust-build /build/native/target/release/multicc-cdpd /tmp/multicc-cdpd
-COPY --from=rust-build /build/native/target/release/multicc-gateway /tmp/multicc-gateway
-COPY --from=rust-build /build/native/target/release/restart-supervisor /tmp/restart-supervisor
+COPY --from=rust-build-clean-install /out/multicc-standalone /tmp/multicc-standalone
+COPY --from=rust-build-clean-install /out/multicc-writer /tmp/multicc-writer
+COPY --from=rust-build-clean-install /out/multicc-remote /tmp/multicc-remote
+COPY --from=rust-build-clean-install /out/multicc-cdpd /tmp/multicc-cdpd
+COPY --from=rust-build-clean-install /out/multicc-gateway /tmp/multicc-gateway
+COPY --from=rust-build-clean-install /out/restart-supervisor /tmp/restart-supervisor
 RUN arch="$(uname -m)"; case "$arch" in x86_64) arch=x64 ;; aarch64) arch=arm64 ;; *) exit 1 ;; esac; \
     mkdir -p "native/prebuilt/linux-$arch" && \
     install -m 0755 /tmp/multicc-standalone /tmp/multicc-writer /tmp/multicc-remote /tmp/multicc-cdpd /tmp/multicc-gateway /tmp/restart-supervisor "native/prebuilt/linux-$arch/"
@@ -86,20 +137,18 @@ WORKDIR /opt/multicc
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY . .
-COPY --from=rust-build /build/native/target/release/libmulticc_addon.so /tmp/multicc-core.node
-COPY --from=rust-build /build/native/target/release/multicc-remote /tmp/multicc-remote
-COPY --from=rust-build /build/native/target/release/multicc-cdpd /tmp/multicc-cdpd
-COPY --from=rust-build /build/native/target/release/multicc-gateway /tmp/multicc-gateway
-COPY --from=rust-build /build/native/target/release/multicc-writer /tmp/multicc-writer
-COPY --from=rust-build /build/native/target/release/restart-supervisor /tmp/restart-supervisor
+COPY --from=rust-build /out/ /tmp/rust-out/
 RUN arch="$(uname -m)"; case "$arch" in x86_64) arch=x64 ;; aarch64) arch=arm64 ;; *) exit 1 ;; esac; \
-    mkdir -p "native/prebuilt/linux-$arch" && mv /tmp/multicc-core.node "native/prebuilt/linux-$arch/multicc_core.node" && \
-    cp /tmp/multicc-remote "native/prebuilt/linux-$arch/multicc-remote" && \
-    cp /tmp/multicc-cdpd "native/prebuilt/linux-$arch/multicc-cdpd" && \
-    cp /tmp/multicc-gateway "native/prebuilt/linux-$arch/multicc-gateway" && \
-    cp /tmp/restart-supervisor "native/prebuilt/linux-$arch/restart-supervisor" && \
-    cp /tmp/multicc-writer "native/prebuilt/linux-$arch/multicc-writer" && \
-    chmod 0755 "native/prebuilt/linux-$arch/multicc-remote" "native/prebuilt/linux-$arch/multicc-cdpd" "native/prebuilt/linux-$arch/multicc-gateway" "native/prebuilt/linux-$arch/restart-supervisor" "native/prebuilt/linux-$arch/multicc-writer"
+    mkdir -p "native/prebuilt/linux-$arch" && \
+    if [ -f /tmp/rust-out/libmulticc_addon.so ]; then mv /tmp/rust-out/libmulticc_addon.so "native/prebuilt/linux-$arch/multicc_core.node"; fi && \
+    install -m 0755 \
+      /tmp/rust-out/multicc-remote \
+      /tmp/rust-out/multicc-cdpd \
+      /tmp/rust-out/multicc-gateway \
+      /tmp/rust-out/restart-supervisor \
+      /tmp/rust-out/multicc-writer \
+      "native/prebuilt/linux-$arch/" && \
+    rm -rf /tmp/rust-out
 RUN chmod +x docker/task-shell/fake-codex.js \
     && mkdir -p /var/lib/multicc \
     && chown -R node:node /opt/multicc /var/lib/multicc

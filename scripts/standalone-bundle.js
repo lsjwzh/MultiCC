@@ -331,13 +331,51 @@ function prebuildMacosAgent({ serverDir, logger = console, hostPlatform = proces
   }
   if (identity && !/^[A-F0-9]{40}$/.test(identity)) throw new Error('invalid Agent signing identity fingerprint');
   const binary = path.join(outDir, 'MultiCCAgent');
-  const built = spawnSync('/bin/sh',
-    [path.join(agentDir, 'build.sh'), binary, 'arm64', 'x86_64'], { stdio: 'inherit' });
-  if (built.status !== 0) throw new Error(`macOS agent prebuild failed (exit ${built.status}); pass --no-agent to ship without it`);
   const hash = crypto.createHash('sha256');
   for (const file of ['MultiCCAgent.swift', 'LidBrightnessBridge.h', 'LidBrightnessBridge.m', 'MultiCCAgentH264.swift', 'AgentPermissions.swift', 'MultiCCAgentRemoteInput.swift'])
     hash.update(fs.readFileSync(path.join(agentDir, file)));
   const sum = hash.digest('hex');
+  const requirement = 'identifier "com.multicc.agent" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "ZLU7927WFP"';
+  const cacheDir = process.env.MULTICC_PREBUILT_MACOS_AGENT_DIR
+    ? path.resolve(process.env.MULTICC_PREBUILT_MACOS_AGENT_DIR)
+    : null;
+  if (cacheDir) {
+    const cachedBin = path.join(cacheDir, 'MultiCCAgent');
+    const cachedSum = path.join(cacheDir, 'source.sha256');
+    const cachedApp = path.join(cacheDir, 'MultiCC Agent.app');
+    const cachedMarker = path.join(cacheDir, 'release-signature-required');
+    const sumMatches = fs.existsSync(cachedBin) && fs.existsSync(cachedSum)
+      && fs.readFileSync(cachedSum, 'utf8').trim() === sum;
+    if (sumMatches) {
+      if (!identity) {
+        fs.copyFileSync(cachedBin, binary);
+        fs.chmodSync(binary, 0o755);
+        fs.writeFileSync(path.join(outDir, 'source.sha256'), `${sum}\n`);
+        logger.log(`[standalone-bundle] reused prebuilt macOS agent (universal, source ${sum.slice(0, 12)})`);
+        return { skipped: false, reused: true, binary, sum };
+      }
+      const cachedResources = path.join(cachedApp, 'Contents', 'Resources');
+      const cachedAppSum = path.join(cachedResources, 'source.sha256');
+      const cachedSigner = path.join(cachedResources, 'signer');
+      if (fs.existsSync(cachedApp) && fs.existsSync(cachedMarker)
+        && fs.existsSync(cachedAppSum) && fs.readFileSync(cachedAppSum, 'utf8').trim() === sum
+        && fs.existsSync(cachedSigner) && fs.readFileSync(cachedSigner, 'utf8').trim() === identity) {
+        const verified = spawnSync('/usr/bin/codesign', ['--verify', '--strict', `-R=${requirement}`, cachedApp], { stdio: 'inherit' });
+        if (verified.status === 0) {
+          fs.copyFileSync(cachedBin, binary);
+          fs.chmodSync(binary, 0o755);
+          fs.writeFileSync(path.join(outDir, 'source.sha256'), `${sum}\n`);
+          fs.cpSync(cachedApp, app, { recursive: true, verbatimSymlinks: true });
+          fs.writeFileSync(signatureMarker, '1\n');
+          logger.log(`[standalone-bundle] reused signed complete macOS Agent.app (source ${sum.slice(0, 12)})`);
+          return { skipped: false, reused: true, binary, sum };
+        }
+      }
+    }
+  }
+  const built = spawnSync('/bin/sh',
+    [path.join(agentDir, 'build.sh'), binary, 'arm64', 'x86_64'], { stdio: 'inherit' });
+  if (built.status !== 0) throw new Error(`macOS agent prebuild failed (exit ${built.status}); pass --no-agent to ship without it`);
   fs.writeFileSync(path.join(outDir, 'source.sha256'), `${sum}\n`);
   if (identity) {
     const contents = path.join(app, 'Contents');
@@ -366,11 +404,22 @@ function prebuildMacosAgent({ serverDir, logger = console, hostPlatform = proces
     const sign = spawnSync('/usr/bin/codesign', ['--force', '--sign', identity, '--identifier', 'com.multicc.agent',
       '--options', 'runtime', '--timestamp', app], { stdio: 'inherit' });
     if (sign.status !== 0) throw new Error('macOS Agent signing failed');
-    const requirement = 'identifier "com.multicc.agent" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "ZLU7927WFP"';
     const verify = spawnSync('/usr/bin/codesign', ['--verify', '--strict', `-R=${requirement}`, app], { stdio: 'inherit' });
     if (verify.status !== 0) throw new Error('macOS Agent signature or release identity is invalid');
     fs.writeFileSync(signatureMarker, '1\n');
     logger.log('[standalone-bundle] signed complete macOS Agent.app');
+  }
+  if (cacheDir) {
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.rmSync(path.join(cacheDir, 'MultiCC Agent.app'), { recursive: true, force: true });
+    fs.rmSync(path.join(cacheDir, 'release-signature-required'), { force: true });
+    fs.copyFileSync(binary, path.join(cacheDir, 'MultiCCAgent'));
+    fs.chmodSync(path.join(cacheDir, 'MultiCCAgent'), 0o755);
+    fs.writeFileSync(path.join(cacheDir, 'source.sha256'), `${sum}\n`);
+    if (identity) {
+      fs.cpSync(app, path.join(cacheDir, 'MultiCC Agent.app'), { recursive: true, verbatimSymlinks: true });
+      fs.writeFileSync(path.join(cacheDir, 'release-signature-required'), '1\n');
+    }
   }
   logger.log(`[standalone-bundle] macOS agent prebuilt (universal, source ${sum.slice(0, 12)})`);
   return { skipped: false, binary, sum };

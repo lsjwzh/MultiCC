@@ -10,7 +10,7 @@ mod common;
 use std::{
     fs,
     io::{Read, Write},
-    net::TcpListener,
+    net::{Shutdown, TcpListener},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -50,11 +50,30 @@ impl StubReleases {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // On macOS/BSD, sockets accepted from a nonblocking listener inherit
+                        // O_NONBLOCK; switch back to blocking so read() waits for the request
+                        // headers instead of returning WouldBlock and closing with TCP RST.
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut buf = [0u8; 4096];
-                        let _ = stream.read(&mut buf);
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut req = Vec::with_capacity(512);
+                        let mut buf = [0u8; 1024];
+                        while req.len() < 8192 {
+                            match stream.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    req.extend_from_slice(&buf[..n]);
+                                    if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
                         hits_bg.fetch_add(1, Ordering::Relaxed);
                         let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(Shutdown::Write);
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));

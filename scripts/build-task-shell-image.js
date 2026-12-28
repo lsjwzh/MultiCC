@@ -57,8 +57,16 @@ async function main() {
     const nodeFree = process.argv.includes('--node-free');
     const target = nodeFree ? 'node-free-runtime' : commandCode ? 'command-code' : cleanInstall ? 'clean-install' : 'regression';
     const tag = nodeFree ? 'multicc-node-free:local' : commandCode ? 'multicc-command-code:local' : cleanInstall ? 'multicc-clean-install-test:local' : 'multicc-task-shell-test:local';
-    const child = spawn('docker', ['build', '--progress=plain', '--target', target, '-t', tag,
-      '-f', path.join(context, 'docker/task-shell/Dockerfile'), context], { stdio: 'inherit' });
+    const cacheFrom = (process.env.MULTICC_DOCKER_CACHE_FROM || '').trim();
+    const cacheTo = (process.env.MULTICC_DOCKER_CACHE_TO || '').trim();
+    const useBuildx = process.env.MULTICC_DOCKER_BUILDX === '1' || Boolean(cacheFrom || cacheTo);
+    const args = useBuildx
+      ? ['buildx', 'build', '--load', '--progress=plain', '--target', target, '-t', tag]
+      : ['build', '--progress=plain', '--target', target, '-t', tag];
+    if (cacheFrom) args.push('--cache-from', cacheFrom);
+    if (cacheTo) args.push('--cache-to', cacheTo);
+    args.push('-f', path.join(context, 'docker/task-shell/Dockerfile'), context);
+    const child = spawn('docker', args, { stdio: 'inherit' });
     const stop = () => child.kill('SIGTERM');
     process.once('SIGINT', stop); process.once('SIGTERM', stop);
     try {

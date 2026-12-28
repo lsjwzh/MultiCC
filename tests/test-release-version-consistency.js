@@ -149,8 +149,11 @@ test('desktop Rust paths are initialized after runner allocation', () => {
   assert.doesNotMatch(block.slice(0, steps), /\$\{\{\s*runner\./,
     'runner context is unavailable in job-level env; GitHub rejects the whole workflow');
   assert.match(block.slice(steps), /MULTICC_RUST_PREBUILT_DIR=\$RUNNER_TEMP\/multicc-rust-prebuilt/);
-  assert.match(block.slice(steps), /CARGO_TARGET_DIR=\$RUNNER_TEMP\/multicc-rust-target/);
-  assert.match(block.slice(steps), /CARGO_BUILD_BUILD_DIR=\$RUNNER_TEMP\/multicc-rust-target/);
+  assert.match(block.slice(steps), /MULTICC_PREBUILT_MACOS_AGENT_DIR=\$RUNNER_TEMP\/multicc-macos-agent-prebuilt/);
+  assert.match(block.slice(steps), /CARGO_TARGET_DIR=\$WORKSPACE_ROOT\/native\/target/);
+  assert.match(block.slice(steps), /CARGO_BUILD_BUILD_DIR=\$WORKSPACE_ROOT\/native\/target/);
+  assert.doesNotMatch(block, /workspaces:\s*["']?native\s*->\s*\$\{\{\s*runner\.temp/,
+    'Swatinem/rust-cache joins target relative to workspace; an absolute runner.temp path silently breaks target caching');
 });
 
 test('release publishing extracts notes from the tagged changelog without a language gate', () => {
@@ -186,13 +189,24 @@ test('CI and release workflows guard against runaway hangs and duplicate Cargo r
   assert.match(ci, /cancel-in-progress:\s*\$\{\{\s*github\.event_name != 'workflow_dispatch'\s*\}\}/);
 
   const desktop = read('.github/workflows/desktop-release.yml');
-  assert.match(desktop, /artifact_id:\s+macos-arm64/);
-  assert.match(desktop, /artifact_id:\s+macos-x64/);
+  assert.match(desktop, /artifact_id:\s*'?macos-arm64'?/);
+  assert.match(desktop, /artifact_id:\s*'?macos-x64'?/);
   assert.match(desktop, /Swatinem\/rust-cache@v2/);
+  assert.match(desktop, /workspaces:\s+native\b/);
+  assert.match(desktop, /cache-workspace-crates:\s+true/);
+  assert.match(desktop, /CARGO_PROFILE_RELEASE_LTO:\s+"off"/);
+  assert.match(desktop, /--config\.mac\.notarize=false/);
   assert.match(desktop, /build:[\s\S]*?timeout-minutes:\s+\d+/);
   assert.equal(desktop.match(/scripts\/build-rust-kernels\.js --distribution/g)?.length, 1);
   assert.match(desktop, /stage-rust-runtime\.sh "dist-service\/\$name" "\$MULTICC_RUST_PREBUILT_DIR\/\$PLATFORM-\$ARCH"/);
   assert.match(desktop, /release:[\s\S]*?timeout-minutes:\s+\d+/);
+
+  assert.match(rustKernels, /taiki-e\/install-action@nextest/);
+  assert.match(rustKernels, /cargo nextest run --locked --manifest-path native\/Cargo\.toml -p multicc-gateway --no-fail-fast/);
+  assert.match(rustKernels, /docker\/setup-buildx-action@v3/);
+  assert.match(read('.github/workflows/clean-install.yml'), /docker\/setup-buildx-action@v3/);
+  assert.match(read('.github/workflows/clean-install.yml'), /MULTICC_DOCKER_CACHE_FROM:\s+type=gha,scope=clean-install/);
+  assert.match(read('.github/workflows/release.yml'), /gradle\/actions\/setup-gradle@v4/);
 
   assert.match(desktop, /publish-apk:[\s\S]*?needs: \[release, android-apk\]/);
   assert.doesNotMatch(desktop, /gh run list|等待桌面与 standalone 发布完成/);
