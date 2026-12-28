@@ -2210,77 +2210,66 @@ async fn codex_proxy_prunes_oversized_tool_images_and_retries_upstream_413() {
 }
 
 #[test]
-fn resolved_proxy_codex_model_remaps_foreign_and_compaction_models() {
-    let gemini_catalog = vec![
-        "gemini-4-neon".to_owned(),
-        "gemini-4-carbon".to_owned(),
-        "gemini-4-hydrogen".to_owned(),
-    ];
-    // Cross-provider model_downshift compaction leaks gpt-6.2-sol -> remap to active Gemini model.
-    assert_eq!(
-        resolved_proxy_codex_model("gpt-6.2-sol", Some("gemini-4-neon"), &gemini_catalog, true),
-        Some("gemini-4-neon".to_owned())
-    );
-    // Non-compaction request with foreign model also remaps when catalog is known.
-    assert_eq!(
-        resolved_proxy_codex_model(
-            "gpt-6.2-sol",
-            Some("gemini-4-carbon"),
-            &gemini_catalog,
-            false
-        ),
-        Some("gemini-4-carbon".to_owned())
-    );
-    // Another model inside the SAME provider's catalog is preserved.
-    assert_eq!(
-        resolved_proxy_codex_model(
-            "gemini-4-neon",
-            Some("gemini-4-carbon"),
-            &gemini_catalog,
-            true
-        ),
-        None
-    );
-    // Matching model stays unchanged.
-    assert_eq!(
-        resolved_proxy_codex_model(
-            "gemini-4-neon",
-            Some("gemini-4-neon"),
-            &gemini_catalog,
-            false
-        ),
-        None
-    );
-    // Unrestricted custom relay (empty catalog): normal custom model passes through,
-    // while stale compaction model still remaps to the turn's target model.
-    assert_eq!(
-        resolved_proxy_codex_model("custom-model", Some("other-model"), &[], false),
-        None
-    );
-    assert_eq!(
-        resolved_proxy_codex_model("gpt-6.2-sol", Some("custom-gemini"), &[], true),
-        Some("custom-gemini".to_owned())
-    );
-    // Empty model falls back to target model.
-    assert_eq!(
-        resolved_proxy_codex_model("", Some("gemini-4-neon"), &[], false),
-        Some("gemini-4-neon".to_owned())
-    );
-
-    let compaction_body = json!({
+fn resolved_proxy_codex_compaction_model_and_error_annotation() {
+    let pre_turn_downshift = json!({
         "model": "gpt-6.2-sol",
         "client_metadata": {
-            "x-codex-turn-metadata": "{\"request_kind\":\"compaction\",\"compaction\":{\"trigger\":\"auto\",\"reason\":\"model_downshift\"}}"
+            "x-codex-turn-metadata": "{\"request_kind\":\"compaction\",\"compaction\":{\"trigger\":\"auto\",\"reason\":\"model_downshift\",\"phase\":\"pre_turn\"}}"
         }
     });
-    assert!(is_codex_compaction_request(&compaction_body));
-    assert!(!is_codex_compaction_request(
-        &json!({"model": "gpt-6.2-sol"})
-    ));
+    let meta = parse_codex_compaction_meta(&pre_turn_downshift).expect("compaction meta");
+    assert_eq!(meta.phase.as_deref(), Some("pre_turn"));
+    assert_eq!(meta.reason.as_deref(), Some("model_downshift"));
+    assert_eq!(meta.trigger.as_deref(), Some("auto"));
+
+    // Compaction request remaps stale gpt-6.2-sol to active turn model (including custom models).
+    assert_eq!(
+        resolved_proxy_codex_compaction_model("gpt-6.2-sol", Some("gemini-4-neon"), Some(&meta)),
+        Some("gemini-4-neon".to_owned())
+    );
+    assert_eq!(
+        resolved_proxy_codex_compaction_model(
+            "gpt-6.2-sol",
+            Some("my-brand-new-custom-model"),
+            Some(&meta),
+        ),
+        Some("my-brand-new-custom-model".to_owned())
+    );
+    // Compaction already using the active target model stays unchanged.
+    assert_eq!(
+        resolved_proxy_codex_compaction_model("gemini-4-neon", Some("gemini-4-neon"), Some(&meta)),
+        None
+    );
+
+    // Normal (non-compaction) requests are NEVER catalog-gated or rewritten.
+    assert!(parse_codex_compaction_meta(&json!({"model": "brand-new-custom-model"})).is_none());
+    assert_eq!(
+        resolved_proxy_codex_compaction_model(
+            "brand-new-custom-model",
+            Some("gemini-4-neon"),
+            None,
+        ),
+        None
+    );
+
+    // Upstream JSON errors during compaction clearly expose the pre_turn compaction stage.
+    let annotated = annotate_codex_compaction_error_body(
+        r#"{"error":{"message":"context window exceeded"}}"#,
+        &meta,
+        "gemini-4-neon",
+        Some("gpt-6.2-sol"),
+    );
+    let parsed: Value = serde_json::from_str(&annotated).unwrap();
+    let msg = parsed["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("Codex 预压缩阶段"));
+    assert!(msg.contains("pre_turn"));
+    assert!(msg.contains("model_downshift"));
+    assert!(msg.contains("模型: gemini-4-neon，原请求: gpt-6.2-sol"));
+    assert!(msg.ends_with("context window exceeded"));
 }
 
 #[tokio::test]
-async fn codex_proxy_remaps_stale_model_downshift_compaction_and_strips_gpt_reasoning_context() {
+async fn codex_proxy_fixes_compaction_model_allows_custom_models_and_exposes_compaction_errors() {
     let dir = std::env::temp_dir().join(format!(
         "multicc-codex-model-remap-{}",
         random_id::prefixed_id("t").unwrap()
@@ -2298,7 +2287,14 @@ async fn codex_proxy_remaps_stale_model_downshift_compaction_and_strips_gpt_reas
             let body: Value = serde_json::from_slice(&bytes).unwrap();
             let model = body["model"].as_str().unwrap_or("");
             seen.lock().await.push(body.clone());
-            if !model.starts_with("gemini-") {
+            if body["input"][0]["content"][0]["text"].as_str() == Some("trigger-compact-error") {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(json!({"error": {"message": "upstream compaction rejected"}})),
+                )
+                    .into_response();
+            }
+            if model == "gpt-6.2-sol" {
                 return (
                     StatusCode::BAD_REQUEST,
                     axum::Json(json!({"error": {"message": format!("unknown model: {model}")}})),
@@ -2348,7 +2344,6 @@ async fn codex_proxy_remaps_stale_model_downshift_compaction_and_strips_gpt_reas
         id: "gemini-sub".to_owned(),
         name: "Gemini Sub".to_owned(),
         model: "gemini-4-neon".to_owned(),
-        allowed_models: vec!["gemini-4-neon".to_owned(), "gemini-4-carbon".to_owned()],
         provider: gemini_provider,
         env: Value::Null,
         codex_credential: None,
@@ -2358,7 +2353,7 @@ async fn codex_proxy_remaps_stale_model_downshift_compaction_and_strips_gpt_reas
     let (proxy, endpoint, token) = provider.start_proxy("sess-codex-remap").await.unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
-    // 1) Main /responses receives stale gpt-6.2-sol from Codex model_downshift compaction.
+    // 1) Main /responses receives stale gpt-6.2-sol from Codex model_downshift pre_turn compaction.
     let resp1 = client
         .post(format!("{endpoint}/responses"))
         .header("authorization", format!("Bearer {token}"))
@@ -2375,13 +2370,16 @@ async fn codex_proxy_remaps_stale_model_downshift_compaction_and_strips_gpt_reas
         .unwrap();
     assert_eq!(resp1.status(), StatusCode::OK);
 
-    // 2) Subagent /sub/responses also remaps a leaked gpt-6.2-sol model to subagent's Gemini model.
+    // 2) Subagent /sub/responses compaction also remaps leaked gpt-6.2-sol to subagent's model.
     let resp2 = client
         .post(format!("{endpoint}/sub/responses"))
         .header("authorization", format!("Bearer {token}"))
         .json(&json!({
             "model": "gpt-6.2-sol",
             "reasoning": { "effort": "medium", "context": "all_turns" },
+            "client_metadata": {
+                "x-codex-turn-metadata": "{\"request_kind\":\"compaction\",\"compaction\":{\"trigger\":\"auto\",\"reason\":\"model_downshift\",\"phase\":\"pre_turn\"}}"
+            },
             "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "sub"}]}]
         }))
         .send()
@@ -2389,12 +2387,12 @@ async fn codex_proxy_remaps_stale_model_downshift_compaction_and_strips_gpt_reas
         .unwrap();
     assert_eq!(resp2.status(), StatusCode::OK);
 
-    // 3) Valid in-catalog model (gemini-4-neon) is forwarded as-is without overwriting.
+    // 3) Normal (non-compaction) request with a brand-new custom model NOT in modelCatalog passes through untouched.
     let resp3 = client
         .post(format!("{endpoint}/responses"))
         .header("authorization", format!("Bearer {token}"))
         .json(&json!({
-            "model": "gemini-4-neon",
+            "model": "gemini-5-experimental-preview",
             "reasoning": { "effort": "high", "summary": "auto" },
             "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
         }))
@@ -2403,8 +2401,31 @@ async fn codex_proxy_remaps_stale_model_downshift_compaction_and_strips_gpt_reas
         .unwrap();
     assert_eq!(resp3.status(), StatusCode::OK);
 
+    // 4) If upstream still fails during pre_turn compaction, error body clearly surfaces the compaction stage.
+    let resp4 = client
+        .post(format!("{endpoint}/responses"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "model": "gpt-6.2-sol",
+            "client_metadata": {
+                "x-codex-turn-metadata": "{\"request_kind\":\"compaction\",\"compaction\":{\"trigger\":\"auto\",\"reason\":\"model_downshift\",\"phase\":\"pre_turn\"}}"
+            },
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "trigger-compact-error"}]}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp4.status(), StatusCode::BAD_REQUEST);
+    let err4: Value = resp4.json().await.unwrap();
+    let err4_msg = err4["error"]["message"].as_str().unwrap_or("");
+    assert!(err4_msg.contains("Codex 预压缩阶段"));
+    assert!(err4_msg.contains("pre_turn"));
+    assert!(err4_msg.contains("model_downshift"));
+    assert!(err4_msg.contains("模型: gemini-4-carbon，原请求: gpt-6.2-sol"));
+    assert!(err4_msg.contains("upstream compaction rejected"));
+
     let seen = seen_bodies.lock().await.clone();
-    assert_eq!(seen.len(), 3);
+    assert_eq!(seen.len(), 4);
     assert_eq!(seen[0]["model"], "gemini-4-carbon");
     assert_eq!(seen[0]["reasoning"]["effort"], "high");
     assert!(seen[0]["reasoning"].get("context").is_none());
@@ -2413,8 +2434,10 @@ async fn codex_proxy_remaps_stale_model_downshift_compaction_and_strips_gpt_reas
     assert_eq!(seen[1]["reasoning"]["effort"], "medium");
     assert!(seen[1]["reasoning"].get("context").is_none());
 
-    assert_eq!(seen[2]["model"], "gemini-4-neon");
+    assert_eq!(seen[2]["model"], "gemini-5-experimental-preview");
     assert_eq!(seen[2]["reasoning"]["summary"], "auto");
+
+    assert_eq!(seen[3]["model"], "gemini-4-carbon");
 
     drop(proxy);
     srv.abort();
