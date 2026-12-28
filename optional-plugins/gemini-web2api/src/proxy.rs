@@ -26,7 +26,9 @@ pub const HEALTH_PATH: &str = "/__multicc_plugin_health";
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_REQUEST_BODY: usize = 32 * 1024 * 1024;
 const MAX_CHUNK: usize = 16 * 1024 * 1024;
-const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(600);
+const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(900);
+const RESPONSES_SSE_KEEPALIVE_EVENT: &[u8] =
+    b"event: keepalive\ndata: {\"type\":\"keepalive\"}\n\n";
 
 fn is_hop_by_hop(lower_name: &str) -> bool {
     matches!(
@@ -133,13 +135,70 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, cap: usize) -> Result<Vec<u8>, 
     }
 }
 
+fn is_responses_sse(target_path: &str, resp_headers: &[(String, String)]) -> bool {
+    let is_responses_path = target_path == "/v1/responses"
+        || target_path.ends_with("/v1/responses")
+        || target_path == "/responses";
+    let is_event_stream = header_value(resp_headers, "content-type")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"));
+    is_responses_path && is_event_stream
+}
+
+fn push_tail_bytes(tail: &mut Vec<u8>, bytes: &[u8]) {
+    if bytes.len() >= 4 {
+        tail.clear();
+        tail.extend_from_slice(&bytes[bytes.len() - 4..]);
+    } else {
+        let keep = 4usize.saturating_sub(bytes.len());
+        if tail.len() > keep {
+            let drain = tail.len() - keep;
+            tail.drain(..drain);
+        }
+        tail.extend_from_slice(bytes);
+    }
+}
+
+fn ends_sse_frame(bytes: &[u8]) -> bool {
+    bytes.ends_with(b"\n\n") || bytes.ends_with(b"\r\n\r\n")
+}
+
+/// 判断一个完整 SSE 帧是否纯由注释保活行（如 `: ping\n\n`）组成。
+/// Responses API 客户端（如 Codex `eventsource-stream`）会丢弃 `:` 注释行而不重置
+/// `stream_idle_timeout_ms`；在帧边界把它转换成标准 `keepalive` 事件即可真正保活。
+fn is_sse_comment_keepalive_frame(frame: &[u8]) -> bool {
+    if !ends_sse_frame(frame) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(frame) else {
+        return false;
+    };
+    let mut saw_comment = false;
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        if !line.starts_with(':') {
+            return false;
+        }
+        saw_comment = true;
+    }
+    saw_comment
+}
+
 /// 流式转发 chunked 上游响应：逐块解码、逐块编码下发、及时 flush（SSE 不被缓冲）。
 /// 块大小以尺寸行声明为准、按声明长度分片拷贝，不整包进内存、不设请求侧的单块上限；
 /// 终止块（0）必须原样下发——只靠 EOF 收尾会被严格客户端判为提前截断（IncompleteRead）。
-fn stream_chunked_response<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<u64, String> {
+fn stream_chunked_response<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    rewrite_responses_keepalive: bool,
+) -> Result<u64, String> {
     let mut total: u64 = 0;
     let mut line = String::new();
     let mut buf = [0u8; 8192];
+    let mut tail: Vec<u8> = Vec::with_capacity(4);
+    let mut at_frame_boundary = true;
     loop {
         line.clear();
         let n = reader.read_line(&mut line).map_err(|e| format!("读上游 chunk 尺寸失败：{e}"))?;
@@ -159,6 +218,29 @@ fn stream_chunked_response<R: BufRead, W: Write>(reader: &mut R, writer: &mut W)
             writer.flush().map_err(|e| format!("刷回客户端失败：{e}"))?;
             return Ok(total);
         }
+        if rewrite_responses_keepalive && at_frame_boundary && size <= 64 {
+            let len = size as usize;
+            let mut small = [0u8; 64];
+            reader
+                .read_exact(&mut small[..len])
+                .map_err(|e| format!("读上游 chunk 失败：{e}"))?;
+            consume_chunk_line_end(reader)?;
+            push_tail_bytes(&mut tail, &small[..len]);
+            at_frame_boundary = ends_sse_frame(&tail);
+            let out_slice = if is_sse_comment_keepalive_frame(&small[..len]) {
+                RESPONSES_SSE_KEEPALIVE_EVENT
+            } else {
+                &small[..len]
+            };
+            writer
+                .write_all(format!("{:x}\r\n", out_slice.len()).as_bytes())
+                .map_err(|e| format!("写回客户端失败：{e}"))?;
+            writer.write_all(out_slice).map_err(|e| format!("写回客户端失败：{e}"))?;
+            writer.write_all(b"\r\n").map_err(|e| format!("写回客户端失败：{e}"))?;
+            writer.flush().map_err(|e| format!("刷回客户端失败：{e}"))?;
+            total = total.saturating_add(out_slice.len() as u64);
+            continue;
+        }
         writer
             .write_all(format!("{size:x}\r\n").as_bytes())
             .map_err(|e| format!("写回客户端失败：{e}"))?;
@@ -169,9 +251,15 @@ fn stream_chunked_response<R: BufRead, W: Write>(reader: &mut R, writer: &mut W)
             if read == 0 {
                 return Err("上游 chunked 响应提前结束（EOF）".to_string());
             }
+            if rewrite_responses_keepalive {
+                push_tail_bytes(&mut tail, &buf[..read]);
+            }
             writer.write_all(&buf[..read]).map_err(|e| format!("写回客户端失败：{e}"))?;
             writer.flush().map_err(|e| format!("刷回客户端失败：{e}"))?;
             remaining -= read as u64;
+        }
+        if rewrite_responses_keepalive {
+            at_frame_boundary = ends_sse_frame(&tail);
         }
         consume_chunk_line_end(reader)?;
         writer.write_all(b"\r\n").map_err(|e| format!("写回客户端失败：{e}"))?;
@@ -513,7 +601,8 @@ fn handle_connection(stream: TcpStream, peer: std::net::SocketAddr, shared: Arc<
         if send_response_head(&mut writer, &status_line, &resp_headers, Framing::Chunked).is_err() {
             return;
         }
-        if let Err(e) = stream_chunked_response(&mut up_reader, &mut writer) {
+        let rewrite_keepalive = is_responses_sse(target_path, &resp_headers);
+        if let Err(e) = stream_chunked_response(&mut up_reader, &mut writer, rewrite_keepalive) {
             log::throttled("forward-stream", &format!("转发响应流中断：{e}"), Duration::from_secs(60));
         }
         return;
@@ -680,7 +769,7 @@ mod tests {
         // 终止块必须下发：只靠连接 EOF 收尾会被严格客户端判为提前截断。
         let mut input = Cursor::new(b"5\r\nhello\r\n0\r\nX-T: 1\r\n\r\n".to_vec());
         let mut out: Vec<u8> = Vec::new();
-        let total = stream_chunked_response(&mut input, &mut out).unwrap();
+        let total = stream_chunked_response(&mut input, &mut out, false).unwrap();
         assert_eq!(total, 5);
         assert_eq!(out, b"5\r\nhello\r\n0\r\n\r\n".to_vec());
     }
@@ -695,7 +784,7 @@ mod tests {
         let expected = input.clone();
         let mut reader = Cursor::new(input);
         let mut out: Vec<u8> = Vec::new();
-        let total = stream_chunked_response(&mut reader, &mut out).unwrap();
+        let total = stream_chunked_response(&mut reader, &mut out, false).unwrap();
         assert_eq!(total as usize, size);
         assert_eq!(out, expected);
     }
@@ -837,5 +926,65 @@ mod tests {
 
         forward_thread.join().unwrap();
         upstream_thread.join().unwrap();
+    }
+
+    #[test]
+    fn responses_sse_rewrites_comment_keepalive_only_at_frame_boundary() {
+        fn chunk(bytes: &[u8]) -> Vec<u8> {
+            let mut v = format!("{:x}\r\n", bytes.len()).into_bytes();
+            v.extend_from_slice(bytes);
+            v.extend_from_slice(b"\r\n");
+            v
+        }
+
+        let created = b"event: response.created\ndata: {\"type\":\"response.created\"}\n\n";
+        let comment_ping = b": ping\n\n";
+        // 多块拼接的普通 data 帧：第一块未以 \n\n 结束，第二块即便以 `: ping\n\n` 开头也绝不能误改写。
+        let partial_data_part1 = b"event: response.output_text.delta\ndata: {\"delta\":\"hello";
+        let partial_data_part2 = b": ping\"}\n\n";
+        let after_boundary_ping = b": keepalive\r\n\r\n";
+
+        let mut upstream = Vec::new();
+        upstream.extend_from_slice(&chunk(created));
+        upstream.extend_from_slice(&chunk(comment_ping));
+        upstream.extend_from_slice(&chunk(partial_data_part1));
+        upstream.extend_from_slice(&chunk(partial_data_part2));
+        upstream.extend_from_slice(&chunk(after_boundary_ping));
+        upstream.extend_from_slice(b"0\r\n\r\n");
+
+        // 1) Responses SSE 开启改写：边界上的注释保活帧转为标准 keepalive 事件，分片 data 帧原样保留。
+        let mut out_rewritten = Vec::new();
+        stream_chunked_response(&mut Cursor::new(upstream.clone()), &mut out_rewritten, true).unwrap();
+        let decoded_rewritten = read_chunked_body(&mut Cursor::new(out_rewritten), 1024 * 1024).unwrap();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(created);
+        expected.extend_from_slice(RESPONSES_SSE_KEEPALIVE_EVENT);
+        expected.extend_from_slice(partial_data_part1);
+        expected.extend_from_slice(partial_data_part2);
+        expected.extend_from_slice(RESPONSES_SSE_KEEPALIVE_EVENT);
+        assert_eq!(
+            String::from_utf8(decoded_rewritten).unwrap(),
+            String::from_utf8(expected).unwrap()
+        );
+
+        // 2) 非 Responses 路径（如 chat/completions）关闭改写：原样透传 `: ping\n\n`。
+        let mut out_passthrough = Vec::new();
+        stream_chunked_response(&mut Cursor::new(upstream), &mut out_passthrough, false).unwrap();
+        let decoded_passthrough = read_chunked_body(&mut Cursor::new(out_passthrough), 1024 * 1024).unwrap();
+        let mut expected_raw = Vec::new();
+        expected_raw.extend_from_slice(created);
+        expected_raw.extend_from_slice(comment_ping);
+        expected_raw.extend_from_slice(partial_data_part1);
+        expected_raw.extend_from_slice(partial_data_part2);
+        expected_raw.extend_from_slice(after_boundary_ping);
+        assert_eq!(decoded_passthrough, expected_raw);
+
+        // 3) 路由与 Content-Type 判定。
+        let sse_headers = vec![("Content-Type".to_string(), "text/event-stream; charset=utf-8".to_string())];
+        let json_headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+        assert!(is_responses_sse("/v1/responses", &sse_headers));
+        assert!(is_responses_sse("/services/gemini-web2api/v1/responses", &sse_headers));
+        assert!(!is_responses_sse("/v1/chat/completions", &sse_headers));
+        assert!(!is_responses_sse("/v1/responses", &json_headers));
     }
 }

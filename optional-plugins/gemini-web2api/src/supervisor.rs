@@ -147,24 +147,6 @@ fn do_bind(cfg: &Config) -> Result<Value, String> {
         return Err("egress 没有返回代理地址".to_string());
     }
     let name = cfg.isolation_proxy_name();
-    let proxy_id = match client::find_proxy_raw(cfg, &name)? {
-        Some((existing_id, existing_url, enabled, fail_count))
-            if existing_id > 0 && existing_url == proxy_url && enabled && fail_count == 0 =>
-        {
-            existing_id
-        }
-        Some((existing_id, _, _, _)) => {
-            // 机器重启或隔离出口重拉起后动态端口可能已变，或者旧条目曾累计失败：重建条目刷新 URL 与健康度。
-            if existing_id > 0 {
-                let _ = client::delete_proxy(cfg, existing_id);
-            }
-            client::create_proxy(cfg, &name, &proxy_url)?
-        }
-        None => client::create_proxy(cfg, &name, &proxy_url)?,
-    };
-    if proxy_id == 0 {
-        return Err("代理条目没有拿到 id".to_string());
-    }
     let account = client::keeper_account(cfg)?;
     if account.get("found").and_then(Value::as_bool) != Some(true) {
         return Err(format!(
@@ -172,7 +154,33 @@ fn do_bind(cfg: &Config) -> Result<Value, String> {
             cfg.keeper_label
         ));
     }
+    let existing = client::find_proxy_raw(cfg, &name)?;
+    let (proxy_id, stale_id) = match existing {
+        // URL 未变、仍启用且未达到冷却阈值（fail_count < 3）时直接复用原条目，避免单次超时触发删建抖动。
+        Some((existing_id, existing_url, enabled, fail_count))
+            if existing_id > 0 && existing_url == proxy_url && enabled && fail_count < 3 =>
+        {
+            (existing_id, None)
+        }
+        // 动态端口已变、被冷却禁用或连续失败达阈值：先新建并改绑账号，再删旧条目，避免删建窗口期账号指向悬空 proxy_id。
+        Some((existing_id, _, _, _)) => {
+            let new_id = client::create_proxy(cfg, &name, &proxy_url)?;
+            let old = if existing_id > 0 && existing_id != new_id {
+                Some(existing_id)
+            } else {
+                None
+            };
+            (new_id, old)
+        }
+        None => (client::create_proxy(cfg, &name, &proxy_url)?, None),
+    };
+    if proxy_id == 0 {
+        return Err("代理条目没有拿到 id".to_string());
+    }
     client::bind_account(cfg, &account, proxy_id)?;
+    if let Some(old_id) = stale_id {
+        let _ = client::delete_proxy(cfg, old_id);
+    }
     Ok(json!({
         "proxyId": proxy_id,
         "proxyName": name,
@@ -360,10 +368,11 @@ fn tick(shared: &Shared, ls: &mut LoopState) {
             }
         }
     }
-    // 已绑定隔离出口时：进程首次巡检（如机器重启后）或代理条目累计报错时，自动重拉起出口并同步最新动态端口。
+    // 已绑定隔离出口时：进程首次巡检（如机器重启后）或代理被禁用/连续报错达冷却阈值时，自动重拉起出口并同步最新动态端口。
     if health_ok && !identity.is_empty() && isolation_bound {
         let proxy_fails = bound_proxy.get("failCount").and_then(Value::as_i64).unwrap_or(0);
-        let need_ensure = ls.isolation_ensured_identity != identity || proxy_fails > 0;
+        let proxy_enabled = bound_proxy.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        let need_ensure = ls.isolation_ensured_identity != identity || !proxy_enabled || proxy_fails >= 3;
         let cooldown_ok = ls
             .last_isolation_ensure_at
             .map(|t| t.elapsed() >= Duration::from_secs(60))
