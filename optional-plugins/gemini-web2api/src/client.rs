@@ -186,6 +186,7 @@ pub fn runtime_config(cfg: &Config) -> Result<Value, String> {
         "retryAttempts": pick("retry_attempts"),
         "retryOnTimeout": pick("retry_on_timeout"),
         "retryDelaySec": pick("retry_delay_sec"),
+        "streamKeepaliveSec": pick("stream_keepalive_sec"),
         "streamIdleTimeoutSec": pick("stream_idle_timeout_sec"),
         "strictModel": pick("strict_model"),
         "strictProxyBinding": pick("strict_proxy_binding"),
@@ -213,6 +214,26 @@ pub fn proxies(cfg: &Config) -> Result<Vec<Value>, String> {
             })
         })
         .collect())
+}
+
+/// 内部绑定对账专用：按名称查找代理条目的原始 URL 与状态（裸 URL 不外露到 status/日志）。
+pub fn find_proxy_raw(cfg: &Config, target_name: &str) -> Result<Option<(i64, String, bool, i64)>, String> {
+    let token = admin_token(cfg)?;
+    let (code, body, text) = request("GET", &url(cfg, "/admin/api/proxies"), Some(&token), None)?;
+    if code != 200 {
+        return Err(format!("HTTP {code} {}", error_field(&text)).trim().to_string());
+    }
+    let items = body.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+    for item in &items {
+        if item.get("name").and_then(Value::as_str) == Some(target_name) {
+            let id = item.get("id").and_then(Value::as_i64).unwrap_or(0);
+            let raw_url = item.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+            let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let fail_count = item.get("fail_count").and_then(Value::as_i64).unwrap_or(0);
+            return Ok(Some((id, raw_url, enabled, fail_count)));
+        }
+    }
+    Ok(None)
 }
 
 pub fn create_proxy(cfg: &Config, name: &str, proxy_url: &str) -> Result<i64, String> {

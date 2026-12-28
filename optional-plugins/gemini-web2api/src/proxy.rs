@@ -316,7 +316,13 @@ fn stream_until_eof_chunked<R: Read, W: Write>(reader: &mut R, writer: &mut W) -
 
 fn handle_connection(stream: TcpStream, peer: std::net::SocketAddr, shared: Arc<Shared>) {
     let cfg = shared.config();
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    // macOS / BSD 上 accept(2) 产出的连接会继承监听套接字的 O_NONBLOCK；
+    // 必须显式切回阻塞模式，否则大请求体分片到达或下行慢网背压时会立即触发 EAGAIN (os error 35)，
+    // 且 set_read_timeout / set_write_timeout 在非阻塞套接字上不生效。
+    if stream.set_nonblocking(false).is_err() {
+        return;
+    }
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
     let mut writer = match stream.try_clone() {
         Ok(w) => w,
@@ -620,6 +626,7 @@ pub fn run(shared: Arc<Shared>) {
         match &current {
             Some((_, listener)) => match listener.accept() {
                 Ok((stream, peer)) => {
+                    let _ = stream.set_nonblocking(false);
                     let sh = shared.clone();
                     std::thread::spawn(move || handle_connection(stream, peer, sh));
                 }
@@ -755,5 +762,80 @@ mod tests {
             .map(|(n, v)| format!("{n}: {v}"))
             .collect();
         assert_eq!(kept, vec!["Authorization: Bearer x".to_string(), "X-Custom: a folded".to_string()]);
+    }
+
+    #[test]
+    fn nonblocking_listener_forwards_large_fragmented_request_body() {
+        use std::io::{Read as _, Write as _};
+        // 复现 macOS/BSD 上非阻塞 TcpListener accept 后子连接继承 O_NONBLOCK 的场景：
+        // 512 KiB 请求体拆成多段带间隔写入，转发器必须完整阻塞读取并原样送到上游，不能报 os error 35。
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let body_size: usize = 512 * 1024;
+
+        let upstream_thread = std::thread::spawn(move || {
+            let (mut up_conn, _) = upstream_listener.accept().unwrap();
+            up_conn.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut reader = BufReader::new(up_conn.try_clone().unwrap());
+            let head = read_head_lines(&mut reader, true).unwrap();
+            let headers = parse_header_lines(&head[1..]);
+            let len: usize = header_value(&headers, "content-length").unwrap().parse().unwrap();
+            let mut received = vec![0u8; len];
+            reader.read_exact(&mut received).unwrap();
+            assert_eq!(received.len(), body_size);
+            assert!(received.iter().all(|&b| b == b'x'));
+            let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+            up_conn.write_all(resp).unwrap();
+            up_conn.flush().unwrap();
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!("gw2api-proxy-nb-{}", std::process::id()));
+        let mut cfg = crate::config::Config::default_for(&tmp_dir);
+        cfg.host = "127.0.0.1".to_string();
+        cfg.port = upstream_port as u32;
+        let shared = Arc::new(Shared::new(tmp_dir, cfg, None));
+
+        let forward_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        forward_listener.set_nonblocking(true).unwrap();
+        let forward_addr = forward_listener.local_addr().unwrap();
+
+        let sh = shared.clone();
+        let forward_thread = std::thread::spawn(move || loop {
+            match forward_listener.accept() {
+                Ok((stream, peer)) => {
+                    handle_connection(stream, peer, sh);
+                    break;
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("accept failed: {e}"),
+            }
+        });
+
+        let mut client = TcpStream::connect(forward_addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let req_head = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: {forward_addr}\r\nContent-Type: application/json\r\nContent-Length: {body_size}\r\nConnection: close\r\n\r\n"
+        );
+        client.write_all(req_head.as_bytes()).unwrap();
+        client.flush().unwrap();
+        let chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(8));
+            client.write_all(&chunk).unwrap();
+            client.flush().unwrap();
+        }
+        let mut resp_bytes = Vec::new();
+        client.read_to_end(&mut resp_bytes).unwrap();
+        let resp_text = String::from_utf8_lossy(&resp_bytes);
+        assert!(
+            resp_text.starts_with("HTTP/1.1 200 OK"),
+            "unexpected forward response: {resp_text}"
+        );
+        assert!(resp_text.ends_with("{\"ok\":true}"));
+
+        forward_thread.join().unwrap();
+        upstream_thread.join().unwrap();
     }
 }
