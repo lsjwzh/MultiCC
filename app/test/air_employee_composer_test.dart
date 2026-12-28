@@ -145,7 +145,7 @@ void main() {
   });
 
   for (final language in ['zh', 'en']) {
-    testWidgets('员工编辑保留已有密钥设置并说明尚未生效 ($language)', (tester) async {
+    testWidgets('员工编辑默认只显示基本字段并保留已有密钥和设备配置 ($language)', (tester) async {
       I18n.switchLang(language);
       addTearDown(() => I18n.switchLang('zh'));
       SharedPreferences.setMockInitialValues({'multicc_host': 'http://localhost:3000'});
@@ -155,12 +155,13 @@ void main() {
         Map<String, dynamic> body;
         if (request.method == 'PATCH') {
           update = jsonDecode(request.body) as Map<String, dynamic>;
-          body = {'ok': true};
+          body = {'ok': true, 'employee': {'id': 'emp_1'}};
         } else if (request.url.path == '/api/employees') {
           body = {'ok':true, 'employees':[{'id':'emp_1', 'name':'小林'}]};
         } else if (request.url.path == '/api/employees/emp_1') {
           body = {'ok':true, 'employee':{'id':'emp_1','name':'小林','version':3,
-            'secretsPolicy':'allowlist','allowedSecrets':['EXAMPLE_KEY']},
+            'secretsPolicy':'allowlist','allowedSecrets':['EXAMPLE_KEY'],
+            'resourceLocks':[{'key':'vmos:test','holdOnWaiting':true,'ttlMinutes':20}]},
             'memory':{'entries':[]},'suggestions':[],'activeLeases':[]};
         } else {
           body = {'ok':true,'page':1,'pages':1,'total':0,'tasks':[]};
@@ -170,14 +171,25 @@ void main() {
       await tester.pumpWidget(MaterialApp(home: AirEmployeesScreen(settings:settings, httpClient:client)));
       await tester.pumpAndSettle();
       await tester.tap(find.text('小林')); await tester.pumpAndSettle();
+      expect(find.text(t('airEmpLocksTitle')), findsNothing);
       await tester.tap(find.text(t('airEmpEdit'))); await tester.pumpAndSettle();
-      expect(find.text(t('airEmpSecretsUnavailable')), findsOneWidget);
+      expect(find.byType(TextFormField), findsNWidgets(2));
+      expect(find.text(t('airEmpName')), findsOneWidget);
+      expect(find.text(t('airEmpPrompt')), findsOneWidget);
+      final more = find.text(t('airEmpMoreSettings'));
+      await tester.tap(more); await tester.pumpAndSettle();
+      expect(find.text(t('airEmpSkillsPolicy')), findsOneWidget);
+      expect(find.text(t('airEmpAllowedSkills')), findsNothing);
+      expect(find.text(t('airEmpSecretsUnavailable')), findsNothing);
       expect(find.text(t('airEmpSecretsPolicy')), findsNothing);
       expect(find.text(t('airEmpAllowedSecrets')), findsNothing);
+      expect(find.textContaining('vmos:test'), findsNothing);
+      await tester.tap(more); await tester.pumpAndSettle();
       await tester.tap(find.text(t('airEmpSave'))); await tester.pumpAndSettle();
       expect(update?['expectedVersion'], 3);
       expect(update!.containsKey('secretsPolicy'), isFalse);
       expect(update!.containsKey('allowedSecrets'), isFalse);
+      expect(update!.containsKey('resourceLocks'), isFalse);
     });
   }
 }
