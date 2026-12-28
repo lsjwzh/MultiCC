@@ -134,6 +134,9 @@ jobs:
             echo "MULTICC_PREBUILT_MACOS_AGENT_DIR=$RUNNER_TEMP/multicc-macos-agent-prebuilt"
             echo "CARGO_TARGET_DIR=$WORKSPACE_ROOT/native/target"
             echo "CARGO_BUILD_BUILD_DIR=$WORKSPACE_ROOT/native/target"
+            if [ "${{ matrix.native_platform }}" = "darwin" ]; then
+              echo "MACOSX_DEPLOYMENT_TARGET=11.0"
+            fi
           } >> "$GITHUB_ENV"
 
       - uses: actions/setup-node@v4
@@ -339,6 +342,14 @@ jobs:
               { echo "::error::standalone bundle carries other platforms' plugin binaries: $entry"; exit 1; }
           done
 
+      - name: 校验 macOS 二进制最低系统版本 (minos <= 11.0)
+        if: matrix.native_platform == 'darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          resources="dist-standalone/multicc-standalone-$version-darwin-${{ matrix.arch }}/MultiCC.app/Contents/Resources"
+          node scripts/check-macos-minos.js --max 11.0             "$resources/multicc-standalone"             "$resources/app-server/native/prebuilt/darwin-${{ matrix.arch }}/multicc-gateway"             "$resources/app-server/native/prebuilt/darwin-${{ matrix.arch }}/multicc-writer"             "$resources/app-server/native/prebuilt/darwin-${{ matrix.arch }}/restart-supervisor"             "$resources/app-server/native/prebuilt/darwin-${{ matrix.arch }}/multicc-cdpd"             "$resources/app-server/native/prebuilt/darwin-${{ matrix.arch }}/multicc-remote"             "$resources/app-server/plugins/chrome-proxy-launcher/bin/darwin-${{ matrix.arch }}/chrome-proxy-launcher"             "$resources/app-server/scripts/macos-agent/prebuilt/MultiCCAgent"
 
       # The bundle is only "built" until someone boots it. This runs the real
       # entry points (start/status/stop through the shipped launcher) on every
