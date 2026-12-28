@@ -27,6 +27,7 @@ jobs:
         with:
           workspaces: native
           shared-key: core-tests-linux
+          cache-workspace-crates: true
       - name: Extract tagged release notes
         if: startsWith(github.ref, 'refs/tags/v')
         run: cargo run --locked --quiet --manifest-path native/Cargo.toml -p multicc-core --bin release-notes -- "$GITHUB_REF_NAME" CHANGELOG.md "$RUNNER_TEMP/release-notes.md"

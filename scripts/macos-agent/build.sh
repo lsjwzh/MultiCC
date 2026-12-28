@@ -44,16 +44,33 @@ trap 'rm -rf "$WORK"' EXIT
 # named main.swift; compile a copy under that name.
 cp "$SRC" "$WORK/main.swift"
 SLICES=""
+build_slice() {
+  slice_arch="$1"
+  xcrun clang -O2 -fobjc-arc -target "$slice_arch-apple-macos11.0" -c "$BRIDGE" -o "$WORK/$slice_arch-bridge.o"
+  xcrun clang -O2 -fobjc-arc -target "$slice_arch-apple-macos11.0" -c "$VDisplay_BRIDGE" -o "$WORK/$slice_arch-vdisplay.o"
+  # shellcheck disable=SC2086
+  xcrun swiftc -O -target "$slice_arch-apple-macos11.0" -import-objc-header "$HEADER" $WEAK \
+    -o "$WORK/$slice_arch" "$WORK/main.swift" "$SRC_H264" "$SRC_REMOTE" "$SRC_PERMISSIONS" "$SRC_OVERLAY" "$SRC_POLICY" \
+    "$WORK/$slice_arch-bridge.o" "$WORK/$slice_arch-vdisplay.o"
+}
+PIDS=""
 for arch in "$@"; do
   case "$arch" in arm64|x86_64) ;; *) echo "build.sh: unsupported arch $arch" >&2; exit 2 ;; esac
-  xcrun clang -O2 -fobjc-arc -target "$arch-apple-macos11.0" -c "$BRIDGE" -o "$WORK/$arch-bridge.o"
-  xcrun clang -O2 -fobjc-arc -target "$arch-apple-macos11.0" -c "$VDisplay_BRIDGE" -o "$WORK/$arch-vdisplay.o"
-  # shellcheck disable=SC2086
-  xcrun swiftc -O -target "$arch-apple-macos11.0" -import-objc-header "$HEADER" $WEAK \
-    -o "$WORK/$arch" "$WORK/main.swift" "$SRC_H264" "$SRC_REMOTE" "$SRC_PERMISSIONS" "$SRC_OVERLAY" "$SRC_POLICY" \
-    "$WORK/$arch-bridge.o" "$WORK/$arch-vdisplay.o"
   SLICES="$SLICES $WORK/$arch"
+  if [ $# -gt 1 ]; then
+    build_slice "$arch" &
+    PIDS="$PIDS $!"
+  else
+    build_slice "$arch"
+  fi
 done
+if [ -n "$PIDS" ]; then
+  FAILED=0
+  for pid in $PIDS; do
+    wait "$pid" || FAILED=1
+  done
+  [ "$FAILED" -eq 0 ] || exit 1
+fi
 # shellcheck disable=SC2086
 if [ $# -eq 1 ]; then cp "$WORK/$1" "$OUT"; else lipo -create $SLICES -output "$OUT"; fi
 chmod 0755 "$OUT"

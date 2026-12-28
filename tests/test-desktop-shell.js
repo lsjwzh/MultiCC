@@ -1217,6 +1217,55 @@ test('macOS Agent release staging refuses missing identities and stale signed bu
   }
 });
 
+test('macOS Agent staging reuses cached prebuilt binary only when source hash matches', { skip: process.platform === 'win32' }, () => {
+  const crypto = require('node:crypto');
+  const { prebuildMacosAgent } = require('../scripts/standalone-bundle');
+  const dir = tmpdir('multicc-agent-cache-');
+  const agentDir = path.join(dir, 'scripts', 'macos-agent');
+  const cacheDir = path.join(dir, 'agent-cache');
+  fs.mkdirSync(agentDir, { recursive: true });
+  fs.mkdirSync(path.join(cacheDir, 'MultiCC Agent.app'), { recursive: true });
+  const files = ['MultiCCAgent.swift', 'LidBrightnessBridge.h', 'LidBrightnessBridge.m', 'MultiCCAgentH264.swift', 'AgentPermissions.swift', 'MultiCCAgentRemoteInput.swift'];
+  const hash = crypto.createHash('sha256');
+  for (const file of files) {
+    const content = `// fixture ${file}\n`;
+    fs.writeFileSync(path.join(agentDir, file), content);
+    hash.update(content);
+  }
+  const sum = hash.digest('hex');
+  fs.writeFileSync(path.join(agentDir, 'build.sh'), '#!/bin/sh\nexit 99\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(cacheDir, 'MultiCCAgent'), '#!/bin/sh\necho cached\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(cacheDir, 'source.sha256'), `${sum}\n`);
+  fs.writeFileSync(path.join(cacheDir, 'release-signature-required'), '1\n');
+  const oldCache = process.env.MULTICC_PREBUILT_MACOS_AGENT_DIR;
+  const oldIdentity = process.env.MULTICC_AGENT_RELEASE_IDENTITY;
+  const oldRequired = process.env.MULTICC_AGENT_REQUIRE_RELEASE_SIGNATURE;
+  try {
+    delete process.env.MULTICC_AGENT_RELEASE_IDENTITY;
+    delete process.env.MULTICC_AGENT_REQUIRE_RELEASE_SIGNATURE;
+    process.env.MULTICC_PREBUILT_MACOS_AGENT_DIR = cacheDir;
+    const res = prebuildMacosAgent({ serverDir: dir, hostPlatform: 'darwin', logger: { log() {} } });
+    assert.equal(res.reused, true);
+    assert.equal(res.sum, sum);
+    const out = path.join(agentDir, 'prebuilt');
+    assert.equal(fs.readFileSync(path.join(out, 'source.sha256'), 'utf8').trim(), sum);
+    assert.equal(fs.existsSync(path.join(out, 'MultiCC Agent.app')), false);
+    assert.equal(fs.existsSync(path.join(out, 'release-signature-required')), false);
+
+    // Changing any source file invalidates the cache and falls through to build.sh.
+    fs.writeFileSync(path.join(agentDir, files[0]), '// modified\n');
+    assert.throws(() => prebuildMacosAgent({ serverDir: dir, hostPlatform: 'darwin', logger: { log() {} } }), /exit 99/);
+  } finally {
+    if (oldCache === undefined) delete process.env.MULTICC_PREBUILT_MACOS_AGENT_DIR;
+    else process.env.MULTICC_PREBUILT_MACOS_AGENT_DIR = oldCache;
+    if (oldIdentity === undefined) delete process.env.MULTICC_AGENT_RELEASE_IDENTITY;
+    else process.env.MULTICC_AGENT_RELEASE_IDENTITY = oldIdentity;
+    if (oldRequired === undefined) delete process.env.MULTICC_AGENT_REQUIRE_RELEASE_SIGNATURE;
+    else process.env.MULTICC_AGENT_REQUIRE_RELEASE_SIGNATURE = oldRequired;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('desktop-release workflow: three native runners, publishes before Android, secrets only as env', () => {
   const wf = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'desktop-release.yml'), 'utf8');
   for (const os of ['macos-latest', 'windows-latest', 'ubuntu-24.04', 'ubuntu-24.04-arm']) {

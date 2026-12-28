@@ -14,17 +14,36 @@ on:
   push:
     tags: ['v*.*.*']
   workflow_dispatch:
+    inputs:
+      target:
+        description: '手动验证目标平台（正式 tag 始终构建全部 5 个平台）'
+        type: choice
+        default: all
+        options:
+          - all
+          - macos-arm64
+          - macos-x64
+          - windows
+          - linux-x64
+          - linux-arm64
+      skip_gates:
+        description: '手动验证时跳过门禁（正式 tag 始终运行全部门禁）'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 env:
-  CARGO_BUILD_JOBS: "4"
   RUST_TEST_THREADS: "4"
-  CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
-  CARGO_PROFILE_RELEASE_LTO: "thin"
+  # 正式构建采用 opt-level=2 + lto=off + codegen-units=256（与 rust-kernels 和
+  # Dockerfile 一致），避免 ThinLTO+O3 在 6 个 Rust 二进制上产生 10+ 分钟链接开销；
+  # 关闭 incremental 以保持 CI rust-cache 体积紧凑可复用。
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+  CARGO_PROFILE_RELEASE_LTO: "off"
   CARGO_PROFILE_RELEASE_INCREMENTAL: "false"
-  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256"
+  CARGO_PROFILE_RELEASE_STRIP: "symbols"
 
 concurrency:
   group: desktop-release-${{ github.ref }}
@@ -32,13 +51,47 @@ concurrency:
 
 
 jobs:
+  select-targets:
+    name: 选择构建目标
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - id: select
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+          const all = [
+            { os: 'macos-latest', platform: 'macos', native_platform: 'darwin', arch: 'arm64', target: 'aarch64-apple-darwin', artifact_id: 'macos-arm64', desktop: true },
+            { os: 'macos-latest', platform: 'macos', native_platform: 'darwin', arch: 'x64', target: 'x86_64-apple-darwin', artifact_id: 'macos-x64', desktop: true },
+            { os: 'windows-latest', platform: 'windows', native_platform: 'win32', arch: 'x64', target: 'x86_64-pc-windows-msvc', artifact_id: 'windows', desktop: true },
+            { os: 'ubuntu-24.04', platform: 'linux', native_platform: 'linux', arch: 'x64', target: 'x86_64-unknown-linux-gnu', artifact_id: 'linux', desktop: true },
+            { os: 'ubuntu-24.04-arm', platform: 'linux', native_platform: 'linux', arch: 'arm64', target: 'aarch64-unknown-linux-gnu', artifact_id: 'linux-arm64', desktop: false },
+          ];
+          const requested = process.env.EVENT_NAME === 'push' ? 'all' : (process.env.INPUT_TARGET || 'all');
+          const selected = requested === 'all' ? all : all.filter(item => {
+            if (requested === 'linux-x64') return item.native_platform === 'linux' && item.arch === 'x64';
+            return item.artifact_id === requested;
+          });
+          if (!selected.length) throw new Error(`unsupported target selection: ${requested}`);
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `matrix=${JSON.stringify({ include: selected })}\n`);
+          NODE
+
   core-tests:
     uses: ./.github/workflows/core-tests.yml
+    if: github.event_name == 'push' || inputs.skip_gates != true
     permissions:
       contents: read
 
   clean-install:
     uses: ./.github/workflows/clean-install.yml
+    if: github.event_name == 'push' || inputs.skip_gates != true
     permissions:
       contents: read
 
@@ -46,6 +99,7 @@ jobs:
     uses: ./.github/workflows/rust-kernels.yml
     with:
       reuse_release_preflight: true
+    if: github.event_name == 'push' || inputs.skip_gates != true
     permissions:
       actions: read
       contents: read
@@ -57,58 +111,29 @@ jobs:
 
   build:
     name: Package ${{ matrix.native_platform }}-${{ matrix.arch }}
+    needs: select-targets
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
       MULTICC_REQUIRE_RUST_BUNDLE: '1'
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            platform: macos
-            native_platform: darwin
-            arch: arm64
-            target: aarch64-apple-darwin
-            artifact_id: macos-arm64
-            desktop: true
-          - os: macos-latest
-            platform: macos
-            native_platform: darwin
-            arch: x64
-            target: x86_64-apple-darwin
-            artifact_id: macos-x64
-            desktop: true
-          - os: windows-latest
-            platform: windows
-            native_platform: win32
-            arch: x64
-            target: x86_64-pc-windows-msvc
-            artifact_id: windows
-            desktop: true
-          - os: ubuntu-24.04
-            platform: linux
-            native_platform: linux
-            arch: x64
-            target: x86_64-unknown-linux-gnu
-            artifact_id: linux
-            desktop: true
-          - os: ubuntu-24.04-arm
-            platform: linux
-            native_platform: linux
-            arch: arm64
-            target: aarch64-unknown-linux-gnu
-            desktop: false
+      matrix: ${{ fromJson(needs.select-targets.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
 
       - name: 配置 Rust 构建目录
         shell: bash
+        env:
+          WORKSPACE_ROOT: ${{ github.workspace }}
         run: |
+          cpus="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo "${NUMBER_OF_PROCESSORS:-4}")"
           {
+            echo "CARGO_BUILD_JOBS=$cpus"
             echo "MULTICC_RUST_PREBUILT_DIR=$RUNNER_TEMP/multicc-rust-prebuilt"
-            echo "CARGO_TARGET_DIR=$RUNNER_TEMP/multicc-rust-target"
-            echo "CARGO_BUILD_BUILD_DIR=$RUNNER_TEMP/multicc-rust-target"
+            echo "MULTICC_PREBUILT_MACOS_AGENT_DIR=$RUNNER_TEMP/multicc-macos-agent-prebuilt"
+            echo "CARGO_TARGET_DIR=$WORKSPACE_ROOT/native/target"
+            echo "CARGO_BUILD_BUILD_DIR=$WORKSPACE_ROOT/native/target"
           } >> "$GITHUB_ENV"
 
       - uses: actions/setup-node@v4
@@ -116,14 +141,17 @@ jobs:
           # Node 22 is the floor MultiCC declares (package.json engines) and the
           # same major the standalone package pins. Rust uses the stable Node-API.
           node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "native -> ${{ runner.temp }}/multicc-rust-target"
+          workspaces: native
           shared-key: distribution-${{ matrix.native_platform }}-${{ matrix.arch }}
+          cache-workspace-crates: true
       - name: Build Rust distribution binaries
         run: node scripts/build-rust-kernels.js --distribution --platform "${{ matrix.native_platform }}" --arch "${{ matrix.arch }}"
 
@@ -165,6 +193,14 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: 缓存 Linux zigbuild 工具链
+        if: matrix.native_platform == 'linux'
+        id: zigbuild-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/zigbuild
+          key: zigbuild-${{ runner.os }}-${{ runner.arch }}-v1
+
       - name: 构建目标平台插件二进制
         shell: bash
         run: |
@@ -174,10 +210,12 @@ jobs:
               x64) rustup target add x86_64-unknown-linux-musl ;;
               arm64) rustup target add aarch64-unknown-linux-musl ;;
             esac
-            # 系统 Python 受 PEP 668 保护，装进独立 venv；cargo-zigbuild 找不到 zig
-            # 时会用 venv 里的 python3 -m ziglang。
-            python3 -m venv "$RUNNER_TEMP/zigbuild"
-            "$RUNNER_TEMP/zigbuild/bin/pip" install --quiet cargo-zigbuild ziglang
+            if [ ! -x "$RUNNER_TEMP/zigbuild/bin/cargo-zigbuild" ]; then
+              # 系统 Python 受 PEP 668 保护，装进独立 venv；cargo-zigbuild 找不到 zig
+              # 时会用 venv 里的 python3 -m ziglang。
+              python3 -m venv "$RUNNER_TEMP/zigbuild"
+              "$RUNNER_TEMP/zigbuild/bin/pip" install --quiet cargo-zigbuild ziglang
+            fi
             export PATH="$RUNNER_TEMP/zigbuild/bin:$PATH"
           fi
           node scripts/build-plugin-binaries.js --platform "${{ matrix.native_platform }}" --arch "${{ matrix.arch }}"
@@ -451,6 +489,21 @@ jobs:
           console.log(`versions aligned at ${root.version}`);
           NODE
 
+      - name: 缓存 Electron 打包下载
+        if: matrix.desktop
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/electron
+            ~/.cache/electron-builder
+            ~/Library/Caches/electron
+            ~/Library/Caches/electron-builder
+            ~/AppData/Local/electron/Cache
+            ~/AppData/Local/electron-builder/Cache
+          key: electron-builder-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('desktop/package-lock.json') }}
+          restore-keys: |
+            electron-builder-${{ runner.os }}-${{ matrix.arch }}-
+
       - name: Install desktop toolchain
         if: matrix.desktop
         shell: bash
@@ -552,7 +605,10 @@ jobs:
           esac
           # ${arr[@]+"${arr[@]}"} keeps an empty array from tripping `set -u`
           # on the bash 3.2 that macOS runners may still use.
-          npx electron-builder --publish never "${target_args[@]}" ${identity_args[@]+"${identity_args[@]}"}
+          # 显式关闭 electron-builder 26 的内嵌公证：下面紧接着会对最终 DMG 统一执行
+          # notarytool submit + stapler staple（同时公证 DMG 与内部 .app），避免双重公证多耗 3+ 分钟。
+          env -u APPLE_ID -u APPLE_APP_SPECIFIC_PASSWORD -u APPLE_TEAM_ID \
+            npx electron-builder --publish never "${target_args[@]}" --config.mac.notarize=false ${identity_args[@]+"${identity_args[@]}"}
           echo "::endgroup::"
 
           if [ "${{ matrix.platform }}" = macos ] && [ -n "${CSC_LINK:-}" ]; then

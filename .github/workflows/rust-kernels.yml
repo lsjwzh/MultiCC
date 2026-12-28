@@ -82,50 +82,54 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: native
           shared-key: rust-kernels-${{ runner.os }}
-      - name: Test durable vault audit on every platform
-        run: cargo test --locked --manifest-path native/Cargo.toml -p multicc-core secret_audit::tests
-      - name: 检查 Rust 源码
+          cache-workspace-crates: true
+      - name: 配置并发构建线程
+        shell: bash
+        run: |
+          cpus="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo "${NUMBER_OF_PROCESSORS:-4}")"
+          echo "CARGO_BUILD_JOBS=$cpus" >> "$GITHUB_ENV"
+      - name: 检查 Rust 格式与 Clippy
         shell: bash
         run: |
           cargo fmt --all --manifest-path native/Cargo.toml --check
           cargo clippy --locked --manifest-path native/Cargo.toml --all-targets -- -D warnings
-          cargo test --locked --manifest-path native/Cargo.toml -p multicc-core durable_state::tests
-          cargo test --locked --manifest-path native/Cargo.toml -p multicc-core native_session_guard::tests
-          cargo test --locked --manifest-path native/Cargo.toml -p multicc-core --lib windows_absolute_paths_follow_node_win32_semantics
-          cargo test --locked --manifest-path native/Cargo.toml -p multicc-core --lib worktree_sync::tests
-          cargo test --locked --manifest-path native/Cargo.toml -p multicc-core --lib -- windows_tools::tests windows_skill_paths repeated_nested_skill_import
-          cargo test --locked --manifest-path native/Cargo.toml -p multicc-cpr
-          cargo test --locked --manifest-path native/Cargo.toml -p multicc-cli-bridges
-          cargo test --locked --manifest-path native/Cargo.toml -p multicc-relay-transport
-          cargo test --locked --manifest-path native/Cargo.toml -p multicc-cli-relay
-          cargo test --locked --manifest-path native/Cargo.toml -p multicc-cli-runner
-          cargo test --locked --manifest-path native/Cargo.toml -p multicc-terminal
-      # 远控进程的 Rust 测试必须进 CI。crate 还没落进 workspace 时明确略过，
-      # 一旦 native/remote/Cargo.toml 出现就必须编过、测过。
-      - name: 测试远控进程
+      # 合并所有非 gateway crate 的单元测试与契约测试到单次 cargo-nextest 调用，
+      # 避免 16 次重复 Cargo 启动并以测试二进制粒度并发执行。
+      - name: 运行 Rust 核心与伴随进程单元测试
         shell: bash
         run: |
           set -euo pipefail
+          pkgs=(
+            -p multicc-core
+            -p multicc-cpr
+            -p multicc-cli-bridges
+            -p multicc-relay-transport
+            -p multicc-cli-relay
+            -p multicc-cli-runner
+            -p multicc-terminal
+            -p multicc-cdpd
+            -p multicc-writer-launcher
+            -p multicc-desktop-agent
+          )
+          filter='package(multicc-cpr) | package(multicc-cli-bridges) | package(multicc-relay-transport) | package(multicc-cli-relay) | package(multicc-cli-runner) | package(multicc-terminal) | package(multicc-cdpd) | package(multicc-writer-launcher) | package(multicc-desktop-agent) | (package(multicc-core) & (test(secret_audit::tests) | test(durable_state::tests) | test(native_session_guard::tests) | test(windows_absolute_paths_follow_node_win32_semantics) | test(worktree_sync::tests) | test(windows_tools::tests) | test(windows_skill_paths) | test(repeated_nested_skill_import)))'
           if [ -f native/remote/Cargo.toml ]; then
-            cargo test --locked --manifest-path native/Cargo.toml -p multicc-remote
+            pkgs+=(-p multicc-remote)
+            filter="$filter | package(multicc-remote)"
           else
             echo "::notice::native/remote 尚未加入 cargo workspace，跳过 multicc-remote 测试"
           fi
-      # CDP 网关（native/cdpd）的路由状态机与分帧测试。
-      - name: 测试 CDP 网关
-        shell: bash
-        run: cargo test --locked --manifest-path native/Cargo.toml -p multicc-cdpd
-      # 写者租约启动器（native/writer-launcher）：仓外 CLI 的 fail-closed 租约契约。
-      - name: 测试写者租约启动器
-        shell: bash
-        run: cargo test --locked --manifest-path native/Cargo.toml -p multicc-writer-launcher
-      - name: Test desktop agent control and validation
-        shell: bash
-        run: cargo test --locked --manifest-path native/Cargo.toml -p multicc-desktop-agent
+          cargo nextest run --locked --manifest-path native/Cargo.toml --no-fail-fast "${pkgs[@]}" -E "$filter"
+      - name: 缓存 Linux zigbuild 工具链
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/zigbuild
+          key: zigbuild-${{ runner.os }}-${{ runner.arch }}-v1
       - name: 构建并校验 Rust 二进制与插件
         timeout-minutes: 45
         shell: bash
@@ -168,8 +172,10 @@ jobs:
           fi
           if [ "$RUNNER_OS" = "Linux" ]; then
             rustup target add x86_64-unknown-linux-musl
-            python3 -m venv "$RUNNER_TEMP/zigbuild"
-            "$RUNNER_TEMP/zigbuild/bin/pip" install --quiet cargo-zigbuild ziglang
+            if [ ! -x "$RUNNER_TEMP/zigbuild/bin/cargo-zigbuild" ]; then
+              python3 -m venv "$RUNNER_TEMP/zigbuild"
+              "$RUNNER_TEMP/zigbuild/bin/pip" install --quiet cargo-zigbuild ziglang
+            fi
             export PATH="$RUNNER_TEMP/zigbuild/bin:$PATH"
           fi
           node scripts/build-plugin-binaries.js
@@ -184,12 +190,15 @@ jobs:
           platform_arch="$(node -p 'process.platform+"-"+process.arch')"
           sh scripts/smoke-no-node-gateway.sh "$MULTICC_RUST_PREBUILT_DIR/$platform_arch/multicc-gateway"
 
-      # 60 integration suites spawn real gateway processes; the Windows runner
-      # needs over 15 minutes for them.
+      # 70 integration suites spawn real gateway processes; cargo-nextest runs
+      # test binaries concurrently across CPU cores instead of serially.
       - name: 测试 Rust 前门
         timeout-minutes: 45
         shell: bash
-        run: cargo test --locked --manifest-path native/Cargo.toml -p multicc-gateway --no-fail-fast
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked --manifest-path native/Cargo.toml -p multicc-gateway --no-fail-fast
+          cargo test --locked --manifest-path native/Cargo.toml -p multicc-gateway --doc
 
       - name: 验证无 AVX 和无 AVX2 的 Linux CPU
         if: runner.os == 'Linux'
@@ -250,7 +259,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: docker/setup-buildx-action@v3
       - name: Build the Node-free runtime stage from tracked sources
+        env:
+          MULTICC_DOCKER_CACHE_FROM: type=gha,scope=node-free-runtime
+          MULTICC_DOCKER_CACHE_TO: type=gha,scope=node-free-runtime,mode=max
         run: node scripts/build-task-shell-image.js --node-free
       - name: Smoke-test the Node-free image
         shell: bash
