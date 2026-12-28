@@ -4,6 +4,7 @@ All notable changes to MultiCC are documented in this file.
 
 ## Unreleased
 
+- **Preset the employee default route with smart routing first**: the virtual employee editor's default route is now a dropdown with an explicit "smart routing" option plus provider routes from `/api/providers` filtered by the chosen CLI family (Web falls back to free text when the catalog is unavailable; Flutter mirrors the same dropdown), so users pick presets instead of typing route IDs.
 - **Surface the default route (Provider) in the default-visible virtual employee form**: the employee editor now shows the default CLI and default route ID alongside name and work instructions on both Web and Flutter, since MultiCC routes providers natively (unlike CLI-owned model settings); model/effort stay under "More settings", and saving with no default CLI still omits `runtime` so stored values are preserved.
 
 ## v2.27.24 - Live Windows Registry CLI discovery, Codex proxy model isolation, and remote screen control polish (2026-12-28)

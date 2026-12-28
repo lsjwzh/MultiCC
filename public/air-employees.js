@@ -27,6 +27,22 @@
   let editing = null; // null | 'new' | EmployeeRecord
   let contextRef = null;
   let styleNode = null;
+  let providerList = null; // null=未加载，[]=目录不可用（回退自由文本）
+
+  // 线路目录只拉一次，所有员工编辑表单共享；失败缓存为空列表，表单回退为文本输入。
+  function loadProviderRoutes() {
+    if (providerList) return Promise.resolve(providerList);
+    return contextRef.api('/api/providers').then(data => {
+      providerList = (Array.isArray(data?.providers) ? data.providers : [])
+        .map(p => ({
+          id: typeof p?.id === 'string' ? p.id : '',
+          appType: typeof p?.appType === 'string' ? p.appType : '',
+          name: typeof p?.name === 'string' ? p.name : '',
+        }))
+        .filter(p => p.id);
+      return providerList;
+    }).catch(() => { providerList = []; return providerList; });
+  }
 
   function ensureStyle() {
     if (styleNode) return styleNode;
@@ -217,8 +233,42 @@
     for (const cli of runtimeCliOptions) sRCli.append(new Option(cli, cli));
     sRCli.value = storedCli;
     fRCli.append(sRCli);
+    // 线路（Provider）：下拉预设 + 显式「智能选线」首项，减少手填线路 ID；
+    // 选项按所选 CLI 的族过滤。目录不可用（旧服务端）时回退为自由文本。
+    const storedProvider = typeof storedRuntime.provider === 'string' ? storedRuntime.provider : '';
     const fRProvider = make('label', t('airEmpRuntimeProvider'), 'air-emp-field');
-    const iRProvider = make('input'); iRProvider.value = typeof storedRuntime.provider === 'string' ? storedRuntime.provider : ''; iRProvider.placeholder = t('airEmpRuntimeProviderPlaceholder'); fRProvider.append(iRProvider);
+    const iRProvider = make('select');
+    const iRProviderText = make('input'); iRProviderText.placeholder = t('airEmpRuntimeProviderPlaceholder'); iRProviderText.hidden = true;
+    fRProvider.append(iRProvider, iRProviderText);
+    const providerValue = () => (iRProviderText.hidden ? iRProvider.value : iRProviderText.value.trim());
+    function fillProviderOptions() {
+      const cli = sRCli.value;
+      const family = cli ? (root.MultiCCProviderCatalog?.cliFamilyOf?.(cli) || cli) : '';
+      const current = providerValue();
+      iRProvider.replaceChildren(new Option(t('airEmpRuntimeSmart'), ''));
+      const ids = new Set(['']);
+      for (const p of providerList || []) {
+        if (family && p.appType !== family) continue;
+        if (ids.has(p.id)) continue;
+        ids.add(p.id);
+        iRProvider.append(new Option(p.name && p.name !== p.id ? `${p.name} · ${p.id}` : p.id, p.id));
+      }
+      // 存档线路不在目录时也要能保留（与 CLI 下拉并集存档值一致）。
+      if (storedProvider && !ids.has(storedProvider)) iRProvider.append(new Option(storedProvider, storedProvider));
+      const keep = [...iRProvider.options].some(o => o.value === current);
+      iRProvider.value = keep ? current : (sRCli.value === storedCli ? storedProvider : '');
+    }
+    fillProviderOptions();
+    void loadProviderRoutes().then(() => {
+      if (!iRProvider.isConnected) return;
+      if (!providerList.length) {
+        iRProvider.hidden = true;
+        iRProviderText.hidden = false;
+        iRProviderText.value = storedProvider;
+        return;
+      }
+      fillProviderOptions();
+    });
     runtimeRow1.append(fRCli, fRProvider);
 
     const runtimeRow2 = make('div', null, 'air-emp-row2');
@@ -232,13 +282,15 @@
     fREffort.append(sREffort);
     runtimeRow2.append(fRModel, fREffort);
 
-    // 切换到与存档不同的 CLI 时清空从属字段（原子性：不把旧 CLI 的模型/强度带进新 CLI）。
+    // 切换到与存档不同的 CLI 时清空从属字段（原子性：不把旧 CLI 的模型/强度/线路带进新 CLI）。
     sRCli.onchange = () => {
       if (sRCli.value !== storedCli) {
         iRModel.value = '';
         sREffort.value = '';
         iRProvider.value = '';
+        iRProviderText.value = '';
       }
+      fillProviderOptions();
     };
 
     function buildRuntime() {
@@ -259,7 +311,7 @@
       const model = iRModel.value.trim();
       if (model) runtime.model = model; else delete runtime.model;
       if (sREffort.value) runtime.effort = sREffort.value; else delete runtime.effort;
-      const provider = iRProvider.value.trim();
+      const provider = providerValue();
       if (provider) runtime.provider = provider; else delete runtime.provider;
       return runtime;
     }

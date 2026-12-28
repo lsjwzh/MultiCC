@@ -5833,6 +5833,7 @@
   "airEmpRuntimeEffort": "Default effort",
   "airEmpRuntimeEffortDefault": "(default)",
   "airEmpRuntimeProvider": "Default route ID",
+  "airEmpRuntimeSmart": "Smart routing",
   "airEmpRuntimeProviderPlaceholder": "Blank = smart routing",
   "airEmpRuntimeHint": "The default runtime applies to new tasks only; choosing a CLI in the composer overrides its model, effort and route for that task.",
   "airEmpRuntimeDefault": "Default runtime",

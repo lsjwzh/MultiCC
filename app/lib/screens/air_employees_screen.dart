@@ -107,13 +107,15 @@ class _AirEmployeesScreenState extends State<AirEmployeesScreen> {
 
   Future<void> _edit([Map<String, dynamic>? employee]) async {
     List<String> clis = const [];
+    List<Map<String, dynamic>> providerRoutes = const [];
     try {
       final page = await _air.readAirPage({'page': 1, 'limit': 1});
       clis = ((page['clis'] as List?) ?? const []).map((e) => '$e').toList();
+      providerRoutes = await _air.providerRoutes();
     } catch (_) {}
     if (!mounted) return;
     final payload = await showDialog<Map<String, dynamic>>(
-      context: context, builder: (_) => _EmployeeEditor(employee: employee, clis: clis),
+      context: context, builder: (_) => _EmployeeEditor(employee: employee, clis: clis, providerRoutes: providerRoutes),
     );
     if (payload == null) return;
     await _run(() async {
@@ -228,9 +230,11 @@ class _AirEmployeesScreenState extends State<AirEmployeesScreen> {
 }
 
 class _EmployeeEditor extends StatefulWidget {
-  const _EmployeeEditor({this.employee, this.clis = const []});
+  const _EmployeeEditor({this.employee, this.clis = const [], this.providerRoutes = const []});
   final Map<String, dynamic>? employee;
   final List<String> clis;
+  // 线路目录（[{id, appType, name}]）；为空（拉取失败或无线路）时下拉只剩智能选线与存档值。
+  final List<Map<String, dynamic>> providerRoutes;
   @override
   State<_EmployeeEditor> createState() => _EmployeeEditorState();
 }
@@ -241,13 +245,13 @@ class _EmployeeEditorState extends State<_EmployeeEditor> {
     for (final key in ['name', 'avatar', 'title', 'department', 'rolePrompt'])
       key: TextEditingController(text: '${widget.employee?[key] ?? (key == 'avatar' ? '👤' : '')}'),
     'allowedSkills': TextEditingController(text: (widget.employee?['allowedSkills'] as List? ?? []).join(', ')),
-    'runtimeProvider': TextEditingController(text: _storedRuntime['provider'] is String ? _storedRuntime['provider'] as String : ''),
   };
   Map<String, dynamic> get _storedRuntime => widget.employee?['runtime'] is Map
       ? Map<String, dynamic>.from(widget.employee!['runtime'] as Map)
       : <String, dynamic>{};
   late String _skills = '${widget.employee?['skillsPolicy'] ?? 'all'}';
   late String _runtimeCli = _storedRuntime['cli'] is String ? _storedRuntime['cli'] as String : '';
+  late String _runtimeProvider = _storedRuntime['provider'] is String ? _storedRuntime['provider'] as String : '';
   @override
   void dispose() { for (final c in _fields.values) { c.dispose(); } super.dispose(); }
 
@@ -265,6 +269,36 @@ class _EmployeeEditorState extends State<_EmployeeEditor> {
     });
   }
 
+  Widget _providerField() {
+    // 与 Web 端一致：首项「智能选线」（空值），其余按所选 CLI 的族过滤目录线路；
+    // 存档线路不在目录时并入选项以便保留。
+    final cli = _runtimeCli;
+    final ids = <String>{''};
+    if (_runtimeProvider.isNotEmpty) ids.add(_runtimeProvider);
+    for (final p in widget.providerRoutes) {
+      final appType = '${p['appType'] ?? ''}';
+      final id = '${p['id'] ?? ''}';
+      if (id.isEmpty) continue;
+      if (cli.isNotEmpty && appType != cli && !cli.startsWith('$appType-')) continue;
+      ids.add(id);
+    }
+    final value = ids.contains(_runtimeProvider) ? _runtimeProvider : (cli == (_storedRuntime['cli'] ?? '') ? '' : '');
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: DropdownButtonFormField<String>(
+        isExpanded: true,
+        value: value,
+        decoration: InputDecoration(labelText: t('airEmpRuntimeProvider')),
+        items: [
+          DropdownMenuItem(value: '', child: Text(t('airEmpRuntimeSmart'))),
+          for (final id in ids.where((id) => id.isNotEmpty))
+            DropdownMenuItem(value: id, child: Text(id)),
+        ],
+        onChanged: (v) => setState(() => _runtimeProvider = v ?? ''),
+      ),
+    );
+  }
+
   Map<String, dynamic>? _buildRuntime() {
     final stored = _storedRuntime;
     final storedCli = stored['cli'] is String ? stored['cli'] as String : '';
@@ -280,8 +314,7 @@ class _EmployeeEditorState extends State<_EmployeeEditor> {
         if (stored.containsKey(key)) runtime[key] = stored[key];
       }
     }
-    final provider = _fields['runtimeProvider']!.text.trim();
-    if (provider.isNotEmpty) runtime['provider'] = provider;
+    if (_runtimeProvider.trim().isNotEmpty) runtime['provider'] = _runtimeProvider.trim();
     return runtime;
   }
 
@@ -320,11 +353,15 @@ class _EmployeeEditorState extends State<_EmployeeEditor> {
                       for (final cli in {...widget.clis, if (_runtimeCli.isNotEmpty) _runtimeCli})
                         DropdownMenuItem(value: cli, child: Text(cli)),
                     ],
-                    onChanged: (value) => setState(() => _runtimeCli = value ?? ''),
+                    onChanged: (value) => setState(() {
+                      _runtimeCli = value ?? '';
+                      // 原子性：换 CLI 不带旧线路（与 Web 端一致）。
+                      if (_runtimeCli != (_storedRuntime['cli'] ?? '')) _runtimeProvider = '';
+                    }),
                   ),
                 ),
                 const SizedBox(width: 12),
-                Expanded(child: _field('runtimeProvider', 'airEmpRuntimeProvider')),
+                Expanded(child: _providerField()),
               ]),
             ),
             ExpansionTile(
