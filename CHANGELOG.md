@@ -2,6 +2,10 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## Unreleased
+
+- **Surface the default route (Provider) in the default-visible virtual employee form**: the employee editor now shows the default CLI and default route ID alongside name and work instructions on both Web and Flutter, since MultiCC routes providers natively (unlike CLI-owned model settings); model/effort stay under "More settings", and saving with no default CLI still omits `runtime` so stored values are preserved.
+
 ## v2.27.24 - Live Windows Registry CLI discovery, Codex proxy model isolation, and remote screen control polish (2026-12-28)
 
 - **Discover CLIs installed after MultiCC starts on Windows**: add read-only Windows Registry helpers (`multicc_cli_bridges::windows_registry`) to read the latest system and user `PATH` (expanding `%VAR%` references and deduplicating case-insensitively) and query installed OpenAI ChatGPT / Codex MSIX packages without spawning subprocesses, needing admin rights, or enumerating ACL-protected `WindowsApps` directories.

@@ -173,9 +173,12 @@ void main() {
       await tester.tap(find.text('小林')); await tester.pumpAndSettle();
       expect(find.text(t('airEmpLocksTitle')), findsNothing);
       await tester.tap(find.text(t('airEmpEdit'))); await tester.pumpAndSettle();
-      expect(find.byType(TextFormField), findsNWidgets(2));
+      // 默认可见：名称、工作指令，以及 MultiCC 原生的默认 CLI + 默认线路（Provider）。
+      expect(find.byType(TextFormField), findsNWidgets(3));
       expect(find.text(t('airEmpName')), findsOneWidget);
       expect(find.text(t('airEmpPrompt')), findsOneWidget);
+      expect(find.text(t('airEmpRuntimeCli')), findsOneWidget);
+      expect(find.text(t('airEmpRuntimeProvider')), findsOneWidget);
       final more = find.text(t('airEmpMoreSettings'));
       await tester.tap(more); await tester.pumpAndSettle();
       expect(find.text(t('airEmpSkillsPolicy')), findsOneWidget);
@@ -190,6 +193,8 @@ void main() {
       expect(update!.containsKey('secretsPolicy'), isFalse);
       expect(update!.containsKey('allowedSecrets'), isFalse);
       expect(update!.containsKey('resourceLocks'), isFalse);
+      // 未设默认 CLI 时不传 runtime，后端保留存档值。
+      expect(update!.containsKey('runtime'), isFalse);
     });
   }
 }

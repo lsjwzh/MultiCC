@@ -217,20 +217,20 @@
     for (const cli of runtimeCliOptions) sRCli.append(new Option(cli, cli));
     sRCli.value = storedCli;
     fRCli.append(sRCli);
-    const fRModel = make('label', t('airEmpRuntimeModel'), 'air-emp-field');
-    const iRModel = make('input'); iRModel.value = typeof storedRuntime.model === 'string' ? storedRuntime.model : ''; iRModel.placeholder = t('airEmpRuntimeModelPlaceholder'); fRModel.append(iRModel);
-    runtimeRow1.append(fRCli, fRModel);
+    const fRProvider = make('label', t('airEmpRuntimeProvider'), 'air-emp-field');
+    const iRProvider = make('input'); iRProvider.value = typeof storedRuntime.provider === 'string' ? storedRuntime.provider : ''; iRProvider.placeholder = t('airEmpRuntimeProviderPlaceholder'); fRProvider.append(iRProvider);
+    runtimeRow1.append(fRCli, fRProvider);
 
     const runtimeRow2 = make('div', null, 'air-emp-row2');
+    const fRModel = make('label', t('airEmpRuntimeModel'), 'air-emp-field');
+    const iRModel = make('input'); iRModel.value = typeof storedRuntime.model === 'string' ? storedRuntime.model : ''; iRModel.placeholder = t('airEmpRuntimeModelPlaceholder'); fRModel.append(iRModel);
     const fREffort = make('label', t('airEmpRuntimeEffort'), 'air-emp-field');
     const sREffort = make('select');
     sREffort.append(new Option(t('airEmpRuntimeEffortDefault'), ''));
     for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) sREffort.append(new Option(effort, effort));
     sREffort.value = ['low', 'medium', 'high', 'xhigh', 'max'].includes(storedRuntime.effort) ? storedRuntime.effort : '';
     fREffort.append(sREffort);
-    const fRProvider = make('label', t('airEmpRuntimeProvider'), 'air-emp-field');
-    const iRProvider = make('input'); iRProvider.value = typeof storedRuntime.provider === 'string' ? storedRuntime.provider : ''; iRProvider.placeholder = t('airEmpRuntimeProviderPlaceholder'); fRProvider.append(iRProvider);
-    runtimeRow2.append(fREffort, fRProvider);
+    runtimeRow2.append(fRModel, fREffort);
 
     // 切换到与存档不同的 CLI 时清空从属字段（原子性：不把旧 CLI 的模型/强度带进新 CLI）。
     sRCli.onchange = () => {
@@ -268,8 +268,8 @@
     const submit = make('button', t('airEmpSave'), 'primary'); submit.type = 'submit';
     actions.append(submit, btn(t('airEmpCancel'), () => { editing = null; paint(host); }));
 
-    optionFields.append(runtimeRow1, runtimeRow2, make('small', t('airEmpRuntimeHint')));
-    form.append(fName, fPrompt, options, actions);
+    optionFields.append(runtimeRow2, make('small', t('airEmpRuntimeHint')));
+    form.append(fName, fPrompt, runtimeRow1, options, actions);
     form.onsubmit = async ev => {
       ev.preventDefault();
       const payload = {
