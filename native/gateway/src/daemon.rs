@@ -595,11 +595,6 @@ fn prepare_windows_path() {
             changed = true;
         }
     };
-    if let Some(reg_path) = multicc_cli_bridges::windows_registry::fresh_registry_path() {
-        for candidate in std::env::split_paths(&reg_path) {
-            push_dir(candidate);
-        }
-    }
     for dir in discovered.path_dirs {
         push_dir(std::path::PathBuf::from(dir));
     }
