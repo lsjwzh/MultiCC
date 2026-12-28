@@ -9,6 +9,10 @@ on:
         type: boolean
         default: false
   workflow_call:
+    inputs:
+      reuse_release_preflight:
+        type: boolean
+        default: false
 permissions:
   contents: read
 
@@ -17,8 +21,43 @@ env:
   RUST_TEST_THREADS: "4"
 
 jobs:
+  release-preflight:
+    name: 查找同一提交的 Rust 门禁结果
+    if: inputs.reuse_release_preflight && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      evidence_path: ${{ steps.lookup.outputs.evidence_path }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: lookup
+        name: 核验 Rust 门禁来源
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if ! evidence_path="$(node scripts/release-rust-evidence.js)"; then
+            echo "::warning::无法读取同一提交的 Rust 门禁结果，本次重新运行"
+            exit 0
+          fi
+          if [ -n "$evidence_path" ]; then
+            printf '复用同一提交的 [Rust 门禁结果](%s/%s/actions/runs/%s)\n' \
+              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$evidence_path" >> "$GITHUB_STEP_SUMMARY"
+            printf 'evidence_path=%s\n' "$evidence_path" >> "$GITHUB_OUTPUT"
+          fi
+
   parity:
     timeout-minutes: 90
+    needs: release-preflight
+    if: ${{ !cancelled() && (needs.release-preflight.result != 'success' || needs.release-preflight.outputs.evidence_path == '') }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/native/target
       CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/native/target
@@ -217,6 +256,8 @@ jobs:
   node-free-runtime:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    needs: release-preflight
+    if: ${{ !cancelled() && (needs.release-preflight.result != 'success' || needs.release-preflight.outputs.evidence_path == '') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -244,4 +285,7 @@ jobs:
             exit 1
           fi
           docker run --rm --cap-drop=ALL --security-opt=no-new-privileges multicc-node-free:local --version
+      - name: Record default branch dispatch
+        if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        run: echo 'Rust 预检从默认分支手动启动'
 
