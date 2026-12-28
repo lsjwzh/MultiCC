@@ -181,8 +181,7 @@ class _AirEmployeesScreenState extends State<AirEmployeesScreen> {
             onPressed: _busy ? null : () => _change('/memory/action', {'action': 'remove', 'oldText': entry}))),
         TextButton.icon(onPressed: _busy ? null : _addMemory, icon: const Icon(Icons.add), label: Text(t('airEmpMemoryAdd'))),
       ]),
-      _section(t('airEmpLocksTitle'), [
-        if (locks.isEmpty) Text(t('airEmpLocksEmpty')),
+      if (locks.isNotEmpty) _section(t('airEmpLocksTitle'), [
         for (final lock in locks) ListTile(contentPadding: EdgeInsets.zero,
           title: Text('${lock['resourceKey']}'), subtitle: Text('${lock['taskId']}${lock['migrationProtected'] == true ? '\n${t('airEmpLegacyLockWarning')}' : ''}'),
           trailing: TextButton(onPressed: _busy ? null : () => _releaseLock(lock), child: Text(t('airEmpLockRelease')))),
@@ -235,7 +234,6 @@ class _EmployeeEditorState extends State<_EmployeeEditor> {
     for (final key in ['name', 'avatar', 'title', 'department', 'rolePrompt'])
       key: TextEditingController(text: '${widget.employee?[key] ?? (key == 'avatar' ? '👤' : '')}'),
     'allowedSkills': TextEditingController(text: (widget.employee?['allowedSkills'] as List? ?? []).join(', ')),
-    'resourceLocks': TextEditingController(text: (widget.employee?['resourceLocks'] as List? ?? []).map((l) => '${l['key']}${l['holdOnWaiting'] == true ? ':hold' : ''}').join('\n')),
   };
   late String _skills = '${widget.employee?['skillsPolicy'] ?? 'all'}';
   @override
@@ -244,35 +242,62 @@ class _EmployeeEditorState extends State<_EmployeeEditor> {
   void _save() {
     if (!_form.currentState!.validate()) return;
     List<String> csv(String key) => _fields[key]!.text.split(RegExp(r'[,，\n]+')).map((s) => s.trim()).where((s) => s.isNotEmpty).toList();
-    final originalLocks = (widget.employee?['resourceLocks'] as List? ?? []).whereType<Map>();
     Navigator.pop(context, <String, dynamic>{
       for (final key in ['name', 'avatar', 'title', 'department', 'rolePrompt']) key: _fields[key]!.text.trim(),
       'skillsPolicy': _skills, 'allowedSkills': csv('allowedSkills'),
-      'resourceLocks': _fields['resourceLocks']!.text.split('\n').map((s) => s.trim()).where((s) => s.isNotEmpty).map((s) {
-        final hold = s.endsWith(':hold');
-        final key = hold ? s.substring(0, s.length - 5).trim() : s;
-        final previous = originalLocks.where((l) => l['key'] == key).firstOrNull;
-        return {'key': key, 'holdOnWaiting': hold, 'ttlMinutes': previous?['ttlMinutes'] ?? 30};
-      }).toList(),
       if (widget.employee != null) 'expectedVersion': widget.employee!['version'],
     });
   }
 
+  Widget _field(String key, String label, {int lines = 1}) => Padding(
+    padding: const EdgeInsets.only(bottom: 12),
+    child: TextFormField(
+      controller: _fields[key],
+      maxLines: lines,
+      decoration: InputDecoration(labelText: t(label)),
+      validator: key == 'name' ? (value) => value?.trim().isNotEmpty == true ? null : t('airEmpName') : null,
+    ),
+  );
+
   @override
   Widget build(BuildContext context) => AlertDialog(
     title: Text(t(widget.employee == null ? 'airEmpNew' : 'airEmpEdit')),
-    content: SizedBox(width: 480, child: SingleChildScrollView(child: Form(key: _form, child: Column(mainAxisSize: MainAxisSize.min, children: [
-      for (final field in <String, String>{'name': 'airEmpName', 'avatar': 'airEmpAvatar', 'title': 'airEmpTitle', 'department': 'airEmpDept', 'rolePrompt': 'airEmpPrompt'}.entries)
-        Padding(padding: const EdgeInsets.only(bottom: 12), child: TextFormField(controller: _fields[field.key],
-          maxLines: field.key == 'rolePrompt' ? 4 : 1, decoration: InputDecoration(labelText: t(field.value)),
-          validator: field.key == 'name' ? (value) => value?.trim().isNotEmpty == true ? null : t('airEmpName') : null)),
-      DropdownButtonFormField<String>(value: _skills, decoration: InputDecoration(labelText: t('airEmpSkillsPolicy')),
-        items: [DropdownMenuItem(value: 'all', child: Text(t('airEmpSkillsAll'))), DropdownMenuItem(value: 'allowlist', child: Text(t('airEmpSkillsAllow')))], onChanged: (v) => _skills = v!),
-      Text(t('airEmpSkillsPolicyHint'), style: Theme.of(context).textTheme.bodySmall),
-      TextFormField(controller: _fields['allowedSkills'], decoration: InputDecoration(labelText: t('airEmpAllowedSkills'))),
-      Text(t('airEmpSecretsUnavailable'), style: Theme.of(context).textTheme.bodySmall),
-      TextFormField(controller: _fields['resourceLocks'], maxLines: 3, decoration: InputDecoration(labelText: t('airEmpResourceLocks'))),
-    ])))),
+    content: SizedBox(
+      width: 480,
+      child: SingleChildScrollView(
+        child: Form(
+          key: _form,
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            _field('name', 'airEmpName'),
+            _field('rolePrompt', 'airEmpPrompt', lines: 4),
+            ExpansionTile(
+              title: Text(t('airEmpMoreSettings')),
+              tilePadding: EdgeInsets.zero,
+              expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _field('avatar', 'airEmpAvatar'),
+                _field('title', 'airEmpTitle'),
+                _field('department', 'airEmpDept'),
+                DropdownButtonFormField<String>(
+                  value: _skills,
+                  decoration: InputDecoration(labelText: t('airEmpSkillsPolicy')),
+                  items: [
+                    DropdownMenuItem(value: 'all', child: Text(t('airEmpSkillsAll'))),
+                    DropdownMenuItem(value: 'allowlist', child: Text(t('airEmpSkillsAllow'))),
+                  ],
+                  onChanged: (value) => setState(() => _skills = value!),
+                ),
+                if (_skills == 'allowlist') ...[
+                  const SizedBox(height: 12),
+                  _field('allowedSkills', 'airEmpAllowedSkills'),
+                  Text(t('airEmpSkillsPolicyHint'), style: Theme.of(context).textTheme.bodySmall),
+                ],
+              ],
+            ),
+          ]),
+        ),
+      ),
+    ),
     actions: [TextButton(onPressed: () => Navigator.pop(context), child: Text(t('airEmpCancel'))),
       FilledButton(onPressed: _save, child: Text(t('airEmpSave')))],
   );

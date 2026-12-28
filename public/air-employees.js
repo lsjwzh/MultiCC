@@ -48,6 +48,9 @@
 .air-emp-chip.is-pending { background: #f1f0ff; border-color: #d4ceff; color: #5b4fe9; font-weight: 600; }
 .air-emp-panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; padding: 14px 16px; border: 1px solid var(--hairline); border-radius: 14px; background: #fff; box-shadow: var(--shadow-1); }
 .air-emp-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; }
+.air-emp-options { border-top: 1px solid var(--hairline); padding-top: 10px; }
+.air-emp-options > summary { cursor: pointer; font-size: 13px; }
+.air-emp-option-fields { display: grid; gap: 10px; margin-top: 10px; }
 .air-emp-row2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 10px; min-width: 0; }
 .air-emp-field { display: grid; gap: 4px; font-size: 12px; color: var(--muted); min-width: 0; }
 .air-emp-form input, .air-emp-form select, .air-emp-form textarea { width: 100%; box-sizing: border-box; min-width: 0; }
@@ -72,25 +75,6 @@
 
   function parseCsv(text) {
     return String(text || '').split(/[,，\n]+/).map(s => s.trim()).filter(Boolean);
-  }
-
-  function parseLocks(text, existing = []) {
-    return String(text || '').split(/\n+/).map(s => s.trim()).filter(Boolean).map(line => {
-      const parts = line.split(':');
-      let holdOnWaiting = false;
-      if (parts.length > 1 && parts[parts.length - 1].toLowerCase() === 'hold') {
-        holdOnWaiting = true;
-        parts.pop();
-      }
-      const key = parts.join(':').trim();
-      return { key, holdOnWaiting, ttlMinutes: existing.find(lock => lock.key === key)?.ttlMinutes || 30 };
-    }).filter(x => x.key);
-  }
-
-  function formatLocks(locks) {
-    return (Array.isArray(locks) ? locks : [])
-      .map(l => l.holdOnWaiting ? `${l.key}:hold` : l.key)
-      .join('\n');
   }
 
   function pageUrl(id, page, status = 'all', limit = 20) {
@@ -192,12 +176,11 @@
     const iTitle = make('input'); iTitle.value = cur.title || ''; fTitle.append(iTitle);
     const fDept = make('label', t('airEmpDept'), 'air-emp-field');
     const iDept = make('input'); iDept.value = cur.department || ''; fDept.append(iDept);
-    row1.append(fName, fAv, fTitle, fDept);
+    row1.append(fAv, fTitle, fDept);
 
     const fPrompt = make('label', t('airEmpPrompt'), 'air-emp-field');
     const iPrompt = make('textarea'); iPrompt.rows = 4; iPrompt.value = cur.rolePrompt || ''; fPrompt.append(iPrompt);
 
-    const row2 = make('div', null, 'air-emp-row2');
     const fSp = make('label', t('airEmpSkillsPolicy'), 'air-emp-field');
     const sSp = make('select');
     sSp.append(new Option(t('airEmpSkillsAll'), 'all'), new Option(t('airEmpSkillsAllow'), 'allowlist'));
@@ -205,10 +188,18 @@
     fSp.append(sSp);
     const fSkills = make('label', t('airEmpAllowedSkills'), 'air-emp-field');
     const iSkills = make('input'); iSkills.value = (cur.allowedSkills || []).join(', '); fSkills.append(iSkills);
-    row2.append(fSp, fSkills);
+    const skillPreference = make('div', null, 'air-emp-option-fields');
+    skillPreference.append(fSkills, make('small', t('airEmpSkillsPolicyHint')));
+    const skillDetails = make('div');
+    skillDetails.append(skillPreference);
+    sSp.onchange = () => { skillDetails.hidden = sSp.value !== 'allowlist'; };
+    sSp.onchange();
 
-    const fLocks = make('label', t('airEmpResourceLocks'), 'air-emp-field');
-    const iLocks = make('textarea'); iLocks.rows = 2; iLocks.value = formatLocks(cur.resourceLocks); fLocks.append(iLocks);
+    const options = make('details', null, 'air-emp-options');
+    options.append(make('summary', t('airEmpMoreSettings')));
+    const optionFields = make('div', null, 'air-emp-option-fields');
+    optionFields.append(row1, fSp, skillDetails);
+    options.append(optionFields);
 
     // 默认运行配置：一份「原子偏好」——以 CLI 为键，model/effort/provider 都是它的
     // 从属字段，只在同属一个 CLI 时才有意义。派活时在 composer 里改选 CLI，本次以
@@ -277,7 +268,8 @@
     const submit = make('button', t('airEmpSave'), 'primary'); submit.type = 'submit';
     actions.append(submit, btn(t('airEmpCancel'), () => { editing = null; paint(host); }));
 
-    form.append(row1, fPrompt, row2, make('small', t('airEmpSkillsPolicyHint')), make('small', t('airEmpSecretsUnavailable')), runtimeRow1, runtimeRow2, make('small', t('airEmpRuntimeHint')), fLocks, actions);
+    optionFields.append(runtimeRow1, runtimeRow2, make('small', t('airEmpRuntimeHint')));
+    form.append(fName, fPrompt, options, actions);
     form.onsubmit = async ev => {
       ev.preventDefault();
       const payload = {
@@ -288,7 +280,6 @@
         rolePrompt: iPrompt.value,
         skillsPolicy: sSp.value,
         allowedSkills: parseCsv(iSkills.value),
-        resourceLocks: parseLocks(iLocks.value, cur.resourceLocks),
         runtime: buildRuntime(),
       };
       try {
@@ -337,15 +328,14 @@
     head.append(meta);
     profile.append(head);
     const chips = make('div', null, 'air-emp-chips');
-    chips.append(make('span', emp.skillsPolicy === 'allowlist' ? `Skills: ${(emp.allowedSkills || []).join(', ') || '-'}` : t('airEmpSkillsAll'), 'air-emp-chip'));
     const empRuntime = emp.runtime || {};
+    if (emp.skillsPolicy === 'allowlist' && emp.allowedSkills?.length) {
+      chips.append(make('span', `${t('airEmpSkillsAllow')} · ${emp.allowedSkills.join(', ')}`, 'air-emp-chip'));
+    }
     if (empRuntime.cli) {
       chips.append(make('span', `⚙ ${t('airEmpRuntimeDefault')}: ${empRuntime.cli}${empRuntime.model ? ` · ${empRuntime.model}` : ''}${empRuntime.effort ? ` · ${empRuntime.effort}` : ''}`, 'air-emp-chip'));
     }
-    for (const l of (emp.resourceLocks || [])) {
-      chips.append(make('span', `🔒 ${l.key}${l.holdOnWaiting ? ' (waiting保锁)' : ''}`, 'air-emp-chip is-lock'));
-    }
-    profile.append(chips);
+    if (chips.children.length) profile.append(chips);
     wrap.append(profile);
 
     // 1. 待采纳结单经验建议（用户拍板 1-A）
@@ -407,12 +397,10 @@
     wrap.append(memPanel);
 
     // 3. 活跃设备锁与手动释放
-    const lockPanel = make('section', null, 'air-emp-panel');
     const leases = detailData.activeLeases || [];
-    lockPanel.append(make('h3', `${t('airEmpLocksTitle')} (${leases.length})`));
-    if (!leases.length) {
-      lockPanel.append(make('small', t('airEmpLocksEmpty')));
-    } else {
+    if (leases.length) {
+      const lockPanel = make('section', null, 'air-emp-panel');
+      lockPanel.append(make('h3', `${t('airEmpLocksTitle')} (${leases.length})`));
       for (const lease of leases) {
         const row = make('div', null, 'air-emp-item');
         row.append(make('span', `🔒 ${lease.resourceKey} · ${lease.taskId}`));
@@ -425,8 +413,8 @@
         }));
         lockPanel.append(row);
       }
+      wrap.append(lockPanel);
     }
-    wrap.append(lockPanel);
 
     // 4. 名下标准 Air 任务从服务端筛选，不能把首页最近任务缓存当成全量。
     const taskPanel = make('section', null, 'air-emp-panel');

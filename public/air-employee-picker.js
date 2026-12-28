@@ -46,9 +46,7 @@
       hintEl.textContent = '';
       return;
     }
-    const skills = emp.skillsPolicy === 'allowlist' ? String((emp.allowedSkills || []).length) : t('airEmpSkillsAll');
-    const locks = String((emp.resourceLocks || []).length);
-    hintEl.textContent = t('airEmpLoadoutHint', { name: `${emp.avatar || '👤'} ${emp.name}`, skills, locks });
+    hintEl.textContent = t('airEmpLoadoutHint', { name: `${emp.avatar || '👤'} ${emp.name}` });
     hintEl.hidden = false;
   }
 

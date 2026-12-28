@@ -60,7 +60,12 @@ test('员工任务读取服务端总数并分页，过期响应不能覆盖另�
     const url = new URL(path, 'http://test');
     if (url.pathname === '/api/employees') return { employees: [{id:'one',name:'员工一'}, {id:'two',name:'员工二'}] };
     if (url.pathname.endsWith('/locks/release')) return { ok:true };
-    if (url.pathname.startsWith('/api/employees/')) return { employee: { id:url.pathname.split('/').pop(), name:'详情', version:3, secretsPolicy:'allowlist', allowedSecrets:['EXAMPLE_KEY'] }, memory: { entries:[] }, suggestions:[], activeLeases:[{resourceKey:'vmos:test',taskId:'task-1',migrationProtected:true}] };
+    if (url.pathname.startsWith('/api/employees/')) return {
+      employee: { id:url.pathname.split('/').pop(), name:'详情', version:3, secretsPolicy:'allowlist',
+        allowedSecrets:['EXAMPLE_KEY'], resourceLocks:[{key:'vmos:test',holdOnWaiting:true,ttlMinutes:20}] },
+      memory: { entries:[] }, suggestions:[],
+      activeLeases:[{resourceKey:'vmos:test',taskId:'task-1',migrationProtected:true}],
+    };
     const id = url.searchParams.get('assignee'), page = Number(url.searchParams.get('page'));
     if (url.searchParams.get('status') === 'recent') {
       if (id === 'one' && failFirstCount) { failFirstCount = false; throw new Error('count unavailable'); }
@@ -116,8 +121,20 @@ test('员工任务读取服务端总数并分页，过期响应不能覆盖另�
     '实时摘要变化后重取两名员工计数和当前员工任务');
   await click(all(host).find(node => node._text === 'airEmpEdit'));
   const form = all(host).find(node => node.className === 'air-emp-form');
-  assert.match(form.textContent, /airEmpSecretsUnavailable/);
-  assert.doesNotMatch(form.textContent, /airEmpSecretsAllow|airEmpAllowedSecrets/);
+  assert.doesNotMatch(form.textContent, /airEmpSecrets|airEmpAllowedSecrets|airEmpResourceLocks|vmos:test/);
+  const options = form.children.find(node => node.tagName === 'details');
+  assert.match(options.textContent, /airEmpMoreSettings/);
+  assert.ok(!options.open);
+  assert.deepEqual(form.children.slice(0, 2).map(node => node._text), ['airEmpName', 'airEmpPrompt']);
+  const skillPreference = all(options).find(node => node.tagName === 'select');
+  const skillInputGroup = all(options).find(node => node.hidden && node.textContent.includes('airEmpAllowedSkills'));
+  assert.ok(skillInputGroup);
+  skillPreference.value = 'allowlist';
+  skillPreference.onchange();
+  assert.equal(skillInputGroup.hidden, false);
+  skillPreference.value = 'all';
+  skillPreference.onchange();
+  assert.equal(skillInputGroup.hidden, true);
   const nameInput = all(form).find(node => node.tagName === 'input');
   nameInput.value = '未保存的修改';
   context.data.cursor = 'g:3';
@@ -129,6 +146,7 @@ test('员工任务读取服务端总数并分页，过期响应不能覆盖另�
   assert.equal(updates[0].expectedVersion, 3);
   assert.equal('secretsPolicy' in updates[0], false);
   assert.equal('allowedSecrets' in updates[0], false);
+  assert.equal('resourceLocks' in updates[0], false);
 });
 
 test('任务页头虚拟员工徽章支持为已有任务指派和切换员工', async () => {
