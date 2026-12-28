@@ -91,13 +91,17 @@ Future<_Service> _open(
   double dpr = 1,
   bool seen = true,
   bool control = true,
+  bool mouseMode = false,
 }) async {
   tester.view.physicalSize = viewport * dpr;
   tester.view.devicePixelRatio = dpr;
   addTearDown(tester.view.reset);
   // seen=false 走首次进入那条路（侧栏带文字标签三秒）；其余用例固定走「见过」，
   // 免得前三秒的宽侧栏影响命中。
-  SharedPreferences.setMockInitialValues({'remote_screen_seen': seen});
+  SharedPreferences.setMockInitialValues({
+    'remote_screen_seen': seen,
+    'remote_screen_mouse_mode': mouseMode,
+  });
   final settings = await SettingsService.getInstance();
   final service = _Service(settings, clipboard: clipboard);
   await tester.pumpWidget(
@@ -418,6 +422,86 @@ void main() {
     await _close(tester);
   });
 
+  testWidgets('只看时不显示已启用的鼠标，开启后能从手机黑边连续移动指针', (tester) async {
+    final service = await _open(
+      tester,
+      viewport: const Size(393, 852),
+      dpr: 3,
+      control: false,
+      mouseMode: true,
+    );
+    final view = tester.widget<InteractiveViewer>(
+      find.byType(InteractiveViewer),
+    );
+    view.transformationController!.value = Matrix4.identity()..scale(1.03);
+    await tester.pump();
+    const start = Offset(90, 180);
+    final mode = find.byKey(const ValueKey('rs-input-mode'));
+    expect(find.text('只看模式 · 点此启用鼠标'), findsOneWidget);
+    expect(mode, findsNothing);
+    expect(find.byKey(const ValueKey('rs-mouse-left')), findsNothing);
+    await tester.dragFrom(start, const Offset(40, 0));
+    await tester.pump();
+    expect(service.input.events, isEmpty);
+
+    final enable = tester.getCenter(find.text('启用鼠标控制'));
+    await tester.tapAt(enable);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    // 快捷条正在切换，连点不能切回触控或把点击传给电脑。
+    await tester.tapAt(enable);
+    await tester.pump();
+    expect(find.textContaining('只看模式'), findsNothing);
+    expect(find.text('鼠标已启用 · 单指滑动控制指针'), findsOneWidget);
+    expect(find.byKey(const ValueKey('rs-mouse-left')), findsOneWidget);
+    expect(view.transformationController!.value.getMaxScaleOnAxis(), 1.03);
+    expect(service.input.events, isEmpty);
+
+    final finger = await tester.startGesture(start);
+    await finger.moveBy(const Offset(20, 0));
+    await tester.pump(const Duration(milliseconds: 16));
+    await finger.moveBy(const Offset(20, 0));
+    await tester.pump(const Duration(milliseconds: 16));
+    final moves = service.input.events;
+    expect(moves, hasLength(2));
+    expect(moves.every((e) => e[0] == 5 && e[1] == 0), isTrue);
+    int x(List<int> e) => (e[2] << 8) | e[3];
+    expect(x(moves.last), greaterThan(x(moves.first)));
+    await finger.up();
+    await tester.pump();
+    expect(moves, hasLength(2));
+
+    await _rail(tester, 'more');
+    await _tapInPanel(tester, '切到只看（不发送操作）');
+    expect(mode, findsNothing);
+    moves.clear();
+    await tester.dragFrom(start, const Offset(40, 0));
+    expect(moves, isEmpty);
+    await tester.tap(find.text('启用触控'));
+    await tester.pump();
+    expect(find.text('触控已启用 · 滑动平移画面，长按后拖动'), findsOneWidget);
+    expect(mode, findsOneWidget);
+    expect(find.byKey(const ValueKey('rs-mouse-left')), findsNothing);
+    await tester.tapAt(const Offset(190, 400));
+    expect(moves.map((e) => e[1]), [1, 0]);
+    await _close(tester);
+  });
+
+  testWidgets('只看时可直接启用鼠标，顶部操作入口沿用最近选择', (tester) async {
+    await _open(tester, control: false, viewport: const Size(320, 568));
+    expect(find.text('只看模式 · 点此启用触控'), findsOneWidget);
+    await tester.tap(find.text('启用鼠标控制'));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('rs-mouse-left')), findsOneWidget);
+    await _rail(tester, 'more');
+    await _tapInPanel(tester, '切到只看（不发送操作）');
+    expect(find.text('只看模式 · 点此启用鼠标'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('rs-hud')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('rs-mouse-left')), findsOneWidget);
+    await _close(tester);
+  });
+
   testWidgets('view-only keeps a pinned HUD that hands over control', (
     tester,
   ) async {
@@ -427,9 +511,16 @@ void main() {
     await tester.pump(const Duration(seconds: 6));
     expect(find.byKey(const ValueKey('rs-hud')), findsOneWidget);
     expect(find.textContaining('只看模式'), findsOneWidget);
+    expect(find.textContaining('400×300'), findsNothing);
     await tester.tap(find.byKey(const ValueKey('rs-hud')));
     await tester.pumpAndSettle();
+    expect(find.textContaining('触控已启用'), findsOneWidget);
     expect(find.byKey(const ValueKey('rs-pod')), findsNothing);
+    await tester.pump(const Duration(seconds: 4));
+    expect(find.textContaining('触控已启用'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('rs-input-mode')));
+    await tester.pump();
+    expect(find.textContaining('鼠标已启用'), findsOneWidget);
     await _close(tester);
   });
 
