@@ -808,6 +808,8 @@ class ChatRuntimeNoticePanel extends StatelessWidget {
   // from the server render — the panel paints them verbatim.
   final VendorQuotaView? limit;
   final VendorQuotaView? balance;
+  final VoidCallback? onLimitTap;
+  final VoidCallback? onBalanceTap;
   // Vendor bars gated on the provider baseUrl (ark/kimi), each tappable
   // like its web counterpart (install / auth / login / refetch). Zhipu has no
   // slot: its windows come through `limit` via the Provider balance query.
@@ -832,6 +834,8 @@ class ChatRuntimeNoticePanel extends StatelessWidget {
     this.apiError,
     this.limit,
     this.balance,
+    this.onLimitTap,
+    this.onBalanceTap,
     this.arkUsage,
     this.kimiUsage,
     this.claudeUsage,
@@ -901,8 +905,18 @@ class ChatRuntimeNoticePanel extends StatelessWidget {
             ),
           if (claudeUsage != null)
             _claudeUsageView(claudeUsage!, onTap: onClaudeQuotaTap),
-          if (limit != null) _vendorQuotaView(limit!),
-          if (balance != null) _vendorQuotaView(balance!),
+          if (limit != null)
+            _quotaBarView(
+              limit!,
+              onTap: onLimitTap,
+              key: const Key('provider-limit-bar'),
+            ),
+          if (balance != null)
+            _quotaBarView(
+              balance!,
+              onTap: onBalanceTap,
+              key: const Key('provider-balance-bar'),
+            ),
           if (arkUsage != null)
             _quotaBarView(
               arkUsage!,
@@ -945,7 +959,7 @@ class ChatRuntimeNoticePanel extends StatelessWidget {
   Widget _quotaBarView(VendorQuotaView v, {VoidCallback? onTap, Key? key}) {
     final chip = Semantics(
       label: v.tooltip.isNotEmpty ? '${v.text}\n${v.tooltip}' : v.text,
-      button: true,
+      button: onTap != null,
       child: Text(
         v.text,
         style: TextStyle(color: Color(v.color), fontSize: 11),
@@ -957,16 +971,6 @@ class ChatRuntimeNoticePanel extends StatelessWidget {
       onTap: onTap,
       borderRadius: BorderRadius.circular(4),
       child: chip,
-    );
-  }
-
-  Widget _vendorQuotaView(VendorQuotaView v) {
-    return Semantics(
-      label: v.tooltip.isNotEmpty ? '${v.text}\n${v.tooltip}' : v.text,
-      child: Text(
-        v.text,
-        style: TextStyle(color: Color(v.color), fontSize: 11),
-      ),
     );
   }
 

@@ -1001,6 +1001,8 @@ class _ChatViewState extends State<ChatView> {
                                 apiError: provider.apiErrorPolicy,
                                 limit: provider.limitView,
                                 balance: provider.balanceView,
+                                onLimitTap: provider.onLimitTap,
+                                onBalanceTap: provider.onBalanceTap,
                                 arkUsage: provider.arkQuotaView,
                                 kimiUsage: provider.kimiQuotaView,
                                 claudeUsage: provider.claudeLimitView,
