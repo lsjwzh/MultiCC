@@ -685,6 +685,8 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    outputs:
+      draft: ${{ steps.upload.outputs.draft }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -727,9 +729,11 @@ jobs:
           merge-multiple: true
 
       - name: Upload desktop assets to the release
+        id: upload
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          PREPARE_RELEASE_TAG: ${{ vars.MULTICC_PREPARE_RELEASE_TAG }}
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
@@ -750,12 +754,21 @@ jobs:
             [ -f "$sidecar" ] && cat "$sidecar" >> desktop-out/SHA256SUMS.txt
           done
           sort -u -o desktop-out/SHA256SUMS.txt desktop-out/SHA256SUMS.txt
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md"
+          release_args=(--verify-tag)
+          if draft="$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "$PREPARE_RELEASE_TAG" = "$TAG" ] && [ "$draft" != true ]; then
+              echo "::error::Release $TAG is already public and cannot be staged as a draft"
+              exit 1
+            fi
+            if [ "$draft" = true ]; then release_args+=(--draft); fi
+            gh release edit "$TAG" --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md" "${release_args[@]}"
             gh release upload "$TAG" desktop-out/* --clobber
           else
-            gh release create "$TAG" desktop-out/* --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md"
+            if [ "$PREPARE_RELEASE_TAG" = "$TAG" ]; then release_args+=(--draft); fi
+            gh release create "$TAG" desktop-out/* --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md" "${release_args[@]}"
+            draft="$(gh release view "$TAG" --json isDraft --jq .isDraft)"
           fi
+          printf 'draft=%s\n' "$draft" >> "$GITHUB_OUTPUT"
           echo "uploaded assets:"
           gh release view "$TAG" --json assets -q '.assets[].name'
 
@@ -857,3 +870,20 @@ jobs:
             public/multicc.apk \
             public/multicc.apk.json \
             public/multicc.apk.sha256
+
+      - name: 确认发布草稿齐备
+        if: needs.release.outputs.draft == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ready="$(gh release view "$GITHUB_REF_NAME" --json isDraft,assets --jq '
+            .isDraft and ([.assets[] | select(.state == "uploaded") | .name] |
+              index("multicc.apk") != null and
+              index("multicc.apk.json") != null and
+              index("multicc.apk.sha256") != null)')"
+          [ "$ready" = true ]
+          {
+            printf '%s\n\n' '桌面、standalone、service 和 APK 均已上传。确认本次运行成功后，可以直接公开草稿。'
+            printf '    gh run watch %s --exit-status --repo %s && gh release edit %s --draft=false --verify-tag --repo %s\n' \
+              "$GITHUB_RUN_ID" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY"
+          } >> "$GITHUB_STEP_SUMMARY"

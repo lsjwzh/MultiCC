@@ -169,7 +169,7 @@ test('CI and release workflows guard against runaway hangs and duplicate Cargo r
   assert.match(rustKernels, /parity:\s+timeout-minutes:\s+\d+/);
   assert.match(rustKernels, /node-free-runtime:\s+runs-on:\s+ubuntu-latest\s+timeout-minutes:\s+\d+/);
   assert.match(rustKernels, /测试 Rust 前门\s+timeout-minutes:\s+\d+/);
-  assert.match(rustKernels, /构建并强制执行原生差分测试\s+timeout-minutes:\s+\d+/);
+  assert.match(rustKernels, /构建并校验 Rust 二进制与插件\s+timeout-minutes:\s+\d+/);
   assert.match(rustKernels, /Swatinem\/rust-cache@v2/);
   assert.match(rustKernels, /CARGO_TARGET_DIR:\s+\$\{\{\s*github\.workspace\s*\}\}\/native\/target/);
   assert.doesNotMatch(rustKernels, /CARGO_TARGET_DIR:\s+\$\{\{\s*runner\.temp\s*\}\}\/multicc-rust-target/,
@@ -259,4 +259,16 @@ test('a tag can only reuse the latest successful Rust preflight for its exact co
     assert.match(job, /needs: release-preflight/);
     assert.match(job, /!cancelled\(\) && \(needs\.release-preflight\.result != 'success' \|\| needs\.release-preflight\.outputs\.evidence_path == ''\)/);
   }
+});
+
+test('only the selected tag stages a release draft and the ready command depends on a green run', () => {
+  const workflow = read('.github/workflows/desktop-release.yml');
+  assert.match(workflow, /PREPARE_RELEASE_TAG: \$\{\{ vars\.MULTICC_PREPARE_RELEASE_TAG \}\}/);
+  assert.match(workflow, /\[ "\$PREPARE_RELEASE_TAG" = "\$TAG" \] && \[ "\$draft" != true \]/);
+  assert.match(workflow, /release_args=\(--verify-tag\)/);
+  assert.match(workflow, /if \[ "\$PREPARE_RELEASE_TAG" = "\$TAG" \]; then release_args\+=\(--draft\); fi/);
+  assert.match(workflow, /gh release create.*"\$\{release_args\[@\]\}"/);
+  assert.match(workflow, /draft: \$\{\{ steps\.upload\.outputs\.draft \}\}/);
+  assert.match(workflow, /确认发布草稿齐备\s+if: needs\.release\.outputs\.draft == 'true'/);
+  assert.match(workflow, /gh run watch %s --exit-status --repo %s && gh release edit %s --draft=false --verify-tag --repo %s/);
 });

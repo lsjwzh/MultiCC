@@ -184,30 +184,30 @@ function build({ platform = process.platform, arch = process.arch,
   };
   const members = workspaceMembers(repo);
   const fullBuild = !remoteOnly && !cdpdOnly && !gatewayOnly;
+  const buildAddon = !distribution && fullBuild && members.includes('addon');
   const buildRemote = !cdpdOnly && !gatewayOnly && members.includes('remote');
   const buildCdpd = !gatewayOnly && members.includes('cdpd');
   const buildGateway = !remoteOnly && !cdpdOnly && members.includes('gateway');
   const buildDesktopAgent = platform === 'win32' && fullBuild && members.includes('desktop-agent');
-  // CLI 的 --distribution 要求所有选中的产物成功。允许可选件失败的调用仍独立构建各包。
-  const batchDistribution = distribution && fullBuild && requireRemote;
-  if (batchDistribution) {
+  const batchBuild = fullBuild && requireRemote && !buildAddon;
+  if (batchBuild) {
     const packages = new Map();
     if (buildRemote) packages.set(REMOTE_CRATE, [REMOTE_CRATE]);
     if (buildCdpd) packages.set(CDPD_CRATE, [CDPD_CRATE]);
     if (buildGateway) {
-      packages.set(GATEWAY_CRATE, [GATEWAY_CRATE, STANDALONE_BIN]);
+      packages.set(GATEWAY_CRATE, distribution ? [GATEWAY_CRATE, STANDALONE_BIN] : [GATEWAY_CRATE]);
       packages.set('multicc-core', [RESTART_BIN]);
-      packages.set('multicc-writer-launcher', [WRITER_BIN]);
+      if (distribution) packages.set('multicc-writer-launcher', [WRITER_BIN]);
     }
     if (buildDesktopAgent) packages.set(DESKTOP_AGENT_CRATE, [DESKTOP_AGENT_CRATE]);
     if (packages.size) cargo([...packages.keys()], [...packages.values()].flat());
   }
   const buildCrate = crate => {
-    if (!batchDistribution) cargo([crate]);
+    if (!batchBuild) cargo([crate]);
   };
   const produced = [];
 
-  if (!distribution && fullBuild && members.includes('addon')) {
+  if (buildAddon) {
     buildCrate('multicc-addon');
     const library = platform === 'win32' ? 'multicc_addon.dll'
       : platform === 'darwin' ? 'libmulticc_addon.dylib' : 'libmulticc_addon.so';
