@@ -10,6 +10,8 @@
 
   const errorModel = global.MultiCCErrorEnvelope
     || (typeof module === 'object' && module.exports ? require('./error-envelope') : null);
+  const tokenReadout = global.MultiCCChatTokenReadout
+    || (typeof require === 'function' ? require('./chat-token-readout.js') : null);
 
   // 文案走 i18n：浏览器里用 i18n.js 的 t()（就是 global.t），Node 测试或还在用旧
   // 目录时回落到中文默认值——断言正是按中文写的。两条路径都插值，结果一致。
@@ -171,6 +173,10 @@
       _committed: { inputTokens: 0, outputTokens: 0, cacheWrite: 0, cacheRead: 0 },
       _current: null,
     };
+    if (tokenReadout?.isWeb2ApiEstimate?.(usage)) {
+      next.breakdownKnown = false;
+      next.usageSource = usage.usageSource;
+    }
     if (!next._committed) {
       next._committed = {
         inputTokens: next.inputTokens || 0,
@@ -403,6 +409,8 @@
       return value ? {
         input: value.inputTokens || 0, output: value.outputTokens || 0,
         cacheRead: value.cacheRead || 0, cacheWrite: value.cacheWrite || 0,
+        cacheUnknown: value.breakdownKnown === false,
+        estimated: tokenReadout?.isWeb2ApiEstimate?.(value),
       } : null;
     }
     function bucketTotal(part) { return part ? part.input + part.output + part.cacheRead + part.cacheWrite : 0; }
@@ -423,10 +431,16 @@
           cacheRead: usage.cache_read_input_tokens || 0, cacheWrite: usage.cache_creation_input_tokens || 0,
         };
       }
+      if (main && tokenReadout?.isWeb2ApiEstimate?.(usage)) {
+        main.estimated = true;
+        main.cacheUnknown = true;
+      }
       if (!bucketTotal(sub)) sub = null;
       if (sub && !hasSeparateSubModel(roleBreakdown)) {
         main = main || tokenBucket({});
         for (const field of ['input', 'output', 'cacheRead', 'cacheWrite']) main[field] += sub[field];
+        main.cacheUnknown ||= sub.cacheUnknown;
+        main.estimated ||= sub.estimated;
         sub = null;
       }
       return { main: bucketTotal(main) ? main : null, sub };
@@ -440,18 +454,28 @@
       const short = value => FMT.formatTokenCount(value);
       const line = doc.createElement('div');
       line.className = 'msg-usage';
-      const tokenLine = (key, fallback, part) => tt(key, fallback, {
-        input: number(part.input), output: number(part.output),
-        read: number(part.cacheRead), write: number(part.cacheWrite),
-      });
+      const tokenLine = (key, fallback, part) => {
+        if (part.cacheUnknown) {
+          const prefix = part.estimated ? '≈' : '';
+          const label = part === main ? tt('usageRoleMain', '主') : tt('usageRoleSub', '辅');
+          return label + ' · ' + tt('usageNoCacheDetail', '输入 {input} · 输出 {output} · 缓存未上报', {
+            input: prefix + number(part.input), output: prefix + number(part.output),
+          });
+        }
+        return tt(key, fallback, {
+          input: number(part.input), output: number(part.output),
+          read: number(part.cacheRead), write: number(part.cacheWrite),
+        });
+      };
       let tooltip = tt('usageMsgTokenTitle', '本条消息 token 用量（非会话累计）') + '\n';
       if (main) tooltip += tokenLine('usageMsgTokenMainLine', '— 主 — 输入 {input} 输出 {output} 缓存读 {read} 缓存写 {write}', main) + '\n';
       if (sub) {
         tooltip += tokenLine('usageMsgTokenSubLine', '— 辅 — 输入 {input} 输出 {output} 缓存读 {read} 缓存写 {write}', sub) + '\n';
         for (const provider of (roleBreakdown.subByProvider || [])) {
+          const prefix = tokenReadout?.isWeb2ApiEstimate?.(provider) ? '≈' : '';
           tooltip += `    · ${tt('usageMsgTokenProviderLine', '{name} / {model}: ↑入 {input} ↓出 {output}', {
             name: provider.name || provider.providerId, model: provider.model || '?',
-            input: number(provider.inputTokens), output: number(provider.outputTokens),
+            input: prefix + number(provider.inputTokens), output: prefix + number(provider.outputTokens),
           })}\n`;
         }
       }
@@ -460,10 +484,15 @@
         const group = doc.createElement('span');
         group.className = 'u-row';
         metric(group, 'u-role', tt(labelKey, fallback));
-        metric(group, 'u-in', tt('usageBadgeIn', '↑入 {n}', { n: short(part.input) }));
-        metric(group, 'u-out', tt('usageBadgeOut', '↓出 {n}', { n: short(part.output) }));
-        metric(group, 'u-cache', tt('usageBadgeCacheRead', '♻读 {n}', { n: short(part.cacheRead) }));
-        metric(group, 'u-cache', tt('usageBadgeCacheWrite', '♻写 {n}', { n: short(part.cacheWrite) }));
+        const prefix = part.estimated ? '≈' : '';
+        metric(group, 'u-in', tt('usageBadgeIn', '↑入 {n}', { n: prefix + short(part.input) }));
+        metric(group, 'u-out', tt('usageBadgeOut', '↓出 {n}', { n: prefix + short(part.output) }));
+        if (part.cacheUnknown) {
+          metric(group, 'u-cache', tt('usageCacheUnreported', '缓存未上报'));
+        } else {
+          metric(group, 'u-cache', tt('usageBadgeCacheRead', '♻读 {n}', { n: short(part.cacheRead) }));
+          metric(group, 'u-cache', tt('usageBadgeCacheWrite', '♻写 {n}', { n: short(part.cacheWrite) }));
+        }
         line.appendChild(group);
       };
       if (main) row('usageRoleMain', '主', main);

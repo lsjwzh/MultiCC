@@ -37,6 +37,8 @@ pub struct Shared {
     state: Mutex<Value>,
     notify: Option<Box<dyn Fn(Value) + Send + Sync>>,
     pub data_dir: PathBuf,
+    /// 仅在面板或网关需要时读取，不放进周期巡检或 status.json。
+    pub quota: client::quota::Cache,
     /// 本地服务子进程状态（supervisor 独占操作，其余只读摘要）。
     pub server: Mutex<server::ServerState>,
 }
@@ -50,6 +52,7 @@ impl Shared {
             state: Mutex::new(Value::Null),
             notify,
             data_dir,
+            quota: client::quota::Cache::default(),
             server: Mutex::new(server::ServerState::new()),
         }
     }

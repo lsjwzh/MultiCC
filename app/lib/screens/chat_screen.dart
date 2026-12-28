@@ -2597,13 +2597,23 @@ class _ContextUsageBar extends StatelessWidget {
     final rows = <List<String>>[];
     final turn = p.turnUsage;
     if (turn != null && !turn.isEmpty) {
-      rows.add([
-        t('usageTurnBilled'),
-        '${t('usageIn')} ${_amount(turn.inputTokens)}'
-            ' · ${t('usageCacheRead')} ${_amount(turn.cacheReadTokens)}'
-            ' · ${t('usageCacheWrite')} ${_amount(turn.cacheCreationTokens)}'
-            ' · ${t('usageOut')} ${_amount(turn.outputTokens)}',
-      ]);
+      if (turn.estimated) {
+        rows.add([
+          t('usageTurnEstimate'),
+          t('usageNoCacheDetail', {
+            'input': _amount(turn.inputTokens),
+            'output': _amount(turn.outputTokens),
+          }),
+        ]);
+      } else {
+        rows.add([
+          t('usageTurnBilled'),
+          '${t('usageIn')} ${_amount(turn.inputTokens)}'
+              ' · ${t('usageCacheRead')} ${_amount(turn.cacheReadTokens)}'
+              ' · ${t('usageCacheWrite')} ${_amount(turn.cacheCreationTokens)}'
+              ' · ${t('usageOut')} ${_amount(turn.outputTokens)}',
+        ]);
+      }
     }
     if (p.turnDurationText.isNotEmpty || p.turnCount > 0) {
       final parts = <String>[
@@ -2665,7 +2675,9 @@ class _ContextUsageBar extends StatelessWidget {
                     ),
                   ),
                 Text(
-                  t('usageSessionHint'),
+                  p.turnUsage?.estimated == true
+                      ? t('usageWeb2ApiEstimate')
+                      : t('usageSessionHint'),
                   style: const TextStyle(color: Color(0xFF8a9aab), fontSize: 11),
                 ),
                 // 新消息内嵌的只是摘要：loader 会现拉完整明细再画。

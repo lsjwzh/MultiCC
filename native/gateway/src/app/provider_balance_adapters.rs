@@ -21,6 +21,7 @@ pub fn supported(strategy: &str) -> bool {
             | "deepseek-balance"
             | "kimi-balance"
             | "relay-quota"
+            | super::web2api::ID
             | "codex-oauth-usage"
             | "claude-oauth-usage"
             | "panel-auto"
@@ -37,7 +38,7 @@ fn finite(value: Option<&Value>) -> Option<f64> {
     number.is_finite().then_some(number)
 }
 
-fn status(percent: f64) -> &'static str {
+pub(super) fn status(percent: f64) -> &'static str {
     if percent >= 100.0 {
         "rejected"
     } else if percent >= 80.0 {
@@ -229,6 +230,7 @@ pub async fn poll(app: &Arc<App>, target: &Value, now_ms: i64) -> Result<Option<
     let host = text(target, "host");
     let key = text(target, "apiKey");
     match strategy {
+        super::web2api::ID => super::web2api::quota(app).await,
         "glm-monitor" => {
             let body = read_json(
                 app,

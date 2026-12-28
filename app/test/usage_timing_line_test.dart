@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:multicc_app/i18n.dart';
 import 'package:multicc_app/models/message.dart';
+import 'package:multicc_app/models/usage_readout.dart';
 import 'package:multicc_app/widgets/message_bubble.dart';
 
 void main() {
@@ -23,6 +24,56 @@ void main() {
       ),
     );
   }
+
+  testWidgets(
+    'Web2API marks estimates and unreported cache in both role views',
+    (tester) async {
+      await tester.runAsync(() => I18n.init('zh'));
+      final raw = {
+        'input_tokens': 9273,
+        'output_tokens': 26,
+        'context_tokens': 9000,
+        'usageSource': 'gemini-web2api',
+        'breakdownKnown': false,
+      };
+      final usage = MessageUsage.fromJson(raw);
+      expect(ContextReadout.of(turn: usage).exact, isFalse);
+      expect(ContextReadout.of(request: usage).exact, isFalse);
+      expect(
+        MessageUsage.fromJson({...raw, 'breakdownKnown': true}).estimated,
+        isFalse,
+      );
+      expect(
+        MessageUsage.fromJson({...raw, 'usageSource': 'other'}).estimated,
+        isFalse,
+      );
+      final message = ChatMessage.fromHistory({
+        'role': 'assistant',
+        'content': 'done',
+        'usage': raw,
+        'roleUsage': {
+          'main': {
+            'inputTokens': 9273,
+            'outputTokens': 26,
+            'breakdownKnown': false,
+          },
+          'sub': {'inputTokens': 10, 'outputTokens': 20, 'cacheRead': 412},
+        },
+      });
+      await pumpBubble(tester, message: message);
+      expect(find.textContaining('↑入 ≈9.3k'), findsOneWidget);
+      expect(find.textContaining('↓出 ≈26'), findsOneWidget);
+      expect(find.text('缓存未上报'), findsOneWidget);
+      expect(find.textContaining('♻读 412'), findsOneWidget);
+      await tester.tap(find.byIcon(Icons.data_usage_rounded));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('输入 ≈9,273 · 输出 ≈26 · 缓存未上报'),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('usage line and timing line both render when both exist', (
     tester,

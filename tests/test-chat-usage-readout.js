@@ -41,6 +41,29 @@ test('a live request measures the context; the turn total only estimates it', ()
     'without a request block the aggregate heuristic is all we have, and it says so');
 });
 
+test('Web2API estimates label the turn, context and session without claiming cache or billing data', () => {
+  const usage = {
+    input_tokens: 123, output_tokens: 20, breakdownKnown: false, usageSource: 'gemini-web2api',
+  };
+  const view = buildUsageView({
+    turnUsage: { ...usage, context_tokens: 123 }, contextWindow: WINDOW,
+    sessionTokens: { input: 250, output: 80 },
+  });
+  assert.equal(view.summary.exact, false);
+  assert.match(view.summary.text, /≈123/);
+  assert.match(view.summary.title, /Web2API/);
+  assert.equal(view.details[0].label, '本轮估算');
+  assert.equal(view.details[0].value, '输入 123 · 输出 20 · 缓存未上报');
+  assert.doesNotMatch(JSON.stringify(view), /计费|新增输入|缓存读|缓存写/);
+  assert.match(buildUsageView({ requestUsage: usage }).summary.text, /≈123/);
+  assert.match(buildUsageView({ turnUsage: usage }).summary.text, /≈143/);
+  for (const patch of [{ usageSource: 'other' }, { breakdownKnown: true }]) {
+    const reported = buildUsageView({ turnUsage: { ...usage, ...patch } });
+    assert.equal(reported.summary.exact, true);
+    assert.equal(reported.details[0].label, '本轮计费');
+  }
+});
+
 test('an aggregate still above the window refuses to invent a percentage', () => {
   const view = buildUsageView({
     turnUsage: { input_tokens: 3_000_000, cache_read_input_tokens: 40_000_000, output_tokens: 90_000 },

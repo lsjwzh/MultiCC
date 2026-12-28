@@ -680,7 +680,10 @@ async fn settle_outcome(
                 .get("total_cost_usd")
                 .and_then(Value::as_f64)
                 .map_or(if codex { V::Null } else { V::Undefined }, V::Number);
-            let raw_usage = event.get("usage").cloned().unwrap_or_else(|| json!({}));
+            let mut raw_usage = event.get("usage").cloned().unwrap_or_else(|| json!({}));
+            if let Some(endpoint) = &turn.route.local_endpoint {
+                endpoint.annotate_usage(app, &mut raw_usage).await;
+            }
             let (event_usage, cumulative, epoch) = (raw_usage, V::Undefined, V::Undefined);
             let usage = js::from_serde(&event_usage);
             let has_agent_tool = turn

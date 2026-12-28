@@ -38,6 +38,14 @@
 
 从直连切到转发的步骤：①面板点「启用转发」并确认体检 `forwardProxy` / `forwardRoute` 全绿；②把客户端（如 Codex 车道线路）的 base_url 从 `http://127.0.0.1:8083/v1` 改到网关路由 `http://127.0.0.1:3000/services/gemini-web2api/v1`（或直连转发端口 `http://127.0.0.1:18083/v1`）；③真实发一条请求确认（流式回复正常返回）。回滚：把 base_url 改回 `8083`，再在面板停用转发即可；转发只是通道，服务进程与数据未变。
 
+## 余量和 Token
+
+面板打开、保存设置或点击「刷新余量」时，插件通过本机 `GET /admin/api/quota` 读取 Gemini 用量页的 5 小时和每周余量、重置时间，以及账号可用的额外积分。常驻进程把成功结果缓存在内存中 30 秒，失败后等 5 秒再试。状态轮询不会触发余量查询。
+
+`quota` 命令使用现有的 `ADMIN_TOKEN`，只连接本机环回地址且不跟随重定向。多账号时要求 `keeperLabel` 唯一匹配，只有一个启用账号时使用该账号。命令仅返回 `buckets`、`fetchedAt`（毫秒）和可选的 `multiTurn`。窗口中的 `used_percent` 表示已用百分比，`resets_at` 是 Unix 秒数。未提供窗口或查询失败时，面板显示不可用的原因。
+
+Web2API 根据完整输入和输出估算 Token。上游没有上报缓存命中量，不能从运行期设置中的多轮会话开关（`multi_turn`）推断缓存命中量。
+
 ## 借道分享给其他设备
 
 这条线路可以使用 MultiCC 自带的 Provider 借道分享，不需要把插件的 `8083` 或 `18083` 端口直接暴露出去：
@@ -56,11 +64,11 @@
 |---|---|---|
 | 常驻 | `gemini-web2api-plugin serve` | MultiCC 拉起：标准输入输出逐行 JSON（见 MultiCC 仓库 `plugins/README.md`「常驻插件与通知渠道」）。另有 `system/warning` 等价物：服务进程不可用（持续 60 秒）、keeper 登录态异常或隔离身份不存在（持续 3 分钟）时发 `alert` 事件，恢复后发 `resolved`。 |
 | 前台 | `gemini-web2api-plugin run` | 不接 MultiCC 直接跑监督循环，Ctrl-C 退出；调试和测试用。 |
-| 按次 | `gemini-web2api-plugin <command>` | 从 stdin 读一个 JSON，stdout 回一行 JSON。只能做纯检查（status 读文件、doctor、isolation-status、logs），启停/绑定类命令会返回错误。 |
+| 按次 | `gemini-web2api-plugin <command>` | 从 stdin 读一个 JSON，stdout 回一行 JSON。只能做纯检查（status 读文件、quota、doctor、isolation-status、logs），启停/绑定类命令会返回错误。 |
 
 ## 面板命令
 
-`status`、`config-get`、`config-set`、`start`、`stop`、`restart`、`doctor`、`logs`、`isolation-status`、`isolation-bind`、`isolation-unbind`、`forward-status`、`forward-enable`、`forward-disable`。面板页在 `ui/index.html`，同源 `fetch('/api/plugins/gemini-web2api/run')`。
+`status`、`quota`、`config-get`、`config-set`、`start`、`stop`、`restart`、`doctor`、`logs`、`isolation-status`、`isolation-bind`、`isolation-unbind`、`forward-status`、`forward-enable`、`forward-disable`。面板页在 `ui/index.html`，同源 `fetch('/api/plugins/gemini-web2api/run')`。
 
 启停与绑定命令由常驻进程在监督循环里执行，毫秒级返回（「已下达」），面板随后轮询 `status` 看结果。转发开关（`forward-enable` / `forward-disable`）与改转发设置（`config-set`）会同步等转发端口绑上（最长约 2 秒）并写网关路由，网关不可达时可能慢一些；失败时监督循环每轮对账兜底。
 

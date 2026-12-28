@@ -102,6 +102,10 @@ pub(super) enum CliRelay {
 }
 
 impl Provider {
+    pub(super) fn local_endpoint(&self) -> Option<crate::app::web2api::Endpoint> {
+        crate::app::web2api::Endpoint::of(&self.provider)
+    }
+
     /// 这条线路的流式空闲超时（毫秒）：`settingsConfig.streamIdleTimeoutMs`，
     /// 给那种整段生成完才回数据的上游（本机 Web2API 转发 Gemini）放宽用。
     pub(super) fn stream_idle_timeout_ms(&self) -> u64 {

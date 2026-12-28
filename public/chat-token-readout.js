@@ -100,5 +100,10 @@
       + count(usage.cache_creation_input_tokens);
   }
 
-  return Object.freeze({ turnContext, requestContext });
+  // 缺少缓存分项本身不代表估算。只有 Web2API 明确标记的用量使用估算口径。
+  function isWeb2ApiEstimate(usage) {
+    return usage?.usageSource === 'gemini-web2api' && usage.breakdownKnown === false;
+  }
+
+  return Object.freeze({ turnContext, requestContext, isWeb2ApiEstimate });
 });

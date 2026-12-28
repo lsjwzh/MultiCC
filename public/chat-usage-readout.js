@@ -75,15 +75,20 @@
   function contextState(sources) {
     const readout = tokenReadout();
     const window = count(sources.contextWindow);
+    const turnEstimate = readout?.isWeb2ApiEstimate?.(sources.turnUsage);
+    const estimated = tokens => ({ tokens, window, exact: false, web2api: true, usable: !window || tokens <= window });
     const measured = count(sources.turnUsage && sources.turnUsage.context_tokens);
+    if (measured > 0 && turnEstimate) return estimated(measured);
     if (measured > 0) return { tokens: measured, window, exact: true, usable: !window || measured <= window };
     const exact = readout ? readout.requestContext(sources.requestUsage) : 0;
+    if (exact > 0 && readout?.isWeb2ApiEstimate?.(sources.requestUsage)) return estimated(exact);
     if (exact > 0) return { tokens: exact, window, exact: true, usable: true };
 
     const turn = readout
       ? readout.turnContext(sources.turnUsage, window)
       : { total: 0, aggregated: false, withinWindow: true };
     if (!turn.total) return { tokens: 0, window, exact: true, usable: false };
+    if (turnEstimate) return estimated(turn.total);
     if (!turn.aggregated) return { tokens: turn.total, window, exact: true, usable: true };
     // A turn that summed several requests: the once-per-request buckets are an
     // upper bound, and past the window even that bound says nothing.
@@ -92,6 +97,9 @@
 
   function summaryOf(sources) {
     const ctx = contextState(sources);
+    const estimateTitle = ctx.web2api
+      ? tt('usageWeb2ApiEstimate', 'Web2API 提供的是估算值，输入包含完整提示，未区分缓存命中。')
+      : '';
     if (!ctx.tokens) return { text: '', title: '', pct: 0, color: '', hasBar: false, exact: true };
     if (!ctx.usable) {
       return {
@@ -107,8 +115,8 @@
     }
     if (!ctx.window) {
       return {
-        text: tt('usageContextNoWindow', '上下文 {used}', { used: k(ctx.tokens) }),
-        title: tt('usageContextNoWindowTitle', '当前模型的上下文窗口未知，只能给出占用量。'),
+        text: tt('usageContextNoWindow', '上下文 {used}', { used: (ctx.exact ? '' : '≈') + k(ctx.tokens) }),
+        title: estimateTitle || tt('usageContextNoWindowTitle', '当前模型的上下文窗口未知，只能给出占用量。'),
         pct: 0, color: '#8b949e', hasBar: false, exact: ctx.exact,
       };
     }
@@ -120,7 +128,7 @@
           { used: k(ctx.tokens), window, pct: pct.toFixed(1) })
         : tt('usageContextLineEstimate', '上下文 ≈{used} / {window} · 约 {pct}%',
           { used: k(ctx.tokens), window, pct: pct.toFixed(1) }),
-      title: tt(ctx.exact ? 'usageContextMeasuredTitle' : 'usageContextEstimatedTitle',
+      title: estimateTitle || tt(ctx.exact ? 'usageContextMeasuredTitle' : 'usageContextEstimatedTitle',
         ctx.exact
           ? '最近一次 API 请求实际带入的上下文（新增输入 + 缓存读 + 缓存写）。'
           : '本轮跨多次 API 请求合计上报，已剔除被重复计入的缓存读取；这是上下文占用的估算上限。'),
@@ -139,6 +147,14 @@
     const write = count(usage.cache_creation_input_tokens);
     const out = count(usage.output_tokens);
     if (fresh + read + write + out === 0) return null;
+    if (tokenReadout()?.isWeb2ApiEstimate?.(usage)) {
+      return {
+        label: tt('usageTurnEstimate', '本轮估算'),
+        value: tt('usageNoCacheDetail', '输入 {input} · 输出 {output} · 缓存未上报',
+          { input: fmt(fresh), output: fmt(out) }),
+        title: tt('usageWeb2ApiEstimate', 'Web2API 提供的是估算值，输入包含完整提示，未区分缓存命中。'),
+      };
+    }
     return {
       label: tt('usageTurnBilled', '本轮计费'),
       value: tt('usageTurnBilledDetail', '新增输入 {fresh} · 缓存读 {read} · 缓存写 {write} · 输出 {out}',
@@ -252,7 +268,9 @@
         label: tt('usageSessionTotal', '会话累计'),
         value: tt('usageSessionTotalDetail', '{total} tokens（in {input} / out {output}）',
           { total: fmt(sessionTotal), input: fmt(session.input), output: fmt(session.output) }),
-        title: tt('usageSessionTotalTitle', '整个会话累计的计费用量（含每次请求重复计入的缓存读取），不是当前上下文占用。'),
+        title: tokenReadout()?.isWeb2ApiEstimate?.(sources.turnUsage)
+          ? tt('usageSessionEstimateHint', '会话累计包含估算值。')
+          : tt('usageSessionTotalTitle', '整个会话累计的计费用量（含每次请求重复计入的缓存读取），不是当前上下文占用。'),
       });
     }
 
