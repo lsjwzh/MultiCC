@@ -106,8 +106,14 @@ class _AirEmployeesScreenState extends State<AirEmployeesScreen> {
   });
 
   Future<void> _edit([Map<String, dynamic>? employee]) async {
+    List<String> clis = const [];
+    try {
+      final page = await _air.readAirPage({'page': 1, 'limit': 1});
+      clis = ((page['clis'] as List?) ?? const []).map((e) => '$e').toList();
+    } catch (_) {}
+    if (!mounted) return;
     final payload = await showDialog<Map<String, dynamic>>(
-      context: context, builder: (_) => _EmployeeEditor(employee: employee),
+      context: context, builder: (_) => _EmployeeEditor(employee: employee, clis: clis),
     );
     if (payload == null) return;
     await _run(() async {
@@ -222,8 +228,9 @@ class _AirEmployeesScreenState extends State<AirEmployeesScreen> {
 }
 
 class _EmployeeEditor extends StatefulWidget {
-  const _EmployeeEditor({this.employee});
+  const _EmployeeEditor({this.employee, this.clis = const []});
   final Map<String, dynamic>? employee;
+  final List<String> clis;
   @override
   State<_EmployeeEditor> createState() => _EmployeeEditorState();
 }
@@ -234,19 +241,48 @@ class _EmployeeEditorState extends State<_EmployeeEditor> {
     for (final key in ['name', 'avatar', 'title', 'department', 'rolePrompt'])
       key: TextEditingController(text: '${widget.employee?[key] ?? (key == 'avatar' ? '👤' : '')}'),
     'allowedSkills': TextEditingController(text: (widget.employee?['allowedSkills'] as List? ?? []).join(', ')),
+    'runtimeProvider': TextEditingController(text: _storedRuntime['provider'] is String ? _storedRuntime['provider'] as String : ''),
   };
+  Map<String, dynamic> get _storedRuntime => widget.employee?['runtime'] is Map
+      ? Map<String, dynamic>.from(widget.employee!['runtime'] as Map)
+      : <String, dynamic>{};
   late String _skills = '${widget.employee?['skillsPolicy'] ?? 'all'}';
+  late String _runtimeCli = _storedRuntime['cli'] is String ? _storedRuntime['cli'] as String : '';
   @override
   void dispose() { for (final c in _fields.values) { c.dispose(); } super.dispose(); }
 
   void _save() {
     if (!_form.currentState!.validate()) return;
     List<String> csv(String key) => _fields[key]!.text.split(RegExp(r'[,，\n]+')).map((s) => s.trim()).where((s) => s.isNotEmpty).toList();
+    // runtime 为「原子偏好」：以 CLI 为键，provider 是它的从属字段（与 Web 端一致）。
+    // CLI 为空时不传 runtime，后端保留存档值。
+    final runtime = _buildRuntime();
     Navigator.pop(context, <String, dynamic>{
       for (final key in ['name', 'avatar', 'title', 'department', 'rolePrompt']) key: _fields[key]!.text.trim(),
       'skillsPolicy': _skills, 'allowedSkills': csv('allowedSkills'),
+      if (runtime != null) 'runtime': runtime,
       if (widget.employee != null) 'expectedVersion': widget.employee!['version'],
     });
+  }
+
+  Map<String, dynamic>? _buildRuntime() {
+    final stored = _storedRuntime;
+    final storedCli = stored['cli'] is String ? stored['cli'] as String : '';
+    final cli = _runtimeCli.trim();
+    if (cli.isEmpty) return null;
+    final runtime = <String, dynamic>{'cli': cli};
+    if (cli == storedCli) {
+      // 同 CLI：保留表单里没有的存档键（providerSelection/subagent 等），不静默丢失。
+      stored.forEach((key, value) => runtime.putIfAbsent(key, () => value));
+    } else {
+      // 跨 CLI 只保留与具体 CLI 无关的偏好。
+      for (final key in ['preferSubtasks', 'unattendedDefault', 'unattendedMaxMinutes']) {
+        if (stored.containsKey(key)) runtime[key] = stored[key];
+      }
+    }
+    final provider = _fields['runtimeProvider']!.text.trim();
+    if (provider.isNotEmpty) runtime['provider'] = provider;
+    return runtime;
   }
 
   Widget _field(String key, String label, {int lines = 1}) => Padding(
@@ -270,6 +306,27 @@ class _EmployeeEditorState extends State<_EmployeeEditor> {
           child: Column(mainAxisSize: MainAxisSize.min, children: [
             _field('name', 'airEmpName'),
             _field('rolePrompt', 'airEmpPrompt', lines: 4),
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Expanded(
+                  child: DropdownButtonFormField<String>(
+                    isExpanded: true,
+                    // 存档里的 CLI 不在当前可选列表时也要能显示（与 Web 端把 storedCli 并入选项一致）。
+                    value: {'' , ...widget.clis, _runtimeCli}.contains(_runtimeCli) ? _runtimeCli : null,
+                    decoration: InputDecoration(labelText: t('airEmpRuntimeCli')),
+                    items: [
+                      DropdownMenuItem(value: '', child: Text(t('airEmpRuntimeNone'))),
+                      for (final cli in {...widget.clis, if (_runtimeCli.isNotEmpty) _runtimeCli})
+                        DropdownMenuItem(value: cli, child: Text(cli)),
+                    ],
+                    onChanged: (value) => setState(() => _runtimeCli = value ?? ''),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(child: _field('runtimeProvider', 'airEmpRuntimeProvider')),
+              ]),
+            ),
             ExpansionTile(
               title: Text(t('airEmpMoreSettings')),
               tilePadding: EdgeInsets.zero,
