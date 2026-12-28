@@ -101,6 +101,44 @@ pub fn fixture() -> PathBuf {
 #[allow(dead_code)]
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
+#[allow(dead_code)]
+pub fn wait_for_loopback_gateway(child: &mut Child, dir: &Path, timeout: Duration) -> u16 {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    fn ready(port: u16) -> std::io::Result<bool> {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        stream
+            .write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply)?;
+        Ok(reply.starts_with(b"HTTP/1.1 200 "))
+    }
+
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let log = std::fs::read_to_string(dir.join("gateway.log")).unwrap_or_default();
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("gateway exited early ({status})\n{log}");
+        }
+        if let Some(port) = log
+            .lines()
+            .find_map(|line| line.split_once("listening on 127.0.0.1:"))
+            .and_then(|(_, suffix)| suffix.split_whitespace().next())
+            .and_then(|port| port.parse::<u16>().ok())
+            .filter(|port| ready(*port).unwrap_or(false))
+        {
+            return port;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "gateway not ready\n{log}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Isolate a spawned test gateway in its own process group on Unix so
 /// [`terminate_gateway_child`] can tear down both `multicc-gateway` and any
 /// non-detached descendants (`node`, `orchestration-owner`, remote helpers,

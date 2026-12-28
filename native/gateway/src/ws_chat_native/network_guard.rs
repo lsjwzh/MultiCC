@@ -186,11 +186,8 @@ pub(in crate::ws_chat_native) async fn resolve_provider_egress(
     let binding_pair = binding
         .as_ref()
         .map(|b| (b.plugin_id.as_str(), b.profile_id.as_str()));
-    let egress_key = normalize_egress_key(
-        proxy_url.as_deref(),
-        binding_pair,
-        upstream_url.as_deref(),
-    );
+    let egress_key =
+        normalize_egress_key(proxy_url.as_deref(), binding_pair, upstream_url.as_deref());
     EgressTarget {
         upstream_url,
         proxy_url,
@@ -200,10 +197,7 @@ pub(in crate::ws_chat_native) async fn resolve_provider_egress(
 
 /// 从 `provider_row` 同步推导粗粒度 `egress_key`（不触发外部插件启动或系统 proxy I/O，
 /// 适合选线池同步快速过滤）。
-pub(in crate::ws_chat_native) fn quick_egress_key(
-    protocol: &str,
-    provider_row: &Value,
-) -> String {
+pub(in crate::ws_chat_native) fn quick_egress_key(protocol: &str, provider_row: &Value) -> String {
     let base = provider_catalog_snapshot::provider_base_url(provider_row);
     let upstream_url = if !base.trim().is_empty() {
         Some(base)
@@ -268,14 +262,24 @@ async fn tcp_reachable(host: &str, port: u16, timeout: Duration) -> bool {
 /// 并发测试公共连通性对照端点，任一可达即说明本机仍有外网连接。
 async fn internet_canary_reachable() -> bool {
     let (a, b) = tokio::join!(
-        tcp_reachable(INTERNET_CANARIES[0].0, INTERNET_CANARIES[0].1, INTERNET_CANARY_TIMEOUT),
-        tcp_reachable(INTERNET_CANARIES[1].0, INTERNET_CANARIES[1].1, INTERNET_CANARY_TIMEOUT),
+        tcp_reachable(
+            INTERNET_CANARIES[0].0,
+            INTERNET_CANARIES[0].1,
+            INTERNET_CANARY_TIMEOUT
+        ),
+        tcp_reachable(
+            INTERNET_CANARIES[1].0,
+            INTERNET_CANARIES[1].1,
+            INTERNET_CANARY_TIMEOUT
+        ),
     );
     a || b
 }
 
 /// 对单个出站目标做极轻量的 TCP 可达性预检（不发 HTTP 请求、不消耗 token）。
-pub(in crate::ws_chat_native) async fn probe_target_reachable(target: &EgressTarget) -> TargetProbe {
+pub(in crate::ws_chat_native) async fn probe_target_reachable(
+    target: &EgressTarget,
+) -> TargetProbe {
     if let Some(proxy_url) = target.proxy_url.as_deref() {
         let Some((host, port)) = parse_host_port(proxy_url) else {
             return TargetProbe::ProxyUnreachable;
@@ -333,7 +337,9 @@ pub(in crate::ws_chat_native) async fn diagnose_network_failure(
             should_retry_same_provider: false,
             require_different_egress: false,
             block_failover: true,
-            user_hint: Some("检测到本机网络离线或无可用路由，已暂停自动切线以避免无效切换。".to_string()),
+            user_hint: Some(
+                "检测到本机网络离线或无可用路由，已暂停自动切线以避免无效切换。".to_string(),
+            ),
         },
         NetworkFaultScope::ProxyDown => NetworkDiagnosis {
             is_network_fault: true,
@@ -459,8 +465,7 @@ pub(in crate::ws_chat_native) async fn candidate_viable_for_network_failover(
     if require_different_egress && candidate_target.egress_key == failed_egress_key {
         return false;
     }
-    if route_health::evaluate_egress(data_root, &candidate_target.egress_key, now_ms).hard_blocked
-    {
+    if route_health::evaluate_egress(data_root, &candidate_target.egress_key, now_ms).hard_blocked {
         return false;
     }
     if is_network_fault && !is_loopback_egress_key(&candidate_target.egress_key) {

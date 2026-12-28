@@ -618,14 +618,13 @@ pub(super) async fn forward(State(state): State<Arc<ProxyState>>, req: Request) 
             Ok(value) => value,
             Err(error) => {
                 let now_ms = auth_runtime::now_ms();
-                let current_target =
-                    crate::ws_chat_native::network_guard::resolve_provider_egress(
-                        live_app,
-                        current_provider.protocol,
-                        selected_provider,
-                        planned_url.as_deref(),
-                    )
-                    .await;
+                let current_target = crate::ws_chat_native::network_guard::resolve_provider_egress(
+                    live_app,
+                    current_provider.protocol,
+                    selected_provider,
+                    planned_url.as_deref(),
+                )
+                .await;
                 let mut fault_report = multicc_core::route_health::FaultReport {
                     cli: current_provider.protocol.to_string(),
                     provider_id: selected_provider_id.clone(),
@@ -638,14 +637,13 @@ pub(super) async fn forward(State(state): State<Arc<ProxyState>>, req: Request) 
                     egress_key: Some(current_target.egress_key.clone()),
                     ..Default::default()
                 };
-                let net_diag =
-                    crate::ws_chat_native::network_guard::diagnose_network_failure(
-                        Some(&current_provider.data_root),
-                        &fault_report,
-                        &current_target,
-                        now_ms,
-                    )
-                    .await;
+                let net_diag = crate::ws_chat_native::network_guard::diagnose_network_failure(
+                    Some(&current_provider.data_root),
+                    &fault_report,
+                    &current_target,
+                    now_ms,
+                )
+                .await;
                 if net_diag.is_network_fault {
                     fault_report.network_scope = Some(net_diag.scope.as_str().to_string());
                 }

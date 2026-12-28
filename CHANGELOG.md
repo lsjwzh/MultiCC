@@ -2,13 +2,14 @@
 
 All notable changes to MultiCC are documented in this file.
 
-## v2.27.23 - Multi-CLI local terminal switcher, Aux AI Executor, and Gemini Web2API forwarder (2026-12-26)
+## v2.27.23 - Multi-CLI local terminal switcher, Aux AI Executor, and Gemini Web2API forwarder (2026-12-28)
 
 - **Switch the local terminal between multiple CLI engines**: the provider hub gains a multi-CLI local terminal switcher with local proxy sync, adding OpenCode, ZCode, and Kimi support alongside the existing engines so a session can jump between locally installed CLIs from one place.
 - **Run Aux jobs through the built-in AI Executor**: the Aux Agent adds audit fixes, built-in diagnostics, and a Built-in AI Executor CLI option, so cron and Aux job execution can ride on the resident executor instead of an external CLI.
 - **Forward requests through the `gemini-web2api` plugin (0.2.0)**: the plugin now includes a built-in HTTP forwarder, so clients can reach the supervised Web2API service through the plugin port or the MultiCC service route. It also adds peer and supervisor improvements and a refreshed status UI.
 - Speed up local Rust builds: 4-way cargo jobs with a nice-wrapped fast test loop, a pinned toolchain, and a low-impact cargo wrapper so builds yield to foreground load.
-- Upgrade Android and iOS to **2.50.23 (build 227)** with the Built-in AI Executor CLI option and refreshed CLI display names.
+- Upgrade Android and iOS to **2.50.24 (build 228)** with the Built-in AI Executor CLI option, refreshed CLI names, connection diagnostics, faster task creation, and improved navigation from notifications.
+- Distinguish local network and proxy outages from provider failures to avoid switching providers when the connection itself is down.
 - Fix provider switching, session listing, and gateway stability: keep Codex model ownership and session profile binding scoped to the selected provider on switches, include OpenCode native entries in the smart pool and switch to Auto mode when applying automatic presets, tolerate reclaimed source sessions when listing `/api/sessions`, export `quickCli` in the Air console, raise the macOS `launchd` `NumberOfFiles` limit to `10240`, and add gateway performance/resilience improvements (SWR AGY quota caching, Aux job queue pruning, compact session writes, CLI catalog negative cache, paired-machine proxy cooldown circuit breaker, and session-list caching).
 - Fix the runtime-write inventory anchor for the portable Git directory after its logic moved into `multicc_core::git_binary`, and raise the generated i18n catalog line budget.
 - Stabilize the Rust kernels gate across platforms: retry the background `ff-only` worktree sync briefly instead of silently skipping it while turn-finalization locks are still contended, and scope the desktop-guard PATH launch assertion to Unix, where the guard stubs exist.

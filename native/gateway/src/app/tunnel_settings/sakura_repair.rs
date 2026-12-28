@@ -305,8 +305,7 @@ mod tests {
     fn exact_binding_and_local_enablement_are_required() {
         let records =
             json!({"domain":"test.nyat.app","records":[{"rr":"web","type":"CNAME","tunnel":42}]});
-        let web =
-            json!({"id":42,"name":"multicc","type":"tcp","node":14,"remote":"21169","local_port":3000});
+        let web = json!({"id":42,"name":"multicc","type":"tcp","node":14,"remote":"21169","local_port":3000});
         let tunnels = json!([{"id":9,"name":"other","type":"tcp","remote":"21169","local_port":3000},
             {"id":8,"name":"ssh","type":"tcp","node":14,"remote":"13137","local_port":8388},web]);
         let host = "web.test.nyat.app";

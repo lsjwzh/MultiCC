@@ -956,7 +956,11 @@ fn request_network_scope<'a>(request: &'a Value, error: Option<&'a Map<String, V
     request
         .get("networkScope")
         .and_then(Value::as_str)
-        .or_else(|| error.and_then(|e| e.get("networkScope")).and_then(Value::as_str))
+        .or_else(|| {
+            error
+                .and_then(|e| e.get("networkScope"))
+                .and_then(Value::as_str)
+        })
         .map(str::trim)
         .unwrap_or("")
 }
@@ -1056,9 +1060,7 @@ pub fn mid_turn_continuation_safety_of(request: &Value) -> Value {
     if NON_FAILOVER_CATEGORIES.iter().any(|name| category.is(name)) {
         return refuse("category_not_failoverable");
     }
-    if network_scope == "unverified_network"
-        && (category.is("network") || category.is("timeout"))
-    {
+    if network_scope == "unverified_network" && (category.is("network") || category.is("timeout")) {
         return refuse("network_handoff_unverified");
     }
     if matches!(network_scope, "proxy_down" | "egress_degraded") {
@@ -1587,7 +1589,10 @@ mod tests {
             "networkScope": "unverified_network",
         }));
         assert_eq!(mid_unverified["ok"], json!(false));
-        assert_eq!(mid_unverified["reason"], json!("network_handoff_unverified"));
+        assert_eq!(
+            mid_unverified["reason"],
+            json!("network_handoff_unverified")
+        );
 
         let mid_proxy_down = mid_turn_continuation_safety_of(&json!({
             "decision": { "error": { "category": "network" } },

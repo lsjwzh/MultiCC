@@ -423,7 +423,10 @@ mod tests {
 2026-12-27 15:19:16 Info Tunnel/multicc 开始加载隧道配置
 2026-12-27 15:20:38 Error Tunnel/multicc 隧道持续启动失败, 已关闭该隧道
 ";
-        assert_eq!(tunnel_auto_closed_in_log(startup_fail, "multicc"), Some(true));
+        assert_eq!(
+            tunnel_auto_closed_in_log(startup_fail, "multicc"),
+            Some(true)
+        );
         assert_eq!(tunnel_auto_closed_in_log(startup_fail, "multicc2"), None);
         assert_eq!(tunnel_auto_closed_in_log(startup_fail, "macprocn"), None);
 
@@ -441,7 +444,10 @@ mod tests {
 2026-12-27 16:39:28 Info Tunnel/multicc 开始加载隧道配置
 2026-12-27 17:00:00 Info Tunnel/multicc frpc 已退出
 ";
-        assert_eq!(tunnel_auto_closed_in_log(manual_stop, "multicc"), Some(false));
+        assert_eq!(
+            tunnel_auto_closed_in_log(manual_stop, "multicc"),
+            Some(false)
+        );
 
         // Case 4: Across midnight log rotation, falls back to previous day's log.
         let dir = temp_dir("multicc-sakura-autoclosed");
