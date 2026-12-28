@@ -406,8 +406,10 @@ fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
                     .args(["serve", "--cwd"])
                     .arg(&config.cwd)
                     .arg("--no-node")
-                    .env("HOST", &config.probe_host)
                     .env("PORT", config.port.to_string());
+                if config.probe_host != "0.0.0.0" {
+                    command.env("HOST", &config.probe_host);
+                }
                 command
             } else if let Some(launcher) = &config.source_launcher {
                 let mut command = Command::new(&config.node);
