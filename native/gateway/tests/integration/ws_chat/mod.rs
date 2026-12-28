@@ -1,0 +1,1888 @@
+//! Chat WebSocket integration through the standalone Rust gateway and local CLI fixtures.
+
+use crate::common;
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::Value;
+use tokio::net::TcpStream as TokioTcp;
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{client::IntoClientRequest, error::Error as WsError, Message},
+    MaybeTlsStream, WebSocketStream,
+};
+
+const GATEWAY_BIN: &str = env!("CARGO_BIN_EXE_multicc-gateway");
+
+type Ws = WebSocketStream<MaybeTlsStream<TokioTcp>>;
+
+struct Gateway {
+    dir: PathBuf,
+    state: PathBuf,
+    port: u16,
+    child: Child,
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        common::terminate_gateway_child_with_timeout(&mut self.child, Duration::from_secs(8));
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Gateway {
+    fn log(&self) -> String {
+        fs::read_to_string(self.dir.join("gateway.log")).unwrap_or_default()
+    }
+
+    /// Upgrades a socket through the public Rust gateway.
+    async fn connect_with(&self, path: &str, headers: &[(&str, &str)]) -> Ws {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let mut request = format!("ws://127.0.0.1:{}{path}", self.port)
+                .into_client_request()
+                .unwrap();
+            for (name, value) in headers {
+                request.headers_mut().append(
+                    tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(name.as_bytes())
+                        .unwrap(),
+                    value.parse().unwrap(),
+                );
+            }
+            match connect_async(request).await {
+                Ok((socket, _)) => return socket,
+                Err(WsError::Http(response)) if response.status() == 503 => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "still 503 after 15 s\n{}",
+                        self.log()
+                    );
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+                Err(error) => panic!("upgrade failed: {error}\n{}", self.log()),
+            }
+        }
+    }
+
+    /// Sends raw bytes and returns everything the front door wrote back.
+    fn raw(&self, request: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut out = Vec::new();
+        let _ = stream.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    }
+}
+
+async fn next(ws: &mut Ws) -> Message {
+    tokio::time::timeout(Duration::from_secs(20), ws.next())
+        .await
+        .expect("timed out waiting for a frame")
+        .expect("stream ended")
+        .expect("frame error")
+}
+
+/// Reads until the next data frame, skipping the pings the front door sends.
+async fn next_data(ws: &mut Ws) -> Message {
+    loop {
+        match next(ws).await {
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => return other,
+        }
+    }
+}
+
+async fn text(ws: &mut Ws, expected: &str) {
+    match next_data(ws).await {
+        Message::Text(got) => assert_eq!(got.as_str(), expected),
+        other => panic!("expected text {expected:?}, got {other:?}"),
+    }
+}
+
+async fn send_text(ws: &mut Ws, value: &str) {
+    ws.send(Message::Text(value.to_string().into()))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_heartbeat_tick_leaves_time_for_a_pong() {
+    use futures_util::FutureExt;
+    use multicc_core::workspace_sockets::{Heartbeat, HeartbeatTick};
+    let mut timer = multicc_gateway::ws_chat::heartbeat_interval();
+    let mut heartbeat = Heartbeat::default();
+    let period = Duration::from_secs(30);
+    for _ in 0..3 {
+        timer.tick().await;
+        assert_eq!(
+            heartbeat.tick_at(tokio::time::Instant::now().into_std()),
+            HeartbeatTick::Ping
+        );
+    }
+    tokio::time::advance(4 * period).await;
+    timer.tick().await;
+    assert_eq!(
+        heartbeat.tick_at(tokio::time::Instant::now().into_std()),
+        HeartbeatTick::Ping
+    );
+    assert!(timer.tick().now_or_never().is_none());
+    let mut unresponsive = heartbeat.clone();
+    heartbeat.on_pong();
+    timer.tick().await;
+    let now = tokio::time::Instant::now().into_std();
+    assert_eq!(unresponsive.tick_at(now), HeartbeatTick::Terminate);
+    assert_eq!(heartbeat.tick_at(now), HeartbeatTick::Ping);
+    assert_eq!(heartbeat.missed_pongs(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_handshake_is_answered_with_the_planners_status_and_body() {
+    use multicc_gateway::ws_handshake::{plan, Request};
+    let gateway = Gateway::start_native();
+    // (upgrade, key, version)
+    let cases: [(Option<&str>, Option<&str>, Option<&str>); 4] = [
+        (Some("websocket"), None, Some("13")),
+        (
+            Some("websocket"),
+            Some("dGhlIHNhbXBsZSBub25jZQ=="),
+            Some("7"),
+        ),
+        (Some("websocket"), Some("dGhlIHNhbXBsZSBub25jZQ=="), None),
+        (Some("websocket"), Some("not base64 at all!!"), Some("13")),
+    ];
+    for (upgrade, key, version) in cases {
+        let mut request =
+            String::from("GET /ws/chat HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n");
+        if let Some(value) = upgrade {
+            request.push_str(&format!("Upgrade: {value}\r\n"));
+        }
+        if let Some(value) = key {
+            request.push_str(&format!("Sec-WebSocket-Key: {value}\r\n"));
+        }
+        if let Some(value) = version {
+            request.push_str(&format!("Sec-WebSocket-Version: {value}\r\n"));
+        }
+        request.push_str("\r\n");
+        let planned = plan(&Request {
+            method: "GET",
+            upgrade,
+            key,
+            version,
+            protocol: None,
+        });
+        assert!(!planned.accepted, "case must be a refusal: {request:?}");
+        let planned = String::from_utf8(planned.response).unwrap();
+        let (planned_head, planned_body) = planned.split_once("\r\n\r\n").unwrap();
+        let wire = gateway.raw(&request);
+        let (head, body) = wire
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("no response for {request:?}: {wire:?}"));
+        assert_eq!(
+            head.lines().next().unwrap(),
+            planned_head.lines().next().unwrap(),
+            "status line for {request:?}"
+        );
+        assert_eq!(body, planned_body, "body for {request:?}");
+        let lowered = head.to_ascii_lowercase();
+        for line in planned_head.lines().skip(1) {
+            assert!(
+                lowered.contains(&line.to_ascii_lowercase()),
+                "header {line:?} missing from {head:?}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+const NATIVE_CLAUDE: &str = r#"#!/bin/sh
+printf '%s\n' "$$" >> "$HOME/claude-pids"
+resume=no
+turns=0
+configuration=
+read_configuration=no
+for arg in "$@"; do
+    if [ "$read_configuration" = yes ]; then
+        configuration=$arg
+        read_configuration=no
+    fi
+    case "$arg" in
+        --resume=*) resume=yes ;;
+        --mcp-config) read_configuration=yes ;;
+    esac
+done
+ask_user() {
+    url=$(printf '%s\n' "$configuration" | /usr/bin/sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+    auth=$(printf '%s\n' "$configuration" | /usr/bin/sed -n 's/.*"Authorization":"\([^"]*\)".*/\1/p')
+    /usr/bin/curl --noproxy '*' --silent --show-error --max-time 5 \
+        -H "Authorization: $auth" -H 'Content-Type: application/json' \
+        -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wait_for_user_answer","arguments":{"question":"Which workspace?","options":["local","remote"]}}}' "$url"
+}
+while IFS= read -r line; do
+    case "$line" in
+        *'"type":"user"'*)
+            msg_uuid=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+            if [ -n "$msg_uuid" ]; then
+                seen_dup=no
+                if [ -f "$HOME/claude-seen-uuids" ]; then
+                    while IFS= read -r seen_u; do
+                        if [ "$seen_u" = "$msg_uuid" ]; then
+                            seen_dup=yes
+                            break
+                        fi
+                    done < "$HOME/claude-seen-uuids"
+                fi
+                if [ "$seen_dup" = yes ]; then
+                    printf '{"type":"command_lifecycle","command_uuid":"%s","state":"completed"}\n' "$msg_uuid"
+                    continue
+                fi
+                printf '%s\n' "$msg_uuid" >> "$HOME/claude-seen-uuids"
+            fi
+            ;;
+    esac
+    case "$line" in
+        *'"subtype":"initialize"'*|*'"subtype":"interrupt"'*)
+            case "$line" in *'"subtype":"interrupt"'*) printf 'cancelled\n' >> "$HOME/interrupted" ;; esac
+            id=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$id"
+            ;;
+        *'"subtype":"mcp_set_servers"'*)
+            id=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+            printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"added":[],"removed":[],"errors":{}}}}\n' "$id"
+            ;;
+        *'"type":"user"'*'"text":"hold"'*)
+            printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"等待取消"}}}'
+            ;;
+        *'"type":"user"'*'"text":"ask"'*)
+            response=$(ask_user)
+            case "$response" in
+                *'waiting_reply_signal_recorded'*)
+                    printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"Which workspace?","usage":{}}' ;;
+                *)
+                    printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["question tool failed"]}' ;;
+            esac
+            ;;
+        *'"type":"user"'*'"text":"fail"'*)
+            printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["fixture upstream timeout"]}'
+            ;;
+        *'"type":"user"'*'"text":"session-in-use-test"'*)
+            if [ "$resume" = no ]; then
+                printf 'Error: Session ID 14416f6b-517b-462a-9014-de7a117be276 is already in use.\n' >&2
+                exit 1
+            fi
+            printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"恢复成功"}]}}'
+            printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"恢复成功","usage":{"input_tokens":1}}'
+            ;;
+        *'"type":"user"'*'"text":"failover-400-test"'*)
+            if [ "$ANTHROPIC_MODEL" = "bad-model" ]; then
+                printf '%s\n' '{"type":"assistant","is_api_error_message":true,"error":"invalid_request_error","message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error: 400 [1211][模型不存在，请检查模型代码。][req-test]"}]}}'
+                printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["API Error: 400 [1211][模型不存在，请检查模型代码。][req-test]"]}'
+            else
+                printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"备用线路成功"}]}}'
+                printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"备用线路成功","usage":{"input_tokens":1}}'
+            fi
+            ;;
+        *'"type":"user"'*'"text":"background-resident"'*)
+            printf '%s\n' '{"type":"system","subtype":"task_started","task_id":"probe"}'
+            printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"调查开始"}]}}'
+            printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"调查开始","usage":{"input_tokens":1}}'
+            ( /bin/sleep 1
+              printf '%s\n' '{"type":"system","subtype":"task_notification","task_id":"probe","status":"completed"}'
+              printf '%s\n' '{"type":"user","message":{"content":"background complete"}}'
+              printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"调查完成"}]}}'
+              printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"origin":{"kind":"task-notification"},"result":"调查完成","usage":{"input_tokens":2}}'
+            ) &
+            ;;
+        *'"type":"user"'*'"text":"provider-test"'*)
+            case "$ANTHROPIC_AUTH_TOKEN:$ANTHROPIC_API_KEY" in
+                proxy-route_*:)
+                    response=$(/usr/bin/curl --noproxy '*' --silent --show-error --max-time 5 \
+                        -H "Authorization: Bearer $ANTHROPIC_AUTH_TOKEN" \
+                        -H 'Content-Type: application/json' \
+                        -d '{"model":"sonnet","messages":[]}' "$ANTHROPIC_BASE_URL/v1/messages") ;;
+                *) response='invalid child credentials' ;;
+            esac
+            case "$response" in
+                '{"echo":"[REDACTED_PROVIDER_ROUTE]","text":"中文"}')
+                    printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"自定义线路","usage":{}}' ;;
+                *) printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["provider fixture response did not match"]}' ;;
+            esac
+            ;;
+        *'"type":"user"'*'classify-long-reply'*)
+            turns=$((turns + 1))
+            printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"已查明会话状态判定缺失根因并准备好恢复纯 Rust 分类器，是否需要我立即开始实现？"}]}}'
+            printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0,"usage":{}}'
+            ;;
+        *'"type":"user"'*)
+            turns=$((turns + 1))
+            if [ "$resume" = yes ] || [ "$turns" -gt 1 ]; then reply='沿用上下文'; else reply='首次回复'; fi
+            printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$reply"
+            printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0,"usage":{}}'
+            ;;
+    esac
+done
+"#;
+
+#[cfg(unix)]
+impl Gateway {
+    fn start_native() -> Self {
+        Self::start_native_with_path("")
+    }
+
+    fn start_native_with_path(path: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let nonce = multicc_core::random_id::random_uuid_v4().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-ws-chat-native-{}-{nonce}",
+            std::process::id()
+        ));
+        let state = dir.join("state");
+        let work = dir.join("work");
+        let shell_work = dir.join("shell-work");
+        let binary = dir.join("claude-fixture");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&shell_work).unwrap();
+        let shell_work = shell_work.canonicalize().unwrap();
+        fs::write(&binary, NATIVE_CLAUDE).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            state.join("sessions.json"),
+            serde_json::json!([{
+                "id":"native", "kind":"chat", "type":"gateway", "cwd":work, "cli":"claude",
+            }, {
+                "id":"internal", "kind":"chat", "taskExecutionSlot":true, "cli":"claude",
+            }, {
+                "id":"bound", "kind":"chat", "cli":"claude", "dirId":"fixture-dir", "taskBoundTaskId":"tsk_bound",
+                "worktreePath":shell_work, "branch":"multicc/bound", "workspaceState":"awake"
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let ledger = state.join("task-shells.sqlite");
+        let mut tasks =
+            multicc_core::task_store::TaskStore::open(ledger.to_str().unwrap()).unwrap();
+        for (kind, id, row) in [
+            (
+                "shell",
+                "shell-bound",
+                serde_json::json!({"id":"shell-bound","sourceSessionId":"bound",
+             "dirId":"fixture-dir","currentTaskId":"tsk_bound","defaultTaskId":"tsk_bound","standalone":true,"cursorVersion":0}),
+            ),
+            (
+                "task",
+                "tsk_bound",
+                serde_json::json!({"id":"tsk_bound","sessionId":"bound","ownerShellId":"shell-bound",
+             "dirId":"fixture-dir","title":"bound task","ready":true,"taskFirst":true}),
+            ),
+            (
+                "link",
+                "shell-bound:tsk_bound",
+                serde_json::json!({"shellId":"shell-bound","taskId":"tsk_bound"}),
+            ),
+            (
+                "workspace:record",
+                "ws_bound",
+                serde_json::json!({"id":"ws_bound","dirId":"fixture-dir",
+             "path":shell_work,"branch":"multicc/bound","residency":"resident"}),
+            ),
+            (
+                "workspace:binding",
+                "bound",
+                serde_json::json!({"sessionId":"bound","workspaceId":"ws_bound"}),
+            ),
+        ] {
+            tasks
+                .run(
+                    &serde_json::json!({"op":"set","kind":kind,"id":id,"body":row.to_string()})
+                        .to_string(),
+                )
+                .unwrap();
+        }
+        drop(tasks);
+        Self::launch_native(dir, state, path)
+    }
+
+    fn stop_native(&mut self) {
+        common::kill_gateway_process_group(&mut self.child);
+    }
+
+    fn restart_native(&mut self) {
+        self.restart_native_with_path("");
+    }
+
+    fn restart_native_with_path(&mut self, path: &str) {
+        self.restart_native_with_env(path, &[]);
+    }
+
+    fn restart_native_with_env(&mut self, path: &str, extra_env: &[(&str, &str)]) {
+        self.stop_native();
+        let mut next =
+            Self::launch_native_with_env(self.dir.clone(), self.state.clone(), path, extra_env);
+        std::mem::swap(self, &mut next);
+        // Drop the old process handle without removing the reused state.
+        next.dir = PathBuf::new();
+    }
+
+    fn launch_native(dir: PathBuf, state: PathBuf, path: &str) -> Self {
+        Self::launch_native_with_env(dir, state, path, &[])
+    }
+
+    fn launch_native_with_env(
+        dir: PathBuf,
+        state: PathBuf,
+        path: &str,
+        extra_env: &[(&str, &str)],
+    ) -> Self {
+        let binary = dir.join("claude-fixture");
+        let log = fs::File::create(dir.join("gateway.log")).unwrap();
+        let executable =
+            std::env::var_os("MULTICC_WS_CHAT_PROOF_GATEWAY").unwrap_or_else(|| GATEWAY_BIN.into());
+        let mut command = Command::new(executable);
+        command
+            .arg("serve")
+            .arg("--cwd")
+            .arg(&dir)
+            .arg("--no-node")
+            .arg("--ephemeral-loopback")
+            .env_clear()
+            .env("ACCESS_TOKEN", "gateway-chat-fixture-token")
+            .env("PATH", path)
+            .env("HOME", &state)
+            .env("MULTICC_DATA_DIR", &state)
+            .env("MULTICC_CLAUDE_BIN", &binary)
+            .env("CODEX_BIN", dir.join("codex-fixture"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log));
+        for (k, v) in extra_env {
+            command.env(k, v);
+        }
+        common::configure_gateway_command(&mut command);
+        let child = command.spawn().expect("start production gateway");
+        let mut gateway = Gateway {
+            dir,
+            state,
+            port: 0,
+            child,
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let log = gateway.log();
+            if let Some(port) = log.lines().find_map(|line| {
+                line.split("listening on 127.0.0.1:")
+                    .nth(1)?
+                    .split_whitespace()
+                    .next()?
+                    .parse()
+                    .ok()
+            }) {
+                gateway.port = port;
+                break;
+            }
+            assert!(
+                gateway.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                "{log}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // `listening on` is logged right after bind, before `--no-node` runs
+        // startup initializers (`ensure_aux`, `adopt_first_tasks`, queue
+        // recovery) that write `sessions.json`. Wait for `/readyz` so the
+        // accept loop is live and startup writes have settled before tests
+        // mutate `sessions.json`.
+        loop {
+            if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", gateway.port)) {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                if stream
+                    .write_all(
+                        b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    )
+                    .is_ok()
+                {
+                    let mut reply = Vec::new();
+                    let _ = stream.read_to_end(&mut reply);
+                    if reply.starts_with(b"HTTP/1.1 200") {
+                        break;
+                    }
+                }
+            }
+            assert!(
+                gateway.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                "{}",
+                gateway.log()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        gateway
+    }
+
+    fn assert_native_process_tree(&self) {
+        let output = Command::new("/bin/ps")
+            .args(["-A", "-o", "pid=,ppid=,comm="])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let output = String::from_utf8_lossy(&output.stdout);
+        let rows: Vec<_> = output
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                Some((
+                    fields.next()?.parse::<u32>().ok()?,
+                    fields.next()?.parse::<u32>().ok()?,
+                    fields.next()?,
+                ))
+            })
+            .collect();
+        let mut tree = vec![self.child.id()];
+        let mut cursor = 0;
+        while let Some(pid) = tree.get(cursor).copied() {
+            tree.extend(
+                rows.iter()
+                    .filter(|(_, parent, _)| *parent == pid)
+                    .map(|(child, _, _)| *child),
+            );
+            cursor += 1;
+        }
+        assert!(tree.len() >= 2, "provider process was not running");
+        println!(
+            "隔离监听 127.0.0.1:{}，网关 PID {}",
+            self.port,
+            self.child.id()
+        );
+        println!("ps -A -o pid=,ppid=,comm=（网关及其后代）");
+        let mut node_count = 0;
+        for (pid, parent, command) in rows.into_iter().filter(|row| tree.contains(&row.0)) {
+            println!("{pid} {parent} {command}");
+            if matches!(
+                Path::new(command).file_name().unwrap_or_default().to_str(),
+                Some("node" | "nodejs" | "node.exe")
+            ) {
+                node_count += 1;
+            }
+        }
+        println!("进程树内 Node 进程数 {node_count}");
+        assert_eq!(node_count, 0);
+    }
+}
+
+#[cfg(unix)]
+fn native_shell_request(gateway: &Gateway, method: &str, path: &str, body: Value) -> (u16, Value) {
+    let body = if body.is_null() {
+        String::new()
+    } else {
+        body.to_string()
+    };
+    let reply = gateway.raw(&format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer gateway-chat-fixture-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ));
+    let (head, body) = reply.split_once("\r\n\r\n").expect("HTTP response");
+    let status = head
+        .split_ascii_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (status, serde_json::from_str(body).expect(&reply))
+}
+
+#[cfg(unix)]
+fn shell_fixture_row(gateway: &Gateway, kind: &str, id: &str, row: Value) {
+    let ledger = gateway.state.join("task-shells.sqlite");
+    let mut store = multicc_core::task_store::TaskStore::open(ledger.to_str().unwrap()).unwrap();
+    store
+        .run(
+            &serde_json::json!({"op":"set","kind":kind,"id":id,"body":row.to_string()}).to_string(),
+        )
+        .unwrap();
+}
+
+#[cfg(unix)]
+fn mutate_native_records(gateway: &Gateway, apply: impl FnOnce(&mut Vec<Value>)) {
+    use multicc_core::{durable_state, js};
+    let file = gateway.state.join("sessions.json");
+    let mut data = durable_state::load_or_recover(&file)
+        .unwrap()
+        .map(|v| js::to_serde(&v))
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    apply(data.as_array_mut().expect("sessions.json array"));
+    durable_state::save(&file, "sessions", &js::from_serde(&data)).unwrap();
+}
+
+#[cfg(unix)]
+fn add_native_record(gateway: &Gateway, record: Value) {
+    mutate_native_records(gateway, |records| records.push(record));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_shell_registration_is_idempotent_and_rolls_back_an_identity_conflict() {
+    let mut gateway = Gateway::start_native();
+    gateway.stop_native();
+    add_native_record(
+        &gateway,
+        serde_json::json!({"id":"empty","kind":"chat","dirId":"fixture-dir","cli":"claude","label":"Empty"}),
+    );
+    add_native_record(
+        &gateway,
+        serde_json::json!({"id":"conflict","kind":"chat","dirId":"fixture-dir","cli":"claude","taskBoundTaskId":"tsk_bound"}),
+    );
+    gateway.restart_native();
+    let post = |id: &str| {
+        native_shell_request(
+            &gateway,
+            "POST",
+            "/api/task-shells",
+            serde_json::json!({"sessionId":id}),
+        )
+    };
+    let (status, first) = post("empty");
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["currentTaskId"], first["defaultTaskId"]);
+    assert_eq!(first["tasks"][0]["sessionId"], "empty");
+    assert_eq!(first["receipts"], serde_json::json!([]));
+    assert_eq!(post("empty"), (200, first.clone()));
+    let path = format!("/api/task-shells/{}", first["id"].as_str().unwrap());
+    assert_eq!(
+        native_shell_request(&gateway, "GET", &path, Value::Null),
+        (200, first)
+    );
+
+    let (status, rejected) = post("conflict");
+    assert_eq!(status, 409, "{rejected}");
+    assert_eq!(rejected["code"], "task_identity_mismatch");
+    let id = multicc_core::task_shell::chat::source_shell_id("conflict");
+    let (status, absent) = native_shell_request(
+        &gateway,
+        "GET",
+        &format!("/api/task-shells/{id}"),
+        Value::Null,
+    );
+    assert_eq!(status, 404, "{absent}");
+    assert_eq!(absent["code"], "shell_not_found");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_shell_routes_from_another_session_and_replays_the_target_receipt() {
+    let mut gateway = Gateway::start_native();
+    gateway.stop_native();
+    let work = gateway.dir.join("other-worktree");
+    fs::create_dir(&work).unwrap();
+    let work = work.canonicalize().unwrap();
+    add_native_record(
+        &gateway,
+        serde_json::json!({"id":"other","kind":"chat","dirId":"fixture-dir","cli":"claude",
+        "taskBoundTaskId":"tsk_other","workspaceState":"awake","worktreePath":work,"branch":"multicc/other"}),
+    );
+    for (kind, id, row) in [
+        (
+            "shell",
+            "shell-bound",
+            serde_json::json!({"id":"shell-bound","sourceSessionId":"bound","dirId":"fixture-dir",
+            "currentTaskId":"tsk_other","defaultTaskId":"tsk_other","standalone":false,"cursorVersion":1}),
+        ),
+        (
+            "task",
+            "tsk_other",
+            serde_json::json!({"id":"tsk_other","sessionId":"other","ownerShellId":"shell-bound",
+            "ready":true,"taskFirst":true,"dirId":"fixture-dir","title":"Other"}),
+        ),
+        (
+            "link",
+            "shell-bound:tsk_other",
+            serde_json::json!({"shellId":"shell-bound","taskId":"tsk_other"}),
+        ),
+        (
+            "workspace:record",
+            "ws_other",
+            serde_json::json!({"id":"ws_other","dirId":"fixture-dir","path":work,
+            "branch":"multicc/other","residency":"resident"}),
+        ),
+        (
+            "workspace:binding",
+            "other",
+            serde_json::json!({"sessionId":"other","workspaceId":"ws_other"}),
+        ),
+    ] {
+        shell_fixture_row(&gateway, kind, id, row);
+    }
+    gateway.restart_native();
+    let select = |task, version| {
+        native_shell_request(
+            &gateway,
+            "POST",
+            "/api/task-shells/shell-bound/select-target",
+            serde_json::json!({"taskId":task,"expectedCursorVersion":version}),
+        )
+    };
+    let (status, stale) = select("tsk_bound", 0);
+    assert_eq!(status, 409, "{stale}");
+    assert_eq!(stale["code"], "stale_shell_cursor");
+    assert_eq!(select("tsk_other", 1).1["changed"], false);
+    let mut source = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    let mut target = gateway
+        .connect_with("/ws/chat?session=other&shell=shell-bound", &[])
+        .await;
+    until(&mut source, "session_queue").await;
+    until(&mut target, "session_queue").await;
+    let send =
+        r#"{"type":"user_message","taskShell":true,"clientMsgId":"cross-1","text":"across"}"#;
+    send_text(&mut source, send).await;
+    let receipt = until(&mut source, "task_shell_routed").await;
+    assert_eq!(receipt["taskId"], "tsk_other");
+    assert_eq!(receipt["sessionId"], "other");
+    assert_eq!(
+        until(&mut target, "chat_msg_meta").await["message"]["content"],
+        "across"
+    );
+    until(&mut target, "stream_end").await;
+    until(&mut target, "session_queue").await;
+    send_text(&mut source, send).await;
+    assert_eq!(until(&mut source, "task_shell_routed").await, receipt);
+    assert!(!gateway.state.join("chat_history/bound.json").exists());
+
+    send_text(&mut source, r#"{"type":"clear_history"}"#).await;
+    let reset = until(&mut source, "chat_history_reset").await;
+    assert_eq!(reset["shellId"], "shell-bound");
+    assert_eq!(reset["displayOnly"], true);
+    assert_eq!(reset["removedCount"], 2);
+    assert_eq!(reset["messages"], serde_json::json!([]));
+    assert_eq!(
+        until(&mut target, "chat_history_reset").await["messages"],
+        serde_json::json!([])
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_scope_reports_verified_reference_and_refuses_wrong_owner_or_corrupt_data() {
+    use multicc_core::{js, task_shell::reference};
+    let gateway = Gateway::start_native();
+    let history = [
+        js::from_serde(
+            &serde_json::json!({"id":"u","role":"user","content":"source question","turnId":"t"}),
+        ),
+        js::from_serde(
+            &serde_json::json!({"id":"a","role":"assistant","content":"verified source reply","turnId":"t"}),
+        ),
+    ];
+    let mut snapshot = js::to_serde(&reference::snapshot(
+        &js::JsValue::from("tsk_source"),
+        &history,
+        None,
+        12_000,
+    ));
+    let hash = snapshot["hash"].as_str().unwrap().to_owned();
+    shell_fixture_row(&gateway, "snapshot", &hash, snapshot.clone());
+    shell_fixture_row(
+        &gateway,
+        "receipt",
+        "sr_trace",
+        serde_json::json!({"id":"sr_trace",
+        "taskId":"tsk_bound","shellId":"shell-bound","contextSeedSnapshotIds":[hash]}),
+    );
+    let fetch = |id| {
+        native_shell_request(
+            &gateway,
+            "GET",
+            &format!("/api/sessions/{id}/context?traceId=sr_trace&includeMessages=1"),
+            Value::Null,
+        )
+    };
+    let (status, report) = fetch("bound");
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report["sources"][0]["taskId"], "tsk_source");
+    assert_eq!(report["sources"][0]["messageCount"], 2);
+    assert_eq!(fetch("native").0, 404);
+    snapshot["messages"][1]["content"] = serde_json::json!("tampered");
+    snapshot["hash"] = serde_json::json!("bad-digest");
+    shell_fixture_row(&gateway, "snapshot", "bad-digest", snapshot);
+    shell_fixture_row(
+        &gateway,
+        "receipt",
+        "sr_trace",
+        serde_json::json!({"id":"sr_trace",
+        "taskId":"tsk_bound","shellId":"shell-bound","contextSeedSnapshotIds":["bad-digest"]}),
+    );
+    let (status, refusal) = fetch("bound");
+    assert_eq!(status, 409, "{refusal}");
+    assert_eq!(refusal["code"], "snapshot_unverified");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn task_shell_reuses_claude_process_for_consecutive_turns() {
+    struct Cleanup(Vec<(u32, String)>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for (pid, birth) in &self.0 {
+                if multicc_core::writer_group::birth(*pid).as_deref() == Some(birth.as_str()) {
+                    unsafe {
+                        libc::kill(-(*pid as i32), libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+    let mut gateway = Gateway::start_native();
+    let mut cleanup = Cleanup(Vec::new());
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    until(&mut socket, "session_queue").await;
+    for text in ["background-resident", "resident-second"] {
+        let started = Instant::now();
+        let (status, receipt) = native_shell_request(
+            &gateway,
+            "POST",
+            "/api/task-shells/shell-bound/messages",
+            serde_json::json!({"clientMsgId":text,"text":text}),
+        );
+        assert_eq!(status, 200, "{receipt}; {}", gateway.log());
+        until(&mut socket, "stream_start").await;
+        until(&mut socket, "stream_end").await;
+        let pids = fs::read_to_string(gateway.state.join("claude-pids")).unwrap();
+        if let Some(pid) = pids
+            .lines()
+            .last()
+            .and_then(|line| line.parse::<u32>().ok())
+        {
+            if let Some(birth) = multicc_core::writer_group::birth(pid) {
+                if !cleanup.0.iter().any(|(old, _)| *old == pid) {
+                    cleanup.0.push((pid, birth));
+                }
+            }
+        }
+        if text == "background-resident" {
+            assert!(
+                started.elapsed() >= Duration::from_millis(800),
+                "turn ended before its background task"
+            );
+            let history =
+                fs::read_to_string(gateway.state.join("chat_history/bound.json")).unwrap();
+            assert!(
+                history.contains("调查完成"),
+                "background wake result not saved: {history}"
+            );
+        }
+    }
+    let pids = fs::read_to_string(gateway.state.join("claude-pids")).unwrap();
+    assert_eq!(
+        pids.lines().count(),
+        1,
+        "process restarted; log: {}",
+        gateway.log()
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let file = gateway.state.join("orchestration.sqlite");
+        let parked = multicc_core::orchestration_store::Store::open(
+            file.to_str().unwrap(),
+            None,
+            100,
+            multicc_core::orchestration_retention::RetentionPolicy::default(),
+        )
+        .ok()
+        .and_then(|mut db| {
+            db.request(
+                "sessionWorkState",
+                &serde_json::json!({"action":"read","sessionId":"bound"}),
+            )
+            .ok()
+        })
+        .is_some_and(|snapshot| {
+            snapshot["category"]["residentWriter"].is_object()
+                && snapshot["category"]["nativeWriter"].is_null()
+        });
+        if parked {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "resident did not park: {}",
+            gateway.log()
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    drop(socket);
+    gateway.restart_native();
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    until(&mut socket, "session_queue").await;
+    let (status, receipt) = native_shell_request(
+        &gateway,
+        "POST",
+        "/api/task-shells/shell-bound/messages",
+        serde_json::json!({"clientMsgId":"resident-after-restart","text":"resident-after-restart"}),
+    );
+    assert_eq!(status, 200, "{receipt}; {}", gateway.log());
+    until(&mut socket, "stream_start").await;
+    until(&mut socket, "stream_end").await;
+    let pids = fs::read_to_string(gateway.state.join("claude-pids")).unwrap();
+    if let Some(pid) = pids
+        .lines()
+        .last()
+        .and_then(|line| line.parse::<u32>().ok())
+    {
+        if let Some(birth) = multicc_core::writer_group::birth(pid) {
+            cleanup.0.push((pid, birth));
+        }
+    }
+    assert_eq!(
+        pids.lines().count(),
+        2,
+        "restart should recover and start a new process: {}",
+        gateway.log()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_http_delivery_retries_and_conflicts_share_the_chat_receipt() {
+    let gateway = Gateway::start_native();
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    until(&mut socket, "session_queue").await;
+    let post = |body| {
+        native_shell_request(
+            &gateway,
+            "POST",
+            "/api/task-shells/shell-bound/messages",
+            body,
+        )
+    };
+    let body = serde_json::json!({"clientMsgId":"http-1","text":"hold"});
+    let (status, first) = post(body.clone());
+    assert_eq!(status, 200, "{first}");
+    let turn = until(&mut socket, "stream_start").await["turnId"].clone();
+    until(&mut socket, "stream_event").await;
+    gateway.assert_native_process_tree();
+    assert_eq!(post(body), (200, first.clone()));
+    let retry = format!(
+        "/api/task-shells/shell-bound/receipts/{}/retry",
+        first["receiptId"].as_str().unwrap()
+    );
+    assert_eq!(
+        native_shell_request(&gateway, "POST", &retry, serde_json::json!({})),
+        (200, first)
+    );
+    let (status, conflict) = post(serde_json::json!({"clientMsgId":"http-1","text":"changed"}));
+    assert_eq!(status, 409, "{conflict}");
+    assert_eq!(conflict["code"], "idempotency_conflict");
+    let (status, stale) = post(
+        serde_json::json!({"clientMsgId":"http-cancel","intent":"cancel","text":"","taskId":"tsk_bound","turnId":"wrong"}),
+    );
+    assert_eq!(status, 409, "{stale}");
+    assert_eq!(stale["code"], "stale_control");
+    let (status, cancelled) = post(
+        serde_json::json!({"clientMsgId":"http-cancel-ok","intent":"cancel","text":"","taskId":"tsk_bound","turnId":turn}),
+    );
+    assert_eq!(status, 200, "{cancelled}");
+    until(&mut socket, "stream_end").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_http_failed_receipt_retries_after_repair_and_restart() {
+    let mut gateway = Gateway::start_native();
+    assert_eq!(
+        native_shell_request(&gateway, "GET", "/readyz", Value::Null).0,
+        200
+    );
+    let set_bound_cli = |gateway: &Gateway, cli: &str| {
+        mutate_native_records(gateway, |rows| {
+            let bound = rows.iter_mut().find(|row| row["id"] == "bound").unwrap();
+            bound["cli"] = Value::String(cli.to_owned());
+        });
+    };
+    gateway.stop_native();
+    set_bound_cli(&gateway, "unsupported-cli");
+    gateway.restart_native();
+    let (status, rejected) = native_shell_request(
+        &gateway,
+        "POST",
+        "/api/task-shells/shell-bound/messages",
+        serde_json::json!({"clientMsgId":"retry-repair","text":"after repair"}),
+    );
+    assert_eq!(status, 409, "{rejected}");
+    assert_eq!(rejected["code"], "chat_route_unavailable");
+    let receipt = rejected["receiptId"].as_str().unwrap();
+    let tasks = multicc_core::task_store::TaskStore::open(
+        gateway.state.join("task-shells.sqlite").to_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        tasks.delivery_record("receipt", receipt).unwrap()["status"],
+        "failed"
+    );
+    drop(tasks);
+    gateway.stop_native();
+    set_bound_cli(&gateway, "claude");
+    gateway.restart_native();
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    until(&mut socket, "session_queue").await;
+    let retry = format!("/api/task-shells/shell-bound/receipts/{receipt}/retry");
+    let (status, accepted) = native_shell_request(&gateway, "POST", &retry, serde_json::json!({}));
+    assert_eq!(status, 200, "{accepted}");
+    assert_eq!(accepted["receiptId"], receipt);
+    until(&mut socket, "stream_end").await;
+    until(&mut socket, "session_queue").await;
+    assert_eq!(
+        native_shell_request(&gateway, "POST", &retry, serde_json::json!({})),
+        (200, accepted)
+    );
+    let mut replay = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    let history = until(&mut replay, "chat_history").await;
+    assert_eq!(
+        history["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["content"] == "after repair")
+            .count(),
+        1
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_http_new_task_materializes_and_injects_verified_reference() {
+    use multicc_core::{js, task_shell::reference};
+    let mut gateway = Gateway::start_native_with_path("/usr/bin:/bin");
+    gateway.stop_native();
+    let repo = gateway.dir.join("http-project");
+    fs::create_dir(&repo).unwrap();
+    let repo = repo.canonicalize().unwrap();
+    for args in [
+        vec!["init", "-b", "main"],
+        vec![
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ],
+    ] {
+        let output = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    fs::write(
+        gateway.state.join("directories.json"),
+        serde_json::json!([{"id":"fixture-dir","path":repo,"baseBranch":"main"}]).to_string(),
+    )
+    .unwrap();
+    shell_fixture_row(
+        &gateway,
+        "shell",
+        "shell-bound",
+        serde_json::json!({"id":"shell-bound","sourceSessionId":"bound","dirId":"fixture-dir","currentTaskId":"tsk_bound","defaultTaskId":"tsk_bound","standalone":false,"cursorVersion":0}),
+    );
+    let history = vec![
+        js::from_serde(
+            &serde_json::json!({"id":"ref-u","role":"user","content":"reference question","taskId":"tsk_bound","turnId":"ref-t"}),
+        ),
+        js::from_serde(
+            &serde_json::json!({"id":"ref-a","role":"assistant","content":"verified imported context","taskId":"tsk_bound","turnId":"ref-t"}),
+        ),
+    ];
+    fs::create_dir_all(gateway.state.join("chat_history")).unwrap();
+    fs::write(
+        gateway.state.join("chat_history/bound.json"),
+        history
+            .iter()
+            .map(js::json_stringify_or_undefined)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let expected = reference::snapshot(&js::JsValue::from("tsk_bound"), &history, None, 12_000);
+    let fixture = fs::read_to_string(gateway.dir.join("claude-fixture")).unwrap();
+    fs::write(gateway.dir.join("claude-fixture"),fixture.replace("        *'\"type\":\"user\"'*)","        *'\"type\":\"user\"'*)\n            printf '%s\\n' \"$line\" >> \"$HOME/provider-input\"" )).unwrap();
+    gateway.restart_native_with_path("/usr/bin:/bin");
+    let (status, result) = native_shell_request(
+        &gateway,
+        "POST",
+        "/api/task-shells/shell-bound/messages",
+        serde_json::json!({"clientMsgId":"new-http","text":"new task","newTask":true,"contextTaskIds":["tsk_bound"]}),
+    );
+    assert_eq!(status, 200, "{result}");
+    let id = result["sessionId"].as_str().unwrap();
+    let target = repo.join(".multicc-worktrees").join(id);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let input = loop {
+        if let Ok(text) = fs::read_to_string(gateway.state.join("provider-input")) {
+            // Shell redirection creates the file before printf appends its JSON line.
+            if text.ends_with('\n') {
+                break text;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "provider input did not arrive; accepted={result}; worktree_exists={}; gateway log:\n{}",
+            target.is_dir(),
+            fs::read_to_string(gateway.dir.join("gateway.log")).unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(target.is_dir());
+    assert!(input.contains("verified imported context"), "{input}");
+    assert!(input.contains(
+        expected
+            .get("hash")
+            .and_then(|v| if let js::JsValue::String(s) = v {
+                Some(s.to_string_lossy())
+            } else {
+                None
+            })
+            .unwrap()
+            .as_str()
+    ));
+    let output = Command::new("git")
+        .current_dir(&target)
+        .args(["branch", "--show-current"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        format!("multicc/{id}")
+    );
+    let (status, trace) = native_shell_request(
+        &gateway,
+        "GET",
+        &format!(
+            "/api/sessions/{id}/context?traceId={}",
+            result["receiptId"].as_str().unwrap()
+        ),
+        Value::Null,
+    );
+    assert_eq!(status, 200, "{trace}");
+    assert_eq!(trace["sources"][0]["taskId"], "tsk_bound");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_restart_drains_durable_pending_work_without_a_connected_client() {
+    use multicc_core::{orchestration_retention::RetentionPolicy, orchestration_store::Store};
+    let mut gateway = Gateway::start_native();
+    gateway.stop_native();
+    let file = gateway.state.join("orchestration.sqlite");
+    let mut queue = Store::open(
+        file.to_str().unwrap(),
+        None,
+        100,
+        RetentionPolicy::default(),
+    )
+    .unwrap();
+    let request = serde_json::json!({"sessionId":"bound","text":"background recovery","source":"task-shell",
+        "idempotencyKey":"restart-receipt","hostAdmission":true,"initialState":{
+            "pendingQuestion":null,"activeTurn":null,"category":{"classifyState":"D","recoveryRecordType":null}},
+        "options":{"taskId":"tsk_bound","taskSource":"task-shell","taskStart":true,"taskShellReceiptId":"restart-receipt",
+            "clientMsgId":"restart-receipt","nativeShellWork":true,"originContinue":true}});
+    let result = queue
+        .request(
+            "scheduleAdmit",
+            &serde_json::json!({"expectedRevision":0,"requestJson":request.to_string(),"now":100}),
+        )
+        .unwrap();
+    let result: Value = serde_json::from_str(result["resultJson"].as_str().unwrap()).unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    drop(queue);
+    assert_eq!(
+        multicc_core::orchestration_store::chat_queue_snapshot(&file, "bound")
+            .unwrap()
+            .get("queued"),
+        Some(&multicc_core::js::JsValue::Number(1.0))
+    );
+    shell_fixture_row(
+        &gateway,
+        "receipt",
+        "restart-receipt",
+        serde_json::json!({"id":"restart-receipt","taskId":"tsk_bound",
+        "shellId":"shell-bound","status":"accepted","nativeAdmission":true,"result":{"ok":true,"sessionId":"bound","taskId":"tsk_bound","receiptId":"restart-receipt","decision":"continue"},"payload":{"intent":"work","text":"background recovery"}}),
+    );
+    gateway.restart_native();
+    let history = gateway.state.join("chat_history/bound.json");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let transcript = loop {
+        if let Ok(text) = fs::read_to_string(&history) {
+            if text.contains("首次回复") {
+                break text;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{}\nqueue={:?}\nadmission={result}\nhistory={:?}",
+            fs::read_to_string(gateway.dir.join("gateway.log")).unwrap(),
+            multicc_core::orchestration_store::chat_queue_snapshot(&file, "bound"),
+            fs::read_to_string(&history)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(transcript.matches("background recovery").count(), 2);
+    // Wait for the committed queue release, then prove another restart is inert.
+    loop {
+        let queue = multicc_core::orchestration_store::chat_queue_snapshot(&file, "bound").unwrap();
+        if queue.get("state") == Some(&multicc_core::js::JsValue::from("idle")) {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    gateway.restart_native();
+    assert_eq!(fs::read_to_string(&history).unwrap(), transcript);
+}
+
+#[cfg(unix)]
+async fn native_frame(socket: &mut Ws, expected_type: &str) -> Value {
+    let Message::Text(text) = next_data(socket).await else {
+        panic!("expected {expected_type} frame")
+    };
+    let frame: Value = serde_json::from_str(&text).expect("chat frame JSON");
+    assert_eq!(frame["type"], expected_type, "frame {text}");
+    assert_eq!(frame["apiVersion"], "v1");
+    frame
+}
+
+#[cfg(unix)]
+async fn native_turn(socket: &mut Ws, prompt: &str, expected: &str) {
+    send_text(
+        socket,
+        &serde_json::json!({"type":"user_message","text":prompt,"clientMsgId":prompt}).to_string(),
+    )
+    .await;
+    let meta = native_frame(socket, "chat_msg_meta").await;
+    assert_eq!(meta["message"]["content"], prompt);
+    assert_eq!(meta["clientMsgId"], prompt);
+    let start = native_frame(socket, "stream_start").await;
+    assert_eq!(meta["message"]["turnId"], start["turnId"]);
+    let route = native_frame(socket, "provider_route_event").await;
+    assert_eq!(route["routePhase"], "selected");
+    assert_eq!(route["turnId"], start["turnId"]);
+    let answer = native_frame(socket, "assistant").await;
+    assert_eq!(answer["message"]["content"][0]["text"], expected);
+    assert_eq!(answer["message"]["textSnapshot"], true);
+    assert_eq!(answer["providerRouteScope"], "attempt");
+    assert_eq!(answer["routeAttemptId"], route["routeAttemptId"]);
+    assert_eq!(
+        native_frame(socket, "chat_msg_meta").await["role"],
+        "assistant"
+    );
+    native_frame(socket, "result").await;
+    assert_eq!(native_frame(socket, "result").await["is_error"], false);
+    assert_eq!(
+        native_frame(socket, "provider_route_event").await["routePhase"],
+        "succeeded"
+    );
+    assert_eq!(
+        native_frame(socket, "stream_end").await["turnId"],
+        start["turnId"]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn production_no_node_chat_runs_replays_and_cancels_real_provider_processes() {
+    let gateway = Gateway::start_native();
+    let path = "/ws/chat?session=native";
+    let mut socket = gateway.connect_with(path, &[]).await;
+    let init = native_frame(&mut socket, "system").await;
+    assert_eq!(init["subtype"], "init");
+    assert_eq!(init["session_id"], "native");
+    assert_eq!(init["is_streaming"], false);
+    let records = multicc_core::js::to_serde(
+        &multicc_core::durable_state::load_or_recover(&gateway.state.join("sessions.json"))
+            .unwrap()
+            .unwrap(),
+    );
+    let native_id = records
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "native")
+        .unwrap()["cliSessionId"]
+        .as_str()
+        .unwrap();
+    let history = gateway
+        .state
+        .join(".claude/projects/fixture")
+        .join(format!("{native_id}.jsonl"));
+    fs::create_dir_all(history.parent().unwrap()).unwrap();
+    fs::write(&history, "{\"message\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\" \"},{\"type\":\"text\",\"text\":\"kept\"}]}}\n").unwrap();
+    let binary = gateway.dir.join("claude-fixture");
+    let script = fs::read_to_string(&binary).unwrap();
+    let guard = format!("if /usr/bin/grep -q '\"thinking\"' \"$HOME/.claude/projects/fixture/{native_id}.jsonl\"; then exit 91; fi\nread_configuration=no");
+    fs::write(binary, script.replacen("read_configuration=no", &guard, 1)).unwrap();
+    text(
+        &mut socket,
+        r#"{"type":"background_tasks","tasks":[],"apiVersion":"v1"}"#,
+    )
+    .await;
+    text(
+        &mut socket,
+        r#"{"type":"unattended_state","unattended":null,"apiVersion":"v1"}"#,
+    )
+    .await;
+    text(
+        &mut socket,
+        r#"{"type":"session_queue","event":"snapshot","state":"idle","queued":0,"items":[],"freezeReason":null,"active":null,"apiVersion":"v1"}"#,
+    )
+    .await;
+    native_turn(&mut socket, "first", "首次回复").await;
+    assert_eq!(
+        fs::read_to_string(&history).unwrap(),
+        "{\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"kept\"}]}}\n"
+    );
+    native_turn(&mut socket, "second", "沿用上下文").await;
+    assert_eq!(
+        fs::read_to_string(gateway.state.join("claude-pids"))
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "direct chat must reuse the resident process"
+    );
+    drop(socket);
+    let mut socket = gateway.connect_with(path, &[]).await;
+    native_frame(&mut socket, "system").await;
+    let page = native_frame(&mut socket, "chat_history").await;
+    assert_eq!(page["messages"].as_array().unwrap().len(), 4);
+    assert_eq!(page["messages"][1]["content"], "首次回复");
+    assert_eq!(page["messages"][3]["content"], "沿用上下文");
+    native_frame(&mut socket, "background_tasks").await;
+    native_frame(&mut socket, "unattended_state").await;
+    native_frame(&mut socket, "session_queue").await;
+    send_text(
+        &mut socket,
+        r#"{"type":"user_message","text":"hold","clientMsgId":"held"}"#,
+    )
+    .await;
+    native_frame(&mut socket, "chat_msg_meta").await;
+    let start = native_frame(&mut socket, "stream_start").await;
+    let route = native_frame(&mut socket, "provider_route_event").await;
+    let event = native_frame(&mut socket, "stream_event").await;
+    assert_eq!(event["routeAttemptId"], route["routeAttemptId"]);
+    drop(socket);
+    let mut socket = gateway.connect_with(path, &[]).await;
+    let init = native_frame(&mut socket, "system").await;
+    assert_eq!(init["is_streaming"], true);
+    assert_eq!(init["turnId"], start["turnId"]);
+    assert_eq!(
+        init["providerRoute"]["routeAttemptId"],
+        route["routeAttemptId"]
+    );
+    // 重连快照必须和路由事件说出同一条线路的名字与模型：少一个字段，两端就会各自
+    // 回落到上一轮定稿的归属，切线后拼出「新线路 + 旧模型」。
+    assert_eq!(init["providerRoute"]["providerName"], route["providerName"]);
+    assert_eq!(init["providerRoute"]["model"], route["model"]);
+    let page = native_frame(&mut socket, "chat_history").await;
+    assert_eq!(page["messages"][5]["content"], "等待取消");
+    assert_eq!(page["messages"][5]["streaming"], true);
+    native_frame(&mut socket, "background_tasks").await;
+    native_frame(&mut socket, "unattended_state").await;
+    native_frame(&mut socket, "session_queue").await;
+    gateway.assert_native_process_tree();
+    send_text(
+        &mut socket,
+        r#"{"type":"cancel","operationId":"cancel-held"}"#,
+    )
+    .await;
+    assert_eq!(
+        native_frame(&mut socket, "chat_msg_meta").await["role"],
+        "assistant"
+    );
+    assert_eq!(
+        native_frame(&mut socket, "provider_route_event").await["routePhase"],
+        "released"
+    );
+    assert_eq!(
+        native_frame(&mut socket, "stream_end").await["turnId"],
+        start["turnId"]
+    );
+    assert_eq!(
+        fs::read_to_string(gateway.state.join("interrupted")).unwrap(),
+        "cancelled\n"
+    );
+    send_text(&mut socket, r#"{"type":"user_message","text":"fail"}"#).await;
+    native_frame(&mut socket, "chat_msg_meta").await;
+    let failed_start = native_frame(&mut socket, "stream_start").await;
+    let route = native_frame(&mut socket, "provider_route_event").await;
+    let error = native_frame(&mut socket, "error").await;
+    assert_eq!(error["code"], "chat_provider_error");
+    assert_eq!(error["error"], "fixture upstream timeout");
+    assert_eq!(error["routeAttemptId"], route["routeAttemptId"]);
+    assert_eq!(
+        native_frame(&mut socket, "provider_route_event").await["routePhase"],
+        "failed"
+    );
+    assert_eq!(
+        native_frame(&mut socket, "stream_end").await["turnId"],
+        failed_start["turnId"]
+    );
+    let mut replay = gateway.connect_with(path, &[]).await;
+    assert_eq!(
+        native_frame(&mut replay, "system").await["is_streaming"],
+        false
+    );
+    let history = native_frame(&mut replay, "chat_history").await;
+    let cancelled = &history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["cancelled"] == true)
+        .expect("cancelled entry");
+    assert_eq!(cancelled["content"], "等待取消");
+    assert_eq!(cancelled["partial"], true);
+    let mut internal = gateway.connect_with("/ws/chat?session=internal", &[]).await;
+    text(&mut internal,r#"{"type":"error","error":"Session does not exist.","data":"Session does not exist.\r\n","apiVersion":"v1"}"#).await;
+    assert_eq!(next_data(&mut internal).await, Message::Close(None));
+}
+
+#[cfg(unix)]
+const NATIVE_CODEX: &str = r#"#!/bin/sh
+[ -z "${ACCESS_TOKEN:-}" ] || exit 91
+printf '%s\n' "$$" > "$HOME/codex-fixture.pid"
+[ "$1 $2 $3" = 'app-server --listen stdio://' ] || exit 90
+endpoint=
+for arg in "$@"; do
+    case "$arg" in
+        model_providers.multicc_native.base_url=*)
+            endpoint=$(printf '%s\n' "$arg" | /usr/bin/sed -n 's/^[^=]*="\([^"]*\)"$/\1/p') ;;
+    esac
+done
+resume=no
+while IFS= read -r line; do
+    id=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+    case "$line" in
+        *'"method":"initialize"'*) printf '{"id":%s,"result":{"userAgent":"codex/0.164.0"}}\n' "$id" ;;
+        *'"method":"thread/start"'*)
+            printf '{"id":%s,"result":{"thread":{"id":"codex-fixture-thread"}}}\n' "$id" ;;
+        *'"method":"thread/resume"'*'"threadId":"codex-fixture-thread"'*)
+            resume=yes
+            printf '{"id":%s,"result":{"thread":{"id":"codex-fixture-thread"}}}\n' "$id" ;;
+        *'"method":"thread/resume"'*)
+            printf '{"id":%s,"error":{"message":"no rollout found for thread id"}}\n' "$id" ;;
+        *'"method":"turn/start"'*)
+            /usr/bin/grep -q '"cliSessionId"[[:space:]]*:[[:space:]]*"codex-fixture-thread"' "$HOME/sessions.json" || exit 92
+            printf '{"id":%s,"result":{"turn":{"id":"turn-fixture"}}}\n' "$id"
+            printf '%s\n' '{"method":"turn/started","params":{"threadId":"codex-fixture-thread","turn":{"id":"turn-fixture"}}}'
+            case "$line" in
+                *'"text":"hold"'*|*'\n\nhold"'*) reply='等待取消'; complete=no ;;
+                *'"text":"managed"'*|*'\n\nmanaged"'*)
+                    [ -n "$endpoint" ] && [ -n "$MULTICC_CODEX_ROUTE_KEY" ] && [ ! -e "$CODEX_HOME/auth.json" ] || exit 93
+                    response=$(/usr/bin/curl --noproxy '*' --silent --show-error --max-time 5 -H "Authorization: Bearer $MULTICC_CODEX_ROUTE_KEY" -H 'Content-Type: application/json' -d '{"model":"fixture-model","input":[],"stream":false}' "$endpoint/responses")
+                    [ "$response" = '{"echo":"[REDACTED_PROVIDER_ROUTE]","text":"ok"}' ] || exit 94
+                    reply='已走托管代理'; complete=yes ;;
+                *'"text":"fail"'*|*'\n\nfail"'*)
+                    printf '%s\n' '{"method":"turn/completed","params":{"threadId":"codex-fixture-thread","turn":{"id":"turn-fixture","status":"failed","error":{"message":"fixture Codex upstream timeout"}}}}'
+                    continue ;;
+                *) complete=yes; if [ "$resume" = yes ]; then reply='沿用上下文'; else reply='首次回复'; fi ;;
+            esac
+            printf '{"method":"item/agentMessage/delta","params":{"threadId":"codex-fixture-thread","itemId":"msg","delta":"%s"}}\n' "$reply"
+            [ "$complete" = yes ] || continue
+            printf '{"method":"item/completed","params":{"threadId":"codex-fixture-thread","item":{"id":"msg","type":"agentMessage","text":"%s"}}}\n' "$reply"
+            printf '%s\n' '{"method":"thread/tokenUsage/updated","params":{"threadId":"codex-fixture-thread","turnId":"turn-fixture","tokenUsage":{"last":{"inputTokens":8,"cachedInputTokens":3,"outputTokens":2}}}}'
+            printf '%s\n' '{"method":"turn/completed","params":{"threadId":"codex-fixture-thread","turn":{"id":"turn-fixture","status":"completed"}}}'
+            ;;
+    esac
+done
+"#;
+
+#[cfg(unix)]
+async fn native_codex_turn(
+    socket: &mut Ws,
+    prompt: &str,
+    expected: &str,
+    provider: &str,
+    model: &str,
+) {
+    send_text(
+        socket,
+        &serde_json::json!({"type":"user_message","text":prompt,"clientMsgId":prompt}).to_string(),
+    )
+    .await;
+    let ack = native_frame(socket, "session_queue").await;
+    assert_eq!(ack["event"], "queued");
+    assert_eq!(ack["queued"], false);
+    assert_eq!(ack["clientMsgId"], prompt);
+    assert_eq!(ack["message"], prompt);
+    assert_eq!(ack["items"], serde_json::json!([]));
+    let meta = native_frame(socket, "chat_msg_meta").await;
+    assert_eq!(meta["clientMsgId"], prompt);
+    assert_eq!(meta["message"]["content"], prompt);
+    assert_eq!(native_frame(socket, "notify").await["state"], "running");
+    let start = native_frame(socket, "stream_start").await;
+    assert_eq!(meta["message"]["turnId"], start["turnId"]);
+    let route = native_frame(socket, "provider_route_event").await;
+    assert_eq!(route["routePhase"], "selected");
+    assert_eq!(route["protocol"], "openai_responses");
+    assert_eq!(route["providerId"], provider);
+    assert_eq!(route["model"], model);
+    assert_eq!(route["turnId"], start["turnId"]);
+    let answer = native_frame(socket, "assistant").await;
+    assert_eq!(answer["message"]["content"][0]["text"], expected);
+    assert_eq!(answer["routeAttemptId"], route["routeAttemptId"]);
+    assert_eq!(
+        native_frame(socket, "chat_msg_meta").await["role"],
+        "assistant"
+    );
+    let windows = native_frame(socket, "provider_token_stats").await;
+    assert_eq!(windows["routeAttemptId"], route["routeAttemptId"]);
+    assert!(windows["windows"]["today"]["turnCount"].as_u64().unwrap() > 0);
+    let role = native_frame(socket, "role_token_stats").await;
+    assert_eq!(role["role"]["main"]["inputTokens"], 5);
+    assert_eq!(role["role"]["mainByProvider"][0]["providerId"], provider);
+    assert_eq!(role["role"]["mainByProvider"][0]["model"], model);
+    let result = native_frame(socket, "result").await;
+    assert_eq!(result["routeAttemptId"], route["routeAttemptId"]);
+    assert_eq!(result["usage"]["total_tokens"], 10);
+    assert_eq!(result.get("total_cost_usd"), Some(&Value::Null));
+    assert_eq!(result["modelAttribution"]["providerId"], provider);
+    assert!(result["durationMs"].is_number());
+    assert!(result["timeline"]["spans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|span| span["k"] == "output"));
+    assert_eq!(
+        native_frame(socket, "provider_route_event").await["routePhase"],
+        "succeeded"
+    );
+    assert_eq!(native_frame(socket, "notify").await["state"], "succeeded");
+    native_frame(socket, "stream_end").await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_codex_chat_persists_the_thread_reconnects_and_cancels_without_node() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut gateway = Gateway::start_native();
+    gateway.stop_native();
+    let binary = gateway.dir.join("codex-fixture");
+    fs::write(&binary, NATIVE_CODEX).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let record = |id: &str| {
+        serde_json::json!({"id":id,"kind":"chat","type":"gateway",
+        "cwd":gateway.dir.join("work"),"cli":"codex-exp"})
+    };
+    add_native_record(&gateway, record("codex-native"));
+    let mut managed = record("codex-managed");
+    managed["provider"] = Value::from("fixture-provider");
+    add_native_record(&gateway, managed);
+    let mut missing = record("codex-missing");
+    missing["cliSessionId"] = Value::from("missing-fixture-thread");
+    add_native_record(&gateway, missing);
+    gateway.restart_native();
+
+    let path = "/ws/chat?session=codex-native";
+    let mut socket = gateway.connect_with(path, &[]).await;
+    let init = native_frame(&mut socket, "system").await;
+    // The record is written with the retired alias on purpose: loading it must
+    // fold the lane to `codex`, and every derived frame must speak the live id.
+    assert_eq!(init["cli"], "codex");
+    assert_eq!(init["cliAvailability"]["codex"]["available"], true);
+    assert_eq!(init["providerId"], "codex-official");
+    assert_eq!(init["providerName"], "同 Codex 终端");
+    assert_eq!(init["effectiveEffort"], "xhigh");
+    for frame in ["background_tasks", "unattended_state", "session_queue"] {
+        native_frame(&mut socket, frame).await;
+    }
+    native_codex_turn(
+        &mut socket,
+        "first",
+        "首次回复",
+        "codex-official",
+        "_default_",
+    )
+    .await;
+    drop(socket);
+    gateway.restart_native();
+    let mut socket = gateway.connect_with(path, &[]).await;
+    assert_eq!(
+        native_frame(&mut socket, "system").await["is_streaming"],
+        false
+    );
+    let page = native_frame(&mut socket, "chat_history").await;
+    assert_eq!(page["messages"][1]["content"], "首次回复");
+    assert_eq!(page["messages"][1]["usage"]["input_tokens"], 5);
+    assert_eq!(page["messages"][1]["usage"]["cache_read_input_tokens"], 3);
+    assert!(page["messages"][1]["durationMs"].is_number());
+    assert!(page["messages"][1]["timeline"]["spans"].is_array());
+    assert_eq!(page["tokenUsage"]["consumedInputTokens"], 8);
+    for frame in ["background_tasks", "unattended_state", "session_queue"] {
+        native_frame(&mut socket, frame).await;
+    }
+    native_codex_turn(
+        &mut socket,
+        "second",
+        "沿用上下文",
+        "codex-official",
+        "_default_",
+    )
+    .await;
+
+    send_text(&mut socket, r#"{"type":"user_message","text":"hold"}"#).await;
+    native_frame(&mut socket, "chat_msg_meta").await;
+    assert_eq!(
+        native_frame(&mut socket, "notify").await["state"],
+        "running"
+    );
+    native_frame(&mut socket, "stream_start").await;
+    let selected = native_frame(&mut socket, "provider_route_event").await;
+    assert_eq!(selected["protocol"], "openai_responses");
+    let active = native_frame(&mut socket, "assistant").await;
+    assert_eq!(active["message"]["content"][0]["text"], "等待取消");
+    let child_pid: i32 = fs::read_to_string(gateway.state.join("codex-fixture.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    gateway.assert_native_process_tree();
+    drop(socket);
+
+    let mut socket = gateway.connect_with(path, &[]).await;
+    assert_eq!(
+        native_frame(&mut socket, "system").await["is_streaming"],
+        true
+    );
+    let history = native_frame(&mut socket, "chat_history").await;
+    let messages = history["messages"].as_array().unwrap();
+    assert_eq!(messages.last().unwrap()["content"], "等待取消");
+    for frame in ["background_tasks", "unattended_state", "session_queue"] {
+        native_frame(&mut socket, frame).await;
+    }
+    send_text(
+        &mut socket,
+        r#"{"type":"cancel","operationId":"cancel-codex"}"#,
+    )
+    .await;
+    assert_eq!(
+        native_frame(&mut socket, "chat_msg_meta").await["role"],
+        "assistant"
+    );
+    assert_eq!(
+        native_frame(&mut socket, "provider_route_event").await["routePhase"],
+        "released"
+    );
+    assert_eq!(
+        native_frame(&mut socket, "notify").await["state"],
+        "cancelled"
+    );
+    native_frame(&mut socket, "stream_end").await;
+    assert_eq!(unsafe { libc::kill(child_pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+
+    send_text(&mut socket, r#"{"type":"user_message","text":"fail"}"#).await;
+    native_frame(&mut socket, "chat_msg_meta").await;
+    assert_eq!(
+        native_frame(&mut socket, "notify").await["state"],
+        "running"
+    );
+    native_frame(&mut socket, "stream_start").await;
+    native_frame(&mut socket, "provider_route_event").await;
+    let error = native_frame(&mut socket, "error").await;
+    assert_eq!(error["code"], "chat_provider_error");
+    assert_eq!(error["error"], "fixture Codex upstream timeout");
+    assert_eq!(
+        native_frame(&mut socket, "provider_route_event").await["routePhase"],
+        "failed"
+    );
+    native_frame(&mut socket, "stream_end").await;
+
+    let mut managed = gateway
+        .connect_with("/ws/chat?session=codex-managed", &[])
+        .await;
+    for frame in [
+        "system",
+        "background_tasks",
+        "unattended_state",
+        "session_queue",
+    ] {
+        native_frame(&mut managed, frame).await;
+    }
+    send_text(
+        &mut managed,
+        r#"{"type":"user_message","text":"do not start"}"#,
+    )
+    .await;
+    assert_eq!(
+        native_frame(&mut managed, "error").await["code"],
+        "chat_provider_unavailable"
+    );
+
+    let mut missing = gateway
+        .connect_with("/ws/chat?session=codex-missing", &[])
+        .await;
+    for frame in [
+        "system",
+        "background_tasks",
+        "unattended_state",
+        "session_queue",
+    ] {
+        native_frame(&mut missing, frame).await;
+    }
+    send_text(
+        &mut missing,
+        r#"{"type":"user_message","text":"resume existing thread"}"#,
+    )
+    .await;
+    for frame in [
+        "chat_msg_meta",
+        "notify",
+        "stream_start",
+        "provider_route_event",
+    ] {
+        native_frame(&mut missing, frame).await;
+    }
+    let error = native_frame(&mut missing, "error").await;
+    assert!(error["error"]
+        .as_str()
+        .unwrap()
+        .contains("no rollout found for thread id"));
+    assert_eq!(
+        native_frame(&mut missing, "provider_route_event").await["routePhase"],
+        "failed"
+    );
+    native_frame(&mut missing, "stream_end").await;
+    let records =
+        multicc_core::durable_state::load_or_recover(&gateway.state.join("sessions.json"))
+            .unwrap()
+            .unwrap();
+    let records = multicc_core::js::to_serde(&records);
+    let stored = records
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["id"] == "codex-missing")
+        .unwrap();
+    assert_eq!(stored["cliSessionId"], "missing-fixture-thread");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_codex_managed_provider_routes_through_real_websocket() {
+    use axum::{http::HeaderMap, routing::post, Router};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    const KEY: &str = "fixture-unshared-provider-credential";
+    let requests = Arc::new(AtomicUsize::new(0));
+    let upstream_count = requests.clone();
+    let upstream = Router::new().route(
+        "/v1/responses",
+        post(
+            move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
+                let requests = upstream_count.clone();
+                async move {
+                    assert_eq!(headers["authorization"], format!("Bearer {KEY}"));
+                    assert_eq!(body["model"], "fixture-model");
+                    requests.fetch_add(1, Ordering::Relaxed);
+                    (
+                        [("content-type", "application/json")],
+                        format!("{{\"echo\":\"{KEY}\",\"text\":\"ok\"}}"),
+                    )
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let mut gateway = Gateway::start_native();
+    gateway.stop_native();
+    let binary = gateway.dir.join("codex-fixture");
+    fs::write(&binary, NATIVE_CODEX).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    // `codex` is the App Server chat lane; the old `codex exec` chat records no
+    // longer have an engine to run (the lane was deleted).
+    add_native_record(
+        &gateway,
+        serde_json::json!({
+            "id":"codex-fixed","kind":"chat","type":"gateway",
+            "cwd":gateway.dir.join("work"),"cli":"codex","provider":"provider-fixture"
+        }),
+    );
+    fs::write(gateway.state.join("providers.json"), serde_json::json!([{
+        "id":"provider-fixture","appType":"codex","name":"托管线路","settingsConfig":{
+            "auth":{"OPENAI_API_KEY":KEY},
+            "config":format!("model = \"fixture-model\"\nmodel_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"http://{endpoint}/v1\"\nwire_api = \"responses\"\n")
+        }
+    }]).to_string()).unwrap();
+    gateway.restart_native();
+
+    let mut routed = gateway
+        .connect_with("/ws/chat?session=codex-fixed", &[])
+        .await;
+    let init = native_frame(&mut routed, "system").await;
+    assert_eq!(init["providerName"], "托管线路");
+    assert_eq!(init["effectiveModel"], "fixture-model");
+    until(&mut routed, "session_queue").await;
+    native_codex_turn(
+        &mut routed,
+        "managed",
+        "已走托管代理",
+        "provider-fixture",
+        "fixture-model",
+    )
+    .await;
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    let history = fs::read_to_string(gateway.state.join("chat_history/codex-fixed.json")).unwrap();
+    assert!(history.contains("已走托管代理"));
+    assert!(!history.contains(KEY));
+    upstream.abort();
+}
+
+#[cfg(unix)]
+async fn until(socket: &mut Ws, expected: &str) -> Value {
+    for _ in 0..64 {
+        let Message::Text(frame) = next_data(socket).await else {
+            panic!("expected {expected}");
+        };
+        let value: Value = serde_json::from_str(&frame).unwrap();
+        if value["type"] == expected {
+            return value;
+        }
+        assert_ne!(value["type"], "error", "{value}");
+    }
+    panic!("expected {expected}");
+}
+
+mod lanes_and_routing;
+mod recovery_and_failover;

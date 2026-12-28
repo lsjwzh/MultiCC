@@ -127,7 +127,7 @@ npm run test:desktop    # 桌面壳全部单元/静态测试（node:test）
 
 两项测试门禁、Rust kernels 和五个平台构建全部通过后，发布任务才创建或更新 GitHub Release。发布说明由核心任务从该 tag 的 `CHANGELOG.md` 提取。APK 上传任务直接依赖桌面发布和 Android 签名构建。测试失败时，并行构建继续，制品保留在 Actions 中供诊断。生产输入更改后，须用修复后的提交构建并通过完整门禁。`workflow_dispatch` 可通过 `target` 按单个平台验证桌面与服务打包（避免无关验证占用 macOS runner），也可在单平台调试时选择 `skip_gates`，产物保留在 Actions 中；正式 `v*.*.*` tag 始终强制运行全部门禁与全 5 个平台。
 
-准备正式发版时，先把候选提交推到默认分支，再用 `gh workflow run rust-kernels.yml --ref main` 启动 Rust 预检。确认运行对应候选的完整 SHA，等待三平台 Rust 测试和无 Node 运行时四项通过。推 tag 后，发布工作流会读取同仓库默认分支上该 SHA 的最新手动 Rust 预检。若该次尝试四项均通过，运行摘要会链接原预检。预检缺失、未通过、仅重跑部分作业或查询失败时，本次完整运行 Rust 门禁。核心测试、全新安装、正式签名与打包仍随 tag 执行。
+准备正式发版时，先把候选提交推到默认分支，再用 `gh workflow run rust-kernels.yml --ref main` 启动 Rust 预检。确认运行对应候选的完整 SHA，等待三平台 `parity`、并行分片的 `gateway-tests` 和无 Node 运行时全部通过。推 tag 后，发布工作流会读取同仓库默认分支上该 SHA 的最新手动 Rust 预检。若该次尝试全部作业均通过，运行摘要会链接原预检。预检缺失、未通过、仅重跑部分作业或查询失败时，本次完整运行 Rust 门禁。核心测试、全新安装、正式签名与打包仍随 tag 执行。
 
 如需把公开上线留到指定时间，在推 tag 前用 `gh variable set MULTICC_PREPARE_RELEASE_TAG --body vX.Y.Z` 指定这一个版本。门禁、签名、打包和上传照常执行，所有产物保存在 Release 草稿中。等运行通过后，使用运行摘要给出的命令公开草稿，正式上线时即可复用已上传的全部文件。分别记录从推 tag 到草稿就绪的时间，以及从公开草稿到 Release 可下载的时间。其他 tag 维持原有发布流程。
 

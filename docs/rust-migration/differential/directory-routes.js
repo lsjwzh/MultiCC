@@ -43,7 +43,7 @@
 //
 // No documented differences: every corpus case must agree byte for byte. The
 // host port being down (503 rust_backend_unavailable) is a front-door-only
-// failure surface with no Node twin; native/gateway/tests/directory_routes.rs
+// failure surface with no Node twin; native/gateway/tests/integration/directory_routes.rs
 // and docs/gateway.md §9 cover it, and finalize() refuses to pass unless that
 // test still exists.
 const fs = require('fs');
@@ -600,10 +600,10 @@ main({
     // The 503 surface has no Node twin and is covered by the live suite only.
     let suiteText = '';
     try {
-      suiteText = fs.readFileSync(path.join(repoPath, 'native/gateway/tests/directory_routes.rs'), 'utf8');
+      suiteText = fs.readFileSync(path.join(repoPath, 'native/gateway/tests/integration/directory_routes.rs'), 'utf8');
     } catch (_) {}
     if (!suiteText.includes('an_unreachable_host_is_the_documented_503')) {
-      problems.push('native/gateway/tests/directory_routes.rs lost the 503 coverage test');
+      problems.push('native/gateway/tests/integration/directory_routes.rs lost the 503 coverage test');
     }
 
     if (problems.length) {

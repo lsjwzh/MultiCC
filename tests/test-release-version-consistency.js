@@ -248,17 +248,23 @@ test('a tag can only reuse the latest successful Rust preflight for its exact co
   const proofStep = { name: 'Record default branch dispatch', status: 'completed', conclusion: 'success' };
   const jobState = { run_attempt: 2, status: 'completed', conclusion: 'success' };
   const jobs = [
-    { ...jobState, name: 'parity (macos-latest)' },
+    { ...jobState, name: 'parity (macos-15)' },
     { ...jobState, name: 'parity (ubuntu-24.04)' },
     { ...jobState, name: 'parity (windows-latest)' },
+    { ...jobState, name: 'gateway-tests (macos-15, 1/1)' },
+    { ...jobState, name: 'gateway-tests (ubuntu-24.04, 1/2)' },
+    { ...jobState, name: 'gateway-tests (ubuntu-24.04, 2/2)' },
+    { ...jobState, name: 'gateway-tests (windows-latest, 1/2)' },
+    { ...jobState, name: 'gateway-tests (windows-latest, 2/2)' },
     { ...jobState, name: 'node-free-runtime', steps: [proofStep] },
   ];
+  const runtimeIdx = jobs.length - 1;
   assert.equal(preflightJobsPassed(jobs, 2), true);
   assert.equal(preflightJobsPassed(jobs.slice(1), 2), false);
   assert.equal(preflightJobsPassed(jobs, 1), false);
-  assert.equal(preflightJobsPassed([...jobs.slice(0, 3), { ...jobs[3], steps: [] }], 2), false);
-  assert.equal(preflightJobsPassed([...jobs.slice(0, 3), {
-    ...jobs[3], steps: [{ ...proofStep, conclusion: 'skipped' }],
+  assert.equal(preflightJobsPassed([...jobs.slice(0, runtimeIdx), { ...jobs[runtimeIdx], steps: [] }], 2), false);
+  assert.equal(preflightJobsPassed([...jobs.slice(0, runtimeIdx), {
+    ...jobs[runtimeIdx], steps: [{ ...proofStep, conclusion: 'skipped' }],
   }], 2), false);
   assert.equal(preflightJobsPassed([{ ...jobs[0], conclusion: 'failure' }, ...jobs.slice(1)], 2), false);
 
@@ -268,7 +274,7 @@ test('a tag can only reuse the latest successful Rust preflight for its exact co
   const rust = read('.github/workflows/rust-kernels.yml');
   assert.match(rust, /if: inputs\.reuse_release_preflight && github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/v'\)/);
   assert.match(rust, /name: Record default branch dispatch\s+if: github\.event_name == 'workflow_dispatch' && github\.ref == format\('refs\/heads\/\{0\}', github\.event\.repository\.default_branch\)/);
-  for (const jobName of ['parity', 'node-free-runtime']) {
+  for (const jobName of ['parity', 'gateway-tests', 'node-free-runtime']) {
     const job = rust.match(new RegExp(`^  ${jobName}:\\n(?:[ ]{4}[^\\n]+\\n)+`, 'm'))?.[0];
     assert.match(job, /needs: release-preflight/);
     assert.match(job, /!cancelled\(\) && \(needs\.release-preflight\.result != 'success' \|\| needs\.release-preflight\.outputs\.evidence_path == ''\)/);
