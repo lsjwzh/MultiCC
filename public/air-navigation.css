@@ -258,13 +258,16 @@
 
 #sidebar-edge, #sidebar-mode { display: none; }
 .side-settings-row { display: flex; align-items: center; }
+.side-settings-row #air-remote-screen > span { display: none; }
+.side-settings-row #air-remote-screen, #sidebar-mode {
+  place-items: center; flex: 0 0 32px; min-height: 32px; padding: 0;
+  color: #748195; background: transparent; border: 0; border-radius: 8px;
+}
+.side-settings-row #air-remote-screen { display: grid; width: 32px; }
+.side-settings-row #air-remote-screen:hover, #sidebar-mode:hover { background: #e9edf2; color: #34435b; }
 
 @media (min-width: 761px) {
-  #sidebar-mode {
-    display: grid; place-items: center; flex: 0 0 32px; min-height: 32px; padding: 0;
-    color: #748195; background: transparent; border: 0; border-radius: 8px;
-  }
-  #sidebar-mode:hover { background: #e9edf2; color: #34435b; }
+  #sidebar-mode { display: grid; }
   .sidebar-auto-hide .sidebar-direction { transform: translateX(29px) scaleX(-1); }
   .sidebar-auto-hide #sidebar {
     position: fixed; inset: 0 auto 0 var(--rail-w, 0px); z-index: 36;

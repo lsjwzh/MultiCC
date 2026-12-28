@@ -197,7 +197,7 @@ The screenshots below were refreshed from the v2.13.1 source on 2026-10-31. They
 - **Delivery state at a glance** — task rows show worktrees with uncommitted changes or commits still waiting to merge
 - **Code and worktrees** — one directory card shows Git status and workspace lifecycle; task filters, ordering, and pagination stay beside the list
 - **Scheduled tasks** — cron-style recurring work bound to fixed Air tasks
-- **Screen control** — open the selected computer’s screen from the web sidebar or the top bar on mobile web and in the app. No task is required. Start in view-only mode, enable control when needed, and close to return to your page.
+- **Screen control** — click the monitor icon beside Settings at the bottom of the web sidebar, or use the top bar on mobile web and in the app. No task is required. Start in view-only mode and enable control when needed.
 - **Task pins** — pin up to five tasks to the header tab row (sidebar top on mobile and in the app)
 - **Input target** — see and switch which task your next message lands in from the full-history index (the ◎ marker); in-flight turns stay durably queued
 - **Attribution controls** — accept or reject the AI Assistant's task suggestion inline, re-attribute a whole turn by hand, or split it into a durable independent continuation

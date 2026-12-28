@@ -487,7 +487,8 @@ function webHarness() {
 
 test('Air screen control opens on demand in view-only mode without a chat', async () => {
   const html = fs.readFileSync('public/air.html', 'utf8');
-  assert.match(html, /id="sidebar"[\s\S]*?id="air-remote-screen"[^>]*aria-haspopup="dialog"[\s\S]*?<\/aside>/);
+  const footer = html.slice(html.indexOf('class="side-settings-row"'), html.indexOf('id="sidebar-mode"'));
+  assert.match(footer, /id="air-remote-screen"[^>]*aria-haspopup="dialog"[^>]*data-i18n-aria-label="airScreenControl"/);
   assert.match(html, /data-embedded src="chat-remote-screen\.js"/);
   const { window, document, input } = inputHarness();
   input.dispose();

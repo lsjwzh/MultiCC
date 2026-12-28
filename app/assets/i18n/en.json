@@ -2875,7 +2875,7 @@
   "airScheduleUpdateFailed": "Update failed: {msg}",
   "airScheduledTasks": "Scheduled tasks",
   "airScreenControl": "Screen control",
-  "airScreenControlTitle": "View the selected computer’s screen and enable remote control when needed",
+  "airScreenControlTitle": "Screen control (view only by default)",
   "airSearchDirectoryTask": "Search this workspace's tasks",
   "airSearchNameOrPath": "Search name or path",
   "airSearchScopeBoard": "Task titles and excerpts only",

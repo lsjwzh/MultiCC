@@ -2875,7 +2875,7 @@
   "airScheduleUpdateFailed": "更新失败：{msg}",
   "airScheduledTasks": "定时任务",
   "airScreenControl": "屏幕控制",
-  "airScreenControlTitle": "查看当前电脑的屏幕，按需开启远程操作",
+  "airScreenControlTitle": "屏幕控制（默认只看）",
   "airSearchDirectoryTask": "搜索当前目录任务",
   "airSearchNameOrPath": "搜索名称或路径",
   "airSearchScopeBoard": "仅任务标题与摘要",
