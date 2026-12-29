@@ -698,6 +698,17 @@
     return badge;
   }
 
+  function fixedDefaultLine(cli, providers, catalog) {
+    // 内置执行器留空才跟随 AI 助手。两个账号池里的官方线路都只能显式选用。
+    if (cli === 'builtin') return { value: '', label: tt('runConfigBuiltinDefault', '默认（跟随 AI 助手配置）') };
+    if (catalog.cliProviderless?.(cli)) {
+      return { value: '', label: tt('runConfigNativeOwnAccount', '{name} 自己的账号', { name: cliLabel(cli) }) };
+    }
+    const kind = cli.startsWith('codex') ? 'codex' : 'claude';
+    const official = providers.find(item => catalog.officialProviderKind(item) === kind);
+    return official ? { value: official.id } : { value: '', label: tt('runConfigNativeDefault', '默认登录 / 官方账号') };
+  }
+
   function cliLabel(cli) {
     const catalog = scope() && scope().MultiCCProviderCatalog;
     return catalog && catalog.cliDisplayName ? catalog.cliDisplayName(cli) : clean(cli);
@@ -1279,22 +1290,11 @@
       }));
     }
 
-    function officialFor(cli) {
-      const kind = cli.startsWith('codex') ? 'codex' : 'claude';
-      return (catalogs.get(cli) ? catalogApi.providersForCli(catalogs.get(cli), cli) : [])
-        .find(item => catalogApi.officialProviderKind(item) === kind) || null;
-    }
-
     function lineItems() {
       const items = [];
       const list = providersOf(currentCli);
-      const official = officialFor(currentCli);
-      if ((providerless(currentCli) || !official) && !loginBlocked(currentCli, '')) {
-        const label = providerless(currentCli)
-          ? tt('runConfigNativeOwnAccount', '{name} 自己的账号', { name: cliLabel(currentCli) })
-          : tt('runConfigNativeDefault', '默认登录 / 官方账号');
-        items.push({ value: '', label });
-      }
+      const fallback = fixedDefaultLine(currentCli, list, catalogApi);
+      if (!fallback.value && !loginBlocked(currentCli, '')) items.push(fallback);
       if (currentCli === 'opencode') {
         for (const nativeItem of aiApi.openCodeNativeProviders()) {
           items.push({ value: nativeItem.value, label: nativeItem.label.replace(/^OpenCode 原生 · /, '') + '（本机 OpenCode 登录）' });
@@ -2279,8 +2279,7 @@
         desired = pendingNative;
       }
       if (!desired && !providerless(currentCli)) {
-        const official = officialFor(currentCli);
-        desired = official ? official.id : '';
+        desired = fixedDefaultLine(currentCli, providers, catalogApi).value;
       }
       providerValue = items.some(item => item.value === desired) ? desired : (items[0] ? items[0].value : '');
       effortValue = config.effort === 'ultracode' ? 'xhigh' : config.effort || null;
@@ -2383,6 +2382,7 @@
     buildFixedPatch,
     clearSummary,
     cliChoicesForLine,
+    fixedDefaultLine,
     cliLineVerdict,
     guideSeen,
     isNativeLine,

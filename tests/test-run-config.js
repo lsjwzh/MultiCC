@@ -43,6 +43,21 @@ const openaiLine = { id: 'codex-official', protocol: 'openai_responses', hasToke
 const noCredLine = { id: 'deepseek', protocol: 'openai_responses', hasToken: false, baseUrl: '' };
 const nativeLine = { id: 'opencode-native:opencodego', native: true };
 
+test('内置执行器默认跟随 AI 助手，官方账号仅在显式选择时保存', () => {
+  const catalog = require('../public/provider-catalog');
+  const lines = [{ id: 'claude-official-0123456789abcdef' }, openaiLine];
+  for (const providers of [[], lines, [openaiLine]]) {
+    const item = run.fixedDefaultLine('builtin', providers, catalog);
+    assert.deepEqual(item, { value: '', label: '默认（跟随 AI 助手配置）' });
+    assert.equal(run.buildFixedPatch({ cli: 'builtin', providerId: item.value }).value.provider, null);
+  }
+  for (const { id } of lines) {
+    assert.equal(run.buildFixedPatch({ cli: 'builtin', providerId: id }).value.provider, id);
+  }
+  assert.equal(run.fixedDefaultLine('claude', lines, catalog).value, lines[0].id);
+  assert.equal(run.fixedDefaultLine('codex', lines, catalog).value, openaiLine.id);
+});
+
 // ── 常量 ─────────────────────────────────────────────────────────────────────
 test('导出面：模式、挑选方式、档位、池子上限', () => {
   assert.equal(run.MODE_FIXED, 'fixed');
