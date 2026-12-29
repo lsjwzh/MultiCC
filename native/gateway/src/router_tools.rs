@@ -211,11 +211,11 @@ async fn call_desktop_agent(
     #[cfg(not(unix))]
     {
         let _ = (app, turn, payload, is_snap);
-        return Err(Error::new(
+        Err(Error::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "desktop_agent_unsupported",
             "router-mcp desktop tools currently require a Unix MultiCC Agent socket",
-        ));
+        ))
     }
     #[cfg(unix)]
     {
