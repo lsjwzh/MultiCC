@@ -59,12 +59,167 @@ impl Endpoint {
         self.matches(&serde_json::from_slice(&config).unwrap_or_default())
     }
 
-    pub(crate) async fn annotate_usage(&self, app: &App, usage: &mut Value) {
+    async fn configured_async(&self, app: &App) -> bool {
         let config = tokio::fs::read(config_path(app)).await.unwrap_or_default();
-        if self.matches(&serde_json::from_slice(&config).unwrap_or_default()) {
+        self.matches(&serde_json::from_slice(&config).unwrap_or_default())
+    }
+
+    pub(crate) async fn annotate_usage(&self, app: &App, usage: &mut Value) {
+        if self.configured_async(app).await {
             mark_estimate(usage);
         }
     }
+
+    /// 当本机 Web2API 线路返回模糊的上游断流/空帧/代理熔断错误时，实时查询常驻插件的
+    /// 真实额度窗口，把「no content frame (raw 215 bytes)」等不透明 502 还原成准确的
+    /// 额度耗尽或代理熔断诊断，避免误报「自动重试次数已用尽」。
+    pub(crate) async fn diagnose_failure(
+        &self,
+        app: &App,
+        detail: &str,
+        now_ms: f64,
+    ) -> Option<FailureDiagnosis> {
+        if !looks_like_ambiguous_upstream_failure(detail) || !self.configured_async(app).await {
+            return None;
+        }
+        let quota_dto = tokio::time::timeout(Duration::from_secs(5), quota(app))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+        diagnose_failure_with_quota(detail, quota_dto.as_ref(), now_ms)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FailureDiagnosis {
+    pub detail: String,
+    pub code: Option<String>,
+    pub quota_dto: Option<Value>,
+}
+
+fn looks_like_ambiguous_upstream_failure(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    [
+        "no content frame",
+        "无内容帧",
+        "proxy_unavailable",
+        "circuit-breaker cooldown",
+        "stream disconnected before completion",
+        "upstream http 429",
+        "rate_limited",
+        "502",
+        "bad gateway",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle) || detail.contains(needle))
+}
+
+fn format_reset_wait_zh(reset_ms: i64, now_ms: f64) -> Option<String> {
+    let diff_ms = reset_ms as f64 - now_ms;
+    if !diff_ms.is_finite() || diff_ms <= 0.0 {
+        return None;
+    }
+    let total_secs = (diff_ms / 1000.0).ceil() as i64;
+    if total_secs <= 0 {
+        return None;
+    }
+    if total_secs < 60 {
+        return Some(format!("约 {total_secs} 秒后重置"));
+    }
+    let total_mins = (total_secs + 59) / 60;
+    if total_mins < 60 {
+        return Some(format!("约 {total_mins} 分钟后重置"));
+    }
+    let total_hours = total_mins / 60;
+    let rem_mins = total_mins % 60;
+    if total_hours < 24 {
+        return if rem_mins > 0 {
+            Some(format!("约 {total_hours} 小时 {rem_mins} 分钟后重置"))
+        } else {
+            Some(format!("约 {total_hours} 小时后重置"))
+        };
+    }
+    let days = total_hours / 24;
+    let rem_hours = total_hours % 24;
+    if rem_hours > 0 {
+        Some(format!("约 {days} 天 {rem_hours} 小时后重置"))
+    } else {
+        Some(format!("约 {days} 天后重置"))
+    }
+}
+
+fn format_percent(used: f64) -> String {
+    let rounded = (used * 10.0).round() / 10.0;
+    if (rounded - rounded.round()).abs() < 1e-6 {
+        format!("{:.0}%", rounded)
+    } else {
+        format!("{rounded:.1}%")
+    }
+}
+
+fn diagnose_failure_with_quota(
+    detail: &str,
+    quota_dto: Option<&Value>,
+    now_ms: f64,
+) -> Option<FailureDiagnosis> {
+    if let Some(dto) = quota_dto {
+        if let Some(windows) = dto["windows"].as_array() {
+            let exhausted = ["5h", "1wk"].into_iter().find_map(|key| {
+                windows.iter().find(|w| {
+                    w["window"] == key
+                        && w["usedPercent"]
+                            .as_f64()
+                            .is_some_and(|pct| pct >= 99.9)
+                })
+            });
+            if let Some(win) = exhausted {
+                let win_key = win["window"].as_str().unwrap_or("5h");
+                let win_label = if win_key == "5h" {
+                    "5 小时额度"
+                } else {
+                    "周额度"
+                };
+                let mut parts = vec!["100%".to_owned()];
+                if let Some(wait) = win["resetMs"]
+                    .as_i64()
+                    .and_then(|reset| format_reset_wait_zh(reset, now_ms))
+                {
+                    parts.push(wait);
+                }
+                let other_key = if win_key == "5h" { "1wk" } else { "5h" };
+                let other_label = if other_key == "1wk" {
+                    "周额度"
+                } else {
+                    "5 小时额度"
+                };
+                let other_note = windows
+                    .iter()
+                    .find(|w| w["window"] == other_key)
+                    .and_then(|w| w["usedPercent"].as_f64())
+                    .map(|pct| format!("；{other_label}已用 {}", format_percent(pct)))
+                    .unwrap_or_default();
+                let message = format!(
+                    "Gemini Web2API {win_label}已用尽（{}{other_note}）",
+                    parts.join("，")
+                );
+                return Some(FailureDiagnosis {
+                    detail: message,
+                    code: Some("usage_limit_exceeded".to_owned()),
+                    quota_dto: Some(dto.clone()),
+                });
+            }
+        }
+    }
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("proxy_unavailable") || lower.contains("circuit-breaker cooldown") {
+        return Some(FailureDiagnosis {
+            detail: "Gemini Web2API 出口代理处于熔断冷却中（proxy_unavailable），请稍候等待自动恢复或在 Web2API 插件面板检查代理池".to_owned(),
+            code: Some("proxy_unavailable".to_owned()),
+            quota_dto: quota_dto.cloned(),
+        });
+    }
+    None
 }
 
 fn config_path(app: &App) -> std::path::PathBuf {
@@ -243,5 +398,63 @@ mod tests {
             mark_estimate(&mut reported);
             assert_eq!(reported, before);
         }
+    }
+
+    #[test]
+    fn diagnose_failure_turns_opaque_empty_frame_into_quota_exhausted_notice() {
+        let now_ms = 1_798_520_872_000.0;
+        let exhausted_dto = dto(&json!({
+            "fetchedAt": 1_798_520_872_000_i64,
+            "buckets": [
+                {"window": "5h", "used_percent": 100.0, "resets_at": 1_798_529_102_i64},
+                {"window": "weekly", "used_percent": 33.37, "resets_at": 1_798_802_702_i64}
+            ]
+        }))
+        .unwrap();
+
+        let diag = diagnose_failure_with_quota(
+            "stream disconnected before completion: upstream returned no content frame (raw 215 bytes)",
+            Some(&exhausted_dto),
+            now_ms,
+        )
+        .expect("should diagnose 5h quota exhaustion");
+        assert_eq!(diag.code.as_deref(), Some("usage_limit_exceeded"));
+        assert!(
+            diag.detail.contains("Gemini Web2API 5 小时额度已用尽")
+                && diag.detail.contains("约 2 小时 18 分钟后重置")
+                && diag.detail.contains("周额度已用 33.4%"),
+            "{}",
+            diag.detail
+        );
+
+        // When quota is healthy, an opaque empty frame is not misattributed to quota.
+        let healthy_dto = dto(&json!({
+            "fetchedAt": 1_798_520_872_000_i64,
+            "buckets": [
+                {"window": "5h", "used_percent": 42.0, "resets_at": 1_798_529_102_i64},
+                {"window": "weekly", "used_percent": 20.0, "resets_at": 1_798_802_702_i64}
+            ]
+        }))
+        .unwrap();
+        assert!(diagnose_failure_with_quota(
+            "stream disconnected before completion: upstream returned no content frame (raw 215 bytes)",
+            Some(&healthy_dto),
+            now_ms,
+        )
+        .is_none());
+
+        // Healthy quota + proxy circuit-breaker still produces an explicit proxy cooldown hint.
+        let proxy_diag = diagnose_failure_with_quota(
+            "proxy_unavailable: all configured proxies are disabled or in circuit-breaker cooldown",
+            Some(&healthy_dto),
+            now_ms,
+        )
+        .expect("should diagnose proxy cooldown");
+        assert_eq!(proxy_diag.code.as_deref(), Some("proxy_unavailable"));
+        assert!(
+            proxy_diag.detail.contains("出口代理处于熔断冷却中"),
+            "{}",
+            proxy_diag.detail
+        );
     }
 }

@@ -333,14 +333,60 @@ pub fn claude_error_envelope(provider: &JsValue, text: &JsValue) -> JsValue {
     JsValue::Null
 }
 
+pub(super) fn strip_ansi_csi(text: &str) -> String {
+    if !text.contains('\x1b') {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            i += 2;
+            while i < bytes.len() && (0x30..=0x3f).contains(&bytes[i]) {
+                i += 1;
+            }
+            while i < bytes.len() && (0x20..=0x2f).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() && (0x40..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 pub fn is_known_harmless_stderr_line(value: &JsValue) -> bool {
-    let text = string_or_empty(&Some(value.clone())).trim();
-    if text.is_empty() {
+    let raw = string_or_empty(&Some(value.clone())).to_string_lossy();
+    let cleaned = strip_ansi_csi(&raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
         return true;
     }
+    let text = JsString::from_rust_str(trimmed);
     static COMPILED: OnceLock<Vec<Regex>> = OnceLock::new();
     let regexes = compiled(&COMPILED, &HARMLESS_STDERR_LINE_SOURCES, true);
     any_match(regexes, &text)
+}
+
+pub fn clean_stderr_tail(raw: &str) -> String {
+    let mut kept = Vec::new();
+    for line in raw.lines() {
+        let cleaned = strip_ansi_csi(line);
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty()
+            || is_known_harmless_stderr_line(&JsValue::String(JsString::from_rust_str(trimmed)))
+        {
+            continue;
+        }
+        kept.push(trimmed.to_owned());
+    }
+    kept.join("\n")
 }
 
 pub(super) fn normalize_error_echo(text: &str) -> String {
