@@ -79,6 +79,7 @@ pub(super) fn apply_claude_settings_override(
 /// Stable across turns; excludes resume and turn-scoped router/proxy tokens.
 /// The digest, never the underlying values, may be retained by the host.
 pub(super) fn resident_contract(
+    data_root: &Path,
     options: &StartInput,
     provider: Option<&super::provider::Provider>,
 ) -> String {
@@ -90,6 +91,7 @@ pub(super) fn resident_contract(
         "disallowedTools":launch.disallowed_tools,"mcp":launch.mcp_servers,
         "systemPrompt":launch.system_prompt_append,"settings":launch.settings,
         "env":launch.env,"settingsPath":launch.settings_path,
+        "desktopGuardHook":multicc_core::desktop_guard::hook_command(data_root),
         "partial":launch.include_partial_messages,"permission":launch.permission_mode,
         "skipPermissions":launch.allow_dangerously_skip_permissions,
         "provider":provider.map(super::provider::Provider::resident_contract)

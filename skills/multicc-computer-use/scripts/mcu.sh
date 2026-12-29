@@ -36,9 +36,17 @@
 set -euo pipefail
 
 AGENT="${MULTICC_AGENT_BIN:-$HOME/.multicc/bin/multicc-agent}"
+AGENT_ONLY=0
+case "${MULTICC_MCU_AGENT_ONLY:-}" in
+  1|true|TRUE|yes|YES|on|ON) AGENT_ONLY=1 ;;
+esac
+while [ "${1:-}" = "--agent-only" ]; do
+  AGENT_ONLY=1
+  shift
+done
 
 backend() {
-  if [ "${MCU_BACKEND:-}" = legacy ]; then echo "legacy: forced"; return; fi
+  if [ "$AGENT_ONLY" != 1 ] && [ "${MCU_BACKEND:-}" = legacy ]; then echo "legacy: forced"; return; fi
   [ -x "$AGENT" ] || { echo "legacy: multicc-agent not installed (MultiCC installs it at startup; see [multicc-agent] lines in its log)"; return; }
   local s
   s=$("$AGENT" status 2>/dev/null) || { echo "legacy: multicc-agent not running"; return; }
@@ -47,7 +55,24 @@ backend() {
     *) echo "legacy: multicc-agent lacks Accessibility or Screen Recording grant" ;;
   esac
 }
+backend_snap() {
+  if [ "$AGENT_ONLY" != 1 ] && [ "${MCU_BACKEND:-}" = legacy ]; then echo "legacy: forced"; return; fi
+  [ -x "$AGENT" ] || { echo "legacy: multicc-agent not installed"; return; }
+  local s
+  s=$("$AGENT" status 2>/dev/null) || { echo "legacy: multicc-agent not running"; return; }
+  case "$s" in
+    *'"screenRecording":true'*) echo agent ;;
+    *) echo "legacy: multicc-agent lacks Screen Recording grant" ;;
+  esac
+}
 is_agent() { [ "$(backend)" = agent ]; }
+is_agent_snap() { [ "$(backend_snap)" = agent ]; }
+refuse_legacy_if_agent_only() {
+  if [ "$AGENT_ONLY" = 1 ]; then
+    echo "mcu: '$1' blocked in --agent-only mode ($2); do not fall back to screencapture/osascript/cliclick" >&2
+    exit 1
+  fi
+}
 
 # Stable legacy scroll binary: Homebrew bin on Apple silicon or Intel.
 scroll_bin() {
@@ -94,6 +119,7 @@ case "$cmd" in
   press|key)
     if is_agent; then agent_call press "$@"
     else
+      refuse_legacy_if_agent_only "$cmd" "$(backend)"
       case "${1:?chord}" in
         *+*) echo "mcu: chords need MultiCC Agent; legacy only has single keys" >&2; exit 1 ;;
       esac
@@ -120,11 +146,17 @@ case "$cmd" in
     case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
     W="${POS[1]:?logical width}"; H="${POS[2]:?logical height}"; X="${POS[3]:-0}"; Y="${POS[4]:-0}"
     # Both backends crop at the capture source, before resampling or JPEG.
-    if is_agent; then agent_call snap "$OUT" "$X" "$Y" "$W" "$H" ${DISPLAY_ARGS[@]+"${DISPLAY_ARGS[@]}"} >/dev/null
-    else need screencapture; screencapture -x -R "$X,$Y,$W,$H" "$OUT"; fi
+    if is_agent_snap; then
+      SNAP_JSON=$(agent_call snap "$OUT" "$X" "$Y" "$W" "$H" ${DISPLAY_ARGS[@]+"${DISPLAY_ARGS[@]}"})
+      DISP_ORIGIN=$(printf '%s' "$SNAP_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); ox=d.get("displayOriginX"); oy=d.get("displayOriginY"); print(f" display_origin={ox},{oy}" if isinstance(ox,int) and isinstance(oy,int) else "")' 2>/dev/null || true)
+    else
+      refuse_legacy_if_agent_only "$cmd" "$(backend_snap)"
+      need screencapture; screencapture -x -R "$X,$Y,$W,$H" "$OUT"
+      DISP_ORIGIN=""
+    fi
     PW=$(sips -g pixelWidth "$OUT" | awk '/pixelWidth/{print $2}')
     PH=$(sips -g pixelHeight "$OUT" | awk '/pixelHeight/{print $2}')
-    echo "snap-hires: logical origin=$X,$Y size=${W}x${H}; pixels=${PW}x${PH} -> $OUT"
+    echo "snap-hires: logical origin=$X,$Y size=${W}x${H}${DISP_ORIGIN}; pixels=${PW}x${PH} -> $OUT"
     ;;
 
   snap)
@@ -144,13 +176,17 @@ case "$cmd" in
     done
     OUT="${POS[0]:?output path required}"
     case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
-    PW=""; PH=""; LW=""
-    if is_agent; then
+    PW=""; PH=""; LW=""; DISP_ORIGIN=""
+    if is_agent_snap; then
       SNAP_JSON=$(agent_call snap "$OUT" ${DISPLAY_ARGS[@]+"${DISPLAY_ARGS[@]}"})
-      LW=$(printf '%s' "$SNAP_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); w=d.get("width"); print(int(w) if isinstance(w,(int,float)) and w>0 else "")' 2>/dev/null || true)
+      LW=$(printf '%s' "$SNAP_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); w=d.get("width") or d.get("logicalWidth"); print(int(w) if isinstance(w,(int,float)) and w>0 else "")' 2>/dev/null || true)
+      DISP_ORIGIN=$(printf '%s' "$SNAP_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); ox=d.get("displayOriginX"); oy=d.get("displayOriginY"); print(f" display_origin={ox},{oy}" if isinstance(ox,int) and isinstance(oy,int) else "")' 2>/dev/null || true)
+      SNAP_BACKEND="agent"
     else
+      refuse_legacy_if_agent_only "$cmd" "$(backend_snap)"
       need screencapture; screencapture -x "$OUT"
       LW=$(osascript -e 'tell application "Finder" to get item 3 of (get bounds of window of desktop)' 2>/dev/null || true)
+      SNAP_BACKEND="legacy"
     fi
     # Resize pixels -> logical points so the model's coordinates are directly clickable.
     PW=$(sips -g pixelWidth "$OUT" | awk '/pixelWidth/{print $2}')
@@ -161,13 +197,14 @@ case "$cmd" in
     if [ -n "${POS[1]:-}" ]; then
       sips "$OUT" --cropToHeightWidth "${POS[2]:?H}" "${POS[1]}" --cropOffset "${POS[4]:-0}" "${POS[3]:-0}" --out "$OUT" >/dev/null
     fi
-    echo "snap[$(backend | cut -d: -f1)]: ${LW}x${LH}${POS[1]:+ -> crop ${POS[1]}x${POS[2]} at ${POS[3]:-0},${POS[4]:-0}} -> $OUT"
+    echo "snap[$SNAP_BACKEND]: ${LW}x${LH}${DISP_ORIGIN}${POS[1]:+ -> crop ${POS[1]}x${POS[2]} at ${POS[3]:-0},${POS[4]:-0}} -> $OUT"
     ;;
 
   click|dclick|rclick|move)
     X="${1:?X}"; Y="${2:?Y}"
     if is_agent; then agent_call "$cmd" "$X" "$Y"
     else
+      refuse_legacy_if_agent_only "$cmd" "$(backend)"
       need cliclick
       case "$cmd" in click) cliclick "c:$X,$Y" ;; dclick) cliclick "dc:$X,$Y" ;; rclick) cliclick "rc:$X,$Y" ;; move) cliclick "m:$X,$Y" ;; esac
     fi

@@ -720,13 +720,27 @@ pub fn build_remote_agy_exec_command(spec: &RemoteExecSpec<'_>) -> String {
 
     let mut final_args: Vec<String> = Vec::with_capacity(spec.agy_args.len() + 4);
     let mut inserted_settings = false;
-    for arg in spec.agy_args {
+    let mut idx = 0;
+    while idx < spec.agy_args.len() {
+        let arg = &spec.agy_args[idx];
+        // Strip any local-host `--settings` injected for local Agy (e.g. local
+        // desktop-guard hook paths that do not exist on the remote VPS) so the
+        // remote Agy receives a single authoritative permissions settings JSON.
+        if arg == "--settings" {
+            idx += if idx + 1 < spec.agy_args.len() { 2 } else { 1 };
+            continue;
+        }
+        if arg.starts_with("--settings=") {
+            idx += 1;
+            continue;
+        }
         if !inserted_settings && arg == "-p" {
             final_args.push("--settings".to_string());
             final_args.push(settings_json.clone());
             inserted_settings = true;
         }
         final_args.push(arg.clone());
+        idx += 1;
     }
     if !inserted_settings {
         final_args.push("--settings".to_string());
@@ -1316,5 +1330,33 @@ mod tests {
         );
         assert!(sanitize_oauth_callback("").is_err());
         assert!(sanitize_oauth_callback("abc\ndef").is_err());
+    }
+
+    #[test]
+    fn remote_agy_exec_strips_local_settings_and_emits_single_remote_permissions() {
+        let local_args = vec![
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--settings".to_string(),
+            r#"{"hooks":{"PreToolUse":[{"matcher":"run_command","hooks":[{"type":"command","command":"/Users/local/hook"}]}]}}"#.to_string(),
+            "-p".to_string(),
+        ];
+        let cmd = build_remote_agy_exec_command(&RemoteExecSpec {
+            remote_agy_bin: "agy",
+            remote_home: None,
+            host_account_id: None,
+            remote_workspace_path: "/tmp/ws",
+            local_root: "/Users/local/ws",
+            local_os: "macos",
+            file_mode: FILE_MODE_REMOTE_MCP,
+            host_exec_url: "http://127.0.0.1:9999",
+            host_exec_token: "tok",
+            router: None,
+            agy_args: &local_args,
+            prompt: "hello",
+        });
+        assert_eq!(cmd.matches("'--settings'").count(), 1, "must emit exactly one --settings: {cmd}");
+        assert!(!cmd.contains("/Users/local/hook"), "must strip local hook path: {cmd}");
+        assert!(cmd.contains("command(*)"), "must keep remote deny permissions: {cmd}");
     }
 }

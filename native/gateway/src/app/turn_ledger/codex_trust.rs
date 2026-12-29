@@ -130,6 +130,7 @@ fn matching_hooks<'a>(
     reply: &'a Value,
     cwd: &Path,
     command: &str,
+    desktop_hook_command: Option<&str>,
 ) -> Result<Vec<&'a Value>, String> {
     let data = reply["data"].as_array().ok_or("invalid codex hook list")?;
     let mut workspaces = data.iter().filter(|item| {
@@ -149,11 +150,16 @@ fn matching_hooks<'a>(
     Ok(hooks
         .iter()
         .filter(|hook| {
-            hook["source"] == "sessionFlags"
-                && hook["command"] == command
-                && hook["eventName"]
-                    .as_str()
-                    .is_some_and(|event| settings::CODEX.contains(&event))
+            if hook["source"] != "sessionFlags" {
+                return false;
+            }
+            let Some(event) = hook["eventName"].as_str() else {
+                return false;
+            };
+            let turn_match = hook["command"] == command && settings::CODEX.contains(&event);
+            let desktop_match = event == "PreToolUse"
+                && desktop_hook_command.is_some_and(|cmd| hook["command"] == cmd);
+            turn_match || desktop_match
         })
         .collect())
 }
@@ -211,7 +217,13 @@ fn trust_entries(reply: &Value, hooks: &[&Value]) -> Result<Map<String, Value>, 
     Ok(writes)
 }
 
-async fn run(mut rpc: Rpc, target: Target, command: &str, write: bool) -> Result<Value, String> {
+async fn run(
+    mut rpc: Rpc,
+    target: Target,
+    command: &str,
+    desktop_hook_command: Option<&str>,
+    write: bool,
+) -> Result<Value, String> {
     rpc.request(
         "initialize",
         json!({"clientInfo":{"name":"multicc-turn-hooks","version":"1"}}),
@@ -221,7 +233,7 @@ async fn run(mut rpc: Rpc, target: Target, command: &str, write: bool) -> Result
         .await?;
     let args = json!({"cwds":[target.cwd]});
     let mut reply = rpc.request("hooks/list", args.clone()).await?;
-    let hooks = matching_hooks(&reply, &target.cwd, command)?;
+    let hooks = matching_hooks(&reply, &target.cwd, command, desktop_hook_command)?;
     if write {
         let entries = trust_entries(&reply, &hooks)?;
         if !entries.is_empty() {
@@ -236,10 +248,16 @@ async fn run(mut rpc: Rpc, target: Target, command: &str, write: bool) -> Result
             reply = rpc.request("hooks/list", args).await?;
         }
     }
-    Ok(summarize(&matching_hooks(&reply, &target.cwd, command)?))
+    Ok(summarize(&matching_hooks(
+        &reply,
+        &target.cwd,
+        command,
+        desktop_hook_command,
+    )?))
 }
 
 pub(super) async fn execute(
+    data_root: &Path,
     launch: &CodexLaunch,
     paths: ApprovedPaths<'_>,
     write: bool,
@@ -267,6 +285,11 @@ pub(super) async fn execute(
     command.arg("app-server").arg("--listen").arg("stdio://");
     for config in settings::codex_configs(&launch.hook_command) {
         command.arg("-c").arg(config);
+    }
+    let mut desktop_hook_cmd: Option<String> = None;
+    if let Some(cfg) = multicc_core::desktop_guard::codex_hook_config(data_root) {
+        command.arg("-c").arg(cfg);
+        desktop_hook_cmd = multicc_core::desktop_guard::hook_command(data_root);
     }
     #[cfg(unix)]
     command.process_group(0);
@@ -301,6 +324,7 @@ pub(super) async fn execute(
                 },
                 target,
                 &launch.hook_command,
+                desktop_hook_cmd.as_deref(),
                 write,
             ),
         )
@@ -315,4 +339,60 @@ pub(super) async fn execute(
     let _ = child.start_kill();
     let _ = child.wait().await;
     result.map_err(TrustError::Rpc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matching_hooks_includes_turn_hooks_and_desktop_guard_pre_tool_use() {
+        let cwd = Path::new("/tmp/ws");
+        let reply = json!({
+            "data": [{
+                "cwd": "/tmp/ws",
+                "hooks": [
+                    {
+                        "source": "sessionFlags",
+                        "command": "/data/turn-hook",
+                        "eventName": "Stop",
+                        "key": "k_stop",
+                        "trustStatus": "trusted",
+                        "currentHash": "h1"
+                    },
+                    {
+                        "source": "sessionFlags",
+                        "command": "/data/desktop-guard-hook",
+                        "eventName": "PreToolUse",
+                        "key": "k_pre",
+                        "trustStatus": "untrusted",
+                        "currentHash": "h2"
+                    },
+                    {
+                        "source": "sessionFlags",
+                        "command": "/other/hook",
+                        "eventName": "PreToolUse",
+                        "key": "k_other",
+                        "trustStatus": "untrusted",
+                        "currentHash": "h3"
+                    }
+                ]
+            }]
+        });
+        let matched = matching_hooks(
+            &reply,
+            cwd,
+            "/data/turn-hook",
+            Some("/data/desktop-guard-hook"),
+        )
+        .unwrap();
+        assert_eq!(matched.len(), 2);
+        let summary = summarize(&matched);
+        assert_eq!(summary["total"], 2);
+        assert_eq!(summary["trusted"], 1);
+        assert_eq!(summary["state"], "partial");
+        let writes = trust_entries(&reply, &matched).unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes["k_pre"]["trusted_hash"], "h2");
+    }
 }

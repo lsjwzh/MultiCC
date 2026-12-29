@@ -124,10 +124,17 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         &app.data_root,
         current_exe.as_deref(),
     ) {
-        Some(bin) => log(&format!(
-            "desktop guard active: {} precedes PATH (ZDOTDIR + PreToolUse hook armed) for every session child",
-            bin.display()
-        )),
+        Some(bin) => {
+            let hook_state = if multicc_core::desktop_guard::hook_wrapper_path(&app.data_root).is_some() {
+                "PreToolUse hook armed"
+            } else {
+                "PreToolUse hook unavailable"
+            };
+            log(&format!(
+                "desktop guard active: {} precedes PATH (ZDOTDIR + {hook_state}) for every session child",
+                bin.display()
+            ));
+        }
         None => log("desktop guard unavailable: session PATH left untouched"),
     }
     multicc_core::relay_observability::init(&app.data_root.join("logs"));

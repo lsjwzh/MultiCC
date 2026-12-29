@@ -110,6 +110,15 @@ async fn forward(
             .body(Body::empty())
             .unwrap();
     }
+    if matches!(tool.as_str(), "desktop_inspect" | "desktop_snap") {
+        return Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"ok":false,"code":"desktop_access_denied","error":"desktop tools are disabled for remote sessions"}"#,
+            ))
+            .unwrap();
+    }
     let result = state
         .client
         .post(format!("{}{TOOL_PATH}{tool}", state.upstream))

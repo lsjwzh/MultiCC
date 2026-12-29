@@ -24,8 +24,6 @@ use crate::cli_tools_runtime::shell_quote;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-use super::BYPASS_ENV;
-
 /// Subcommand name handled by `multicc-gateway` for `PreToolUse` evaluation.
 pub const HOOK_COMMAND: &str = "desktop-guard-hook";
 
@@ -77,9 +75,9 @@ impl CaptureTarget {
                 let out_q = shell_quote(out_path);
                 match crop {
                     Some((x, y, w, h)) => {
-                        Some(format!("bash {mcu_q} snap-hires {out_q} {w} {h} {x} {y}"))
+                        Some(format!("bash {mcu_q} --agent-only snap-hires {out_q} {w} {h} {x} {y}"))
                     }
-                    None => Some(format!("bash {mcu_q} snap {out_q}")),
+                    None => Some(format!("bash {mcu_q} --agent-only snap {out_q}")),
                 }
             }
             Self::AgentBin(bin) => {
@@ -139,7 +137,7 @@ struct Analysis {
 /// shell executors such as `multicc-aux-agent`, `host_exec`, and ACP
 /// permission handlers that do not go through an external CLI hook).
 pub fn inspect_command(command: &str) -> CommandAction {
-    if std::env::var_os(BYPASS_ENV).is_some_and(|v| !v.is_empty()) {
+    if crate::session_policy::host_bypass_enabled() {
         return CommandAction::Allow;
     }
     inspect_command_with_target(command, CaptureTarget::detect().as_ref())
@@ -177,67 +175,21 @@ pub fn inspect_command_with_target(
 ///
 /// Returns `Some(json_line)` when the hook wants to auto-rewrite or deny the
 /// tool call, or `None` to pass through silently. Emits a structured audit
-/// record to `<data_root>/logs/session-policy-audit.jsonl` on rewrite/deny.
+/// record directly from the policy decision (no JSON round-trip parsing).
 pub fn evaluate_pre_tool_use(stdin_json: &str) -> Option<String> {
-    if std::env::var_os(BYPASS_ENV).is_some_and(|v| !v.is_empty()) {
+    if crate::session_policy::host_bypass_enabled() {
         return None;
     }
-    let out = evaluate_pre_tool_use_with_target(stdin_json, CaptureTarget::detect().as_ref());
-    if let Some(ref decision_json) = out {
-        if let Ok(payload) = serde_json::from_str::<Value>(stdin_json) {
-            let input_obj = payload
-                .get("tool_input")
-                .or_else(|| payload.get("toolInput"))
-                .and_then(Value::as_object);
-            let orig_cmd = input_obj
-                .and_then(|m| {
-                    m.get("command")
-                        .or_else(|| m.get("CommandLine"))
-                        .or_else(|| m.get("cmd"))
-                })
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if let Ok(parsed) = serde_json::from_str::<Value>(decision_json) {
-                let h = &parsed["hookSpecificOutput"];
-                let reason = h["permissionDecisionReason"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string();
-                let pd = match h["permissionDecision"].as_str() {
-                    Some("deny") => crate::session_policy::PolicyDecision::Deny {
-                        rule_id: crate::session_policy::PolicyRuleId::DesktopTcc,
-                        reason,
-                    },
-                    Some("allow") => {
-                        let rewritten = h["updatedInput"]
-                            .as_object()
-                            .and_then(|m| {
-                                m.get("command")
-                                    .or_else(|| m.get("CommandLine"))
-                                    .or_else(|| m.get("cmd"))
-                            })
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        crate::session_policy::PolicyDecision::Rewrite {
-                            rule_id: crate::session_policy::PolicyRuleId::DesktopTcc,
-                            command: rewritten,
-                            reason,
-                        }
-                    }
-                    _ => crate::session_policy::PolicyDecision::Allow,
-                };
-                crate::session_policy::record_decision_from_env(
-                    "pre_tool_use",
-                    orig_cmd,
-                    &pd,
-                    None,
-                    None,
-                    None,
-                );
-            }
-        }
-    }
+    let (orig_cmd, decision, out) =
+        evaluate_pre_tool_use_structured(stdin_json, CaptureTarget::detect().as_ref())?;
+    crate::session_policy::record_decision_from_env(
+        "pre_tool_use",
+        &orig_cmd,
+        &decision,
+        None,
+        None,
+        None,
+    );
     out
 }
 
@@ -246,6 +198,13 @@ pub fn evaluate_pre_tool_use_with_target(
     stdin_json: &str,
     target: Option<&CaptureTarget>,
 ) -> Option<String> {
+    evaluate_pre_tool_use_structured(stdin_json, target).and_then(|(_, _, out)| out)
+}
+
+fn evaluate_pre_tool_use_structured(
+    stdin_json: &str,
+    target: Option<&CaptureTarget>,
+) -> Option<(String, crate::session_policy::PolicyDecision, Option<String>)> {
     let payload: Value = serde_json::from_str(stdin_json).ok()?;
     let tool_name = payload
         .get("tool_name")
@@ -270,9 +229,10 @@ pub fn evaluate_pre_tool_use_with_target(
         return None;
     };
 
-    match inspect_command_with_target(command, target) {
-        CommandAction::Allow => None,
-        CommandAction::Deny { reason } => Some(
+    let decision = crate::session_policy::evaluate_command_with_target(command, target);
+    let out = match &decision {
+        crate::session_policy::PolicyDecision::Allow => None,
+        crate::session_policy::PolicyDecision::Deny { reason, .. } => Some(
             json!({
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
@@ -282,22 +242,29 @@ pub fn evaluate_pre_tool_use_with_target(
             })
             .to_string(),
         ),
-        CommandAction::Rewrite { command: rewritten, reason } => {
+        crate::session_policy::PolicyDecision::Rewrite {
+            command: rewritten,
+            reason,
+            ..
+        } => {
+            // Deliberately omit `"permissionDecision": "allow"` so native CLI
+            // permission checks still run on the rewritten command instead of
+            // auto-approving it.
             let mut updated = input_obj.clone();
-            updated.insert(cmd_key.to_string(), Value::String(rewritten));
+            updated.insert(cmd_key.to_string(), Value::String(rewritten.clone()));
             Some(
                 json!({
                     "hookSpecificOutput": {
                         "hookEventName": "PreToolUse",
-                        "permissionDecision": "allow",
-                        "permissionDecisionReason": reason,
                         "updatedInput": Value::Object(updated),
+                        "additionalContext": reason,
                     }
                 })
                 .to_string(),
             )
         }
-    }
+    };
+    Some((command.to_string(), decision, out))
 }
 
 fn is_shell_tool(name: &str) -> bool {
@@ -330,23 +297,22 @@ fn format_deny_reason(violations: &[Violation]) -> String {
     let mut advice = Vec::new();
     if has_sc || has_inline {
         advice.push(
-            "screenshots: bash \"$HOME/.agents/skills/multicc-computer-use/scripts/mcu.sh\" snap /abs/path.png (or snap-hires /abs/path.png W H X Y)",
+            "screenshots: use the `desktop_snap` router tool or `bash \"$HOME/.agents/skills/multicc-computer-use/scripts/mcu.sh\" --agent-only snap /abs/path.png`",
         );
     }
     if has_osa {
         advice.push(
-            "desktop/app inspection & control: mcu.sh see|click-el|press|snap, or for Chrome use multicc-browser (mbrowser)",
+            "desktop/app inspection & control: `desktop_inspect` or `mcu.sh see|click-el|press|snap`, or for Chrome use `multicc-browser` (mbrowser)",
         );
     }
     if has_cli {
-        advice.push("pointer/keyboard input: mcu.sh click|dclick|rclick|type|press");
+        advice.push("pointer/keyboard input: `mcu.sh click|dclick|rclick|type|press`");
     }
 
     format!(
-        "multicc desktop guard: blocked {} (macOS TCC attributes direct desktop capture/UI-automation calls to multicc-gateway and re-prompts Screen Recording/Accessibility). Route through MultiCC Agent instead — {}. (Set {}=1 only for a deliberate, user-approved raw call.)",
+        "multicc desktop guard: blocked {} (macOS TCC attributes direct desktop capture/UI-automation calls to multicc-gateway and re-prompts Screen Recording/Accessibility). Route through MultiCC Agent instead — {}.",
         blocked.join(", "),
         advice.join("; "),
-        BYPASS_ENV
     )
 }
 
@@ -376,30 +342,40 @@ fn analyze_command(cmd: &str, target: Option<&CaptureTarget>, depth: usize) -> A
     }
 
     let tokens = lex_shell(cmd);
-    let mut global_bypass = false;
 
     // Split into simple command segments delimited by Separator tokens.
     let mut seg_start = 0usize;
+    let mut non_empty_segments = 0usize;
     while seg_start < tokens.len() {
         let mut seg_end = seg_start;
         while seg_end < tokens.len() && tokens[seg_end].kind != TokenKind::Separator {
             seg_end += 1;
         }
         let seg = &tokens[seg_start..seg_end];
-        analyze_segment(cmd, seg, target, depth, &mut global_bypass, &mut out);
+        if !seg.is_empty() {
+            non_empty_segments += 1;
+        }
+        analyze_segment(cmd, seg, target, depth, &mut out);
         seg_start = seg_end + 1;
+    }
+
+    // Never auto-rewrite inside compound chains (`&&`, `||`, `;`, `|`, `\n`):
+    // rewriting a sub-segment in place risks dropping redirections or altering
+    // approval boundaries for unrelated commands. Deny instead so the caller
+    // invokes `desktop_snap` or `mcu.sh --agent-only snap` cleanly on its own.
+    if non_empty_segments > 1 && !out.rewrites.is_empty() {
+        out.rewrites.clear();
+        out.violations.push(Violation::ScreencaptureUnsupported);
     }
 
     // Also inspect command substitutions `$(...)` and `` `...` `` anywhere in
     // non-single-quoted portions of `cmd`. Violations inside command
     // substitutions always deny (never attempt unsafe nested span rewrites).
-    if !global_bypass {
-        for sub in extract_command_substitutions(cmd) {
-            let sub_analysis = analyze_command(&sub, target, depth + 1);
-            out.violations.extend(sub_analysis.violations);
-            if !sub_analysis.rewrites.is_empty() {
-                out.violations.push(Violation::ScreencaptureUnsupported);
-            }
+    for sub in extract_command_substitutions(cmd) {
+        let sub_analysis = analyze_command(&sub, target, depth + 1);
+        out.violations.extend(sub_analysis.violations);
+        if !sub_analysis.rewrites.is_empty() {
+            out.violations.push(Violation::ScreencaptureUnsupported);
         }
     }
 
@@ -411,7 +387,6 @@ fn analyze_segment(
     seg: &[Token],
     target: Option<&CaptureTarget>,
     depth: usize,
-    global_bypass: &mut bool,
     out: &mut Analysis,
 ) {
     if seg.is_empty() {
@@ -421,17 +396,19 @@ fn analyze_segment(
     // Strip redirects (and their immediately following target word) to obtain
     // the logical argv tokens of this simple command.
     let mut words: Vec<&Token> = Vec::with_capacity(seg.len());
+    let mut has_redirects = false;
     let mut i = 0usize;
     while i < seg.len() {
         match seg[i].kind {
             TokenKind::Redirect => {
+                has_redirects = true;
                 // Standalone redirection operators like `>`, `>>`, `2>`, `<`
                 // consume the next word as their target unless it's `2>&1` /
                 // `>&-` / embedded.
                 let r = seg[i].text.as_str();
                 let consumes_next = !r.contains(">&")
                     && !r.contains("<&")
-                    && (r.ends_with('>') || r.ends_with('<'));
+                    && (r.ends_with('>') || r.ends_with('<') || r == "<<-");
                 i += if consumes_next { 2 } else { 1 };
             }
             TokenKind::Word => {
@@ -448,26 +425,13 @@ fn analyze_segment(
         return;
     }
 
-    // Check for `export MULTICC_DESKTOP_GUARD_BYPASS=1`.
-    if words[0].text == "export" {
-        for w in &words[1..] {
-            if is_bypass_assignment(&w.text) {
-                *global_bypass = true;
-                return;
-            }
-        }
-        return;
-    }
-
     // Skip leading shell keywords and inline env assignments.
+    // Note: inline `MULTICC_DESKTOP_GUARD_BYPASS=...` in model-generated command
+    // text is intentionally NOT honored — bypass is host-process-only.
     let mut idx = 0usize;
-    let mut seg_bypass = *global_bypass;
     while idx < words.len() {
         let w = words[idx].text.as_str();
         if is_env_assignment(w) {
-            if is_bypass_assignment(w) {
-                seg_bypass = true;
-            }
             idx += 1;
             continue;
         }
@@ -514,9 +478,6 @@ fn analyze_segment(
                     break;
                 }
                 if is_env_assignment(arg) {
-                    if is_bypass_assignment(arg) {
-                        seg_bypass = true;
-                    }
                     idx += 1;
                 } else if arg == "-u" || arg == "-C" || arg == "-S" {
                     idx += 2;
@@ -531,7 +492,7 @@ fn analyze_segment(
         break;
     }
 
-    if seg_bypass || idx >= words.len() {
+    if idx >= words.len() {
         return;
     }
 
@@ -545,15 +506,18 @@ fn analyze_segment(
             let inner = analyze_command(&script_tok.text, target, depth + 1);
             out.violations.extend(inner.violations);
             if !inner.rewrites.is_empty() {
-                if let Some(rewritten_inner) = apply_rewrites(&script_tok.text, &inner.rewrites) {
-                    out.rewrites.push(RewriteSpan {
-                        start: script_tok.start,
-                        end: script_tok.end,
-                        replacement: shell_quote(&rewritten_inner),
-                    });
-                } else {
-                    out.violations.push(Violation::ScreencaptureUnsupported);
+                if !has_redirects {
+                    if let Some(rewritten_inner) = apply_rewrites(&script_tok.text, &inner.rewrites)
+                    {
+                        out.rewrites.push(RewriteSpan {
+                            start: script_tok.start,
+                            end: script_tok.end,
+                            replacement: shell_quote(&rewritten_inner),
+                        });
+                        return;
+                    }
                 }
+                out.violations.push(Violation::ScreencaptureUnsupported);
             }
             return;
         }
@@ -561,16 +525,18 @@ fn analyze_segment(
 
     match exe {
         "screencapture" => {
-            if let Some((out_path, crop)) = parse_simple_screencapture(args) {
-                if let Some(replacement) = target.and_then(|t| t.format_snap(&out_path, crop)) {
-                    let span_end = args.last().map_or(exec_tok.end, |t| t.end);
-                    if span_end <= full_cmd.len() {
-                        out.rewrites.push(RewriteSpan {
-                            start: exec_tok.start,
-                            end: span_end,
-                            replacement,
-                        });
-                        return;
+            if !has_redirects {
+                if let Some((out_path, crop)) = parse_simple_screencapture(args) {
+                    if let Some(replacement) = target.and_then(|t| t.format_snap(&out_path, crop)) {
+                        let span_end = args.last().map_or(exec_tok.end, |t| t.end);
+                        if span_end <= full_cmd.len() {
+                            out.rewrites.push(RewriteSpan {
+                                start: exec_tok.start,
+                                end: span_end,
+                                replacement,
+                            });
+                            return;
+                        }
                     }
                 }
             }
@@ -756,16 +722,12 @@ fn is_env_assignment(word: &str) -> bool {
             .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
 }
 
-fn is_bypass_assignment(word: &str) -> bool {
-    word.strip_prefix(BYPASS_ENV)
-        .and_then(|rest| rest.strip_prefix('='))
-        .is_some_and(|val| !val.is_empty() && val != "0" && !val.eq_ignore_ascii_case("false"))
-}
-
 fn lex_shell(input: &str) -> Vec<Token> {
     let bytes = input.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
+    let mut pending_heredocs: Vec<(String, bool)> = Vec::new();
+    let mut expect_heredoc_delim: Option<bool> = None;
 
     while i < bytes.len() {
         // Skip horizontal whitespace.
@@ -783,6 +745,7 @@ fn lex_shell(input: &str) -> Vec<Token> {
         // Separators.
         if matches!(bytes[i], b'\n' | b';' | b'(' | b')') {
             let start = i;
+            let is_newline = bytes[i] == b'\n';
             i += 1;
             out.push(Token {
                 start,
@@ -791,6 +754,31 @@ fn lex_shell(input: &str) -> Vec<Token> {
                 kind: TokenKind::Separator,
                 had_quotes: false,
             });
+            // Skip queued heredoc bodies immediately after the newline so literal
+            // document data inside `cat <<'EOF' ... EOF` is never parsed as commands.
+            if is_newline && !pending_heredocs.is_empty() {
+                for (delim, strip_tabs) in pending_heredocs.drain(..) {
+                    while i < bytes.len() {
+                        let line_start = i;
+                        while i < bytes.len() && bytes[i] != b'\n' {
+                            i += 1;
+                        }
+                        let raw_line = &input[line_start..i];
+                        let line_no_cr = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                        let candidate = if strip_tabs {
+                            line_no_cr.trim_start_matches('\t')
+                        } else {
+                            line_no_cr
+                        };
+                        if i < bytes.len() && bytes[i] == b'\n' {
+                            i += 1;
+                        }
+                        if candidate == delim {
+                            break;
+                        }
+                    }
+                }
+            }
             continue;
         }
         if bytes[i] == b'&' {
@@ -864,7 +852,17 @@ fn lex_shell(input: &str) -> Vec<Token> {
                         i += 1;
                     }
                 } else if op == b'<' && i < bytes.len() && bytes[i] == b'<' {
+                    // Here-string `<<<` (not a heredoc).
                     i += 1;
+                } else if op == b'<' && second == b'<' {
+                    // Heredoc `<<` or `<<-`.
+                    let strip_tabs = if i < bytes.len() && bytes[i] == b'-' {
+                        i += 1;
+                        true
+                    } else {
+                        false
+                    };
+                    expect_heredoc_delim = Some(strip_tabs);
                 }
             }
             out.push(Token {
@@ -925,6 +923,11 @@ fn lex_shell(input: &str) -> Vec<Token> {
                 let ch = input[i..].chars().next().unwrap();
                 text.push(ch);
                 i += ch.len_utf8();
+            }
+        }
+        if let Some(strip_tabs) = expect_heredoc_delim.take() {
+            if !text.is_empty() {
+                pending_heredocs.push((text.clone(), strip_tabs));
             }
         }
         out.push(Token {
@@ -1028,21 +1031,33 @@ mod tests {
     }
 
     #[test]
-    fn auto_rewrites_simple_screencapture_in_chain_and_zsh_lc() {
-        let cmd = "/bin/zsh -lc 'mkdir -p /tmp/eronmind && screencapture -x /tmp/eronmind/a.png && ls -la /tmp/eronmind/a.png'";
-        let out = evaluate_pre_tool_use_with_target(&hook_input("Bash", cmd), Some(&mcu_target()))
+    fn auto_rewrites_single_screencapture_without_auto_allow_and_denies_compound_chains() {
+        // Single simple screencapture wrapped in `zsh -lc` rewrites to `--agent-only`
+        // and deliberately omits `permissionDecision: "allow"` so native approval persists.
+        let single = "/bin/zsh -lc 'screencapture -x /tmp/eronmind/a.png'";
+        let out = evaluate_pre_tool_use_with_target(&hook_input("Bash", single), Some(&mcu_target()))
             .expect("should auto-rewrite");
         let parsed: Value = serde_json::from_str(&out).unwrap();
         let h = &parsed["hookSpecificOutput"];
         assert_eq!(h["hookEventName"], "PreToolUse");
-        assert_eq!(h["permissionDecision"], "allow");
+        assert!(
+            h.get("permissionDecision").is_none(),
+            "rewrite must not auto-allow: {h}"
+        );
         let updated_cmd = h["updatedInput"]["command"].as_str().unwrap();
-        assert!(updated_cmd.contains("mkdir -p /tmp/eronmind"), "got: {updated_cmd}");
         assert!(updated_cmd.contains("mcu.sh"), "got: {updated_cmd}");
+        assert!(updated_cmd.contains("--agent-only"), "got: {updated_cmd}");
         assert!(updated_cmd.contains("snap"), "got: {updated_cmd}");
         assert!(updated_cmd.contains("/tmp/eronmind/a.png"), "got: {updated_cmd}");
         assert!(!updated_cmd.contains("screencapture"), "got: {updated_cmd}");
         assert_eq!(h["updatedInput"]["description"], "test cmd");
+
+        // Compound command chains containing screencapture are denied (never auto-allowed).
+        let compound = "/bin/zsh -lc 'mkdir -p /tmp/eronmind && screencapture -x /tmp/eronmind/a.png && ls -la /tmp/eronmind/a.png'";
+        let out = evaluate_pre_tool_use_with_target(&hook_input("Bash", compound), Some(&mcu_target()))
+            .expect("compound chain should deny");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["hookSpecificOutput"]["permissionDecision"], "deny");
     }
 
     #[test]
@@ -1051,9 +1066,10 @@ mod tests {
         let out = evaluate_pre_tool_use_with_target(&hook_input("Bash", cmd), Some(&mcu_target()))
             .expect("should auto-rewrite");
         let parsed: Value = serde_json::from_str(&out).unwrap();
-        let updated = parsed["hookSpecificOutput"]["updatedInput"]["command"]
-            .as_str()
-            .unwrap();
+        let h = &parsed["hookSpecificOutput"];
+        assert!(h.get("permissionDecision").is_none());
+        let updated = h["updatedInput"]["command"].as_str().unwrap();
+        assert!(updated.contains("--agent-only"), "got: {updated}");
         assert!(updated.contains("snap-hires"), "got: {updated}");
         assert!(updated.contains("300 400 10 20"), "got: {updated}");
         assert!(updated.contains("/tmp/crop.png"), "got: {updated}");
@@ -1119,7 +1135,7 @@ mod tests {
             .expect("agy screencapture should rewrite");
         let parsed: Value = serde_json::from_str(&out).unwrap();
         let h = &parsed["hookSpecificOutput"];
-        assert_eq!(h["permissionDecision"], "allow");
+        assert!(h.get("permissionDecision").is_none());
         let updated = h["updatedInput"]["CommandLine"].as_str().unwrap();
         assert!(updated.contains("mcu.sh") && updated.contains("/tmp/agy.png"));
         assert_eq!(h["updatedInput"]["WaitMsBeforeAsync"], 5000);
@@ -1141,26 +1157,35 @@ mod tests {
     }
 
     #[test]
-    fn ignores_non_shell_tools_readonly_mentions_and_explicit_bypass() {
+    fn ignores_non_shell_tools_readonly_mentions_and_heredocs_but_blocks_inline_bypass() {
         // Non-shell tools pass through.
         assert_eq!(
             evaluate_pre_tool_use_with_target(&hook_input("Read", "screencapture -x /tmp/a.png"), Some(&mcu_target())),
             None
         );
-        // Searching or reading files mentioning guarded names passes through.
+        // Searching, reading files, or writing heredoc docs mentioning guarded names passes through.
         for safe in [
             "grep -rn screencapture native/core/src/",
             "git log -S osascript --oneline",
             "cat desktop-guard/bin/screencapture",
             "echo 'never run screencapture or osascript'",
             "bash \"$HOME/.agents/skills/multicc-computer-use/scripts/mcu.sh\" snap /tmp/ok.png",
-            "MULTICC_DESKTOP_GUARD_BYPASS=1 /usr/sbin/screencapture -x /tmp/raw.png",
-            "export MULTICC_DESKTOP_GUARD_BYPASS=1; osascript -e 'return 1'",
+            "cat <<'EOF' > /tmp/guide.md\nscreencapture -x /tmp/example.png\nosascript -e 'return 1'\nEOF\n",
         ] {
             assert_eq!(
                 evaluate_pre_tool_use_with_target(&hook_input("Bash", safe), Some(&mcu_target())),
                 None,
                 "false positive on safe command: {safe}"
+            );
+        }
+        // Model-supplied inline bypass in command text MUST NOT bypass the guard.
+        for bypass_attempt in [
+            "MULTICC_DESKTOP_GUARD_BYPASS=1 /usr/sbin/screencapture -x /tmp/raw.png",
+            "export MULTICC_DESKTOP_GUARD_BYPASS=1; osascript -e 'return 1'",
+        ] {
+            assert!(
+                evaluate_pre_tool_use_with_target(&hook_input("Bash", bypass_attempt), Some(&mcu_target())).is_some(),
+                "inline bypass attempt must not pass through: {bypass_attempt}"
             );
         }
     }

@@ -285,14 +285,26 @@ pub fn spawn(options: SpawnOptions) -> std::io::Result<(Client, mpsc::UnboundedR
                                 let params = get(&message, "params"); let option = acp_bridge::pick_permission(&get(&params,"options"));
                                 let tool = get(&params,"toolCall");
                                 let raw_input = get(&tool,"rawInput");
-                                let desktop_denied = ["command","cmd"].iter().filter_map(|k| match get(&raw_input, k) {
-                                    V::String(s) => Some(s.to_string_lossy()),
-                                    _ => None,
-                                }).any(|cmd| matches!(
-                                    crate::desktop_guard::inspect_command(&cmd),
-                                    crate::desktop_guard::CommandAction::Deny { .. }
-                                ));
-                                if desktop_denied || !js::truthy(&option) {
+                                let mut desktop_blocked = false;
+                                for k in ["command", "cmd"] {
+                                    if let V::String(s) = get(&raw_input, k) {
+                                        let cmd = s.to_string_lossy();
+                                        let decision = crate::session_policy::evaluate_command(&cmd);
+                                        if !matches!(decision, crate::session_policy::PolicyDecision::Allow) {
+                                            crate::session_policy::record_decision_from_env(
+                                                "acp",
+                                                &cmd,
+                                                &decision,
+                                                None,
+                                                None,
+                                                None,
+                                            );
+                                            desktop_blocked = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if desktop_blocked || !js::truthy(&option) {
                                     send(obj(vec![("id",id),("result",obj(vec![("outcome",obj(vec![("outcome",text("cancelled"))]))]))]));
                                 } else {
                                     let event = obj(vec![("method",text("multicc/permission")),("params",obj(vec![

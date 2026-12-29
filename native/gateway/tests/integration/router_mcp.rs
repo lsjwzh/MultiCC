@@ -187,6 +187,7 @@ fn turn(session_id: &str, turn_id: &str) -> Turn {
         user_text: String::new(),
         task_start: false,
         image_bridge: false,
+        desktop_access: false,
     }
 }
 

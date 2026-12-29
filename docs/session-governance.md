@@ -108,26 +108,32 @@ Adding a new CLI requires registering one row in `cli_capability.rs`; launch ass
 
 ### `session_policy::PolicyDecision` & Audit Trail
 
-- Every evaluation produces a structured `PolicyEvaluation { rule_id, action: Allow | Rewrite | Deny }`.
-- Every non-`Allow` decision emits one bounded JSONL record to
-  `<data_root>/logs/session-policy-audit.jsonl` (mode `0600`, auto-rotated at 5 MiB):
+- Every evaluation produces a structured `PolicyDecision { Allow | Rewrite | Deny }`.
+- Every non-`Allow` decision emits one bounded, secret-redacted JSONL record to
+  `<data_root>/logs/session-policy-audit.jsonl` (mode `0600`, cross-process `flock` serialized,
+  auto-rotated at 5 MiB):
   ```json
-  {"ts":1798520000000,"ruleId":"desktop_tcc","action":"rewrite","channel":"pre_tool_use","sessionId":"task-...","cli":"codex","commandPreview":"screencapture -x /tmp/a.png","rewrittenPreview":"bash '.../mcu.sh' snap '/tmp/a.png'","reason":"..."}
+  {"ts":1798520000000,"ruleId":"desktop_tcc","action":"rewrite","channel":"pre_tool_use","sessionId":"task-...","cli":"codex","commandPreview":"screencapture -x /tmp/a.png","rewrittenPreview":"bash '.../mcu.sh' --agent-only snap '/tmp/a.png'","reason":"..."}
   ```
 - Authenticated `GET /api/session-policy/audit?limit=50` exposes aggregate counts (`total`,
-  `rewrites`, `denies`, `byRule`, `bySession`, `byCli`) and recent entries.
+  `rewrites`, `denies`, `byRule`, `byChannel`, `bySession`, `byCli`), `available` health state,
+  and recent entries.
+- `desktop_snap` is confined server-side to `<home>/.multicc/assist/<session>/` (optional safe
+  `filename` only, `O_CREAT | O_EXCL | O_NOFOLLOW`, `0600`) and gated by a per-turn
+  `desktop_access` capability (disabled by default for remote relay / remote Agy sessions).
 
 ---
 
-## 4. Layer 3 — macOS Kernel Hard Boundary (`sandbox-exec`)
+## 4. Layer 3 — macOS Kernel Hard Boundary (`sandbox-exec`, Opt-In)
 
-Because macOS does **not** permit nesting `sandbox-exec` (`sandbox_apply` fails with `EPERM`
-inside an already-sandboxed process), the Seatbelt boundary follows two safe rules:
+Because macOS Seatbelt unconditionally blocks setuid binaries (`/bin/ps`, `sudo`, `ping`,
+`crontab`) even under `(allow default)` and forbids nested `sandbox_apply` (`EPERM` / exit 71),
+the Seatbelt boundary is **strictly opt-in** (`MULTICC_SESSION_SANDBOX=1|true|on|yes`) and
+probes once whether the current process is not already sandboxed:
 
-1. **Leaf shell executors that never nest Seatbelt** (`multicc-aux-agent` `bash` tool and
-   remote-relay `host_exec` `/bin/sh -c`) wrap execution in the deny-only profile
-   `<data_root>/desktop-guard/session-boundary.sb` on macOS by default (disabled via
-   `MULTICC_SESSION_SANDBOX=0` or `MULTICC_DESKTOP_GUARD_BYPASS=1`):
+1. When opted in (`MULTICC_SESSION_SANDBOX=1`), leaf shell executors (`multicc-aux-agent`
+   `bash` tool and remote-relay `host_exec` `/bin/sh -c`) and `ShellGuardOnly` CLIs wrap
+   execution in the deny-only profile `<data_root>/desktop-guard/session-boundary.sb`:
    ```scheme
    (version 1)
    (allow default)
@@ -137,17 +143,18 @@ inside an already-sandboxed process), the Seatbelt boundary follows two safe rul
      (literal "/opt/homebrew/bin/cliclick")
      (literal "/usr/local/bin/cliclick"))
    ```
-2. **External CLI processes** (which may spawn their own inner sandbox, such as Codex) keep
-   `PreToolUse` + `ZDOTDIR`/`BASH_ENV`/`PATH` by default, and allow explicit opt-in Seatbelt
-   wrapping on `ShellGuardOnly` CLIs when `MULTICC_SESSION_SANDBOX=1` is set.
+2. Model-supplied command text can **never** disable Seatbelt or policy evaluation; inline
+   `MULTICC_DESKTOP_GUARD_BYPASS=...` assignments in shell commands are ignored.
 
-Note: `sandbox-exec` is applied **only** to the guarded command execution and **never**
-interferes with `~/.multicc/agent/agent.sock` (Unix domain sockets remain allowed under
+Note: `sandbox-exec` is a known-binary `process-exec` restriction for opt-in hardened runs and
+never interferes with `~/.multicc/agent/agent.sock` (Unix domain sockets remain allowed under
 `(allow default)`), `git`, `node`, `python3`, `cargo`, or `mcu.sh` / `multicc-agent`.
 
 ---
 
 ## 5. Escape Hatch
 
-All layers respect `MULTICC_DESKTOP_GUARD_BYPASS=1` for deliberate, user-approved raw desktop
-calls. Never set it automatically in scheduled tasks or unattended sessions.
+Only the trusted host process environment (`MULTICC_DESKTOP_GUARD_BYPASS=1|true|on|yes` on the
+gateway/executor process itself) enables an emergency bypass for deliberate, user-approved raw
+desktop calls. Model-generated shell commands cannot set or export it to bypass policy. Never
+set it automatically in scheduled tasks or unattended sessions.

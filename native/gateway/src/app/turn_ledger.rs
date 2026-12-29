@@ -274,7 +274,7 @@ pub(crate) async fn native_codex_trust(
         );
     };
     let write = ctx.method == Method::POST;
-    match codex_trust::execute(&launch, paths, write).await {
+    match codex_trust::execute(&app.data_root, &launch, paths, write).await {
         Ok(value) => express::json(ctx, 200, &value, &[]),
         Err(codex_trust::TrustError::Refused(error)) => {
             express::json(ctx, 403, &json!({"error":error}), &[])

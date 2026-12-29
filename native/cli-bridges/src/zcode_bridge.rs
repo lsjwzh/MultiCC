@@ -174,9 +174,20 @@ fn stop_commands(sid: &str, id1: u64, id2: u64) -> [Value; 2] {
     ]
 }
 
+fn zcode_command(binary: impl AsRef<std::ffi::OsStr>) -> TokioCommand {
+    if multicc_core::session_policy::macos_cli_sandbox_opt_in() {
+        let mut cmd = TokioCommand::new("/usr/bin/sandbox-exec");
+        cmd.arg("-p")
+            .arg(multicc_core::session_policy::SEATBELT_PROFILE)
+            .arg(binary);
+        return cmd;
+    }
+    TokioCommand::new(binary)
+}
+
 async fn legacy_turn(engine: &str, text: &str, session_id: Option<&str>) -> (i32, Option<String>) {
     let (binary, args) = crate::zcode_terminal::engine_command(engine);
-    let mut cmd = TokioCommand::new(binary);
+    let mut cmd = zcode_command(&binary);
     cmd.args(args)
         .args(["--json", "--prompt", text])
         .kill_on_drop(true);
@@ -369,7 +380,7 @@ struct RpcConn {
 impl RpcConn {
     fn spawn(engine: &str) -> Result<Self, String> {
         let (binary, args) = crate::zcode_terminal::engine_command(engine);
-        let mut cmd = TokioCommand::new(binary);
+        let mut cmd = zcode_command(&binary);
         cmd.args(args)
             .arg("app-server")
             .stdin(Stdio::piped())

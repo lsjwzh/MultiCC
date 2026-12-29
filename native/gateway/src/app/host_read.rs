@@ -598,6 +598,33 @@ mod tests {
     }
 }
 
+/// Read the session-policy audit summary for `GET /api/session-policy/audit`.
+pub async fn session_policy_audit(app: &super::App, ctx: &RequestCtx) -> Response<Body> {
+    let limit = ctx
+        .original_url
+        .split_once('?')
+        .map(|(_, q)| q)
+        .and_then(|q| {
+            q.split('&').find_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                (k == "limit").then(|| v.parse::<usize>().ok()).flatten()
+            })
+        })
+        .unwrap_or(50);
+    let data_root = app.data_root.clone();
+    let summary = tokio::task::spawn_blocking(move || {
+        multicc_core::session_policy::read_audit_summary(&data_root, limit)
+    })
+    .await
+    .unwrap_or_else(|_| json!({"ok": false, "available": false, "error": "audit read task failed"}));
+    let status = if summary.get("ok") == Some(&Value::Bool(false)) {
+        500
+    } else {
+        200
+    };
+    express::json(ctx, status, &summary, &[])
+}
+
 /// Compose native host services after the shared route gate has authorized
 /// the request. Tunnel status is read from its runtime owner.
 pub async fn handle_local<TunnelFacts>(
@@ -624,26 +651,7 @@ where
             }
         }
         Route::Battery => express::json(ctx, 200, &app.battery.read(&app.power).await, &[]),
-        Route::SessionPolicyAudit => {
-            let limit = ctx
-                .original_url
-                .split_once('?')
-                .map(|(_, q)| q)
-                .and_then(|q| {
-                    q.split('&').find_map(|pair| {
-                        let (k, v) = pair.split_once('=')?;
-                        (k == "limit").then(|| v.parse::<usize>().ok()).flatten()
-                    })
-                })
-                .unwrap_or(50);
-            let data_root = app.data_root.clone();
-            let summary = tokio::task::spawn_blocking(move || {
-                multicc_core::session_policy::read_audit_summary(&data_root, limit)
-            })
-            .await
-            .unwrap_or_else(|_| json!({"ok": false, "error": "audit read task failed"}));
-            express::json(ctx, 200, &summary, &[])
-        }
+        Route::SessionPolicyAudit => session_policy_audit(app, ctx).await,
         Route::Tunnel | Route::Funnel | Route::Ipv6 | Route::Sakurafrp => {
             match tunnel_facts(route).await {
                 Ok(facts) if route == Route::Funnel => echo_status_wrapper(ctx, Some(&facts)),

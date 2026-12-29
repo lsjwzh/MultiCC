@@ -668,61 +668,100 @@ pub(super) fn map(turn: &Turn, tool: &str, schema: &Value, args: Value) -> Resul
                 return Err(invalid("action must be status, displays, or windows"));
             }
             let mut req = json!({ "op": action });
-            if let Some(app) = args.get("app").and_then(Value::as_str) {
+            if let Some(raw_app) = args.get("app").filter(|v| !v.is_null()) {
+                let app = raw_app
+                    .as_str()
+                    .ok_or_else(|| invalid("app must be a string"))?;
                 let trimmed = app.trim();
-                if !trimmed.is_empty() && trimmed.chars().count() <= 256 {
+                if trimmed.chars().count() > 256 {
+                    return Err(invalid("app must be <= 256 characters"));
+                }
+                if !trimmed.is_empty() {
                     req["app"] = json!(trimmed);
                 }
             }
-            if let Some(on_screen) = args.get("on_screen_only").and_then(Value::as_bool) {
+            if let Some(raw_on_screen) = args.get("on_screen_only").filter(|v| !v.is_null()) {
+                let on_screen = raw_on_screen
+                    .as_bool()
+                    .ok_or_else(|| invalid("on_screen_only must be a boolean"))?;
                 req["onScreenOnly"] = json!(on_screen);
             }
-            if let Some(limit) = args.get("limit").and_then(Value::as_u64) {
-                req["limit"] = json!(limit.clamp(1, 300));
+            if let Some(raw_limit) = args.get("limit").filter(|v| !v.is_null()) {
+                let limit = raw_limit
+                    .as_u64()
+                    .filter(|&n| (1..=300).contains(&n))
+                    .ok_or_else(|| invalid("limit must be an integer between 1 and 300"))?;
+                req["limit"] = json!(limit);
             }
             Call::DesktopInspect(req)
         }
         "desktop_snap" => {
             let mut req = json!({ "op": "snap" });
-            if let Some(raw_path) = args.get("path").and_then(Value::as_str) {
-                let path = raw_path.trim();
-                if !path.is_empty() {
-                    if !path.starts_with('/')
-                        || !path.to_ascii_lowercase().ends_with(".png")
-                        || path.contains("/../")
-                        || path.contains('\0')
-                        || path.len() > 1024
+            if args.get("path").is_some_and(|v| !v.is_null()) {
+                return Err(invalid(
+                    "arbitrary path is not allowed; omit or pass a safe basename via filename",
+                ));
+            }
+            if let Some(raw_name) = args.get("filename").filter(|v| !v.is_null()) {
+                let name = raw_name
+                    .as_str()
+                    .ok_or_else(|| invalid("filename must be a string"))?
+                    .trim();
+                if !name.is_empty() {
+                    let valid_chars = name.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+                    });
+                    if name.len() > 120
+                        || !valid_chars
+                        || name.starts_with('.')
+                        || name.contains("..")
+                        || !name.to_ascii_lowercase().ends_with(".png")
                     {
-                        return Err(invalid("path must be an absolute .png path without '..'"));
+                        return Err(invalid(
+                            "filename must be a safe .png basename ([A-Za-z0-9._-], no '..' or slashes)",
+                        ));
                     }
-                    req["path"] = json!(path);
+                    req["filename"] = json!(name);
                 }
             }
-            if let Some(did) = args.get("display_id").and_then(Value::as_u64) {
-                if did == 0 {
-                    return Err(invalid("display_id must be >= 1"));
-                }
+            let has_did = args.get("display_id").is_some_and(|v| !v.is_null());
+            let has_idx = args.get("display_index").is_some_and(|v| !v.is_null());
+            if has_did && has_idx {
+                return Err(invalid(
+                    "display_id and display_index are mutually exclusive",
+                ));
+            }
+            if let Some(raw_did) = args.get("display_id").filter(|v| !v.is_null()) {
+                let did = raw_did
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| invalid("display_id must be an integer between 1 and 4294967295"))?;
                 req["displayId"] = json!(did);
             }
-            if let Some(idx) = args.get("display_index").and_then(Value::as_u64) {
-                if idx == 0 || idx > 16 {
-                    return Err(invalid("display_index must be between 1 and 16"));
-                }
+            if let Some(raw_idx) = args.get("display_index").filter(|v| !v.is_null()) {
+                let idx = raw_idx
+                    .as_u64()
+                    .filter(|&n| (1..=16).contains(&n))
+                    .ok_or_else(|| invalid("display_index must be an integer between 1 and 16"))?;
                 req["displayIndex"] = json!(idx);
             }
-            if let Some(rect) = args.get("rect") {
-                if !rect.is_null() {
-                    let arr = rect
-                        .as_array()
-                        .filter(|a| a.len() == 4 && a.iter().all(Value::is_i64))
-                        .ok_or_else(|| invalid("rect must be [x, y, width, height] integers"))?;
-                    let w = arr[2].as_i64().unwrap_or(0);
-                    let h = arr[3].as_i64().unwrap_or(0);
-                    if w <= 0 || h <= 0 {
-                        return Err(invalid("rect width and height must be > 0"));
-                    }
-                    req["rect"] = Value::Array(arr.clone());
+            if let Some(rect) = args.get("rect").filter(|v| !v.is_null()) {
+                let arr = rect
+                    .as_array()
+                    .filter(|a| a.len() == 4 && a.iter().all(Value::is_i64))
+                    .ok_or_else(|| invalid("rect must be [x, y, width, height] integers"))?;
+                let x = arr[0].as_i64().unwrap_or(0);
+                let y = arr[1].as_i64().unwrap_or(0);
+                let w = arr[2].as_i64().unwrap_or(0);
+                let h = arr[3].as_i64().unwrap_or(0);
+                if !(-32768..=32768).contains(&x) || !(-32768..=32768).contains(&y) {
+                    return Err(invalid("rect x/y must be within [-32768, 32768]"));
                 }
+                if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
+                    return Err(invalid("rect width and height must be between 1 and 16384"));
+                }
+                req["rect"] = Value::Array(arr.clone());
             }
             Call::DesktopSnap(req)
         }
@@ -875,9 +914,10 @@ mod tests {
             user_text: String::new(),
             task_start: false,
             image_bridge: false,
+            desktop_access: true,
         };
 
-        let catalog = multicc_core::router_mcp_catalog::catalog(true);
+        let catalog = multicc_core::router_mcp_catalog::catalog_for(true, true);
         let schema_of = |name: &str| {
             catalog["tools"]
                 .as_array()
@@ -890,6 +930,15 @@ mod tests {
         };
         let inspect_schema = schema_of("desktop_inspect");
         let snap_schema = schema_of("desktop_snap");
+
+        // Verify desktop_snap is marked readOnlyHint: false.
+        let snap_tool = catalog["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "desktop_snap")
+            .unwrap();
+        assert_eq!(snap_tool["annotations"]["readOnlyHint"], false);
 
         // Valid desktop_inspect windows query.
         match map(
@@ -914,16 +963,16 @@ mod tests {
             .expect("invalid action must fail");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
 
-        // Valid desktop_snap with display_index and rect.
+        // Valid desktop_snap with safe filename, display_index and rect.
         match map(
             &turn,
             "desktop_snap",
             &snap_schema,
-            json!({"path": "/tmp/shot.png", "display_index": 2, "rect": [10, 20, 400, 300]}),
+            json!({"filename": "shot_1.png", "display_index": 2, "rect": [10, 20, 400, 300]}),
         ) {
             Ok(Call::DesktopSnap(req)) => {
                 assert_eq!(req["op"], "snap");
-                assert_eq!(req["path"], "/tmp/shot.png");
+                assert_eq!(req["filename"], "shot_1.png");
                 assert_eq!(req["displayIndex"], 2);
                 assert_eq!(req["rect"], json!([10, 20, 400, 300]));
             }
@@ -937,12 +986,19 @@ mod tests {
             Ok(Call::DesktopSnap(_))
         ));
 
-        // Traversal, non-png, and non-positive rect rejected.
+        // Arbitrary path, traversal, non-png, mutually exclusive display args,
+        // u32 overflow, and out-of-bounds rect all rejected.
         for bad in [
-            json!({"path": "/tmp/../etc/a.png"}),
-            json!({"path": "relative.png"}),
-            json!({"path": "/tmp/a.jpg"}),
+            json!({"path": "/tmp/shot.png"}),
+            json!({"filename": "../etc/a.png"}),
+            json!({"filename": "/tmp/a.png"}),
+            json!({"filename": ".hidden.png"}),
+            json!({"filename": "shot.jpg"}),
+            json!({"display_id": 1, "display_index": 1}),
+            json!({"display_id": 5_000_000_000u64}),
+            json!({"display_id": 0}),
             json!({"rect": [0, 0, 0, 100]}),
+            json!({"rect": [0, 0, 20000, 100]}),
             json!({"display_index": 0}),
         ] {
             let err = map(&turn, "desktop_snap", &snap_schema, bad.clone())

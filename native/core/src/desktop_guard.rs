@@ -590,9 +590,101 @@ pub fn agy_hook_settings_json(root: &Path) -> Option<String> {
     )
 }
 
+/// Strip `//` line comments, `/* ... */` block comments, and trailing commas
+/// outside JSON string literals so OpenCode's JSONC config parses without data loss.
+fn strip_jsonc(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut no_comments = String::with_capacity(raw.len());
+    let mut i = 0;
+    let mut in_str = false;
+    let mut escape = false;
+    while i < bytes.len() {
+        let ch = raw[i..].chars().next().unwrap();
+        let len = ch.len_utf8();
+        if in_str {
+            no_comments.push(ch);
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            i += len;
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            no_comments.push(ch);
+            i += len;
+            continue;
+        }
+        if ch == '/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+        }
+        no_comments.push(ch);
+        i += len;
+    }
+
+    let chars: Vec<char> = no_comments.chars().collect();
+    let mut out = String::with_capacity(no_comments.len());
+    let mut idx = 0;
+    in_str = false;
+    escape = false;
+    while idx < chars.len() {
+        let ch = chars[idx];
+        if in_str {
+            out.push(ch);
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            idx += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            out.push(ch);
+            idx += 1;
+            continue;
+        }
+        if ch == ',' {
+            let mut look = idx + 1;
+            while look < chars.len() && chars[look].is_whitespace() {
+                look += 1;
+            }
+            if look < chars.len() && matches!(chars[look], '}' | ']') {
+                idx += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        idx += 1;
+    }
+    out
+}
+
 /// Merge the OpenCode desktop-guard plugin `file://` URL into an existing
-/// `OPENCODE_CONFIG_CONTENT` JSON string (or create one if absent). Returns
-/// `None` when the hook wrapper or plugin file is not installed.
+/// `OPENCODE_CONFIG_CONTENT` JSON/JSONC string (or create one if absent).
+/// Returns `None` when the guard is not installed OR if an existing non-empty
+/// config cannot be parsed safely (preserving user config rather than clobbering it).
 pub fn merge_opencode_config_plugin(root: &Path, existing_json: Option<&str>) -> Option<String> {
     hook_wrapper_path(root)?;
     let plugin_path = opencode_plugin_path(root);
@@ -611,14 +703,21 @@ pub fn merge_opencode_config_plugin(root: &Path, existing_json: Option<&str>) ->
         }
     }
     let plugin_url = format!("file://{encoded}");
-    let mut cfg: Value = existing_json
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
+    let mut cfg: Value = match existing_json.map(str::trim).filter(|s| !s.is_empty()) {
+        None => json!({}),
+        Some(raw) => {
+            let cleaned = strip_jsonc(raw);
+            let parsed = serde_json::from_str::<Value>(&cleaned).ok()?;
+            if !parsed.is_object() {
+                return None;
+            }
+            parsed
+        }
+    };
     let obj = cfg.as_object_mut()?;
     let plugins = obj.entry("plugin").or_insert_with(|| json!([]));
     if !plugins.is_array() {
-        *plugins = json!([]);
+        return None;
     }
     let list = plugins.as_array_mut()?;
     let entry = Value::String(plugin_url);
@@ -1015,6 +1114,22 @@ mod tests {
         let merged_again = merge_opencode_config_plugin(&root, Some(&merged_oc)).unwrap();
         let oc_again: Value = serde_json::from_str(&merged_again).unwrap();
         assert_eq!(oc_again["plugin"].as_array().unwrap().len(), 1);
+
+        // JSONC (comments + trailing commas) preserves user config intact.
+        let jsonc = r#"{
+            // comment with "quotes"
+            "provider": { "p": { "url": "https://example.com//v1", }, },
+            /* block comment */
+            "plugin": ["file:///existing.mjs",],
+        }"#;
+        let merged_jsonc = merge_opencode_config_plugin(&root, Some(jsonc))
+            .expect("jsonc must parse and preserve fields");
+        let oc_jsonc: Value = serde_json::from_str(&merged_jsonc).unwrap();
+        assert_eq!(oc_jsonc["provider"]["p"]["url"], "https://example.com//v1");
+        assert_eq!(oc_jsonc["plugin"].as_array().unwrap().len(), 2);
+
+        // Unparseable non-empty config returns None so caller preserves it instead of wiping to `{}`.
+        assert!(merge_opencode_config_plugin(&root, Some("{ not valid json")).is_none());
 
         let env_vars = session_env(&root).unwrap();
         assert!(env_vars.iter().any(|(k, _)| *k == HOOK_ENV));
