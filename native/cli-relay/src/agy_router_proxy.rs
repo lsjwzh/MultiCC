@@ -245,6 +245,7 @@ mod tests {
                 remote_root: "/remote".into(),
                 file_mode: "remote_mcp".into(),
                 token: exec_token.clone(),
+                data_root: None,
                 before_exec: None,
                 after_exec: None,
                 secrets: None,

@@ -6,7 +6,7 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -26,10 +26,10 @@ use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
 use base64::Engine;
 use multicc_core::exact_secret::{normalize_secrets, redact_fragments, Secrets};
 use multicc_core::host_exec::{
-    apply_fs_edit, clamp_timeout_ms, map_remote_to_local_cwd, map_remote_to_local_path,
-    truncate_utf8_bytes, verify_bearer_token, HostExecRequest, HostExecResponse, HostFsEditRequest,
-    HostFsListRequest, HostFsReadRequest, HostFsWriteRequest, HostViewImageRequest,
-    MAX_OUTPUT_BYTES,
+    apply_fs_edit, clamp_timeout_ms, lexical_normalize, map_remote_to_local_cwd,
+    map_remote_to_local_path, truncate_utf8_bytes, verify_bearer_token, HostExecRequest,
+    HostExecResponse, HostFsEditRequest, HostFsListRequest, HostFsReadRequest, HostFsWriteRequest,
+    HostViewImageRequest, MAX_OUTPUT_BYTES,
 };
 use multicc_core::js::JsString;
 use multicc_core::vault_store::{valid_name, EXCLUDED};
@@ -61,6 +61,7 @@ pub struct HostExecServerConfig {
     pub remote_root: String,
     pub file_mode: String,
     pub token: String,
+    pub data_root: Option<PathBuf>,
     pub before_exec: Option<AsyncHook>,
     pub after_exec: Option<AsyncHook>,
     pub secrets: Option<SecretEnvHook>,
@@ -71,6 +72,9 @@ struct ServerState {
     local_root: PathBuf,
     canonical_root: Option<PathBuf>,
     canonical_temp_dir: Option<PathBuf>,
+    /// MultiCC 纳管目录（当前 worktree 对应的主仓库根目录 + `directories.json` 登记目录），
+    /// 在服务启动时快照。允许跨纳管目录读/写/执行命令，写操作会排除其他会话的兄弟 worktree。
+    managed_roots: Vec<PathBuf>,
     /// 只读技能根目录，在服务启动时（每回合一次）快照。
     readonly_roots: Vec<PathBuf>,
     remote_root: String,
@@ -105,28 +109,252 @@ fn unauthorized_response(headers: &HeaderMap, expected: &str) -> Option<Response
     }
 }
 
-/// 防止通过符号链接逃逸工作区根目录（校验目标路径或最近已存在祖先的 canonicalize）。
-fn verify_no_symlink_escape(target: &Path, canonical_root: Option<&Path>) -> Result<(), String> {
-    let Some(root) = canonical_root else {
-        return Ok(());
-    };
-    let mut cursor = target.to_path_buf();
-    loop {
-        if cursor.exists() {
-            let resolved =
-                std::fs::canonicalize(&cursor).map_err(|err| format!("无法校验目标路径: {err}"))?;
-            if !resolved.starts_with(root) {
-                return Err(format!(
-                    "路径越界：符号链接指向工作区之外 ({})",
-                    target.display()
-                ));
-            }
-            return Ok(());
-        }
-        if !cursor.pop() {
-            return Ok(());
+/// 拒绝将文件系统根目录、`$HOME` 或 `$HOME` 的祖先目录作为宽泛纳管根，
+/// 防止错误配置把整台机器放开。
+fn is_unsafe_broad_root(canon: &Path, canonical_home: Option<&Path>) -> bool {
+    if canon.parent().is_none() {
+        return true;
+    }
+    if let Some(home) = canonical_home {
+        if home.starts_with(canon) {
+            return true;
         }
     }
+    false
+}
+
+fn push_managed_root(roots: &mut Vec<PathBuf>, candidate: &Path, canonical_home: Option<&Path>) {
+    let Ok(canon) = std::fs::canonicalize(candidate) else {
+        return;
+    };
+    if !canon.is_dir() || is_unsafe_broad_root(&canon, canonical_home) {
+        return;
+    }
+    if !roots.contains(&canon) {
+        roots.push(canon);
+    }
+}
+
+/// 当 `local_root` 位于 git worktree（或 `<main_repo>/.multicc-worktrees/<task>`）内时，
+/// 自动探测其对应的主仓库根目录。
+fn detect_worktree_main_repo(
+    local_root: &Path,
+    canonical_home: Option<&Path>,
+) -> Option<PathBuf> {
+    let canon = std::fs::canonicalize(local_root).ok()?;
+
+    // 1. 标准 git worktree：向上查找 `.git` 文件并解析 `gitdir:` + `commondir`。
+    for ancestor in canon.ancestors() {
+        let dot_git = ancestor.join(".git");
+        if dot_git.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&dot_git) {
+                if let Some(gitdir_raw) = raw
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix("gitdir:"))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let gitdir_path = if Path::new(gitdir_raw).is_absolute() {
+                        PathBuf::from(gitdir_raw)
+                    } else {
+                        ancestor.join(gitdir_raw)
+                    };
+                    if let Ok(canon_gitdir) = std::fs::canonicalize(&gitdir_path) {
+                        let common_git = std::fs::read_to_string(canon_gitdir.join("commondir"))
+                            .ok()
+                            .and_then(|rel| {
+                                let trimmed = rel.trim();
+                                (!trimmed.is_empty()).then(|| {
+                                    let p = if Path::new(trimmed).is_absolute() {
+                                        PathBuf::from(trimmed)
+                                    } else {
+                                        canon_gitdir.join(trimmed)
+                                    };
+                                    std::fs::canonicalize(p).ok()
+                                })
+                            })
+                            .flatten()
+                            .or_else(|| {
+                                let parent = canon_gitdir.parent()?;
+                                if parent.file_name().and_then(|s| s.to_str()) == Some("worktrees")
+                                {
+                                    parent.parent().map(Path::to_path_buf)
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(common_git) = common_git {
+                            if common_git.file_name().and_then(|s| s.to_str()) == Some(".git") {
+                                if let Some(main_repo) = common_git
+                                    .parent()
+                                    .and_then(|p| std::fs::canonicalize(p).ok())
+                                {
+                                    if main_repo.is_dir()
+                                        && !is_unsafe_broad_root(&main_repo, canonical_home)
+                                    {
+                                        return Some(main_repo);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        if dot_git.is_dir() {
+            break;
+        }
+    }
+
+    // 2. MultiCC `.multicc-worktrees/<task>` 目录约定兜底（要求主仓含 `.git`）。
+    for ancestor in canon.ancestors() {
+        if ancestor.file_name().and_then(|s| s.to_str()) == Some(".multicc-worktrees") {
+            if let Some(main_repo) = ancestor
+                .parent()
+                .and_then(|p| std::fs::canonicalize(p).ok())
+            {
+                if main_repo.is_dir()
+                    && !is_unsafe_broad_root(&main_repo, canonical_home)
+                    && main_repo.join(".git").exists()
+                {
+                    return Some(main_repo);
+                }
+            }
+            break;
+        }
+    }
+
+    None
+}
+
+/// 收集当前会话可访问的 MultiCC 纳管根目录快照：
+/// 1. 当前 worktree 对应的主仓库根目录；
+/// 2. `MULTICC_HOST_EXEC_MANAGED_DIRS` 显式追加的目录；
+/// 3. `<data_root>/directories.json` 中登记的全部 MultiCC 纳管目录。
+fn load_managed_roots(local_root: &Path, data_root: Option<&Path>) -> Vec<PathBuf> {
+    let canonical_home = client_home_dir().and_then(|h| std::fs::canonicalize(h).ok());
+    let mut roots = Vec::new();
+
+    if let Some(main_repo) = detect_worktree_main_repo(local_root, canonical_home.as_deref()) {
+        push_managed_root(&mut roots, &main_repo, canonical_home.as_deref());
+    }
+
+    if let Ok(extra) = std::env::var("MULTICC_HOST_EXEC_MANAGED_DIRS") {
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        for part in extra.split(sep) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                let expanded = expand_tilde_path(trimmed);
+                push_managed_root(&mut roots, Path::new(&expanded), canonical_home.as_deref());
+            }
+        }
+    }
+
+    let effective_data_root = data_root.map(Path::to_path_buf).or_else(|| {
+        std::env::var_os("MULTICC_DATA_ROOT")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    if let Some(root) = effective_data_root {
+        let registry = root.join("directories.json");
+        if let Ok(raw) = std::fs::read_to_string(&registry) {
+            if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) {
+                for item in items {
+                    if let Some(path) = item
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let expanded = expand_tilde_path(path);
+                        push_managed_root(
+                            &mut roots,
+                            Path::new(&expanded),
+                            canonical_home.as_deref(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    roots
+}
+
+/// 递归解析目标路径（即使末级文件尚未创建，也会对最近已存在祖先及悬空符号链接做真实路径解析），
+/// 确保符号链接无法指向允许目录之外。
+fn canonicalize_nearest_existing(target: &Path, depth: u8) -> Result<PathBuf, String> {
+    if depth > 16 {
+        return Err(format!("路径越界：符号链接嵌套过深 ({})", target.display()));
+    }
+    let clean = lexical_normalize(target);
+    let mut cursor = clean.clone();
+    let mut tail = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) => match std::fs::canonicalize(&cursor) {
+                Ok(mut resolved) => {
+                    for part in tail.into_iter().rev() {
+                        resolved.push(part);
+                    }
+                    return Ok(resolved);
+                }
+                Err(_) if meta.file_type().is_symlink() => {
+                    let link_target = std::fs::read_link(&cursor)
+                        .map_err(|err| format!("无法校验符号链接目标: {err}"))?;
+                    let mut next = if link_target.is_absolute() {
+                        link_target
+                    } else {
+                        cursor
+                            .parent()
+                            .unwrap_or_else(|| Path::new("/"))
+                            .join(link_target)
+                    };
+                    for part in tail.into_iter().rev() {
+                        next.push(part);
+                    }
+                    return canonicalize_nearest_existing(&next, depth + 1);
+                }
+                Err(err) => {
+                    return Err(format!("无法校验目标路径: {err}"));
+                }
+            },
+            Err(_) => {
+                if let Some(name) = cursor.file_name() {
+                    tail.push(name.to_os_string());
+                }
+                if !cursor.pop() {
+                    return Ok(clean);
+                }
+            }
+        }
+    }
+}
+
+fn is_in_workspace_or_managed(canonical: &Path, state: &ServerState) -> bool {
+    if let Some(root) = state.canonical_root.as_deref() {
+        if canonical.starts_with(root) {
+            return true;
+        }
+    }
+    state
+        .managed_roots
+        .iter()
+        .any(|allowed| canonical.starts_with(allowed))
+}
+
+/// 判断规范化路径是否落在其他会话的 `.multicc-worktrees` 目录中（当前会话自己的 worktree 除外）。
+/// 用于对写操作（`host_write_file` / `host_edit_file`）加防呆护栏，避免并行会话互相写脏。
+fn is_other_worktree_path(canonical: &Path, canonical_local_root: Option<&Path>) -> bool {
+    if let Some(own) = canonical_local_root {
+        if canonical.starts_with(own) {
+            return false;
+        }
+    }
+    canonical
+        .components()
+        .any(|c| matches!(c, Component::Normal(part) if part == ".multicc-worktrees"))
 }
 
 /// 共享临时目录下只认自己创建的条目：仅看文件名前缀挡不住同机其他用户
@@ -157,56 +385,150 @@ fn expand_tilde_path(raw: &str) -> String {
     trimmed.to_string()
 }
 
-/// 解析严格只读访问路径（供 `host_read_file`、`host_list_dir`、`host_view_image` 共用）：
-/// 1. 工作区 `local_root` 内的常规路径；
+fn map_candidate_path(requested: Option<&str>, state: &ServerState) -> Result<PathBuf, String> {
+    let expanded = requested.map(expand_tilde_path);
+    let raw_opt = expanded.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Ok(ws_path) = map_remote_to_local_path(raw_opt, &state.remote_root, &state.local_root) {
+        return Ok(ws_path);
+    }
+    let Some(raw) = raw_opt else {
+        return Ok(lexical_normalize(&state.local_root));
+    };
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        Ok(lexical_normalize(path))
+    } else {
+        Ok(lexical_normalize(&state.local_root.join(path)))
+    }
+}
+
+/// 解析命令执行目录（`host_run_command` 的 `cwd`）：
+/// 允许当前工作区及全部 MultiCC 纳管目录（含主仓库与其他已登记项目）。
+fn resolve_exec_cwd(requested: Option<&str>, state: &ServerState) -> Result<PathBuf, String> {
+    let raw_display = requested.map(str::trim).filter(|s| !s.is_empty());
+    if raw_display.is_none() {
+        let base = map_remote_to_local_cwd(None, &state.remote_root, &state.local_root)?;
+        if state.canonical_root.is_some() {
+            let resolved = canonicalize_nearest_existing(&base, 0)?;
+            if !is_in_workspace_or_managed(&resolved, state) {
+                return Err(format!(
+                    "路径越界：符号链接指向工作区之外 ({})",
+                    base.display()
+                ));
+            }
+            return Ok(resolved);
+        }
+        return Ok(base);
+    }
+    if state.canonical_root.is_none() && state.managed_roots.is_empty() {
+        return map_remote_to_local_cwd(raw_display, &state.remote_root, &state.local_root);
+    }
+    let candidate = map_candidate_path(raw_display, state)?;
+    let resolved = canonicalize_nearest_existing(&candidate, 0)?;
+    if is_in_workspace_or_managed(&resolved, state) {
+        return Ok(resolved);
+    }
+    Err(format!(
+        "路径越界：不允许在工作区或 MultiCC 纳管目录之外执行命令 ({})",
+        raw_display.unwrap_or_default()
+    ))
+}
+
+/// 解析写操作路径（`host_write_file` / `host_edit_file`）：
+/// 1. 允许当前工作区与 MultiCC 纳管目录（如主仓共享配置、其他纳管项目）；
+/// 2. 禁止直接写入其他会话的兄弟 worktree（防并行任务互相写脏）；
+/// 3. 禁止写入只读技能目录或任意非纳管目录。
+fn resolve_writable_path(requested: &str, state: &ServerState) -> Result<PathBuf, String> {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return Err("路径不能为空".to_string());
+    }
+    if state.canonical_root.is_none() && state.managed_roots.is_empty() {
+        return map_remote_to_local_path(Some(trimmed), &state.remote_root, &state.local_root);
+    }
+    let candidate = map_candidate_path(Some(trimmed), state)?;
+    let resolved = canonicalize_nearest_existing(&candidate, 0)?;
+    if !is_in_workspace_or_managed(&resolved, state) {
+        return Err(format!(
+            "路径越界：不允许写入工作区或 MultiCC 纳管目录之外的路径 ({trimmed})"
+        ));
+    }
+    if is_other_worktree_path(&resolved, state.canonical_root.as_deref()) {
+        return Err(format!(
+            "路径越界：不允许直接写入其他会话的 worktree 目录 ({trimmed})"
+        ));
+    }
+    Ok(resolved)
+}
+
+/// 解析只读访问路径（供 `host_read_file`、`host_list_dir`、`host_view_image` 共用）：
+/// 1. 当前工作区 `local_root` 及全部 MultiCC 纳管目录（含主仓库与已登记项目）；
 /// 2. 只读白名单根目录（如 `~/.agents/skills`、`~/.claude/skills` 等）内的已存在路径；
 /// 3. （仅 `allow_multicc_temp=true` 时）OS 临时目录中以 `multicc_` 开头的截图/上传图片。
-///
-/// 写操作（`host_write_file`/`host_edit_file`）绝不调用此函数，保持 100% 锁定在 `local_root` 内。
 fn resolve_readonly_path(
     requested: Option<&str>,
     state: &ServerState,
     allow_multicc_temp: bool,
 ) -> Result<PathBuf, String> {
-    let expanded = requested.map(expand_tilde_path);
-    let raw_opt = expanded.as_deref();
-    if let Ok(ws_path) = map_remote_to_local_path(raw_opt, &state.remote_root, &state.local_root) {
-        verify_no_symlink_escape(&ws_path, state.canonical_root.as_deref())?;
-        return Ok(ws_path);
-    }
-    let Some(raw) = raw_opt.filter(|s| !s.is_empty()) else {
-        return Err("路径不能为空".to_string());
-    };
-    let candidate = Path::new(raw);
-    if !candidate.is_absolute() {
-        return Err(format!("路径越界：不允许访问工作区之外的路径 ({raw})"));
-    }
-    let canonical =
-        std::fs::canonicalize(candidate).map_err(|_| format!("路径越界或文件不存在 ({raw})"))?;
-    // 只读根目录用启动快照：本服务每回合重建，技能目录在回合间新建也能在下一回合可见；
-    // 同时环境变量配置（MULTICC_HOST_EXEC_READONLY_DIRS）按启动时的语义固定，不受中途清空影响。
-    if state
-        .readonly_roots
-        .iter()
-        .any(|allowed_root| canonical.starts_with(allowed_root))
-    {
-        return Ok(canonical);
-    }
-    if allow_multicc_temp {
-        if let Some(tmp_root) = state.canonical_temp_dir.as_deref() {
-            if canonical.starts_with(tmp_root)
-                && canonical
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| n.starts_with("multicc_"))
-                && temp_entry_owned_by_current_user(&canonical)
-            {
-                return Ok(canonical);
+    let raw_display = requested.map(str::trim).filter(|s| !s.is_empty());
+    if raw_display.is_none() {
+        let base = map_remote_to_local_path(None, &state.remote_root, &state.local_root)?;
+        if state.canonical_root.is_some() {
+            let resolved = canonicalize_nearest_existing(&base, 0)?;
+            if !is_in_workspace_or_managed(&resolved, state) {
+                return Err(format!(
+                    "路径越界：符号链接指向工作区之外 ({})",
+                    base.display()
+                ));
             }
+            return Ok(resolved);
+        }
+        return Ok(base);
+    }
+    let raw = raw_display.unwrap_or_default();
+    let candidate = map_candidate_path(Some(raw), state)?;
+    if state.canonical_root.is_some() || !state.managed_roots.is_empty() {
+        let resolved = canonicalize_nearest_existing(&candidate, 0)?;
+        if is_in_workspace_or_managed(&resolved, state) {
+            return Ok(resolved);
+        }
+        if resolved.exists() {
+            if state
+                .readonly_roots
+                .iter()
+                .any(|allowed_root| resolved.starts_with(allowed_root))
+            {
+                return Ok(resolved);
+            }
+            if allow_multicc_temp {
+                if let Some(tmp_root) = state.canonical_temp_dir.as_deref() {
+                    if resolved.starts_with(tmp_root)
+                        && resolved
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|n| n.starts_with("multicc_"))
+                        && temp_entry_owned_by_current_user(&resolved)
+                    {
+                        return Ok(resolved);
+                    }
+                }
+            }
+        }
+    } else if let Ok(ws_path) =
+        map_remote_to_local_path(Some(raw), &state.remote_root, &state.local_root)
+    {
+        return Ok(ws_path);
+    } else if let Ok(canonical) = std::fs::canonicalize(&candidate) {
+        if state
+            .readonly_roots
+            .iter()
+            .any(|allowed_root| canonical.starts_with(allowed_root))
+        {
+            return Ok(canonical);
         }
     }
     Err(format!(
-        "路径越界：不允许访问工作区或只读技能目录之外的路径 ({raw})"
+        "路径越界：不允许访问工作区、MultiCC 纳管目录或只读技能目录之外的路径 ({raw})"
     ))
 }
 
@@ -221,6 +543,11 @@ async fn handle_info(State(state): State<Arc<ServerState>>, headers: HeaderMap) 
     if let Some(resp) = unauthorized_response(&headers, &state.token) {
         return resp;
     }
+    let managed_roots: Vec<String> = state
+        .managed_roots
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
     (
         StatusCode::OK,
         Json(json!({
@@ -230,6 +557,7 @@ async fn handle_info(State(state): State<Arc<ServerState>>, headers: HeaderMap) 
             "localRoot": state.local_root.to_string_lossy(),
             "remoteRoot": state.remote_root,
             "fileMode": state.file_mode,
+            "managedRoots": managed_roots,
         })),
     )
         .into_response()
@@ -251,24 +579,16 @@ async fn handle_exec(
             .into_response();
     }
 
-    let resolved_cwd =
-        match map_remote_to_local_cwd(req.cwd.as_deref(), &state.remote_root, &state.local_root) {
-            Ok(dir) => dir,
-            Err(err) => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({ "ok": false, "error": err })),
-                )
-                    .into_response();
-            }
-        };
-    if let Err(err) = verify_no_symlink_escape(&resolved_cwd, state.canonical_root.as_deref()) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "ok": false, "error": err })),
-        )
-            .into_response();
-    }
+    let resolved_cwd = match resolve_exec_cwd(req.cwd.as_deref(), &state) {
+        Ok(dir) => dir,
+        Err(err) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": err })),
+            )
+                .into_response();
+        }
+    };
 
     let _guard = state.exec_lock.lock().await;
     let started = Instant::now();
@@ -575,11 +895,7 @@ async fn handle_fs_write(
     if let Some(resp) = unauthorized_response(&headers, &state.token) {
         return resp;
     }
-    let path = match map_remote_to_local_path(
-        Some(req.path.as_str()),
-        &state.remote_root,
-        &state.local_root,
-    ) {
+    let path = match resolve_writable_path(&req.path, &state) {
         Ok(path) => path,
         Err(err) => {
             return (
@@ -589,13 +905,6 @@ async fn handle_fs_write(
                 .into_response();
         }
     };
-    if let Err(err) = verify_no_symlink_escape(&path, state.canonical_root.as_deref()) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "ok": false, "error": err })),
-        )
-            .into_response();
-    }
     if let Some(parent) = path.parent() {
         if let Err(err) = tokio::fs::create_dir_all(parent).await {
             return (
@@ -632,24 +941,16 @@ async fn handle_fs_edit(
     if let Some(resp) = unauthorized_response(&headers, &state.token) {
         return resp;
     }
-    let path =
-        match map_remote_to_local_path(Some(&req.path), &state.remote_root, &state.local_root) {
-            Ok(path) => path,
-            Err(err) => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({ "ok": false, "error": err })),
-                )
-                    .into_response();
-            }
-        };
-    if let Err(err) = verify_no_symlink_escape(&path, state.canonical_root.as_deref()) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "ok": false, "error": err })),
-        )
-            .into_response();
-    }
+    let path = match resolve_writable_path(&req.path, &state) {
+        Ok(path) => path,
+        Err(err) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": err })),
+            )
+                .into_response();
+        }
+    };
     let raw = match tokio::fs::read_to_string(&path).await {
         Ok(s) => s,
         Err(err) => {
@@ -860,11 +1161,13 @@ pub async fn start_host_exec_server(
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), String> {
     let canonical_root = std::fs::canonicalize(&config.local_root).ok();
     let canonical_temp_dir = std::fs::canonicalize(std::env::temp_dir()).ok();
+    let managed_roots = load_managed_roots(&config.local_root, config.data_root.as_deref());
     let readonly_roots = default_readonly_skill_roots();
     let state = Arc::new(ServerState {
         local_root: config.local_root,
         canonical_root,
         canonical_temp_dir,
+        managed_roots,
         readonly_roots,
         remote_root: config.remote_root,
         file_mode: config.file_mode,
@@ -1338,6 +1641,7 @@ mod tests {
             remote_root: "/remote".into(),
             file_mode: "remote_mcp".into(),
             token: token.clone(),
+            data_root: None,
             before_exec: None,
             after_exec: None,
             router: Some(HostExecRouter {
@@ -1386,6 +1690,7 @@ mod tests {
             remote_root: "/remote".into(),
             file_mode: "remote_mcp".into(),
             token: token.clone(),
+            data_root: None,
             before_exec: None,
             after_exec: None,
             secrets: Some(Arc::new(|| Box::pin(async { Err("audit failed".into()) }))),
@@ -1429,6 +1734,7 @@ mod tests {
             remote_root: "/remote/ws/demo".to_string(),
             file_mode: "remote_mcp".to_string(),
             token: token.clone(),
+            data_root: None,
             before_exec: Some(Arc::new(move || {
                 let b = b.clone();
                 Box::pin(async move {
@@ -1614,6 +1920,7 @@ mod tests {
             remote_root: ws.to_string_lossy().into_owned(),
             file_mode: "remote_mcp".to_string(),
             token: token.clone(),
+            data_root: None,
             before_exec: None,
             after_exec: None,
             secrets: None,
@@ -1701,5 +2008,329 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn host_exec_allows_managed_roots_and_main_repo_while_guarding_sibling_worktrees() {
+        let _guard = crate::egress_runtime::TEST_ENV_LOCK.lock().await;
+        let base_dir = std::env::temp_dir().join(format!(
+            "multicc-host-exec-managed-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let main_repo = base_dir.join("main-repo");
+        let own_wt = main_repo.join(".multicc-worktrees").join("task-own");
+        let sibling_wt = main_repo.join(".multicc-worktrees").join("task-sibling");
+        let other_project = base_dir.join("other-project");
+        let other_wt = other_project.join(".multicc-worktrees").join("task-other");
+        let outside_dir = base_dir.join("outside-unmanaged");
+        let data_root = base_dir.join("data-root");
+
+        std::fs::create_dir_all(main_repo.join(".git").join("worktrees").join("task-own")).unwrap();
+        std::fs::create_dir_all(main_repo.join("config")).unwrap();
+        std::fs::create_dir_all(&own_wt).unwrap();
+        std::fs::create_dir_all(&sibling_wt).unwrap();
+        std::fs::create_dir_all(&other_project).unwrap();
+        std::fs::create_dir_all(&other_wt).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::create_dir_all(&data_root).unwrap();
+
+        // Standard git worktree metadata pointing to main_repo/.git
+        std::fs::write(
+            main_repo
+                .join(".git")
+                .join("worktrees")
+                .join("task-own")
+                .join("commondir"),
+            "../..\n",
+        )
+        .unwrap();
+        std::fs::write(
+            own_wt.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                main_repo
+                    .join(".git")
+                    .join("worktrees")
+                    .join("task-own")
+                    .display()
+            ),
+        )
+        .unwrap();
+
+        std::fs::write(main_repo.join("config").join("shared.env"), "FOO=bar\n").unwrap();
+        std::fs::write(sibling_wt.join("note.txt"), "sibling-secret\n").unwrap();
+        std::fs::write(other_project.join("README.md"), "other-project-doc\n").unwrap();
+        std::fs::write(other_wt.join("wip.txt"), "other-wt-wip\n").unwrap();
+        std::fs::write(outside_dir.join("private.txt"), "do-not-touch\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                main_repo.join("config").join("shared.env"),
+                own_wt.join("linked-shared.env"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                sibling_wt.join("note.txt"),
+                own_wt.join("linked-sibling.txt"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                outside_dir.join("new-outside.txt"),
+                own_wt.join("dangling-outside.txt"),
+            )
+            .unwrap();
+        }
+
+        // Register other_project + unsafe "/" and HOME (both unsafe ones must be ignored!)
+        let home_str = client_home_dir()
+            .map(|h| h.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        std::fs::write(
+            data_root.join("directories.json"),
+            json!([
+                { "id": "d-other", "name": "other", "path": other_project.to_string_lossy() },
+                { "id": "d-root", "name": "root", "path": "/" },
+                { "id": "d-home", "name": "home", "path": home_str }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        let token = generate_token().unwrap();
+        let (addr, handle) = start_host_exec_server(HostExecServerConfig {
+            local_root: own_wt.clone(),
+            remote_root: "/remote/ws/task-own".to_string(),
+            file_mode: "remote_mcp".to_string(),
+            token: token.clone(),
+            data_root: Some(data_root.clone()),
+            before_exec: None,
+            after_exec: None,
+            secrets: None,
+            router: None,
+        })
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+        let auth = format!("Bearer {token}");
+        let post_val = |url: String, body: Value| {
+            let c = client.clone();
+            let a = auth.clone();
+            async move {
+                c.post(url)
+                    .header("Authorization", a)
+                    .header("Content-Type", "application/json")
+                    .body(serde_json::to_vec(&body).unwrap())
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // 0. /info exposes canonical managedRoots (main_repo + other_project, never / or HOME)
+        let info: Value = client
+            .get(format!("{base}/info"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let managed = info["managedRoots"].as_array().unwrap();
+        let canon_main = std::fs::canonicalize(&main_repo)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let canon_other = std::fs::canonicalize(&other_project)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(managed.iter().any(|v| v.as_str() == Some(canon_main.as_str())));
+        assert!(managed.iter().any(|v| v.as_str() == Some(canon_other.as_str())));
+        assert!(!managed.iter().any(|v| v.as_str() == Some("/")));
+
+        // 1. Main repo: exec cwd + read + write + edit all succeed
+        let exec_main: Value = post_val(
+            format!("{base}/exec"),
+            json!({ "command": "cat config/shared.env", "cwd": main_repo.to_string_lossy() }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(exec_main["exitCode"], 0, "{exec_main}");
+        assert_eq!(exec_main["stdout"].as_str().unwrap().trim(), "FOO=bar");
+
+        let read_main: Value = post_val(
+            format!("{base}/fs/read"),
+            json!({ "path": main_repo.join("config/shared.env").to_string_lossy() }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(read_main["ok"], true);
+        assert_eq!(read_main["content"], "FOO=bar\n");
+
+        let write_main = post_val(
+            format!("{base}/fs/write"),
+            json!({ "path": main_repo.join("config/new.env").to_string_lossy(), "content": "A=1\n" }),
+        )
+        .await;
+        assert_eq!(write_main.status(), StatusCode::OK);
+        assert_eq!(
+            std::fs::read_to_string(main_repo.join("config/new.env")).unwrap(),
+            "A=1\n"
+        );
+
+        let edit_main = post_val(
+            format!("{base}/fs/edit"),
+            json!({
+                "path": main_repo.join("config/new.env").to_string_lossy(),
+                "oldText": "A=1",
+                "newText": "A=2"
+            }),
+        )
+        .await;
+        assert_eq!(edit_main.status(), StatusCode::OK);
+        assert_eq!(
+            std::fs::read_to_string(main_repo.join("config/new.env")).unwrap(),
+            "A=2\n"
+        );
+
+        // 2. Other MultiCC-managed project from directories.json: read + write + exec cwd succeed
+        let read_other: Value = post_val(
+            format!("{base}/fs/read"),
+            json!({ "path": other_project.join("README.md").to_string_lossy() }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(read_other["ok"], true);
+        assert_eq!(read_other["content"], "other-project-doc\n");
+
+        let write_other = post_val(
+            format!("{base}/fs/write"),
+            json!({ "path": other_project.join("created.txt").to_string_lossy(), "content": "ok" }),
+        )
+        .await;
+        assert_eq!(write_other.status(), StatusCode::OK);
+
+        let exec_other: Value = post_val(
+            format!("{base}/exec"),
+            json!({ "command": "cat README.md", "cwd": other_project.to_string_lossy() }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(exec_other["exitCode"], 0, "{exec_other}");
+
+        // 3. Sibling worktrees: read & exec cwd allowed, write & edit FORBIDDEN (both direct & via symlink)
+        let read_sibling = post_val(
+            format!("{base}/fs/read"),
+            json!({ "path": sibling_wt.join("note.txt").to_string_lossy() }),
+        )
+        .await;
+        assert_eq!(read_sibling.status(), StatusCode::OK);
+
+        let exec_sibling = post_val(
+            format!("{base}/exec"),
+            json!({ "command": "cat note.txt", "cwd": sibling_wt.to_string_lossy() }),
+        )
+        .await;
+        assert_eq!(exec_sibling.status(), StatusCode::OK);
+
+        let write_sibling = post_val(
+            format!("{base}/fs/write"),
+            json!({ "path": sibling_wt.join("note.txt").to_string_lossy(), "content": "clobber" }),
+        )
+        .await;
+        assert_eq!(write_sibling.status(), StatusCode::FORBIDDEN);
+
+        let edit_sibling = post_val(
+            format!("{base}/fs/edit"),
+            json!({
+                "path": sibling_wt.join("note.txt").to_string_lossy(),
+                "oldText": "sibling",
+                "newText": "hacked"
+            }),
+        )
+        .await;
+        assert_eq!(edit_sibling.status(), StatusCode::FORBIDDEN);
+
+        let write_other_wt = post_val(
+            format!("{base}/fs/write"),
+            json!({ "path": other_wt.join("wip.txt").to_string_lossy(), "content": "clobber" }),
+        )
+        .await;
+        assert_eq!(write_other_wt.status(), StatusCode::FORBIDDEN);
+
+        #[cfg(unix)]
+        {
+            // Symlink inside own worktree -> main repo shared file: read & edit allowed
+            let read_link = post_val(
+                format!("{base}/fs/read"),
+                json!({ "path": "linked-shared.env" }),
+            )
+            .await;
+            assert_eq!(read_link.status(), StatusCode::OK);
+
+            // Symlink inside own worktree -> sibling worktree: write FORBIDDEN
+            let write_sibling_link = post_val(
+                format!("{base}/fs/write"),
+                json!({ "path": "linked-sibling.txt", "content": "clobber" }),
+            )
+            .await;
+            assert_eq!(write_sibling_link.status(), StatusCode::FORBIDDEN);
+
+            // Dangling symlink inside own worktree -> outside unmanaged dir: write FORBIDDEN
+            let write_dangling = post_val(
+                format!("{base}/fs/write"),
+                json!({ "path": "dangling-outside.txt", "content": "escape" }),
+            )
+            .await;
+            assert_eq!(write_dangling.status(), StatusCode::FORBIDDEN);
+            assert!(!outside_dir.join("new-outside.txt").exists());
+        }
+
+        // 4. Outside unmanaged directory: read, write, edit, exec cwd all FORBIDDEN
+        assert_eq!(
+            post_val(
+                format!("{base}/fs/read"),
+                json!({ "path": outside_dir.join("private.txt").to_string_lossy() }),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post_val(
+                format!("{base}/fs/write"),
+                json!({ "path": outside_dir.join("private.txt").to_string_lossy(), "content": "x" }),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post_val(
+                format!("{base}/exec"),
+                json!({ "command": "pwd", "cwd": outside_dir.to_string_lossy() }),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

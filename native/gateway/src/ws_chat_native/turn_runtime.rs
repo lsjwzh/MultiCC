@@ -1036,6 +1036,7 @@ pub(super) async fn run_relay(
         turn,
         router,
         &writer_turn,
+        Some(&app.data_root),
         async {
             let _ = cancel.await;
         },
