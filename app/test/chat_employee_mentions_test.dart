@@ -113,4 +113,116 @@ void main() {
     await tester.pump();
     expect(calls, 0);
   });
+
+  testWidgets('tapping a candidate works even when TextField unfocuses onTapOutside', (
+    tester,
+  ) async {
+    final controller = TextEditingController();
+    final focus = FocusNode();
+    addTearDown(controller.dispose);
+    addTearDown(focus.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(platform: TargetPlatform.iOS),
+        home: Scaffold(
+          body: Column(
+            children: [
+              const SizedBox(
+                height: 40,
+                width: double.infinity,
+                child: ColoredBox(
+                  key: Key('outside-area'),
+                  color: Colors.transparent,
+                ),
+              ),
+              ChatEmployeeMentions(
+                controller: controller,
+                focusNode: focus,
+                loadEmployees: () async => [
+                  {'name': '程序员', 'avatar': '💻'},
+                  {'name': '产品经理', 'avatar': '📋'},
+                ],
+              ),
+              TextField(
+                controller: controller,
+                focusNode: focus,
+                onTapOutside: (_) => focus.unfocus(),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.byType(TextField));
+    await tester.enterText(find.byType(TextField), '@');
+    await tester.pumpAndSettle();
+    expect(find.text('程序员'), findsOneWidget);
+
+    await tester.tap(find.text('程序员'));
+    await tester.pump();
+
+    expect(controller.text, '@程序员 ');
+    expect(controller.selection.baseOffset, 5);
+    expect(focus.hasFocus, isTrue);
+
+    // Tapping truly outside the composer still unfocuses and closes mentions.
+    await tester.enterText(find.byType(TextField), '@程序员 @');
+    await tester.pumpAndSettle();
+    expect(find.text('产品经理'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('outside-area')));
+    await tester.pump();
+    expect(focus.hasFocus, isFalse);
+    expect(find.text('产品经理'), findsNothing);
+  });
+
+  testWidgets('tapping retry works when TextField unfocuses onTapOutside', (
+    tester,
+  ) async {
+    final controller = TextEditingController();
+    final focus = FocusNode();
+    var calls = 0;
+    addTearDown(controller.dispose);
+    addTearDown(focus.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(platform: TargetPlatform.iOS),
+        home: Scaffold(
+          body: Column(
+            children: [
+              ChatEmployeeMentions(
+                controller: controller,
+                focusNode: focus,
+                loadEmployees: () async {
+                  calls++;
+                  if (calls == 1) throw Exception('network');
+                  return [
+                    {'name': '程序员', 'avatar': '💻'},
+                  ];
+                },
+              ),
+              TextField(
+                controller: controller,
+                focusNode: focus,
+                onTapOutside: (_) => focus.unfocus(),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.byType(TextField));
+    await tester.enterText(find.byType(TextField), '@');
+    await tester.pumpAndSettle();
+    expect(find.text('员工列表加载失败，点击重试'), findsOneWidget);
+
+    await tester.tap(find.text('员工列表加载失败，点击重试'));
+    await tester.pumpAndSettle();
+
+    expect(calls, 2);
+    expect(find.text('程序员'), findsOneWidget);
+    expect(focus.hasFocus, isTrue);
+  });
 }
