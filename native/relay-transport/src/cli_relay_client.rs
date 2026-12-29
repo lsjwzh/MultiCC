@@ -63,6 +63,7 @@ const DEFAULT_HEARTBEAT: HeartbeatTiming = HeartbeatTiming {
 struct RelayTurnOptions<'a> {
     router: Option<LocalRouterConfig>,
     writer_turn: Option<&'a RelayWriterTurn>,
+    data_root: Option<&'a Path>,
     heartbeat: HeartbeatTiming,
 }
 
@@ -168,6 +169,7 @@ where
         RelayTurnOptions {
             router,
             writer_turn: None,
+            data_root: None,
             heartbeat: DEFAULT_HEARTBEAT,
         },
         cancel,
@@ -191,6 +193,7 @@ pub async fn run_bound_relay_turn<F, Fut>(
     turn: RelayTurn<'_>,
     router: Option<LocalRouterConfig>,
     writer_turn: &RelayWriterTurn,
+    data_root: Option<&Path>,
     cancel: impl Future<Output = ()>,
     emit: F,
     starting: impl Future<Output = Result<(), String>>,
@@ -205,6 +208,7 @@ where
         RelayTurnOptions {
             router,
             writer_turn: Some(writer_turn),
+            data_root,
             heartbeat: DEFAULT_HEARTBEAT,
         },
         cancel,
@@ -234,6 +238,7 @@ where
     let RelayTurnOptions {
         router,
         writer_turn,
+        data_root,
         heartbeat,
     } = options;
     let require_exit_proof = writer_turn.is_some();
@@ -392,6 +397,7 @@ where
         remote_root: local_root,
         file_mode: FILE_MODE_REMOTE_MCP.to_string(),
         token: local_token.clone(),
+        data_root: data_root.map(Path::to_path_buf),
         before_exec: None,
         after_exec: None,
         secrets: None,
@@ -1465,6 +1471,7 @@ mod tests {
             RelayTurnOptions {
                 router: None,
                 writer_turn: None,
+                data_root: None,
                 heartbeat: HeartbeatTiming {
                     // Wide margins: the silence window must tolerate many
                     // missed heartbeats, so coarse OS timers (Windows ~15.6ms
@@ -1521,6 +1528,7 @@ mod tests {
             RelayTurnOptions {
                 router: None,
                 writer_turn: None,
+                data_root: None,
                 heartbeat: HeartbeatTiming {
                     interval: Duration::from_millis(25),
                     silence: Duration::from_millis(100),

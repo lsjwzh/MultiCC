@@ -1067,6 +1067,7 @@ pub async fn serve(args: &[String]) -> i32 {
         remote_root: remote_abs_ws.clone(),
         file_mode: target.file_mode.clone(),
         token: token.clone(),
+        data_root: None,
         before_exec: flush_hook.clone(),
         after_exec: flush_hook,
         secrets: Some(secrets::host_exec_secrets_from_env()),
