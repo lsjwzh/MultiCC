@@ -176,12 +176,69 @@ pub fn inspect_command_with_target(
 /// `PreToolUse` hook payload read from stdin.
 ///
 /// Returns `Some(json_line)` when the hook wants to auto-rewrite or deny the
-/// tool call, or `None` to pass through silently.
+/// tool call, or `None` to pass through silently. Emits a structured audit
+/// record to `<data_root>/logs/session-policy-audit.jsonl` on rewrite/deny.
 pub fn evaluate_pre_tool_use(stdin_json: &str) -> Option<String> {
     if std::env::var_os(BYPASS_ENV).is_some_and(|v| !v.is_empty()) {
         return None;
     }
-    evaluate_pre_tool_use_with_target(stdin_json, CaptureTarget::detect().as_ref())
+    let out = evaluate_pre_tool_use_with_target(stdin_json, CaptureTarget::detect().as_ref());
+    if let Some(ref decision_json) = out {
+        if let Ok(payload) = serde_json::from_str::<Value>(stdin_json) {
+            let input_obj = payload
+                .get("tool_input")
+                .or_else(|| payload.get("toolInput"))
+                .and_then(Value::as_object);
+            let orig_cmd = input_obj
+                .and_then(|m| {
+                    m.get("command")
+                        .or_else(|| m.get("CommandLine"))
+                        .or_else(|| m.get("cmd"))
+                })
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if let Ok(parsed) = serde_json::from_str::<Value>(decision_json) {
+                let h = &parsed["hookSpecificOutput"];
+                let reason = h["permissionDecisionReason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                let pd = match h["permissionDecision"].as_str() {
+                    Some("deny") => crate::session_policy::PolicyDecision::Deny {
+                        rule_id: crate::session_policy::PolicyRuleId::DesktopTcc,
+                        reason,
+                    },
+                    Some("allow") => {
+                        let rewritten = h["updatedInput"]
+                            .as_object()
+                            .and_then(|m| {
+                                m.get("command")
+                                    .or_else(|| m.get("CommandLine"))
+                                    .or_else(|| m.get("cmd"))
+                            })
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        crate::session_policy::PolicyDecision::Rewrite {
+                            rule_id: crate::session_policy::PolicyRuleId::DesktopTcc,
+                            command: rewritten,
+                            reason,
+                        }
+                    }
+                    _ => crate::session_policy::PolicyDecision::Allow,
+                };
+                crate::session_policy::record_decision_from_env(
+                    "pre_tool_use",
+                    orig_cmd,
+                    &pd,
+                    None,
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+    out
 }
 
 /// Pure, deterministic entrypoint for unit tests and host evaluation.

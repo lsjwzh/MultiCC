@@ -695,6 +695,47 @@ pub fn cancel_stops_process(cli: &str) -> bool {
     capability_of(cli).cancel == "process"
 }
 
+/// Pre-execution hook / command-interception strategy supported by each CLI.
+///
+/// Single authoritative table consumed by launch assembly (`cli_runner`,
+/// `codex`, `ws_chat_native`) and documented in `docs/session-governance.md`.
+/// Every CLI also receives the login-shell `ZDOTDIR` + `BASH_ENV` + `PATH`
+/// shield regardless of its hook strategy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookStrategy {
+    /// `--settings` JSON `hooks.PreToolUse` (`matcher: "Bash"`).
+    ClaudeSettingsPreToolUse,
+    /// `--config hooks.PreToolUse=[...]` TOML override.
+    CodexConfigPreToolUse,
+    /// `--settings` JSON `hooks.PreToolUse` (`matcher: "run_command"`, `CommandLine`).
+    AgySettingsPreToolUse,
+    /// `--extension <pi-desktop-guard-extension.mjs>` (`tool_call`).
+    PiExtension,
+    /// `OPENCODE_CONFIG_CONTENT` `plugin: ["file:///.../opencode-desktop-guard.mjs"]` (`tool.execute.before`).
+    OpenCodePlugin,
+    /// Built-in Rust shell tool inspects commands directly in-process before spawn.
+    InProcessRust,
+    /// ACP bridge denies blocked commands during `session/request_permission`.
+    AcpPermissionOnly,
+    /// CLI exposes no pre-execution hook; protected by `ZDOTDIR` + `BASH_ENV` + `PATH` shims
+    /// (and opt-in macOS Seatbelt when `MULTICC_SESSION_SANDBOX=1`).
+    ShellGuardOnly,
+}
+
+/// Authoritative hook strategy for a CLI id or alias.
+pub fn hook_strategy(cli: &str) -> HookStrategy {
+    match name_of(cli).as_str() {
+        "claude" | "codebuddy" => HookStrategy::ClaudeSettingsPreToolUse,
+        "codex" => HookStrategy::CodexConfigPreToolUse,
+        "agy" => HookStrategy::AgySettingsPreToolUse,
+        "pi" => HookStrategy::PiExtension,
+        "opencode" => HookStrategy::OpenCodePlugin,
+        "builtin" => HookStrategy::InProcessRust,
+        "grok" => HookStrategy::AcpPermissionOnly,
+        _ => HookStrategy::ShellGuardOnly,
+    }
+}
+
 /// Wire value on a turn request and on the provider route minted for it. Kept
 /// as the historical strings so persisted turns and route contracts stay valid.
 pub fn transport_of(cli: &str) -> &'static str {

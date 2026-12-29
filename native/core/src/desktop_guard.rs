@@ -435,6 +435,7 @@ pub fn install(root: &Path) -> io::Result<PathBuf> {
             OPENCODE_PLUGIN_TEMPLATE.as_bytes(),
             0o644,
         )?;
+        let _ = crate::session_policy::install_seatbelt_profile(root);
 
         Ok(bin)
     }

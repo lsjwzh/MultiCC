@@ -206,6 +206,7 @@ impl Launch {
                 command.env(key, value);
             }
         }
+        command.env(multicc_core::session_policy::CLI_NAME_ENV, "codex");
         if let Some(model) = &self.model {
             command.arg("--model").arg(model);
         }
