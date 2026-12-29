@@ -1023,14 +1023,18 @@ pub(super) fn session_eval_meta(record: &Value) -> (u64, usize) {
 }
 
 /// 上次智能判定留下的档位锚点。
-pub(super) fn last_route_tier(record: &Value) -> Option<multicc_core::smart_routing::TaskTier> {
-    match record["autoProviderLastRoute"]["tier"].as_str()?.trim() {
+pub(super) fn parse_task_tier(raw: &str) -> Option<multicc_core::smart_routing::TaskTier> {
+    match raw.trim() {
         "simple" => Some(multicc_core::smart_routing::TaskTier::Simple),
         "standard" => Some(multicc_core::smart_routing::TaskTier::Standard),
         "complex" => Some(multicc_core::smart_routing::TaskTier::Complex),
         "frontier" => Some(multicc_core::smart_routing::TaskTier::Frontier),
         _ => None,
     }
+}
+
+pub(super) fn last_route_tier(record: &Value) -> Option<multicc_core::smart_routing::TaskTier> {
+    parse_task_tier(record["autoProviderLastRoute"]["tier"].as_str()?)
 }
 
 /// What a finished turn ran and how it ended, stored as

@@ -596,17 +596,20 @@ pub(super) async fn run_turn(
             drop(current_proxy.take());
 
             // If the loopback proxy hot-switched mid-turn onto a healthy line,
-            // remember the failed line so any subsequent failover will not
-            // revisit it, and recycle the parked resident Claude process so the
-            // next turn spawns with the new provider's real model/env contract.
+            // sync every failed hop and the new active provider back into the
+            // outer turn state so health accounting, egress checks, and any
+            // subsequent failover operate on the real post-switch line rather
+            // than the stale initial provider. Also recycle the parked resident
+            // Claude process so the next turn spawns with the new contract.
             if let Some(switched) = proxy_switch_outcome.lock().await.take() {
-                if !switched.prev_provider_id.is_empty()
-                    && !attempted_provider_ids
-                        .iter()
-                        .any(|p| p == &switched.prev_provider_id)
-                {
-                    attempted_provider_ids.push(switched.prev_provider_id);
+                for failed_id in switched.attempted_provider_ids {
+                    if !failed_id.is_empty()
+                        && !attempted_provider_ids.iter().any(|p| p == &failed_id)
+                    {
+                        attempted_provider_ids.push(failed_id);
+                    }
                 }
+                current_provider = Some(switched.active_provider);
                 if let Some(mut resident) = parked_resident.take() {
                     attempt_result.writer_stopped = resident.lane.close(false).await;
                 }
@@ -1247,29 +1250,26 @@ pub(super) async fn run_turn(
             }
             let require_different_egress = network_diag.require_different_egress
                 || effective_safety["requireDifferentEgress"] == true;
-            let mut resolved_next_provider = None;
+            let mut prepared_next: Option<PreparedFailover> = None;
             let mut skipped_by_network_guard = false;
             for _ in 0..6 {
-                let Some(cand_opt) = resolve_failover_provider(
+                // Phase 1 (read-only): resolve and load the next candidate
+                // without mutating session CLI, disk state, or prompt.
+                let Some(prepared) = prepare_failover_candidate(
                     app,
-                    id,
-                    session,
+                    &active_record,
                     prompt,
-                    &base_provider_prompt,
-                    &mut provider_prompt,
-                    &mut active_record,
-                    &mut launched.record,
                     &active_cli_canonical,
                     &attempted_provider_ids,
                     &mut attempted_clis,
-                    mid_turn_ctx.as_ref(),
+                    prev_smart_tier.as_deref(),
                 )
                 .await
                 else {
                     break;
                 };
                 if network_diag.is_network_fault {
-                    if let Some(cand) = cand_opt.as_ref() {
+                    if let Some(cand) = prepared.provider.as_ref() {
                         let cand_target = cand.egress_target(Some(app)).await;
                         let viable = super::network_guard::candidate_viable_for_network_failover(
                             Some(&app.data_root),
@@ -1291,10 +1291,10 @@ pub(super) async fn run_turn(
                         }
                     }
                 }
-                resolved_next_provider = Some(cand_opt);
+                prepared_next = Some(prepared);
                 break;
             }
-            let Some(next_provider) = resolved_next_provider else {
+            let Some(prepared) = prepared_next else {
                 if skipped_by_network_guard || network_diag.require_different_egress {
                     let msg = network_diag.user_hint.unwrap_or_else(|| {
                         "检测到当前出站网络或备选线路均不可达，已停止自动切线以避免无效切换。"
@@ -1310,6 +1310,23 @@ pub(super) async fn run_turn(
                         false,
                     );
                 }
+                break Ok(attempt_result);
+            };
+            // Phase 2 (commit): only after the candidate passed validation,
+            // persist any cross-CLI switch and update prompt/live session state.
+            let Some(next_provider) = commit_prepared_failover(
+                app,
+                id,
+                session,
+                prepared,
+                &base_provider_prompt,
+                &mut provider_prompt,
+                &mut active_record,
+                &mut launched.record,
+                mid_turn_ctx.as_ref(),
+            )
+            .await
+            else {
                 break Ok(attempt_result);
             };
             retried_same_provider_network = false;
@@ -1663,75 +1680,77 @@ async fn build_agy_recovery_checkpoint_prefix(
     }
 }
 
+struct PreparedCrossCliSwitch {
+    target_cli: String,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+struct PreparedFailover {
+    provider: Option<provider::Provider>,
+    cross_cli_switch: Option<PreparedCrossCliSwitch>,
+}
+
+fn clone_record_for_target_cli(record: &V, target_cli: &str, model: Option<&str>) -> V {
+    let mut cloned = record.clone();
+    multicc_core::quota_guard::set(&mut cloned, "cli", V::from(target_cli));
+    if let Some(model) = model.filter(|m| !m.trim().is_empty()) {
+        multicc_core::quota_guard::set(&mut cloned, "model", V::from(model));
+    }
+    cloned
+}
+
+/// Phase 1 of failover resolution: purely read-only candidate selection and
+/// Provider loading. Never mutates persisted session state, live session state,
+/// or prompts so rejected candidates (e.g. egress guard) leave zero side effects.
 #[allow(clippy::too_many_arguments)]
-async fn resolve_failover_provider<'a>(
+async fn prepare_failover_candidate(
     app: &Arc<App>,
-    id: &str,
-    session: &Arc<Mutex<Session>>,
-    prompt: &'a str,
-    base_provider_prompt: &Cow<'a, str>,
-    provider_prompt: &mut Cow<'a, str>,
-    active_record: &mut V,
-    launched_record: &mut V,
+    active_record: &V,
+    prompt: &str,
     active_cli_canonical: &str,
     attempted_provider_ids: &[String],
     attempted_clis: &mut Vec<String>,
-    mid_turn: Option<&MidTurnContinuationContext<'_>>,
-) -> Option<Option<provider::Provider>> {
+    active_turn_tier: Option<&str>,
+) -> Option<PreparedFailover> {
     if provider::Provider::uses_cross_cli_smart_routing(active_record) {
-        if let Ok(Some(plan)) = provider::Provider::plan_smart_cross_cli_route(
+        if let Ok(decision) = provider::Provider::plan_smart_cross_cli_route(
             app,
             active_record,
             prompt,
             attempted_provider_ids,
             attempted_clis,
+            active_turn_tier,
         )
         .await
         {
-            if plan.cli != active_cli_canonical {
-                if let Ok(Some(updated_record)) = apply_auto_cross_cli_switch_record(
-                    app,
-                    id,
-                    &plan.cli,
-                    plan.model.as_deref(),
-                    plan.effort.as_deref(),
-                )
-                .await
-                {
-                    {
-                        let mut state = session.lock().await;
-                        lifecycle::refresh_live(&mut state, updated_record.clone(), None).await;
-                    }
-                    let checkpoint_prefix = history::pending_checkpoint(&updated_record)
-                        .and_then(|handoff| {
-                            multicc_core::cli_switch::render_handoff_prompt(Some(handoff)).ok()
-                        })
-                        .map(|cp| cp.as_str_lossy().into_owned())
-                        .unwrap_or_default();
-                    if let Some(ctx) = mid_turn {
-                        *provider_prompt = Cow::Owned(format!(
-                            "{checkpoint_prefix}{}",
-                            build_mid_turn_continuation_prompt(false, ctx)
-                        ));
-                    } else if !checkpoint_prefix.is_empty() {
-                        *provider_prompt =
-                            Cow::Owned(format!("{checkpoint_prefix}{base_provider_prompt}"));
-                    }
-                    *active_record = updated_record.clone();
-                    *launched_record = updated_record;
+            if let Some(plan) = decision.into_plan() {
+                if plan.cli != active_cli_canonical {
+                    let preview_record = clone_record_for_target_cli(
+                        active_record,
+                        &plan.cli,
+                        plan.model.as_deref(),
+                    );
                     if let Ok(provider) =
-                        provider::Provider::load_planned(app, active_record, &plan).await
+                        provider::Provider::load_planned(app, &preview_record, &plan).await
                     {
-                        return Some(provider);
+                        return Some(PreparedFailover {
+                            provider,
+                            cross_cli_switch: Some(PreparedCrossCliSwitch {
+                                target_cli: plan.cli,
+                                model: plan.model,
+                                effort: plan.effort,
+                            }),
+                        });
                     }
+                } else if let Ok(provider) =
+                    provider::Provider::load_planned(app, active_record, &plan).await
+                {
+                    return Some(PreparedFailover {
+                        provider,
+                        cross_cli_switch: None,
+                    });
                 }
-            } else if let Ok(provider) =
-                provider::Provider::load_planned(app, active_record, &plan).await
-            {
-                if let Some(ctx) = mid_turn {
-                    *provider_prompt = Cow::Owned(build_mid_turn_continuation_prompt(true, ctx));
-                }
-                return Some(provider);
             }
         }
     }
@@ -1743,12 +1762,10 @@ async fn resolve_failover_provider<'a>(
     )
     .await
     {
-        Ok(provider) => {
-            if let Some(ctx) = mid_turn {
-                *provider_prompt = Cow::Owned(build_mid_turn_continuation_prompt(true, ctx));
-            }
-            Some(provider)
-        }
+        Ok(provider) => Some(PreparedFailover {
+            provider,
+            cross_cli_switch: None,
+        }),
         Err(_) => {
             if !attempted_clis.iter().any(|c| c == active_cli_canonical) {
                 attempted_clis.push(active_cli_canonical.to_owned());
@@ -1762,48 +1779,29 @@ async fn resolve_failover_provider<'a>(
                     attempted_clis,
                 )
             {
-                let Ok(Some(updated_record)) = apply_auto_cross_cli_switch_record(
-                    app,
-                    id,
+                let preview_record = clone_record_for_target_cli(
+                    active_record,
                     &target_cli,
                     target_model.as_deref(),
-                    None,
-                )
-                .await
-                else {
-                    attempted_clis.push(target_cli);
-                    continue;
-                };
-                {
-                    let mut state = session.lock().await;
-                    lifecycle::refresh_live(&mut state, updated_record.clone(), None).await;
-                }
-                let checkpoint_prefix = history::pending_checkpoint(&updated_record)
-                    .and_then(|handoff| {
-                        multicc_core::cli_switch::render_handoff_prompt(Some(handoff)).ok()
-                    })
-                    .map(|cp| cp.as_str_lossy().into_owned())
-                    .unwrap_or_default();
-                if let Some(ctx) = mid_turn {
-                    *provider_prompt = Cow::Owned(format!(
-                        "{checkpoint_prefix}{}",
-                        build_mid_turn_continuation_prompt(false, ctx)
-                    ));
-                } else if !checkpoint_prefix.is_empty() {
-                    *provider_prompt =
-                        Cow::Owned(format!("{checkpoint_prefix}{base_provider_prompt}"));
-                }
-                *active_record = updated_record.clone();
-                *launched_record = updated_record;
+                );
                 match provider::Provider::load_with_attempted(
                     app,
-                    active_record,
+                    &preview_record,
                     Some(prompt),
                     attempted_provider_ids,
                 )
                 .await
                 {
-                    Ok(provider) => return Some(provider),
+                    Ok(provider) => {
+                        return Some(PreparedFailover {
+                            provider,
+                            cross_cli_switch: Some(PreparedCrossCliSwitch {
+                                target_cli,
+                                model: target_model,
+                                effort: None,
+                            }),
+                        });
+                    }
                     Err(_) => {
                         attempted_clis.push(target_cli);
                     }
@@ -1812,6 +1810,55 @@ async fn resolve_failover_provider<'a>(
             None
         }
     }
+}
+
+/// Phase 2 of failover resolution: commit the validated candidate, persisting
+/// any cross-CLI switch and updating `active_record`, `launched_record`, and
+/// `provider_prompt` atomically once validation succeeds.
+#[allow(clippy::too_many_arguments)]
+async fn commit_prepared_failover<'a>(
+    app: &Arc<App>,
+    id: &str,
+    session: &Arc<Mutex<Session>>,
+    prepared: PreparedFailover,
+    base_provider_prompt: &Cow<'a, str>,
+    provider_prompt: &mut Cow<'a, str>,
+    active_record: &mut V,
+    launched_record: &mut V,
+    mid_turn: Option<&MidTurnContinuationContext<'_>>,
+) -> Option<Option<provider::Provider>> {
+    if let Some(sw) = prepared.cross_cli_switch {
+        let updated_record = apply_auto_cross_cli_switch_record(
+            app,
+            id,
+            &sw.target_cli,
+            sw.model.as_deref(),
+            sw.effort.as_deref(),
+        )
+        .await
+        .ok()??;
+        {
+            let mut state = session.lock().await;
+            lifecycle::refresh_live(&mut state, updated_record.clone(), None).await;
+        }
+        let checkpoint_prefix = history::pending_checkpoint(&updated_record)
+            .and_then(|handoff| multicc_core::cli_switch::render_handoff_prompt(Some(handoff)).ok())
+            .map(|cp| cp.as_str_lossy().into_owned())
+            .unwrap_or_default();
+        if let Some(ctx) = mid_turn {
+            *provider_prompt = Cow::Owned(format!(
+                "{checkpoint_prefix}{}",
+                build_mid_turn_continuation_prompt(false, ctx)
+            ));
+        } else if !checkpoint_prefix.is_empty() {
+            *provider_prompt = Cow::Owned(format!("{checkpoint_prefix}{base_provider_prompt}"));
+        }
+        *active_record = updated_record.clone();
+        *launched_record = updated_record;
+    } else if let Some(ctx) = mid_turn {
+        *provider_prompt = Cow::Owned(build_mid_turn_continuation_prompt(true, ctx));
+    }
+    Some(prepared.provider)
 }
 
 async fn build_failover_runner(
@@ -1855,6 +1902,16 @@ async fn build_failover_runner(
             (options, contract)
         };
         let next_proxy = match (next_provider.cloned(), next_relay) {
+            (Some(provider), _) if provider.is_native_claude_official() => {
+                provider.apply_claude_model(&mut next_options.launch);
+                launch::apply_claude_settings_override(
+                    &app.data_root,
+                    id,
+                    &mut next_options.launch,
+                    true,
+                );
+                None
+            }
             (Some(provider), Some(_)) => {
                 provider.apply_claude_model(&mut next_options.launch);
                 None
@@ -1897,9 +1954,7 @@ async fn build_failover_runner(
         };
         let next_proxy = match (next_provider.cloned(), next_relay) {
             (Some(provider), relay_opt) if provider.is_native_codex_official() => {
-                if let Some(model) = provider.model.clone() {
-                    next_options.model = Some(model);
-                }
+                next_options.model = provider.model.clone();
                 if let Some(effort) = provider.effort() {
                     next_options.effort = Some(effort.to_owned());
                 }
@@ -2046,6 +2101,9 @@ async fn build_failover_runner(
             }
         };
         if let Some(provider) = next_provider {
+            if let Some(effort) = provider.effort() {
+                next_options.effort = Some(effort.to_owned());
+            }
             if let Some(model) = provider.model.clone() {
                 next_options.model = Some(model);
             }

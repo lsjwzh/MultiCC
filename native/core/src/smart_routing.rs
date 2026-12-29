@@ -29,8 +29,8 @@ mod types;
 
 pub use self::aux_eval::{
     aux_catalog_fingerprint, aux_fallback_verdict, aux_gate, build_aux_candidate_specs,
-    build_aux_eval_prompt, inherited_verdict, parse_aux_eval_response, should_break_cache_lock,
-    AuxGate, LinePolicy,
+    build_aux_eval_prompt, failover_inherited_verdict, inherited_verdict, parse_aux_eval_response,
+    should_break_cache_lock, AuxGate, LinePolicy,
 };
 pub use self::demand::evaluate_task;
 pub use self::quota_health::{agy_bucket_for_model, evaluate_quota_health, QuotaHealth};

@@ -74,6 +74,23 @@ pub(super) struct SmartCrossCliPlan {
     pub smart_route: SmartRouteMeta,
 }
 
+#[derive(Clone, Debug)]
+pub(super) enum SmartCrossCliDecision {
+    NotApplicable,
+    Reuse(SmartCrossCliPlan),
+    Selected(SmartCrossCliPlan),
+    Exhausted,
+}
+
+impl SmartCrossCliDecision {
+    pub(super) fn into_plan(self) -> Option<SmartCrossCliPlan> {
+        match self {
+            Self::Reuse(plan) | Self::Selected(plan) => Some(plan),
+            Self::NotApplicable | Self::Exhausted => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Provider {
     pub id: String,
@@ -90,6 +107,10 @@ pub(super) struct Provider {
     official_base_url: Option<String>,
     pub subagent: Option<Box<SubagentTarget>>,
     protocol: &'static str,
+    /// True for official local-CLI passthrough lines (`codex-official`, local
+    /// terminal `claude-official`) that keep `protocol` = `"codex"`/`"claude"`
+    /// for egress/event consistency while bypassing the managed HTTP proxy.
+    native_passthrough: bool,
     data_root: std::path::PathBuf,
     pub vendor_env: Vec<(String, String)>,
     pub vendor_redactions: Vec<String>,
@@ -281,21 +302,22 @@ impl Provider {
 
     /// 跨 CLI 智能路由（`cliSwitch == "routing"`）：将池中所有受支持 CLI（claude / codex / agy 等）
     /// 的可用线路与前沿模型目录一并提交给 Aux/智能路由器决策。
-    /// 若当前处于 24h 缓存保护锁内（首轮且未触发升/降档、冷却或破锁词），返回 `Ok(None)` 以保持原线路缓存复用。
+    /// 若当前处于 24h 缓存保护锁内（首轮且未触发升/降档、冷却或破锁词），返回 `Reuse(plan)` 显式恢复锁定线路与模型/强度。
     pub(super) async fn plan_smart_cross_cli_route(
         app: &Arc<crate::app::App>,
         record: &V,
         prompt: &str,
         attempted_providers: &[String],
         attempted_clis: &[String],
-    ) -> Result<Option<SmartCrossCliPlan>, String> {
+        active_turn_tier: Option<&str>,
+    ) -> Result<SmartCrossCliDecision, String> {
         let root = &app.data_root;
         let home = &app.home_dir;
         let Some(sel) = effective_smart_selection(root, home, record) else {
-            return Ok(None);
+            return Ok(SmartCrossCliDecision::NotApplicable);
         };
         if sel["cliSwitch"].as_str() != Some("routing") {
-            return Ok(None);
+            return Ok(SmartCrossCliDecision::NotApplicable);
         }
         let home_cli = multicc_core::cli_capability::name_of(&super::store::cli(record));
         let mut record_json = js::to_serde(record);
@@ -313,8 +335,10 @@ impl Provider {
             .as_f64()
             .filter(|n| n.is_finite() && *n >= 0.0)
             .unwrap_or(multicc_core::auto_provider_config::DEFAULT_SMART_REEVAL_INTERVAL_MS as f64);
+        let logins = local_logins(root).await?;
 
-        // 首轮在 24h 缓存保护窗口内且原 CLI 线路健康时直接返回 None，沿用原线路保护缓存
+        // 首轮在 24h 缓存保护窗口内且原 CLI 线路仍启用且健康时，显式返回 `Reuse(plan)`
+        // 恢复锁定的 `(cli, providerId, model, effort)`，避免 Codex/官方线回退到静态顺序加载。
         if attempted_providers.is_empty()
             && attempted_clis.is_empty()
             && reeval_interval > 0.0
@@ -340,27 +364,51 @@ impl Provider {
                         .or_else(|| record_json["autoProviderLastRoute"]["decidedAt"].as_f64())
                         .filter(|n| n.is_finite() && *n > 0.0),
                 ) {
+                    let locked_enabled = sel["candidates"].as_array().is_some_and(|rows| {
+                        rows.iter().any(|row| {
+                            row["enabled"] != false
+                                && row["providerId"].as_str().map(str::trim) == Some(pid)
+                                && multicc_core::cli_capability::name_of(
+                                    row["cli"].as_str().unwrap_or(&home_cli),
+                                ) == home_cli
+                        })
+                    });
                     let idle = now - ts;
-                    if idle >= -600_000.0 && idle < reeval_interval {
-                        let locked_model = record_json["autoProviderLastRoute"]["model"].as_str();
-                        let lock_cooling = multicc_core::route_health::evaluate_route(
+                    if locked_enabled
+                        && !logins.terminal_disabled(pid)
+                        && idle >= -600_000.0
+                        && idle < reeval_interval
+                    {
+                        let locked_model = record_json["autoProviderLastRoute"]["model"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        let locked_effort = record_json["autoProviderLastRoute"]["lastTurn"]
+                            ["effort"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        let route_eval = multicc_core::route_health::evaluate_route(
                             Some(root),
                             &home_cli,
                             pid,
-                            locked_model,
+                            locked_model.as_deref(),
                             now,
-                        )
-                        .state
-                            == "cooling_down";
+                        );
+                        let lock_hard_blocked = route_eval.hard_blocked;
+                        let lock_cooling = route_eval.state == "cooling_down";
                         let limit_entries = load_limit_entries(root);
                         let lock_exhausted = is_candidate_exhausted(
                             &limit_entries,
                             &home_cli,
                             pid,
-                            locked_model,
+                            locked_model.as_deref(),
                             now,
                         );
-                        if !lock_exhausted
+                        if !lock_hard_blocked
+                            && !lock_exhausted
                             && !multicc_core::smart_routing::should_break_cache_lock(
                                 prompt,
                                 turn_count.max(1),
@@ -368,14 +416,68 @@ impl Provider {
                                 lock_cooling,
                             )
                         {
-                            return Ok(None);
+                            let locked_tier = last_route_tier(&record_json);
+                            let locked_name = record_json["autoProviderLastRoute"]["providerName"]
+                                .as_str()
+                                .unwrap_or(pid);
+                            let cached_trace = json!({
+                                "version": 1,
+                                "request": {
+                                    "homeCli": home_cli,
+                                    "preference": routing["preference"].as_str().unwrap_or("balanced"),
+                                    "sticky": true,
+                                    "stickyProviderId": pid,
+                                    "lockedModel": locked_model,
+                                    "reevalIntervalMs": reeval_interval,
+                                    "idleMs": idle.max(0.0).round(),
+                                    "promptText": multicc_core::smart_routing::clip_trace_text(prompt, 2400),
+                                },
+                                "evaluator": {
+                                    "source": "cache_lock",
+                                    "tier": locked_tier.map(|t| t.as_str()),
+                                    "tierLabel": locked_tier.map(|t| t.zh_label()),
+                                    "reason": "处于缓存保护窗口内，直接复用上次智能线路以保护 Prompt Cache",
+                                },
+                                "response": {
+                                    "chosen": {
+                                        "cli": home_cli,
+                                        "providerId": pid,
+                                        "providerName": locked_name,
+                                        "model": locked_model,
+                                        "effort": locked_effort,
+                                    },
+                                    "reasonSummary": format!(
+                                        "缓存保护窗口内复用 {} / {}",
+                                        locked_name,
+                                        locked_model.as_deref().unwrap_or("默认模型")
+                                    ),
+                                },
+                            });
+                            return Ok(SmartCrossCliDecision::Reuse(SmartCrossCliPlan {
+                                cli: home_cli,
+                                provider_id: pid.to_owned(),
+                                model: locked_model,
+                                effort: locked_effort,
+                                smart_route: SmartRouteMeta {
+                                    tier: locked_tier.map(|t| t.as_str().to_owned()),
+                                    preferred_tier: None,
+                                    routing: json!({
+                                        "source": "smart",
+                                        "evaluatorSource": "cache_lock",
+                                        "tier": locked_tier.map(|t| t.as_str()),
+                                        "tierLabel": locked_tier.map(|t| t.zh_label()),
+                                        "evalReason": "处于缓存保护窗口内，直接复用上次智能线路以保护 Prompt Cache",
+                                        "cacheLocked": true,
+                                        "reasonSummary": format!("缓存保护窗口内复用 {locked_name}"),
+                                        "trace": cached_trace,
+                                    }),
+                                },
+                            }));
                         }
                     }
                 }
             }
         }
-
-        let logins = local_logins(root).await?;
         let root_owned = root.to_owned();
         let home_owned = home.to_owned();
         let record_for_cands = record_json.clone();
@@ -402,7 +504,7 @@ impl Provider {
         .map_err(|error| error.to_string())?;
 
         if smart_candidates.is_empty() {
-            return Ok(None);
+            return Ok(SmartCrossCliDecision::Exhausted);
         }
 
         let allow_auto_effort = routing["allowAutoEffort"] != false;
@@ -430,7 +532,7 @@ impl Provider {
             .iter()
             .all(|c| line_policy.exclusion(c).is_some())
         {
-            return Ok(None);
+            return Ok(SmartCrossCliDecision::Exhausted);
         }
         let preference =
             multicc_core::smart_routing::SmartPreference::parse(routing["preference"].as_str());
@@ -461,11 +563,15 @@ impl Provider {
             ..Default::default()
         };
         // Failover retries without custom natural-language rules skip another
-        // Aux LLM round-trip and reuse `session_tier` + local smart scoring
-        // (with `previous_failed = true` escalation), keeping retries instant
-        // while still honoring custom rules via Aux when configured.
+        // Aux LLM round-trip and reuse the CURRENT turn's tier (falling back to
+        // historical `session_tier` only when unavailable) with local smart
+        // scoring (`previous_failed = true`), keeping retries instant without
+        // overwriting the current turn's complexity assessment with a stale tier.
         let external_verdict = if previous_failed && custom_rules.is_none() {
-            session_tier.map(multicc_core::smart_routing::inherited_verdict)
+            active_turn_tier
+                .and_then(parse_task_tier)
+                .or(session_tier)
+                .map(multicc_core::smart_routing::failover_inherited_verdict)
         } else {
             match multicc_core::smart_routing::aux_gate(&gate_probe, session_tier) {
                 multicc_core::smart_routing::AuxGate::Skip => None,
@@ -561,7 +667,7 @@ impl Provider {
             routing["customRules"].as_str(),
         );
         let Some(picked) = result.chosen else {
-            return Ok(None);
+            return Ok(SmartCrossCliDecision::Exhausted);
         };
         let tier_str = result.demand.tier.as_str().to_owned();
         let effective_eval_model = matches!(result.demand.source.as_str(), "aux" | "hybrid")
@@ -596,7 +702,7 @@ impl Provider {
             }
         }
         let target_cli = multicc_core::cli_capability::name_of(&picked.cli);
-        Ok(Some(SmartCrossCliPlan {
+        Ok(SmartCrossCliDecision::Selected(SmartCrossCliPlan {
             cli: target_cli,
             provider_id: picked.provider_id,
             model: picked.model,
@@ -629,6 +735,10 @@ impl Provider {
                     else {
                         return Err("provider_not_found".to_string());
                     };
+                    let fallback_name = config["name"]
+                        .as_str()
+                        .unwrap_or(&plan_owned.provider_id)
+                        .to_owned();
                     let mut p = Self::configured_claude(
                         config,
                         plan_owned.provider_id.clone(),
@@ -640,14 +750,24 @@ impl Provider {
                         if let Some(effort) = plan_owned.effort.clone() {
                             provider.effort = Some(effort);
                         }
+                    } else {
+                        p = Some(Self::make_native_claude_official(
+                            &root,
+                            plan_owned.provider_id.clone(),
+                            fallback_name,
+                            plan_owned.model.clone(),
+                            plan_owned.effort.clone(),
+                        ));
                     }
                     Ok(p)
                 })
                 .await
                 .map_err(|error| error.to_string())??;
                 if let Some(provider) = loaded.as_mut() {
-                    provider.subagent =
-                        Self::load_claude_subagent(&app.data_root, &app.home_dir, record).await;
+                    if !provider.is_native_claude_official() {
+                        provider.subagent =
+                            Self::load_claude_subagent(&app.data_root, &app.home_dir, record).await;
+                    }
                 }
                 loaded
             }
@@ -659,7 +779,7 @@ impl Provider {
                         plan.effort.clone(),
                     ))
                 } else {
-                    tokio::task::spawn_blocking(move || {
+                    let mut loaded = tokio::task::spawn_blocking(move || {
                         let list = stored_catalog(&root)?.unwrap_or_default();
                         let Some(config) =
                             lookup_codex_provider(&root, &home, &list, &plan_owned.provider_id)?
@@ -679,7 +799,12 @@ impl Provider {
                         Ok(Some(p))
                     })
                     .await
-                    .map_err(|error| error.to_string())??
+                    .map_err(|error| error.to_string())??;
+                    if let Some(provider) = loaded.as_mut() {
+                        provider.subagent =
+                            Self::load_codex_subagent(&app.data_root, &app.home_dir, record).await;
+                    }
+                    loaded
                 }
             }
             lane => {
@@ -836,7 +961,44 @@ impl Provider {
     }
 
     pub(super) fn is_native_codex_official(&self) -> bool {
-        self.protocol == "codex_official"
+        self.protocol == "codex" && self.native_passthrough
+    }
+
+    pub(super) fn is_native_claude_official(&self) -> bool {
+        self.protocol == "claude" && self.native_passthrough
+    }
+
+    fn make_native_claude_official(
+        root: &Path,
+        id: String,
+        name: String,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Self {
+        let revision = provider_attempt_identity::provider_revision(&JsString::from_rust_str(
+            &format!("claude:official:{id}:{}", model.as_deref().unwrap_or("")),
+        ));
+        Self {
+            id,
+            name,
+            model,
+            effort,
+            claude_workflow: None,
+            revision,
+            provider: Value::Null,
+            env: Value::Null,
+            codex_credential: None,
+            claude_official_token: None,
+            #[cfg(test)]
+            official_base_url: None,
+            subagent: None,
+            protocol: "claude",
+            native_passthrough: true,
+            data_root: root.to_path_buf(),
+            vendor_env: Vec::new(),
+            vendor_redactions: Vec::new(),
+            smart_route: None,
+        }
     }
 
     fn make_native_codex_official(
@@ -861,7 +1023,8 @@ impl Provider {
             #[cfg(test)]
             official_base_url: None,
             subagent: None,
-            protocol: "codex_official",
+            protocol: "codex",
+            native_passthrough: true,
             data_root: root.to_path_buf(),
             vendor_env: Vec::new(),
             vendor_redactions: Vec::new(),
@@ -891,6 +1054,7 @@ impl Provider {
             official_base_url: None,
             subagent: None,
             protocol: "vendor",
+            native_passthrough: false,
             data_root: root.to_path_buf(),
             vendor_env: Vec::new(),
             vendor_redactions: Vec::new(),
@@ -914,6 +1078,7 @@ impl Provider {
             official_base_url: None,
             subagent: None,
             protocol: "vendor",
+            native_passthrough: false,
             data_root: root.to_path_buf(),
             vendor_env: plan.env,
             vendor_redactions: plan.redactions,
@@ -1257,6 +1422,7 @@ impl Provider {
                 official_base_url: None,
                 subagent: None,
                 protocol: "claude",
+                native_passthrough: false,
                 data_root: data_root.to_path_buf(),
                 vendor_env: Vec::new(),
                 vendor_redactions: Vec::new(),
@@ -1382,6 +1548,7 @@ impl Provider {
             official_base_url: None,
             subagent: None,
             protocol: "claude",
+            native_passthrough: false,
             data_root: data_root.to_path_buf(),
             vendor_env: Vec::new(),
             vendor_redactions: Vec::new(),
@@ -1641,6 +1808,7 @@ impl Provider {
             official_base_url: None,
             subagent: None,
             protocol: "codex",
+            native_passthrough: false,
             data_root: data_root.to_path_buf(),
             vendor_env: Vec::new(),
             vendor_redactions: Vec::new(),

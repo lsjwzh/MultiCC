@@ -2428,3 +2428,12 @@ fn unmeasured_remote_shared_agy_is_treated_as_subscription() {
     assert!(health.usable);
     assert!(health.is_subscription);
 }
+
+#[test]
+fn failover_inherited_verdict_preserves_current_turn_tier_with_dedicated_code() {
+    let verdict = failover_inherited_verdict(TaskTier::Frontier);
+    assert!(verdict.ok);
+    assert_eq!(verdict.tier, Some(TaskTier::Frontier));
+    assert_eq!(verdict.code.as_deref(), Some("failover_inherit"));
+    assert_eq!(verdict.source.as_deref(), Some("inherited"));
+}

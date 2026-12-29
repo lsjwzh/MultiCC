@@ -155,6 +155,21 @@ pub fn inherited_verdict(tier: TaskTier) -> ExternalVerdict {
     }
 }
 
+/// 失败重试（无自定义规则）时合成的继承判定：免调二次 Aux，沿用本轮（或会话）难度档位并交给本地智能打分。
+pub fn failover_inherited_verdict(tier: TaskTier) -> ExternalVerdict {
+    ExternalVerdict {
+        ok: true,
+        source: Some("inherited".to_string()),
+        tier: Some(tier),
+        complexity_score: Some(default_complexity_for_tier(tier)),
+        confidence: Some(0.85),
+        code: Some("failover_inherit".to_string()),
+        latency_ms: Some(0.0),
+        reason: Some("失败重试，沿用本轮任务难度并由本地智能打分选备选线路".to_string()),
+        ..Default::default()
+    }
+}
+
 /// 根据当前候选池构建传给 Aux AI 的「线路 + 模型智能表 + 推理强度（effort）表 + 额度」清单。
 /// Which lines a smart pick may land on, before any task is scored. `select_best`
 /// and the Aux candidate table read this one rule set, so the evaluator is never
