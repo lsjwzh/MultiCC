@@ -45,3 +45,9 @@
 - 每次升级 `@anthropic-ai/claude-agent-sdk` 及 Rust `claude_lane` 协议基线（`SDK_VERSION` / `SUPPORTED_CLI_VERSION`）时，必须保证至少向后兼容到距升级日期 **3 个月前** 的 Claude Code CLI 版本，不得只按最新单一版本硬切。
 - 升级前需对比目标版本与至少 3 个月前历史版本的 `sdk.mjs` / `sdk.d.ts`（CLI flag、环境变量、控制请求及 `control_response` 信封差异），同步维护 `native/core/src/claude_lane.rs` 中的 `MIN_SUPPORTED_CLI_VERSION` 与 `PeerProtocol` 运行时版本/能力协商降级（在 `initialize` 应答与 `system/init` 兜底中识别对端版本和 `capabilities`，对新字段与新控制请求做门控）。
 - 同步更新 `docs/claude-lane-protocol.md` 的兼容性复测记录，并补充覆盖 3 个月旧版 CLI 的 Rust 单元测试与 `claude_process` 集成测试。
+
+## 前端 Demo 与页面预览发布
+
+- 需要向用户提供前端/交互 Demo、报表、图表或临时 HTML 预览页时，优先使用 `multicc-artifact` 技能（`artifact page` / `artifact file`）发布到 MultiCC，并在回复中提供其输出的相对路径链接（`/artifacts/<id>/...`）。
+- 禁止输出模型平台自带的原生预览卡片或内部占位符链接（如 `googleusercontent.com/immersive_entry_chip/...`），MultiCC 客户端无法解析此类卡片。
+- 若需演示接通真实后端的动态页面，请启动本地预览服务并按 `multicc-service-publish` 与文档登记规则处理。
