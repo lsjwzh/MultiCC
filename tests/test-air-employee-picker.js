@@ -204,3 +204,129 @@ test('任务页头虚拟员工徽章支持为已有任务指派和切换员工',
   assert.equal(calls.at(-1).url, '/api/air/tasks/tsk_1/employee');
   assert.equal(calls.at(-1).payload.assigneeEmployeeId, 'emp_main');
 });
+
+test('员工抽屉复用 MultiCCRunConfig、支持技能自动帮选/全选及详情页原地修改指令', async () => {
+  class Element {
+    constructor(tag) {
+      this.tagName = tag; this.children = []; this.style = {}; this.hidden = false;
+      this.disabled = false; this._text = ''; this.isConnected = false; this.dataset = {};
+      this.value = ''; this.type = '';
+    }
+    get options() { return this.children; }
+    set textContent(v) { this._text = String(v); this.children = []; }
+    get textContent() { return this._text + this.children.map(c => c.textContent || '').join(''); }
+    append(...nodes) { for (const n of nodes) { n.isConnected = true; this.children.push(n); } }
+    replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+    setAttribute() {}
+    querySelector(selector) {
+      const cls = selector.startsWith('.') ? selector.slice(1) : null;
+      return this.children.flatMap(child => [child, ...(child.querySelectorAll?.(selector) || [])])
+        .find(child => cls ? child.className?.split(' ').includes(cls) : child.tagName === selector) || null;
+    }
+    querySelectorAll(selector) {
+      const cls = selector.startsWith('.') ? selector.slice(1) : null;
+      return this.children.flatMap(child => [child, ...(child.querySelectorAll?.(selector) || [])])
+        .filter(child => cls ? child.className?.split(' ').includes(cls) : child.tagName === selector);
+    }
+  }
+  const host = new Element('main');
+  host.isConnected = true;
+  const document = { createElement: tag => new Element(tag), getElementById: () => host };
+  const runConfigCalls = [];
+  const window = {
+    document,
+    MultiCCRunConfig: {
+      open(entry, clis, onSaved) {
+        runConfigCalls.push({ entry, clis });
+        onSaved({
+          cli: 'claude',
+          provider: 'anthropic-official',
+          providerName: 'Anthropic 官方',
+          providerSelection: { mode: 'auto', candidates: [{ cli: 'claude', providerId: 'anthropic-official', enabled: true }] },
+          model: 'claude-sonnet-4-6',
+          effort: 'high',
+        });
+      },
+      pillModel({ current }) {
+        return current?.providerSelection?.mode === 'auto'
+          ? { tone: 'auto', mark: '⚡', text: '智能切换 · 1 条' }
+          : { tone: 'fixed', mark: 'CL', text: 'Claude' };
+      },
+      pillText(view) { return view.text; },
+    },
+  };
+  const t = (key, params) => `${key}${params ? JSON.stringify(params) : ''}`;
+  const patches = [];
+  const empRecord = {
+    id: 'emp_fe', name: '林栖', avatar: '🎨', title: '前端工程师', department: '产品研发',
+    rolePrompt: '负责前端交互与页面体验', skillsPolicy: 'all', allowedSkills: [],
+    runtime: { unattendedDefault: true }, version: 5,
+  };
+  const api = async (urlPath, payload, method) => {
+    if (method === 'PATCH') { patches.push({ urlPath, payload }); empRecord.version += 1; Object.assign(empRecord, payload); return { ok: true }; }
+    if (urlPath === '/api/agent-resources/skills') {
+      return {
+        skills: [
+          { name: 'multicc-artifact', description: '发布临时网页 Demo 预览' },
+          { name: 'multicc-browser', description: '浏览器自动化与页面交互验证' },
+          { name: 'dogfood', description: '前端体验自测走查' },
+          { name: 'multicc-release', description: 'Rust 发版与构建检查' },
+        ],
+      };
+    }
+    if (urlPath === '/api/employees') return { employees: [empRecord] };
+    if (urlPath === '/api/employees/emp_fe') return { employee: empRecord, memory: { entries: [] }, suggestions: [], activeLeases: [] };
+    if (urlPath.startsWith('/api/air/page')) return { total: 0, page: 1, pages: 1, tasks: [] };
+    return { ok: true };
+  };
+  const source = fs.readFileSync(path.join(__dirname, '../public/air-employees.js'), 'utf8');
+  const Option = class extends Element { constructor(text, value) { super('option'); this.textContent = text; this.value = value; } };
+  vm.runInNewContext(source, { window, document, t, URLSearchParams, Option });
+  const all = node => [node, ...node.children.flatMap(all)];
+  const click = async node => { assert.ok(node); await node.onclick({ stopPropagation() {} }); };
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const context = { api, data: { clis: ['claude', 'codex'], cursor: 'g:1' }, isActive: () => true };
+
+  window.MultiCCAirEmployees.render(host, context);
+  await tick(); await tick();
+
+  // 卡片直接点编辑滑出抽屉
+  await click(all(host).find(n => n._text.includes('airEmpQuickEdit')));
+  await tick(); await tick();
+
+  // 1. 复用 MultiCCRunConfig 保存自动池并保留 unattendedDefault
+  await click(all(host).find(n => n._text === 'airEmpRuntimeConfigure'));
+  assert.equal(runConfigCalls.length, 1);
+  assert.match(host.textContent, /智能切换 · 1 条/);
+
+  // 2. 技能自动帮选 -> 全选 -> 清空 -> 再次自动帮选
+  await click(all(host).find(n => n._text.includes('airEmpSkillsAutoSwitch')));
+  assert.match(host.textContent, /airEmpSkillsAutoMatched/);
+  await click(all(host).find(n => n._text === 'airEmpSkillsSelectAll'));
+  assert.match(host.textContent, /airEmpSkillsSelectedCount\{"selected":4,"total":4\}/);
+  await click(all(host).find(n => n._text === 'airEmpSkillsClear'));
+  assert.match(host.textContent, /airEmpSkillsSelectedCount\{"selected":0,"total":4\}/);
+  await click(all(host).find(n => n._text.includes('airEmpSkillsAutoPick')));
+
+  const form = all(host).find(n => n.className === 'air-emp-form');
+  await form.onsubmit({ preventDefault() {} });
+  await tick(); await tick();
+  assert.equal(patches.length, 1);
+  assert.equal(patches[0].payload.runtime.cli, 'claude');
+  assert.equal(patches[0].payload.runtime.providerSelection.mode, 'auto');
+  assert.equal(patches[0].payload.runtime.unattendedDefault, true);
+  assert.equal('providerName' in patches[0].payload.runtime, false);
+  assert.equal(patches[0].payload.skillsPolicy, 'allowlist');
+  assert.ok(patches[0].payload.allowedSkills.includes('multicc-artifact'));
+
+  // 3. 详情页原地编辑角色提示词
+  await click(all(host).find(n => n._text === 'airEmpPromptQuickEdit'));
+  const ta = all(host).find(n => n.tagName === 'textarea');
+  assert.ok(ta);
+  ta.value = '更新后的工作指令';
+  await click(all(host).find(n => n._text === 'airEmpPromptSave'));
+  await tick(); await tick();
+  assert.equal(patches.length, 2);
+  assert.equal(patches[1].payload.rolePrompt, '更新后的工作指令');
+  assert.equal(patches[1].payload.expectedVersion, 6);
+});
