@@ -184,8 +184,6 @@ struct JobIdRequest {
     job_id: String,
 }
 
-
-
 /// 生成 256-bit 随机十六进制 Bearer Token（每回合一次性使用）。
 pub fn generate_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
@@ -236,10 +234,7 @@ fn push_managed_root(roots: &mut Vec<PathBuf>, candidate: &Path, canonical_home:
 
 /// 当 `local_root` 位于 git worktree（或 `<main_repo>/.multicc-worktrees/<task>`）内时，
 /// 自动探测其对应的主仓库根目录。
-fn detect_worktree_main_repo(
-    local_root: &Path,
-    canonical_home: Option<&Path>,
-) -> Option<PathBuf> {
+fn detect_worktree_main_repo(local_root: &Path, canonical_home: Option<&Path>) -> Option<PathBuf> {
     let canon = std::fs::canonicalize(local_root).ok()?;
 
     // 1. 标准 git worktree：向上查找 `.git` 文件并解析 `gitdir:` + `commondir`。
@@ -864,8 +859,7 @@ async fn handle_exec(
         .stderr(Stdio::piped())
         .kill_on_drop(!background_requested)
         .env_remove("MULTICC_HOST_EXEC_APPROVED_QUESTION");
-    cmd
-        .env_remove("MULTICC_AGY_REMOTE_ACCOUNT_JSON")
+    cmd.env_remove("MULTICC_AGY_REMOTE_ACCOUNT_JSON")
         .env_remove("MULTICC_DATA_ROOT")
         .env_remove("MULTICC_HOST_EXEC_IDENTITY")
         .env_remove("MULTICC_HOST_EXEC_TOKEN")
@@ -1171,7 +1165,6 @@ async fn handle_exec(
     )
         .into_response()
 }
-
 
 fn job_not_found(job_id: &str) -> Response {
     (
@@ -2849,8 +2842,12 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        assert!(managed.iter().any(|v| v.as_str() == Some(canon_main.as_str())));
-        assert!(managed.iter().any(|v| v.as_str() == Some(canon_other.as_str())));
+        assert!(managed
+            .iter()
+            .any(|v| v.as_str() == Some(canon_main.as_str())));
+        assert!(managed
+            .iter()
+            .any(|v| v.as_str() == Some(canon_other.as_str())));
         assert!(!managed.iter().any(|v| v.as_str() == Some("/")));
 
         // 1. Main repo: exec cwd + read + write + edit all succeed
@@ -3049,6 +3046,7 @@ mod tests {
             remote_root: "/remote/ws/demo".to_string(),
             file_mode: "remote_mcp".to_string(),
             token: token.clone(),
+            data_root: None,
             before_exec: None,
             after_exec: None,
             secrets: None,
@@ -3205,6 +3203,7 @@ mod tests {
                     remote_root: "/remote".into(),
                     file_mode: "remote_mcp".into(),
                     token: token.into(),
+                    data_root: None,
                     before_exec: None,
                     after_exec: None,
                     secrets: None,
@@ -3297,6 +3296,7 @@ mod tests {
                     remote_root: "/remote".into(),
                     file_mode: "remote_mcp".into(),
                     token: token.clone(),
+                    data_root: None,
                     before_exec: None,
                     after_exec: None,
                     secrets: None,
