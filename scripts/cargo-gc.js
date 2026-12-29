@@ -9,6 +9,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
 const HASH_SUFFIX_RE = /^(.*)-([0-9a-f]{16})(\.[^.]+)?$/;
+const BUCKET_SUFFIX_RE = /^(.*)-([0-9a-z]{13})$/;
 const DEFAULT_MIN_AGE_MINUTES = 10;
 const DEFAULT_MAX_AGE_DAYS = 14;
 const DEFAULT_KEEP_VERSIONS = 1;
@@ -102,6 +103,54 @@ function pruneDepsDir(depsDir, { nowMs, minAgeMs, maxAgeMs, keepVersions, dryRun
   }
 }
 
+function pruneIncrementalBuckets(incDir, { nowMs, minAgeMs, keepBuckets, dryRun, stats }) {
+  let crates;
+  try {
+    crates = fs.readdirSync(incDir, { withFileTypes: true });
+  } catch (_) {
+    return;
+  }
+  const groups = new Map();
+  for (const crate of crates) {
+    if (!crate.isDirectory()) continue;
+    const match = BUCKET_SUFFIX_RE.exec(crate.name);
+    if (!match) continue;
+    const full = path.join(incDir, crate.name);
+    let stat;
+    try {
+      stat = fs.lstatSync(full);
+    } catch (_) {
+      continue;
+    }
+    const key = match[1];
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push({ full, mtimeMs: stat.mtimeMs, ageMs: nowMs - stat.mtimeMs });
+  }
+  for (const buckets of groups.values()) {
+    buckets.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (let i = 0; i < buckets.length; i += 1) {
+      const bucket = buckets[i];
+      if (bucket.ageMs < minAgeMs) continue;
+      if (i < keepBuckets) continue;
+      let locked = false;
+      let entries;
+      try {
+        entries = fs.readdirSync(bucket.full);
+      } catch (_) {
+        continue;
+      }
+      for (const name of entries) {
+        if (name.endsWith('.lock') && isLockHeld(path.join(bucket.full, name))) {
+          locked = true;
+          break;
+        }
+      }
+      if (locked) continue;
+      safeRemove(bucket.full, { dryRun, stats });
+    }
+  }
+}
+
 function pruneIncrementalDir(incDir, { nowMs, minAgeMs, maxAgeMs, keepSessions, dryRun, stats }) {
   let crates;
   try {
@@ -109,6 +158,7 @@ function pruneIncrementalDir(incDir, { nowMs, minAgeMs, maxAgeMs, keepSessions, 
   } catch (_) {
     return;
   }
+  pruneIncrementalBuckets(incDir, { nowMs, minAgeMs, keepBuckets: Math.max(1, keepSessions + 1), dryRun, stats });
   for (const crate of crates) {
     if (!crate.isDirectory()) continue;
     const crateDir = path.join(incDir, crate.name);
