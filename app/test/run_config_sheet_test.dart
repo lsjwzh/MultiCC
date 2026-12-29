@@ -2825,6 +2825,31 @@ void main() {
     expect(out.value?.provider, '');
   });
 
+  testWidgets('内置执行器选择 Command Code 本机源时，保留线路和带前缀的模型', (tester) async {
+    final out = _Captured();
+    await _open(tester, const RunConfigSheet(
+      cli: SessionCli.builtin,
+      providers: [{
+        'id': 'builtin-commandcode', 'name': 'Command Code',
+        'builtinSource': true, 'model': 'openai/gpt-5',
+        'modelOptions': ['another', 'openai/gpt-5'],
+      }],
+      provider: 'builtin-opencode-go', model: '', effort: '',
+    ), out);
+    expect(find.textContaining('线路不可用，请重新选择'), findsOneWidget);
+    final save = find.widgetWithText(ElevatedButton, '保存');
+    expect(tester.widget<ElevatedButton>(save).onPressed, isNull);
+    final picker = find.byType(DropdownButtonFormField<String>).first;
+    await tester.ensureVisible(picker);
+    await tester.tap(picker);
+    await tester.pumpAndSettle();
+    await tester.tap(find.textContaining('Command Code').last);
+    await tester.pumpAndSettle();
+    await _save(tester);
+    expect(out.value?.provider, 'builtin-commandcode');
+    expect(out.value?.model, 'openai/gpt-5');
+  });
+
   testWidgets('会话面板：从 codex-exp 换到 claude，子 agent 套上 Claude 家族默认', (
     tester,
   ) async {

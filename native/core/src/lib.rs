@@ -65,6 +65,7 @@ pub mod agy_accounts;
 pub mod agy_models;
 pub mod agy_remote;
 pub mod agy_stream;
+pub mod builtin_sources;
 pub mod cc_switch;
 pub mod claude_account_refresh;
 pub mod claude_adapter;

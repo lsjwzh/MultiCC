@@ -68,6 +68,7 @@ bool laneServesProtocol(String lane, String? protocol) {
 /// 这条线路能挂到的车道，按 [kAutoLanes] 的顺序。OpenCode 原生线路只有 opencode
 /// 能跑；其余按协议过滤。
 List<String> lanesForLine(Map<String, dynamic> provider) {
+  if (provider['builtinSource'] == true) return const ['builtin'];
   final id = provider['id']?.toString() ?? '';
   if (isOpenCodeNativeProvider(id)) return const ['opencode'];
   final vendor = vendorNativeProviderOf(id);

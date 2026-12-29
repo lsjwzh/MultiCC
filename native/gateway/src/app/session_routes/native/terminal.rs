@@ -291,13 +291,32 @@ fn check_direct_account(record: &Value) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn terminal_restart_spec(record: &Value) -> Result<TerminalSpec, String> {
+fn terminal_env(record: &Value, root: &Path) -> Vec<(OsString, Option<OsString>)> {
+    if record["cli"] != "builtin" || record["loginFlow"].is_string() {
+        return vec![];
+    }
+    let mut env = vec![("MULTICC_DATA_DIR".into(), Some(root.as_os_str().to_owned()))];
+    for key in [
+        "MULTICC_AUX_PROVIDER_ID",
+        "MULTICC_AUX_MODEL",
+        "MULTICC_AUX_PROTOCOL",
+        "AUX_AGENT_URL",
+        "AUX_AGENT_MODEL",
+        "AUX_AGENT_WIRE",
+        "AUX_AGENT_API_KEY",
+    ] {
+        env.push((key.into(), None));
+    }
+    env
+}
+
+pub(super) fn terminal_restart_spec(record: &Value, root: &Path) -> Result<TerminalSpec, String> {
     let flow = record["loginFlow"].as_str();
-    if flow.is_none() {
+    if flow.is_none() && record["cli"] != "builtin" {
         check_direct_account(record)?;
     }
     let command = super::super::terminal_command_for_session(record, TerminalOptions::default())?;
-    let mut env = Vec::new();
+    let mut env = terminal_env(record, root);
     if let Some(login_env) = record.get("loginEnv").filter(|value| !value.is_null()) {
         let values = login_env
             .as_object()
@@ -554,7 +573,7 @@ async fn launch_managed_terminal(
     cwd: &Path,
 ) -> Result<crate::terminal::TerminalHandle, String> {
     if record["loginFlow"].is_string() {
-        let mut spec = terminal_restart_spec(record)?;
+        let mut spec = terminal_restart_spec(record, &app.data_root)?;
         spec.cwd = Some(cwd.to_owned());
         return app.terminals.start(id, spec).await.map_err(|error| {
             eprintln!("[multicc-gateway] could not start login terminal {id}: {error}");
@@ -565,7 +584,7 @@ async fn launch_managed_terminal(
     let cli = text(&record["cli"]);
     let base_command =
         super::super::terminal_command_for_session(record, TerminalOptions::default())?;
-    let mut env: Vec<(OsString, Option<OsString>)> = Vec::new();
+    let mut env = terminal_env(record, &app.data_root);
     let backend = if cfg!(unix) && resolve_executable_path(OsStr::new("tmux")).is_ok() {
         TerminalBackend::Tmux
     } else {
@@ -790,6 +809,34 @@ pub(in crate::app::session_routes) async fn attach_or_start_terminal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builtin_terminal_keeps_fixed_source_and_data_root() {
+        let mut record = json!({"cli":"builtin","provider":"builtin-commandcode","model":"deepseek/test","cliSessionId":"abc"});
+        let cmd = super::super::super::terminal_command_for_session(
+            &record,
+            TerminalOptions {
+                executable: Some(OsStr::new("multicc")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (flag, value) in [
+            ("--provider", "builtin-commandcode"),
+            ("--model", "deepseek/test"),
+            ("--session", "abc"),
+        ] {
+            assert!(cmd
+                .args
+                .windows(2)
+                .any(|pair| pair[0] == flag && pair[1] == value));
+        }
+        let env = terminal_env(&record, Path::new("root"));
+        assert!(env.contains(&("MULTICC_DATA_DIR".into(), Some("root".into()))));
+        assert!(env.contains(&("MULTICC_AUX_PROVIDER_ID".into(), None)));
+        record["providerSelection"] = json!({"mode":"auto"});
+        assert!(terminal_restart_spec(&record, Path::new("root")).is_err());
+    }
 
     #[test]
     fn direct_terminal_never_falls_back_to_an_unselected_account() {

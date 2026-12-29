@@ -8,6 +8,48 @@ const assert = require('node:assert/strict');
 
 const run = require('../public/run-config');
 
+test('内置执行器本机源只用该线路的模型，手选后保留线路和原始模型 ID', async () => {
+  const catalog = require('../public/provider-catalog');
+  const ai = require('../public/chat-ai-config');
+  const controls = require('../public/run-config-controls');
+  const editor = require('../public/auto-provider-editor');
+  const local = [
+    ['builtin-opencode-go', 'OpenCode Go', 'kimi-k2.5'],
+    ['builtin-opencode', 'OpenCode Zen', 'gpt-5'],
+    ['builtin-commandcode', 'Command Code', 'openai/gpt-5'],
+    ['builtin-cc-deepseek', 'DeepSeek', 'deepseek-flash'],
+  ].map(([id, name, model]) => ({
+    id, name, appType: 'codex', compatibleClis: ['builtin'], builtinSource: true,
+    baseUrl: 'https://example.com/v1', model, modelOptions: [model, 'second'],
+  }));
+  const state = await ai.loadProviderList('builtin', {
+    providerCatalog: catalog, api: { json: async url => {
+      assert.equal(url, '/api/providers?cli=builtin');
+      return { providers: local };
+    } },
+  });
+  assert.equal(state.providers.length, local.length);
+  assert.equal(catalog.providersForCli(state, 'codex').length, 0);
+  assert.equal(editor.defaultSelection(state.providers, 'openai_responses'), null);
+  for (const provider of state.providers) {
+    const { id, model } = provider;
+    const selected = { ...state, cli: 'builtin' };
+    assert.deepEqual(ai.buildModelChoices(id, selected), [model, 'second', '__custom__']);
+    assert.equal(ai.defaultModelChoice(id, selected), model);
+    const saved = run.buildFixedPatch({ cli: 'builtin', providerId: id, model }).value;
+    assert.equal(saved.provider, id);
+    assert.equal(saved.model, model);
+    assert.equal(controls.isOriginalProviderForCli(provider, 'builtin'), false);
+    const choices = run.cliChoicesForLine(run.lineShape(id, provider));
+    assert.deepEqual(choices.filter(choice => choice.ok).map(choice => choice.cli), ['builtin']);
+    controls.createModelCatalogSync({
+      getState: () => ({ currentCli: 'builtin', providerValue: id }),
+      providerById: () => provider, providerless: () => false,
+      aiApi: { warmProviderModels: () => assert.fail('本机源无需探测通用 Provider 接口') },
+    }).warmRelay();
+  }
+});
+
 test('browser scripts load the extracted subagent summaries before run config', () => {
   const fs = require('node:fs');
   const path = require('node:path');
@@ -42,6 +84,17 @@ const anthropicLine = { id: 'zhipu', protocol: 'anthropic', hasToken: true, base
 const openaiLine = { id: 'codex-official', protocol: 'openai_responses', hasToken: true, baseUrl: 'https://chatgpt.com/backend-api/codex' };
 const noCredLine = { id: 'deepseek', protocol: 'openai_responses', hasToken: false, baseUrl: '' };
 const nativeLine = { id: 'opencode-native:opencodego', native: true };
+
+test('内置线路消失时保留禁用的原选项，明确选择默认线路后才解除', () => {
+  const id = 'builtin-commandcode';
+  const unavailable = run.missingBuiltinLine('builtin', id, [{ id: 'other' }]);
+  assert.equal(unavailable.value, id);
+  assert.equal(unavailable.disabled, true);
+  assert.match(unavailable.label, /重新选择/);
+  assert.equal(run.missingBuiltinLine('builtin', '', []), null);
+  assert.equal(run.missingBuiltinLine('builtin', id, [{ id }]), null);
+  assert.equal(run.missingBuiltinLine('codex', id, []), null);
+});
 
 test('内置执行器默认跟随 AI 助手，官方账号仅在显式选择时保存', () => {
   const catalog = require('../public/provider-catalog');

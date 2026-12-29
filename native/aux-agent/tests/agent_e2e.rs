@@ -45,6 +45,75 @@ async fn start_mock(router: Router) -> (String, tokio::task::JoinHandle<()>) {
     (origin, handle)
 }
 
+#[tokio::test]
+async fn builtin_custom_sources_reach_their_own_endpoints_with_explicit_models() {
+    let home = temp_dir("builtin-custom");
+    let (origin,server) = start_mock(Router::new().route("/v1/chat/completions",post(
+        |headers:axum::http::HeaderMap,Json(body):Json<Value>| async move {
+            assert_eq!(headers["authorization"],"Bearer test-command-key");
+            assert_eq!(body["model"],"vendor/chat");
+            Json(json!({"choices":[{"message":{"role":"assistant","content":"chat-pass"},"finish_reason":"stop"}]}))
+        }
+    )).route("/v1/responses",post(
+        |headers:axum::http::HeaderMap,Json(body):Json<Value>| async move {
+            assert_eq!(headers["authorization"],"Bearer test-open-key");
+            assert_eq!(body["model"],"gpt-example");
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output_text\":\"responses-pass\"}}\n\ndata: [DONE]\n\n"
+        }
+    ))).await;
+    for (file, source, id, model, expected) in [
+        (
+            ".commandcode/providers.json",
+            json!({"api":"openai-completions","baseURL":format!("{origin}/v1"),"apiKey":"test-command-key"}),
+            "builtin-cc-local",
+            "vendor/chat",
+            "chat-pass",
+        ),
+        (
+            ".config/opencode/opencode.json",
+            json!({"npm":"@ai-sdk/openai","options":{"baseURL":format!("{origin}/v1"),"apiKey":"test-open-key"}}),
+            "builtin-oc-local",
+            "gpt-example",
+            "responses-pass",
+        ),
+    ] {
+        let path = home.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, json!({"provider":{"local":source}}).to_string()).unwrap();
+        let result = tokio::process::Command::new(env!("CARGO_BIN_EXE_multicc-aux-agent"))
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env_remove("OPENCODE_API_KEY")
+            .env_remove("COMMAND_CODE_API_KEY")
+            .env_remove("CMD_API_KEY")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("AUX_AGENT_URL", "http://127.0.0.1:1")
+            .env("AUX_AGENT_MODEL", "ignored")
+            .arg("--data-root")
+            .arg(&home)
+            .args([
+                "--provider",
+                id,
+                "--model",
+                model,
+                "--profile",
+                "none",
+                "--json",
+                "-p",
+                "reply",
+            ])
+            .output()
+            .await
+            .unwrap();
+        let out = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && out.contains(expected), "{out}");
+        assert!(!out.contains("-key"));
+    }
+    server.abort();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 fn target_for(origin: &str, path: &str, protocol: &str, wire: &str) -> ResolvedAuxTarget {
     ResolvedAuxTarget {
         protocol: protocol.into(),
@@ -369,11 +438,20 @@ async fn responses_sse_wire_handles_function_call_and_output() {
                         }
                     })
                 };
-                let sse_body = format!("data: {event}\n\ndata: [DONE]\n\n");
+                let (content_type, response_body) = if n == 0 {
+                    (
+                        "application/json",
+                        format!(
+                            "\u{feff}: heartbeat\r\n\r\ndata: {event}\r\n\r\ndata: [DONE] \r\n\r\n"
+                        ),
+                    )
+                } else {
+                    ("text/event-stream", event["response"].to_string())
+                };
                 (
                     StatusCode::OK,
-                    [(header::CONTENT_TYPE, "text/event-stream")],
-                    sse_body,
+                    [(header::CONTENT_TYPE, content_type)],
+                    response_body,
                 )
                     .into_response()
             }

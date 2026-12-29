@@ -1,11 +1,9 @@
 //! OpenCode configuration and model names, and the local AGY ACP listing.
-use regex::Regex;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::OnceLock,
     time::Duration,
 };
 use tokio::{
@@ -52,13 +50,59 @@ fn providers(home: &Path) -> impl Iterator<Item = Value> + '_ {
 }
 
 pub fn read_open_code_providers(file: &Path) -> Option<Value> {
-    static BLOCK: OnceLock<Regex> = OnceLock::new();
-    static LINE: OnceLock<Regex> = OnceLock::new();
-    let block = BLOCK.get_or_init(|| Regex::new(r"(?s)/\*.*?\*/").unwrap());
-    let line = LINE.get_or_init(|| Regex::new(r"(?m)^\s*//[^\r\n]*").unwrap());
-    let raw = std::fs::read_to_string(file).ok()?;
-    let stripped = block.replace_all(&raw, "");
-    let value: Value = serde_json::from_str(&line.replace_all(&stripped, "")).ok()?;
+    let mut raw = std::fs::read(file).ok()?;
+    let mut cursor = if raw.starts_with(b"\xef\xbb\xbf") {
+        3
+    } else {
+        0
+    };
+    let start = cursor;
+    let mut comma = None;
+    while cursor < raw.len() {
+        match raw[cursor] {
+            b'"' => {
+                comma = None;
+                cursor += 1;
+                while cursor < raw.len() {
+                    match raw[cursor] {
+                        b'"' => break,
+                        b'\\' => cursor += 1,
+                        _ => {}
+                    }
+                    cursor += 1;
+                }
+            }
+            b'/' if raw.get(cursor + 1) == Some(&b'/') => {
+                let from = cursor;
+                while cursor < raw.len() && !matches!(raw[cursor], b'\n' | b'\r') {
+                    cursor += 1;
+                }
+                raw[from..cursor].fill(b' ');
+                continue;
+            }
+            b'/' if raw.get(cursor + 1) == Some(&b'*') => {
+                let end = cursor
+                    + 2
+                    + raw[cursor + 2..]
+                        .windows(2)
+                        .position(|pair| pair == b"*/")?
+                    + 2;
+                raw[cursor..end].fill(b' ');
+                cursor = end;
+                continue;
+            }
+            b',' => comma = Some(cursor),
+            b']' | b'}' => {
+                if let Some(index) = comma.take() {
+                    raw[index] = b' ';
+                }
+            }
+            byte if byte.is_ascii_whitespace() => {}
+            _ => comma = None,
+        }
+        cursor += 1;
+    }
+    let value: Value = serde_json::from_slice(&raw[start..]).ok()?;
     value
         .get("provider")
         .filter(|provider| provider.is_object() || provider.is_array())

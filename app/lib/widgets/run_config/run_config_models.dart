@@ -71,6 +71,13 @@ List<String> runModelChoices(
       break;
     }
   }
+  if (cli == SessionCli.builtin && resolved?['builtinSource'] == true) {
+    final models = <String>{
+      if (resolved?['model'] is String) resolved!['model'] as String,
+      ...(resolved?['modelOptions'] as List? ?? const []).whereType<String>(),
+    }..removeWhere((model) => model.trim().isEmpty || model == '__custom__');
+    return models.isEmpty ? [''] : models.toList();
+  }
   if (cli.isCodexFamily &&
       (resolved == null || resolved['isOfficial'] == true)) {
     return CodexModelsService.options().map((entry) => entry.key).toList();

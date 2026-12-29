@@ -1346,7 +1346,7 @@
   // 主 CLI 配原始 provider：managed provider 只归属自身 appType 对应的主 CLI
   // （claude / codex），不向 zcode / kimi / dsh / grok / opencode 重复展开借用条目。
   function isOriginalProviderForCli(provider, cli) {
-    if (!provider || typeof provider !== 'object') return false;
+    if (!provider || typeof provider !== 'object' || provider.builtinSource) return false;
     const lane = String(cli || '').trim();
     const appType = String(provider.appType || '').trim();
     if (lane === 'claude' || lane === 'claude-exp') return !appType || appType === 'claude';
@@ -1723,7 +1723,7 @@
       const { closed, open, epoch, currentCli, providerValue } = getState();
       if (closed || providerless(currentCli) || !providerValue) return;
       const provider = providerById(currentCli, providerValue);
-      if (!provider || provider.virtual || provider.isOfficial || !provider.baseUrl) return;
+      if (!provider || provider.builtinSource || provider.virtual || provider.isOfficial || !provider.baseUrl) return;
       if (provider.aliasMap && Object.keys(provider.aliasMap).length) return;
       if (typeof aiApi.warmProviderModels !== 'function') return;
       const marker = epoch;

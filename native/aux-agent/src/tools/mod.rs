@@ -17,6 +17,19 @@ use std::{
 pub const DEFAULT_MAX_READ_BYTES: usize = 12 * 1024;
 pub const DEFAULT_MAX_READ_LINES: usize = 200;
 pub const DEFAULT_MAX_BASH_BYTES: usize = 8 * 1024;
+const PROVIDER_ENV: [&str; 5] = [
+    "OPENCODE_API_KEY",
+    "MULTICC_OPENCODE_ACCOUNT_KEY",
+    "COMMAND_CODE_API_KEY",
+    "CMD_API_KEY",
+    "AUX_AGENT_API_KEY",
+];
+
+fn remove_provider_env(command: &mut std::process::Command) {
+    for key in PROVIDER_ENV {
+        command.env_remove(key);
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ToolContext {
@@ -55,19 +68,27 @@ impl ToolContext {
     }
 
     pub fn from_config(cfg: &AgentConfig) -> Self {
+        let mut redactions = cfg.redactions.clone();
+        for key in PROVIDER_ENV {
+            if let Ok(secret) = std::env::var(key) {
+                if !secret.trim().is_empty() && !redactions.contains(&secret) {
+                    redactions.push(secret);
+                }
+            }
+        }
         Self {
             cwd: cfg.cwd.clone(),
             command_timeout_ms: cfg.command_timeout_ms,
             max_read_bytes: DEFAULT_MAX_READ_BYTES,
             max_read_lines: DEFAULT_MAX_READ_LINES,
             max_bash_bytes: DEFAULT_MAX_BASH_BYTES,
-            redact_outputs: cfg.profile.is_diagnostic() || !cfg.redactions.is_empty(),
+            redact_outputs: cfg.profile.is_diagnostic() || !redactions.is_empty(),
             data_root: cfg.data_root.clone(),
             home_dir: cfg.home_dir.clone(),
             package_root: cfg.package_root.clone(),
             session_id: cfg.session_id.clone(),
             allowed_edit_roots: cfg.allowed_edit_roots.clone(),
-            redactions: cfg.redactions.clone(),
+            redactions,
             actions: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -204,7 +225,7 @@ pub async fn execute_tool(
             format!("denied {name}"),
         );
     }
-    match name {
+    let mut result = match name {
         "read" => read::run(ctx, args).await,
         "write" => write::run(ctx, args).await,
         "edit" => edit::run(ctx, args).await,
@@ -212,7 +233,12 @@ pub async fn execute_tool(
         "diagnose" => diagnose::run(ctx, args).await,
         "autofix" => diagnose::run_autofix(ctx, args).await,
         _ => ToolOutput::err(format!("Unknown tool `{name}`"), format!("unknown {name}")),
+    };
+    if ctx.redact_outputs {
+        result.content = redact_secrets(&result.content, &ctx.redactions);
+        result.summary = redact_secrets(&result.summary, &ctx.redactions);
     }
+    result
 }
 
 /// UTF-8 safe head+tail truncation so large outputs never blow up context tokens.
@@ -291,7 +317,7 @@ pub fn redact_secrets(text: &str, extra_secrets: &[String]) -> String {
         }
     }
     // Redact sensitive key=value or "KEY": "value" lines.
-    for key in [
+    for key in PROVIDER_ENV.into_iter().chain([
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
         "OPENAI_API_KEY",
@@ -299,7 +325,8 @@ pub fn redact_secrets(text: &str, extra_secrets: &[String]) -> String {
         "accessToken",
         "refreshToken",
         "id_token",
-    ] {
+        "apiKey",
+    ]) {
         let mut search_from = 0usize;
         while let Some(rel) = out[search_from..].find(key) {
             let key_end = search_from + rel + key.len();
@@ -337,4 +364,26 @@ pub fn redact_secrets(text: &str, extra_secrets: &[String]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_secrets_are_removed_from_commands_and_tool_text() {
+        let mut command = std::process::Command::new("unused");
+        for key in PROVIDER_ENV {
+            command.env(key, "provider-secret");
+        }
+        remove_provider_env(&mut command);
+        for key in PROVIDER_ENV {
+            assert!(command
+                .get_envs()
+                .any(|(name, value)| name == key && value.is_none()));
+            let output = redact_secrets(&format!("{key}=provider-secret"), &[]);
+            assert!(!output.contains("provider-secret"));
+        }
+        assert!(!redact_secrets(r#"{"apiKey":"provider-secret"}"#, &[]).contains("provider-secret"));
+    }
 }

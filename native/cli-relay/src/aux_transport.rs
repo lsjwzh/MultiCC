@@ -14,7 +14,7 @@ use std::{
 
 static SHARED_DIRECT_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
-fn direct_client() -> Result<reqwest::Client, String> {
+pub(crate) fn direct_client() -> Result<reqwest::Client, String> {
     if let Some(client) = SHARED_DIRECT_CLIENT.get() {
         return Ok(client.clone());
     }
@@ -148,6 +148,10 @@ pub fn resolve_target_for_provider(
     let id = provider_id.trim();
     if id.is_empty() {
         return resolve_target(root, home);
+    }
+    if crate::builtin_routes::use_local(root, home, id)? {
+        return crate::builtin_routes::resolve(root, home, id, model_override)
+            .map(|(_, target)| target);
     }
     let candidates: Vec<&str> = match protocol_hint
         .map(str::trim)
@@ -574,68 +578,8 @@ fn message(error: &Value, fallback: &str) -> String {
         .or(error["error"].as_str());
     sanitize_public_text(raw, fallback)
 }
-fn decode_wire_envelope(wire: &str, sse: bool, data: &str) -> Result<Value, String> {
-    let v: Value = if wire == "responses" && sse {
-        let mut completed = None;
-        let mut streamed_items: Vec<Value> = Vec::new();
-        let mut streamed_text = String::new();
-        for payload in multicc_core::aux_http::payloads(&multicc_core::js::JsString::from(data)) {
-            let data = payload.to_string_lossy();
-            let v: Value = serde_json::from_str(&data).map_err(|_| "Invalid Aux response")?;
-            match text(&v["type"]) {
-                "response.completed" | "response.incomplete" => {
-                    if v["response"].is_object() {
-                        completed = Some(v["response"].clone());
-                    } else if text(&v["type"]) == "response.incomplete" {
-                        completed = Some(json!({"status": "incomplete"}));
-                    }
-                }
-                "response.output_item.done" => {
-                    if v["item"].is_object() {
-                        streamed_items.push(v["item"].clone());
-                    }
-                }
-                "response.output_text.delta" => {
-                    if let Some(delta) = v["delta"].as_str() {
-                        streamed_text.push_str(delta);
-                    }
-                }
-                "error" | "response.failed" => {
-                    let fallback = format!("Aux {}", text(&v["type"]));
-                    return Err(if v["response"]["error"].is_object() {
-                        message(&v["response"], &fallback)
-                    } else {
-                        message(&v, &fallback)
-                    });
-                }
-                _ => (),
-            }
-        }
-        let mut env = match completed {
-            Some(resp) => resp,
-            None if !streamed_items.is_empty() || !streamed_text.is_empty() => {
-                json!({"status": "completed"})
-            }
-            None => return Err("Aux Responses stream disconnected before completion".into()),
-        };
-        if env["output"].as_array().is_none_or(|arr| arr.is_empty()) && !streamed_items.is_empty() {
-            env["output"] = Value::Array(streamed_items);
-        }
-        if env["output_text"].as_str().is_none_or(|s| s.is_empty()) && !streamed_text.is_empty() {
-            env["output_text"] = Value::String(streamed_text);
-        }
-        env
-    } else {
-        serde_json::from_str(data).map_err(|_| "Invalid Aux response")?
-    };
-    if !v["error"].is_null() {
-        return Err(message(&v, "Aux response failed"));
-    }
-    if v["status"].as_str() == Some("failed") {
-        return Err(format!("Aux response {}", text(&v["status"])));
-    }
-    Ok(v)
-}
+mod envelope;
+use envelope::decode_wire_envelope;
 
 fn parse(wire: &str, sse: bool, data: &str) -> Result<String, String> {
     let v = decode_wire_envelope(wire, sse, data)?;
@@ -815,7 +759,9 @@ async fn send_raw_once(
         };
         return Err((Some(code), redact(msg)));
     }
-    decode_wire_envelope(wire, sse, &raw_body).map_err(|e| (None, redact(e)))
+    let data = std::str::from_utf8(&data)
+        .map_err(|_| (None, "Aux 响应不是有效 UTF-8，请检查上游编码".to_owned()))?;
+    decode_wire_envelope(wire, sse, data).map_err(|e| (None, redact(e)))
 }
 
 async fn send_once(
@@ -886,7 +832,9 @@ async fn send_once(
         };
         return Err((Some(code), redact(msg)));
     }
-    parse(wire, sse, &raw_body)
+    let data = std::str::from_utf8(&data)
+        .map_err(|_| (None, "Aux 响应不是有效 UTF-8，请检查上游编码".to_owned()))?;
+    parse(wire, sse, data)
         .map(redact)
         .map_err(|e| (None, redact(e)))
 }
