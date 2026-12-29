@@ -335,9 +335,7 @@ pub(super) async fn pick_next_proxy_claude_provider(
                     else {
                         return None;
                     };
-                    let Some(plan) = decision.into_plan() else {
-                        return None;
-                    };
+                    let plan = decision.into_plan()?;
                     // 若用户自定义规则把其他 CLI（如 agy/codex）排在剩余 Claude 线路之前，
                     // 代理层让渡给轮次级中途续接切线，避免越权消耗中转站额度。
                     if plan.cli != "claude" {
