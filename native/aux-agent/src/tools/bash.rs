@@ -128,9 +128,7 @@ pub async fn run(ctx: &ToolContext, args: &Value) -> ToolOutput {
         Some("builtin"),
     );
     let effective_command: std::borrow::Cow<'_, str> = match policy_decision {
-        multicc_core::session_policy::PolicyDecision::Allow => {
-            std::borrow::Cow::Borrowed(command)
-        }
+        multicc_core::session_policy::PolicyDecision::Allow => std::borrow::Cow::Borrowed(command),
         multicc_core::session_policy::PolicyDecision::Rewrite {
             command: rewritten, ..
         } => std::borrow::Cow::Owned(rewritten),
@@ -317,12 +315,18 @@ mod tests {
     #[tokio::test]
     async fn bash_seatbelt_is_opt_in_and_preserves_normal_commands() {
         let out = run(&test_ctx(), &json!({"command": "echo hello"})).await;
-        assert!(!out.is_error, "normal command should succeed: {}", out.content);
+        assert!(
+            !out.is_error,
+            "normal command should succeed: {}",
+            out.content
+        );
         assert!(out.content.contains("hello"));
         // Seatbelt defaults to off unless MULTICC_SESSION_SANDBOX=1 so setuid
         // commands like /bin/ps and nested sandboxes are not broken.
         if std::env::var(multicc_core::session_policy::SANDBOX_ENV).is_err() {
-            assert!(!multicc_core::session_policy::should_sandbox_leaf_command("echo hi"));
+            assert!(!multicc_core::session_policy::should_sandbox_leaf_command(
+                "echo hi"
+            ));
         }
     }
 }

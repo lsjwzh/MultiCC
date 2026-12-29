@@ -74,9 +74,9 @@ impl CaptureTarget {
                 let mcu_q = shell_quote(&mcu.to_string_lossy());
                 let out_q = shell_quote(out_path);
                 match crop {
-                    Some((x, y, w, h)) => {
-                        Some(format!("bash {mcu_q} --agent-only snap-hires {out_q} {w} {h} {x} {y}"))
-                    }
+                    Some((x, y, w, h)) => Some(format!(
+                        "bash {mcu_q} --agent-only snap-hires {out_q} {w} {h} {x} {y}"
+                    )),
                     None => Some(format!("bash {mcu_q} --agent-only snap {out_q}")),
                 }
             }
@@ -144,10 +144,7 @@ pub fn inspect_command(command: &str) -> CommandAction {
 }
 
 /// Deterministic in-process command inspection for unit tests and host runners.
-pub fn inspect_command_with_target(
-    command: &str,
-    target: Option<&CaptureTarget>,
-) -> CommandAction {
+pub fn inspect_command_with_target(command: &str, target: Option<&CaptureTarget>) -> CommandAction {
     if command.trim().is_empty() {
         return CommandAction::Allow;
     }
@@ -204,7 +201,11 @@ pub fn evaluate_pre_tool_use_with_target(
 fn evaluate_pre_tool_use_structured(
     stdin_json: &str,
     target: Option<&CaptureTarget>,
-) -> Option<(String, crate::session_policy::PolicyDecision, Option<String>)> {
+) -> Option<(
+    String,
+    crate::session_policy::PolicyDecision,
+    Option<String>,
+)> {
     let payload: Value = serde_json::from_str(stdin_json).ok()?;
     let tool_name = payload
         .get("tool_name")
@@ -270,7 +271,13 @@ fn evaluate_pre_tool_use_structured(
 fn is_shell_tool(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_lowercase().as_str(),
-        "bash" | "shell" | "shell_command" | "exec_command" | "local_shell" | "run_command" | "terminal"
+        "bash"
+            | "shell"
+            | "shell_command"
+            | "exec_command"
+            | "local_shell"
+            | "run_command"
+            | "terminal"
     )
 }
 
@@ -327,7 +334,10 @@ fn apply_rewrites(src: &str, spans: &[RewriteSpan]) -> Option<String> {
     }
     let mut out = src.to_string();
     for span in ordered.into_iter().rev() {
-        if span.end > out.len() || !out.is_char_boundary(span.start) || !out.is_char_boundary(span.end) {
+        if span.end > out.len()
+            || !out.is_char_boundary(span.start)
+            || !out.is_char_boundary(span.end)
+        {
             return None;
         }
         out.replace_range(span.start..span.end, &span.replacement);
@@ -549,10 +559,8 @@ fn analyze_segment(
             out.violations.push(Violation::Cliclick);
         }
         "python" | "python3" | "swift" | "swiftc" | "osacompile" => {
-            let is_inline = exe == "osacompile"
-                || args
-                    .iter()
-                    .any(|t| matches!(t.text.as_str(), "-c" | "-e"));
+            let is_inline =
+                exe == "osacompile" || args.iter().any(|t| matches!(t.text.as_str(), "-c" | "-e"));
             if is_inline && args.iter().any(|t| contains_capture_api(&t.text)) {
                 out.violations.push(Violation::InlineCaptureApi);
             }
@@ -881,7 +889,10 @@ fn lex_shell(input: &str) -> Vec<Token> {
         let mut had_quotes = false;
         while i < bytes.len() {
             let b = bytes[i];
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>') {
+            if matches!(
+                b,
+                b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>'
+            ) {
                 break;
             }
             if b == b'\'' {
@@ -1015,7 +1026,9 @@ mod tests {
     use super::*;
 
     fn mcu_target() -> CaptureTarget {
-        CaptureTarget::McuScript(PathBuf::from("/home/u/.agents/skills/multicc-computer-use/scripts/mcu.sh"))
+        CaptureTarget::McuScript(PathBuf::from(
+            "/home/u/.agents/skills/multicc-computer-use/scripts/mcu.sh",
+        ))
     }
 
     fn hook_input(tool: &str, command: &str) -> String {
@@ -1035,8 +1048,9 @@ mod tests {
         // Single simple screencapture wrapped in `zsh -lc` rewrites to `--agent-only`
         // and deliberately omits `permissionDecision: "allow"` so native approval persists.
         let single = "/bin/zsh -lc 'screencapture -x /tmp/eronmind/a.png'";
-        let out = evaluate_pre_tool_use_with_target(&hook_input("Bash", single), Some(&mcu_target()))
-            .expect("should auto-rewrite");
+        let out =
+            evaluate_pre_tool_use_with_target(&hook_input("Bash", single), Some(&mcu_target()))
+                .expect("should auto-rewrite");
         let parsed: Value = serde_json::from_str(&out).unwrap();
         let h = &parsed["hookSpecificOutput"];
         assert_eq!(h["hookEventName"], "PreToolUse");
@@ -1048,14 +1062,18 @@ mod tests {
         assert!(updated_cmd.contains("mcu.sh"), "got: {updated_cmd}");
         assert!(updated_cmd.contains("--agent-only"), "got: {updated_cmd}");
         assert!(updated_cmd.contains("snap"), "got: {updated_cmd}");
-        assert!(updated_cmd.contains("/tmp/eronmind/a.png"), "got: {updated_cmd}");
+        assert!(
+            updated_cmd.contains("/tmp/eronmind/a.png"),
+            "got: {updated_cmd}"
+        );
         assert!(!updated_cmd.contains("screencapture"), "got: {updated_cmd}");
         assert_eq!(h["updatedInput"]["description"], "test cmd");
 
         // Compound command chains containing screencapture are denied (never auto-allowed).
         let compound = "/bin/zsh -lc 'mkdir -p /tmp/eronmind && screencapture -x /tmp/eronmind/a.png && ls -la /tmp/eronmind/a.png'";
-        let out = evaluate_pre_tool_use_with_target(&hook_input("Bash", compound), Some(&mcu_target()))
-            .expect("compound chain should deny");
+        let out =
+            evaluate_pre_tool_use_with_target(&hook_input("Bash", compound), Some(&mcu_target()))
+                .expect("compound chain should deny");
         let parsed: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["hookSpecificOutput"]["permissionDecision"], "deny");
     }
@@ -1092,8 +1110,11 @@ mod tests {
     #[test]
     fn denies_osascript_even_when_paired_with_screencapture() {
         let cmd = r#"/bin/zsh -lc "osascript -e 'tell application \"Google Chrome\" to activate' && screencapture -x /tmp/now.png""#;
-        let out = evaluate_pre_tool_use_with_target(&hook_input("exec_command", cmd), Some(&mcu_target()))
-            .expect("should deny");
+        let out = evaluate_pre_tool_use_with_target(
+            &hook_input("exec_command", cmd),
+            Some(&mcu_target()),
+        )
+        .expect("should deny");
         let parsed: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["hookSpecificOutput"]["permissionDecision"], "deny");
         let reason = parsed["hookSpecificOutput"]["permissionDecisionReason"]
@@ -1110,8 +1131,9 @@ mod tests {
             "python3 -c 'import Quartz; Quartz.CGWindowListCreateImage(0,0,0,0)'",
             "echo $(screencapture -x /tmp/sub.png)",
         ] {
-            let out = evaluate_pre_tool_use_with_target(&hook_input("Bash", cmd), Some(&mcu_target()))
-                .unwrap_or_else(|| panic!("expected deny for: {cmd}"));
+            let out =
+                evaluate_pre_tool_use_with_target(&hook_input("Bash", cmd), Some(&mcu_target()))
+                    .unwrap_or_else(|| panic!("expected deny for: {cmd}"));
             let parsed: Value = serde_json::from_str(&out).unwrap();
             assert_eq!(
                 parsed["hookSpecificOutput"]["permissionDecision"], "deny",
@@ -1160,7 +1182,10 @@ mod tests {
     fn ignores_non_shell_tools_readonly_mentions_and_heredocs_but_blocks_inline_bypass() {
         // Non-shell tools pass through.
         assert_eq!(
-            evaluate_pre_tool_use_with_target(&hook_input("Read", "screencapture -x /tmp/a.png"), Some(&mcu_target())),
+            evaluate_pre_tool_use_with_target(
+                &hook_input("Read", "screencapture -x /tmp/a.png"),
+                Some(&mcu_target())
+            ),
             None
         );
         // Searching, reading files, or writing heredoc docs mentioning guarded names passes through.
@@ -1184,7 +1209,11 @@ mod tests {
             "export MULTICC_DESKTOP_GUARD_BYPASS=1; osascript -e 'return 1'",
         ] {
             assert!(
-                evaluate_pre_tool_use_with_target(&hook_input("Bash", bypass_attempt), Some(&mcu_target())).is_some(),
+                evaluate_pre_tool_use_with_target(
+                    &hook_input("Bash", bypass_attempt),
+                    Some(&mcu_target())
+                )
+                .is_some(),
                 "inline bypass attempt must not pass through: {bypass_attempt}"
             );
         }
