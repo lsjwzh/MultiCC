@@ -224,10 +224,9 @@ fn evaluate_pre_tool_use_structured(
         ("command", cmd)
     } else if let Some(cmd) = input_obj.get("CommandLine").and_then(Value::as_str) {
         ("CommandLine", cmd)
-    } else if let Some(cmd) = input_obj.get("cmd").and_then(Value::as_str) {
-        ("cmd", cmd)
     } else {
-        return None;
+        let cmd = input_obj.get("cmd").and_then(Value::as_str)?;
+        ("cmd", cmd)
     };
 
     let decision = crate::session_policy::evaluate_command_with_target(command, target);
@@ -591,8 +590,10 @@ fn find_shell_c_arg<'a>(args: &[&'a Token]) -> Option<&'a Token> {
 /// `mcu.sh snap` / `mcu.sh snap-hires`. Any interactive, window, clipboard,
 /// video, multi-display (`-D2`, `-D$d`), or variable-path call returns `None`
 /// so the hook denies it instead of producing a broken rewrite.
-fn parse_simple_screencapture(args: &[&Token]) -> Option<(String, Option<(u32, u32, u32, u32)>)> {
-    let mut crop: Option<(u32, u32, u32, u32)> = None;
+type CropRect = (u32, u32, u32, u32);
+
+fn parse_simple_screencapture(args: &[&Token]) -> Option<(String, Option<CropRect>)> {
+    let mut crop: Option<CropRect> = None;
     let mut output: Option<String> = None;
     let mut i = 0usize;
     while i < args.len() {

@@ -18,13 +18,16 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
+#[cfg(target_os = "macos")]
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Relative path under `<data_root>` for the structured policy audit log.
 pub const AUDIT_LOG_REL: &str = "logs/session-policy-audit.jsonl";
 
 /// Sidecar lock file used to serialize multi-process audit appends & rotations.
+#[cfg(unix)]
 const AUDIT_LOCK_REL: &str = "logs/.session-policy-audit.lock";
 
 /// Relative path under `<data_root>` for the macOS Seatbelt boundary profile.
@@ -279,6 +282,7 @@ fn acquire_audit_file_lock(data_root: &Path) -> Option<FileLockGuard> {
     }
     let file = OpenOptions::new()
         .create(true)
+        .truncate(true)
         .read(true)
         .write(true)
         .mode(0o600)
