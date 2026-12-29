@@ -26,6 +26,7 @@ test('air-console-workbench.css obeys paint budget and hides duplicate desktop p
   assert.match(codeOnly, /body\.air-console-workbench \.console-priority\s*\{\s*display:\s*none;/);
   assert.match(codeOnly, /body\.air-console-workbench #console-task-list\[data-wb-cols="3"\]/);
   assert.match(codeOnly, /body\.air-console-workbench #console-directory-grid\[data-wb-dir-layout="table"\]/);
+  assert.match(codeOnly, /body\.air-console-workbench #console-directory-grid\[data-wb-dir-layout="table"\] \.directory-card > button\s*\{[^}]*flex-direction:\s*row;/);
 });
 
 function makeConsoleDom() {

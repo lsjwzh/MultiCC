@@ -1100,10 +1100,12 @@ main { min-width: 0; flex: 1; display: flex; flex-direction: column; background:
 #directory-grid strong { margin-bottom: 7px; font-size: 15px; }
 #directory-grid small + small { margin-top: 9px; color: #3e75ad; }
 /* 卡片外观在 article 上：主按钮与底栏（备忘 + 快速删除）都装在卡片框里，
-   备忘不再孤悬在卡片外一行。内层按钮抹平成全透明，只留文字与点击面。 */
+   备忘不再孤悬在卡片外一行。内层按钮抹平成全透明，只留文字与点击面。
+   注意：浏览器 UA 默认把 <button> 内容垂直居中，网格同一行里内容较短的卡被
+   flex: 1 拉高后标题会往下掉、同行标题参差不齐；显式设为竖排 flex 顶部对齐。 */
 .directory-card { min-width: 0; display: flex; flex-direction: column; gap: 8px; padding: 20px; border: 1px solid var(--line); border-radius: 16px; background: #fff; box-shadow: 0 9px 30px #35577d0a; }
 .directory-card:hover { border-color: #c7ddf5; }
-.directory-card > button { flex: 1; width: 100%; min-width: 0; padding: 0; border: 0; border-radius: inherit; background: transparent; text-align: left; }
+.directory-card > button { flex: 1; display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; width: 100%; min-width: 0; padding: 0; border: 0; border-radius: inherit; background: transparent; text-align: left; }
 .directory-card > button:hover { background: transparent; border-color: transparent; }
 .directory-card-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .directory-memo { padding: 4px 0; color: var(--accent-strong); font-size: 12px; }

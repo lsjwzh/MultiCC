@@ -303,9 +303,10 @@ test('the directory card keeps its memo inside and borrows the guarded delete', 
   assert.doesNotMatch(js, /node\('a', t\('memoTitle'\), 'directory-memo'\)/);
   assert.match(admin, /MultiCCAirDirectoryCard\?\.foot\?\.\(directory/);
   assert.doesNotMatch(admin, /make\('a', t\('memoTitle'\), 'directory-memo'\)/);
-  // 卡片框在 article 上：内边距/描边/圆角都在 .directory-card，卡里的按钮抹平。
+  // 卡片框在 article 上：内边距/描边/圆角都在 .directory-card，卡里的按钮抹平并顶部对齐
+  // （防止原生 <button> 在 flex: 1 拉伸后垂直居中内容导致同行卡片标题高低不齐）。
   assert.match(css, /\.directory-card \{[^}]*padding: 20px; border: 1px solid var\(--line\); border-radius: 16px;/);
-  assert.match(css, /\.directory-card > button \{[^}]*padding: 0; border: 0;/);
+  assert.match(css, /\.directory-card > button \{[^}]*display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start;[^}]*padding: 0; border: 0;/);
   assert.match(css, /\.directory-card-foot \{ display: flex;/);
   // 删完只请外壳重取快照：拿手上这份旧 context 再画一遍，会把刚删掉的卡片画回来。
   assert.match(admin, /MultiCCAirDirectoryCard\?\.foot\?\.\(directory, \(\) => context\.refresh\?\.\(\)\)/);
