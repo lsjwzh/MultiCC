@@ -343,7 +343,7 @@
 
   function defaultCandidates(providers, protocol) {
     return providersForProtocol(providers, protocol)
-      .filter(provider => provider.isOfficial !== true)
+      .filter(provider => !provider.builtinSource && provider.isOfficial !== true)
       .slice(0, 2)
       .map((provider, index) => candidateForProvider(provider, index + 1, null));
   }

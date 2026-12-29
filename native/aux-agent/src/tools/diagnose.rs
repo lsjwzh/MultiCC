@@ -106,7 +106,9 @@ pub fn probe_host_privileges() -> Value {
         let passwordless_sudo = if is_root {
             true
         } else if find_in_path("sudo").is_some() {
-            std::process::Command::new("sudo")
+            let mut command = std::process::Command::new("sudo");
+            super::remove_provider_env(&mut command);
+            command
                 .args(["-n", "true"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -146,6 +148,7 @@ fn resolve_sys_prog(prog: &str) -> String {
 fn quick_cmd_stdout(prog: &str, args: &[&str], cwd: Option<&Path>) -> Option<String> {
     let resolved = resolve_sys_prog(prog);
     let mut cmd = std::process::Command::new(resolved);
+    super::remove_provider_env(&mut cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -584,6 +587,7 @@ async fn run_safe_cmd(
         .unwrap_or_else(|| ctx.cwd.clone());
     let resolved_prog = resolve_sys_prog(&argv[0]);
     let mut cmd = tokio::process::Command::new(&resolved_prog);
+    super::remove_provider_env(cmd.as_std_mut());
     cmd.args(&argv[1..])
         .current_dir(&dir)
         .stdin(Stdio::null())
@@ -917,7 +921,9 @@ pub async fn run_autofix(ctx: &ToolContext, args: &Value) -> ToolOutput {
                     )
                 }
             };
-            let out = tokio::process::Command::new("git")
+            let mut command = tokio::process::Command::new("git");
+            super::remove_provider_env(command.as_std_mut());
+            let out = command
                 .args(git_args)
                 .current_dir(&repo_dir)
                 .stdin(Stdio::null())

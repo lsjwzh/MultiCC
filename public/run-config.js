@@ -166,6 +166,7 @@
     return {
       id: clean(value),
       ...(source.virtual ? { virtual: source.virtual, appType: source.appType } : {}),
+      ...(source.builtinSource ? { builtinSource: true } : {}),
       native: false,
       protocol: protocolOf(source),
       hasToken: source.hasToken === true,
@@ -252,6 +253,8 @@
     const who = clean(cli);
     const target = line || {};
     const name = typeof label === 'function' ? label : value => value;
+    if (target.builtinSource && who !== 'builtin') return { ok: false,
+      code: 'builtin_source_only', reason: '这条本机线路仅支持内置 AI 执行器', short: '仅内置执行器' };
     if (target.virtual && who.replace(/-exp$/, '') !== target.appType) return { ok: false,
       code: 'virtual_cli_mismatch', reason: `此虚拟组合仅支持 ${target.appType} CLI`, short: '仅限同 CLI' };
     if (!CLI_PROTOCOLS[who]) {
@@ -696,6 +699,12 @@
     const badge = el(doc, 'span', `air-cli-mark rc-mark${extra ? ` ${extra}` : ''}`, short);
     badge.dataset.cli = clean(cli);
     return badge;
+  }
+
+  function missingBuiltinLine(cli, providerId, providers) {
+    if (cli !== 'builtin' || !providerId || providerId === '_default_' || providers.some(item => item.id === providerId)) return null;
+    return { value: providerId, disabled: true,
+      label: tt('runConfigBuiltinUnavailable', '线路不可用，请重新选择 · {id}', { id: providerId }) };
   }
 
   function fixedDefaultLine(cli, providers, catalog) {
@@ -1290,9 +1299,11 @@
       }));
     }
 
-    function lineItems() {
+    function lineItems(selected = providerValue) {
       const items = [];
       const list = providersOf(currentCli);
+      const missing = missingBuiltinLine(currentCli, selected, list);
+      if (missing) items.push(missing);
       const fallback = fixedDefaultLine(currentCli, list, catalogApi);
       if (!fallback.value && !loginBlocked(currentCli, '')) items.push(fallback);
       if (currentCli === 'opencode') {
@@ -1847,7 +1858,7 @@
 
     function defaultRows() {
       const list = providersOf(currentCli);
-      const picks = list.filter(provider => provider.isOfficial !== true).slice(0, 2);
+      const picks = list.filter(provider => !provider.builtinSource && provider.isOfficial !== true).slice(0, 2);
       return picks.map(provider => ({
         providerId: String(provider.id), cli: currentCli, model: provider.model || '', customModel: '',
         autoModel: false, tier: 'medium', name: provider.name || provider.id, enabled: true,
@@ -2005,6 +2016,8 @@
       // 上一次提交已经把任务/草稿保存好了，只剩同步失败：这一次只重试同步。
       if (subagentSection.hasSavedPending()) { await finishSubagentSync(); return; }
       if (mode === MODE_FIXED) {
+        const missing = missingBuiltinLine(currentCli, providerValue, providersOf(currentCli));
+        if (missing) throw new Error(missing.label);
         if (loginBlocked(currentCli, providerValue)) {
           throw new Error(tt('airProviderLoginUnavailable', '本机登录已禁用，请选择其他账号或线路。'));
         }
@@ -2266,8 +2279,8 @@
       try { await loadCatalog(currentCli); } catch (_) { /* 渲染里会把失败说出来 */ }
       if (closed || !dialog.open) return;
       providers = providersOf(currentCli);
-      const items = lineItems();
       let desired = clean(config.provider);
+      const items = lineItems(desired);
       // provider 为空 + 模型是 `<id>/<model>`：这是 OpenCode 自己的线路（保存时就是这么
       // 写的）。原生线路表第一次打开时可能还没拉回来，先记下来，等它到了再切过去。
       const nativeFromModel = currentCli === 'opencode' && !desired ? String(config.model || '').split('/')[0] : '';
@@ -2386,6 +2399,7 @@
     buildFixedPatch,
     clearSummary,
     cliChoicesForLine,
+    missingBuiltinLine,
     fixedDefaultLine,
     cliLineVerdict,
     guideSeen,

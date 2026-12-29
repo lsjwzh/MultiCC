@@ -133,6 +133,16 @@ void main() {
     },
   );
 
+  test('内置执行器读取的本机源只挂 builtin 车道', () {
+    for (final id in ['builtin-opencode-go', 'builtin-commandcode']) {
+      expect(lanesForLine({
+        'id': id,
+        'builtinSource': true,
+        'protocol': 'openai_responses',
+      }), ['builtin']);
+    }
+  });
+
   test('Command Code 的厂商原生线路只挂 commandcode 车道', () {
     final merged = mergeCommandCodeNativeProviders(const [], const [
       LiveModel('deepseek/deepseek-v4-flash', 'deepseek/deepseek-v4-flash'),

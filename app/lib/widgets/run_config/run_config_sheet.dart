@@ -1439,6 +1439,12 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
   bool get _terminalDisabled => (_cli.isClaudeFamily || _cli.isCodexFamily) &&
       _pool.blocked('${_cli.poolKey}-official');
 
+  bool get _missingBuiltinLine =>
+      _cli == SessionCli.builtin &&
+      _provider.isNotEmpty &&
+      _provider != '_default_' &&
+      !_providers.any((provider) => provider['id'] == _provider);
+
   bool get _canSubmit {
     if (_mode != RunConfigMode.fixed) {
       if (_order == RunPickOrder.smart && _smartPoolMode == 'exclude') {
@@ -1449,7 +1455,7 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
     if (_cli == SessionCli.agy) {
       return _agyAccounts?.requiresAccount != true || _agyAccountId.isNotEmpty;
     }
-    return !_pool.blocked(_provider) && (!_terminalDisabled || _provider.isNotEmpty);
+    return !_missingBuiltinLine && !_pool.blocked(_provider) && (!_terminalDisabled || _provider.isNotEmpty);
   }
 
   Widget _modeToggle() {
@@ -1742,8 +1748,9 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
             if (includeCurrent)
               DropdownMenuItem(
                 value: _provider,
+                enabled: !_missingBuiltinLine,
                 child: Text(
-                  _provider,
+                  _missingBuiltinLine ? '线路不可用，请重新选择 · $_provider' : _provider,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),

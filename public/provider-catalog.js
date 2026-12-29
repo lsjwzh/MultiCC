@@ -674,10 +674,12 @@
       appType,
       name: text(value.name, 240) || id,
       source: value.source === 'ccswitch' ? 'ccswitch' : 'local',
+      ...(value.builtinSource === true ? { builtinSource: true } : {}),
       apiFormat,
       protocol: apiFormat,
       wireApi: ['messages', 'responses', 'chat_completions', 'chat-completions'].includes(value.wireApi) ? value.wireApi : '',
-      compatibleClis: Object.freeze((Array.isArray(value.compatibleClis) ? value.compatibleClis : defaultClis)
+      compatibleClis: Object.freeze((Array.isArray(value.compatibleClis) ? value.compatibleClis : value.builtinSource ? ['builtin'] : defaultClis)
+        .filter(cli => !value.builtinSource || cli === 'builtin')
         .filter(cli => ['claude', 'claude-exp', 'codex', 'codex-exp', 'opencode', 'zcode', 'kimi', 'dsh', 'grok', 'builtin'].includes(cli)
           && (cli !== 'zcode' || credentialCompatible)
           && (cli !== 'dsh' || (credentialCompatible && apiFormat === 'anthropic'))

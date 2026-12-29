@@ -197,6 +197,9 @@ fn provider_rows(root: &Path) -> Result<Vec<Value>, String> {
 
 fn provider_exists(root: &Path, home: &Path, raw_cli: &str, id: &str) -> Result<bool, String> {
     let cli = create_rules::provider_family(raw_cli);
+    if cli == "builtin" && multicc_cli_relay::builtin_routes::use_local(root, home, id)? {
+        return Ok(multicc_cli_relay::builtin_routes::source(home, id).is_ok());
+    }
     // Named Claude/Codex accounts are resolved from the same official-accounts directory as the picker.
     for kind in ["claude", "codex"] {
         if id != format!("{kind}-official")
@@ -381,6 +384,22 @@ fn apply_profile_with_smart_backfill(
         record["provider"] = provider;
         if body.get("providerSelection").is_none() {
             record["providerSelection"] = Value::Null;
+        }
+    }
+    if cli == "builtin" && (body.get("model").is_some() || body.get("provider").is_some()) {
+        if previous_provider != record["provider"] && body.get("model").is_none() {
+            record["model"] = Value::Null;
+        }
+        if let Some(id) = record["provider"].as_str() {
+            if multicc_cli_relay::builtin_routes::use_local(root, home, id)? {
+                multicc_cli_relay::builtin_routes::resolve(
+                    root,
+                    home,
+                    id,
+                    record["model"].as_str(),
+                )
+                .map_err(|error| fail(400, &error))?;
+            }
         }
     }
     if cli_capability::name_of(&cli) == "codex" {
@@ -2083,6 +2102,134 @@ async fn fork(app: &App, id: &str, body: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod model_route_tests {
     use super::*;
+
+    #[test]
+    fn builtin_sources_are_explicit_and_resolve_to_the_selected_account() {
+        use multicc_cli_relay::{aux_transport, builtin_routes};
+        use multicc_cli_runner::cli_runner::env::prepare_vendor_provider_for_candidate;
+        let home = std::env::temp_dir().join(multicc_core::random_id::random_uuid_v4().unwrap());
+        for (path, data) in [
+            (
+                ".config/opencode/opencode.json",
+                json!({"provider":{"opencode":{"options":{"apiKey":"mock-zen-secret"}}}}),
+            ),
+            (
+                ".local/share/opencode/auth.json",
+                json!({"opencode-go":{"type":"api","key":"mock-go-secret"}}),
+            ),
+            (
+                ".commandcode/auth.json",
+                json!({"apiKey":"mock-command-secret"}),
+            ),
+            (
+                ".multicc/official-accounts/cli-keys/commandcode/0123456789abcdef.json",
+                json!({"apiKey":"mock-other-secret","label":"Other"}),
+            ),
+        ] {
+            let file = home.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, data.to_string()).unwrap();
+        }
+        let mut rows = vec![];
+        builtin_routes::append_catalog(&home, &mut rows);
+        assert_eq!(rows.len(), 4);
+        assert!(!json!(rows).to_string().contains("-secret"));
+        for (id, model, expected, key) in [
+            (
+                "builtin-opencode-go",
+                "gpt-6-luna",
+                "https://opencode.ai/inference/go/openai/v1/responses",
+                "mock-go-secret",
+            ),
+            (
+                "builtin-opencode",
+                "claude-sonnet-5-6",
+                "https://opencode.ai/inference/anthropic/v1/messages",
+                "mock-zen-secret",
+            ),
+            (
+                "builtin-commandcode",
+                "deepseek/deepseek-v4.1-flash",
+                "https://api.commandcode.ai/provider/v1/chat/completions",
+                "mock-command-secret",
+            ),
+            (
+                "builtin-commandcode-0123456789abcdef",
+                "gpt-6-astra",
+                "https://api.commandcode.ai/provider/v1/responses",
+                "mock-other-secret",
+            ),
+        ] {
+            let row = rows.iter().find(|row| row["id"] == id).unwrap();
+            assert_eq!(row["compatibleClis"], json!(["builtin"]));
+            assert!(row["modelOptions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|option| option == model));
+            assert!(!provider_exists(&home, &home, "claude", id).unwrap());
+            let mut record = json!({"cli":"builtin"});
+            apply_profile(
+                &home,
+                &home,
+                &mut record,
+                &json!({"provider":id,"model":model}),
+            )
+            .unwrap();
+            let plan = prepare_vendor_provider_for_candidate(
+                &home,
+                &home,
+                "builtin",
+                &js::from_serde(&record),
+                id,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(plan.env.iter().all(|(_, value)| !value.contains("-secret")));
+            assert!(plan
+                .env
+                .iter()
+                .any(|(name, value)| name == "MULTICC_AUX_PROVIDER_ID" && value == id));
+            let mut target = aux_transport::resolve_target_for_provider(
+                &home,
+                &home,
+                &plan.id,
+                None,
+                plan.model.as_deref(),
+            )
+            .unwrap();
+            builtin_routes::set_session(&mut target, id, "session-1");
+            assert_eq!(target.url, expected);
+            assert_eq!(target.model, model);
+            assert!(target.headers.values().any(|value| value == "session-1"));
+            assert_eq!(aux_transport::collect_target_secrets(&target), [key]);
+        }
+        let mut record = json!({"cli":"builtin","model":"stale-model"});
+        apply_profile(
+            &home,
+            &home,
+            &mut record,
+            &json!({"provider":"builtin-opencode-go"}),
+        )
+        .unwrap();
+        assert!(record["model"].is_null());
+        assert!(
+            apply_profile(&home, &home, &mut record, &json!({"model":"unknown-model"})).is_err()
+        );
+        assert!(builtin_routes::resolve(
+            &home,
+            &home,
+            "builtin-opencode-go",
+            Some("unknown-model")
+        )
+        .is_err());
+        std::fs::remove_file(home.join(".commandcode/auth.json")).unwrap();
+        assert!(builtin_routes::resolve(&home, &home, "builtin-commandcode", None).is_err());
+        std::fs::write(home.join("providers.json"), json!({"providers":[{"id":"builtin-oc-local","name":"saved","appType":"codex","protocol":"openai_responses"}]}).to_string()).unwrap();
+        assert!(!builtin_routes::use_local(&home, &home, "builtin-oc-local").unwrap());
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn codex_profile_model_is_rebound_to_the_selected_provider() {

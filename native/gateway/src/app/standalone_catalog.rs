@@ -171,6 +171,11 @@ fn read(app: &App, filter: Option<(&str, &str)>) -> Result<Value, &'static str> 
         .filter(|p| !matches!(kind, "claude" | "codex") || p["appType"] == kind)
         .collect();
     let mut result = catalog_view::project(&facts, cli);
+    if cli == "builtin" && kind.is_empty() {
+        if let Some(rows) = result["providers"].as_array_mut() {
+            multicc_cli_relay::builtin_routes::append_catalog(home, rows);
+        }
+    }
     let logins = multicc_core::provider_catalog::LocalLogins::read(root)?;
     if logins.claude_disabled || logins.codex_disabled || logins.agy_disabled {
         result["disabledLocalLogins"] = json!({

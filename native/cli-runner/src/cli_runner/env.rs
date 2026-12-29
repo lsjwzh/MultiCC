@@ -231,34 +231,43 @@ pub fn prepare_vendor_provider_for_candidate(
     }
     if lane == "builtin" {
         if provider_registry::NativeProviderLine::parse(provider_id).is_some() {
-            return Ok(None);
+            return Err("请选择内置 AI 执行器下的本机线路".into());
         }
-        let rows = provider_catalog::list(data_root, home, "")
-            .map_err(|()| "provider_lookup_failed".to_owned())?;
-        let Some(row) = rows
-            .iter()
-            .find(|row| row["id"].as_str() == Some(provider_id))
-        else {
-            return Err("provider_not_found".into());
-        };
         let requested_model = auto_model
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .or_else(|| super::super::optional_text(record, "model"));
-        let target = multicc_cli_relay::aux_transport::resolve_target_for_provider(
-            data_root,
-            home,
-            provider_id,
-            None,
-            requested_model.as_deref(),
-        )?;
+        let (name, target) =
+            if multicc_cli_relay::builtin_routes::use_local(data_root, home, provider_id)? {
+                multicc_cli_relay::builtin_routes::resolve(
+                    data_root,
+                    home,
+                    provider_id,
+                    requested_model.as_deref(),
+                )?
+            } else {
+                let rows = provider_catalog::list(data_root, home, "")
+                    .map_err(|()| "provider_lookup_failed".to_owned())?;
+                let row = rows
+                    .iter()
+                    .find(|row| row["id"].as_str() == Some(provider_id))
+                    .ok_or("provider_not_found")?;
+                let name = row["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(provider_id)
+                    .to_owned();
+                let target = multicc_cli_relay::aux_transport::resolve_target_for_provider(
+                    data_root,
+                    home,
+                    provider_id,
+                    None,
+                    requested_model.as_deref(),
+                )?;
+                (name, target)
+            };
         let redactions = multicc_cli_relay::aux_transport::collect_target_secrets(&target);
-        let name = row["name"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(provider_id)
-            .to_owned();
         let revision = provider_attempt_identity::provider_revision(&JsString::from_rust_str(
             &format!("builtin:aux:{provider_id}:{}:{}", target.url, target.model),
         ));

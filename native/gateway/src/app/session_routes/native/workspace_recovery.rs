@@ -302,7 +302,7 @@ pub(super) async fn relocate(
     let terminal_spec = if terminal {
         let mut fresh = current.clone();
         reset_terminal_thread(&mut fresh)?;
-        Some(terminal_restart_spec(&fresh)?)
+        Some(terminal_restart_spec(&fresh, &app.data_root)?)
     } else {
         None
     };

@@ -140,6 +140,7 @@ pub async fn run(ctx: &ToolContext, args: &Value) -> ToolOutput {
         c
     };
 
+    super::remove_provider_env(cmd.as_std_mut());
     cmd.current_dir(&cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

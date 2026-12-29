@@ -67,6 +67,7 @@ pub fn usage_text() -> &'static str {
        --cwd <dir>                       Working directory (default: current dir)\n\
        --data-root <dir>                 MultiCC data root (default: $MULTICC_DATA_DIR or ~/.multicc)\n\
        --provider <id>                   MultiCC provider ID (default: Aux config)\n\
+                                         builtin-opencode-go, builtin-opencode, builtin-commandcode\n\
        --protocol <anthropic|openai>     Optional protocol hint for --provider\n\
        --model <model>                   Override model ID\n\
        --session, --resume <sid>         Resume/persist multi-turn session history\n\
@@ -323,7 +324,8 @@ async fn connect_session(
         std::env::var("AUX_AGENT_URL"),
         std::env::var("AUX_AGENT_MODEL"),
     ) {
-        if !raw_url.trim().is_empty() && !env_model.trim().is_empty() {
+        if args.provider_id.is_none() && !raw_url.trim().is_empty() && !env_model.trim().is_empty()
+        {
             let wire =
                 std::env::var("AUX_AGENT_WIRE").unwrap_or_else(|_| "chat_completions".into());
             let protocol = if wire == "messages" {
@@ -376,7 +378,10 @@ async fn connect_session(
     .await
     .map_err(|_| "Aux transport unavailable".to_string())??;
 
-    if args.provider_id.is_none() {
+    if let Some(id) = args.provider_id.as_deref() {
+        let session = args.session_id.clone().unwrap_or_else(mint_session_id);
+        multicc_cli_relay::builtin_routes::set_session(&mut target, id, &session);
+    } else {
         if let Some(ref m) = args.model {
             if !m.trim().is_empty() {
                 target.model = m.trim().to_string();
@@ -392,7 +397,7 @@ fn emit_stream_line(frame: &serde_json::Value) {
 }
 
 pub async fn run_cli(raw_args: &[String]) -> i32 {
-    let args = match parse_args(raw_args) {
+    let mut args = match parse_args(raw_args) {
         Ok(Some(a)) => a,
         Ok(None) => return 0,
         Err(e) => {
@@ -401,6 +406,12 @@ pub async fn run_cli(raw_args: &[String]) -> i32 {
         }
     };
 
+    if args.session_id.is_none()
+        && args.prompt.is_some()
+        && args.output_format == OutputFormat::StreamJson
+    {
+        args.session_id = Some(mint_session_id());
+    }
     let home = default_home();
     let data_root = resolve_data_root(args.data_root.clone(), &home);
 
@@ -461,11 +472,7 @@ pub async fn run_cli(raw_args: &[String]) -> i32 {
     }
 
     if let Some(prompt) = args.prompt {
-        let active_sid = match (args.session_id.clone(), args.output_format) {
-            (Some(sid), _) => Some(sid),
-            (None, OutputFormat::StreamJson) => Some(mint_session_id()),
-            (None, _) => None,
-        };
+        let active_sid = args.session_id.clone();
         let mut messages = if let Some(ref sid) = active_sid {
             load_session_messages(&data_root, sid).unwrap_or_default()
         } else {

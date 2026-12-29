@@ -278,6 +278,7 @@
   function providerModelOptions(providerId, state) {
     const provider = findProvider(providerId, state);
     if (!provider) return [];
+    if (provider.builtinSource) return provider.modelOptions || [];
     // 借道线路：静态 modelOptions 先顶上，warmProviderModels 拉回实时目录后
     // 这里优先读 1 小时缓存；缓存只存 live 结果，失败/编辑线路都会退回静态表。
     const live = readProviderModelsSync(provider.id || effectiveProviderId(providerId, state));
@@ -1017,6 +1018,7 @@
 
   function providerLabel(provider, includeModel) {
     if (!provider) return '';
+    if (provider.builtinSource) return displayProviderName(provider) + (includeModel && provider.model ? ' · ' + provider.model : '');
     const protocol = provider.apiFormat === 'openai_responses' ? ' [Responses]' : ' [Anthropic]';
     const endpoint = provider.isOfficial
       ? tt('subscriptionSuffix', ' · 订阅')

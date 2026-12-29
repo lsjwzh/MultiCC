@@ -16,6 +16,7 @@ pub mod agy_relay_session;
 pub mod agy_remote_bridge;
 mod agy_router_proxy;
 pub mod aux_transport;
+pub mod builtin_routes;
 pub mod claude_relay_client;
 pub mod claude_relay_session;
 pub mod codex_relay_client;

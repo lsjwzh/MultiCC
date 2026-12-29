@@ -213,7 +213,21 @@ fn provider_terminal_command<'a>(
         .agy_account
         .or_else(|| record["cliAccounts"]["agy"].as_str());
     options.claude_workflow |= record["claudeWorkflow"] == true;
-    cli_bin::terminal_command(options)
+    let builtin = options.cli == "builtin";
+    if builtin && !record["providerSelection"].is_null() {
+        return Err(native::fail(400, "内置终端请选择固定线路"));
+    }
+    let mut command = cli_bin::terminal_command(options)?;
+    if builtin {
+        if let Some(id) = record["provider"]
+            .as_str()
+            .filter(|id| !matches!(*id, "" | "_default_"))
+        {
+            command.args.push("--provider".into());
+            command.args.push(id.into());
+        }
+    }
+    Ok(command)
 }
 
 pub(crate) async fn restart_managed_terminal(app: &Arc<App>, id: &str) -> Result<Value, String> {

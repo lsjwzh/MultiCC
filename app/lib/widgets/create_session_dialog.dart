@@ -30,6 +30,7 @@ import '../utils/cli_display.dart';
 import '../services/agent_preset_service.dart';
 import '../widgets/agent_preset_picker_sheet.dart';
 import '../widgets/provider_option.dart';
+import 'run_config/run_config_models.dart' show runModelChoices;
 
 // ── New-session dialog with role presets + provider->model linkage ───────────
 
@@ -490,6 +491,12 @@ class CreateSessionDialogState extends State<CreateSessionDialog> {
         prov = p;
         break;
       }
+    }
+    if (_pickedCli == SessionCli.builtin && prov?['builtinSource'] == true) {
+      return [
+        for (final model in runModelChoices(_pickedCli, providerId, _providers))
+          MapEntry(model, model.isEmpty ? '线路默认' : model),
+      ];
     }
     if (_isCodex && (prov == null || prov['isOfficial'] == true)) {
       return CodexModelsService.options();

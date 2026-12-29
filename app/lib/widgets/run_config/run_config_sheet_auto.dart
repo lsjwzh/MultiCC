@@ -1051,6 +1051,7 @@ mixin RunConfigAutoSection on RunConfigSheetBase {
               ? widget.providers
               : const <Map<String, dynamic>>[]);
       for (final provider in pool) {
+        if (provider['builtinSource'] == true) continue;
         final id = (provider['id'] ?? '').toString().trim();
         if (id.isEmpty) continue;
         final openCodeNative = isOpenCodeNativeProvider(id);
