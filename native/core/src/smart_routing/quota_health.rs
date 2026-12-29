@@ -77,6 +77,74 @@ pub(super) fn bucket_matches_group(bucket: &str, group_name: &str) -> bool {
     }
 }
 
+fn parse_bucket_reset_ms(bucket: &Value) -> Option<f64> {
+    bucket
+        .get("resetMs")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| {
+            bucket
+                .get("reset_time")
+                .and_then(Value::as_str)
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp_millis() as f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+        })
+}
+
+/// 当 AGY 候选未固定具体模型（`autoModel: true`）时，只有 `summary.groups` 中每个
+/// 有效分组都至少存在一个活跃耗尽窗口时，才判定整条 AGY 线路耗尽；只要仍有任一分组
+/// 可用（或已过重置时间），就不应提前排除整条线路。
+pub fn agy_all_buckets_exhausted(limit_entry: &Value, now_ms: f64, stale_after_ms: f64) -> bool {
+    let Some(groups) = limit_entry
+        .pointer("/summary/groups")
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    let fetched_at = limit_entry
+        .get("fetchedAt")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite());
+    let stale = fetched_at.is_none_or(|ts| (now_ms - ts) > stale_after_ms);
+    let mut seen_valid_group = false;
+    let mut any_usable_group = false;
+    for group in groups {
+        let Some(buckets) = group.get("buckets").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut group_has_valid_bucket = false;
+        let mut group_exhausted = false;
+        for bucket in buckets {
+            let Some(rem) = bucket.get("remaining_fraction").and_then(Value::as_f64) else {
+                continue;
+            };
+            if !(0.0..=1.0).contains(&rem) {
+                continue;
+            }
+            group_has_valid_bucket = true;
+            let reset_ms = parse_bucket_reset_ms(bucket);
+            if let Some(reset) = reset_ms {
+                if reset <= now_ms {
+                    continue;
+                }
+            } else if stale {
+                continue;
+            }
+            if ((1.0 - rem) * 100.0).clamp(0.0, 100.0) >= 100.0 {
+                group_exhausted = true;
+            }
+        }
+        if group_has_valid_bucket {
+            seen_valid_group = true;
+            if !group_exhausted {
+                any_usable_group = true;
+            }
+        }
+    }
+    seen_valid_group && !any_usable_group
+}
+
 /// 统一评估单条线路（可带 Agy 分组桶与并发在途数）的时间感知额度健康度。
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_quota_health(
@@ -165,19 +233,13 @@ pub fn evaluate_quota_health(
                                 if !(0.0..=1.0).contains(&rem) {
                                     continue;
                                 }
-                                let reset_ms =
-                                    b.get("resetMs").and_then(Value::as_f64).or_else(|| {
-                                        b.get("reset_time")
-                                            .and_then(Value::as_str)
-                                            .and_then(|s| {
-                                                chrono::DateTime::parse_from_rfc3339(s).ok()
-                                            })
-                                            .map(|dt| dt.timestamp_millis() as f64)
-                                    });
+                                let reset_ms = parse_bucket_reset_ms(b);
                                 if let Some(reset) = reset_ms {
-                                    if reset > 0.0 && reset <= now_ms {
+                                    if reset <= now_ms {
                                         continue;
                                     }
+                                } else if state == "stale" {
+                                    continue;
                                 }
                                 let used_pct = ((1.0 - rem) * 100.0).clamp(0.0, 100.0);
                                 let rem_ms = reset_ms

@@ -661,6 +661,82 @@ fn agy_per_bucket_quota_keeps_gemini_available_when_claude_bucket_exhausted() {
 }
 
 #[test]
+fn agy_all_buckets_exhausted_respects_per_bucket_availability_and_reset_recovery() {
+    let now = 1_700_000_000_000.0;
+    let stale_after = 5.0 * 60_000.0;
+
+    let partial = json!({
+        "fetchedAt": now - 5_000.0,
+        "status": "ok",
+        "summary": {
+            "groups": [
+                { "name": "Claude and GPT models", "buckets": [{ "window": "5h", "remaining_fraction": 0.0, "resetMs": now + 3_600_000.0 }] },
+                { "name": "Gemini Models", "buckets": [{ "window": "5h", "remaining_fraction": 0.85, "resetMs": now + 3_600_000.0 }] }
+            ]
+        }
+    });
+    assert!(!agy_all_buckets_exhausted(&partial, now, stale_after));
+
+    let both_exhausted = json!({
+        "fetchedAt": now - 5_000.0,
+        "status": "ok",
+        "summary": {
+            "groups": [
+                { "name": "Claude and GPT models", "buckets": [{ "window": "5h", "remaining_fraction": 0.0, "resetMs": now + 3_600_000.0 }] },
+                { "name": "Gemini Models", "buckets": [{ "window": "weekly", "remaining_fraction": 0.0, "resetMs": now + 3_600_000.0 }] }
+            ]
+        }
+    });
+    assert!(agy_all_buckets_exhausted(&both_exhausted, now, stale_after));
+
+    let claude_recovered = json!({
+        "fetchedAt": now - 5_000.0,
+        "status": "ok",
+        "summary": {
+            "groups": [
+                { "name": "Claude and GPT models", "buckets": [{ "window": "5h", "remaining_fraction": 0.0, "resetMs": now - 1_000.0 }] },
+                { "name": "Gemini Models", "buckets": [{ "window": "5h", "remaining_fraction": 0.0, "resetMs": now + 3_600_000.0 }] }
+            ]
+        }
+    });
+    assert!(!agy_all_buckets_exhausted(
+        &claude_recovered,
+        now,
+        stale_after
+    ));
+
+    let stale_without_reset = json!({
+        "fetchedAt": now - 600_000.0,
+        "status": "ok",
+        "summary": {
+            "groups": [
+                { "name": "Claude and GPT models", "buckets": [{ "window": "5h", "remaining_fraction": 0.0 }] },
+                { "name": "Gemini Models", "buckets": [{ "window": "5h", "remaining_fraction": 0.0 }] }
+            ]
+        }
+    });
+    assert!(!agy_all_buckets_exhausted(
+        &stale_without_reset,
+        now,
+        stale_after
+    ));
+    let claude_health = evaluate_quota_health(
+        Some(&stale_without_reset),
+        now,
+        stale_after,
+        Some("claude-opus-5-5"),
+        "agy",
+        true,
+        0,
+        None,
+    );
+    assert!(
+        claude_health.usable,
+        "stale AGY snapshot without a future reset timestamp must not permanently block routing"
+    );
+}
+
+#[test]
 fn cross_trust_switching_is_allowed_while_background_lock_is_enforced() {
     let mut official = mk_candidate(0, "claude", "off-1", "claude-sonnet-4-6", Some(10.0), None);
     official.is_official = true;

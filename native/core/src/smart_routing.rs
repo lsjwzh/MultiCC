@@ -33,7 +33,9 @@ pub use self::aux_eval::{
     should_break_cache_lock, AuxGate, LinePolicy,
 };
 pub use self::demand::evaluate_task;
-pub use self::quota_health::{agy_bucket_for_model, evaluate_quota_health, QuotaHealth};
+pub use self::quota_health::{
+    agy_all_buckets_exhausted, agy_bucket_for_model, evaluate_quota_health, QuotaHealth,
+};
 pub use self::selector::{
     build_routing_trace, select_best, select_best_json, SkippedCandidate, SmartCandidateInput,
     SmartPick, SmartSelectRequest, SmartSelectResult,

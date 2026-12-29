@@ -439,7 +439,10 @@ fn apply_profile_with_smart_backfill(
                 .unwrap_or("invalid provider selection");
             return Err(fail(400, reason));
         }
-        if record["providerSelection"] != next {
+        if !multicc_core::auto_provider_selection_key::same_policy(
+            &record["providerSelection"],
+            &next,
+        ) {
             let map = record.as_object_mut().expect("session");
             map.remove("autoProviderLastRoute");
             map.remove("smartTierNudge");
@@ -667,7 +670,12 @@ fn materialize_pending_profile(record: &mut Value) {
             record[key] = setting.clone();
         }
     }
-    if record["provider"] != prev_provider || record["providerSelection"] != prev_selection {
+    if record["provider"] != prev_provider
+        || !multicc_core::auto_provider_selection_key::same_policy(
+            &record["providerSelection"],
+            &prev_selection,
+        )
+    {
         if let Some(map) = record.as_object_mut() {
             map.remove("autoProviderLastRoute");
         }

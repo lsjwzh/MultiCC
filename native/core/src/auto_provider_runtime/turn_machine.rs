@@ -282,7 +282,10 @@ impl Runtime {
         let has_key_field = field(Some(request), "lastRouteHasSelectionKey")
             .map(truthy)
             .unwrap_or(false);
-        if self.selection_key.get(&session_id) == Some(&key) {
+        if crate::auto_provider_selection_key::key_values_match(
+            self.selection_key.get(&session_id),
+            Some(&key),
+        ) {
             return record(vec![("action", text("same"))]);
         }
         let first_seen = !self.selection_key.contains_key(&session_id);
@@ -326,7 +329,10 @@ impl Runtime {
             return record(vec![("action", text("none"))]);
         };
         if has_key_field {
-            let matches = strict_eq(field(Some(&last), "selectionKey"), Some(&key));
+            let matches = crate::auto_provider_selection_key::key_values_match(
+                field(Some(&last), "selectionKey"),
+                Some(&key),
+            );
             if matches {
                 if let Some(provider) = field(Some(candidate), "providerId") {
                     let pid = js_string(provider);

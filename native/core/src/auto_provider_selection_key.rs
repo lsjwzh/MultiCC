@@ -57,6 +57,56 @@ pub fn key_of(selection: &Value) -> String {
     policy.to_string()
 }
 
+/// Canonical routing policy for equivalence checks: drops non-policy metadata
+/// (`presetId`) and legacy no-op fields (`allowCrossTrust`, retained on the v1
+/// wire schema for backward compatibility while cross-trust pools are always
+/// allowed).
+pub fn canonical_policy(selection: &Value) -> Value {
+    let mut policy = selection.clone();
+    if let Value::Object(map) = &mut policy {
+        map.shift_remove("presetId");
+        map.shift_remove("allowCrossTrust");
+    }
+    policy
+}
+
+/// Whether two normalized `providerSelection` values describe the same routing
+/// policy, ignoring display provenance (`presetId`) and the legacy no-op
+/// `allowCrossTrust` flag.
+pub fn same_policy(left: &Value, right: &Value) -> bool {
+    canonical_policy(left) == canonical_policy(right)
+}
+
+/// Whether a stored `autoProviderLastRoute.selectionKey` string matches the
+/// current normalized `selection`. Remains compatible with already-stored keys
+/// whose `allowCrossTrust` value differs (or is absent).
+pub fn keys_match(stored: Option<&str>, selection: &Value) -> bool {
+    let Some(stored) = stored.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if stored == key_of(selection) {
+        return true;
+    }
+    serde_json::from_str::<Value>(stored).is_ok_and(|parsed| same_policy(&parsed, selection))
+}
+
+/// Whether two serialized `selectionKey` JSON values describe the same routing
+/// policy. Falls back to exact equality for non-string or non-JSON values.
+pub fn key_values_match(left: Option<&Value>, right: Option<&Value>) -> bool {
+    if left == right {
+        return true;
+    }
+    if let (Some(Value::String(a)), Some(Value::String(b))) = (left, right) {
+        if let (Ok(pa), Ok(pb)) = (
+            serde_json::from_str::<Value>(a),
+            serde_json::from_str::<Value>(b),
+        ) {
+            return same_policy(&pa, &pb);
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +196,58 @@ mod tests {
         let selection = json!({ "version": 1, "mode": "auto", "candidates": [], "sticky": true });
         let clone: Value = serde_json::from_str(&selection.to_string()).unwrap();
         assert_eq!(key_of(&selection), key_of(&clone));
+    }
+
+    #[test]
+    fn allow_cross_trust_does_not_break_policy_equivalence_or_legacy_keys() {
+        let legacy_false = json!({
+            "version": 1,
+            "mode": "auto",
+            "candidates": [{"providerId": "a", "enabled": true}],
+            "sticky": true,
+            "preferMaxQuota": true,
+            "allowCrossTrust": false,
+            "presetId": "preset-1",
+        });
+        let normalized_true = json!({
+            "version": 1,
+            "mode": "auto",
+            "candidates": [{"providerId": "a", "enabled": true}],
+            "sticky": true,
+            "preferMaxQuota": true,
+            "allowCrossTrust": true,
+            "presetId": "preset-2",
+        });
+        let omitted_flag = json!({
+            "version": 1,
+            "mode": "auto",
+            "candidates": [{"providerId": "a", "enabled": true}],
+            "sticky": true,
+            "preferMaxQuota": true,
+        });
+        let changed_policy = json!({
+            "version": 1,
+            "mode": "auto",
+            "candidates": [{"providerId": "a", "enabled": true}],
+            "sticky": false,
+            "preferMaxQuota": true,
+            "allowCrossTrust": true,
+        });
+
+        assert!(same_policy(&legacy_false, &normalized_true));
+        assert!(same_policy(&legacy_false, &omitted_flag));
+        assert!(!same_policy(&normalized_true, &changed_policy));
+
+        let legacy_key = key_of(&legacy_false);
+        assert!(keys_match(Some(&legacy_key), &normalized_true));
+        assert!(keys_match(Some(&legacy_key), &omitted_flag));
+        assert!(!keys_match(Some(&legacy_key), &changed_policy));
+
+        let true_key = json!(key_of(&normalized_true));
+        let false_key = json!(legacy_key);
+        let changed_key = json!(key_of(&changed_policy));
+        assert!(key_values_match(Some(&false_key), Some(&true_key)));
+        assert!(!key_values_match(Some(&false_key), Some(&changed_key)));
+        assert!(!key_values_match(None, Some(&true_key)));
     }
 }

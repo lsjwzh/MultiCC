@@ -336,6 +336,25 @@ impl Provider {
             .filter(|n| n.is_finite() && *n >= 0.0)
             .unwrap_or(multicc_core::auto_provider_config::DEFAULT_SMART_REEVAL_INTERVAL_MS as f64);
         let logins = local_logins(root).await?;
+        let pool_has_agy = home_cli == "agy"
+            || sel["candidates"].as_array().is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row["enabled"] != false
+                        && row["cli"]
+                            .as_str()
+                            .map(multicc_core::cli_capability::name_of)
+                            .as_deref()
+                            == Some("agy")
+                })
+            });
+        if pool_has_agy {
+            let agy_acct = effective_agy_account_id(home, &record_json);
+            multicc_cli_relay::agy_quota::maybe_refresh_in_background(
+                home,
+                agy_acct.as_deref(),
+                now,
+            );
+        }
 
         // 首轮在 24h 缓存保护窗口内且原 CLI 线路仍启用且健康时，显式返回 `Reuse(plan)`
         // 恢复锁定的 `(cli, providerId, model, effort)`，避免 Codex/官方线回退到静态顺序加载。
@@ -345,10 +364,10 @@ impl Provider {
             && tier_nudge.is_none()
             && sel["sticky"] != false
         {
-            let key_matches = record_json["autoProviderLastRoute"]["selectionKey"]
-                == multicc_core::auto_provider_selection_key::key_of(
-                    &record_json["providerSelection"],
-                );
+            let key_matches = multicc_core::auto_provider_selection_key::keys_match(
+                record_json["autoProviderLastRoute"]["selectionKey"].as_str(),
+                &record_json["providerSelection"],
+            );
             let locked_cli = record_json["autoProviderLastRoute"]["cli"]
                 .as_str()
                 .map(multicc_core::cli_capability::name_of);
@@ -402,6 +421,8 @@ impl Provider {
                         let limit_entries = load_limit_entries(root);
                         let lock_exhausted = is_candidate_unfit_for_reuse(
                             &limit_entries,
+                            home,
+                            &record_json,
                             &home_cli,
                             pid,
                             locked_model.as_deref(),
@@ -509,10 +530,10 @@ impl Provider {
 
         let allow_auto_effort = routing["allowAutoEffort"] != false;
         let sticky_pid = (sel["sticky"] != false
-            && record_json["autoProviderLastRoute"]["selectionKey"]
-                == multicc_core::auto_provider_selection_key::key_of(
-                    &record_json["providerSelection"],
-                ))
+            && multicc_core::auto_provider_selection_key::keys_match(
+                record_json["autoProviderLastRoute"]["selectionKey"].as_str(),
+                &record_json["providerSelection"],
+            ))
         .then(|| {
             record_json["autoProviderLastRoute"]["providerId"]
                 .as_str()
@@ -1205,7 +1226,15 @@ impl Provider {
                 continue;
             }
             let effective_model = model.clone().or_else(|| record_model.clone());
-            if is_candidate_exhausted(&limit_entries, lane, &id, effective_model.as_deref(), now) {
+            if is_candidate_exhausted(
+                &limit_entries,
+                home,
+                &record_json,
+                lane,
+                &id,
+                effective_model.as_deref(),
+                now,
+            ) {
                 continue;
             }
             let egress_key = if any_cooling_egress {
