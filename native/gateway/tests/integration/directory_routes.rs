@@ -1731,3 +1731,150 @@ fn git_credentials_and_push_sync_recovery_work_across_hosts() {
     assert!(repo.join("peer.txt").exists());
     assert!(repo.join("local.txt").exists());
 }
+
+#[test]
+fn broken_project_directory_surfaces_actionable_workspace_errors_instead_of_air_request_failed() {
+    let mut gateway = Gateway::start("broken-workspace-errors");
+    let repo = gateway.mkdir("cockpit-repo");
+    gateway.git(&repo, &["init", "-b", "sprint/default"]);
+    fs::write(repo.join("README.md"), "cockpit\n").unwrap();
+    gateway.git(&repo, &["add", "README.md"]);
+    gateway.git(&repo, &["commit", "-m", "init"]);
+
+    let other_repo = gateway.repo("other-repo");
+    let dir = gateway.register(&repo, "驾驶舱项目");
+    let other_dir = gateway.register(&other_repo, "新项目");
+    let dir_id = dir["id"].as_str().unwrap().to_owned();
+    let other_dir_id = other_dir["id"].as_str().unwrap().to_owned();
+
+    let created = gateway
+        .post(
+            "/api/air/tasks",
+            json!({
+                "dirId": dir_id,
+                "title": "恢复工作区报错测试",
+                "clientMsgId": "broken-ws-create-1",
+            }),
+        )
+        .json(200);
+    let task_id = created["taskId"].as_str().unwrap().to_owned();
+    let session_id = created["sessionId"].as_str().unwrap().to_owned();
+    let shell_id = created["shellId"].as_str().unwrap().to_owned();
+
+    // Seed the session as hibernated so sending a message exercises `air_workspace::restore`.
+    let wt_path = repo.join(".multicc-worktrees").join(&session_id);
+    gateway.stop();
+    let mut sessions = gateway.state("sessions");
+    let row = sessions
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["id"] == session_id)
+        .expect("task session record");
+    row["worktreePath"] = json!(wt_path);
+    row["branch"] = json!(format!("multicc/{session_id}"));
+    row["workspaceState"] = json!("hibernated");
+    gateway.seed("sessions", &sessions);
+    gateway.launch(false, false);
+
+    // 1. Exact incident: repo re-initialized on `main` so configured `sprint/default` is missing.
+    fs::remove_dir_all(repo.join(".git")).unwrap();
+    gateway.git(&repo, &["init", "-b", "main"]);
+    gateway.git(
+        &repo,
+        &[
+            "commit",
+            "--allow-empty",
+            "-m",
+            "chore: initialize repository",
+        ],
+    );
+    let missing_branch = gateway
+        .post(
+            &format!("/api/task-shells/{shell_id}/messages"),
+            json!({
+                "text": "hello",
+                "clientMsgId": "broken-ws-msg-1",
+            }),
+        )
+        .json(409);
+    assert_eq!(missing_branch["code"], "workspace_base_branch_missing");
+    let msg1 = missing_branch["message"].as_str().unwrap_or("");
+    assert!(
+        msg1.contains("驾驶舱项目"),
+        "expected project name in {msg1}"
+    );
+    assert!(
+        msg1.contains("sprint/default"),
+        "expected base branch in {msg1}"
+    );
+    assert!(
+        !msg1.contains("air_request_failed"),
+        "must not leak opaque code: {msg1}"
+    );
+
+    // 2. `.git` deleted from an already-initialized directory: must report missing git repo
+    // and must NOT silently recreate `.git` with an empty commit.
+    fs::remove_dir_all(repo.join(".git")).unwrap();
+    let missing_git = gateway
+        .post(
+            &format!("/api/task-shells/{shell_id}/messages"),
+            json!({
+                "text": "hello",
+                "clientMsgId": "broken-ws-msg-2",
+            }),
+        )
+        .json(409);
+    assert_eq!(missing_git["code"], "workspace_git_repo_missing");
+    let msg2 = missing_git["message"].as_str().unwrap_or("");
+    assert!(
+        msg2.contains("驾驶舱项目"),
+        "expected project name in {msg2}"
+    );
+    assert!(
+        msg2.contains("Git 仓库已丢失"),
+        "expected git repo guidance in {msg2}"
+    );
+    assert!(
+        !repo.join(".git").exists(),
+        "must not silently run `git init` when an initialized project's .git vanished"
+    );
+
+    // 3. Entire project directory deleted from disk: both message delivery and task relocation
+    // must report `workspace_directory_path_missing` with a clear message instead of 500 `air_request_failed`.
+    fs::remove_dir_all(&repo).unwrap();
+    let missing_dir = gateway
+        .post(
+            &format!("/api/task-shells/{shell_id}/messages"),
+            json!({
+                "text": "hello",
+                "clientMsgId": "broken-ws-msg-3",
+            }),
+        )
+        .json(409);
+    assert_eq!(missing_dir["code"], "workspace_directory_path_missing");
+    let msg3 = missing_dir["message"].as_str().unwrap_or("");
+    assert!(
+        msg3.contains("驾驶舱项目"),
+        "expected project name in {msg3}"
+    );
+    assert!(
+        msg3.contains("不存在"),
+        "expected missing-dir explanation in {msg3}"
+    );
+
+    let relocate_err = gateway
+        .post(
+            &format!("/api/task-board/tasks/{task_id}/relocate"),
+            json!({ "dirId": other_dir_id }),
+        )
+        .json(409);
+    assert_eq!(relocate_err["ok"], false);
+    assert_eq!(relocate_err["error"], "workspace_directory_path_missing");
+    assert!(
+        relocate_err["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("驾驶舱项目") && text.contains("不存在")),
+        "expected friendly relocation error message: {relocate_err}"
+    );
+}

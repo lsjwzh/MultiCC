@@ -371,7 +371,7 @@ async fn deliver_reserved(
             .map_err(|error| {
                 format!(
                     "TASK_RULE:{}",
-                    json!({"code":"session_workspace_unavailable","message":error,"status":409})
+                    json!({"code":error.code,"message":error.message,"status":error.status})
                 )
             })?;
     }

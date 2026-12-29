@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
 pub(crate) use super::directory_routes::{
-    ensure_workspace_directory, initialize as initialize_directories,
+    ensure_workspace_directory, initialize as initialize_directories, WorkspaceError,
 };
 
 #[path = "directory_worktrees.rs"]

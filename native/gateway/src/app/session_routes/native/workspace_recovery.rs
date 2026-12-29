@@ -140,7 +140,15 @@ pub(in crate::app::session_routes) async fn restore_session_workspace(
         return Err("workspace_restore_unavailable".into());
     }
     // ensure_workspace_directory takes directory_write internally.
-    let ready = directory_list::ensure_workspace_directory(app, dir_id).await?;
+    let ready = directory_list::ensure_workspace_directory(app, dir_id)
+        .await
+        .map_err(|err| {
+            eprintln!(
+                "[multicc/session] workspace recovery {}: {}",
+                err.code, err.detail
+            );
+            fail(err.status, &err.message)
+        })?;
     let _directory = app.directory_write.lock().await;
     let _write = app.session_routes_write.lock().await;
     let (pause, _) = owner::pause_and_wait(app, id, owner::PausePolicy::Restore).await?;

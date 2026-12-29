@@ -377,12 +377,50 @@ pub(super) fn supported_cli(record: &V) -> bool {
         || (!store::is_codex(record) && store::is_supported_chat_cli(record))
 }
 
+fn missing_awake_workspace_error(
+    directory: &Value,
+    record: &V,
+    declared: &Path,
+    os_err: &std::io::Error,
+) -> String {
+    use crate::app::directory_list::WorkspaceError;
+    if directory.is_null() {
+        return WorkspaceError::directory_not_found(&store::text(record, "dirId")).to_task_rule();
+    }
+    let dir_name = directory["name"].as_str().unwrap_or("");
+    let dir_path = directory["path"].as_str().unwrap_or("");
+    if dir_path.is_empty() {
+        return WorkspaceError::directory_path_missing(dir_name, "", os_err.to_string())
+            .to_task_rule();
+    }
+    match Path::new(dir_path).canonicalize() {
+        Err(dir_err) if dir_err.kind() == std::io::ErrorKind::PermissionDenied => {
+            WorkspaceError::directory_permission_denied(dir_name, dir_path, dir_err.to_string())
+                .to_task_rule()
+        }
+        Err(dir_err) => {
+            WorkspaceError::directory_path_missing(dir_name, dir_path, dir_err.to_string())
+                .to_task_rule()
+        }
+        Ok(repo) => {
+            if os_err.kind() == std::io::ErrorKind::PermissionDenied {
+                WorkspaceError::directory_permission_denied(dir_name, dir_path, os_err.to_string())
+                    .to_task_rule()
+            } else {
+                WorkspaceError::worktree_missing(dir_name, &repo, declared, os_err.to_string())
+                    .to_task_rule()
+            }
+        }
+    }
+}
+
 pub(super) fn workspace_request(
     owner: &SessionRecords,
     id: &str,
     record: &V,
     cwd: &Path,
 ) -> Result<Value, String> {
+    use crate::app::directory_list::WorkspaceError;
     let declared = PathBuf::from(store::text(record, "worktreePath"));
     if store::text(record, "workspaceState") == "planned" {
         if js::truthy_opt(record.get("workspaceOwnerSessionId"))
@@ -391,10 +429,30 @@ pub(super) fn workspace_request(
             return Err("workspace_identity_conflict".into());
         }
         let directory = read_directory(owner, record)?;
-        let base = PathBuf::from(required(&directory, "path")?);
-        let repo = base
-            .canonicalize()
-            .map_err(|_| "workspace_directory_missing")?;
+        if directory.is_null() {
+            return Err(
+                WorkspaceError::directory_not_found(&store::text(record, "dirId")).to_task_rule(),
+            );
+        }
+        let dir_name = directory["name"].as_str().unwrap_or("");
+        let raw_base = directory["path"].as_str().unwrap_or("");
+        if raw_base.is_empty() {
+            return Err(WorkspaceError::directory_path_missing(
+                dir_name,
+                "",
+                "workspace_directory_path_missing",
+            )
+            .to_task_rule());
+        }
+        let base = PathBuf::from(raw_base);
+        let repo = base.canonicalize().map_err(|err| {
+            let ws_err = if err.kind() == std::io::ErrorKind::PermissionDenied {
+                WorkspaceError::directory_permission_denied(dir_name, raw_base, err.to_string())
+            } else {
+                WorkspaceError::directory_path_missing(dir_name, raw_base, err.to_string())
+            };
+            ws_err.to_task_rule()
+        })?;
         let subdir = multicc_core::docs_memory_routes::WORKTREE_SUBDIR;
         let target = repo.join(subdir).join(id);
         let branch = format!("multicc/{id}");
@@ -403,18 +461,35 @@ pub(super) fn workspace_request(
         {
             return Err("workspace_identity_conflict".into());
         }
-        let base_ref = required(&directory, "baseBranch")?;
+        let base_ref = directory["baseBranch"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                WorkspaceError::base_branch_missing(
+                    dir_name,
+                    &repo,
+                    "",
+                    "directory baseBranch missing",
+                )
+                .to_task_rule()
+            })?;
         let source =
             optional_base_commit(record)?.unwrap_or_else(|| format!("refs/heads/{base_ref}"));
-        return Ok(json!({"sessionId":id,"dirId":directory["id"],"path":target,
-            "repo":repo,"branch":branch,"baseRef":base_ref,"source":source}));
+        return Ok(
+            json!({"sessionId":id,"dirId":directory["id"],"dirName":dir_name,"path":target,
+            "repo":repo,"branch":branch,"baseRef":base_ref,"source":source}),
+        );
     }
-    let expected = declared.canonicalize().map_err(|error| error.to_string())?;
-    let cwd = cwd.canonicalize().map_err(|error| error.to_string())?;
+    let directory = read_directory(owner, record).unwrap_or(Value::Null);
+    let expected = declared
+        .canonicalize()
+        .map_err(|error| missing_awake_workspace_error(&directory, record, &declared, &error))?;
+    let cwd = cwd
+        .canonicalize()
+        .map_err(|error| missing_awake_workspace_error(&directory, record, cwd, &error))?;
     if cwd != expected || !cwd.is_dir() {
         return Err("workspace_admission_required".into());
     }
-    let directory = read_directory(owner, record).unwrap_or(Value::Null);
     let owner_id =
         store::optional_text(record, "workspaceOwnerSessionId").unwrap_or_else(|| id.to_owned());
     let branch =
@@ -517,11 +592,7 @@ pub(super) async fn submit(
     let intent = chat::intent(message);
     if intent != Intent::Cancel {
         if let Err(error) = super::air_workspace::restore(app, id).await {
-            return SubmitOutcome::frame(submit_error(
-                "session_workspace_unavailable",
-                &error,
-                &client_id,
-            ));
+            return SubmitOutcome::frame(submit_error(&error.code, &error.message, &client_id));
         }
     }
     let _lifecycle = app.native_chat.lock_lifecycle(id).await;
@@ -755,6 +826,10 @@ fn submit_error(code: &str, detail: &str, client_id: &V) -> V {
 }
 
 pub(super) fn delivery_error(error: &str) -> V {
+    delivery_error_with_fallback("task_shell_failed", error)
+}
+
+fn delivery_error_with_fallback(fallback_code: &str, error: &str) -> V {
     let fault = error
         .strip_prefix("TASK_RULE:")
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
@@ -763,7 +838,14 @@ pub(super) fn delivery_error(error: &str) -> V {
             return error_frame(code, fault["message"].as_str().unwrap_or(code));
         }
     }
-    error_frame("task_shell_failed", error)
+    error_frame(fallback_code, error)
+}
+
+fn task_rule_code(error: &str) -> Option<String> {
+    error
+        .strip_prefix("TASK_RULE:")
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|fault| fault["code"].as_str().map(ToOwned::to_owned))
 }
 
 pub(super) fn admit_queue(queue: &mut OwnerClient, request: String) -> Result<Value, String> {
@@ -1063,7 +1145,10 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
                             | "workspace_restore_capacity"
                             | "workspace_resident_capacity"
                     );
-                    let released = delivery.release(&error, defer).await;
+                    let release_reason = task_rule_code(&error);
+                    let released = delivery
+                        .release(release_reason.as_deref().unwrap_or(&error), defer)
+                        .await;
                     if defer && released.is_ok() && deferrals < 30 {
                         deferrals += 1;
                         drop(state);
@@ -1074,7 +1159,7 @@ pub(super) async fn wake(app: &Arc<App>, id: &str, session: &Arc<Mutex<Session>>
                     let error = released.err().unwrap_or(error);
                     app.native_chat.publish(
                         &id,
-                        error_frame("chat_writer_unavailable", &error),
+                        delivery_error_with_fallback("chat_writer_unavailable", &error),
                         false,
                     );
                     return;
@@ -1627,10 +1712,25 @@ impl Writer {
             let lease = tasks.reserve_chat_materialization(&request)?;
             let cwd = PathBuf::from(required(&request, "path")?);
             let facts = match (|| {
+                let repo = Path::new(required(&request, "repo")?);
+                let base_ref = request["baseRef"].as_str().unwrap_or("");
+                let dir_name = request["dirName"].as_str().unwrap_or("");
                 let (head, common_dir) = multicc_core::worktree_sync::materialize_planned(
-                    Path::new(required(&request, "repo")?), &cwd,
-                    required(&request, "branch")?, required(&request, "source")?,
-                )?;
+                    repo,
+                    &cwd,
+                    required(&request, "branch")?,
+                    required(&request, "source")?,
+                )
+                .map_err(|raw| {
+                    let ws_err = crate::app::directory_list::WorkspaceError::from_materialize_error(
+                        dir_name, repo, base_ref, &cwd, raw,
+                    );
+                    eprintln!(
+                        "[multicc-gateway] planned workspace materialize failed ({id}): {}: {}",
+                        ws_err.code, ws_err.detail
+                    );
+                    ws_err.to_task_rule()
+                })?;
                 let observed = json!({"head":head,"commonDir":common_dir,"now":now()});
                 tasks.activate_chat_materialization(&lease, &observed)
             })() {

@@ -1257,8 +1257,9 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
         break;
 
       case 'error':
-        final errorText = evt.payload.toString();
-        if (_isRecoverableCodexReconnectErrorText(errorText)) break;
+        final rawErrorText = evt.payload.toString();
+        if (_isRecoverableCodexReconnectErrorText(rawErrorText)) break;
+        final errorText = _humanizeChatErrorText(rawErrorText);
         _addSystemMsg('Error: $errorText');
         _attachKnownUsageToInterruptedTail();
         _finishStreaming();

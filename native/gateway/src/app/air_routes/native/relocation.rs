@@ -33,8 +33,26 @@ pub(crate) async fn relocate_task(
         .map_err(|error| error.to_string())?;
     match result {
         Ok(value) => Ok(value),
-        Err(error) if error.status < 500 => Ok(json!({"reply":{"status":error.status,
-            "body":{"ok":false,"error":error.code}}})),
+        Err(error) if error.status < 500 => {
+            let mut body = json!({"ok": false, "error": error.code});
+            if matches!(
+                error.code.as_str(),
+                "workspace_directory_not_found"
+                    | "workspace_directory_path_missing"
+                    | "workspace_directory_permission_denied"
+                    | "workspace_directory_home_or_above"
+                    | "workspace_git_repo_missing"
+                    | "workspace_base_branch_missing"
+                    | "workspace_branch_missing"
+                    | "workspace_worktree_missing"
+                    | "workspace_readiness_failed"
+                    | "workspace_worktree_invalid"
+                    | "wake_sync_recovery_required"
+            ) {
+                body["message"] = json!(error.message);
+            }
+            Ok(json!({"reply": {"status": error.status, "body": body}}))
+        }
         Err(error) => Err(error.code),
     }
 }
@@ -235,7 +253,13 @@ async fn relocate(app: &Arc<App>, request: Value) -> Result<Value> {
             json!({"planned":true})
         } else {
             if source["workspaceState"] == "hibernated" {
-                directory_list::restore_worktree(&old.path, old_checkout, &old.base_branch).await?;
+                directory_list::restore_worktree(&old.path, old_checkout, &old.base_branch)
+                    .await
+                    .map_err(|err| {
+                        directory_list::WorkspaceError::from_worktree_error(
+                            &old.name, &old.path, old_branch, &old_path, err,
+                        )
+                    })?;
             }
             let work = directory_list::prepare_worktree_migration(WorktreeMigration {
                 source_repo: old.path.clone(),
@@ -265,7 +289,17 @@ async fn relocate(app: &Arc<App>, request: Value) -> Result<Value> {
         .map_err(|error| error.to_string())??;
     }
     if !planned {
-        let head = directory_list::validate_worktree(&target.path, &destination, &branch).await?;
+        let head = directory_list::validate_worktree(&target.path, &destination, &branch)
+            .await
+            .map_err(|err| {
+                directory_list::WorkspaceError::from_worktree_error(
+                    &target.name,
+                    &target.path,
+                    &branch,
+                    &destination,
+                    err,
+                )
+            })?;
         if journal["prepared"]["head"] != head {
             return Err(refusal("task_relocation_destination_changed"));
         }

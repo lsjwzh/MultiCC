@@ -1503,7 +1503,10 @@ pub(crate) async fn recover_shell_queue(
     }
     for (id, task) in candidates {
         if let Err(error) = air_workspace::restore(app, &id).await {
-            eprintln!("[multicc-gateway] queued workspace recovery failed ({id}): {error}");
+            eprintln!(
+                "[multicc-gateway] queued workspace recovery failed ({id}): {} ({})",
+                error.code, error.message
+            );
             continue;
         }
         let session = app.native_chat.session(app, &id).await?;
@@ -1756,9 +1759,12 @@ async fn admit(
     prompt: &str,
     incoming: &Value,
 ) -> Result<(), (&'static str, String)> {
-    air_workspace::restore(app, id)
-        .await
-        .map_err(|error| ("session_workspace_unavailable", error))?;
+    air_workspace::restore(app, id).await.map_err(|error| {
+        (
+            crate::app::directory_list::WorkspaceError::static_code(&error.code),
+            error.message,
+        )
+    })?;
     let _lifecycle = app.native_chat.lock_lifecycle(id).await;
     let mut state = session.lock().await;
     lifecycle::refresh_chat(app, id, &mut state)

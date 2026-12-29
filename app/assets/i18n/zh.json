@@ -6064,5 +6064,12 @@
   "airEmpSkillsAutoSourceAux": "Aux 顾问",
   "airEmpSkillsAutoSourceLocal": "本地匹配",
   "airEmpSkillsTierCore": "核心",
-  "airEmpSkillsTierOptional": "可选"
+  "airEmpSkillsTierOptional": "可选",
+  "chatErrAirRequestFailed": "无法准备该会话的工作区（可能项目目录已被删除、移动或 Git 基准分支丢失）。请检查项目目录是否存在，或在 MultiCC 中切换到新的项目目录。",
+  "chatErrWorkspaceDirectoryMissing": "项目目录不存在，可能已被删除、移动或重命名。请恢复原目录，或在 MultiCC 中切换到新的项目目录。",
+  "chatErrWorkspaceGitRepoMissing": "项目目录的 Git 仓库已丢失（可能目录被清空、删除或移至废纸篓）。请从废纸篓或备份恢复原目录，或在 MultiCC 中切换到新的项目目录。",
+  "chatErrWorkspaceBaseBranchMissing": "项目缺少配置的 Git 基准分支（可能项目目录被清空/重新初始化，或分支已被删除/重命名）。请恢复原仓库或重建基准分支，或在 MultiCC 中切换到新的项目目录。",
+  "chatErrWorkspaceBranchMissing": "项目中找不到该会话的工作分支（可能仓库已被重新初始化或分支被清理）。请从备份恢复原仓库，或在新的会话中继续。",
+  "chatErrWorkspaceWorktreeMissing": "该会话的工作区目录已不存在（可能被手动删除）。请新建会话，或在恢复目录后重试。",
+  "chatErrSessionWorkspaceUnavailable": "该会话的工作区暂时不可用（可能项目目录或 Git 仓库异常）。请检查项目目录是否存在，或稍后重试。"
 }
