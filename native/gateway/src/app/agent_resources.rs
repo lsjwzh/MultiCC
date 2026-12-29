@@ -305,6 +305,35 @@ enum Resource {
 }
 
 /// Uses the single registry installed by the daemon for the standalone gateway.
+/// Scans all installed local skills (bundled, CLI agents, shared, and project roots)
+/// using the same source of truth as `GET /api/agent-resources/skills`.
+pub(crate) fn scan_installed_skills(app: &App) -> Result<Value, String> {
+    let paths = ResourcePaths {
+        data: app.data_root.clone(),
+        package: app.package_root.clone(),
+        home: app.home_dir.clone(),
+    };
+    let roots = match app.session_records() {
+        Ok(records) => records
+            .read(|tables| {
+                tables
+                    .directories
+                    .values()
+                    .filter_map(|row| record_path(row, "path"))
+                    .chain(
+                        tables
+                            .sessions
+                            .values()
+                            .filter_map(|row| record_path(row, "worktreePath")),
+                    )
+                    .collect()
+            })
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    paths.installed(roots)
+}
+
 pub async fn handle_from_app(app: &App, ctx: &RequestCtx, route: Route) -> Response<Body> {
     let records = app.session_records();
     handle_resource(app, ctx, route, move |paths, resource| {

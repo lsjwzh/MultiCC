@@ -185,7 +185,42 @@ pub(crate) async fn create_dispatch_target(
             .iter()
             .any(|key| runtime.get(*key).is_some_and(|value| !value.is_null()));
         if !pinned {
-            if let Some(default) = lane_default_provider(&root, &home, &cli_name)? {
+            let smart_selection = matches!(
+                cli_name.as_str(),
+                "claude" | "claude-exp" | "codex" | "codex-exp"
+            )
+            .then(|| {
+                crate::app::run_config_presets::build_default_smart_selection(
+                    &root, &home, &cli_name,
+                )
+            })
+            .flatten();
+            if let Some(selection) = smart_selection {
+                let target_cli = multicc_core::cli_capability::name_of(&cli_name);
+                let primary = selection["candidates"].as_array().and_then(|rows| {
+                    rows.iter()
+                        .find(|candidate| {
+                            candidate["cli"]
+                                .as_str()
+                                .map(multicc_core::cli_capability::name_of)
+                                .as_deref()
+                                == Some(target_cli.as_str())
+                        })
+                        .or_else(|| rows.first())
+                });
+                if let Some(primary) = primary {
+                    if let Some(pid) = primary["providerId"].as_str().filter(|s| !s.is_empty()) {
+                        runtime.insert("provider".into(), json!(pid));
+                    }
+                    if let Some(primary_cli) = primary["cli"].as_str().filter(|s| !s.is_empty()) {
+                        let canonical = multicc_core::cli_capability::name_of(primary_cli);
+                        if canonical != target_cli {
+                            runtime.insert("cli".into(), json!(canonical));
+                        }
+                    }
+                }
+                runtime.insert("providerSelection".into(), selection);
+            } else if let Some(default) = lane_default_provider(&root, &home, &cli_name)? {
                 runtime.insert("provider".into(), default);
             }
         }

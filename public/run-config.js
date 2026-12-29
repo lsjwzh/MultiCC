@@ -2290,6 +2290,10 @@
       // 草稿没带子 agent：这一族有默认就预填一次（用户动过下拉则不碰）。
       if (subagentSection.seedDraft()) renderSub(true);
       renderAuto();
+      if (options && options.defaultPresetId && !config.providerSelection && !clean(config.provider) && !clean(config.model)) {
+        await applyPreset(options.defaultPresetId);
+        if (closed || !dialog.open) return;
+      }
       // 预设列表的「N 条线路已删除」标记要对应车道的线路目录：补一轮再重画。
       warmPresetCatalogs();
       renderFooter();

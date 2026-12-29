@@ -50,6 +50,7 @@ pub enum Route {
     SuggestionDismiss,
     LocksGet,
     LocksRelease,
+    SkillAdvisor,
     Options { allow: &'static str },
 }
 
@@ -75,6 +76,11 @@ pub fn claim(method: &Method, path: &str) -> Option<Route> {
             "OPTIONS" => Some(Route::Options {
                 allow: "GET,HEAD,POST",
             }),
+            _ => None,
+        },
+        [_, sub] if sub.eq_ignore_ascii_case("skill-advisor") => match m {
+            "POST" => Some(Route::SkillAdvisor),
+            "OPTIONS" => Some(Route::Options { allow: "POST" }),
             _ => None,
         },
         [_, id] if !id.is_empty() => match m {
@@ -484,6 +490,7 @@ pub fn dispatch_sync(
             Ok(None) => err_response(EmployeeError::NotFound(format!("找不到虚拟员工：{emp_id}"))),
             Err(e) => err_response(e),
         },
+        Route::SkillAdvisor => (405, json!({ "ok": false, "error": "use async handler" })),
         Route::Options { .. } => (200, json!({ "ok": true })),
     }
 }
@@ -646,6 +653,9 @@ where
             &[("Allow", allow)],
         );
     }
+    if route == Route::SkillAdvisor {
+        return super::employee_skill_advisor::handle(app, ctx, body).await;
+    }
     let payload =
         match prepare_memory_payload_with(&app.data_root, route, &ctx.path, body, &redact).await {
             Ok(payload) => payload,
@@ -762,6 +772,14 @@ mod tests {
         assert_eq!(
             claim(&Method::POST, "/api/employees/emp_a1/locks/release"),
             Some(Route::LocksRelease)
+        );
+        assert_eq!(
+            claim(&Method::POST, "/api/employees/skill-advisor"),
+            Some(Route::SkillAdvisor)
+        );
+        assert_eq!(
+            claim(&Method::OPTIONS, "/api/employees/skill-advisor"),
+            Some(Route::Options { allow: "POST" })
         );
     }
 
