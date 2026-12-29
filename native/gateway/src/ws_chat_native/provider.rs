@@ -400,7 +400,7 @@ impl Provider {
                         let lock_hard_blocked = route_eval.hard_blocked;
                         let lock_cooling = route_eval.state == "cooling_down";
                         let limit_entries = load_limit_entries(root);
-                        let lock_exhausted = is_candidate_exhausted(
+                        let lock_exhausted = is_candidate_unfit_for_reuse(
                             &limit_entries,
                             &home_cli,
                             pid,
@@ -728,6 +728,15 @@ impl Provider {
         let record_owned = record.clone();
         let mut loaded = match plan.cli.as_str() {
             "claude" => {
+                // Same OAuth refresh the pool loader runs before `choose`, so a
+                // planned/reused official account never launches with an
+                // expired token.
+                refresh_expired_claude_candidates(
+                    app,
+                    &json!({ "candidates": [{ "providerId": plan.provider_id }] }),
+                    &[],
+                )
+                .await;
                 let mut loaded = tokio::task::spawn_blocking(move || {
                     let list = stored_catalog(&root)?.unwrap_or_default();
                     let Some(config) =
