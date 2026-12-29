@@ -471,6 +471,7 @@
   }
   body.air-console-workbench #console-directory-grid[data-wb-dir-layout="table"] .directory-card > button {
     display: flex;
+    flex-direction: row;
     align-items: center;
     gap: 12px;
     flex-wrap: nowrap;
