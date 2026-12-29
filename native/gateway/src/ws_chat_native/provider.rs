@@ -391,9 +391,9 @@ impl Provider {
                 &logins,
                 &home_cli_for_cands,
                 true,
-                // Already-attempted lines stay in the pool: `LinePolicy` excludes them
-                // for the Aux table and the pick alike, and the trust pin can still
-                // resolve when the sticky line is the one that just failed.
+                // Already-attempted lines stay in the pool so `LinePolicy` excludes
+                // them consistently for both the Aux table and `select_best` (recording
+                // them in `skipped` with reason `"already_attempted"`).
                 &[],
                 &attempted_c_owned,
             )
@@ -418,6 +418,8 @@ impl Provider {
         })
         .flatten();
         // The Aux table and the pick read the same line rules.
+        // Native gateway does not track in-session background tasks yet, so
+        // `background_active` stays false here.
         let line_policy = multicc_core::smart_routing::LinePolicy {
             home_cli: home_cli.clone(),
             allow_cross_cli: true,
@@ -458,7 +460,13 @@ impl Provider {
             custom_rules: custom_rules.clone(),
             ..Default::default()
         };
-        let external_verdict =
+        // Failover retries without custom natural-language rules skip another
+        // Aux LLM round-trip and reuse `session_tier` + local smart scoring
+        // (with `previous_failed = true` escalation), keeping retries instant
+        // while still honoring custom rules via Aux when configured.
+        let external_verdict = if previous_failed && custom_rules.is_none() {
+            session_tier.map(multicc_core::smart_routing::inherited_verdict)
+        } else {
             match multicc_core::smart_routing::aux_gate(&gate_probe, session_tier) {
                 multicc_core::smart_routing::AuxGate::Skip => None,
                 multicc_core::smart_routing::AuxGate::Inherit => {
@@ -507,7 +515,8 @@ impl Provider {
                         None
                     }
                 }
-            };
+            }
+        };
 
         let evaluator_model = external_verdict
             .as_ref()
@@ -644,7 +653,11 @@ impl Provider {
             }
             "codex" => {
                 if plan.provider_id == "codex-official" {
-                    None
+                    Some(Self::make_native_codex_official(
+                        &root,
+                        plan.model.clone(),
+                        plan.effort.clone(),
+                    ))
                 } else {
                     tokio::task::spawn_blocking(move || {
                         let list = stored_catalog(&root)?.unwrap_or_default();
@@ -676,6 +689,10 @@ impl Provider {
                         &plan_owned.provider_id,
                     )
                     .is_some_and(|line| line.cli() == lane_owned)
+                        || multicc_core::provider_catalog::is_official_provider_id(
+                            &lane_owned,
+                            Some(&json!(plan_owned.provider_id)),
+                        )
                     {
                         let mut p = Self::make_native_line(
                             &root,
@@ -694,12 +711,6 @@ impl Provider {
                             p.effort = Some(effort);
                         }
                         return Ok::<Option<Self>, String>(Some(p));
-                    }
-                    if multicc_core::provider_catalog::is_official_provider_id(
-                        &lane_owned,
-                        Some(&json!(plan_owned.provider_id)),
-                    ) {
-                        return Ok(None);
                     }
                     if !super::cli_runner::env::supports_vendor_provider(&lane_owned) {
                         return Ok(None);
@@ -822,6 +833,40 @@ impl Provider {
         })
         .await
         .map_err(|error| error.to_string())?
+    }
+
+    pub(super) fn is_native_codex_official(&self) -> bool {
+        self.protocol == "codex_official"
+    }
+
+    fn make_native_codex_official(
+        root: &Path,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Self {
+        let revision = provider_attempt_identity::provider_revision(&JsString::from_rust_str(
+            &format!("codex:official:{}", model.as_deref().unwrap_or("")),
+        ));
+        Self {
+            id: "codex-official".to_string(),
+            name: "Codex Official".to_string(),
+            model,
+            effort,
+            claude_workflow: None,
+            revision,
+            provider: Value::Null,
+            env: Value::Null,
+            codex_credential: None,
+            claude_official_token: None,
+            #[cfg(test)]
+            official_base_url: None,
+            subagent: None,
+            protocol: "codex_official",
+            data_root: root.to_path_buf(),
+            vendor_env: Vec::new(),
+            vendor_redactions: Vec::new(),
+            smart_route: None,
+        }
     }
 
     fn make_native_line(root: &Path, lane: &str, id: String, model: Option<String>) -> Self {

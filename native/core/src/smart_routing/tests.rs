@@ -2412,3 +2412,19 @@ fn direct_pick_of_the_line_that_just_failed_goes_back_while_it_recovers() {
     };
     assert!(pick(vec![glm, opus], other_model).ai_direct_picked);
 }
+
+#[test]
+fn unmeasured_remote_shared_agy_is_treated_as_subscription() {
+    let health = evaluate_quota_health(
+        None,
+        1_700_000_000_000.0,
+        300_000.0,
+        Some("gemini-4-neon-high"),
+        "agy",
+        false,
+        0,
+        None,
+    );
+    assert!(health.usable);
+    assert!(health.is_subscription);
+}

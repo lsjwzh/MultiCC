@@ -1068,6 +1068,33 @@ async fn open_provider_proxy_for_runner(
             );
             None
         }
+        (Some(provider), TurnRunner::Codex(options)) if provider.is_native_codex_official() => {
+            if let Some(model) = provider.model.clone() {
+                options.model = Some(model);
+            }
+            if let Some(effort) = provider.effort() {
+                options.effort = Some(effort.to_owned());
+            }
+            if relay.is_none() {
+                if let Some(thread) = options.thread.clone() {
+                    let home_dir = app.home_dir.clone();
+                    let session_id = id.to_owned();
+                    let ensure_thread = thread.clone();
+                    shell::blocking(move || {
+                        multicc_core::cli_switch_route::ensure_turn_rollout(
+                            &home_dir,
+                            &session_id,
+                            &ensure_thread,
+                            false,
+                        )
+                    })
+                    .await
+                    .map_err(|error| ("chat_provider_unavailable", error))?;
+                    prune_codex_rollout_before_turn(app, id, &thread, false).await;
+                }
+            }
+            None
+        }
         (Some(provider), TurnRunner::Codex(options)) => {
             let home = codex::managed_home(&app.home_dir, id)
                 .await

@@ -1566,8 +1566,8 @@ pub(super) async fn prepare_smart_verdict(
             &logins,
             "claude",
             false,
-            // `LinePolicy` excludes already-attempted lines, so the pool keeps them
-            // and the trust pin resolves exactly as it does in `choose`.
+            // `LinePolicy` excludes already-attempted lines consistently across
+            // both the Aux candidate table and `choose`.
             &[],
             &[],
         );

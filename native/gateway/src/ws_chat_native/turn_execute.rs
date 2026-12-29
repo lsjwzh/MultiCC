@@ -1678,9 +1678,7 @@ async fn resolve_failover_provider<'a>(
     attempted_clis: &mut Vec<String>,
     mid_turn: Option<&MidTurnContinuationContext<'_>>,
 ) -> Option<Option<provider::Provider>> {
-    if provider::Provider::uses_cross_cli_smart_routing(active_record)
-        && provider::Provider::has_custom_routing_rules_for(app, active_record)
-    {
+    if provider::Provider::uses_cross_cli_smart_routing(active_record) {
         if let Ok(Some(plan)) = provider::Provider::plan_smart_cross_cli_route(
             app,
             active_record,
@@ -1898,8 +1896,36 @@ async fn build_failover_runner(
             }
         };
         let next_proxy = match (next_provider.cloned(), next_relay) {
+            (Some(provider), relay_opt) if provider.is_native_codex_official() => {
+                if let Some(model) = provider.model.clone() {
+                    next_options.model = Some(model);
+                }
+                if let Some(effort) = provider.effort() {
+                    next_options.effort = Some(effort.to_owned());
+                }
+                if relay_opt.is_none() {
+                    if let Some(thread) = next_options.thread.clone() {
+                        let home_dir = app.home_dir.clone();
+                        let session_id = id.to_owned();
+                        shell::blocking(move || {
+                            multicc_core::cli_switch_route::ensure_turn_rollout(
+                                &home_dir,
+                                &session_id,
+                                &thread,
+                                false,
+                            )
+                        })
+                        .await
+                        .ok()?;
+                    }
+                }
+                None
+            }
             (Some(provider), Some(_)) => {
                 next_options.model = provider.model.clone();
+                if let Some(effort) = provider.effort() {
+                    next_options.effort = Some(effort.to_owned());
+                }
                 None
             }
             (Some(provider), None) => {
@@ -1919,6 +1945,9 @@ async fn build_failover_runner(
                     .ok()?;
                 }
                 next_options.model = provider.model.clone();
+                if let Some(effort) = provider.effort() {
+                    next_options.effort = Some(effort.to_owned());
+                }
                 let subagent_model = provider.subagent.as_deref().map(|sub| sub.model.clone());
                 // start_proxy 会消耗 provider，超时值要先取出来。
                 let stream_idle_timeout_ms = provider.stream_idle_timeout_ms();

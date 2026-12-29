@@ -89,6 +89,9 @@ pub fn evaluate_quota_health(
     in_flight_turns: usize,
     guard_blocked_reason: Option<&str>,
 ) -> QuotaHealth {
+    // AGY (Antigravity) 无论本地账号还是远程共享账号，本质都是订阅配额桶，不是按量计费 API。
+    let is_subscription_line = is_official || matches!(cli, "agy" | "agy_account_only");
+
     if let Some(reason) = guard_blocked_reason {
         return QuotaHealth {
             usable: false,
@@ -99,7 +102,7 @@ pub fn evaluate_quota_health(
             effective_remaining_pct: Some(0.0),
             pressure: 1.0,
             use_it_or_lose_it_bonus: 0.0,
-            is_subscription: is_official,
+            is_subscription: is_subscription_line,
         };
     }
 
@@ -133,7 +136,7 @@ pub fn evaluate_quota_health(
             effective_remaining_pct: Some(0.0),
             pressure: 1.0,
             use_it_or_lose_it_bonus: 0.0,
-            is_subscription: is_official,
+            is_subscription: is_subscription_line,
         };
     }
 
@@ -144,7 +147,7 @@ pub fn evaluate_quota_health(
 
     // 收集所有有效窗口（含 Agy 按模型分组桶）
     let mut windows: Vec<(f64, Option<f64>, f64)> = Vec::new(); // (used_pct, reset_ms, duration_ms)
-    let mut has_subscription_window = is_official;
+    let mut has_subscription_window = is_subscription_line;
 
     if let Some(summary) = summary {
         // 1) Agy 分组配额（`summary.groups: [{ name, buckets: [{ remaining_fraction, reset_time, window }] }]`）
@@ -369,7 +372,7 @@ pub fn evaluate_quota_health(
             effective_remaining_pct: Some((100.0 - eff).max(0.0)),
             pressure,
             use_it_or_lose_it_bonus: 0.0,
-            is_subscription: is_official,
+            is_subscription: is_subscription_line,
         };
     }
 
@@ -382,6 +385,6 @@ pub fn evaluate_quota_health(
         effective_remaining_pct: None,
         pressure: 0.22 + (in_flight_turns.min(6) as f64) * 0.03,
         use_it_or_lose_it_bonus: 0.0,
-        is_subscription: is_official,
+        is_subscription: is_subscription_line,
     }
 }
