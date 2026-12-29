@@ -249,10 +249,10 @@ test('a tag can only reuse the latest successful Rust preflight for its exact co
   const proofStep = { name: 'Record default branch dispatch', status: 'completed', conclusion: 'success' };
   const jobState = { run_attempt: 2, status: 'completed', conclusion: 'success' };
   const jobs = [
-    { ...jobState, name: 'parity (macos-15)' },
+    { ...jobState, name: 'parity (macos-26)' },
     { ...jobState, name: 'parity (ubuntu-24.04)' },
     { ...jobState, name: 'parity (windows-latest)' },
-    { ...jobState, name: 'gateway-tests (macos-15, 1/1)' },
+    { ...jobState, name: 'gateway-tests (macos-26, 1/1)' },
     { ...jobState, name: 'gateway-tests (ubuntu-24.04, 1/2)' },
     { ...jobState, name: 'gateway-tests (ubuntu-24.04, 2/2)' },
     { ...jobState, name: 'gateway-tests (windows-latest, 1/2)' },

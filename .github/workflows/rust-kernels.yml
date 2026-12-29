@@ -70,7 +70,7 @@ jobs:
         # Keep the host loader/libc below the amd64v3 baseline used by Ubuntu
         # 26.04; QEMU also executes those libraries under the selected old CPU.
         # Ubuntu 24.04 also supplies GLIBC_2.39 required by the legacy addon.
-        os: [macos-15, ubuntu-24.04, windows-latest]
+        os: [macos-26, ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -241,7 +241,7 @@ jobs:
           retention-days: 14
 
   # 将 800+ 个 Rust 前门集成测试从 parity 拆出并行执行：
-  # Linux 与 Windows 拆成 2 个 nextest 分片并发跑，macOS 使用 macos-15 单分片并行。
+  # Linux 与 Windows 拆成 2 个 nextest 分片并发跑，macOS 使用 macos-26 单分片并行。
   gateway-tests:
     name: gateway-tests (${{ matrix.os }}, ${{ matrix.partition }})
     timeout-minutes: 60
@@ -254,7 +254,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: macos-26
             partition: '1/1'
           - os: ubuntu-24.04
             partition: '1/2'
