@@ -752,7 +752,10 @@ pub(super) async fn run_turn(
                 .as_ref()
                 .and_then(|provider| provider.local_endpoint())
             {
-                if let Some(diag) = endpoint.diagnose_failure(app, &failure.detail, now).await {
+                if let Some(diag) = endpoint
+                    .diagnose_failure(app, &active_provider_id, &failure.detail, now)
+                    .await
+                {
                     failure.detail = diag.detail.clone();
                     if diag.code.is_some() {
                         failure.code = diag.code.clone();
