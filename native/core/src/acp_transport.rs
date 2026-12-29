@@ -283,10 +283,18 @@ pub fn spawn(options: SpawnOptions) -> std::io::Result<(Client, mpsc::UnboundedR
                         if !id.is_nullish() {
                             if method == text("session/request_permission") {
                                 let params = get(&message, "params"); let option = acp_bridge::pick_permission(&get(&params,"options"));
-                                if !js::truthy(&option) {
+                                let tool = get(&params,"toolCall");
+                                let raw_input = get(&tool,"rawInput");
+                                let desktop_denied = ["command","cmd"].iter().filter_map(|k| match get(&raw_input, k) {
+                                    V::String(s) => Some(s.to_string_lossy()),
+                                    _ => None,
+                                }).any(|cmd| matches!(
+                                    crate::desktop_guard::inspect_command(&cmd),
+                                    crate::desktop_guard::CommandAction::Deny { .. }
+                                ));
+                                if desktop_denied || !js::truthy(&option) {
                                     send(obj(vec![("id",id),("result",obj(vec![("outcome",obj(vec![("outcome",text("cancelled"))]))]))]));
                                 } else {
-                                    let tool = get(&params,"toolCall");
                                     let event = obj(vec![("method",text("multicc/permission")),("params",obj(vec![
                                         ("title",or(get(&tool,"title"),V::Null)),("kind",or(get(&tool,"kind"),V::Null)),("optionId",get(&option,"optionId"))]))]);
                                     let _ = events.send(Event::Frame(event));

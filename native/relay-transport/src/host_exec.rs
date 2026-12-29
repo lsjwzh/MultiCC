@@ -309,20 +309,47 @@ async fn handle_exec(
         HostExecSecrets::default()
     };
 
+    let effective_command: std::borrow::Cow<'_, str> =
+        match multicc_core::desktop_guard::inspect_command(&req.command) {
+            multicc_core::desktop_guard::CommandAction::Allow => {
+                std::borrow::Cow::Borrowed(req.command.as_str())
+            }
+            multicc_core::desktop_guard::CommandAction::Rewrite {
+                command: rewritten, ..
+            } => std::borrow::Cow::Owned(rewritten),
+            multicc_core::desktop_guard::CommandAction::Deny { reason } => {
+                return (
+                    StatusCode::OK,
+                    Json(HostExecResponse {
+                        ok: false,
+                        exit_code: Some(126),
+                        timed_out: false,
+                        stdout: String::new(),
+                        stderr: reason,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        resolved_cwd: resolved_cwd.to_string_lossy().into_owned(),
+                        error: Some("blocked by multicc desktop guard".to_string()),
+                    }),
+                )
+                    .into_response();
+            }
+        };
+
     let timeout_ms = clamp_timeout_ms(req.timeout_ms);
     #[cfg(windows)]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd.exe");
         c.args(["/D", "/S", "/C"]);
-        c.as_std_mut().raw_arg(format!("\"{}\"", req.command));
+        c.as_std_mut()
+            .raw_arg(format!("\"{}\"", effective_command.as_ref()));
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         c
     };
     #[cfg(not(windows))]
     let mut cmd = {
         let mut c = Command::new("/bin/sh");
-        c.args(["-c", &req.command]);
+        c.args(["-c", effective_command.as_ref()]);
         c
     };
     cmd.current_dir(&resolved_cwd)

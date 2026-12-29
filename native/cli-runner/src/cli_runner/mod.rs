@@ -246,6 +246,12 @@ impl Launch {
                 if bridge_args.last().map(String::as_str) == Some("-p") {
                     bridge_args.pop();
                 }
+                if let Some(settings_json) =
+                    multicc_core::desktop_guard::agy_hook_settings_json(&self.data_root)
+                {
+                    bridge_args.push("--settings".to_owned());
+                    bridge_args.push(settings_json);
+                }
                 let exe = std::env::current_exe().map_err(|err| err.to_string())?;
                 let mut cmd = Command::new(exe);
                 cmd.arg("agy-stream-bridge")
@@ -355,6 +361,13 @@ impl Launch {
                     "stream-json",
                     "--dangerously-skip-permissions",
                 ]);
+                if protocol == Protocol::Codebuddy {
+                    if let Some(settings_json) =
+                        multicc_core::desktop_guard::claude_hook_settings_json(&self.data_root)
+                    {
+                        cmd.args(["--settings", &settings_json]);
+                    }
+                }
                 if let Some(role) = self.role_prompt.as_deref().filter(|s| !s.is_empty()) {
                     cmd.args(["--append-system-prompt", role]);
                 }
@@ -498,6 +511,12 @@ impl Launch {
                 if let Some(role) = self.role_prompt.as_deref().filter(|s| !s.is_empty()) {
                     cmd.args(["--append-system-prompt", role]);
                 }
+                if multicc_core::desktop_guard::hook_wrapper_path(&self.data_root).is_some() {
+                    let guard_ext = multicc_core::desktop_guard::pi_extension_path(&self.data_root);
+                    if guard_ext.is_file() {
+                        cmd.arg("--extension").arg(guard_ext);
+                    }
+                }
                 if router.is_some() {
                     if let (Ok(ext_path), Ok(gw)) = (
                         ensure_pi_router_extension(&self.home),
@@ -579,6 +598,32 @@ impl Launch {
         if let Some(vars) = multicc_core::desktop_guard::session_env(&self.data_root) {
             for (key, value) in vars {
                 command.env(key, value);
+            }
+        }
+        if self.cli == "opencode" {
+            let existing_oc = account
+                .set
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+                .map(|(_, v)| v.as_str())
+                .or_else(|| {
+                    self.vendor_env
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+                        .map(|(_, v)| v.as_str())
+                });
+            let inherited_oc = if existing_oc.is_none() {
+                std::env::var("OPENCODE_CONFIG_CONTENT").ok()
+            } else {
+                None
+            };
+            if let Some(merged) = multicc_core::desktop_guard::merge_opencode_config_plugin(
+                &self.data_root,
+                existing_oc.or(inherited_oc.as_deref()),
+            ) {
+                command.env("OPENCODE_CONFIG_CONTENT", merged);
             }
         }
 
