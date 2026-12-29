@@ -4,10 +4,10 @@ const { execFileSync } = require('node:child_process');
 
 const workflow = 'rust-kernels.yml';
 const requiredJobs = [
-  'parity (macos-15)',
+  'parity (macos-26)',
   'parity (ubuntu-24.04)',
   'parity (windows-latest)',
-  'gateway-tests (macos-15, 1/1)',
+  'gateway-tests (macos-26, 1/1)',
   'gateway-tests (ubuntu-24.04, 1/2)',
   'gateway-tests (ubuntu-24.04, 2/2)',
   'gateway-tests (windows-latest, 1/2)',
