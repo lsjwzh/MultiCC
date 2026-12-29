@@ -566,7 +566,7 @@ pub fn readiness_summary<E>(
     installer_state: impl FnOnce() -> Result<Option<String>, E>,
 ) -> Result<Value, E> {
     let mut cloud = has_cloud_key;
-    for provider in ["openai", "volcano", "funasr"] {
+    for provider in ["openai", "volcano", "funasr", "codex"] {
         if cloud {
             break;
         }
@@ -725,6 +725,7 @@ pub const SETTINGS_FACT_KEYS: &[&str] = &[
     "VOLC_ASR_ACCESS_TOKEN",
     "FUNASR_WS_URL",
     "FUNASR_MODE",
+    "CODEX_TRANSCRIBE_ACCOUNT_ID",
     "TTS_PROVIDER",
     "EDGE_TTS_VOICE",
     "OPENAI_TTS_VOICE",
@@ -868,6 +869,10 @@ pub fn settings_dto(facts: &Value) -> Option<Value> {
     asr.insert(
         "funasrUrl".to_string(),
         pick(env, runtime, "FUNASR_WS_URL", ""),
+    );
+    asr.insert(
+        "codexAccountId".to_string(),
+        pick(env, runtime, "CODEX_TRANSCRIBE_ACCOUNT_ID", ""),
     );
     asr.insert(
         "funasrMode".to_string(),
@@ -1119,6 +1124,23 @@ pub fn settings_updates(body: &Value) -> Result<Map<String, Value>, JsError> {
         ("FUNASR_MODE", "funasrMode"),
     ] {
         set_section(&mut updates, key, asr_field(name));
+    }
+    if let Some(value) = asr_field("codexAccountId") {
+        let cleaned = match value {
+            Value::String(text) => js_trim(text).to_string(),
+            Value::Null => String::new(),
+            other => js_string(other).trim().to_string(),
+        };
+        if !(cleaned.is_empty()
+            || cleaned == "global"
+            || crate::official_accounts::valid_id(&cleaned))
+        {
+            return Err(JsError::bad_request("invalid asr.codexAccountId"));
+        }
+        updates.insert(
+            "CODEX_TRANSCRIBE_ACCOUNT_ID".to_string(),
+            Value::String(cleaned),
+        );
     }
 
     let tts = field("tts").and_then(Value::as_object);
@@ -1604,7 +1626,7 @@ mod tests {
             r#"{"ready":true,"engine":"cloud","reason":null,"cloudConfigured":true,"download":{"state":"downloading","progress":3}}"#
         );
 
-        for (provider, ready) in [("openai", true), ("volcano", true), ("funasr", true)] {
+        for (provider, ready) in [("openai", true), ("volcano", true), ("funasr", true), ("codex", true)] {
             let body = readiness_body(&json!({
                 "localAvailable": false,
                 "download": null,
@@ -1761,6 +1783,7 @@ mod tests {
         );
         assert_eq!(body["asr"]["funasrMode"], json!("2pass"));
         assert_eq!(body["asr"]["funasrUrl"], json!(""));
+        assert_eq!(body["asr"]["codexAccountId"], json!(""));
         assert_eq!(body["tts"]["status"], Value::Null);
         assert_eq!(body["tts"]["hasOpenaiKey"], json!(true));
         assert_eq!(body["tts"]["edgeVoice"], json!("zh-CN-XiaoxiaoNeural"));
@@ -1825,6 +1848,7 @@ mod tests {
                 "hasVolcAppId",
                 "hasVolcToken",
                 "funasrUrl",
+                "codexAccountId",
                 "funasrMode"
             ]
         );
@@ -2007,6 +2031,36 @@ mod tests {
         );
         assert!(settings_updates(&json!({})).unwrap().is_empty());
         assert!(settings_updates(&json!([1])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn settings_updates_validate_codex_transcribe_account_id() {
+        let updates = settings_updates(&json!({
+            "asr": {"provider": "codex", "codexAccountId": " 0123456789abcdef "},
+        }))
+        .unwrap();
+        assert_eq!(updates["ASR_PROVIDER"], json!("codex"));
+        assert_eq!(
+            updates["CODEX_TRANSCRIBE_ACCOUNT_ID"],
+            json!("0123456789abcdef")
+        );
+
+        let global = settings_updates(&json!({"asr": {"codexAccountId": "global"}})).unwrap();
+        assert_eq!(global["CODEX_TRANSCRIBE_ACCOUNT_ID"], json!("global"));
+
+        // Empty/absent follow the currently selected official account (cleared on save).
+        let cleared = settings_updates(&json!({"asr": {"codexAccountId": "  "}})).unwrap();
+        assert_eq!(cleared["CODEX_TRANSCRIBE_ACCOUNT_ID"], json!(""));
+
+        for invalid in ["../x", "ABCDEF0123456789", "1234", "0123456789abcdeg"] {
+            assert_eq!(
+                settings_updates(&json!({"asr": {"codexAccountId": invalid}}))
+                    .unwrap_err()
+                    .status_code(),
+                400,
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

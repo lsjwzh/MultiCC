@@ -1,29 +1,33 @@
 use super::*;
 
 #[test]
-fn auto_provider_selection_prefers_local_then_cloud() {
+fn auto_provider_selection_prefers_codex_then_local_then_cloud() {
     assert_eq!(
-        select_auto_provider(true, true, true, true, true),
+        select_auto_provider(true, true, true, true, true, true),
+        Some(AsrProvider::Codex)
+    );
+    assert_eq!(
+        select_auto_provider(false, true, true, true, true, true),
         Some(AsrProvider::Local)
     );
     assert_eq!(
-        select_auto_provider(false, true, true, true, true),
+        select_auto_provider(false, false, true, true, true, true),
         Some(AsrProvider::OpenAi)
     );
     assert_eq!(
-        select_auto_provider(false, false, true, true, true),
+        select_auto_provider(false, false, false, true, true, true),
         Some(AsrProvider::Volcano)
     );
     assert_eq!(
-        select_auto_provider(false, false, false, true, true),
+        select_auto_provider(false, false, false, false, true, true),
         Some(AsrProvider::FunAsr)
     );
     assert_eq!(
-        select_auto_provider(false, false, false, false, true),
+        select_auto_provider(false, false, false, false, false, true),
         Some(AsrProvider::Whisper)
     );
     assert_eq!(
-        select_auto_provider(false, false, false, false, false),
+        select_auto_provider(false, false, false, false, false, false),
         None
     );
 }

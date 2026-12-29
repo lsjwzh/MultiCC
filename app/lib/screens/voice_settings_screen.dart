@@ -100,10 +100,17 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
     final provider = (asr['provider'] ?? '') as String;
     // 服务端的 asr.status 是逐家就绪表（{default, local, openai, …}），不是一句话。
     final statusMap = (asr['status'] as Map?) ?? const {};
-    final ready = ['local', 'openai', 'volcano', 'funasr']
+    final ready = ['codex', 'local', 'openai', 'volcano', 'funasr']
         .where((k) => (statusMap[k] as Map?)?['ready'] == true)
         .toList();
     final status = ready.isEmpty ? 'missing' : 'ready: ${ready.join(', ')}';
+    final codexAccount = (asr['codexAccountId'] ?? '') as String;
+    final codexStatus = (statusMap['codex'] as Map?) ?? const {};
+    final codexAccountLabel = codexAccount.isEmpty
+        ? (codexStatus['accountId'] == 'global'
+            ? '跟随当前 Codex 官方账号（本机 CLI 登录）'
+            : '跟随当前 Codex 官方账号${codexStatus['accountId'] is String && (codexStatus['accountId'] as String).isNotEmpty ? '（${codexStatus['accountId']}）' : ''}')
+        : (codexAccount == 'global' ? '本机 Codex CLI 登录账号' : codexAccount);
     return _section(
       title: '实时语音识别 (ASR)',
       icon: Icons.mic_outlined,
@@ -111,6 +118,8 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
         _row('Provider', provider.isEmpty ? '未设置' : provider),
         _row('状态', status.isEmpty ? '—' : status,
             valueColor: _statusColor(status)),
+        if (provider == 'codex' || codexStatus.isNotEmpty)
+          _row('Codex 账号', codexAccountLabel),
         if (provider == 'openai') ...[
           _row('URL', (asr['openaiUrl'] ?? '') as String),
           _row('模型', (asr['openaiModel'] ?? '') as String),

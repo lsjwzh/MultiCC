@@ -174,16 +174,17 @@ async fn authorize_http(app: &App, ctx: &RequestCtx, peer: SocketAddr) -> Option
     app.gate(ctx, &peer.ip().to_string(), &snapshot).await
 }
 
-/// Extract uploaded audio payload from a `multipart/form-data` request body
-/// (falls back to the raw body when `content_type` is not multipart).
-fn extract_multipart_audio_bytes(content_type: &str, body: &[u8]) -> Option<Vec<u8>> {
+/// Extract uploaded audio payload (plus its declared mime, when present) from
+/// a `multipart/form-data` request body. Falls back to the raw body when
+/// `content_type` is not multipart.
+fn extract_multipart_audio_part(content_type: &str, body: &[u8]) -> Option<(Vec<u8>, Option<String>)> {
     let Some(boundary) = multipart_boundary(content_type) else {
-        return (!body.is_empty()).then(|| body.to_vec());
+        return (!body.is_empty()).then(|| (body.to_vec(), Some(content_type.to_ascii_lowercase())));
     };
     let delim = format!("--{boundary}");
     let delim_bytes = delim.as_bytes();
     let mut pos = 0usize;
-    let mut fallback_part: Option<Vec<u8>> = None;
+    let mut fallback_part: Option<(Vec<u8>, Option<String>)> = None;
 
     while let Some(rel) = body[pos..]
         .windows(delim_bytes.len())
@@ -222,7 +223,14 @@ fn extract_multipart_audio_bytes(content_type: &str, body: &[u8]) -> Option<Vec<
             });
 
         if let Some((hdr_end, sep_len)) = sep_info {
-            let headers = String::from_utf8_lossy(&part[..hdr_end]).to_ascii_lowercase();
+            let raw_headers = String::from_utf8_lossy(&part[..hdr_end]).to_string();
+            let headers = raw_headers.to_ascii_lowercase();
+            let part_mime = raw_headers.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                (name.trim().eq_ignore_ascii_case("content-type"))
+                    .then(|| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+            });
             let mut data = &part[hdr_end + sep_len..];
             if let Some(stripped) = data.strip_suffix(b"\r\n") {
                 data = stripped;
@@ -234,16 +242,20 @@ fn extract_multipart_audio_bytes(content_type: &str, body: &[u8]) -> Option<Vec<
                     || headers.contains("name=\"audio\"")
                     || headers.contains("filename=")
                 {
-                    return Some(data.to_vec());
+                    return Some((data.to_vec(), part_mime));
                 }
                 if fallback_part.is_none() && headers.contains("content-type: audio/") {
-                    fallback_part = Some(data.to_vec());
+                    fallback_part = Some((data.to_vec(), part_mime));
                 }
             }
         }
         pos = next_delim;
     }
     fallback_part
+}
+
+fn extract_multipart_audio_bytes(content_type: &str, body: &[u8]) -> Option<Vec<u8>> {
+    extract_multipart_audio_part(content_type, body).map(|(bytes, _)| bytes)
 }
 
 pub async fn handle_stt(app: Arc<App>, request: Request<Body>, peer: SocketAddr) -> Response<Body> {
@@ -260,7 +272,20 @@ pub async fn handle_stt(app: Arc<App>, request: Request<Body>, peer: SocketAddr)
         .local_asr
         .is_available(&app.voice_native.settings, &app.voice_native.asr_installer);
     let cloud_api_key = config_non_empty(&app, &["WHISPER_API_KEY", "OPENROUTER_API_KEY"]);
-    if !local_ready && cloud_api_key.is_none() {
+    let asr_setting = app
+        .voice_native
+        .settings
+        .effective_env("ASR_PROVIDER")
+        .map(|value| value.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let codex_ready = crate::app::voice_native::codex_transcribe::is_ready(
+        &app.voice_native.settings,
+        &app.data_root,
+        &app.home_dir,
+    );
+    let prefer_codex = asr_setting == "codex"
+        || ((asr_setting.is_empty() || asr_setting == "auto") && codex_ready);
+    if !local_ready && cloud_api_key.is_none() && !prefer_codex && !codex_ready {
         let readiness = multicc_core::voice_routes::readiness_body(
             &app.voice_native.readiness_facts(),
         )
@@ -306,6 +331,65 @@ pub async fn handle_stt(app: Arc<App>, request: Request<Body>, peer: SocketAddr)
             &json!({"error": "缺少音频数据", "code": "VOICE_EMPTY_AUDIO"}),
             &[],
         );
+    }
+
+    // 0. Codex official-account transcription: explicit `codex` or auto when a
+    // logged-in official account is available (replaces local dictation). An
+    // upstream that does not implement /transcribe reports an explicit error.
+    if prefer_codex {
+        use crate::app::voice_native::codex_transcribe;
+        let (audio_bytes, part_mime) = extract_multipart_audio_part(&content_type, &collected)
+            .unwrap_or_else(|| (collected.to_vec(), Some(content_type.clone())));
+        let mime = part_mime
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| value.to_ascii_lowercase().starts_with("audio/"))
+            .map(str::to_owned)
+            .or_else(|| {
+                codex_transcribe::detect_audio_mime(&audio_bytes).map(str::to_owned)
+            });
+        let Some(mime) = mime else {
+            return express::json(
+                &ctx,
+                400,
+                &json!({
+                    "error": "不支持的音频格式，支持 wav / mp3 / m4a / webm / ogg",
+                    "code": "codex_transcribe_unsupported_audio",
+                }),
+                &[],
+            );
+        };
+        let t0 = std::time::Instant::now();
+        let target = match codex_transcribe::prepare(&app).await {
+            Ok(target) => target,
+            Err(err) => {
+                return express::json(
+                    &ctx,
+                    err.status,
+                    &json!({"error": err.message, "code": err.code}),
+                    &[],
+                );
+            }
+        };
+        return match codex_transcribe::transcribe_target_audio(&target, &mime, &audio_bytes).await
+        {
+            Ok(text) => express::json(
+                &ctx,
+                200,
+                &json!({
+                    "text": text,
+                    "duration_ms": t0.elapsed().as_millis() as u64,
+                    "engine": "codex",
+                }),
+                &[],
+            ),
+            Err(err) => express::json(
+                &ctx,
+                err.status,
+                &json!({"error": err.message, "code": err.code}),
+                &[],
+            ),
+        };
     }
 
     // 1. Prefer in-process local offline SenseVoice ASR when installed and enabled.
@@ -574,6 +658,7 @@ pub async fn handle_ws(
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum AsrProvider {
+    Codex,
     Local,
     OpenAi,
     Volcano,
@@ -582,13 +667,16 @@ enum AsrProvider {
 }
 
 fn select_auto_provider(
+    has_codex: bool,
     has_local: bool,
     has_openai: bool,
     has_volcano: bool,
     has_funasr: bool,
     has_whisper: bool,
 ) -> Option<AsrProvider> {
-    if has_local {
+    if has_codex {
+        Some(AsrProvider::Codex)
+    } else if has_local {
         Some(AsrProvider::Local)
     } else if has_openai {
         Some(AsrProvider::OpenAi)
@@ -611,7 +699,13 @@ fn resolve_asr_provider(
         .voice_native
         .local_asr
         .is_available(&app.voice_native.settings, &app.voice_native.asr_installer);
+    let has_codex = crate::app::voice_native::codex_transcribe::is_ready(
+        &app.voice_native.settings,
+        &app.data_root,
+        &app.home_dir,
+    );
     match requested.trim().to_ascii_lowercase().as_str() {
+        "codex" => Ok(AsrProvider::Codex),
         "local" => {
             if has_local {
                 Ok(AsrProvider::Local)
@@ -633,15 +727,22 @@ fn resolve_asr_provider(
             let has_funasr = config_non_empty(app, &["FUNASR_WS_URL", "ASR_WS_URL"]).is_some();
             let has_whisper =
                 config_non_empty(app, &["WHISPER_API_KEY", "OPENROUTER_API_KEY"]).is_some();
-            select_auto_provider(has_local, has_openai, has_volcano, has_funasr, has_whisper)
-                .ok_or((
-                    "voice_not_ready",
-                    "语音识别未就绪：本地模型未安装，也没有配置云端识别（请下载离线模型或配置 Whisper / OpenAI Realtime / 火山引擎 / FunASR）",
-                ))
+            select_auto_provider(
+                has_codex,
+                has_local,
+                has_openai,
+                has_volcano,
+                has_funasr,
+                has_whisper,
+            )
+            .ok_or((
+                "voice_not_ready",
+                "语音识别未就绪：本地模型未安装，也没有配置云端识别（请下载离线模型、登录 Codex 官方账号，或配置 Whisper / OpenAI Realtime / 火山引擎 / FunASR）",
+            ))
         }
         _ => Err((
             "asr_provider_unsupported",
-            "不支持的语音识别提供方，可选：auto / local / whisper / openai / volcano / funasr",
+            "不支持的语音识别提供方，可选：auto / codex / local / whisper / openai / volcano / funasr",
         )),
     }
 }
@@ -1139,6 +1240,9 @@ where
                             }
                         };
                         let keep_going = match provider {
+                            AsrProvider::Codex => {
+                                run_codex_turn(&app, &mut client_ws, &lang).await
+                            }
                             AsrProvider::Local => run_local_turn(&app, &mut client_ws, &lang).await,
                             AsrProvider::OpenAi => {
                                 run_openai_turn(&app, &mut client_ws, &lang).await
