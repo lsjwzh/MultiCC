@@ -221,8 +221,11 @@ pub fn prepare(
             claude_settings: None,
             codex_configs: Vec::new(),
         };
-        if let Some(path) = crate::desktop_guard::session_path(&root) {
-            result.env.push(("PATH".into(), Some(path)));
+        let _ = crate::desktop_guard::install_hook(&root, input.gateway);
+        if let Some(vars) = crate::desktop_guard::session_env(&root) {
+            for (key, value) in vars {
+                result.env.push((key.into(), Some(value)));
+            }
         }
         if input.cli == "claude" {
             // The launch owner holds the guard and retires any previous pane
@@ -230,15 +233,19 @@ pub fn prepare(
             let path = hook_dir
                 .join("settings")
                 .join(format!("{}.json", input.session));
-            let settings = settings::claude_settings(
+            let mut settings = settings::claude_settings(
                 &hook_command,
                 input.claude_base_settings,
                 input.ultracode,
             )?;
+            crate::desktop_guard::apply_claude_hook_settings(&root, &mut settings);
             state_file::write_json_atomic(&path, &settings).map_err(|error| error.to_string())?;
             result.claude_settings = Some(path);
         } else {
             result.codex_configs = settings::codex_configs(&hook_command);
+            if let Some(cfg) = crate::desktop_guard::codex_hook_config(&root) {
+                result.codex_configs.push(cfg);
+            }
         }
         let mut row = json!({"epoch":epoch,"cli":input.cli,"launchedAt":now_ms,"cwd":cwd});
         if input.cli == "codex" {
