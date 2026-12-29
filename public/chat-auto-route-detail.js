@@ -335,7 +335,7 @@
       ['偏好策略', req.preferenceLabel || req.preference || '—'],
       ['候选总数', req.candidateCount != null ? String(req.candidateCount) : '—'],
       ['自动强度 / 优先余量', `${req.allowAutoEffort ? '自动强度' : '固定强度'} · ${req.preferMaxQuota ? '优先大余量' : '常规余量'}`],
-      ['粘性 / 跨信任 / 跨CLI', `${req.sticky ? '粘性' : '非粘性'} · ${req.allowCrossTrust ? '允许跨信任' : '同信任'} · ${req.allowCrossCli ? '允许跨CLI' : '单CLI'}`],
+      ['粘性 / 跨CLI', `${req.sticky ? '粘性' : '非粘性'} · ${req.allowCrossCli ? '允许跨CLI' : '单CLI'}`],
       ['上次线路 (sticky)', req.stickyProviderId || '—'],
       ['已重试排除', Array.isArray(req.attemptedProviderIds) && req.attemptedProviderIds.length ? req.attemptedProviderIds.join(', ') : '无'],
       ['空闲 / 保护窗', req.idleMs != null ? `${formatLatencyMs(req.idleMs)} / ${formatLatencyMs(req.reevalIntervalMs)}` : ''],

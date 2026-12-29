@@ -69,8 +69,6 @@ pub struct SmartSelectRequest {
     #[serde(default = "default_true")]
     pub allow_cross_cli: bool,
     #[serde(default)]
-    pub allow_cross_trust: bool,
-    #[serde(default)]
     pub background_active: bool,
     #[serde(default)]
     pub preference: SmartPreference,
@@ -306,7 +304,7 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
     let line_policy = LinePolicy::of(req);
     let mut eligible: Vec<(&SmartCandidateInput, QuotaHealth)> = Vec::new();
     for c in &req.candidates {
-        if let Some(reason) = line_policy.exclusion(c, &req.candidates) {
+        if let Some(reason) = line_policy.exclusion(c) {
             skipped.push(SkippedCandidate {
                 candidate_index: c.index,
                 cli: c.cli.clone(),
@@ -1182,7 +1180,6 @@ pub fn build_routing_trace(
             "preference": req.preference.as_str(),
             "preferenceLabel": req.preference.zh_label(),
             "allowCrossCli": req.allow_cross_cli,
-            "allowCrossTrust": req.allow_cross_trust,
             "allowAutoEffort": req.allow_auto_effort,
             "preferMaxQuota": req.prefer_max_quota,
             "sticky": req.sticky,

@@ -17,7 +17,6 @@ fn base_req(text: &str, candidates: Vec<SmartCandidateInput>) -> SmartSelectRequ
         prefer_max_quota: true,
         allow_auto_effort: true,
         allow_cross_cli: true,
-        allow_cross_trust: true,
         background_active: false,
         preference: SmartPreference::Balanced,
         sticky_hysteresis: DEFAULT_STICKY_HYSTERESIS,
@@ -662,7 +661,7 @@ fn agy_per_bucket_quota_keeps_gemini_available_when_claude_bucket_exhausted() {
 }
 
 #[test]
-fn cross_trust_and_background_lock_are_strictly_enforced() {
+fn cross_trust_switching_is_allowed_while_background_lock_is_enforced() {
     let mut official = mk_candidate(0, "claude", "off-1", "claude-sonnet-4-6", Some(10.0), None);
     official.is_official = true;
     let mut relay = mk_candidate(1, "claude", "relay-1", "claude-opus-5-5", Some(5.0), None);
@@ -671,12 +670,11 @@ fn cross_trust_and_background_lock_are_strictly_enforced() {
     codex.is_official = true;
 
     let mut req = base_req("从零设计完整架构并排查死锁", vec![official, relay, codex]);
-    req.allow_cross_trust = false;
     req.sticky_provider_id = Some("off-1".to_string());
     req.background_active = true;
     let res = select_best(&req);
-    assert_eq!(res.chosen.as_ref().unwrap().provider_id, "off-1");
-    assert!(res
+    assert_eq!(res.chosen.as_ref().unwrap().provider_id, "relay-1");
+    assert!(!res
         .skipped
         .iter()
         .any(|s| s.provider_id == "relay-1" && s.reason == "cross_trust_blocked"));
@@ -1361,7 +1359,6 @@ fn aux_prompt_embeds_custom_rules_and_marks_relay_lines() {
         prefer_max_quota: true,
         allow_auto_effort: true,
         allow_cross_cli: true,
-        allow_cross_trust: true,
         background_active: false,
         preference: SmartPreference::Quality,
         sticky_hysteresis: DEFAULT_STICKY_HYSTERESIS,
@@ -1980,7 +1977,6 @@ fn ai_direct_pick_keeps_the_agy_rung_aux_named() {
             prefer_max_quota: true,
             allow_auto_effort: true,
             allow_cross_cli: true,
-            allow_cross_trust: false,
             background_active: false,
             preference: SmartPreference::Balanced,
             sticky_hysteresis: DEFAULT_STICKY_HYSTERESIS,
@@ -2189,18 +2185,10 @@ fn aux_table_offers_exactly_the_lines_the_pick_accepts() {
     let pool = vec![official, borrowed, codex, tried, blocked];
 
     type Tweak = fn(&mut SmartSelectRequest);
-    let policies: [(&str, Tweak); 6] = [
+    let policies: [(&str, Tweak); 5] = [
         ("open", |_| {}),
-        ("trust pinned to the sticky line", |r| {
-            r.allow_cross_trust = false;
+        ("mixed trust pool with sticky borrowed line", |r| {
             r.sticky_provider_id = Some("p-borrowed".to_string());
-        }),
-        // The sticky line just failed: it stays in the pool as already
-        // attempted, so the trust pin still resolves on both sides.
-        ("retry after the sticky line failed", |r| {
-            r.allow_cross_trust = false;
-            r.sticky_provider_id = Some("p-borrowed".to_string());
-            r.attempted_provider_ids = vec!["p-borrowed".to_string()];
         }),
         ("no cross-CLI", |r| r.allow_cross_cli = false),
         ("background lane lock", |r| r.background_active = true),

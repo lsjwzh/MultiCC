@@ -347,7 +347,6 @@ pub(super) fn choose_smart(
         prefer_max_quota: prefers_max_quota(selection),
         allow_auto_effort: smart_allow_auto_effort(selection),
         allow_cross_cli,
-        allow_cross_trust: truthy_opt(field(Some(selection), "allowCrossTrust")),
         background_active,
         preference: smart_preference_of(selection),
         sticky_hysteresis: smart_routing::DEFAULT_STICKY_HYSTERESIS,

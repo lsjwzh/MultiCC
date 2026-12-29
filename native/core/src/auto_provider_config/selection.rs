@@ -296,12 +296,10 @@ pub(super) fn run_selection(
             "insufficient_provider_candidates",
         ));
     }
-    if trust_domains.len() > 1 && !allow_cross_trust {
-        return Ok(fail_with_code(
-            "Auto Provider candidates cross trust domains".to_string(),
-            "provider_trust_mismatch",
-        ));
-    }
+    // Cross-trust mixing (official + user-managed/shared lines in one pool) is
+    // always allowed: normalize `allowCrossTrust` to true whenever the enabled
+    // pool spans trust domains so legacy v1 consumers stay consistent.
+    let allow_cross_trust = allow_cross_trust || trust_domains.len() > 1;
     // The effective budget is the enabled pool size: a turn keeps switching
     // until every enabled line has tried, whatever legacy `maxAttempts` says
     // (old sessions, presets and clients stored 2..4). Input is still validated

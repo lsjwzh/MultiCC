@@ -533,10 +533,6 @@ fn rebuild_request(trace: &Value) -> Result<SmartSelectRequest, &'static str> {
             .get("allowCrossCli")
             .and_then(Value::as_bool)
             .unwrap_or(true),
-        allow_cross_trust: req
-            .get("allowCrossTrust")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
         background_active: false,
         preference: SmartPreference::parse(req.get("preference").and_then(Value::as_str)),
         sticky_hysteresis: DEFAULT_STICKY_HYSTERESIS,
