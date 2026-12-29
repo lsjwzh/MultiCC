@@ -767,6 +767,94 @@
       }
     },
     {
+      "name": "desktop_inspect",
+      "title": "Inspect desktop via MultiCC Agent",
+      "description": "Query desktop agent status, online displays, or application windows directly through MultiCC Agent (agent.sock) without triggering macOS TCC prompts. Never run osascript or screencapture in Bash when this tool can answer.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "status",
+              "displays",
+              "windows"
+            ],
+            "description": "Which read-only desktop query to run via MultiCC Agent."
+          },
+          "app": {
+            "type": "string",
+            "maxLength": 256,
+            "description": "Optional case-insensitive app name substring filter (used when action=windows)."
+          },
+          "on_screen_only": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true with action=windows, include only currently on-screen windows."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 300,
+            "default": 80,
+            "description": "Maximum number of windows to return (used when action=windows)."
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "desktop_snap",
+      "title": "Capture screenshot via MultiCC Agent",
+      "description": "Capture a PNG screenshot through MultiCC Agent (agent.sock) so macOS Screen Recording stays consolidated in MultiCC Agent instead of prompting for multicc-gateway. Supports optional display selection and crop rect.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string",
+            "maxLength": 1024,
+            "description": "Optional absolute .png destination path. Omit to save under ~/.multicc/assist/<session>/snap_<ts>.png."
+          },
+          "display_id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Optional CGDirectDisplayID from desktop_inspect(action='displays')."
+          },
+          "display_index": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16,
+            "description": "Optional 1-based display index."
+          },
+          "rect": {
+            "type": "array",
+            "minItems": 4,
+            "maxItems": 4,
+            "items": {
+              "type": "integer"
+            },
+            "description": "Optional logical-point crop rectangle [x, y, width, height]."
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
       "name": "dispatch_slave",
       "title": "Return dispatch result",
       "description": "Complete the async dispatch addressed to this session, using the operation_id printed in the task text ([Receipt required]). Works from any later turn. Sync dispatches complete automatically and reject this tool.",

@@ -68,6 +68,10 @@ pub(super) fn apply_claude_settings_override(
             );
         }
     }
+    launch.env.insert(
+        multicc_core::session_policy::CLI_NAME_ENV.into(),
+        Value::String("claude".into()),
+    );
     multicc_core::desktop_guard::apply_claude_hook_settings(data_root, &mut launch.settings);
     launch.settings_path = claude_settings_override_path(data_root, session_id);
 }

@@ -118,18 +118,26 @@ pub async fn run(ctx: &ToolContext, args: &Value) -> ToolOutput {
 
     let short_cmd: String = command.chars().take(60).collect();
 
-    let effective_command: std::borrow::Cow<'_, str> =
-        match multicc_core::desktop_guard::inspect_command(command) {
-            multicc_core::desktop_guard::CommandAction::Allow => {
-                std::borrow::Cow::Borrowed(command)
-            }
-            multicc_core::desktop_guard::CommandAction::Rewrite {
-                command: rewritten, ..
-            } => std::borrow::Cow::Owned(rewritten),
-            multicc_core::desktop_guard::CommandAction::Deny { reason } => {
-                return ToolOutput::err(reason, format!("bash blocked `{short_cmd}`"));
-            }
-        };
+    let policy_decision = multicc_core::session_policy::evaluate_command(command);
+    multicc_core::session_policy::record_decision_from_env(
+        "aux_agent_bash",
+        command,
+        &policy_decision,
+        None,
+        None,
+        Some("builtin"),
+    );
+    let effective_command: std::borrow::Cow<'_, str> = match policy_decision {
+        multicc_core::session_policy::PolicyDecision::Allow => {
+            std::borrow::Cow::Borrowed(command)
+        }
+        multicc_core::session_policy::PolicyDecision::Rewrite {
+            command: rewritten, ..
+        } => std::borrow::Cow::Owned(rewritten),
+        multicc_core::session_policy::PolicyDecision::Deny { reason, .. } => {
+            return ToolOutput::err(reason, format!("bash blocked `{short_cmd}`"));
+        }
+    };
 
     #[cfg(unix)]
     let mut cmd = {
@@ -138,8 +146,23 @@ pub async fn run(ctx: &ToolContext, args: &Value) -> ToolOutput {
         } else {
             "/bin/sh"
         };
-        let mut c = tokio::process::Command::new(shell);
-        c.arg("-c").arg(effective_command.as_ref());
+        let mut c = if multicc_core::session_policy::should_sandbox_leaf_command(
+            effective_command.as_ref(),
+        ) {
+            let mut sb = tokio::process::Command::new("/usr/bin/sandbox-exec");
+            sb.args([
+                "-p",
+                multicc_core::session_policy::SEATBELT_PROFILE,
+                shell,
+                "-c",
+                effective_command.as_ref(),
+            ]);
+            sb
+        } else {
+            let mut sh = tokio::process::Command::new(shell);
+            sh.arg("-c").arg(effective_command.as_ref());
+            sh
+        };
         c.process_group(0);
         c
     };

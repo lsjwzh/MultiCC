@@ -240,6 +240,8 @@ pub enum Call {
     TaskContext(Value),
     /// Both public and compatibility names reach the same owner method.
     Question(Value),
+    DesktopInspect(Value),
+    DesktopSnap(Value),
     SecretInput(Value),
     ListSecrets,
     RunWithSecrets(Value),
@@ -660,6 +662,70 @@ pub(super) fn map(turn: &Turn, tool: &str, schema: &Value, args: Value) -> Resul
         }
         "request_secret_input" => return secret_input(turn, args),
         "list_secrets" => Call::ListSecrets,
+        "desktop_inspect" => {
+            let action = clean(&args["action"], "action", 32)?;
+            if !matches!(action.as_str(), "status" | "displays" | "windows") {
+                return Err(invalid("action must be status, displays, or windows"));
+            }
+            let mut req = json!({ "op": action });
+            if let Some(app) = args.get("app").and_then(Value::as_str) {
+                let trimmed = app.trim();
+                if !trimmed.is_empty() && trimmed.chars().count() <= 256 {
+                    req["app"] = json!(trimmed);
+                }
+            }
+            if let Some(on_screen) = args.get("on_screen_only").and_then(Value::as_bool) {
+                req["onScreenOnly"] = json!(on_screen);
+            }
+            if let Some(limit) = args.get("limit").and_then(Value::as_u64) {
+                req["limit"] = json!(limit.clamp(1, 300));
+            }
+            Call::DesktopInspect(req)
+        }
+        "desktop_snap" => {
+            let mut req = json!({ "op": "snap" });
+            if let Some(raw_path) = args.get("path").and_then(Value::as_str) {
+                let path = raw_path.trim();
+                if !path.is_empty() {
+                    if !path.starts_with('/')
+                        || !path.to_ascii_lowercase().ends_with(".png")
+                        || path.contains("/../")
+                        || path.contains('\0')
+                        || path.len() > 1024
+                    {
+                        return Err(invalid("path must be an absolute .png path without '..'"));
+                    }
+                    req["path"] = json!(path);
+                }
+            }
+            if let Some(did) = args.get("display_id").and_then(Value::as_u64) {
+                if did == 0 {
+                    return Err(invalid("display_id must be >= 1"));
+                }
+                req["displayId"] = json!(did);
+            }
+            if let Some(idx) = args.get("display_index").and_then(Value::as_u64) {
+                if idx == 0 || idx > 16 {
+                    return Err(invalid("display_index must be between 1 and 16"));
+                }
+                req["displayIndex"] = json!(idx);
+            }
+            if let Some(rect) = args.get("rect") {
+                if !rect.is_null() {
+                    let arr = rect
+                        .as_array()
+                        .filter(|a| a.len() == 4 && a.iter().all(Value::is_i64))
+                        .ok_or_else(|| invalid("rect must be [x, y, width, height] integers"))?;
+                    let w = arr[2].as_i64().unwrap_or(0);
+                    let h = arr[3].as_i64().unwrap_or(0);
+                    if w <= 0 || h <= 0 {
+                        return Err(invalid("rect width and height must be > 0"));
+                    }
+                    req["rect"] = Value::Array(arr.clone());
+                }
+            }
+            Call::DesktopSnap(req)
+        }
         "run_with_secrets" => Call::RunWithSecrets(args),
         "http_request_with_secret" => Call::HttpWithSecret(args),
         "generate_image" => {

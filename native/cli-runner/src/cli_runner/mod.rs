@@ -209,6 +209,21 @@ pub fn uses_append_system_prompt_cli(cli: &str) -> bool {
     matches!(cli, "qoder" | "codebuddy" | "pi" | "builtin")
 }
 
+/// Build a `Command` for a `ShellGuardOnly` CLI, optionally wrapping with
+/// macOS Seatbelt (`sandbox-exec`) when `MULTICC_SESSION_SANDBOX=1` is opted in.
+fn shell_only_cli_command(cli: &str, bin: impl AsRef<std::ffi::OsStr>) -> Command {
+    if cli_capability::hook_strategy(cli) == cli_capability::HookStrategy::ShellGuardOnly
+        && multicc_core::session_policy::macos_cli_sandbox_opt_in()
+    {
+        let mut cmd = Command::new("/usr/bin/sandbox-exec");
+        cmd.arg("-p")
+            .arg(multicc_core::session_policy::SEATBELT_PROFILE)
+            .arg(bin);
+        return cmd;
+    }
+    Command::new(bin)
+}
+
 impl Launch {
     fn build_command(
         &self,
@@ -246,11 +261,15 @@ impl Launch {
                 if bridge_args.last().map(String::as_str) == Some("-p") {
                     bridge_args.pop();
                 }
-                if let Some(settings_json) =
-                    multicc_core::desktop_guard::agy_hook_settings_json(&self.data_root)
+                if cli_capability::hook_strategy(&self.cli)
+                    == cli_capability::HookStrategy::AgySettingsPreToolUse
                 {
-                    bridge_args.push("--settings".to_owned());
-                    bridge_args.push(settings_json);
+                    if let Some(settings_json) =
+                        multicc_core::desktop_guard::agy_hook_settings_json(&self.data_root)
+                    {
+                        bridge_args.push("--settings".to_owned());
+                        bridge_args.push(settings_json);
+                    }
                 }
                 let exe = std::env::current_exe().map_err(|err| err.to_string())?;
                 let mut cmd = Command::new(exe);
@@ -349,7 +368,7 @@ impl Launch {
             }
             Protocol::Qoder | Protocol::Codebuddy => {
                 let bin = crate::cli_bin::resolve_cli_bin(&self.cli)?;
-                let mut cmd = Command::new(bin);
+                let mut cmd = shell_only_cli_command(&self.cli, &bin);
                 cmd.arg("-p");
                 if router.is_some() {
                     if let Some(mcp_json) = claude_like_mcp_config() {
@@ -361,7 +380,9 @@ impl Launch {
                     "stream-json",
                     "--dangerously-skip-permissions",
                 ]);
-                if protocol == Protocol::Codebuddy {
+                if cli_capability::hook_strategy(&self.cli)
+                    == cli_capability::HookStrategy::ClaudeSettingsPreToolUse
+                {
                     if let Some(settings_json) =
                         multicc_core::desktop_guard::claude_hook_settings_json(&self.data_root)
                     {
@@ -407,7 +428,7 @@ impl Launch {
             }
             Protocol::Kimi => {
                 let bin = crate::cli_bin::resolve_cli_bin("kimi")?;
-                let mut cmd = Command::new(bin);
+                let mut cmd = shell_only_cli_command(&self.cli, &bin);
                 cmd.args(["--output-format", "stream-json"]);
                 if router.is_some() {
                     if let Some(mcp_json) = claude_like_mcp_config() {
@@ -428,7 +449,7 @@ impl Launch {
             Protocol::Dsh => {
                 ensure_dsh_profile(&self.home, &self.data_root)?;
                 let bin = crate::cli_bin::resolve_cli_bin("dsh")?;
-                let mut cmd = Command::new(bin);
+                let mut cmd = shell_only_cli_command(&self.cli, &bin);
                 cmd.args(["--profile", "multicc"]);
                 if let Some(model) = self.model.as_deref().filter(|s| !s.is_empty()) {
                     cmd.args(["--multicc-model", model]);
@@ -462,7 +483,7 @@ impl Launch {
                             .filter(|s| !s.is_empty())
                             .map(|s| format!("deepseek/{s}"))
                     });
-                let mut cmd = Command::new(bin);
+                let mut cmd = shell_only_cli_command(&self.cli, &bin);
                 cmd.args([
                     "--output-format",
                     "json",
@@ -511,7 +532,10 @@ impl Launch {
                 if let Some(role) = self.role_prompt.as_deref().filter(|s| !s.is_empty()) {
                     cmd.args(["--append-system-prompt", role]);
                 }
-                if multicc_core::desktop_guard::hook_wrapper_path(&self.data_root).is_some() {
+                if cli_capability::hook_strategy(&self.cli)
+                    == cli_capability::HookStrategy::PiExtension
+                    && multicc_core::desktop_guard::hook_wrapper_path(&self.data_root).is_some()
+                {
                     let guard_ext = multicc_core::desktop_guard::pi_extension_path(&self.data_root);
                     if guard_ext.is_file() {
                         cmd.arg("--extension").arg(guard_ext);
@@ -600,7 +624,9 @@ impl Launch {
                 command.env(key, value);
             }
         }
-        if self.cli == "opencode" {
+        command.env(multicc_core::session_policy::CLI_NAME_ENV, &self.cli);
+        if cli_capability::hook_strategy(&self.cli) == cli_capability::HookStrategy::OpenCodePlugin
+        {
             let existing_oc = account
                 .set
                 .iter()

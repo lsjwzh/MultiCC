@@ -309,31 +309,39 @@ async fn handle_exec(
         HostExecSecrets::default()
     };
 
-    let effective_command: std::borrow::Cow<'_, str> =
-        match multicc_core::desktop_guard::inspect_command(&req.command) {
-            multicc_core::desktop_guard::CommandAction::Allow => {
-                std::borrow::Cow::Borrowed(req.command.as_str())
-            }
-            multicc_core::desktop_guard::CommandAction::Rewrite {
-                command: rewritten, ..
-            } => std::borrow::Cow::Owned(rewritten),
-            multicc_core::desktop_guard::CommandAction::Deny { reason } => {
-                return (
-                    StatusCode::OK,
-                    Json(HostExecResponse {
-                        ok: false,
-                        exit_code: Some(126),
-                        timed_out: false,
-                        stdout: String::new(),
-                        stderr: reason,
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        resolved_cwd: resolved_cwd.to_string_lossy().into_owned(),
-                        error: Some("blocked by multicc desktop guard".to_string()),
-                    }),
-                )
-                    .into_response();
-            }
-        };
+    let policy_decision = multicc_core::session_policy::evaluate_command(&req.command);
+    multicc_core::session_policy::record_decision_from_env(
+        "host_exec",
+        &req.command,
+        &policy_decision,
+        None,
+        None,
+        None,
+    );
+    let effective_command: std::borrow::Cow<'_, str> = match policy_decision {
+        multicc_core::session_policy::PolicyDecision::Allow => {
+            std::borrow::Cow::Borrowed(req.command.as_str())
+        }
+        multicc_core::session_policy::PolicyDecision::Rewrite {
+            command: rewritten, ..
+        } => std::borrow::Cow::Owned(rewritten),
+        multicc_core::session_policy::PolicyDecision::Deny { reason, .. } => {
+            return (
+                StatusCode::OK,
+                Json(HostExecResponse {
+                    ok: false,
+                    exit_code: Some(126),
+                    timed_out: false,
+                    stdout: String::new(),
+                    stderr: reason,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    resolved_cwd: resolved_cwd.to_string_lossy().into_owned(),
+                    error: Some("blocked by multicc desktop guard".to_string()),
+                }),
+            )
+                .into_response();
+        }
+    };
 
     let timeout_ms = clamp_timeout_ms(req.timeout_ms);
     #[cfg(windows)]
@@ -348,9 +356,21 @@ async fn handle_exec(
     };
     #[cfg(not(windows))]
     let mut cmd = {
-        let mut c = Command::new("/bin/sh");
-        c.args(["-c", effective_command.as_ref()]);
-        c
+        if multicc_core::session_policy::should_sandbox_leaf_command(effective_command.as_ref()) {
+            let mut c = Command::new("/usr/bin/sandbox-exec");
+            c.args([
+                "-p",
+                multicc_core::session_policy::SEATBELT_PROFILE,
+                "/bin/sh",
+                "-c",
+                effective_command.as_ref(),
+            ]);
+            c
+        } else {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", effective_command.as_ref()]);
+            c
+        }
     };
     cmd.current_dir(&resolved_cwd)
         .stdin(Stdio::null())

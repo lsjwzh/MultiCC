@@ -127,6 +127,12 @@ impl Owner for AppOwner {
             if matches!(&call, Call::ListSecrets) {
                 return list_secret_metadata(&app, &turn).await;
             }
+            if let Call::DesktopInspect(payload) = call {
+                return call_desktop_agent(&app, &turn, payload, false).await;
+            }
+            if let Call::DesktopSnap(payload) = call {
+                return call_desktop_agent(&app, &turn, payload, true).await;
+            }
             if orchestration_routes::background_delivery::handles_call(&call) {
                 return orchestration_routes::background_delivery::router(
                     &app,
@@ -188,6 +194,138 @@ async fn list_secret_metadata(app: &App, turn: &Arc<Turn>) -> Result<Value, Erro
         json!({"name":entry["name"],"description":entry["description"],"updatedAt":entry["updatedAt"]})
     }).collect();
     Ok(json!({"secrets":secrets}))
+}
+
+async fn call_desktop_agent(
+    app: &App,
+    turn: &Arc<Turn>,
+    mut payload: Value,
+    is_snap: bool,
+) -> Result<Value, Error> {
+    #[cfg(not(unix))]
+    {
+        let _ = (app, turn, payload, is_snap);
+        return Err(Error::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "desktop_agent_unsupported",
+            "router-mcp desktop tools currently require a Unix MultiCC Agent socket",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixStream;
+
+        let sock = std::env::var_os("MULTICC_AGENT_SOCK")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| app.home_dir.join(".multicc/agent/agent.sock"));
+
+        if is_snap {
+            let needs_default = payload
+                .get("path")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty());
+            let out_path = if needs_default {
+                let safe_sid: String = turn
+                    .session_id
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let safe_sid = if safe_sid.is_empty() {
+                    "session".to_string()
+                } else {
+                    safe_sid
+                };
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let dir = app.home_dir.join(".multicc/assist").join(safe_sid);
+                let _ = std::fs::create_dir_all(&dir);
+                dir.join(format!("snap_{ts}.png"))
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                let p = payload["path"].as_str().unwrap_or("").to_string();
+                if let Some(parent) = std::path::Path::new(&p).parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                p
+            };
+            payload["path"] = json!(out_path);
+        }
+        payload["session"] = json!(turn.session_id);
+
+        let line = format!("{}\n", payload);
+        let io_fut = async {
+            let mut stream = UnixStream::connect(&sock).await.map_err(|err| {
+                Error::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "desktop_agent_unavailable",
+                    format!(
+                        "MultiCC Agent is not reachable at {}: {err}. Do not fall back to screencapture/osascript.",
+                        sock.display()
+                    ),
+                )
+            })?;
+            stream.write_all(line.as_bytes()).await.map_err(|err| {
+                Error::new(
+                    StatusCode::BAD_GATEWAY,
+                    "desktop_agent_io",
+                    format!("failed to write to MultiCC Agent: {err}"),
+                )
+            })?;
+            let _ = stream.flush().await;
+            let mut reader = BufReader::new(stream);
+            let mut reply = String::new();
+            reader.read_line(&mut reply).await.map_err(|err| {
+                Error::new(
+                    StatusCode::BAD_GATEWAY,
+                    "desktop_agent_io",
+                    format!("failed to read MultiCC Agent reply: {err}"),
+                )
+            })?;
+            let mut parsed: Value = serde_json::from_str(reply.trim()).map_err(|err| {
+                Error::new(
+                    StatusCode::BAD_GATEWAY,
+                    "desktop_agent_invalid_reply",
+                    format!("invalid JSON from MultiCC Agent: {err}"),
+                )
+            })?;
+            if parsed.get("ok") == Some(&Value::Bool(false))
+                && parsed
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .is_some_and(|e| e.contains("unknown op"))
+            {
+                parsed["hint"] = json!(
+                    "Running MultiCC Agent predates displays/windows op; rebuild or restart MultiCC Agent to enable it."
+                );
+            }
+            if is_snap && parsed.get("ok") == Some(&Value::Bool(true)) && parsed.get("path").is_none()
+            {
+                parsed["path"] = payload["path"].clone();
+            }
+            Ok(parsed)
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), io_fut)
+            .await
+            .map_err(|_| {
+                Error::new(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "desktop_agent_timeout",
+                    "MultiCC Agent did not respond within 10s",
+                )
+            })?
+    }
 }
 
 fn secret_allowed(allowed: &Option<Vec<String>>, name: &str) -> bool {

@@ -12,6 +12,8 @@
 # Usage:
 #   mcu.sh backend                         print "agent" or "legacy: <reason>"
 #   mcu.sh status                          agent grants, lock, Esc stop, lease
+#   mcu.sh displays                        list online displays with IDs & bounds (agent only)
+#   mcu.sh windows [APP] [--on-screen]     list windows with titles & bounds (agent only)
 #   mcu.sh see [APP|pid:N] [--json]        elements of APP's front window (agent only)
 #   mcu.sh click-el|rclick-el|dclick-el ID act on an element from the latest see
 #   mcu.sh click-text TEXT                 best text match from the latest see
@@ -70,7 +72,7 @@ case "$cmd" in
   backend) backend ;;
   status) agent_call status ;;
 
-  see|click-el|rclick-el|dclick-el|click-text|set|type-el|resume|release|unlock|probe-unlock|overlay|type-secret|set-secret|verify)
+  displays|windows|see|click-el|rclick-el|dclick-el|click-text|set|type-el|resume|release|unlock|probe-unlock|overlay|type-secret|set-secret|verify)
     agent_only "$cmd"; agent_call "$cmd" "$@" ;;
 
   batch)

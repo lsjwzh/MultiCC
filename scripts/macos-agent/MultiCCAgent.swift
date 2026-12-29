@@ -1781,6 +1781,8 @@ func handle(_ req: [String: Any]) -> [String: Any] {
               "zeroContextSecrets": true,
               "totp": true,
               "mouseTakeoverYield": true,
+              "displays": true,
+              "windows": true,
             ],
             "escMonitor": escMonitorInstalled,
             "listenAccess": CGPreflightListenEventAccess(),
@@ -1958,9 +1960,82 @@ func handle(_ req: [String: Any]) -> [String: Any] {
     let written = board.setString(text, forType: .string)
     return written ? ["ok": true, "length": text.utf16.count]
                    : ["ok": false, "error": "could not write the system clipboard"]
+  case "displays":
+    var count: UInt32 = 0
+    guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else {
+      return ["ok": true, "displays": []]
+    }
+    var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+    guard CGGetOnlineDisplayList(count, &ids, &count) == .success else {
+      return ["ok": false, "error": "CGGetOnlineDisplayList failed"]
+    }
+    let mainId = CGMainDisplayID()
+    let list: [[String: Any]] = ids.prefix(Int(count)).enumerated().map { idx, did in
+      let bounds = CGDisplayBounds(did)
+      let mode = CGDisplayCopyDisplayMode(did)
+      let pw = mode?.pixelWidth ?? Int(bounds.width)
+      let ph = mode?.pixelHeight ?? Int(bounds.height)
+      let scale = bounds.width > 0 ? Double(pw) / Double(bounds.width) : 1.0
+      return [
+        "displayId": Int(did),
+        "index": idx + 1,
+        "main": did == mainId,
+        "builtIn": CGDisplayIsBuiltin(did) != 0,
+        "x": Int(bounds.origin.x.rounded()),
+        "y": Int(bounds.origin.y.rounded()),
+        "width": Int(bounds.width.rounded()),
+        "height": Int(bounds.height.rounded()),
+        "pixelWidth": pw,
+        "pixelHeight": ph,
+        "scale": (scale * 100).rounded() / 100,
+      ]
+    }
+    return ["ok": true, "displays": list]
+  case "windows":
+    let appFilter = (req["app"] as? String)?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased()
+    let onScreenOnly = (req["onScreenOnly"] as? Bool) ?? false
+    let limit = min(max(num(req["limit"]) ?? 80, 1), 300)
+    let opts: CGWindowListOption = onScreenOnly
+      ? [.optionOnScreenOnly, .excludeDesktopElements]
+      : [.optionAll, .excludeDesktopElements]
+    guard let infoList = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else {
+      return ["ok": false, "error": "CGWindowListCopyWindowInfo failed"]
+    }
+    var windows: [[String: Any]] = []
+    for info in infoList {
+      let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
+      if (appFilter == nil || appFilter!.isEmpty) && (layer < 0 || layer > 25) { continue }
+      let owner = (info[kCGWindowOwnerName as String] as? String) ?? ""
+      if let filter = appFilter, !filter.isEmpty, !owner.lowercased().contains(filter) {
+        continue
+      }
+      let title = (info[kCGWindowName as String] as? String) ?? ""
+      let pid = (info[kCGWindowOwnerPID as String] as? Int) ?? 0
+      let wid = (info[kCGWindowNumber as String] as? Int) ?? 0
+      let onScreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? false
+      let boundsDict = info[kCGWindowBounds as String] as? [String: Any]
+      let bx = Int(((boundsDict?["X"] as? Double) ?? 0).rounded())
+      let by = Int(((boundsDict?["Y"] as? Double) ?? 0).rounded())
+      let bw = Int(((boundsDict?["Width"] as? Double) ?? 0).rounded())
+      let bh = Int(((boundsDict?["Height"] as? Double) ?? 0).rounded())
+      if bw <= 0 || bh <= 0 { continue }
+      windows.append([
+        "windowId": wid,
+        "pid": pid,
+        "app": owner,
+        "title": title,
+        "layer": layer,
+        "onScreen": onScreen,
+        "bounds": [bx, by, bw, bh],
+      ])
+      if windows.count >= limit { break }
+    }
+    return ["ok": true, "windows": windows]
   case "snap":
     // The only caller input is the output file (absolute, .png, no "..") and
-    // optionally which backend / displayId to use (see Platform tiers).
+    // optionally which backend / displayId / displayIndex to use (see Platform tiers).
     guard let path = req["path"] as? String, path.hasPrefix("/"), path.hasSuffix(".png"),
           !path.contains("/../") else { return ["ok": false, "error": "path must be an absolute .png path"] }
     if !CGPreflightScreenCaptureAccess() {
@@ -1969,7 +2044,18 @@ func handle(_ req: [String: Any]) -> [String: Any] {
     }
     var rect: [Int]?
     if let r = req["rect"] as? [NSNumber], r.count == 4 { rect = r.map { $0.intValue } }
-    let displayId = num(req["displayId"]).flatMap { $0 > 0 ? CGDirectDisplayID($0) : nil }
+    var displayId = num(req["displayId"]).flatMap { $0 > 0 ? CGDirectDisplayID($0) : nil }
+    if displayId == nil, let idx = num(req["displayIndex"]), idx >= 1 {
+      var count: UInt32 = 0
+      if CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 {
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        if CGGetOnlineDisplayList(count, &ids, &count) == .success, idx <= Int(count) {
+          displayId = ids[idx - 1]
+        } else {
+          return ["ok": false, "error": "displayIndex \(idx) out of range (online: \(count))"]
+        }
+      }
+    }
     return capture(path, rect: rect, forced: req["backend"] as? String, displayId: displayId)
   case "batch":
     return handleBatch(req, session: session)
@@ -3127,10 +3213,39 @@ func client(_ args: [String]) -> Never {
   case "probe-unlock":
     if let s = rest.first, let n = Double(s) { req["seconds"] = n }
     req["allowUI"] = rest.contains("--allow-ui")
+  case "displays":
+    break
+  case "windows":
+    var i = 0
+    while i < rest.count {
+      if rest[i] == "--on-screen" {
+        req["onScreenOnly"] = true
+      } else if rest[i] == "--limit", i + 1 < rest.count, let n = Int(rest[i + 1]) {
+        req["limit"] = n
+        i += 1
+      } else if req["app"] == nil {
+        req["app"] = rest[i]
+      }
+      i += 1
+    }
   case "snap":
-    guard let path = rest.first else { usage("snap /abs/out.png [x y w h]") }
+    var pos: [String] = []
+    var i = 0
+    while i < rest.count {
+      if rest[i] == "--display", i + 1 < rest.count, let n = Int(rest[i + 1]) {
+        req["displayId"] = n
+        i += 1
+      } else if rest[i] == "--display-index", i + 1 < rest.count, let n = Int(rest[i + 1]) {
+        req["displayIndex"] = n
+        i += 1
+      } else {
+        pos.append(rest[i])
+      }
+      i += 1
+    }
+    guard let path = pos.first else { usage("snap /abs/out.png [x y w h] [--display ID | --display-index N]") }
     req["path"] = path
-    if rest.count >= 5 { req["rect"] = rest[1...4].compactMap { Int($0) } }
+    if pos.count >= 5 { req["rect"] = pos[1...4].compactMap { Int($0) } }
     if let b = ProcessInfo.processInfo.environment["MULTICC_AGENT_CAPTURE"], !b.isEmpty { req["backend"] = b }
   case "batch":
     let rawJson: String

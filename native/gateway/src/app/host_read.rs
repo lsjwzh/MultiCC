@@ -50,6 +50,7 @@ pub enum Route {
     AccessToken,
     Power,
     Battery,
+    SessionPolicyAudit,
 }
 
 impl Route {
@@ -66,6 +67,7 @@ impl Route {
             Route::AccessToken => "settings/access-token",
             Route::Power => "settings/power",
             Route::Battery => "host/battery",
+            Route::SessionPolicyAudit => "session-policy/audit",
         }
     }
 
@@ -92,7 +94,7 @@ pub enum Claim {
 pub fn claim(method: &Method, path: &str) -> Option<Claim> {
     let rest = path.strip_prefix("/api/")?;
     let rest = rest.strip_suffix('/').unwrap_or(rest).to_ascii_lowercase();
-    const ROUTES: [Route; 10] = [
+    const ROUTES: [Route; 11] = [
         Route::VapidKey,
         Route::PushHealth,
         Route::Notify,
@@ -103,6 +105,7 @@ pub fn claim(method: &Method, path: &str) -> Option<Claim> {
         Route::AccessToken,
         Route::Power,
         Route::Battery,
+        Route::SessionPolicyAudit,
     ];
     let route = ROUTES
         .into_iter()
@@ -612,6 +615,26 @@ where
             }
         }
         Route::Battery => express::json(ctx, 200, &app.battery.read(&app.power).await, &[]),
+        Route::SessionPolicyAudit => {
+            let limit = ctx
+                .original_url
+                .split_once('?')
+                .map(|(_, q)| q)
+                .and_then(|q| {
+                    q.split('&').find_map(|pair| {
+                        let (k, v) = pair.split_once('=')?;
+                        (k == "limit").then(|| v.parse::<usize>().ok()).flatten()
+                    })
+                })
+                .unwrap_or(50);
+            let data_root = app.data_root.clone();
+            let summary = tokio::task::spawn_blocking(move || {
+                multicc_core::session_policy::read_audit_summary(&data_root, limit)
+            })
+            .await
+            .unwrap_or_else(|_| json!({"ok": false, "error": "audit read task failed"}));
+            express::json(ctx, 200, &summary, &[])
+        }
         Route::Tunnel | Route::Funnel | Route::Ipv6 | Route::Sakurafrp => {
             match tunnel_facts(route).await {
                 Ok(facts) if route == Route::Funnel => echo_status_wrapper(ctx, Some(&facts)),

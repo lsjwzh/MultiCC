@@ -24,7 +24,7 @@ const EXECUTION_EFFICIENCY: &str = "\
 - Offload broad fan-out exploration, multi-file scans, or noisy test/log triage to read-only/Explore sub-agents (in parallel when independent) so raw search output does not bloat the main conversation prefix.";
 
 const DESKTOP_CAPTURE_GUARD: &str = "\
-[Desktop capture & control] Never run `screencapture`, `osascript`/System Events, cliclick or other capture/UI-automation binaries in Bash: macOS attributes them to multicc-gateway and re-prompts Screen Recording/Accessibility — the exact issue to eliminate. Screenshots, recording, clicks, typing, window queries go via the `multicc-computer-use` skill (`mcu.sh snap|record|click|type|scroll`, cdpd Agent channel); only if that channel is unavailable may you touch desktop tooling directly, and say so first.";
+[Desktop capture & control] Never run `screencapture`, `osascript`/System Events, cliclick or other capture/UI-automation binaries in Bash: macOS attributes them to multicc-gateway and re-prompts Screen Recording/Accessibility — the exact issue to eliminate. Prefer the first-class `desktop_inspect` / `desktop_snap` router tools or the `multicc-computer-use` skill (`mcu.sh snap|displays|windows|see|click|type|scroll`, MultiCC Agent channel); only if that channel is unavailable may you touch desktop tooling directly, and say so first.";
 
 const PLAN_FULL: &str = "\
 [Plan the work and report the outcome - every turn] The status system reads THIS conversation only; unreported results count as unfinished:
