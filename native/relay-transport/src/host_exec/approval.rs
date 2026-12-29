@@ -218,6 +218,9 @@ async fn authorize(state: &ServerState, req: &HostExecRequest) -> Result<Decisio
     Ok(Decision::Pending(meta))
 }
 
+// axum `Response` is intentionally returned inline so HTTP error paths stay
+// allocation-free on the hot allow-once path.
+#[allow(clippy::result_large_err)]
 pub(super) async fn authorize_cwd(
     state: &ServerState,
     req: &HostExecRequest,

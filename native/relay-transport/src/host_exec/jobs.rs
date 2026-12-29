@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncSeekExt};
 
 pub(super) fn private_dir(path: &Path) -> Result<(), String> {
+    #[allow(unused_mut)] // `mode` is only set on unix
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -146,6 +147,7 @@ pub(super) async fn publish_exit(dir: &Path, job_id: &str) {
     .await;
 }
 
+#[cfg(unix)]
 async fn read_exit_code(dir: &Path, job_id: &str) -> Option<(i32, u64)> {
     for name in [format!("{job_id}.exit"), format!("{job_id}.code")] {
         if let Some(code) = tokio::fs::read_to_string(dir.join(&name))

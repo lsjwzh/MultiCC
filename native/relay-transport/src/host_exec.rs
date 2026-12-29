@@ -1333,7 +1333,7 @@ async fn handle_job_list(State(state): State<Arc<ServerState>>, headers: HeaderM
             }
         }
     }
-    jobs.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms));
+    jobs.sort_by_key(|a| std::cmp::Reverse(a.started_at_ms));
     jobs.truncate(50);
     for meta in &mut jobs {
         jobs::refresh(&state.jobs_dir, meta).await;
@@ -1379,7 +1379,7 @@ async fn handle_approval_list(
             }
         }
     }
-    approvals.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+    approvals.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
     approvals.truncate(50);
     // M4: the list endpoint exposes only what an operator needs to audit the
     // decision; the stored preview keeps full commands (and any inline
