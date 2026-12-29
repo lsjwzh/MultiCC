@@ -85,6 +85,33 @@ pub fn reset_after_from_text(
             None
         };
     }
+    static RELATIVE_ZH: OnceLock<Regex> = OnceLock::new();
+    let relative_zh = RELATIVE_ZH.get_or_init(|| compile(RESET_IN_ZH_TEXT_SOURCE, true));
+    if let Some(captures) = first_captures(relative_zh, &text) {
+        if let Some(span) = captures.first().and_then(|capture| capture.as_ref()) {
+            let span_str = span.to_string_lossy();
+            static PART_ZH: OnceLock<Regex> = OnceLock::new();
+            let part_re = PART_ZH.get_or_init(|| {
+                Regex::new(r"(\d+)\s*(天|小时|分钟|分|秒)").expect("valid zh reset part regex")
+            });
+            let mut total_ms = 0.0;
+            for cap in part_re.captures_iter(&span_str) {
+                let amount = cap[1].parse::<f64>().unwrap_or(0.0);
+                let scale = match &cap[2] {
+                    "天" => 86_400_000.0,
+                    "小时" => 3_600_000.0,
+                    "分钟" | "分" => 60_000.0,
+                    "秒" => 1_000.0,
+                    _ => 0.0,
+                };
+                total_ms += amount * scale;
+            }
+            let delay = js_round(total_ms);
+            if delay > 0.0 && delay <= MAX_PARSED_RESET_MS {
+                return Some(delay);
+            }
+        }
+    }
     static ABSOLUTE: OnceLock<Regex> = OnceLock::new();
     let absolute = ABSOLUTE.get_or_init(|| compile(RESET_AT_TEXT_SOURCE, true));
     let captures = first_captures(absolute, &text)?;

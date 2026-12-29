@@ -648,10 +648,10 @@ where
         Ok(Ok(tail)) => {
             if let Outcome::Failed(error) = &mut outcome {
                 let tail = String::from_utf8_lossy(&tail);
-                let tail = tail.trim();
+                let tail = multicc_core::api_error_policy::clean_stderr_tail(&tail);
                 if !tail.is_empty() {
                     error.push('\n');
-                    error.push_str(tail);
+                    error.push_str(&tail);
                 }
             }
         }

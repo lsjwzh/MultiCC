@@ -40,8 +40,9 @@ mod retry_time;
 mod tests;
 
 pub use self::envelope::{
-    claude_error_envelope, detect_error_envelope, envelope_source_for, is_error_only_text,
-    is_known_harmless_stderr_line, is_pure_error_echo, split_trailing_error_envelope,
+    claude_error_envelope, clean_stderr_tail, detect_error_envelope, envelope_source_for,
+    is_error_only_text, is_known_harmless_stderr_line, is_pure_error_echo,
+    split_trailing_error_envelope,
 };
 pub use self::js_ops::{
     facts, is_category, normalize_code, signatures_quoted, source_message, spread_clone,
@@ -92,7 +93,8 @@ use self::patterns::{
     HARMLESS_STDERR_LINE_SOURCES, HOST_STOP_LABELS, MAX_PARSED_RESET_MS,
     MAX_TRAILING_ENVELOPE_CHAIN, MODEL_ENTITLEMENT, NETWORK_CODES, NON_PROVIDER_SOURCES,
     PROVIDER_TRANSIENT_CODES, QUOTA_EXHAUSTION, QUOTA_GUARD_CODE_SOURCE, QUOTA_GUARD_ERROR_SOURCE,
-    RATE_CODES, RESET_AT_TEXT_SOURCE, RESET_IN_TEXT_SOURCE, RESET_UNIT_MS, RETRYABLE,
+    RATE_CODES, RESET_AT_TEXT_SOURCE, RESET_IN_TEXT_SOURCE, RESET_IN_ZH_TEXT_SOURCE, RESET_UNIT_MS,
+    RETRYABLE,
     SDK_STARTUP_FAILURE_LABELS, STRONG_HEAD_SOURCES, TEXT_FALLBACK_AGY_NO_CONVERSATION_SOURCE,
     TEXT_FALLBACK_AUTH_SOURCE, TEXT_FALLBACK_CANCEL_SOURCE, TEXT_FALLBACK_CODEX_NO_ROLLOUT_SOURCE,
     TEXT_FALLBACK_CONFIG_SOURCE, TEXT_FALLBACK_CONTEXT_SOURCE,

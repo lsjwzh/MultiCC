@@ -373,3 +373,51 @@ fn lane_process_failures_are_not_reported_as_upstream_api_faults() {
         "{notice}"
     );
 }
+
+#[test]
+fn clean_stderr_tail_strips_ansi_and_codex_skill_load_noise() {
+    let noisy = "\x1b[2m2026-12-29T05:05:35.080722Z\x1b[0m \x1b[31mERROR\x1b[0m \x1b[2mcodex_core::session::session\x1b[0m\x1b[2m:\x1b[0m failed to load skill [/tmp/SKILL.md]: missing field `description`";
+    assert!(is_known_harmless_stderr_line(&js(noisy)));
+    assert_eq!(clean_stderr_tail(noisy), "");
+
+    let mixed = format!("{noisy}\n\x1b[31mreal fatal stderr\x1b[0m\n");
+    assert_eq!(clean_stderr_tail(&mixed), "real fatal stderr");
+}
+
+#[test]
+fn chinese_quota_reset_notice_enters_wait_reset_without_date_parser() {
+    let msg = "Gemini Web2API 5 小时额度已用尽（100%，约 2 小时 17 分钟后重置；周额度已用 33.4%）";
+    let no_date = |_: &JsString| f64::NAN;
+    let parsed = reset_after_from_text(&Some(js(msg)), 1_000_000.0, &no_date);
+    assert_eq!(parsed, Some(137.0 * 60_000.0));
+
+    let raw = js_object(vec![("message", js(msg))]);
+    let context = js_object(vec![
+        ("source", js("codex_event")),
+        ("provider", js("codex")),
+        ("attempt", JsValue::Number(1.0)),
+        ("maxAttempts", JsValue::Number(1.0)),
+    ]);
+    let deps = NormalizeDeps {
+        source: JsString::from_rust_str("codex_event"),
+        provider: JsString::from_rust_str("codex"),
+        upstream: JsValue::Null,
+        failure: JsValue::Null,
+        rejection: JsValue::Null,
+        now: 1_000_000.0,
+        known: false,
+    };
+    let decision = decide(&raw, &context, &deps, &no_date, &mut || 0.0);
+    let error = get(&decision, "error").unwrap();
+    assert_eq!(get(&error, "category"), Some(js("billing_quota")));
+    assert_eq!(get(&decision, "action"), Some(js("wait_reset")));
+    assert_eq!(get(&decision, "reason"), Some(js("quota_reset_required")));
+    assert_eq!(
+        get(&decision, "delayMs"),
+        Some(JsValue::Number(137.0 * 60_000.0))
+    );
+    let notice = retry_notice(&decision).to_string_lossy();
+    assert!(notice.contains("额度或限流窗口尚未恢复"), "{notice}");
+    assert!(notice.contains("Gemini Web2API 5 小时额度已用尽"), "{notice}");
+    assert!(!notice.contains("自动重试次数已用尽"), "{notice}");
+}

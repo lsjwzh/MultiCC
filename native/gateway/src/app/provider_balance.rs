@@ -332,6 +332,62 @@ async fn fetch_one(
     Ok(success)
 }
 
+/// 聊天回合失败时若实时查到 Web2API 额度状态（例如 5h/周额度已耗尽），同步写入
+/// provider 额度缓存与路由健康表，并返回可供前端 `rate_limit_event` 渲染的进度条。
+pub(crate) async fn record_web2api_quota(
+    app: &Arc<App>,
+    provider_id: &str,
+    mut dto: Value,
+) -> Option<Value> {
+    if provider_id.trim().is_empty() {
+        return None;
+    }
+    let now = super::now_ms();
+    let fetched_at = dto["fetchedAt"]
+        .as_i64()
+        .filter(|at| (1..=now).contains(at))
+        .unwrap_or(now);
+    dto["fetchedAt"] = json!(fetched_at);
+    let bar = multicc_core::js::to_serde(&multicc_core::quota_bar_view::provider_balance(
+        &multicc_core::js::JsValue::string(super::web2api::ID),
+        &multicc_core::js::from_serde(&dto),
+        &multicc_core::js::JsValue::Number(fetched_at as f64),
+        super::now_ms() as f64,
+    ));
+    let success = json!({
+        "ok": true,
+        "providerId": provider_id,
+        "appType": "codex",
+        "strategy": super::web2api::ID,
+        "dto": dto,
+        "bar": bar,
+        "fetchedAt": fetched_at,
+    });
+    let _ = store::call(
+        app,
+        json!({ "op": "record", "appType": "codex", "id": provider_id, "result": success, "now": now }),
+    )
+    .await;
+    let refresh_entry = json!({
+        "status": "ok",
+        "fetchedAt": fetched_at as f64,
+        "summary": success["dto"],
+    });
+    let root_owned = app.data_root.clone();
+    let id_owned = provider_id.to_owned();
+    let _ = tokio::task::spawn_blocking(move || {
+        multicc_core::route_health::sync_limit_entry(
+            Some(&root_owned),
+            "codex",
+            &id_owned,
+            &refresh_entry,
+            fetched_at as f64,
+        );
+    })
+    .await;
+    Some(bar)
+}
+
 async fn query_all(app: &Arc<App>) -> Result<Value, String> {
     let answer = facts(app, json!({ "op":"list" })).await?;
     let providers = answer["providers"]

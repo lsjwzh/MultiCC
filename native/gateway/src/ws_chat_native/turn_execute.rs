@@ -747,11 +747,59 @@ pub(super) async fn run_turn(
             let active_cli_canonical = multicc_core::cli_capability::name_of(
                 &js::js_to_string(&active_cli).to_string_lossy(),
             );
+            let now = auth_runtime::now_ms();
+            if let Some(endpoint) = current_provider
+                .as_ref()
+                .and_then(|provider| provider.local_endpoint())
+            {
+                if let Some(diag) = endpoint.diagnose_failure(app, &failure.detail, now).await {
+                    failure.detail = diag.detail.clone();
+                    if diag.code.is_some() {
+                        failure.code = diag.code.clone();
+                    }
+                    match &mut attempt_result.outcome {
+                        chat_turn_host::Outcome::Failed(err) => {
+                            *err = diag.detail.clone();
+                        }
+                        chat_turn_host::Outcome::Result(event) => {
+                            event["errors"] = json!([diag.detail]);
+                            if let Some(code) = diag.code.as_deref() {
+                                event["subtype"] = json!(code);
+                            }
+                        }
+                        _ => {}
+                    }
+                    {
+                        let mut state = session.lock().await;
+                        if let Some(active) = state.active.as_mut().filter(|a| a.id == turn_id) {
+                            active.error = Some(diag.detail.clone());
+                        }
+                    }
+                    if let Some(dto) = diag.quota_dto {
+                        if !active_provider_id.is_empty() {
+                            if let Some(bar) = crate::app::provider_balance::record_web2api_quota(
+                                app,
+                                &active_provider_id,
+                                dto.clone(),
+                            )
+                            .await
+                            {
+                                let limit_evt = V::object(vec![
+                                    ("type", V::from("rate_limit_event")),
+                                    ("sessionId", V::from(id)),
+                                    ("rate_limit_info", js::from_serde(&dto)),
+                                    ("bar", js::from_serde(&bar)),
+                                ]);
+                                host.publish(id, limit_evt, true);
+                            }
+                        }
+                    }
+                }
+            }
             let safe_msg = api_contract::sanitize(
                 &V::from(failure.detail.as_str()),
                 &JsString::from("chat_provider_error"),
             );
-            let now = auth_runtime::now_ms();
             let decision = frames::classify_provider_error(
                 &active_cli,
                 &V::String(safe_msg),
