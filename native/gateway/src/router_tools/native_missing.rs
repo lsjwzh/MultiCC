@@ -543,6 +543,31 @@ async fn run_with_secrets_inner(
     command: &str,
     timeout_secs: u64,
 ) -> Result<Value, Error> {
+    let policy_decision = multicc_core::session_policy::evaluate_command(command);
+    multicc_core::session_policy::record_decision_from_env(
+        "run_with_secrets",
+        command,
+        &policy_decision,
+        Some(&app.data_root),
+        Some(&turn.session_id),
+        None,
+    );
+    let effective_command: std::borrow::Cow<'_, str> = match policy_decision {
+        multicc_core::session_policy::PolicyDecision::Allow => {
+            std::borrow::Cow::Borrowed(command)
+        }
+        multicc_core::session_policy::PolicyDecision::Rewrite {
+            command: rewritten, ..
+        } => std::borrow::Cow::Owned(rewritten),
+        multicc_core::session_policy::PolicyDecision::Deny { reason, .. } => {
+            return Err(Error::new(
+                StatusCode::FORBIDDEN,
+                "session_policy_denied",
+                reason,
+            ));
+        }
+    };
+
     let Some(cwd) = resolve_session_cwd(app, &turn.session_id).await else {
         return Err(Error::new(
             StatusCode::CONFLICT,
@@ -556,6 +581,11 @@ async fn run_with_secrets_inner(
     let mut env: HashMap<String, String> = std::env::vars()
         .filter(|(key, _)| !EXCLUDED.iter().any(|prefix| key.starts_with(prefix)))
         .collect();
+    if let Some(vars) = multicc_core::desktop_guard::session_env(&app.data_root) {
+        for (key, value) in vars {
+            env.insert(key.to_string(), value.to_string_lossy().into_owned());
+        }
+    }
     for (name, value) in &secrets {
         env.insert(name.clone(), value.to_string_lossy());
     }
@@ -566,14 +596,15 @@ async fn run_with_secrets_inner(
         use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd.exe");
         c.args(["/D", "/S", "/C"]);
-        c.as_std_mut().raw_arg(format!("\"{command}\""));
+        c.as_std_mut()
+            .raw_arg(format!("\"{}\"", effective_command.as_ref()));
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         c
     };
     #[cfg(not(windows))]
     let mut cmd = {
         let mut c = Command::new("bash");
-        c.args(["-c", command]);
+        c.args(["-c", effective_command.as_ref()]);
         c
     };
     cmd.current_dir(&cwd);
@@ -2296,6 +2327,7 @@ async fn generate_image(app: &Arc<App>, turn: &Turn, args: &Value) -> Result<Val
                 user_text: String::new(),
                 task_start: false,
                 image_bridge: true,
+                desktop_access: false,
             };
             register_image_artifact(&app_reg, &id_reg, &url_reg, &stub_turn);
         })

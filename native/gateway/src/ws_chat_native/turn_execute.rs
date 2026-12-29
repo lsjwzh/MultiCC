@@ -933,6 +933,7 @@ pub(super) async fn run_turn(
                                 );
                         }
                         let next_contract = Some(launch::resident_contract(
+                            &app.data_root,
                             &options,
                             current_provider.as_ref(),
                         ));
@@ -1851,7 +1852,11 @@ async fn build_failover_runner(
                     prompt_assembly::is_system_session(&state.stored.record),
                 );
             }
-            let contract = Some(launch::resident_contract(&options, next_provider));
+            let contract = Some(launch::resident_contract(
+                &app.data_root,
+                &options,
+                next_provider,
+            ));
             (options, contract)
         };
         let next_proxy = match (next_provider.cloned(), next_relay) {

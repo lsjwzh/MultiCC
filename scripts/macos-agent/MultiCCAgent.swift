@@ -115,7 +115,22 @@ func indeterminate(_ mechanism: String, _ message: String) -> [String: Any] {
 
 // MARK: - Low-level input
 
-func num(_ v: Any?) -> Double? { (v as? NSNumber)?.doubleValue }
+func num(_ v: Any?) -> Double? {
+  guard let n = v as? NSNumber else { return nil }
+  if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+  let d = n.doubleValue
+  return d.isFinite ? d : nil
+}
+func intExact(_ v: Any?) -> Int? {
+  guard let d = num(v), d.rounded(.towardZero) == d,
+        d >= Double(Int.min), d <= 9_007_199_254_740_991.0 else { return nil }
+  return Int(d)
+}
+func uint32Exact(_ v: Any?) -> UInt32? {
+  guard let d = num(v), d.rounded(.towardZero) == d,
+        d >= 0, d <= Double(UInt32.max) else { return nil }
+  return UInt32(d)
+}
 let automationEventSource = CGEventSource(stateID: .privateState)
 
 func deliverAutomationEvent(_ e: CGEvent, pid: pid_t?) {
@@ -1524,17 +1539,42 @@ enum Platform {
   }
 }
 
-func writePNG(_ image: CGImage, to path: String) -> Bool {
-  guard let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL,
-                                                   "public.png" as CFString, 1, nil) else { return false }
+func isSymlinkPath(_ path: String) -> Bool {
+  var st = stat()
+  return lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK
+}
+
+func writePNG(_ image: CGImage, to path: String, exclusive: Bool = false) -> Bool {
+  let parent = (path as NSString).deletingLastPathComponent
+  if isSymlinkPath(parent) || isSymlinkPath(path) { return false }
+  let data = NSMutableData()
+  guard let dest = CGImageDestinationCreateWithData(data as CFMutableData,
+                                                    "public.png" as CFString, 1, nil) else { return false }
   CGImageDestinationAddImage(dest, image, nil)
-  return CGImageDestinationFinalize(dest)
+  guard CGImageDestinationFinalize(dest) else { return false }
+  let flags = exclusive
+    ? (O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW)
+    : (O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW)
+  let fd = open(path, flags, mode_t(0o600))
+  guard fd >= 0 else { return false }
+  defer { close(fd) }
+  var remaining = data.length
+  var offset = 0
+  let bytes = data.bytes
+  while remaining > 0 {
+    let written = write(fd, bytes.advanced(by: offset), remaining)
+    if written <= 0 { return false }
+    offset += written
+    remaining -= written
+  }
+  _ = fchmod(fd, mode_t(0o600))
+  return true
 }
 
 /// Legacy tier (macOS 11+): the system screencapture tool (or CGDisplayCreateImage
 /// when a specific displayId is targeted). Runs in our process/child so it is
 /// covered by OUR Screen Recording grant.
-func captureWithTool(_ path: String, rect: [Int]?, displayId: CGDirectDisplayID? = nil) -> String? {
+func captureWithTool(_ path: String, rect: [Int]?, displayId: CGDirectDisplayID? = nil, exclusive: Bool = false) -> String? {
   if let targetId = displayId {
     let img: CGImage?
     if let r = rect, r.count == 4 {
@@ -1543,24 +1583,38 @@ func captureWithTool(_ path: String, rect: [Int]?, displayId: CGDirectDisplayID?
       img = CGDisplayCreateImage(targetId)
     }
     if let img = img {
-      return writePNG(img, to: path) ? nil : "could not write \(path)"
+      return writePNG(img, to: path, exclusive: exclusive) ? nil : "could not write \(path)"
     }
     // Fallback to screencapture -D <1-based display index> if CGDisplayCreateImage returned nil.
     var activeIds = [CGDirectDisplayID](repeating: 0, count: 32)
     var activeCount: UInt32 = 0
     if CGGetActiveDisplayList(32, &activeIds, &activeCount) == .success,
        let idx = activeIds[0..<Int(activeCount)].firstIndex(of: targetId) {
+      if isSymlinkPath((path as NSString).deletingLastPathComponent) || isSymlinkPath(path) {
+        return "refusing symlink target \(path)"
+      }
+      if exclusive && FileManager.default.fileExists(atPath: path) {
+        return "destination already exists: \(path)"
+      }
       var args = ["-x", "-D", String(idx + 1)]
       if let r = rect { args += ["-R", r.map(String.init).joined(separator: ",")] }
       let (code, out) = runTool("/usr/sbin/screencapture", args + [path])
-      return code == 0 ? nil : "screencapture failed: \(out)"
+      if code == 0 { _ = chmod(path, 0o600); return nil }
+      return "screencapture failed: \(out)"
     }
     return "display \(targetId) not found"
+  }
+  if isSymlinkPath((path as NSString).deletingLastPathComponent) || isSymlinkPath(path) {
+    return "refusing symlink target \(path)"
+  }
+  if exclusive && FileManager.default.fileExists(atPath: path) {
+    return "destination already exists: \(path)"
   }
   var args = ["-x"]
   if let r = rect { args += ["-R", r.map(String.init).joined(separator: ",")] }
   let (code, out) = runTool("/usr/sbin/screencapture", args + [path])
-  return code == 0 ? nil : "screencapture failed: \(out)"
+  if code == 0 { _ = chmod(path, 0o600); return nil }
+  return "screencapture failed: \(out)"
 }
 
 #if canImport(ScreenCaptureKit) && compiler(>=5.9)
@@ -1568,7 +1622,7 @@ func captureWithTool(_ path: String, rect: [Int]?, displayId: CGDirectDisplayID?
 /// at native pixel resolution — no subprocess. Completion handlers rather than
 /// async/await, so no Swift concurrency runtime is needed on older systems.
 @available(macOS 14.0, *)
-func captureWithScreenCaptureKit(_ path: String, rect: [Int]?, displayId: CGDirectDisplayID? = nil) -> String? {
+func captureWithScreenCaptureKit(_ path: String, rect: [Int]?, displayId: CGDirectDisplayID? = nil, exclusive: Bool = false) -> String? {
   let sem = DispatchSemaphore(value: 0)
   var content: SCShareableContent?
   var failure: String?
@@ -1588,11 +1642,23 @@ func captureWithScreenCaptureKit(_ path: String, rect: [Int]?, displayId: CGDire
   config.showsCursor = false
   var size = CGSize(width: display.width, height: display.height)
   if let r = rect, r.count == 4 {
-    config.sourceRect = CGRect(x: r[0], y: r[1], width: r[2], height: r[3])
+    let crop = CGRect(x: r[0], y: r[1], width: r[2], height: r[3])
+    let dispRect = CGRect(x: 0, y: 0, width: display.width, height: display.height)
+    guard crop.width > 0, crop.height > 0, crop.intersects(dispRect) else {
+      return "rect \(r) does not intersect display bounds (\(display.width)x\(display.height))"
+    }
+    config.sourceRect = crop
     size = CGSize(width: r[2], height: r[3])
   }
-  config.width = Int(size.width * scale)
-  config.height = Int(size.height * scale)
+  let scaledW = (Double(size.width) * Double(scale)).rounded()
+  let scaledH = (Double(size.height) * Double(scale)).rounded()
+  guard scaledW.isFinite, scaledH.isFinite,
+        scaledW >= 1, scaledH >= 1,
+        scaledW <= 16384, scaledH <= 16384 else {
+    return "capture pixel dimensions out of safe bounds (\(scaledW)x\(scaledH))"
+  }
+  config.width = Int(scaledW)
+  config.height = Int(scaledH)
   let filter = SCContentFilter(display: display, excludingWindows: [])
   var image: CGImage?
   SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { img, e in
@@ -1600,34 +1666,50 @@ func captureWithScreenCaptureKit(_ path: String, rect: [Int]?, displayId: CGDire
   }
   if sem.wait(timeout: .now() + 10) == .timedOut { return "screenshot timed out" }
   guard let img = image else { return failure ?? "no image" }
-  return writePNG(img, to: path) ? nil : "could not write \(path)"
+  return writePNG(img, to: path, exclusive: exclusive) ? nil : "could not write \(path)"
 }
 #endif
 
 /// Tries the backends best-first (or only the one the caller forced) and
 /// reports which one produced the file.
-func capture(_ path: String, rect: [Int]?, forced: String?, displayId: CGDirectDisplayID? = nil) -> [String: Any] {
+func capture(_ path: String, rect: [Int]?, forced: String?, displayId: CGDirectDisplayID? = nil, exclusive: Bool = false) -> [String: Any] {
   var tried: [String] = []
   for backend in Platform.captureBackends where forced == nil || forced == backend {
     var err: String?
     switch backend {
     case "screencapturekit":
       #if canImport(ScreenCaptureKit) && compiler(>=5.9)
-      if #available(macOS 14.0, *) { err = captureWithScreenCaptureKit(path, rect: rect, displayId: displayId) }
+      if #available(macOS 14.0, *) { err = captureWithScreenCaptureKit(path, rect: rect, displayId: displayId, exclusive: exclusive) }
       #endif
     default:
-      err = captureWithTool(path, rect: rect, displayId: displayId)
+      err = captureWithTool(path, rect: rect, displayId: displayId, exclusive: exclusive)
     }
     if let e = err { tried.append("\(backend): \(e)"); continue }
     let did = displayId ?? CGMainDisplayID()
-    var r: [String: Any] = ["ok": true, "path": path, "backend": backend]
-    if let explicit = displayId { r["displayId"] = Int(explicit) }
-    if rect == nil {
-      let bounds = CGDisplayBounds(did)
-      if bounds.width > 0 && bounds.height > 0 {
-        r["width"] = Int(bounds.width.rounded())
-        r["height"] = Int(bounds.height.rounded())
+    let bounds = CGDisplayBounds(did)
+    var r: [String: Any] = [
+      "ok": true,
+      "path": path,
+      "backend": backend,
+      "displayId": Int(did),
+      "displayOriginX": Int(bounds.origin.x.rounded()),
+      "displayOriginY": Int(bounds.origin.y.rounded()),
+    ]
+    if bounds.width > 0 && bounds.height > 0 {
+      let lw = Int(bounds.width.rounded())
+      let lh = Int(bounds.height.rounded())
+      r["logicalWidth"] = lw
+      r["logicalHeight"] = lh
+      if rect == nil {
+        r["width"] = lw
+        r["height"] = lh
       }
+    }
+    if let crop = rect, crop.count == 4 {
+      r["cropX"] = crop[0]
+      r["cropY"] = crop[1]
+      r["cropWidth"] = crop[2]
+      r["cropHeight"] = crop[3]
     }
     if !tried.isEmpty { r["fellBackFrom"] = tried }
     return r
@@ -1783,6 +1865,8 @@ func handle(_ req: [String: Any]) -> [String: Any] {
               "mouseTakeoverYield": true,
               "displays": true,
               "windows": true,
+              "snapDisplayIndex": true,
+              "snapExclusive": true,
             ],
             "escMonitor": escMonitorInstalled,
             "listenAccess": CGPreflightListenEventAccess(),
@@ -1995,8 +2079,8 @@ func handle(_ req: [String: Any]) -> [String: Any] {
     let appFilter = (req["app"] as? String)?
       .trimmingCharacters(in: .whitespacesAndNewlines)
       .lowercased()
-    let onScreenOnly = (req["onScreenOnly"] as? Bool) ?? false
-    let limit = min(max(Int(num(req["limit"]) ?? 80), 1), 300)
+    let onScreenOnly = (req["onScreenOnly"] as? Bool) ?? true
+    let limit = min(max(intExact(req["limit"]) ?? 80, 1), 300)
     let opts: CGWindowListOption = onScreenOnly
       ? [.optionOnScreenOnly, .excludeDesktopElements]
       : [.optionAll, .excludeDesktopElements]
@@ -2032,34 +2116,82 @@ func handle(_ req: [String: Any]) -> [String: Any] {
       ])
       if windows.count >= limit { break }
     }
-    return ["ok": true, "windows": windows]
+    return [
+      "ok": true,
+      "onScreenOnly": onScreenOnly,
+      "screenRecordingGranted": CGPreflightScreenCaptureAccess(),
+      "windows": windows,
+    ]
   case "snap":
-    // The only caller input is the output file (absolute, .png, no "..") and
-    // optionally which backend / displayId / displayIndex to use (see Platform tiers).
-    guard let path = req["path"] as? String, path.hasPrefix("/"), path.hasSuffix(".png"),
-          !path.contains("/../") else { return ["ok": false, "error": "path must be an absolute .png path"] }
+    // Caller supplies output file (absolute, .png, no ".." or NUL) and optional
+    // backend / displayId / displayIndex / rect / exclusive flag.
+    guard let path = req["path"] as? String,
+          path.hasPrefix("/"),
+          path.lowercased().hasSuffix(".png"),
+          !path.contains("\0"),
+          !URL(fileURLWithPath: path).pathComponents.contains("..") else {
+      return ["ok": false, "error": "path must be an absolute .png path without '..'"]
+    }
     if !CGPreflightScreenCaptureAccess() {
       return ["ok": false, "error": "screen-recording-not-granted",
               "hint": "\(Platform.settingsApp) > \(Platform.screenRecordingPane)"]
     }
+    let exclusive = (req["exclusive"] as? Bool) ?? false
     var rect: [Int]?
-    if let r = req["rect"] as? [NSNumber], r.count == 4 { rect = r.map { $0.intValue } }
-    var displayId = num(req["displayId"]).flatMap { $0 > 0 ? CGDirectDisplayID($0) : nil }
-    if displayId == nil, let rawIdx = num(req["displayIndex"]) {
-      let idx = Int(rawIdx)
-      if idx >= 1 {
-        var count: UInt32 = 0
-        if CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 {
-          var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-          if CGGetOnlineDisplayList(count, &ids, &count) == .success, idx <= Int(count) {
-            displayId = ids[idx - 1]
-          } else {
-            return ["ok": false, "error": "displayIndex \(idx) out of range (online: \(count))"]
-          }
-        }
+    if let rawRect = req["rect"], !(rawRect is NSNull) {
+      guard let arr = rawRect as? [Any], arr.count == 4 else {
+        return ["ok": false, "error": "rect must be [x, y, width, height] integers"]
       }
+      var parsed: [Int] = []
+      for item in arr {
+        guard let v = intExact(item) else {
+          return ["ok": false, "error": "rect entries must be exact integers"]
+        }
+        parsed.append(v)
+      }
+      guard parsed[0] >= -32768 && parsed[0] <= 32768,
+            parsed[1] >= -32768 && parsed[1] <= 32768,
+            parsed[2] >= 1 && parsed[2] <= 16384,
+            parsed[3] >= 1 && parsed[3] <= 16384 else {
+        return ["ok": false, "error": "rect coordinates or size out of safe bounds"]
+      }
+      rect = parsed
     }
-    return capture(path, rect: rect, forced: req["backend"] as? String, displayId: displayId)
+    let hasDisplayId = req["displayId"] != nil && !(req["displayId"] is NSNull)
+    let hasDisplayIndex = req["displayIndex"] != nil && !(req["displayIndex"] is NSNull)
+    if hasDisplayId && hasDisplayIndex {
+      return ["ok": false, "error": "displayId and displayIndex are mutually exclusive"]
+    }
+    var displayId: CGDirectDisplayID?
+    if hasDisplayId {
+      guard let did = uint32Exact(req["displayId"]), did >= 1 else {
+        return ["ok": false, "error": "displayId must be an integer between 1 and \(UInt32.max)"]
+      }
+      var count: UInt32 = 0
+      guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else {
+        return ["ok": false, "error": "unable to enumerate online displays"]
+      }
+      var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+      guard CGGetOnlineDisplayList(count, &ids, &count) == .success,
+            ids.prefix(Int(count)).contains(did) else {
+        return ["ok": false, "error": "displayId \(did) not found among online displays"]
+      }
+      displayId = did
+    } else if hasDisplayIndex {
+      guard let idx = intExact(req["displayIndex"]), idx >= 1 && idx <= 16 else {
+        return ["ok": false, "error": "displayIndex must be an integer between 1 and 16"]
+      }
+      var count: UInt32 = 0
+      guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else {
+        return ["ok": false, "error": "unable to enumerate online displays"]
+      }
+      var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+      guard CGGetOnlineDisplayList(count, &ids, &count) == .success, idx <= Int(count) else {
+        return ["ok": false, "error": "displayIndex \(idx) out of range (online: \(count))"]
+      }
+      displayId = ids[idx - 1]
+    }
+    return capture(path, rect: rect, forced: req["backend"] as? String, displayId: displayId, exclusive: exclusive)
   case "batch":
     return handleBatch(req, session: session)
   case "overlay":

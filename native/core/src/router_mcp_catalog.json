@@ -793,8 +793,8 @@
           },
           "on_screen_only": {
             "type": "boolean",
-            "default": false,
-            "description": "When true with action=windows, include only currently on-screen windows."
+            "default": true,
+            "description": "When true (default) with action=windows, include only currently on-screen windows; pass false to include off-screen windows."
           },
           "limit": {
             "type": "integer",
@@ -815,26 +815,27 @@
     {
       "name": "desktop_snap",
       "title": "Capture screenshot via MultiCC Agent",
-      "description": "Capture a PNG screenshot through MultiCC Agent (agent.sock) so macOS Screen Recording stays consolidated in MultiCC Agent instead of prompting for multicc-gateway. Supports optional display selection and crop rect.",
+      "description": "Capture a PNG screenshot through MultiCC Agent (agent.sock) into the session's confined capture directory (~/.multicc/assist/<session>/) so macOS Screen Recording stays consolidated in MultiCC Agent instead of prompting for multicc-gateway. Returns the saved file path plus display origin & dimensions for accurate global click coordinates.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "path": {
+          "filename": {
             "type": "string",
-            "maxLength": 1024,
-            "description": "Optional absolute .png destination path. Omit to save under ~/.multicc/assist/<session>/snap_<ts>.png."
+            "maxLength": 120,
+            "description": "Optional safe .png filename (basename only, no path separators or '..'). Always saved inside the session's confined capture directory; omit for an auto-generated unique name."
           },
           "display_id": {
             "type": "integer",
             "minimum": 1,
-            "description": "Optional CGDirectDisplayID from desktop_inspect(action='displays')."
+            "maximum": 4294967295,
+            "description": "Optional CGDirectDisplayID from desktop_inspect(action='displays'). Mutually exclusive with display_index."
           },
           "display_index": {
             "type": "integer",
             "minimum": 1,
             "maximum": 16,
-            "description": "Optional 1-based display index."
+            "description": "Optional 1-based display index. Mutually exclusive with display_id."
           },
           "rect": {
             "type": "array",
@@ -843,12 +844,12 @@
             "items": {
               "type": "integer"
             },
-            "description": "Optional logical-point crop rectangle [x, y, width, height]."
+            "description": "Optional logical-point crop rectangle [x, y, width, height] (width/height 1..=16384)."
           }
         }
       },
       "annotations": {
-        "readOnlyHint": true,
+        "readOnlyHint": false,
         "destructiveHint": false,
         "idempotentHint": false,
         "openWorldHint": false

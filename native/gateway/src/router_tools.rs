@@ -48,6 +48,10 @@ pub struct Turn {
     pub user_text: String,
     pub task_start: bool,
     pub image_bridge: bool,
+    /// Whether this turn is authorized to invoke local MultiCC Agent desktop
+    /// inspection / screenshot tools (`desktop_inspect`, `desktop_snap`).
+    /// Denied by default for remote relay sessions and non-Unix hosts.
+    pub desktop_access: bool,
 }
 
 pub struct Error {
@@ -221,49 +225,14 @@ async fn call_desktop_agent(
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| app.home_dir.join(".multicc/agent/agent.sock"));
 
-        if is_snap {
-            let needs_default = payload
-                .get("path")
-                .and_then(Value::as_str)
-                .is_none_or(|s| s.trim().is_empty());
-            let out_path = if needs_default {
-                let safe_sid: String = turn
-                    .session_id
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                            c
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect();
-                let safe_sid = if safe_sid.is_empty() {
-                    "session".to_string()
-                } else {
-                    safe_sid
-                };
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0);
-                let dir = app.home_dir.join(".multicc/assist").join(safe_sid);
-                let _ = std::fs::create_dir_all(&dir);
-                dir.join(format!("snap_{ts}.png"))
-                    .to_string_lossy()
-                    .into_owned()
-            } else {
-                let p = payload["path"].as_str().unwrap_or("").to_string();
-                if let Some(parent) = std::path::Path::new(&p).parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                p
-            };
-            payload["path"] = json!(out_path);
-        }
-        payload["session"] = json!(turn.session_id);
+        // Connect to MultiCC Agent FIRST so an offline Agent causes zero
+        // local directory or filesystem side effects.
+        let requested_display_index = payload.get("displayIndex").is_some();
+        let requested_filename = payload
+            .as_object_mut()
+            .and_then(|obj| obj.remove("filename"))
+            .and_then(|v| v.as_str().map(str::to_owned));
 
-        let line = format!("{}\n", payload);
         let io_fut = async {
             let mut stream = UnixStream::connect(&sock).await.map_err(|err| {
                 Error::new(
@@ -275,6 +244,85 @@ async fn call_desktop_agent(
                     ),
                 )
             })?;
+
+            if is_snap {
+                let raw_sid: String = turn
+                    .session_id
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let safe_sid = if raw_sid.is_empty() || raw_sid == "." || raw_sid == ".." {
+                    "session".to_string()
+                } else {
+                    raw_sid
+                };
+                let assist_root = app.home_dir.join(".multicc/assist");
+                if let Ok(meta) = std::fs::symlink_metadata(&assist_root) {
+                    if meta.file_type().is_symlink() {
+                        return Err(Error::new(
+                            StatusCode::FORBIDDEN,
+                            "desktop_capture_dir_symlink",
+                            "refusing to write capture under symlinked assist directory",
+                        ));
+                    }
+                }
+                let dir = assist_root.join(&safe_sid);
+                if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+                    if meta.file_type().is_symlink() {
+                        return Err(Error::new(
+                            StatusCode::FORBIDDEN,
+                            "desktop_capture_dir_symlink",
+                            "refusing to write capture under symlinked session directory",
+                        ));
+                    }
+                }
+                std::fs::create_dir_all(&dir).map_err(|err| {
+                    Error::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "desktop_capture_dir_failed",
+                        format!("failed to prepare session capture directory: {err}"),
+                    )
+                })?;
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+                }
+                let file_name = match requested_filename {
+                    Some(name) => name,
+                    None => {
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis())
+                            .unwrap_or(0);
+                        let nonce = multicc_core::random_id::random_uuid_v4()
+                            .map(|u| u.chars().take(8).collect::<String>())
+                            .unwrap_or_else(|_| std::process::id().to_string());
+                        format!("snap_{ts}_{nonce}.png")
+                    }
+                };
+                let out_path = dir.join(file_name);
+                if out_path.exists() {
+                    return Err(Error::new(
+                        StatusCode::CONFLICT,
+                        "desktop_capture_exists",
+                        format!(
+                            "capture destination already exists ({}); omit filename or choose a fresh name",
+                            out_path.display()
+                        ),
+                    ));
+                }
+                payload["path"] = json!(out_path.to_string_lossy());
+                payload["exclusive"] = json!(true);
+            }
+            payload["session"] = json!(turn.session_id);
+
+            let line = format!("{}\n", payload);
             stream.write_all(line.as_bytes()).await.map_err(|err| {
                 Error::new(
                     StatusCode::BAD_GATEWAY,
@@ -309,6 +357,17 @@ async fn call_desktop_agent(
                     "Running MultiCC Agent predates displays/windows op; rebuild or restart MultiCC Agent to enable it."
                 );
             }
+            if is_snap
+                && requested_display_index
+                && parsed.get("ok") == Some(&Value::Bool(true))
+                && parsed.get("displayId").is_none()
+            {
+                return Err(Error::new(
+                    StatusCode::CONFLICT,
+                    "desktop_agent_outdated",
+                    "Running MultiCC Agent did not confirm displayIndex selection (predates multi-display snap); rebuild/restart MultiCC Agent before targeting secondary displays.",
+                ));
+            }
             if is_snap && parsed.get("ok") == Some(&Value::Bool(true)) && parsed.get("path").is_none()
             {
                 parsed["path"] = payload["path"].clone();
@@ -316,13 +375,13 @@ async fn call_desktop_agent(
             Ok(parsed)
         };
 
-        tokio::time::timeout(Duration::from_secs(10), io_fut)
+        tokio::time::timeout(Duration::from_secs(18), io_fut)
             .await
             .map_err(|_| {
                 Error::new(
                     StatusCode::GATEWAY_TIMEOUT,
                     "desktop_agent_timeout",
-                    "MultiCC Agent did not respond within 10s",
+                    "MultiCC Agent did not respond within 18s",
                 )
             })?
     }
@@ -595,6 +654,14 @@ impl RouterTools {
             )
             .response(id);
         }
+        if matches!(tool, "desktop_inspect" | "desktop_snap") && !turn.desktop_access {
+            return Error::new(
+                StatusCode::FORBIDDEN,
+                "desktop_access_denied",
+                "local desktop tools are not authorized for this session",
+            )
+            .response(id);
+        }
         let call = async {
             let bytes = to_bytes(body, MAX_BODY).await.map_err(|_| {
                 Error::new(
@@ -749,6 +816,7 @@ mod secret_policy_tests {
                 user_text: String::new(),
                 task_start: false,
                 image_bridge: false,
+                desktop_access: true,
             })
         };
         let bound = turn("bound");

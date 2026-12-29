@@ -428,37 +428,34 @@ pub async fn handle(
         Route::TokenUsageByRoleGet => {
             return token_usage_by_role::get_native(&app, &ctx).await;
         }
-        Route::HostReadGet(host_read::Route::AccessToken) => {
-            return host_read::access_token(&ctx, &snapshot.secret, &peer);
-        }
-        Route::HostReadGet(host_read::Route::VapidKey) => {
-            return web_push::vapid(&ctx, &app.vapid_key).await;
-        }
-        Route::HostReadGet(host_read::Route::PushHealth) => {
-            return web_push::health(&app, &ctx).await;
-        }
-        Route::HostReadGet(host_read::Route::Notify) => {
-            return notification_reads::settings(&app, &ctx).await;
-        }
-        Route::HostReadGet(
-            route @ (host_read::Route::Funnel
-            | host_read::Route::Ipv6
-            | host_read::Route::Sakurafrp),
-        ) => {
-            return tunnel_settings::read_status(&app, &ctx, route).await;
-        }
-        Route::HostReadGet(host_read::Route::Tunnel) => {
-            return tunnel_settings::settings(&app, &ctx).await;
-        }
-        Route::HostReadGet(host_read::Route::Power) => {
-            let local = http_gate::is_local_request(&peer, &ctx.headers);
-            return match app.power.settings(local).await {
-                Ok(settings) => express::json(&ctx, 200, &settings, &[]),
-                Err(()) => express::error(&ctx, 500, "cannot read power settings"),
+        Route::HostReadGet(sub) => {
+            return match sub {
+                host_read::Route::AccessToken => {
+                    host_read::access_token(&ctx, &snapshot.secret, &peer)
+                }
+                host_read::Route::VapidKey => web_push::vapid(&ctx, &app.vapid_key).await,
+                host_read::Route::PushHealth => web_push::health(&app, &ctx).await,
+                host_read::Route::Notify => notification_reads::settings(&app, &ctx).await,
+                route @ (host_read::Route::Funnel
+                | host_read::Route::Ipv6
+                | host_read::Route::Sakurafrp) => {
+                    tunnel_settings::read_status(&app, &ctx, route).await
+                }
+                host_read::Route::Tunnel => tunnel_settings::settings(&app, &ctx).await,
+                host_read::Route::Power => {
+                    let local = http_gate::is_local_request(&peer, &ctx.headers);
+                    match app.power.settings(local).await {
+                        Ok(settings) => express::json(&ctx, 200, &settings, &[]),
+                        Err(()) => express::error(&ctx, 500, "cannot read power settings"),
+                    }
+                }
+                host_read::Route::Battery => {
+                    express::json(&ctx, 200, &app.battery.read(&app.power).await, &[])
+                }
+                host_read::Route::SessionPolicyAudit => {
+                    host_read::session_policy_audit(&app, &ctx).await
+                }
             };
-        }
-        Route::HostReadGet(host_read::Route::Battery) => {
-            return express::json(&ctx, 200, &app.battery.read(&app.power).await, &[]);
         }
         Route::TurnLedger(turn_ledger::Route::Ledger) => {
             return turn_ledger::native_ledger(&app, &ctx).await;

@@ -84,9 +84,9 @@ $MCU press cmd+shift+g    # 组合键；press return 3 = 连按 3 次
 
 | 命令 | 作用 |
 |------|------|
-| `$MCU snap /tmp/s.png [--display ID \| --display-index N]` | 截主屏或指定显示器，**已缩到逻辑分辨率**，图上坐标可直接点击 |
-| `$MCU snap /tmp/s.png W H x y` | 截图后裁剪（省 token）；点击坐标 = 图内坐标 + (x, y) |
-| `$MCU snap-hires /absolute/detail.png W H X Y` | 在源头截取逻辑选区，保留原生像素；图内坐标需按下方公式换算 |
+| `$MCU [--agent-only] snap /tmp/s.png [--display ID \| --display-index N]` | 截主屏或指定显示器，**已缩到逻辑分辨率**；主屏图上坐标可直接点击，**副屏点击坐标 = `(displayOriginX + x, displayOriginY + y)`**（见输出的 `display_origin=OX,OY` 或 `desktop_snap` 返回字段）；加 `--agent-only` 时严禁回退原生 `screencapture`/`osascript` |
+| `$MCU [--agent-only] snap /tmp/s.png W H x y` | 截图后裁剪（省 token）；主屏点击坐标 = 图内坐标 + `(x, y)`，副屏再叠加上 `displayOrigin` |
+| `$MCU [--agent-only] snap-hires /absolute/detail.png W H X Y` | 在源头截取逻辑选区，保留原生像素；图内坐标需按下方公式换算（副屏叠加 `displayOrigin`） |
 | `$MCU click X Y` / `dclick` / `rclick` / `move` | 鼠标操作（逻辑坐标） |
 | `$MCU scroll X Y N` | 滚动，N<0 向下、N>0 向上；聊天类 App 必须用它，别用键盘 |
 | `$MCU type 文本` | 输入到当前焦点，中文直接可用 |

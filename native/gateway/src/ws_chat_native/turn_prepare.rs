@@ -324,7 +324,9 @@ pub(super) async fn prepare_turn(
     )
     .await?;
     let claude_contract = match &runner {
-        TurnRunner::Claude(options) => Some(launch::resident_contract(options, provider.as_ref())),
+        TurnRunner::Claude(options) => {
+            Some(launch::resident_contract(&app.data_root, options, provider.as_ref()))
+        }
         _ => None,
     };
     let route = app
@@ -369,6 +371,7 @@ pub(super) async fn prepare_turn(
         user_text: prompt.to_owned(),
         task_start: delivery.is_some_and(|delivery| delivery.task_start),
         image_bridge: false,
+        desktop_access: cfg!(unix) && relay.is_none(),
     };
     let user = persist_user_message(
         app, state, prompt, client_id, delivery, answer, previous, &turn_id, message_id,
