@@ -42,7 +42,7 @@ use crate::cli_relay_skills::{client_home_dir, default_readonly_skill_roots};
 mod approval;
 mod jobs;
 
-pub use approval::ALLOW_ONCE;
+pub use approval::{is_allow_once_answer, ALLOW_ONCE};
 use approval::{load_approval_meta, ApprovalMeta};
 use jobs::read_tail;
 
@@ -102,6 +102,14 @@ struct ServerState {
 }
 
 const JOB_TAIL_BYTES: usize = 64 * 1024;
+
+/// Per-stream on-disk cap for background job logs; `capture` keeps draining
+/// the pipe after the cap but stops writing so a flooder cannot fill the disk.
+const JOB_LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Finished job artifacts (logs, exit markers, metadata) are reaped after
+/// this retention window by `cleanup_finished`.
+const JOB_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 /// 后台作业轮询等待上限（单次请求内）。
 const JOB_POLL_MAX_WAIT_MS: u64 = 55_000;
 /// 越界审批记录有效期（24 小时）。
@@ -933,6 +941,25 @@ async fn handle_exec(
             .stderr(Stdio::from(bg_err_file.take().unwrap()));
     }
 
+    // H5: the approval validated a canonical directory, but the exec lock,
+    // sync hooks and secret loading all sit between validation and spawn.
+    // Re-resolve the approved directory so a rename/symlink swap cannot make
+    // the command run somewhere the user never approved.
+    if req.approval_id.is_some() {
+        let cwd = req.cwd.as_deref().unwrap_or_default().trim();
+        let still_valid = tokio::fs::canonicalize(state.local_root.join(cwd))
+            .await
+            .map(|path| path == resolved_cwd)
+            .unwrap_or(false);
+        if !still_valid {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"ok":false,"error":"目标目录在审批后与批准时不一致，命令未执行"})),
+            )
+                .into_response();
+        }
+    }
+
     let child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
@@ -996,8 +1023,8 @@ async fn handle_exec(
                 let err_filter = multicc_core::exact_secret::StreamRedactor::new(forms);
                 let (status, out, err) = tokio::join!(
                     child.wait(),
-                    jobs::capture(stdout, bg_out_file.unwrap(), out_filter),
-                    jobs::capture(stderr, bg_err_file.unwrap(), err_filter)
+                    jobs::capture(stdout, bg_out_file.unwrap(), out_filter, JOB_LOG_MAX_BYTES),
+                    jobs::capture(stderr, bg_err_file.unwrap(), err_filter, JOB_LOG_MAX_BYTES)
                 );
                 if out.is_err() || err.is_err() {
                     eprintln!("host_exec: incomplete logs for {}", meta.job_id);
@@ -1011,6 +1038,9 @@ async fn handle_exec(
                     eprintln!("host_exec: post-command sync failed for {}", meta.job_id);
                 }
             }
+            // M2: only publish the terminal marker after the redacted logs are
+            // fully flushed, so `poll` never reports `done` with a partial tail.
+            jobs::publish_exit(&waiter_dir, &meta.job_id).await;
             meta.status = "done".to_string();
             meta.finished_at_ms = Some(now_ms());
             meta.exit_code = status.ok().and_then(|status| status.code());
@@ -1238,15 +1268,38 @@ async fn handle_job_kill(
             .into_response();
     }
     #[cfg(unix)]
-    let signaled = meta.job_id == req.job_id
-        && jobs::owns_group(&meta).await
-        && unsafe { libc::kill(-(meta.pid as i32), libc::SIGTERM) == 0 };
+    let (signaled, error) = {
+        let signaled = meta.job_id == req.job_id
+            && jobs::owns_group(&meta).await
+            && unsafe { libc::kill(-(meta.pid as i32), libc::SIGTERM) == 0 };
+        if signaled {
+            // M1: descendants that ignore SIGTERM must not outlive the group
+            // as orphans; escalate to SIGKILL after a short grace period.
+            let meta = meta.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                if jobs::owns_group(&meta).await {
+                    unsafe {
+                        libc::kill(-(meta.pid as i32), libc::SIGKILL);
+                    }
+                }
+            });
+        }
+        (
+            signaled,
+            if signaled {
+                ""
+            } else {
+                "终止信号发送失败"
+            },
+        )
+    };
+    // H7: without a Unix process-group identity check, a recycled PID could
+    // make `taskkill /T /F` kill an unrelated process tree, so background job
+    // termination stays disabled on this platform until ownership can be
+    // verified (Windows Job Object or creation-time check).
     #[cfg(not(unix))]
-    let signaled = Command::new("taskkill")
-        .args(["/PID", &meta.pid.to_string(), "/T", "/F"])
-        .status()
-        .await
-        .is_ok_and(|status| status.success());
+    let (signaled, error) = (false, "当前平台无法验证后台进程身份，终止已禁用");
     (
         StatusCode::OK,
         Json(json!({
@@ -1257,7 +1310,7 @@ async fn handle_job_kill(
             } else {
                 meta.status.clone()
             },
-            "error": if signaled { "" } else { "终止信号发送失败" },
+            "error": error,
         })),
     )
         .into_response()
@@ -1267,6 +1320,7 @@ async fn handle_job_list(State(state): State<Arc<ServerState>>, headers: HeaderM
     if let Some(resp) = unauthorized_response(&headers, &state.token) {
         return resp;
     }
+    jobs::cleanup_finished(&state.jobs_dir, JOB_RETENTION_MS).await;
     let local_root = state.local_root.to_string_lossy().into_owned();
     let mut jobs: Vec<JobMeta> = Vec::new();
     if let Ok(mut rd) = tokio::fs::read_dir(&state.jobs_dir).await {
@@ -1315,6 +1369,7 @@ async fn handle_approval_list(
     if let Some(resp) = unauthorized_response(&headers, &state.token) {
         return resp;
     }
+    approval::cleanup_expired(&state.approvals_dir).await;
     let mut approvals: Vec<ApprovalMeta> = Vec::new();
     if let Ok(mut rd) = tokio::fs::read_dir(&state.approvals_dir).await {
         while let Ok(Some(entry)) = rd.next_entry().await {
@@ -1333,9 +1388,19 @@ async fn handle_approval_list(
     }
     approvals.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
     approvals.truncate(50);
+    // M4: the list endpoint exposes only what an operator needs to audit the
+    // decision; the stored preview keeps full commands (and any inline
+    // credentials) off this API and off disk via the digest binding.
     let approvals: Vec<Value> = approvals
         .iter()
-        .map(|meta| serde_json::to_value(meta).unwrap_or(Value::Null))
+        .map(|meta| {
+            json!({
+                "approvalId": meta.approval_id,
+                "status": meta.status,
+                "createdAtMs": meta.created_at_ms,
+                "targetPath": meta.target_path,
+            })
+        })
         .collect();
     (
         StatusCode::OK,

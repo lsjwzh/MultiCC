@@ -22,7 +22,9 @@ pub(super) fn private_dir(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if !temp_entry_owned_by_current_user(path) || metadata.mode() & 0o077 != 0 {
+        // Type, ownership and permissions come from one and the same lstat so
+        // a swapped inode cannot pass the checks piecemeal.
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
             return Err("后台作业目录权限异常".into());
         }
     }
@@ -64,10 +66,13 @@ pub(super) async fn capture(
     mut stream: impl AsyncRead + Unpin,
     file: std::fs::File,
     mut redactor: StreamRedactor,
+    cap_bytes: u64,
 ) -> std::io::Result<()> {
     let mut output = tokio::fs::File::from_std(file);
     let mut bytes = [0u8; 16384];
     let mut carry = 0;
+    let mut written = 0u64;
+    let mut capped = false;
     loop {
         let count = stream.read(&mut bytes[carry..]).await?;
         let total = count + carry;
@@ -76,18 +81,33 @@ pub(super) async fn capture(
             _ => total,
         };
         let text = JsString::from_rust_str(&String::from_utf8_lossy(&bytes[..split]));
-        output
-            .write_all(&redactor.push(&text).utf8_lossy_bytes())
-            .await?;
+        // Keep draining the pipe even after the cap so the child never blocks
+        // on a full pipe; only the on-disk log stops growing.
+        if !capped {
+            let chunk = redactor.push(&text).utf8_lossy_bytes();
+            if written + chunk.len() as u64 > cap_bytes {
+                output
+                    .write_all("\n...[输出超出单作业日志上限，已截断]...\n".as_bytes())
+                    .await?;
+                capped = true;
+            } else {
+                output.write_all(&chunk).await?;
+                written += chunk.len() as u64;
+            }
+        } else {
+            let _ = redactor.push(&text);
+        }
         if count == 0 {
             break;
         }
         bytes.copy_within(split..total, 0);
         carry = total - split;
     }
-    output
-        .write_all(&redactor.flush().utf8_lossy_bytes())
-        .await?;
+    if !capped {
+        output
+            .write_all(&redactor.flush().utf8_lossy_bytes())
+            .await?;
+    }
     output.flush().await
 }
 
@@ -107,11 +127,74 @@ exit "$code"
 "#,
         )
         .arg(id)
-        .arg(dir.join(format!("{id}.exit")))
+        // The terminal marker is `.code`; the log pump promotes it to `.exit`
+        // only after the redacted logs are fully flushed (see `publish_exit`).
+        .arg(dir.join(format!("{id}.code")))
         .arg(command.as_std().get_program())
         .args(command.as_std().get_args());
     wrapper.process_group(0);
     wrapper
+}
+
+/// Publish the terminal exit marker once redacted logs are on disk, so a
+/// concurrent `poll` can never observe `done` with a truncated tail.
+pub(super) async fn publish_exit(dir: &Path, job_id: &str) {
+    let _ = tokio::fs::rename(
+        dir.join(format!("{job_id}.code")),
+        dir.join(format!("{job_id}.exit")),
+    )
+    .await;
+}
+
+async fn read_exit_code(dir: &Path, job_id: &str) -> Option<(i32, u64)> {
+    for name in [format!("{job_id}.exit"), format!("{job_id}.code")] {
+        if let Some(code) = tokio::fs::read_to_string(dir.join(&name))
+            .await
+            .ok()
+            .and_then(|raw| raw.trim().parse::<i32>().ok())
+        {
+            let modified_ms = tokio::fs::metadata(dir.join(&name))
+                .await
+                .ok()
+                .and_then(|info| info.modified().ok())
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_millis() as u64);
+            return Some((code, modified_ms.unwrap_or_else(now_ms)));
+        }
+    }
+    None
+}
+
+/// Reap terminal job artifacts older than the retention window so flooded
+/// temp disks do not fill up with finished build logs.
+pub(super) async fn cleanup_finished(dir: &Path, retention_ms: u64) {
+    let mut rd = match tokio::fs::read_dir(dir).await {
+        Ok(rd) => rd,
+        Err(_) => return,
+    };
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        let stem = entry
+            .file_name()
+            .to_string_lossy()
+            .trim_end_matches(".json")
+            .to_string();
+        if !valid_prefixed_id(&stem, "job") {
+            continue;
+        }
+        let Some(meta) = load_job_meta(dir, &stem).await else {
+            continue;
+        };
+        if meta.status == "running" {
+            continue;
+        }
+        let end_ms = meta.finished_at_ms.unwrap_or(meta.started_at_ms);
+        if now_ms().saturating_sub(end_ms) <= retention_ms {
+            continue;
+        }
+        for ext in ["json", "out.log", "err.log", "exit", "code"] {
+            let _ = tokio::fs::remove_file(dir.join(format!("{stem}.{ext}"))).await;
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -149,20 +232,10 @@ pub(super) async fn refresh(dir: &Path, meta: &mut JobMeta) {
         if owns_group(meta).await {
             return;
         }
-        let exit = dir.join(format!("{}.exit", meta.job_id));
-        if let Some(code) = tokio::fs::read_to_string(&exit)
-            .await
-            .ok()
-            .and_then(|raw| raw.trim().parse::<i32>().ok())
-        {
+        if let Some((code, finished_at_ms)) = read_exit_code(dir, &meta.job_id).await {
             meta.exit_code = Some(code);
             meta.status = "done".into();
-            meta.finished_at_ms = exit
-                .metadata()
-                .ok()
-                .and_then(|info| info.modified().ok())
-                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                .map(|duration| duration.as_millis() as u64);
+            meta.finished_at_ms = Some(finished_at_ms);
         } else {
             meta.status = "orphaned".into();
         }

@@ -660,7 +660,10 @@ fn host_exec_approval(
     direct: Option<&str>,
     shell: Option<(&str, &str)>,
 ) -> String {
-    if prompt.trim() != multicc_relay_transport::host_exec::ALLOW_ONCE {
+    // JS-semantics trim: the task-shell normalizer strips U+FEFF while Rust
+    // `str::trim` keeps it, so matching must agree with the normalizer or a
+    // padded answer would slip past one side of the guard.
+    if !multicc_relay_transport::host_exec::is_allow_once_answer(prompt) {
         return String::new();
     }
     let request = match (direct, shell) {
@@ -1518,6 +1521,26 @@ mod tests {
         assert!(host_exec_approval(&pending, allow, Some("q2"), None).is_empty());
         assert!(host_exec_approval(&pending, allow, None, Some(("q1", "unattended"))).is_empty());
         assert!(host_exec_approval(&pending, allow, None, None).is_empty());
+    }
+
+    #[test]
+    fn host_exec_approval_matches_js_trim_semantics() {
+        use multicc_relay_transport::host_exec::{is_allow_once_answer, ALLOW_ONCE};
+        // Rust `str::trim` keeps U+FEFF; the task-shell normalizer (and JS
+        // `trim`) strips it. Both gateway guards must agree with the
+        // normalizer so a padded answer cannot bypass one side.
+        assert!(is_allow_once_answer(&format!("\u{FEFF}{ALLOW_ONCE}")));
+        assert!(is_allow_once_answer(&format!("{ALLOW_ONCE}\u{FEFF}\n")));
+        assert!(is_allow_once_answer(&format!("  {ALLOW_ONCE}\u{00A0}")));
+        assert!(!is_allow_once_answer(&format!("{ALLOW_ONCE}extra")));
+        assert!(!is_allow_once_answer(&format!("不{ALLOW_ONCE}")));
+        let pending = value(
+            json!({"requestId":"q1","resolved":true,"resolvedNotification":{"requestId":"q1"}}),
+        );
+        assert_eq!(
+            host_exec_approval(&pending, &format!("\u{FEFF}{ALLOW_ONCE}"), Some("q1"), None),
+            "q1"
+        );
     }
 
     #[test]

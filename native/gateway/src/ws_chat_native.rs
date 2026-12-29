@@ -1181,7 +1181,9 @@ async fn input(
     }
     let prompt = store::optional_text(&message, "text");
     if !permission.is_empty()
-        && prompt.as_deref().map(str::trim) == Some(multicc_relay_transport::host_exec::ALLOW_ONCE)
+        && prompt
+            .as_deref()
+            .is_some_and(multicc_relay_transport::host_exec::is_allow_once_answer)
         && message.get("userInputRequestId").is_some()
     {
         host.send(

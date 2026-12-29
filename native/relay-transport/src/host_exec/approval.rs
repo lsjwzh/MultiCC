@@ -1,16 +1,43 @@
 use super::*;
 use crate::router_mcp::{loopback_endpoint, CAPABILITY_HEADER, TOOL_PATH};
 use multicc_core::{js, session_question};
+use sha2::{Digest, Sha256};
 
 pub const ALLOW_ONCE: &str = "允许本次执行";
+
+/// ECMAScript `String.prototype.trim` semantics, matching the task-shell
+/// normalizer. Rust `str::trim` keeps U+FEFF/ZWNBSP and would let a shared
+/// user smuggle the approval answer past the gateway guard.
+pub fn is_allow_once_answer(text: &str) -> bool {
+    js::JsString::from_rust_str(text).trim().utf8_lossy_bytes() == ALLOW_ONCE.as_bytes()
+}
+
+fn command_digest(command: &str) -> String {
+    format!("{:x}", Sha256::digest(command.as_bytes()))
+}
+
+fn command_preview(command: &str) -> String {
+    let flat: String = command
+        .chars()
+        .filter(|ch| *ch != '\n' && *ch != '\r')
+        .take(120)
+        .collect();
+    if command.chars().count() > 120 {
+        format!("{flat}…")
+    } else {
+        flat
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ApprovalMeta {
     pub(super) approval_id: String,
+    /// Redacted-for-display preview only; the full command never persists.
     command: String,
+    command_digest: String,
     requested_cwd: String,
-    target_path: PathBuf,
+    pub(super) target_path: PathBuf,
     pub(super) created_at_ms: u64,
     pub(super) status: String,
     turn_id: String,
@@ -57,6 +84,32 @@ pub(super) async fn load_approval_meta(dir: &Path, approval_id: &str) -> Option<
     Some(meta)
 }
 
+/// Drop expired approval records so inline credentials in command previews do
+/// not linger in the temp directory beyond the approval TTL.
+pub(super) async fn cleanup_expired(dir: &Path) {
+    let mut rd = match tokio::fs::read_dir(dir).await {
+        Ok(rd) => rd,
+        Err(_) => return,
+    };
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        let stem = entry
+            .file_name()
+            .to_string_lossy()
+            .trim_end_matches(".json")
+            .to_string();
+        if !valid_prefixed_id(&stem, "appr") {
+            continue;
+        }
+        let Some(meta) = load_approval_meta(dir, &stem).await else {
+            continue;
+        };
+        if meta.status == "expired" {
+            let _ = tokio::fs::remove_file(dir.join(format!("{stem}.json"))).await;
+            let _ = tokio::fs::remove_file(dir.join(format!("{stem}.used"))).await;
+        }
+    }
+}
+
 enum Decision {
     Allowed(PathBuf),
     Pending(ApprovalMeta),
@@ -101,7 +154,10 @@ async fn authorize(state: &ServerState, req: &HostExecRequest) -> Result<Decisio
         {
             return Err("仅在用户明确允许本次执行后的答复回合可重试".into());
         }
-        if meta.command != req.command || meta.requested_cwd != cwd || meta.target_path != path {
+        if meta.command_digest != command_digest(&req.command)
+            || meta.requested_cwd != cwd
+            || meta.target_path != path
+        {
             return Err("命令或目标目录与获批内容不一致".into());
         }
         tokio::fs::OpenOptions::new()
@@ -114,7 +170,8 @@ async fn authorize(state: &ServerState, req: &HostExecRequest) -> Result<Decisio
     }
     let mut meta = ApprovalMeta {
         approval_id: new_prefixed_id("appr")?,
-        command: req.command.clone(),
+        command: command_preview(&req.command),
+        command_digest: command_digest(&req.command),
         requested_cwd: cwd.to_owned(),
         target_path: path,
         created_at_ms: now_ms(),
@@ -175,4 +232,36 @@ pub(super) async fn authorize_cwd(
         Err(error) => json!({"ok":false,"error":format!("{reason}。{error}")}),
     };
     Err((StatusCode::FORBIDDEN, Json(body)).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allow_once_matching_uses_js_trim() {
+        assert!(is_allow_once_answer(&format!("\u{FEFF}{ALLOW_ONCE}")));
+        assert!(is_allow_once_answer(&format!("{ALLOW_ONCE}\u{FEFF}")));
+        assert!(is_allow_once_answer(&format!("  {ALLOW_ONCE}\u{00A0}")));
+        assert!(!is_allow_once_answer(ALLOW_ONCE.trim_start_matches('允')));
+        assert!(!is_allow_once_answer(""));
+    }
+
+    #[test]
+    fn command_preview_flattens_and_truncates() {
+        let short = command_preview("echo hello");
+        assert_eq!(short, "echo hello");
+        let long = command_preview(&format!("cargo build\n--release {}", "x".repeat(300)));
+        assert_eq!(long.chars().count(), 121);
+        assert!(long.ends_with('…'));
+        assert!(!long.contains('\n'));
+    }
+
+    #[test]
+    fn command_digest_is_stable_and_sensitive() {
+        let digest = command_digest("npm run build:production");
+        assert_eq!(digest, command_digest("npm run build:production"));
+        assert_ne!(digest, command_digest("npm run build:production --force"));
+        assert_eq!(digest.len(), 64);
+    }
 }
