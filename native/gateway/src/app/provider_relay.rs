@@ -379,6 +379,7 @@ fn parse_inference_path(path: &str) -> Option<InferenceRoute<'_>> {
             || tail_clean.eq_ignore_ascii_case("quota")
             || tail_clean.eq_ignore_ascii_case("cli-ping")
             || tail_clean.eq_ignore_ascii_case("cli-turn")
+            || tail_clean.eq_ignore_ascii_case("voice/transcribe")
         {
             return None;
         }
@@ -953,6 +954,179 @@ async fn lookup_provider_or_alias(
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+const MAX_VOICE_RELAY_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Raw `:providerId` of `POST /codex-proxy/<providerId>/voice/transcribe`.
+fn codex_voice_provider_id(path: &str) -> Option<&str> {
+    let trimmed = path.strip_suffix('/').unwrap_or(path);
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    match parts.as_slice() {
+        ["", prefix, id, voice, transcribe]
+            if prefix.eq_ignore_ascii_case("codex-proxy")
+                && !id.is_empty()
+                && voice.eq_ignore_ascii_case("voice")
+                && transcribe.eq_ignore_ascii_case("transcribe") =>
+        {
+            Some(id)
+        }
+        _ => None,
+    }
+}
+
+pub fn claims_codex_voice_transcribe(method: &Method, path: &str) -> bool {
+    *method == Method::POST && codex_voice_provider_id(path).is_some()
+}
+
+async fn resolve_voice_relay_provider(
+    app: &std::sync::Arc<App>,
+    provider_id: &str,
+) -> Result<Option<(String, Value)>, String> {
+    let (provider_id, record) = match lookup_provider_or_alias(app, "codex", provider_id).await {
+        Ok(Some(row)) => (provider_id.to_owned(), row),
+        Ok(None) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !record.get("virtual").is_some_and(Value::is_object) {
+        return Ok(Some((provider_id, record)));
+    }
+    let select_app = app.clone();
+    let virtual_row = record.clone();
+    let selected = tokio::task::spawn_blocking(move || {
+        super::provider_balance::virtual_member(&select_app, &virtual_row, super::now_ms())
+    })
+    .await
+    .ok()
+    .and_then(Result::ok);
+    let Some(member_id) = selected
+        .as_ref()
+        .and_then(|value| value["member"]["id"].as_str())
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+    else {
+        return Err("虚拟组合暂无可用成员线路".to_string());
+    };
+    match lookup_provider_or_alias(app, "codex", &member_id).await {
+        Ok(Some(row)) => Ok(Some((member_id, row))),
+        Ok(None) => Err("虚拟组合成员线路不存在".to_string()),
+        Err(error) => Err(error),
+    }
+}
+
+/// `POST /codex-proxy/<providerId>/voice/transcribe`: borrowed/relayed Codex
+/// lines call this host-side endpoint with their share credential and raw
+/// audio bytes (`Content-Type: audio/...`). The host resolves its own provider
+/// (official OAuth account, direct custom upstream, or another relay hop) and
+/// returns `{ "text": "..." }`.
+pub async fn handle_codex_voice_transcribe(
+    app: std::sync::Arc<App>,
+    request: axum::http::Request<Body>,
+    peer: std::net::SocketAddr,
+) -> Response<Body> {
+    use http_body_util::BodyExt;
+
+    let (parts, body) = request.into_parts();
+    let ctx = RequestCtx::new(&parts);
+    let Some(raw_id) = codex_voice_provider_id(&ctx.path) else {
+        return express::error(&ctx, 404, "not found");
+    };
+    let extra_headers = match admission_for_app(&app, &ctx, &peer.ip().to_string()).await {
+        Ok(headers) => headers,
+        Err(refusal) => return *refusal,
+    };
+    let Some(provider_id) = super::download::decode_uri_component(raw_id) else {
+        return express::error(&ctx, 400, "Failed to decode param");
+    };
+    let (provider_id, record) = match resolve_voice_relay_provider(&app, &provider_id).await {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            let mut resp = express::json(
+                &ctx,
+                404,
+                &json!({"error": "Host 上对应的 Codex 线路已不存在", "code": "codex_transcribe_provider_not_found"}),
+                NO_STORE,
+            );
+            append_headers(&mut resp, &extra_headers);
+            return resp;
+        }
+        Err(error) => {
+            let mut resp = express::json(
+                &ctx,
+                503,
+                &json!({"error": error, "code": "codex_transcribe_provider_unsupported"}),
+                NO_STORE,
+            );
+            append_headers(&mut resp, &extra_headers);
+            return resp;
+        }
+    };
+    let collected = match http_body_util::Limited::new(body, MAX_VOICE_RELAY_BODY_BYTES)
+        .collect()
+        .await
+    {
+        Ok(bytes) => bytes.to_bytes(),
+        Err(_) => {
+            let mut resp = express::json(
+                &ctx,
+                413,
+                &json!({"error": "音频请求体超过借道转写上限", "code": "codex_transcribe_payload_too_large"}),
+                NO_STORE,
+            );
+            append_headers(&mut resp, &extra_headers);
+            return resp;
+        }
+    };
+    if collected.is_empty() {
+        let mut resp = express::json(
+            &ctx,
+            400,
+            &json!({"error": "缺少音频数据", "code": "codex_transcribe_unsupported_audio"}),
+            NO_STORE,
+        );
+        append_headers(&mut resp, &extra_headers);
+        return resp;
+    }
+    let content_type = parts
+        .headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let mime =
+        if super::voice_native::codex_transcribe::canonical_audio_mime(&content_type).is_some() {
+            content_type
+        } else {
+            super::voice_native::codex_transcribe::detect_audio_mime(&collected)
+                .map(str::to_owned)
+                .unwrap_or(content_type)
+        };
+    match super::voice_native::codex_transcribe::transcribe_provider_record(
+        &app,
+        &record,
+        &provider_id,
+        &mime,
+        &collected,
+    )
+    .await
+    {
+        Ok(text) => {
+            let mut resp = express::json(&ctx, 200, &json!({"text": text}), NO_STORE);
+            append_headers(&mut resp, &extra_headers);
+            resp
+        }
+        Err(error) => {
+            let mut resp = express::json(
+                &ctx,
+                error.status,
+                &json!({"error": error.message, "code": error.code}),
+                NO_STORE,
+            );
+            append_headers(&mut resp, &extra_headers);
+            resp
+        }
+    }
 }
 
 /// 无 Node 模式下的协议推理代理转发：
@@ -1675,6 +1849,7 @@ mod tests {
             "/codex-proxy/p1/quota",
             "/codex-proxy/p1/cli-ping",
             "/codex-proxy/p1/cli-turn",
+            "/codex-proxy/p1/voice/transcribe",
             "/codex-proxy/p1/",
             "/codex-proxy//responses",
         ] {
@@ -1683,6 +1858,27 @@ mod tests {
                 "path must not be claimed as inference: {excluded}"
             );
         }
+
+        assert!(claims_codex_voice_transcribe(
+            &Method::POST,
+            "/codex-proxy/p1/voice/transcribe"
+        ));
+        assert!(claims_codex_voice_transcribe(
+            &Method::POST,
+            "/codex-proxy/p1/voice/transcribe/"
+        ));
+        assert!(!claims_codex_voice_transcribe(
+            &Method::GET,
+            "/codex-proxy/p1/voice/transcribe"
+        ));
+        assert!(!claims_codex_voice_transcribe(
+            &Method::POST,
+            "/codex-proxy/p1/transcribe"
+        ));
+        assert!(!claims_codex_voice_transcribe(
+            &Method::POST,
+            "/codex-proxy//voice/transcribe"
+        ));
     }
 
     #[test]

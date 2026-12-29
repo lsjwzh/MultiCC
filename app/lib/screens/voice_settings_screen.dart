@@ -110,7 +110,11 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
         ? (codexStatus['accountId'] == 'global'
             ? '跟随当前 Codex 官方账号（本机 CLI 登录）'
             : '跟随当前 Codex 官方账号${codexStatus['accountId'] is String && (codexStatus['accountId'] as String).isNotEmpty ? '（${codexStatus['accountId']}）' : ''}')
-        : (codexAccount == 'global' ? '本机 Codex CLI 登录账号' : codexAccount);
+        : codexAccount == 'global'
+            ? '本机 Codex CLI 登录账号'
+            : codexAccount.startsWith('provider:')
+                ? 'Codex 线路 ${codexAccount.substring('provider:'.length)}'
+                : codexAccount;
     return _section(
       title: '实时语音识别 (ASR)',
       icon: Icons.mic_outlined,

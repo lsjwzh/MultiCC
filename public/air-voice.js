@@ -31,11 +31,24 @@
   // 四家流式 ASR 的 provider id：选项顺序、徽标顺序、摘要里点名的顺序都是这一份。
   const ASR_PROVIDERS = ['codex', 'openai', 'volcano', 'funasr'];
 
-  // Codex 官方账号 id 只有两种合法形态：本机 CLI 登录（"global"）或 16 位小写 hex。
-  // 别的值既不该塞进请求，也不该从账号列表里露出来。
+  // Codex 账号 ref 有三种合法形态：本机 CLI 登录（"global"）、16 位小写 hex
+  // 官方账号 id，或 "provider:<providerId>"（任何 Codex 线路：自定义 / 借道）。
   const CODEX_ACCOUNT_ID_RE = /^[0-9a-f]{16}$/;
+  const CODEX_PROVIDER_REF_PREFIX = 'provider:';
+  const CODEX_PROVIDER_ID_RE = /^[A-Za-z0-9._:@+~=-]{1,128}$/;
   function isCodexAccountId(value) {
     return value === 'global' || CODEX_ACCOUNT_ID_RE.test(value);
+  }
+  function isCodexProviderRef(value) {
+    if (typeof value !== 'string' || !value.startsWith(CODEX_PROVIDER_REF_PREFIX)) return false;
+    const id = value.slice(CODEX_PROVIDER_REF_PREFIX.length);
+    return CODEX_PROVIDER_ID_RE.test(id) && !id.startsWith('.') && !id.includes('..');
+  }
+  function isCodexAccountRef(value) {
+    return isCodexAccountId(value) || isCodexProviderRef(value);
+  }
+  function isBorrowedCodexProvider(provider) {
+    return typeof provider?.baseUrl === 'string' && /\/codex-proxy\/[^/]+/.test(provider.baseUrl);
   }
 
   let context = null;
@@ -455,7 +468,7 @@
     }
     // 本地模型排在最前：它是 auto 下的首选 provider，也是唯一需要「安装」的一项。
     body.append(localModelGroup(), row(t('airVoiceAsrProviderLabel'), select));
-    // Codex 官方账号转写：账号下拉的选项由 /api/codex/accounts 现拉（见 paintCodexAccounts）。
+    // Codex 账号/线路转写：官方账号 + 所有 Codex 线路（含借道），选项见 paintCodexAccounts。
     // 先垫一条「跟随当前」占位，列表还没回来或拉失败时下拉也不至于是一片空白。
     const codexSelect = make('select');
     codexSelect.id = 'asr-codex-account';
@@ -595,8 +608,9 @@
     return option;
   }
 
-  // Codex 官方账号下拉。账号表由 /api/codex/accounts 现拉：只收已登录的账号，
-  // 本机 CLI 登录（cliLogin.loggedIn）单独作为 "global" 一项。
+  // Codex 账号下拉：官方账号表由 /api/codex/accounts 现拉，所有 Codex 线路
+  // （自定义 / 借道导入）由 /api/providers?appType=codex 现拉。官方账号用
+  // 16 位 hex / "global"，线路用 "provider:<providerId>"。
   // accounts 为 null 表示这次没拉到列表：保留已有选项，只保证配置值仍能被选中，
   // 同时把失败提示挂到 hint 下面 —— 绝不抛出，别把整块面板连累成加载失败。
   function paintCodexAccounts(accounts, configured) {
@@ -626,7 +640,20 @@
       const base = t('airVoiceAsrCodexCliAccount');
       options.push(codexAccountOption('global', cli.email ? `${base} (${cli.email})` : base));
     }
-    // 配置里记着的账号可能已经不在列表里（退出登录 / 列表临时不包含它）：
+    const providers = Array.isArray(accounts.providers) ? accounts.providers : [];
+    for (const provider of providers) {
+      if (!provider || provider.appType !== 'codex' || provider.isOfficial === true || provider.virtual) continue;
+      if (typeof provider.id !== 'string') continue;
+      const value = `${CODEX_PROVIDER_REF_PREFIX}${provider.id}`;
+      if (!isCodexProviderRef(value) || seen.has(value)) continue;
+      seen.add(value);
+      const name = provider.name || provider.id;
+      const kind = isBorrowedCodexProvider(provider)
+        ? t('airVoiceAsrCodexProviderBorrowed')
+        : t('airVoiceAsrCodexProviderCustom');
+      options.push(codexAccountOption(value, `${name} · ${kind}`));
+    }
+    // 配置里记着的账号可能已经不在列表里（退出登录 / 线路已删除）：
     // 补一条同名选项，别让已有选择凭空消失。
     if (wanted && !seen.has(wanted)) options.push(codexAccountOption(wanted, wanted));
     select.replaceChildren(...options);
@@ -730,14 +757,23 @@
     paintSetup(data, status);
   }
 
-  // 账号列表拉不到时返回 null，由 paintCodexAccounts 挂失败提示 —— 这一路失败
-  // 不能冒泡到 load() 的 catch，否则整块语音设置都会显示成加载失败。
+  // 官方账号与 Codex 线路分别拉取；两路都失败才返回 null，由
+  // paintCodexAccounts 挂失败提示 —— 这一路失败不能冒泡到 load() 的 catch，
+  // 否则整块语音设置都会显示成加载失败。
   async function fetchCodexAccounts() {
-    try {
-      return await context.api('/api/codex/accounts');
-    } catch (_) {
-      return null;
-    }
+    let official = null;
+    let catalog = null;
+    try { official = await context.api('/api/codex/accounts'); } catch (_) {}
+    try { catalog = await context.api('/api/providers?appType=codex'); } catch (_) {}
+    if (!official && !catalog) return null;
+    if (official && official.ok === false && !catalog) return official;
+    return {
+      ...(official || {}),
+      ok: official ? official.ok !== false : true,
+      accounts: Array.isArray(official && official.accounts) ? official.accounts : [],
+      cliLogin: (official && official.cliLogin) || {},
+      providers: Array.isArray(catalog && catalog.providers) ? catalog.providers : [],
+    };
   }
 
   async function load() {
@@ -813,9 +849,9 @@
     put('funasrUrl', 'asr-funasr-url');
     put('funasrMode', 'asr-funasr-mode');
     // codexAccountId 无条件带上（空串也要）：空串就是「跟随当前」，清空得回传得出去。
-    // 只放行两种合法形态，别的值一律当空串，别把来路不明的字符串送到后端。
+    // 只放行合法账号/线路 ref，别的值一律当空串，别把来路不明的字符串送到后端。
     const codexAccountId = trim('asr-codex-account');
-    asr.codexAccountId = isCodexAccountId(codexAccountId) ? codexAccountId : '';
+    asr.codexAccountId = isCodexAccountRef(codexAccountId) ? codexAccountId : '';
     try {
       await context.api('/api/settings/voice', { asr });
       setStatus([status], t('saved'), 'ok');

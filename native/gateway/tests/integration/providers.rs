@@ -889,3 +889,215 @@ async fn local_cli_sync_supports_local_proxy_and_opencode_zcode_kimi() {
     assert_eq!(state["zcode"]["providerId"], "codex-work");
     assert_eq!(state["kimi"]["providerId"], "claude-work");
 }
+
+async fn spawn_mock_asr_upstream(expected: usize) -> (u16, tokio::task::JoinHandle<Vec<String>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut requests = Vec::new();
+        for _ in 0..expected {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break raw.len();
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
+            let content_length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            while raw.len() < header_end + content_length {
+                let n = stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            requests.push(String::from_utf8_lossy(&raw).to_string());
+            let body = r#"{"text":"hello from mock line"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+        requests
+    });
+    (port, handle)
+}
+
+#[tokio::test]
+async fn codex_voice_setting_uses_custom_and_borrowed_codex_lines() {
+    let (upstream_port, upstream) = spawn_mock_asr_upstream(2).await;
+    let gateway = Gateway::start(|_, _| {}).await;
+
+    let created = gateway
+        .send_json(
+            Method::POST,
+            "/api/providers",
+            &json!({
+                "appType": "codex",
+                "name": "Mock Codex Line",
+                "baseUrl": format!("http://127.0.0.1:{upstream_port}/v1"),
+                "authToken": "sk-mock-codex-line",
+                "model": "gpt-5"
+            }),
+        )
+        .await;
+    assert_eq!(created.status(), 200);
+    let created_json: Value = created.json().await.unwrap();
+    let provider_id = created_json["id"]
+        .as_str()
+        .or_else(|| created_json["provider"]["id"].as_str())
+        .expect("provider id")
+        .to_owned();
+
+    // The provider catalog exposes this Codex line for the voice setting picker.
+    let catalog = gateway
+        .send(Method::GET, "/api/providers?appType=codex")
+        .await;
+    assert_eq!(catalog.status(), 200);
+    let catalog_json: Value = catalog.json().await.unwrap();
+    assert!(
+        catalog_json["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == provider_id && p["isOfficial"] != true && p["virtual"].is_null()),
+        "{catalog_json}"
+    );
+
+    // Selecting the line in voice settings persists its provider ref and /api/voice/stt
+    // calls the line's OpenAI-compatible transcription upstream.
+    let saved = gateway
+        .send_json(
+            Method::POST,
+            "/api/settings/voice",
+            &json!({"asr": {
+                "provider": "codex",
+                "codexAccountId": format!("provider:{provider_id}")
+            }}),
+        )
+        .await;
+    assert_eq!(saved.status(), 200);
+    let settings: Value = gateway
+        .send(Method::GET, "/api/settings/voice")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        settings["asr"]["codexAccountId"],
+        json!(format!("provider:{provider_id}"))
+    );
+    assert_eq!(
+        settings["asr"]["status"]["codex"]["ready"], true,
+        "{settings}"
+    );
+    assert_eq!(settings["asr"]["status"]["codex"]["kind"], "provider");
+
+    let boundary = "----multicc-voice-stt-test";
+    let multipart = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFDATA\r\n--{boundary}--\r\n"
+    );
+    let stt = gateway
+        .client
+        .post(format!("{}/api/voice/stt", gateway.base))
+        .header("x-access-token", ACCESS)
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(multipart)
+        .send()
+        .await
+        .unwrap();
+    let stt_status = stt.status();
+    let stt_text = stt.text().await.unwrap();
+    assert_eq!(stt_status, 200, "{stt_text}");
+    let stt_json: Value = serde_json::from_str(&stt_text).unwrap();
+    assert_eq!(stt_json["text"], "hello from mock line");
+    assert_eq!(stt_json["engine"], "codex");
+
+    // Creating a relay share and invoking the host voice relay endpoint yields the same
+    // transcription using only the share credential (no access token).
+    let share = gateway
+        .send_json(
+            Method::POST,
+            &format!("/api/providers/codex/{provider_id}/relay-share"),
+            &json!({
+                "publicBaseUrl": "https://share.example",
+                "token": "providers-test-voice-share-0123456789"
+            }),
+        )
+        .await;
+    assert_eq!(share.status(), 200);
+    let share_json: Value = share.json().await.unwrap();
+    let code = share_json["code"].as_str().expect("share code");
+    let encoded = code.strip_prefix("mcrelay1.").expect("relay prefix");
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .expect("share payload");
+    let payload: Value = serde_json::from_slice(&decoded).unwrap();
+    let auth_token = payload["authToken"].as_str().expect("share token");
+    assert!(auth_token.starts_with("mcr1."));
+
+    let relay = gateway
+        .client
+        .post(format!(
+            "{}/codex-proxy/{provider_id}/voice/transcribe",
+            gateway.base
+        ))
+        .bearer_auth(auth_token)
+        .header("content-type", "audio/wav")
+        .body("RIFFDATA")
+        .send()
+        .await
+        .unwrap();
+    let relay_status = relay.status();
+    let relay_text = relay.text().await.unwrap();
+    assert_eq!(relay_status, 200, "{relay_text}");
+    let relay_json: Value = serde_json::from_str(&relay_text).unwrap();
+    assert_eq!(relay_json["text"], "hello from mock line");
+
+    let upstream_requests = upstream.await.unwrap();
+    assert_eq!(upstream_requests.len(), 2);
+    for raw in &upstream_requests {
+        let lower = raw.to_ascii_lowercase();
+        assert!(
+            raw.starts_with("POST /v1/audio/transcriptions HTTP/1.1\r\n"),
+            "{raw}"
+        );
+        assert!(lower.contains("authorization: bearer sk-mock-codex-line"));
+        assert!(raw.contains("name=\"model\""));
+        assert!(raw.contains("name=\"file\"; filename=\"audio.wav\""));
+        assert!(raw.contains("RIFFDATA"));
+    }
+
+    // A bogus share credential is denied before reaching the upstream.
+    let denied = gateway
+        .client
+        .post(format!(
+            "{}/codex-proxy/{provider_id}/voice/transcribe",
+            gateway.base
+        ))
+        .bearer_auth("mcr1.bogus.secret")
+        .header("content-type", "audio/wav")
+        .body("RIFFDATA")
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(denied.status().as_u16(), 401 | 403));
+}

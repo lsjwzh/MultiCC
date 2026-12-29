@@ -1073,6 +1073,44 @@ fn set_section(updates: &mut Map<String, Value>, key: &str, value: Option<&Value
     updates.insert(key.to_string(), value.clone());
 }
 
+/// Prefix that distinguishes a Codex provider/line ref from an official
+/// MultiCC account id in `CODEX_TRANSCRIBE_ACCOUNT_ID`. The value after the
+/// prefix is the provider id shown by `/api/providers?appType=codex`.
+pub const CODEX_PROVIDER_REF_PREFIX: &str = "provider:";
+
+/// Whether `id` is a safe Codex provider id for a voice account ref.
+pub fn valid_codex_provider_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && !id.starts_with('.')
+        && !id.contains("..")
+        && id.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'-' | b'_' | b'.' | b':' | b'@' | b'+' | b'~' | b'=')
+        })
+}
+
+/// Build the persisted ref for a Codex provider/line option.
+pub fn codex_provider_ref(id: &str) -> String {
+    format!("{CODEX_PROVIDER_REF_PREFIX}{id}")
+}
+
+/// Parse `provider:<id>`, returning `None` for malformed refs.
+pub fn parse_codex_provider_ref(value: &str) -> Option<&str> {
+    value
+        .strip_prefix(CODEX_PROVIDER_REF_PREFIX)
+        .filter(|id| valid_codex_provider_id(id))
+}
+
+/// Accepted values for `asr.codexAccountId`: empty (follow selected official
+/// account), `global` (local Codex CLI login), a 16-hex official account id,
+/// or `provider:<providerId>` for any Codex line (custom / borrowed).
+pub fn valid_codex_account_ref(value: &str) -> bool {
+    value.is_empty()
+        || value == "global"
+        || crate::official_accounts::valid_id(value)
+        || parse_codex_provider_ref(value).is_some()
+}
+
 /// The ordered `updates` object the retired POST built, before any side effect.
 /// Every validation error here aborts the request before `settingsApply`.
 pub fn settings_updates(body: &Value) -> Result<Map<String, Value>, JsError> {
@@ -1131,10 +1169,7 @@ pub fn settings_updates(body: &Value) -> Result<Map<String, Value>, JsError> {
             Value::Null => String::new(),
             other => js_string(other).trim().to_string(),
         };
-        if !(cleaned.is_empty()
-            || cleaned == "global"
-            || crate::official_accounts::valid_id(&cleaned))
-        {
+        if !valid_codex_account_ref(&cleaned) {
             return Err(JsError::bad_request("invalid asr.codexAccountId"));
         }
         updates.insert(
@@ -2057,7 +2092,29 @@ mod tests {
         let cleared = settings_updates(&json!({"asr": {"codexAccountId": "  "}})).unwrap();
         assert_eq!(cleared["CODEX_TRANSCRIBE_ACCOUNT_ID"], json!(""));
 
-        for invalid in ["../x", "ABCDEF0123456789", "1234", "0123456789abcdeg"] {
+        // Any Codex line (custom or borrowed) is selectable through its provider id.
+        let line = settings_updates(&json!({
+            "asr": {"codexAccountId": " provider:codex-line-1 "},
+        }))
+        .unwrap();
+        assert_eq!(
+            line["CODEX_TRANSCRIBE_ACCOUNT_ID"],
+            json!("provider:codex-line-1")
+        );
+        assert_eq!(
+            parse_codex_provider_ref("provider:codex-line-1"),
+            Some("codex-line-1")
+        );
+        assert_eq!(parse_codex_provider_ref("provider:../x"), None);
+
+        for invalid in [
+            "../x",
+            "ABCDEF0123456789",
+            "1234",
+            "0123456789abcdeg",
+            "provider:",
+            "provider:../x",
+        ] {
             assert_eq!(
                 settings_updates(&json!({"asr": {"codexAccountId": invalid}}))
                     .unwrap_err()
