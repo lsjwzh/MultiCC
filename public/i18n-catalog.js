@@ -6059,7 +6059,14 @@ window.MULTICC_I18N_CATALOG = {
     "connDiagStepTls": "TLS 握手",
     "connDiagTarget": "目标地址",
     "connDiagTitle": "连接诊断",
-    "connDiagViewDetails": "查看详情"
+    "connDiagViewDetails": "查看详情",
+    "airEmpSkillsAuto": "帮我选技能（自动推荐）",
+    "airEmpSkillsAutoLoading": "正在根据岗位信息分析本机已安装技能…",
+    "airEmpSkillsAutoEmpty": "暂未匹配到特定技能，保存时将默认允许使用全部技能。",
+    "airEmpSkillsAutoSourceAux": "Aux 顾问",
+    "airEmpSkillsAutoSourceLocal": "本地匹配",
+    "airEmpSkillsTierCore": "核心",
+    "airEmpSkillsTierOptional": "可选"
   },
   "en": {
     "newDirectory": "New Workspace",
@@ -12120,6 +12127,13 @@ window.MULTICC_I18N_CATALOG = {
     "connDiagStepTls": "TLS Handshake",
     "connDiagTarget": "Target",
     "connDiagTitle": "Connection Diagnostics",
-    "connDiagViewDetails": "Details"
+    "connDiagViewDetails": "Details",
+    "airEmpSkillsAuto": "Auto-pick skills (recommended)",
+    "airEmpSkillsAutoLoading": "Analyzing installed skills for this role...",
+    "airEmpSkillsAutoEmpty": "No specific skills matched yet; saving will default to all skills.",
+    "airEmpSkillsAutoSourceAux": "Aux Advisor",
+    "airEmpSkillsAutoSourceLocal": "Local Match",
+    "airEmpSkillsTierCore": "Core",
+    "airEmpSkillsTierOptional": "Optional"
   }
 };

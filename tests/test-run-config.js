@@ -1200,3 +1200,12 @@ test('智能切换内置常用选线规则预置提示词，支持一键追加�
   const s3 = controls.toggleSmartRulePreset(`自定义规则\n${s2}`, sub.promptFallback);
   assert.equal(s3, `自定义规则\n${code.promptFallback}`);
 });
+
+test('open() 在未显式配置线路时支持 options.defaultPresetId 自动套用全局智能预设', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const src = fs.readFileSync(path.join(__dirname, '../public/run-config.js'), 'utf8');
+  assert.equal(run.OFFICIAL_GLOBAL_SMART_PRESET_ID, 'official:global-smart');
+  assert.ok(src.includes('options && options.defaultPresetId && !config.providerSelection && !clean(config.provider) && !clean(config.model)'));
+  assert.ok(src.includes('await applyPreset(options.defaultPresetId)'));
+});

@@ -35,6 +35,7 @@ pub mod directory_list;
 mod directory_routes;
 pub mod docs_memory_routes;
 pub mod download;
+pub(crate) mod employee_skill_advisor;
 pub mod employees;
 pub(crate) mod event_engine;
 pub mod event_routes;

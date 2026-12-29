@@ -6057,5 +6057,12 @@
   "connDiagStepTls": "TLS Handshake",
   "connDiagTarget": "Target",
   "connDiagTitle": "Connection Diagnostics",
-  "connDiagViewDetails": "Details"
+  "connDiagViewDetails": "Details",
+  "airEmpSkillsAuto": "Auto-pick skills (recommended)",
+  "airEmpSkillsAutoLoading": "Analyzing installed skills for this role...",
+  "airEmpSkillsAutoEmpty": "No specific skills matched yet; saving will default to all skills.",
+  "airEmpSkillsAutoSourceAux": "Aux Advisor",
+  "airEmpSkillsAutoSourceLocal": "Local Match",
+  "airEmpSkillsTierCore": "Core",
+  "airEmpSkillsTierOptional": "Optional"
 }

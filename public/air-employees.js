@@ -26,7 +26,6 @@
       department: '产品研发',
       desc: '交互细节、响应式与页面走查',
       rolePrompt: '负责 Web 与移动端交互实现，优先保证信息层级清晰、操作链路短、改动小步可验证。',
-      hints: ['multicc-artifact', 'multicc-browser', 'dogfood', 'creative-design-md'],
     },
     {
       id: 'backend',
@@ -36,7 +35,6 @@
       department: '基础平台',
       desc: '核心模块、性能与并发安全',
       rolePrompt: '负责后端模块设计与性能优化，注重并发安全、向后兼容与回归测试。',
-      hints: ['github-github-code-review', 'github-github-pr-workflow', 'multicc-release'],
     },
     {
       id: 'qa',
@@ -46,7 +44,6 @@
       department: '质量保障',
       desc: '边界用例、回归与真机走查',
       rolePrompt: '负责需求验收、边界条件复现与回归测试，输出可复现步骤和明确结论。',
-      hints: ['dogfood', 'multicc-browser', 'multicc-artifact'],
     },
     {
       id: 'research',
@@ -56,19 +53,8 @@
       department: '策略研究',
       desc: '竞品分析、资料汇总与对比报告',
       rolePrompt: '负责多源信息检索、技术方案对比与可行性评估，结论优先并附依据与风险点。',
-      hints: ['web-research-assistant', 'multicc-artifact', 'lark-doc'],
     },
   ];
-  const SKILL_KEYWORD_HINTS = [
-    [['前端', 'ui', 'ux', '页面', '交互', '样式', 'demo', '原型', '预览'], ['artifact', 'browser', 'design', 'dogfood']],
-    [['测试', 'qa', '验收', '回归', '排查', '走查', '边界'], ['dogfood', 'browser', 'artifact']],
-    [['后端', 'rust', '架构', '代码', '评审', 'review', 'pr', 'git', '发版'], ['github', 'review', 'pr', 'release']],
-    [['调研', '研究', '竞品', '分析', '报告', '方案', '检索', '搜索'], ['research', 'artifact', 'doc']],
-    [['飞书', 'lark', '文档', '汇报', '周报', '协同', '通知'], ['lark', 'doc', 'im']],
-    [['服务', '部署', '发布', '运维', '端口'], ['service-publish', 'release']],
-    [['技能', 'skill', '工具', '自动化', '工作流'], ['skill-creator', 'skill-maker']],
-  ];
-  const FALLBACK_COMMON_SKILLS = ['multicc-artifact', 'multicc-browser', 'dogfood'];
 
   let employees = null;
   let pendingMap = {};
@@ -171,6 +157,15 @@
 .air-emp-skill-pill { font-size: 11.5px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--hairline); background: var(--panel-soft); color: var(--text); cursor: pointer; }
 .air-emp-skill-pill.is-selected { background: #2563eb; border-color: #2563eb; color: #fff; }
 .air-emp-auto-hint { font-size: 11.5px; color: #065f46; background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 8px; padding: 6px 9px; }
+.air-emp-advisor-box { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid #bfdbfe; border-radius: 10px; background: #f8fbff; font-size: 11.5px; }
+.air-emp-advisor-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; color: #1e40af; font-weight: 500; }
+.air-emp-advisor-src { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; background: #dbeafe; color: #1d4ed8; }
+.air-emp-advisor-list { display: grid; gap: 5px; }
+.air-emp-advisor-item { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; line-height: 1.4; }
+.air-emp-tier-badge { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; background: #e5e7eb; color: #374151; }
+.air-emp-tier-badge.is-core { background: #dbeafe; color: #1d4ed8; font-weight: 600; }
+.air-emp-advisor-meta { font-size: 10.5px; color: var(--muted); }
+.air-emp-advisor-reason { color: var(--text); }
 .air-emp-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 11px; border: 1px solid var(--hairline); border-radius: 10px; background: var(--panel-soft); font-size: 12.5px; }
 .air-emp-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .air-emp-form-foot { display: flex; justify-content: flex-end; gap: 8px; padding-top: 8px; border-top: 1px solid var(--hairline); }
@@ -198,9 +193,10 @@
   function sanitizeRuntime(raw) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
     const cli = typeof raw.cli === 'string' ? raw.cli.trim() : '';
-    if (!cli) return {};
+    const hasSelection = !!(raw.providerSelection && typeof raw.providerSelection === 'object');
+    const keys = (cli || hasSelection) ? RUNTIME_ALLOWED_KEYS : ['unattendedDefault', 'unattendedMaxMinutes'];
     const clean = {};
-    for (const key of RUNTIME_ALLOWED_KEYS) {
+    for (const key of keys) {
       const val = raw[key];
       if (val === undefined || val === null || val === '') continue;
       clean[key] = val;
@@ -209,8 +205,8 @@
   }
 
   function summarizeRuntime(rt) {
-    if (!rt || typeof rt !== 'object' || !rt.cli) {
-      return { configured: false, tone: 'none', text: t('airEmpRuntimeNone') };
+    if (!rt || typeof rt !== 'object' || (!rt.cli && !rt.providerSelection)) {
+      return { configured: false, tone: 'auto', text: `⚡ ${t('runConfigOfficialGlobalSmart')}` };
     }
     const cli = String(rt.cli);
     const catalogApi = root.MultiCCProviderCatalog;
@@ -241,37 +237,6 @@
     }
     const parts = [cli, rt.providerName || rt.provider, rt.model, rt.effort].filter(Boolean);
     return { configured: true, tone: 'fixed', text: parts.join(' · ') };
-  }
-
-  function recommendSkills(catalog, info) {
-    const list = Array.isArray(catalog) ? catalog : [];
-    if (!list.length) return { skills: [], matched: false };
-    const corpus = [info.name, info.title, info.department, info.rolePrompt].filter(Boolean).join(' ').toLowerCase();
-    if (corpus.trim()) {
-      const expandedTokens = new Set();
-      for (const word of corpus.split(/[^a-z0-9_-]+/).filter(w => w.length >= 2)) expandedTokens.add(word);
-      for (const [triggers, boosts] of SKILL_KEYWORD_HINTS) {
-        if (triggers.some(kw => corpus.includes(kw))) {
-          for (const b of boosts) expandedTokens.add(b);
-        }
-      }
-      const scored = list.map(sk => {
-        const hay = `${sk.name} ${sk.description || ''}`.toLowerCase();
-        let score = 0;
-        for (const tok of expandedTokens) {
-          if (sk.name.toLowerCase().includes(tok)) score += 3;
-          else if (hay.includes(tok)) score += 1;
-        }
-        return { name: sk.name, score };
-      }).filter(item => item.score > 0).sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
-      if (scored.length) {
-        return { skills: scored.slice(0, 5).map(item => item.name), matched: true };
-      }
-    }
-    const availableNames = new Set(list.map(sk => sk.name));
-    const fallback = FALLBACK_COMMON_SKILLS.filter(name => availableNames.has(name));
-    const picked = fallback.length ? fallback : list.slice(0, 3).map(sk => sk.name);
-    return { skills: picked, matched: false };
   }
 
   function pageUrl(id, page, status = 'all', limit = 20) {
@@ -366,8 +331,13 @@
     let draftRuntime = (cur.runtime && typeof cur.runtime === 'object' && !Array.isArray(cur.runtime)) ? { ...cur.runtime } : {};
     let selectedSkills = new Set(Array.isArray(cur.allowedSkills) ? cur.allowedSkills.filter(Boolean) : []);
     let skillSearch = '';
-    let autoPickNote = '';
     let activeTplId = '';
+    let advisorReqSeq = 0;
+    let advisorLoading = false;
+    let advisorError = '';
+    let advisorResult = null;
+    let advisorTimer = null;
+    let lastAdvisorSig = '';
 
     const mask = make('div', null, 'air-emp-drawer-mask');
     mask.onclick = ev => { if (ev.target === mask) { editing = null; paint(host); } };
@@ -408,15 +378,9 @@
           iPrompt.value = tpl.rolePrompt;
           syncEmojiBar();
           syncTemplates();
-          const installed = new Set((skillCatalog || []).map(sk => sk.name));
-          const matched = tpl.hints.filter(h => !installed.size || installed.has(h));
-          if (matched.length) {
-            sSp.value = 'allowlist';
-            selectedSkills = new Set(matched);
-            iSkills.value = matched.join(', ');
-            autoPickNote = t('airEmpSkillsAutoMatched', { n: matched.length });
-            syncSkillSection();
-          }
+          sSp.value = 'auto';
+          syncSkillSection();
+          void requestSkillAdvisor({ force: true });
           contextRef?.notice?.(t('airEmpTplApplied', { name: tpl.label }));
         };
         tplGrid.append(b);
@@ -476,11 +440,15 @@
         return;
       }
       const clis = Array.isArray(contextRef?.data?.clis) ? contextRef.data.clis : [];
+      const isDefaultSmart = !draftRuntime.cli && !draftRuntime.providerSelection;
       const defaultCli = draftRuntime.cli || clis[0] || 'claude';
       const entry = {
         task: { title: iName.value.trim() || cur.name || t('airEmpNew') },
-        configuration: { ...draftRuntime, cli: defaultCli },
+        configuration: isDefaultSmart ? {} : { ...draftRuntime, cli: defaultCli },
       };
+      const openOpts = isDefaultSmart && root.MultiCCRunConfig.OFFICIAL_GLOBAL_SMART_PRESET_ID
+        ? { defaultPresetId: root.MultiCCRunConfig.OFFICIAL_GLOBAL_SMART_PRESET_ID }
+        : undefined;
       root.MultiCCRunConfig.open(entry, clis, nextRuntime => {
         const preserved = {};
         for (const key of ['unattendedDefault', 'unattendedMaxMinutes']) {
@@ -488,7 +456,8 @@
         }
         draftRuntime = { ...preserved, ...(nextRuntime && typeof nextRuntime === 'object' ? nextRuntime : {}) };
         renderRuntimeCard();
-      });
+        if (sSp.value === 'auto') scheduleAdvisor();
+      }, openOpts);
     }
 
     function renderRuntimeCard() {
@@ -499,58 +468,201 @@
       if (info.configured) {
         runtimeActs.append(
           btn(t('airEmpRuntimeChange'), openRunConfigDialog),
-          btn(t('airEmpRuntimeReset'), () => { draftRuntime = {}; renderRuntimeCard(); })
+          btn(t('airEmpRuntimeReset'), () => {
+            const preserved = {};
+            for (const key of ['unattendedDefault', 'unattendedMaxMinutes']) {
+              if (draftRuntime[key] !== undefined) preserved[key] = draftRuntime[key];
+            }
+            draftRuntime = preserved;
+            renderRuntimeCard();
+            if (sSp.value === 'auto') scheduleAdvisor();
+          })
         );
       } else {
-        runtimeActs.append(btn(t('airEmpRuntimeConfigure'), openRunConfigDialog));
+        runtimeActs.append(btn(t('airEmpRuntimeChange'), openRunConfigDialog));
       }
     }
     renderRuntimeCard();
 
-    // 技能权限：支持全部 / 白名单，白名单提供「自动帮选 / 全选 / 清空 / 搜索点选」，目录不可用时回退手输。
+    // 技能权限：支持自动帮选（调用专属 Aux 顾问）/ 全部 / 白名单手动调整。
     const fSp = make('div', null, 'air-emp-field');
     const spHead = make('div', null, 'air-emp-field-head');
     spHead.append(make('span', t('airEmpSkillsPolicy')));
-    const btnAutoSwitch = btn(`✨ ${t('airEmpSkillsAutoSwitch')}`, () => runAutoPickSkills());
+    const btnAutoSwitch = btn(`✨ ${t('airEmpSkillsAutoSwitch')}`, async () => {
+      sSp.value = 'auto';
+      syncSkillSection();
+      await requestSkillAdvisor({ force: true });
+    });
     spHead.append(btnAutoSwitch);
     const sSp = make('select');
-    sSp.append(new Option(t('airEmpSkillsAll'), 'all'), new Option(t('airEmpSkillsAllow'), 'allowlist'));
-    sSp.value = cur.skillsPolicy || 'all';
+    sSp.append(
+      new Option(t('airEmpSkillsAuto'), 'auto'),
+      new Option(t('airEmpSkillsAll'), 'all'),
+      new Option(t('airEmpSkillsAllow'), 'allowlist')
+    );
+    sSp.value = isNew ? 'auto' : (cur.skillsPolicy || 'all');
     fSp.append(spHead, sSp);
 
     const skillDetails = make('div', null, 'air-emp-skill-box');
+    const advisorPanel = make('div', null, 'air-emp-skill-box');
     const skillPickerWrap = make('div', null, 'air-emp-skill-box');
     const fSkills = make('label', t('airEmpAllowedSkills'), 'air-emp-field');
     const iSkills = make('input');
     iSkills.value = [...selectedSkills].join(', ');
-    iSkills.oninput = () => { selectedSkills = new Set(parseCsv(iSkills.value)); };
-    fSkills.append(iSkills);
-    skillDetails.append(skillPickerWrap, fSkills, make('small', t('airEmpSkillsPolicyHint')));
-
-    function runAutoPickSkills() {
-      const list = Array.isArray(skillCatalog) ? skillCatalog : [];
-      sSp.value = 'allowlist';
-      if (list.length) {
-        const res = recommendSkills(list, {
-          name: iName.value,
-          title: iTitle.value,
-          department: iDept.value,
-          rolePrompt: iPrompt.value,
-        });
-        selectedSkills = new Set(res.skills);
-        iSkills.value = res.skills.join(', ');
-        autoPickNote = res.matched
-          ? t('airEmpSkillsAutoMatched', { n: res.skills.length })
-          : t('airEmpSkillsAutoFallback', { n: res.skills.length });
+    iSkills.oninput = () => {
+      selectedSkills = new Set(parseCsv(iSkills.value));
+      if (sSp.value === 'auto') {
+        sSp.value = 'allowlist';
+        syncSkillSection();
       }
-      syncSkillSection();
+    };
+    fSkills.append(iSkills);
+    skillDetails.append(advisorPanel, skillPickerWrap, fSkills, make('small', t('airEmpSkillsPolicyHint')));
+
+    function hasRoleInput() {
+      return Boolean(iName.value.trim() || iTitle.value.trim() || iDept.value.trim() || iPrompt.value.trim());
+    }
+
+    function advisorInputSig() {
+      return [iName.value.trim(), iTitle.value.trim(), iDept.value.trim(), iPrompt.value.trim(), draftRuntime.cli || ''].join('\n');
+    }
+
+    function renderAdvisorPanel() {
+      advisorPanel.replaceChildren();
+      if (sSp.value === 'all') {
+        advisorPanel.hidden = true;
+        return;
+      }
+      if (advisorLoading) {
+        advisorPanel.hidden = false;
+        advisorPanel.append(make('div', t('airEmpSkillsAutoLoading'), 'air-emp-advisor-box'));
+        return;
+      }
+      const items = Array.isArray(advisorResult?.recommended) ? advisorResult.recommended : [];
+      if (items.length) {
+        advisorPanel.hidden = false;
+        const box = make('div', null, 'air-emp-advisor-box');
+        const head = make('div', null, 'air-emp-advisor-head');
+        head.append(make('span', advisorResult.summary || t('airEmpSkillsAutoMatched', { n: items.length })));
+        const srcLabel = advisorResult.source === 'aux'
+          ? t('airEmpSkillsAutoSourceAux')
+          : t('airEmpSkillsAutoSourceLocal');
+        head.append(make('span', srcLabel, 'air-emp-advisor-src'));
+        box.append(head);
+        const listNode = make('div', null, 'air-emp-advisor-list');
+        for (const item of items) {
+          const row = make('div', null, 'air-emp-advisor-item');
+          const isCore = item.tier !== 'optional';
+          row.append(make('span', isCore ? t('airEmpSkillsTierCore') : t('airEmpSkillsTierOptional'), `air-emp-tier-badge${isCore ? ' is-core' : ''}`));
+          row.append(make('strong', item.name));
+          const metaParts = [item.layer, ...(Array.isArray(item.providers) ? item.providers : [])].filter(Boolean);
+          if (metaParts.length) row.append(make('span', metaParts.join(' · '), 'air-emp-advisor-meta'));
+          if (item.reason) row.append(make('span', item.reason, 'air-emp-advisor-reason'));
+          listNode.append(row);
+        }
+        box.append(listNode);
+        advisorPanel.append(box);
+        return;
+      }
+      if (sSp.value === 'auto' || advisorError) {
+        advisorPanel.hidden = false;
+        advisorPanel.append(make('div', t('airEmpSkillsAutoEmpty'), 'air-emp-auto-hint'));
+        return;
+      }
+      advisorPanel.hidden = true;
+    }
+
+    async function requestSkillAdvisor({ force = false } = {}) {
+      if (!contextRef || typeof contextRef.api !== 'function') return null;
+      if (!hasRoleInput()) {
+        advisorReqSeq += 1;
+        advisorLoading = false;
+        advisorError = '';
+        advisorResult = null;
+        lastAdvisorSig = '';
+        if (sSp.value === 'auto') {
+          selectedSkills.clear();
+          iSkills.value = '';
+        }
+        renderAdvisorPanel();
+        renderSkillPicker();
+        return null;
+      }
+      const sig = advisorInputSig();
+      if (!force && sig === lastAdvisorSig && advisorResult) {
+        return advisorResult;
+      }
+      const seq = ++advisorReqSeq;
+      advisorLoading = true;
+      advisorError = '';
+      renderAdvisorPanel();
+      try {
+        const res = await contextRef.api('/api/employees/skill-advisor', {
+          name: iName.value.trim(),
+          title: iTitle.value.trim(),
+          department: iDept.value.trim(),
+          rolePrompt: iPrompt.value.trim(),
+          cli: draftRuntime.cli || '',
+        }, 'POST');
+        if (seq !== advisorReqSeq) return null;
+        const rec = Array.isArray(res?.recommended) ? res.recommended.filter(item => item && item.name) : [];
+        advisorResult = {
+          recommended: rec,
+          summary: typeof res?.summary === 'string' ? res.summary.trim() : '',
+          source: res?.source === 'aux' ? 'aux' : 'local',
+          cached: Boolean(res?.cached),
+          totalInstalled: Number(res?.totalInstalled) || 0,
+        };
+        lastAdvisorSig = sig;
+        advisorLoading = false;
+        selectedSkills = new Set(rec.map(item => item.name));
+        iSkills.value = [...selectedSkills].join(', ');
+        renderAdvisorPanel();
+        renderSkillPicker();
+        return advisorResult;
+      } catch (error) {
+        if (seq !== advisorReqSeq) return null;
+        advisorLoading = false;
+        advisorError = error?.message || 'advisor_failed';
+        advisorResult = null;
+        lastAdvisorSig = '';
+        if (sSp.value === 'auto') {
+          selectedSkills.clear();
+          iSkills.value = '';
+        }
+        renderAdvisorPanel();
+        renderSkillPicker();
+        return null;
+      }
+    }
+
+    function scheduleAdvisor() {
+      if (advisorTimer) { clearTimeout(advisorTimer); advisorTimer = null; }
+      if (sSp.value !== 'auto') return;
+      if (typeof setTimeout !== 'function') { void requestSkillAdvisor(); return; }
+      advisorTimer = setTimeout(() => {
+        advisorTimer = null;
+        if (sSp.value === 'auto') void requestSkillAdvisor();
+      }, 450);
+    }
+
+    for (const inputEl of [iName, iTitle, iDept, iPrompt]) {
+      inputEl.oninput = () => { if (sSp.value === 'auto') scheduleAdvisor(); };
+    }
+
+    function switchToManualAllowlist() {
+      if (advisorTimer) { clearTimeout(advisorTimer); advisorTimer = null; }
+      if (sSp.value !== 'allowlist') {
+        sSp.value = 'allowlist';
+        syncSkillSection();
+      }
     }
 
     function renderSkillPicker() {
       const list = Array.isArray(skillCatalog) ? skillCatalog : [];
       if (!list.length) {
         skillPickerWrap.hidden = true;
-        fSkills.hidden = false;
+        fSkills.hidden = sSp.value !== 'allowlist';
         return;
       }
       skillPickerWrap.hidden = false;
@@ -565,18 +677,20 @@
       const head = make('div', null, 'air-emp-field-head');
       head.append(make('span', t('airEmpSkillsSelectedCount', { selected: selectedSkills.size, total: fullList.length })));
       const toolbar = make('div', null, 'air-emp-actions');
-      const bAuto = btn(`✨ ${t('airEmpSkillsAutoPick')}`, () => runAutoPickSkills());
+      const bAuto = btn(`✨ ${t('airEmpSkillsAutoPick')}`, async () => {
+        await requestSkillAdvisor({ force: true });
+      });
       const bAll = btn(q ? t('airEmpSkillsSelectFiltered', { n: filtered.length }) : t('airEmpSkillsSelectAll'), () => {
         for (const sk of filtered) selectedSkills.add(sk.name);
         iSkills.value = [...selectedSkills].join(', ');
-        autoPickNote = '';
+        switchToManualAllowlist();
         renderSkillPicker();
       });
       bAll.disabled = allVisibleSelected || !filtered.length;
       const bClear = btn(t('airEmpSkillsClear'), () => {
         selectedSkills.clear();
         iSkills.value = '';
-        autoPickNote = '';
+        switchToManualAllowlist();
         renderSkillPicker();
       });
       bClear.disabled = selectedSkills.size === 0;
@@ -584,9 +698,6 @@
       head.append(toolbar);
       skillPickerWrap.append(head);
 
-      if (autoPickNote) {
-        skillPickerWrap.append(make('div', autoPickNote, 'air-emp-auto-hint'));
-      }
       const qInput = make('input');
       qInput.type = 'search';
       qInput.placeholder = t('airEmpSkillsSearch');
@@ -616,7 +727,7 @@
             if (selectedSkills.has(sk.name)) selectedSkills.delete(sk.name);
             else selectedSkills.add(sk.name);
             iSkills.value = [...selectedSkills].join(', ');
-            autoPickNote = '';
+            switchToManualAllowlist();
             renderSkillPicker();
           };
           pills.append(pill);
@@ -626,12 +737,18 @@
     }
 
     function syncSkillSection() {
-      const isAllow = sSp.value === 'allowlist';
-      skillDetails.hidden = !isAllow;
-      btnAutoSwitch.hidden = isAllow || !(Array.isArray(skillCatalog) && skillCatalog.length);
-      if (isAllow) renderSkillPicker();
+      const showDetails = sSp.value === 'auto' || sSp.value === 'allowlist';
+      skillDetails.hidden = !showDetails;
+      btnAutoSwitch.hidden = sSp.value !== 'all';
+      if (showDetails) {
+        renderAdvisorPanel();
+        renderSkillPicker();
+      }
     }
-    sSp.onchange = () => { autoPickNote = ''; syncSkillSection(); };
+    sSp.onchange = () => {
+      syncSkillSection();
+      if (sSp.value === 'auto' && hasRoleInput()) void requestSkillAdvisor();
+    };
     syncSkillSection();
     void loadSkillCatalog().then(() => {
       if (!form.isConnected) return;
@@ -643,23 +760,42 @@
 
     const actions = make('div', null, 'air-emp-form-foot');
     const submit = make('button', t('airEmpSave'), 'primary'); submit.type = 'submit';
-    actions.append(btn(t('airEmpCancel'), () => { editing = null; paint(host); }), submit);
+    actions.append(btn(t('airEmpCancel'), () => { if (advisorTimer) { clearTimeout(advisorTimer); advisorTimer = null; } editing = null; paint(host); }), submit);
 
     form.append(fName, fPrompt);
     if (isNew) form.append(tplField);
     form.append(fAv, options, actions);
     form.onsubmit = async ev => {
       ev.preventDefault();
-      const allowed = (Array.isArray(skillCatalog) && skillCatalog.length)
-        ? [...selectedSkills]
-        : parseCsv(iSkills.value);
+      if (advisorTimer) { clearTimeout(advisorTimer); advisorTimer = null; }
+      let finalPolicy = sSp.value;
+      let allowed = [];
+      if (finalPolicy === 'auto') {
+        if (hasRoleInput() && (!advisorResult || advisorInputSig() !== lastAdvisorSig)) {
+          await requestSkillAdvisor();
+        }
+        const recommendedNames = Array.isArray(advisorResult?.recommended)
+          ? advisorResult.recommended.map(item => item.name).filter(Boolean)
+          : [...selectedSkills];
+        if (recommendedNames.length > 0) {
+          finalPolicy = 'allowlist';
+          allowed = recommendedNames;
+        } else {
+          finalPolicy = 'all';
+          allowed = [];
+        }
+      } else if (finalPolicy === 'allowlist') {
+        allowed = (Array.isArray(skillCatalog) && skillCatalog.length)
+          ? [...selectedSkills]
+          : parseCsv(iSkills.value);
+      }
       const payload = {
         name: iName.value.trim(),
         avatar: iAv.value.trim() || '👤',
         title: iTitle.value.trim(),
         department: iDept.value.trim(),
         rolePrompt: iPrompt.value,
-        skillsPolicy: sSp.value,
+        skillsPolicy: finalPolicy,
         allowedSkills: allowed,
         runtime: sanitizeRuntime(draftRuntime),
       };

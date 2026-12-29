@@ -205,7 +205,7 @@ test('任务页头虚拟员工徽章支持为已有任务指派和切换员工',
   assert.equal(calls.at(-1).payload.assigneeEmployeeId, 'emp_main');
 });
 
-test('员工抽屉复用 MultiCCRunConfig、支持技能自动帮选/全选及详情页原地修改指令', async () => {
+test('员工抽屉默认全局智能、复用 MultiCCRunConfig、接入 Aux 技能顾问及详情页原地修改指令', async () => {
   class Element {
     constructor(tag) {
       this.tagName = tag; this.children = []; this.style = {}; this.hidden = false;
@@ -233,11 +233,14 @@ test('员工抽屉复用 MultiCCRunConfig、支持技能自动帮选/全选及�
   host.isConnected = true;
   const document = { createElement: tag => new Element(tag), getElementById: () => host };
   const runConfigCalls = [];
+  const advisorCalls = [];
+  let advisorMode = 'ok';
   const window = {
     document,
     MultiCCRunConfig: {
-      open(entry, clis, onSaved) {
-        runConfigCalls.push({ entry, clis });
+      OFFICIAL_GLOBAL_SMART_PRESET_ID: 'official:global-smart',
+      open(entry, clis, onSaved, options) {
+        runConfigCalls.push({ entry, clis, options });
         onSaved({
           cli: 'claude',
           provider: 'anthropic-official',
@@ -255,14 +258,37 @@ test('员工抽屉复用 MultiCCRunConfig、支持技能自动帮选/全选及�
       pillText(view) { return view.text; },
     },
   };
-  const t = (key, params) => `${key}${params ? JSON.stringify(params) : ''}`;
+  const t = (key, params) => key + (params ? JSON.stringify(params) : '');
   const patches = [];
+  const posts = [];
   const empRecord = {
     id: 'emp_fe', name: '林栖', avatar: '🎨', title: '前端工程师', department: '产品研发',
     rolePrompt: '负责前端交互与页面体验', skillsPolicy: 'all', allowedSkills: [],
     runtime: { unattendedDefault: true }, version: 5,
   };
   const api = async (urlPath, payload, method) => {
+    if (urlPath === '/api/employees/skill-advisor' && method === 'POST') {
+      advisorCalls.push(payload);
+      if (advisorMode === 'error') throw new Error('aux unavailable');
+      if (advisorMode === 'empty') {
+        return { ok: true, source: 'local', cached: false, totalInstalled: 4, recommended: [], summary: '' };
+      }
+      return {
+        ok: true,
+        source: 'aux',
+        cached: false,
+        totalInstalled: 4,
+        summary: '已为前端岗位精选 2 项核心技能',
+        recommended: [
+          { name: 'multicc-artifact', tier: 'core', reason: '发布交互页面预览', layer: 'bundled', providers: ['claude'] },
+          { name: 'dogfood', tier: 'optional', reason: '走查前端体验细节', layer: 'user', providers: ['claude', 'codex'] },
+        ],
+      };
+    }
+    if (urlPath === '/api/employees' && method === 'POST') {
+      posts.push(payload);
+      return { ok: true, employee: { id: 'emp_new_1', ...payload, version: 1 } };
+    }
     if (method === 'PATCH') { patches.push({ urlPath, payload }); empRecord.version += 1; Object.assign(empRecord, payload); return { ok: true }; }
     if (urlPath === '/api/agent-resources/skills') {
       return {
@@ -276,6 +302,7 @@ test('员工抽屉复用 MultiCCRunConfig、支持技能自动帮选/全选及�
     }
     if (urlPath === '/api/employees') return { employees: [empRecord] };
     if (urlPath === '/api/employees/emp_fe') return { employee: empRecord, memory: { entries: [] }, suggestions: [], activeLeases: [] };
+    if (urlPath === '/api/employees/emp_new_1') return { employee: { id: 'emp_new_1', name: '新员工', skillsPolicy: 'all', allowedSkills: [], runtime: {}, version: 1 }, memory: { entries: [] }, suggestions: [], activeLeases: [] };
     if (urlPath.startsWith('/api/air/page')) return { total: 0, page: 1, pages: 1, tasks: [] };
     return { ok: true };
   };
@@ -294,19 +321,32 @@ test('员工抽屉复用 MultiCCRunConfig、支持技能自动帮选/全选及�
   await click(all(host).find(n => n._text.includes('airEmpQuickEdit')));
   await tick(); await tick();
 
-  // 1. 复用 MultiCCRunConfig 保存自动池并保留 unattendedDefault
-  await click(all(host).find(n => n._text === 'airEmpRuntimeConfigure'));
+  // 1. 默认显示 ⚡ 全局智能，打开 MultiCCRunConfig 传入 defaultPresetId，保存后保留 unattendedDefault
+  assert.ok(host.textContent.includes('⚡ runConfigOfficialGlobalSmart'));
+  await click(all(host).find(n => n._text === 'airEmpRuntimeChange'));
   assert.equal(runConfigCalls.length, 1);
-  assert.match(host.textContent, /智能切换 · 1 条/);
+  assert.deepEqual({ ...runConfigCalls[0].entry.configuration }, {});
+  assert.equal(runConfigCalls[0].options?.defaultPresetId, 'official:global-smart');
+  assert.ok(host.textContent.includes('智能切换 · 1 条'));
 
-  // 2. 技能自动帮选 -> 全选 -> 清空 -> 再次自动帮选
+  // 2. 技能自动帮选调用 /api/employees/skill-advisor 并展示理由与来源；手动全选/清空切换为 allowlist
   await click(all(host).find(n => n._text.includes('airEmpSkillsAutoSwitch')));
-  assert.match(host.textContent, /airEmpSkillsAutoMatched/);
+  await tick(); await tick();
+  assert.ok(advisorCalls.length >= 1);
+  assert.ok(host.textContent.includes('已为前端岗位精选 2 项核心技能'));
+  assert.ok(host.textContent.includes('发布交互页面预览'));
+  assert.ok(host.textContent.includes('airEmpSkillsAutoSourceAux'));
+  const policySelect = all(host).find(n => n.tagName === 'select');
+  assert.equal(policySelect.value, 'auto');
+
   await click(all(host).find(n => n._text === 'airEmpSkillsSelectAll'));
-  assert.match(host.textContent, /airEmpSkillsSelectedCount\{"selected":4,"total":4\}/);
+  assert.equal(policySelect.value, 'allowlist');
+  assert.ok(host.textContent.includes('airEmpSkillsSelectedCount{"selected":4,"total":4}'));
   await click(all(host).find(n => n._text === 'airEmpSkillsClear'));
-  assert.match(host.textContent, /airEmpSkillsSelectedCount\{"selected":0,"total":4\}/);
+  assert.equal(policySelect.value, 'allowlist');
+  assert.ok(host.textContent.includes('airEmpSkillsSelectedCount{"selected":0,"total":4}'));
   await click(all(host).find(n => n._text.includes('airEmpSkillsAutoPick')));
+  await tick(); await tick();
 
   const form = all(host).find(n => n.className === 'air-emp-form');
   await form.onsubmit({ preventDefault() {} });
@@ -317,7 +357,7 @@ test('员工抽屉复用 MultiCCRunConfig、支持技能自动帮选/全选及�
   assert.equal(patches[0].payload.runtime.unattendedDefault, true);
   assert.equal('providerName' in patches[0].payload.runtime, false);
   assert.equal(patches[0].payload.skillsPolicy, 'allowlist');
-  assert.ok(patches[0].payload.allowedSkills.includes('multicc-artifact'));
+  assert.deepEqual([...patches[0].payload.allowedSkills], ['multicc-artifact', 'dogfood']);
 
   // 3. 详情页原地编辑角色提示词
   await click(all(host).find(n => n._text === 'airEmpPromptQuickEdit'));
@@ -329,4 +369,22 @@ test('员工抽屉复用 MultiCCRunConfig、支持技能自动帮选/全选及�
   assert.equal(patches.length, 2);
   assert.equal(patches[1].payload.rolePrompt, '更新后的工作指令');
   assert.equal(patches[1].payload.expectedVersion, 6);
+
+  // 4. 返回列表新建员工：默认选中 auto，advisor 返回空或报错时安全回退为 skillsPolicy: all
+  await click(all(host).find(n => n._text.includes('airEmpBack')));
+  await tick();
+  await click(all(host).find(n => n._text.includes('airEmpNew')));
+  await tick(); await tick();
+  const newSelect = all(host).find(n => n.tagName === 'select');
+  assert.equal(newSelect.value, 'auto');
+  const newForm = all(host).find(n => n.className === 'air-emp-form');
+  const nameInput = all(newForm).find(n => n.tagName === 'input');
+  nameInput.value = '通用助手';
+  advisorMode = 'empty';
+  await newForm.onsubmit({ preventDefault() {} });
+  await tick(); await tick();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].skillsPolicy, 'all');
+  assert.deepEqual([...posts[0].allowedSkills], []);
+  assert.deepEqual({ ...posts[0].runtime }, {});
 });
