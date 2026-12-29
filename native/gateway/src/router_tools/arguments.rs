@@ -863,4 +863,92 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
     }
+
+    #[test]
+    fn desktop_inspect_and_desktop_snap_validate_arguments_strictly() {
+        let turn = Turn {
+            session_id: "task-desktop-test".into(),
+            turn_id: "turn-1".into(),
+            origin_dispatch_id: String::new(),
+            request_id: "req-1".into(),
+            task_id: String::new(),
+            user_text: String::new(),
+            task_start: false,
+            image_bridge: false,
+        };
+
+        let catalog = multicc_core::router_mcp_catalog::catalog(true);
+        let schema_of = |name: &str| {
+            catalog["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .map(|t| &t["inputSchema"])
+                .unwrap_or_else(|| panic!("missing tool {name} in catalog"))
+                .clone()
+        };
+        let inspect_schema = schema_of("desktop_inspect");
+        let snap_schema = schema_of("desktop_snap");
+
+        // Valid desktop_inspect windows query.
+        match map(
+            &turn,
+            "desktop_inspect",
+            &inspect_schema,
+            json!({"action": "windows", "app": "Google Chrome", "on_screen_only": true, "limit": 20}),
+        ) {
+            Ok(Call::DesktopInspect(req)) => {
+                assert_eq!(req["op"], "windows");
+                assert_eq!(req["app"], "Google Chrome");
+                assert_eq!(req["onScreenOnly"], true);
+                assert_eq!(req["limit"], 20);
+            }
+            Ok(_) => panic!("expected Call::DesktopInspect"),
+            Err(e) => panic!("unexpected error: {}", e.message),
+        }
+
+        // Invalid action rejected.
+        let err = map(&turn, "desktop_inspect", &inspect_schema, json!({"action": "exec"}))
+            .err()
+            .expect("invalid action must fail");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        // Valid desktop_snap with display_index and rect.
+        match map(
+            &turn,
+            "desktop_snap",
+            &snap_schema,
+            json!({"path": "/tmp/shot.png", "display_index": 2, "rect": [10, 20, 400, 300]}),
+        ) {
+            Ok(Call::DesktopSnap(req)) => {
+                assert_eq!(req["op"], "snap");
+                assert_eq!(req["path"], "/tmp/shot.png");
+                assert_eq!(req["displayIndex"], 2);
+                assert_eq!(req["rect"], json!([10, 20, 400, 300]));
+            }
+            Ok(_) => panic!("expected Call::DesktopSnap"),
+            Err(e) => panic!("unexpected error: {}", e.message),
+        }
+
+        // Default desktop_snap (empty args) accepted.
+        assert!(matches!(
+            map(&turn, "desktop_snap", &snap_schema, json!({})),
+            Ok(Call::DesktopSnap(_))
+        ));
+
+        // Traversal, non-png, and non-positive rect rejected.
+        for bad in [
+            json!({"path": "/tmp/../etc/a.png"}),
+            json!({"path": "relative.png"}),
+            json!({"path": "/tmp/a.jpg"}),
+            json!({"rect": [0, 0, 0, 100]}),
+            json!({"display_index": 0}),
+        ] {
+            let err = map(&turn, "desktop_snap", &snap_schema, bad.clone())
+                .err()
+                .unwrap_or_else(|| panic!("expected rejection for {bad}"));
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        }
+    }
 }

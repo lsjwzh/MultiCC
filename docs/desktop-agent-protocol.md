@@ -150,7 +150,9 @@ Windows 首版已具备构建与验证入口；真实桌面验收仍须按下文
 | `overlay` | `overlay` | 非激活、点击穿透的屏幕高亮框/十字脉冲与意图标签（macOS AppKit `NSWindow`） |
 | `type-secret` / `set-secret` | `secrets`, `totp` | 从本地 `secrets.json`（拒符号链接）直写目标输入框，支持 `totp: true` 或 `otpauth://totp/...` 自动生成 RFC 6238 动态码，种子/明文/验证码均不经 LLM 且零回显 |
 | `verify` | `verify` | 确定性环境态验收 Gate（前台 App/窗口标题/AX 元素/文件存在） |
-| `virtual-display-create` / `list` / `destroy` | `virtualDisplay` | macOS 运行时反射 `CGVirtualDisplay` 离屏虚拟屏管理；`snap` 支持 `displayId` 定向截屏（ADR/Go-No-Go 见 `docs/design/background-desktop-isolation-adr.md`） |
+| `virtual-display-create` / `list` / `destroy` | `virtualDisplay` | macOS 运行时反射 `CGVirtualDisplay` 离屏虚拟屏管理；`snap` 支持 `displayId` / `displayIndex` 定向截屏（ADR/Go-No-Go 见 `docs/design/background-desktop-isolation-adr.md`） |
+| `displays` | `displays` | 枚举全部在线显示器（`displayId`、1-based `index`、`main`、`builtIn`、逻辑/像素尺寸与坐标），供 `router-mcp` `desktop_inspect` 与 `mcu.sh displays` 调用 |
+| `windows` | `windows` | 枚举桌面窗口（支持 `app` 模糊过滤、`onScreenOnly`、`limit`，返回 `windowId`/`pid`/`app`/`title`/`layer`/`onScreen`/`bounds`），替代会话里裸调 `osascript` |
 | `ping` | — | 存活探测 |
 | `request-permissions` | — | 弹系统授权引导（macOS 专属语义） |
 | `approve-cdp-dialog` | — | 经 MultiCC Agent 的 AX 权限查找并点击目标浏览器（默认 `Google Chrome`）的「允许远程调试」授权框，供 `multicc-cdpd` 委托调用，避免 `multicc-gateway` 触发额外 TCC 权限（macOS 专属语义） |

@@ -102,11 +102,25 @@ case "$cmd" in
     ;;
 
   snap-hires)
-    OUT="${1:?output path required}"
+    DISPLAY_ARGS=()
+    POS=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --display|--display-index)
+          DISPLAY_ARGS+=("$1" "${2:?display value required}")
+          shift 2
+          ;;
+        *)
+          POS+=("$1")
+          shift
+          ;;
+      esac
+    done
+    OUT="${POS[0]:?output path required}"
     case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
-    W="${2:?logical width}"; H="${3:?logical height}"; X="${4:-0}"; Y="${5:-0}"
+    W="${POS[1]:?logical width}"; H="${POS[2]:?logical height}"; X="${POS[3]:-0}"; Y="${POS[4]:-0}"
     # Both backends crop at the capture source, before resampling or JPEG.
-    if is_agent; then agent_call snap "$OUT" "$X" "$Y" "$W" "$H" >/dev/null
+    if is_agent; then agent_call snap "$OUT" "$X" "$Y" "$W" "$H" ${DISPLAY_ARGS[@]+"${DISPLAY_ARGS[@]}"} >/dev/null
     else need screencapture; screencapture -x -R "$X,$Y,$W,$H" "$OUT"; fi
     PW=$(sips -g pixelWidth "$OUT" | awk '/pixelWidth/{print $2}')
     PH=$(sips -g pixelHeight "$OUT" | awk '/pixelHeight/{print $2}')
@@ -114,11 +128,25 @@ case "$cmd" in
     ;;
 
   snap)
-    OUT="${1:?output path required}"
+    DISPLAY_ARGS=()
+    POS=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --display|--display-index)
+          DISPLAY_ARGS+=("$1" "${2:?display value required}")
+          shift 2
+          ;;
+        *)
+          POS+=("$1")
+          shift
+          ;;
+      esac
+    done
+    OUT="${POS[0]:?output path required}"
     case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
     PW=""; PH=""; LW=""
     if is_agent; then
-      SNAP_JSON=$(agent_call snap "$OUT")
+      SNAP_JSON=$(agent_call snap "$OUT" ${DISPLAY_ARGS[@]+"${DISPLAY_ARGS[@]}"})
       LW=$(printf '%s' "$SNAP_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); w=d.get("width"); print(int(w) if isinstance(w,(int,float)) and w>0 else "")' 2>/dev/null || true)
     else
       need screencapture; screencapture -x "$OUT"
@@ -130,10 +158,10 @@ case "$cmd" in
     [ -n "$LW" ] || LW="$PW"
     LH=$(( PH * LW / PW ))
     [ "$LW" = "$PW" ] || sips -z "$LH" "$LW" "$OUT" --out "$OUT" >/dev/null
-    if [ -n "${2:-}" ]; then
-      sips "$OUT" --cropToHeightWidth "${3:?H}" "$2" --cropOffset "${5:-0}" "${4:-0}" --out "$OUT" >/dev/null
+    if [ -n "${POS[1]:-}" ]; then
+      sips "$OUT" --cropToHeightWidth "${POS[2]:?H}" "${POS[1]}" --cropOffset "${POS[4]:-0}" "${POS[3]:-0}" --out "$OUT" >/dev/null
     fi
-    echo "snap[$(backend | cut -d: -f1)]: ${LW}x${LH}${2:+ -> crop ${2}x${3} at ${4:-0},${5:-0}} -> $OUT"
+    echo "snap[$(backend | cut -d: -f1)]: ${LW}x${LH}${POS[1]:+ -> crop ${POS[1]}x${POS[2]} at ${POS[3]:-0},${POS[4]:-0}} -> $OUT"
     ;;
 
   click|dclick|rclick|move)

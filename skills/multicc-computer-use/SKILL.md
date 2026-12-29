@@ -35,10 +35,18 @@ MCU=<skill_dir>/scripts/mcu.sh
 $MCU backend     # agent = 走 MultiCC Agent；legacy: <原因> = 退回 cliclick 链（只有坐标操作）
 ```
 
-### 首选：按元素操作（agent，移植自 Peekaboo）
+### 首选：一等 Router MCP 工具 & 按元素操作（agent，移植自 Peekaboo）
+
+如果当前会话已挂载 `multicc_router` MCP，**只读查屏 / 查窗口 / 截屏优先直接调 MCP 工具**，连 shell 都不用起：
+- `desktop_inspect(action="status" | "displays" | "windows", app?, on_screen_only?)` — 走 `MultiCC Agent` 查在线显示器、应用窗口标题与位置（彻底替代 `osascript`）。
+- `desktop_snap(path?, display_id?, display_index?, rect?)` — 走 `MultiCC Agent` 截屏（缺省自动落盘 `~/.multicc/assist/<session>/snap_<ts>.png`）。
+
+命令行交互则统一走 `$MCU`：
 
 ```bash
-$MCU see 飞书            # 列出该 App 前台窗口的可操作元素（App 名 / bundle id / pid:N；缺省=当前前台 App）
+$MCU displays               # 列出全部在线显示器（displayId / index / 逻辑与像素尺寸）
+$MCU windows "Google Chrome" # 列出指定 App 的所有窗口标题、可见性与坐标（--on-screen 只看当前桌面可见）
+$MCU see 飞书                # 列出该 App 前台窗口的可操作元素（App 名 / bundle id / pid:N；缺省=当前前台 App）
 # snapshot ps1_… app=飞书 pid=123 window="…"
 # elem_4 button "发送" @812,640 64x32
 # elem_7 textfield "搜索" value="" @120,80 300x28
@@ -76,7 +84,7 @@ $MCU press cmd+shift+g    # 组合键；press return 3 = 连按 3 次
 
 | 命令 | 作用 |
 |------|------|
-| `$MCU snap /tmp/s.png` | 截主屏，**已缩到逻辑分辨率**，图上坐标可直接点击 |
+| `$MCU snap /tmp/s.png [--display ID \| --display-index N]` | 截主屏或指定显示器，**已缩到逻辑分辨率**，图上坐标可直接点击 |
 | `$MCU snap /tmp/s.png W H x y` | 截图后裁剪（省 token）；点击坐标 = 图内坐标 + (x, y) |
 | `$MCU snap-hires /absolute/detail.png W H X Y` | 在源头截取逻辑选区，保留原生像素；图内坐标需按下方公式换算 |
 | `$MCU click X Y` / `dclick` / `rclick` / `move` | 鼠标操作（逻辑坐标） |
