@@ -387,36 +387,27 @@ pub(super) async fn publish_proxy_hot_switch(
     prev_provider_name: &str,
     new_provider: &Provider,
     reason_code: &str,
+    hop_tried_ids: &[String],
 ) {
     let seq = ctx.switch_seq.fetch_add(1, Ordering::AcqRel) + 1;
     let switch_reason = format!("proxy_{reason_code}");
     {
+        // Every line this request tried before landing on `new_provider`
+        // failed: hand them all (not just the first) to the outer turn loop.
+        let failed_ids = std::iter::once(prev_provider_id)
+            .chain(hop_tried_ids.iter().map(String::as_str))
+            .filter(|id| !id.is_empty() && *id != new_provider.id);
         let mut guard = ctx.switch_outcome.lock().await;
-        match guard.as_mut() {
-            Some(existing) => {
-                if !prev_provider_id.is_empty()
-                    && !existing
-                        .attempted_provider_ids
-                        .iter()
-                        .any(|id| id == prev_provider_id)
-                {
-                    existing
-                        .attempted_provider_ids
-                        .push(prev_provider_id.to_owned());
-                }
-                existing.active_provider = new_provider.clone();
-            }
-            None => {
-                let mut attempted_provider_ids = Vec::new();
-                if !prev_provider_id.is_empty() {
-                    attempted_provider_ids.push(prev_provider_id.to_owned());
-                }
-                *guard = Some(ProxySwitchOutcome {
-                    attempted_provider_ids,
-                    active_provider: new_provider.clone(),
-                });
+        let outcome = guard.get_or_insert_with(|| ProxySwitchOutcome {
+            attempted_provider_ids: Vec::new(),
+            active_provider: new_provider.clone(),
+        });
+        for id in failed_ids {
+            if !outcome.attempted_provider_ids.iter().any(|seen| seen == id) {
+                outcome.attempted_provider_ids.push(id.to_owned());
             }
         }
+        outcome.active_provider = new_provider.clone();
     }
     let next_meta_routing = new_provider.smart_route.as_ref().map(|m| &m.routing);
     let mut switch_routing = json!({
@@ -1177,6 +1168,7 @@ pub(super) async fn forward(State(state): State<Arc<ProxyState>>, req: Request) 
                         &original_provider_name,
                         &current_provider,
                         &last_fault_reason,
+                        &tried_ids,
                     )
                     .await;
                 }

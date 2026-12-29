@@ -297,6 +297,32 @@ pub(super) fn is_candidate_exhausted(
         .is_some_and(|state| state["state"] == "exhausted")
 }
 
+/// Whether a cache-locked line should be given up instead of reused: the same
+/// gate `choose` applies before reusing its sticky line (exhausted, or at/above
+/// [`auto_provider_policy::NEAR_LIMIT_PERCENT`] of its window).
+pub(super) fn is_candidate_unfit_for_reuse(
+    entries: &V,
+    lane: &str,
+    provider_id: &str,
+    model: Option<&str>,
+    now: f64,
+) -> bool {
+    let key = format!("{lane}:{provider_id}");
+    let Some(entry) = entries.get("entries").and_then(|map| map.get(&key)) else {
+        return false;
+    };
+    let facts = json!({"entry": js::to_serde(entry), "model": model, "now": now});
+    auto_provider_policy::limit_state(&facts.to_string())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .is_some_and(|state| {
+            state["state"] == "exhausted"
+                || state["usedPercent"]
+                    .as_f64()
+                    .is_some_and(|used| used >= auto_provider_policy::NEAR_LIMIT_PERCENT)
+        })
+}
+
 pub(super) fn cli_switch_enabled(selection: &Value) -> bool {
     selection
         .get("cliSwitch")

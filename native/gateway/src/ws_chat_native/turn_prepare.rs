@@ -200,7 +200,6 @@ pub(super) async fn prepare_turn(
         random_id::random_uuid_v4().map_err(|error| ("internal_error", error.to_string()))?,
     );
     let mut preplanned_smart: Option<provider::SmartCrossCliPlan> = None;
-    let mut smart_exhausted = false;
     let mut smart_waiting_emitted = false;
     if provider::Provider::uses_cross_cli_smart_routing(&state.stored.record) {
         smart_waiting_emitted = true;
@@ -247,13 +246,14 @@ pub(super) async fn prepare_turn(
                     preplanned_smart = Some(plan);
                 }
             }
-            Ok(provider::SmartCrossCliDecision::Exhausted) => {
-                smart_exhausted = true;
-            }
-            Ok(provider::SmartCrossCliDecision::NotApplicable) | Err(_) => {}
+            Ok(
+                provider::SmartCrossCliDecision::NotApplicable
+                | provider::SmartCrossCliDecision::Exhausted,
+            )
+            | Err(_) => {}
         }
     }
-    if preplanned_smart.is_none() && !smart_exhausted {
+    if preplanned_smart.is_none() {
         if let Some(target_cli) =
             provider::should_preempt_cross_cli(&app.data_root, &app.home_dir, &state.stored.record)
         {

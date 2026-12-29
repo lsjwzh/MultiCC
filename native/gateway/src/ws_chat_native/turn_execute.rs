@@ -1251,7 +1251,7 @@ pub(super) async fn run_turn(
             }
             let require_different_egress = network_diag.require_different_egress
                 || effective_safety["requireDifferentEgress"] == true;
-            let mut prepared_next: Option<PreparedFailover> = None;
+            let mut prepared_next: Option<Option<provider::Provider>> = None;
             let mut skipped_by_network_guard = false;
             for _ in 0..6 {
                 // Phase 1 (read-only): resolve and load the next candidate
@@ -1292,10 +1292,42 @@ pub(super) async fn run_turn(
                         }
                     }
                 }
-                prepared_next = Some(prepared);
-                break;
+                // Phase 2 (commit): only after the candidate passed validation,
+                // persist any cross-CLI switch and update prompt/live session
+                // state. A failed commit leaves state untouched; exclude that
+                // lane and keep probing the remaining pool.
+                let switch_target = prepared
+                    .cross_cli_switch
+                    .as_ref()
+                    .map(|sw| sw.target_cli.clone());
+                match commit_prepared_failover(
+                    app,
+                    id,
+                    session,
+                    prepared,
+                    &base_provider_prompt,
+                    &mut provider_prompt,
+                    &mut active_record,
+                    &mut launched.record,
+                    mid_turn_ctx.as_ref(),
+                )
+                .await
+                {
+                    Some(committed) => {
+                        prepared_next = Some(committed);
+                        break;
+                    }
+                    None => {
+                        if let Some(cli) = switch_target {
+                            if !attempted_clis.iter().any(|c| c == &cli) {
+                                attempted_clis.push(cli);
+                            }
+                        }
+                        continue;
+                    }
+                }
             }
-            let Some(prepared) = prepared_next else {
+            let Some(next_provider) = prepared_next else {
                 if skipped_by_network_guard || network_diag.require_different_egress {
                     let msg = network_diag.user_hint.unwrap_or_else(|| {
                         "检测到当前出站网络或备选线路均不可达，已停止自动切线以避免无效切换。"
@@ -1311,23 +1343,6 @@ pub(super) async fn run_turn(
                         false,
                     );
                 }
-                break Ok(attempt_result);
-            };
-            // Phase 2 (commit): only after the candidate passed validation,
-            // persist any cross-CLI switch and update prompt/live session state.
-            let Some(next_provider) = commit_prepared_failover(
-                app,
-                id,
-                session,
-                prepared,
-                &base_provider_prompt,
-                &mut provider_prompt,
-                &mut active_record,
-                &mut launched.record,
-                mid_turn_ctx.as_ref(),
-            )
-            .await
-            else {
                 break Ok(attempt_result);
             };
             retried_same_provider_network = false;
@@ -1692,11 +1707,24 @@ struct PreparedFailover {
     cross_cli_switch: Option<PreparedCrossCliSwitch>,
 }
 
-fn clone_record_for_target_cli(record: &V, target_cli: &str, model: Option<&str>) -> V {
+/// In-memory preview of what `cli_handoff::apply_auto_switch` would persist
+/// (`cli` changed, `provider` cleared so the target lane routes from the shared
+/// pool, plus the planned model/effort). Used only to load the candidate
+/// Provider before committing; never written anywhere.
+fn clone_record_for_target_cli(
+    record: &V,
+    target_cli: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> V {
     let mut cloned = record.clone();
     multicc_core::quota_guard::set(&mut cloned, "cli", V::from(target_cli));
-    if let Some(model) = model.filter(|m| !m.trim().is_empty()) {
+    multicc_core::quota_guard::set(&mut cloned, "provider", V::Null);
+    if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
         multicc_core::quota_guard::set(&mut cloned, "model", V::from(model));
+    }
+    if let Some(effort) = effort.map(str::trim).filter(|e| !e.is_empty()) {
+        multicc_core::quota_guard::set(&mut cloned, "effort", V::from(effort));
     }
     cloned
 }
@@ -1731,6 +1759,7 @@ async fn prepare_failover_candidate(
                         active_record,
                         &plan.cli,
                         plan.model.as_deref(),
+                        plan.effort.as_deref(),
                     );
                     if let Ok(provider) =
                         provider::Provider::load_planned(app, &preview_record, &plan).await
@@ -1784,6 +1813,7 @@ async fn prepare_failover_candidate(
                     active_record,
                     &target_cli,
                     target_model.as_deref(),
+                    None,
                 );
                 match provider::Provider::load_with_attempted(
                     app,
