@@ -2,7 +2,8 @@ use super::*;
 
 #[derive(Clone)]
 pub(in crate::ws_chat_native) struct ProxySwitchOutcome {
-    pub prev_provider_id: String,
+    pub attempted_provider_ids: Vec<String>,
+    pub active_provider: Provider,
 }
 
 #[derive(Clone)]
@@ -322,15 +323,19 @@ pub(super) async fn pick_next_proxy_claude_provider(
                 && Provider::has_custom_routing_rules_for(&ctx.app, &ctx.record);
             for _ in 0..8 {
                 if use_cross_cli_rules {
-                    let Ok(Some(plan)) = Provider::plan_smart_cross_cli_route(
+                    let Ok(decision) = Provider::plan_smart_cross_cli_route(
                         &ctx.app,
                         &ctx.record,
                         &ctx.prompt,
                         tried_ids,
                         &[],
+                        None,
                     )
                     .await
                     else {
+                        return None;
+                    };
+                    let Some(plan) = decision.into_plan() else {
                         return None;
                     };
                     // 若用户自定义规则把其他 CLI（如 agy/codex）排在剩余 Claude 线路之前，
@@ -344,7 +349,10 @@ pub(super) async fn pick_next_proxy_claude_provider(
                     tried_ids.push(plan.provider_id.clone());
                     if let Ok(Some(p)) = Provider::load_planned(&ctx.app, &ctx.record, &plan).await
                     {
-                        if p.protocol == "claude" && p.cli_relay(ctx.app.public_port()).is_none() {
+                        if p.protocol == "claude"
+                            && !p.is_native_claude_official()
+                            && p.cli_relay(ctx.app.public_port()).is_none()
+                        {
                             return Some(p);
                         }
                     }
@@ -384,9 +392,31 @@ pub(super) async fn publish_proxy_hot_switch(
     let switch_reason = format!("proxy_{reason_code}");
     {
         let mut guard = ctx.switch_outcome.lock().await;
-        *guard = Some(ProxySwitchOutcome {
-            prev_provider_id: prev_provider_id.to_owned(),
-        });
+        match guard.as_mut() {
+            Some(existing) => {
+                if !prev_provider_id.is_empty()
+                    && !existing
+                        .attempted_provider_ids
+                        .iter()
+                        .any(|id| id == prev_provider_id)
+                {
+                    existing
+                        .attempted_provider_ids
+                        .push(prev_provider_id.to_owned());
+                }
+                existing.active_provider = new_provider.clone();
+            }
+            None => {
+                let mut attempted_provider_ids = Vec::new();
+                if !prev_provider_id.is_empty() {
+                    attempted_provider_ids.push(prev_provider_id.to_owned());
+                }
+                *guard = Some(ProxySwitchOutcome {
+                    attempted_provider_ids,
+                    active_provider: new_provider.clone(),
+                });
+            }
+        }
     }
     let next_meta_routing = new_provider.smart_route.as_ref().map(|m| &m.routing);
     let mut switch_routing = json!({

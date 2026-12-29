@@ -200,6 +200,7 @@ pub(super) async fn prepare_turn(
         random_id::random_uuid_v4().map_err(|error| ("internal_error", error.to_string()))?,
     );
     let mut preplanned_smart: Option<provider::SmartCrossCliPlan> = None;
+    let mut smart_exhausted = false;
     let mut smart_waiting_emitted = false;
     if provider::Provider::uses_cross_cli_smart_routing(&state.stored.record) {
         smart_waiting_emitted = true;
@@ -213,36 +214,46 @@ pub(super) async fn prepare_turn(
             })),
             false,
         );
-        if let Ok(Some(plan)) = provider::Provider::plan_smart_cross_cli_route(
+        match provider::Provider::plan_smart_cross_cli_route(
             app,
             &state.stored.record,
             prompt,
             &[],
             &[],
+            None,
         )
         .await
         {
-            let current_cli =
-                multicc_core::cli_capability::name_of(&store::cli(&state.stored.record));
-            if plan.cli != current_cli {
-                if let Ok(Some(updated)) = apply_auto_cross_cli_switch_record(
-                    app,
-                    id,
-                    &plan.cli,
-                    plan.model.as_deref(),
-                    plan.effort.as_deref(),
-                )
-                .await
-                {
-                    lifecycle::refresh_live(state, updated, None).await;
+            Ok(
+                provider::SmartCrossCliDecision::Reuse(plan)
+                | provider::SmartCrossCliDecision::Selected(plan),
+            ) => {
+                let current_cli =
+                    multicc_core::cli_capability::name_of(&store::cli(&state.stored.record));
+                if plan.cli != current_cli {
+                    if let Ok(Some(updated)) = apply_auto_cross_cli_switch_record(
+                        app,
+                        id,
+                        &plan.cli,
+                        plan.model.as_deref(),
+                        plan.effort.as_deref(),
+                    )
+                    .await
+                    {
+                        lifecycle::refresh_live(state, updated, None).await;
+                        preplanned_smart = Some(plan);
+                    }
+                } else {
                     preplanned_smart = Some(plan);
                 }
-            } else {
-                preplanned_smart = Some(plan);
             }
+            Ok(provider::SmartCrossCliDecision::Exhausted) => {
+                smart_exhausted = true;
+            }
+            Ok(provider::SmartCrossCliDecision::NotApplicable) | Err(_) => {}
         }
     }
-    if preplanned_smart.is_none() {
+    if preplanned_smart.is_none() && !smart_exhausted {
         if let Some(target_cli) =
             provider::should_preempt_cross_cli(&app.data_root, &app.home_dir, &state.stored.record)
         {
@@ -1050,6 +1061,11 @@ async fn open_provider_proxy_for_runner(
             }
             None
         }
+        (Some(provider), TurnRunner::Claude(options)) if provider.is_native_claude_official() => {
+            provider.apply_claude_model(&mut options.launch);
+            launch::apply_claude_settings_override(&app.data_root, id, &mut options.launch, true);
+            None
+        }
         (Some(provider), TurnRunner::Claude(options)) => Some(
             provider
                 .open(&mut options.launch, id)
@@ -1069,9 +1085,7 @@ async fn open_provider_proxy_for_runner(
             None
         }
         (Some(provider), TurnRunner::Codex(options)) if provider.is_native_codex_official() => {
-            if let Some(model) = provider.model.clone() {
-                options.model = Some(model);
-            }
+            options.model = provider.model.clone();
             if let Some(effort) = provider.effort() {
                 options.effort = Some(effort.to_owned());
             }

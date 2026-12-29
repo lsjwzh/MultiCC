@@ -589,10 +589,7 @@ async fn claude_open_sets_settings_override_path_and_blanks_absent_routing_keys(
             .as_str()
             .unwrap()
             .starts_with(guard_bin.to_str().unwrap()));
-        assert_eq!(
-            launch.env["ZDOTDIR"].as_str(),
-            guard_zdotdir.to_str()
-        );
+        assert_eq!(launch.env["ZDOTDIR"].as_str(), guard_zdotdir.to_str());
         assert_eq!(
             launch.env[multicc_core::desktop_guard::GUARD_BIN_ENV].as_str(),
             guard_bin.to_str()
@@ -2467,6 +2464,8 @@ fn make_native_codex_official_preserves_model_effort_and_passthrough_flag() {
         routing: json!({ "source": "smart", "tier": "complex" }),
     });
     assert!(provider.is_native_codex_official());
+    assert!(!provider.is_native_claude_official());
+    assert_eq!(provider.protocol, "codex");
     assert_eq!(provider.id, "codex-official");
     assert_eq!(provider.name, "Codex Official");
     assert_eq!(provider.model.as_deref(), Some("gpt-5.4"));
@@ -2475,6 +2474,30 @@ fn make_native_codex_official_preserves_model_effort_and_passthrough_flag() {
     let (payload, _) = provider
         .auto_route_payload("selected", None)
         .expect("codex-official smart route should emit auto_route payload");
+    assert_eq!(payload["protocol"], "openai_responses");
     assert_eq!(payload["providerId"], "codex-official");
     assert_eq!(payload["model"], "gpt-5.4");
+
+    let mut claude_native = Provider::make_native_claude_official(
+        &dir,
+        "claude-official".to_string(),
+        "Claude Official".to_string(),
+        Some("claude-opus-5-5".to_string()),
+        Some("high".to_string()),
+    );
+    claude_native.smart_route = Some(SmartRouteMeta {
+        tier: Some("frontier".to_string()),
+        preferred_tier: None,
+        routing: json!({ "source": "smart", "tier": "frontier" }),
+    });
+    assert!(claude_native.is_native_claude_official());
+    assert!(!claude_native.is_native_codex_official());
+    assert_eq!(claude_native.protocol, "claude");
+    let (claude_payload, _) = claude_native
+        .auto_route_payload("selected", None)
+        .expect("claude-official smart route should emit auto_route payload");
+    assert_eq!(claude_payload["protocol"], "anthropic");
+    assert_eq!(claude_payload["providerId"], "claude-official");
+    assert_eq!(claude_payload["model"], "claude-opus-5-5");
+    assert_eq!(claude_payload["effort"], "high");
 }
