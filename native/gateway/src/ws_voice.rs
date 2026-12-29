@@ -177,9 +177,13 @@ async fn authorize_http(app: &App, ctx: &RequestCtx, peer: SocketAddr) -> Option
 /// Extract uploaded audio payload (plus its declared mime, when present) from
 /// a `multipart/form-data` request body. Falls back to the raw body when
 /// `content_type` is not multipart.
-fn extract_multipart_audio_part(content_type: &str, body: &[u8]) -> Option<(Vec<u8>, Option<String>)> {
+fn extract_multipart_audio_part(
+    content_type: &str,
+    body: &[u8],
+) -> Option<(Vec<u8>, Option<String>)> {
     let Some(boundary) = multipart_boundary(content_type) else {
-        return (!body.is_empty()).then(|| (body.to_vec(), Some(content_type.to_ascii_lowercase())));
+        return (!body.is_empty())
+            .then(|| (body.to_vec(), Some(content_type.to_ascii_lowercase())));
     };
     let delim = format!("--{boundary}");
     let delim_bytes = delim.as_bytes();
@@ -345,9 +349,7 @@ pub async fn handle_stt(app: Arc<App>, request: Request<Body>, peer: SocketAddr)
             .map(str::trim)
             .filter(|value| value.to_ascii_lowercase().starts_with("audio/"))
             .map(str::to_owned)
-            .or_else(|| {
-                codex_transcribe::detect_audio_mime(&audio_bytes).map(str::to_owned)
-            });
+            .or_else(|| codex_transcribe::detect_audio_mime(&audio_bytes).map(str::to_owned));
         let Some(mime) = mime else {
             return express::json(
                 &ctx,
@@ -371,8 +373,7 @@ pub async fn handle_stt(app: Arc<App>, request: Request<Body>, peer: SocketAddr)
                 );
             }
         };
-        return match codex_transcribe::transcribe_target_audio(&target, &mime, &audio_bytes).await
-        {
+        return match codex_transcribe::transcribe_target_audio(&target, &mime, &audio_bytes).await {
             Ok(text) => express::json(
                 &ctx,
                 200,
@@ -1240,9 +1241,7 @@ where
                             }
                         };
                         let keep_going = match provider {
-                            AsrProvider::Codex => {
-                                run_codex_turn(&app, &mut client_ws, &lang).await
-                            }
+                            AsrProvider::Codex => run_codex_turn(&app, &mut client_ws, &lang).await,
                             AsrProvider::Local => run_local_turn(&app, &mut client_ws, &lang).await,
                             AsrProvider::OpenAi => {
                                 run_openai_turn(&app, &mut client_ws, &lang).await

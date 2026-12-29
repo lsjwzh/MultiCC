@@ -1626,7 +1626,12 @@ mod tests {
             r#"{"ready":true,"engine":"cloud","reason":null,"cloudConfigured":true,"download":{"state":"downloading","progress":3}}"#
         );
 
-        for (provider, ready) in [("openai", true), ("volcano", true), ("funasr", true), ("codex", true)] {
+        for (provider, ready) in [
+            ("openai", true),
+            ("volcano", true),
+            ("funasr", true),
+            ("codex", true),
+        ] {
             let body = readiness_body(&json!({
                 "localAvailable": false,
                 "download": null,

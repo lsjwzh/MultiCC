@@ -178,8 +178,7 @@ impl VoiceSettingsStore {
         let funasr_ready = !funasr_url.is_empty();
         let whisper_ready = self.effective_env("WHISPER_API_KEY").is_some()
             || self.effective_env("OPENROUTER_API_KEY").is_some();
-        let codex_status =
-            codex_transcribe::status(self, &self.data_root, &self.home_dir);
+        let codex_status = codex_transcribe::status(self, &self.data_root, &self.home_dir);
         let codex_ready = codex_status["ready"].as_bool().unwrap_or(false);
         let configured = self
             .effective_env("ASR_PROVIDER")

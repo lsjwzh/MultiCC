@@ -200,6 +200,8 @@ async fn list_secret_metadata(app: &App, turn: &Arc<Turn>) -> Result<Value, Erro
     Ok(json!({"secrets":secrets}))
 }
 
+// `payload` is only mutated on unix; the non-unix shim returns early.
+#[allow(unused_mut)]
 async fn call_desktop_agent(
     app: &App,
     turn: &Arc<Turn>,
