@@ -28,7 +28,8 @@
 pub mod hook;
 
 pub use hook::{
-    evaluate_pre_tool_use, evaluate_pre_tool_use_with_target, CaptureTarget, HOOK_COMMAND,
+    evaluate_pre_tool_use, evaluate_pre_tool_use_with_target, inspect_command,
+    inspect_command_with_target, CaptureTarget, CommandAction, HOOK_COMMAND,
 };
 
 #[cfg(unix)]
@@ -48,11 +49,20 @@ pub const ZDOTDIR_DIR: &str = "desktop-guard/zdotdir";
 /// Wrapper `BASH_ENV` script (under the gateway data root) for non-interactive `bash -c`.
 pub const BASH_ENV_FILE: &str = "desktop-guard/bash_env.sh";
 
+/// Pi extension file (under the gateway data root) wired via `--extension`.
+pub const PI_EXTENSION_FILE: &str = "desktop-guard/pi-desktop-guard-extension.mjs";
+
+/// OpenCode plugin file (under the gateway data root) wired via `OPENCODE_CONFIG_CONTENT`.
+pub const OPENCODE_PLUGIN_FILE: &str = "desktop-guard/opencode-desktop-guard.mjs";
+
 /// Hook wrapper binary name installed inside `BIN_DIR`.
 pub const HOOK_WRAPPER_NAME: &str = "multicc-desktop-guard-hook";
 
 /// Sidecar file holding the live `multicc-gateway` executable path for the hook wrapper.
 pub const HOOK_GATEWAY_PATH_FILE: &str = "multicc-desktop-guard-hook.gateway";
+
+/// Env var pointing Pi / OpenCode hook adapters at the installed hook wrapper.
+pub const HOOK_ENV: &str = "MULTICC_DESKTOP_GUARD_HOOK";
 
 /// Env var an explicit, user-approved escape hatch sets before a guarded
 /// binary may run from a session shell.
@@ -226,6 +236,98 @@ const HOOK_WRAPPER_TEMPLATE: &str = concat!(
 );
 
 #[cfg(unix)]
+const PI_EXTENSION_TEMPLATE: &str = r#"// multicc desktop guard Pi extension: intercepts `bash` tool_call before execution.
+import { execFileSync } from 'node:child_process';
+
+export default function multiccDesktopGuard(pi) {
+  pi.on('tool_call', (event) => {
+    if (!event || event.toolName !== 'bash') return;
+    const cmd = event.input && typeof event.input.command === 'string' ? event.input.command : '';
+    if (!cmd.trim()) return;
+    const hook = process.env.MULTICC_DESKTOP_GUARD_HOOK;
+    if (!hook) return;
+    let raw = '';
+    try {
+      raw = execFileSync(hook, [], {
+        input: JSON.stringify({ tool_name: 'bash', tool_input: { command: cmd } }),
+        encoding: 'utf8',
+        timeout: 5000,
+        stdio: ['pipe', 'pipe', 'ignore'],
+      });
+    } catch {
+      return;
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    const out = parsed && parsed.hookSpecificOutput;
+    if (!out) return;
+    if (out.permissionDecision === 'deny') {
+      return {
+        block: true,
+        reason: out.permissionDecisionReason || 'Blocked by multicc desktop guard',
+      };
+    }
+    if (out.updatedInput && typeof out.updatedInput.command === 'string') {
+      event.input.command = out.updatedInput.command;
+    }
+  });
+}
+"#;
+
+#[cfg(unix)]
+const OPENCODE_PLUGIN_TEMPLATE: &str = r#"// multicc desktop guard OpenCode plugin: intercepts `bash`/`shell` via tool.execute.before.
+import { execFileSync } from 'node:child_process';
+
+export const MulticcDesktopGuardPlugin = async () => ({
+  'tool.execute.before': async (input, output) => {
+    const tool = String((input && input.tool) || '').toLowerCase();
+    if (tool !== 'bash' && tool !== 'shell') return;
+    const cmd = output && output.args && typeof output.args.command === 'string'
+      ? output.args.command
+      : '';
+    if (!cmd.trim()) return;
+    const hook = process.env.MULTICC_DESKTOP_GUARD_HOOK;
+    if (!hook) return;
+    let raw = '';
+    try {
+      raw = execFileSync(hook, [], {
+        input: JSON.stringify({ tool_name: tool, tool_input: { command: cmd } }),
+        encoding: 'utf8',
+        timeout: 5000,
+        stdio: ['pipe', 'pipe', 'ignore'],
+      });
+    } catch {
+      return;
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    const out = parsed && parsed.hookSpecificOutput;
+    if (!out) return;
+    if (out.permissionDecision === 'deny') {
+      throw new Error(out.permissionDecisionReason || 'Blocked by multicc desktop guard');
+    }
+    if (out.updatedInput && typeof out.updatedInput.command === 'string') {
+      output.args.command = out.updatedInput.command;
+    }
+  },
+});
+
+export default MulticcDesktopGuardPlugin;
+"#;
+
+#[cfg(unix)]
 fn shim_source(name: &str) -> String {
     if name == "screencapture" {
         SCREENCAPTURE_SHIM_TEMPLATE.replace("__BYPASS__", BYPASS_ENV)
@@ -279,9 +381,20 @@ pub fn bash_env_path(root: &Path) -> PathBuf {
     root.join(BASH_ENV_FILE)
 }
 
-/// Install (or refresh) the refusal/redirect shims plus `ZDOTDIR` and
-/// `BASH_ENV` wrappers under `root`. Idempotent: files whose current bytes and
-/// mode already match are left untouched. Returns the stub bin dir.
+/// Pi desktop-guard extension path for a given data root.
+pub fn pi_extension_path(root: &Path) -> PathBuf {
+    root.join(PI_EXTENSION_FILE)
+}
+
+/// OpenCode desktop-guard plugin path for a given data root.
+pub fn opencode_plugin_path(root: &Path) -> PathBuf {
+    root.join(OPENCODE_PLUGIN_FILE)
+}
+
+/// Install (or refresh) the refusal/redirect shims plus `ZDOTDIR`,
+/// `BASH_ENV`, Pi extension, and OpenCode plugin under `root`. Idempotent:
+/// files whose current bytes and mode already match are left untouched.
+/// Returns the stub bin dir.
 pub fn install(root: &Path) -> io::Result<PathBuf> {
     #[cfg(not(unix))]
     {
@@ -311,6 +424,17 @@ pub fn install(root: &Path) -> io::Result<PathBuf> {
         let bash_env = bash_env_path(root);
         let bash_data = bash_env_source();
         write_if_changed(&bash_env, bash_data.as_bytes(), 0o644)?;
+
+        write_if_changed(
+            &pi_extension_path(root),
+            PI_EXTENSION_TEMPLATE.as_bytes(),
+            0o644,
+        )?;
+        write_if_changed(
+            &opencode_plugin_path(root),
+            OPENCODE_PLUGIN_TEMPLATE.as_bytes(),
+            0o644,
+        )?;
 
         Ok(bin)
     }
@@ -376,9 +500,9 @@ fn format_hook_command(path: &str) -> String {
     }
 }
 
-/// Return the installed `PreToolUse` hook command string when the wrapper and
-/// its target `multicc-gateway` executable are both present and executable.
-pub fn hook_command(root: &Path) -> Option<String> {
+/// Return the raw executable path to the installed `PreToolUse` hook wrapper
+/// when both the wrapper and its `multicc-gateway` worker are executable.
+pub fn hook_wrapper_path(root: &Path) -> Option<PathBuf> {
     #[cfg(not(unix))]
     {
         let _ = root;
@@ -403,9 +527,104 @@ pub fn hook_command(root: &Path) -> Option<String> {
         if !worker_meta.is_file() || worker_meta.permissions().mode() & 0o111 == 0 {
             return None;
         }
+        Some(wrapper)
+    }
+}
+
+/// Return the installed `PreToolUse` hook command string when the wrapper and
+/// its target `multicc-gateway` executable are both present and executable.
+pub fn hook_command(root: &Path) -> Option<String> {
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        None
+    }
+    #[cfg(unix)]
+    {
+        let wrapper = hook_wrapper_path(root)?;
         let path = wrapper.to_str()?;
         Some(format_hook_command(path))
     }
+}
+
+/// Build an inline `--settings` JSON string for Claude-compatible CLIs
+/// (e.g. CodeBuddy) registering the `PreToolUse` `Bash` desktop guard hook.
+pub fn claude_hook_settings_json(root: &Path) -> Option<String> {
+    let command = hook_command(root)?;
+    Some(
+        json!({
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "Bash",
+                    "hooks": [{
+                        "type": "command",
+                        "command": command,
+                        "timeout": 5,
+                    }]
+                }]
+            }
+        })
+        .to_string(),
+    )
+}
+
+/// Build an inline `--settings` JSON string for Antigravity (`agy`) registering
+/// the `PreToolUse` `run_command` desktop guard hook.
+pub fn agy_hook_settings_json(root: &Path) -> Option<String> {
+    let command = hook_command(root)?;
+    Some(
+        json!({
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "run_command",
+                    "hooks": [{
+                        "type": "command",
+                        "command": command,
+                        "timeout": 5,
+                    }]
+                }]
+            }
+        })
+        .to_string(),
+    )
+}
+
+/// Merge the OpenCode desktop-guard plugin `file://` URL into an existing
+/// `OPENCODE_CONFIG_CONTENT` JSON string (or create one if absent). Returns
+/// `None` when the hook wrapper or plugin file is not installed.
+pub fn merge_opencode_config_plugin(root: &Path, existing_json: Option<&str>) -> Option<String> {
+    hook_wrapper_path(root)?;
+    let plugin_path = opencode_plugin_path(root);
+    if !plugin_path.is_file() {
+        return None;
+    }
+    let path_str = plugin_path.to_str()?;
+    let mut encoded = String::with_capacity(path_str.len());
+    for ch in path_str.chars() {
+        match ch {
+            ' ' => encoded.push_str("%20"),
+            '#' => encoded.push_str("%23"),
+            '?' => encoded.push_str("%3F"),
+            '%' => encoded.push_str("%25"),
+            other => encoded.push(other),
+        }
+    }
+    let plugin_url = format!("file://{encoded}");
+    let mut cfg: Value = existing_json
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    let obj = cfg.as_object_mut()?;
+    let plugins = obj.entry("plugin").or_insert_with(|| json!([]));
+    if !plugins.is_array() {
+        *plugins = json!([]);
+    }
+    let list = plugins.as_array_mut()?;
+    let entry = Value::String(plugin_url);
+    if !list.contains(&entry) {
+        list.push(entry);
+    }
+    Some(cfg.to_string())
 }
 
 /// Build the Codex `--config` override registering the `PreToolUse` desktop
@@ -526,6 +745,9 @@ pub fn session_env(root: &Path) -> Option<Vec<(&'static str, OsString)>> {
         }
     }
     vars.push(("BASH_ENV", bash_env.into_os_string()));
+    if let Some(hook_path) = hook_wrapper_path(root) {
+        vars.push((HOOK_ENV, hook_path.into_os_string()));
+    }
 
     Some(vars)
 }
@@ -769,6 +991,32 @@ mod tests {
         assert_eq!(pre.len(), 2, "must append once without clobbering existing hooks");
         assert_eq!(pre[1]["matcher"], "Bash");
         assert_eq!(pre[1]["hooks"][0]["command"], cmd);
+
+        // Inline settings JSON for CodeBuddy & Agy.
+        let cb_json: Value =
+            serde_json::from_str(&claude_hook_settings_json(&root).unwrap()).unwrap();
+        assert_eq!(cb_json["hooks"]["PreToolUse"][0]["matcher"], "Bash");
+        let agy_json: Value =
+            serde_json::from_str(&agy_hook_settings_json(&root).unwrap()).unwrap();
+        assert_eq!(agy_json["hooks"]["PreToolUse"][0]["matcher"], "run_command");
+
+        // Pi extension + OpenCode plugin + HOOK_ENV.
+        assert!(pi_extension_path(&root).is_file());
+        assert!(opencode_plugin_path(&root).is_file());
+        let merged_oc = merge_opencode_config_plugin(&root, Some(r#"{"provider":{"p":{}}}"#))
+            .expect("opencode merged config");
+        let oc_val: Value = serde_json::from_str(&merged_oc).unwrap();
+        assert!(oc_val["provider"]["p"].is_object());
+        let plugins = oc_val["plugin"].as_array().unwrap();
+        assert_eq!(plugins.len(), 1);
+        assert!(plugins[0].as_str().unwrap().starts_with("file://"));
+        // Idempotent merge.
+        let merged_again = merge_opencode_config_plugin(&root, Some(&merged_oc)).unwrap();
+        let oc_again: Value = serde_json::from_str(&merged_again).unwrap();
+        assert_eq!(oc_again["plugin"].as_array().unwrap().len(), 1);
+
+        let env_vars = session_env(&root).unwrap();
+        assert!(env_vars.iter().any(|(k, _)| *k == HOOK_ENV));
 
         let _ = std::fs::remove_dir_all(&root);
     }

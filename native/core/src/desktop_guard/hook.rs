@@ -29,6 +29,17 @@ use super::BYPASS_ENV;
 /// Subcommand name handled by `multicc-gateway` for `PreToolUse` evaluation.
 pub const HOOK_COMMAND: &str = "desktop-guard-hook";
 
+const REWRITE_REASON: &str = "multicc desktop guard: auto-rewrote direct screencapture to MultiCC Agent (mcu.sh) so macOS TCC does not prompt Screen Recording for multicc-gateway.";
+
+/// Direct in-process decision returned by [`inspect_command`] for built-in
+/// shell executors (`aux-agent`, `host_exec`, `acp_transport`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandAction {
+    Allow,
+    Rewrite { command: String, reason: String },
+    Deny { reason: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureTarget {
     /// Route through `bash '<mcu.sh>' snap ...` (handles relative & absolute paths).
@@ -124,7 +135,45 @@ struct Analysis {
     rewrites: Vec<RewriteSpan>,
 }
 
-/// Evaluate a Claude Code / Codex `PreToolUse` hook payload read from stdin.
+/// Inspect a raw shell command string directly in-process (used by built-in
+/// shell executors such as `multicc-aux-agent`, `host_exec`, and ACP
+/// permission handlers that do not go through an external CLI hook).
+pub fn inspect_command(command: &str) -> CommandAction {
+    if std::env::var_os(BYPASS_ENV).is_some_and(|v| !v.is_empty()) {
+        return CommandAction::Allow;
+    }
+    inspect_command_with_target(command, CaptureTarget::detect().as_ref())
+}
+
+/// Deterministic in-process command inspection for unit tests and host runners.
+pub fn inspect_command_with_target(
+    command: &str,
+    target: Option<&CaptureTarget>,
+) -> CommandAction {
+    if command.trim().is_empty() {
+        return CommandAction::Allow;
+    }
+    let analysis = analyze_command(command, target, 0);
+    if !analysis.violations.is_empty() {
+        return CommandAction::Deny {
+            reason: format_deny_reason(&analysis.violations),
+        };
+    }
+    if !analysis.rewrites.is_empty() {
+        if let Some(rewritten) = apply_rewrites(command, &analysis.rewrites) {
+            if rewritten != command {
+                return CommandAction::Rewrite {
+                    command: rewritten,
+                    reason: REWRITE_REASON.to_string(),
+                };
+            }
+        }
+    }
+    CommandAction::Allow
+}
+
+/// Evaluate a Claude Code / Codex / Agy / CodeBuddy / Pi / OpenCode
+/// `PreToolUse` hook payload read from stdin.
 ///
 /// Returns `Some(json_line)` when the hook wants to auto-rewrite or deny the
 /// tool call, or `None` to pass through silently.
@@ -156,19 +205,17 @@ pub fn evaluate_pre_tool_use_with_target(
     let input_obj = tool_input.as_object()?;
     let (cmd_key, command) = if let Some(cmd) = input_obj.get("command").and_then(Value::as_str) {
         ("command", cmd)
+    } else if let Some(cmd) = input_obj.get("CommandLine").and_then(Value::as_str) {
+        ("CommandLine", cmd)
     } else if let Some(cmd) = input_obj.get("cmd").and_then(Value::as_str) {
         ("cmd", cmd)
     } else {
         return None;
     };
-    if command.trim().is_empty() {
-        return None;
-    }
 
-    let analysis = analyze_command(command, target, 0);
-    if !analysis.violations.is_empty() {
-        let reason = format_deny_reason(&analysis.violations);
-        return Some(
+    match inspect_command_with_target(command, target) {
+        CommandAction::Allow => None,
+        CommandAction::Deny { reason } => Some(
             json!({
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
@@ -177,29 +224,23 @@ pub fn evaluate_pre_tool_use_with_target(
                 }
             })
             .to_string(),
-        );
-    }
-
-    if !analysis.rewrites.is_empty() {
-        let rewritten = apply_rewrites(command, &analysis.rewrites)?;
-        if rewritten != command {
+        ),
+        CommandAction::Rewrite { command: rewritten, reason } => {
             let mut updated = input_obj.clone();
             updated.insert(cmd_key.to_string(), Value::String(rewritten));
-            return Some(
+            Some(
                 json!({
                     "hookSpecificOutput": {
                         "hookEventName": "PreToolUse",
                         "permissionDecision": "allow",
-                        "permissionDecisionReason": "multicc desktop guard: auto-rewrote direct screencapture to MultiCC Agent (mcu.sh) so macOS TCC does not prompt Screen Recording for multicc-gateway.",
+                        "permissionDecisionReason": reason,
                         "updatedInput": Value::Object(updated),
                     }
                 })
                 .to_string(),
-            );
+            )
         }
     }
-
-    None
 }
 
 fn is_shell_tool(name: &str) -> bool {
@@ -1004,6 +1045,42 @@ mod tests {
                 "cmd: {cmd}"
             );
         }
+    }
+
+    #[test]
+    fn handles_agy_run_command_and_direct_inspect_command() {
+        let agy_payload = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "run_command",
+            "tool_input": {
+                "CommandLine": "screencapture -x /tmp/agy.png",
+                "WaitMsBeforeAsync": 5000
+            }
+        })
+        .to_string();
+        let out = evaluate_pre_tool_use_with_target(&agy_payload, Some(&mcu_target()))
+            .expect("agy screencapture should rewrite");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        let h = &parsed["hookSpecificOutput"];
+        assert_eq!(h["permissionDecision"], "allow");
+        let updated = h["updatedInput"]["CommandLine"].as_str().unwrap();
+        assert!(updated.contains("mcu.sh") && updated.contains("/tmp/agy.png"));
+        assert_eq!(h["updatedInput"]["WaitMsBeforeAsync"], 5000);
+
+        match inspect_command_with_target("screencapture -x /tmp/direct.png", Some(&mcu_target())) {
+            CommandAction::Rewrite { command, .. } => {
+                assert!(command.contains("mcu.sh") && command.contains("/tmp/direct.png"));
+            }
+            other => panic!("expected Rewrite, got {other:?}"),
+        }
+        assert!(matches!(
+            inspect_command_with_target("osascript -e 'return 1'", Some(&mcu_target())),
+            CommandAction::Deny { .. }
+        ));
+        assert_eq!(
+            inspect_command_with_target("ls -la", Some(&mcu_target())),
+            CommandAction::Allow
+        );
     }
 
     #[test]

@@ -118,6 +118,19 @@ pub async fn run(ctx: &ToolContext, args: &Value) -> ToolOutput {
 
     let short_cmd: String = command.chars().take(60).collect();
 
+    let effective_command: std::borrow::Cow<'_, str> =
+        match multicc_core::desktop_guard::inspect_command(command) {
+            multicc_core::desktop_guard::CommandAction::Allow => {
+                std::borrow::Cow::Borrowed(command)
+            }
+            multicc_core::desktop_guard::CommandAction::Rewrite {
+                command: rewritten, ..
+            } => std::borrow::Cow::Owned(rewritten),
+            multicc_core::desktop_guard::CommandAction::Deny { reason } => {
+                return ToolOutput::err(reason, format!("bash blocked `{short_cmd}`"));
+            }
+        };
+
     #[cfg(unix)]
     let mut cmd = {
         let shell = if std::path::Path::new("/bin/bash").is_file() {
@@ -126,7 +139,7 @@ pub async fn run(ctx: &ToolContext, args: &Value) -> ToolOutput {
             "/bin/sh"
         };
         let mut c = tokio::process::Command::new(shell);
-        c.arg("-c").arg(command);
+        c.arg("-c").arg(effective_command.as_ref());
         c.process_group(0);
         c
     };
@@ -135,7 +148,8 @@ pub async fn run(ctx: &ToolContext, args: &Value) -> ToolOutput {
         use std::os::windows::process::CommandExt;
         let mut c = tokio::process::Command::new("cmd.exe");
         c.args(["/D", "/S", "/C"]);
-        c.as_std_mut().raw_arg(format!("\"{command}\""));
+        c.as_std_mut()
+            .raw_arg(format!("\"{}\"", effective_command.as_ref()));
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         c
     };
