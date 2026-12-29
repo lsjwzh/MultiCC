@@ -49,7 +49,10 @@ pub const MAX_WS_PAYLOAD: usize = 32 * 1024 * 1024;
 /// 大参数 MCP `tools/call` 拦成 413；这里放宽到仍小于 WSS 单帧上限的 24 MiB。
 pub const MAX_RELAY_HTTP_BODY: usize = 24 * 1024 * 1024;
 pub const START_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
-pub const HOST_EXEC_RPC_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// host_exec 超时级联中 Host 桥一段：比 Client 转发（610s）晚 10s 放弃，
+/// 内层 server 的 600s `timed_out` 响应能完整带回。完整级联见
+/// `cli_relay_client::HOST_EXEC_CLIENT_TIMEOUT` 的说明。
+pub const HOST_EXEC_RPC_TIMEOUT: Duration = Duration::from_secs(620);
 /// `dispatch_master(mode="sync")` 最长可等待 6 小时（21600s），留 60s 余量。
 pub const ROUTER_TOOL_RPC_TIMEOUT: Duration = Duration::from_secs(21_660);
 
@@ -91,7 +94,7 @@ pub fn build_cli_remote_guidance(
   * `host_edit_file` — exact search-and-replace edit on a file in the real machine (pass `path`, `old_text`, `new_text`, optional `replace_all`)\n\
   * `host_write_file` — write a file directly on the real machine (pass `path`, `content`)\n\
   * `host_view_image` — view an image file (png/jpeg/gif/webp) on the real machine as a native multimodal image\n\
-  * `host_run_command` — run shell commands (git, build, tests, grep, etc.) on the real machine (pass `command`, optional `cwd`, optional `timeout_seconds`)\n\
+  * `host_run_command` — run shell commands (git, build, tests, grep, etc.) on the real machine (pass `command`, optional `cwd`, optional `timeout_seconds`; for long-running commands pass `background: true` or `detach_after_seconds` and poll with `host_exec_poll` — never re-run a backgrounded command; an out-of-workspace `cwd` returns `awaiting_approval` with an approvalId to show the user)\n\
   * `host_info` — inspect real machine OS and workspace root mapping{router_note}\n\
 - If you spawn subagents, explicitly instruct them to use `multicc_host_exec` tools as well.\n\
 - Always pass relative paths (e.g. `src/main.rs`) or paths under `{local_root}`."
@@ -453,6 +456,10 @@ impl HostRelayBridge {
 
         let router = Router::new()
             .route("/exec", post(rpc_exec))
+            .route("/jobs/poll", post(rpc_job_poll))
+            .route("/jobs/kill", post(rpc_job_kill))
+            .route("/jobs/list", post(rpc_job_list))
+            .route("/approvals/list", post(rpc_approval_list))
             .route("/fs/read", post(rpc_read_file))
             .route("/fs/write", post(rpc_write_file))
             .route("/fs/edit", post(rpc_edit_file))
@@ -720,6 +727,34 @@ async fn rpc_read_file(
 ) -> axum::response::Response {
     forward_host_exec(state, headers, "/fs/read", body).await
 }
+async fn rpc_job_poll(
+    State(state): State<Arc<BridgeState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    forward_host_exec(state, headers, "/jobs/poll", body).await
+}
+async fn rpc_job_kill(
+    State(state): State<Arc<BridgeState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    forward_host_exec(state, headers, "/jobs/kill", body).await
+}
+async fn rpc_job_list(
+    State(state): State<Arc<BridgeState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    forward_host_exec(state, headers, "/jobs/list", body).await
+}
+async fn rpc_approval_list(
+    State(state): State<Arc<BridgeState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    forward_host_exec(state, headers, "/approvals/list", body).await
+}
 async fn rpc_write_file(
     State(state): State<Arc<BridgeState>>,
     headers: HeaderMap,
@@ -965,6 +1000,43 @@ async fn rpc_router_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn host_exec_bridge_forwards_management_routes_with_auth() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let bridge = HostRelayBridge::start(sender).await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for path in ["/jobs/poll", "/jobs/kill", "/jobs/list", "/approvals/list"] {
+            let url = format!("{}{path}", bridge.base_url());
+            let body = json!({"jobId": "example"});
+            let denied = client.post(&url).json(&body).send().await.unwrap();
+            assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+            let request = client
+                .post(url)
+                .bearer_auth(bridge.token())
+                .json(&body)
+                .send();
+            let respond = async {
+                let frame: Value = serde_json::from_str(&receiver.recv().await.unwrap()).unwrap();
+                assert_eq!(frame["path"], path);
+                assert_eq!(frame["body"], body);
+                bridge
+                    .handle()
+                    .handle_client_frame(&json!({
+                        "type":"host_exec_res","reqId":frame["reqId"],"body":{"ok":true}
+                    }))
+                    .await
+            };
+            let (response, forwarded) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(request, respond)
+            })
+            .await
+            .unwrap();
+            assert!(forwarded);
+            assert_eq!(response.unwrap().json::<Value>().await.unwrap()["ok"], true);
+        }
+        bridge.shutdown().await;
+    }
 
     #[test]
     fn valid_router_tool_names_reject_traversal_and_special_chars() {

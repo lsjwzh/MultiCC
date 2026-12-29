@@ -911,6 +911,9 @@ pub(super) fn admit_receipt(
     }
     if payload["intent"] == "answer" {
         request["options"]["userInputRequestId"] = payload["requestId"].clone();
+        if receipt["supervisorAnswer"] == true {
+            request["options"]["supervisorAnswer"] = Value::Bool(true);
+        }
     }
     let admitted = scheduler.with(|owner| admit_queue(owner, request.to_string()))?;
     if admitted["ok"] != true {
@@ -1358,6 +1361,10 @@ async fn claim(
             was_queued,
             origin_dispatch,
             answer: options["userInputRequestId"].is_string(),
+            user_answer_id: options["userInputRequestId"].as_str()
+                .filter(|_| !dispatch && options["supervisorAnswer"] != true
+                    && options["taskShellControl"]["intent"] == "answer")
+                .map(str::to_owned),
             task_start: if dispatch { payload["taskStart"] == true } else { !options["userInputRequestId"].is_string() },
             source: payload["taskSource"].as_str().or(options["taskSource"].as_str())
                 .or(payload["source"].as_str()).unwrap_or("orchestration").into(),
@@ -1388,6 +1395,7 @@ pub(super) struct Delivery {
     pub(super) source: String,
     pub prompt: String,
     pub answer: bool,
+    pub user_answer_id: Option<String>,
     pub role_prompt: Option<String>,
 }
 

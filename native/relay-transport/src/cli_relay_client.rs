@@ -34,7 +34,7 @@ use tokio_tungstenite::{
 
 use crate::cli_relay_bridge::{is_valid_router_tool_name, MAX_WS_PAYLOAD};
 use crate::cli_relay_mcp_tunnel::ClientMcpManager;
-use crate::host_exec::{generate_token, start_host_exec_server, HostExecServerConfig};
+use crate::host_exec::{generate_token, start_host_exec_server_with_router, HostExecServerConfig};
 use crate::router_mcp::{loopback_endpoint, CAPABILITY_HEADER, TOOL_PATH};
 use crate::ws_tls::Io;
 
@@ -392,17 +392,20 @@ where
         fields.insert("writerTurn".into(), json!(writer_turn));
     }
 
-    let (local_addr, server) = match start_host_exec_server(HostExecServerConfig {
-        local_root: turn.cwd.to_path_buf(),
-        remote_root: local_root,
-        file_mode: FILE_MODE_REMOTE_MCP.to_string(),
-        token: local_token.clone(),
-        data_root: data_root.map(Path::to_path_buf),
-        before_exec: None,
-        after_exec: None,
-        secrets: None,
-        router: None,
-    })
+    let (local_addr, server) = match start_host_exec_server_with_router(
+        HostExecServerConfig {
+            data_root: data_root.map(Path::to_path_buf),
+            local_root: turn.cwd.to_path_buf(),
+            remote_root: local_root,
+            file_mode: FILE_MODE_REMOTE_MCP.to_string(),
+            token: local_token.clone(),
+            before_exec: None,
+            after_exec: None,
+            secrets: None,
+            router: None,
+        },
+        router.clone(),
+    )
     .await
     {
         Ok(bound) => bound,
@@ -700,6 +703,7 @@ pub fn is_loopback_http_url(raw: &str) -> bool {
 /// Client 本地 MultiCC 编排层配置（从本机子进程环境读取，`capability` 永不离开 Client）。
 #[derive(Debug, Clone)]
 pub struct LocalRouterConfig {
+    pub approved_question_id: String,
     pub base_url: String,
     pub capability: String,
     pub session_id: String,
@@ -709,8 +713,12 @@ pub struct LocalRouterConfig {
 }
 
 impl LocalRouterConfig {
-    pub fn process_env(&self) -> [(&'static str, &str); 6] {
+    pub fn process_env(&self) -> [(&'static str, &str); 7] {
         [
+            (
+                "MULTICC_HOST_EXEC_APPROVED_QUESTION",
+                &self.approved_question_id,
+            ),
             ("MULTICC_SESSION_ID", &self.session_id),
             ("MULTICC_BASE_URL", &self.base_url),
             ("MULTICC_TURN_ID", &self.turn_id),
@@ -736,6 +744,8 @@ impl LocalRouterConfig {
         Some(Self {
             base_url,
             capability,
+            approved_question_id: std::env::var("MULTICC_HOST_EXEC_APPROVED_QUESTION")
+                .unwrap_or_default(),
             session_id: std::env::var("MULTICC_SESSION_ID").unwrap_or_default(),
             turn_id: std::env::var("MULTICC_TURN_ID").unwrap_or_default(),
             origin_dispatch_id: std::env::var("MULTICC_ORIGIN_DISPATCH_ID").unwrap_or_default(),
@@ -1015,6 +1025,13 @@ pub async fn dial_relay_ws(
     }
 }
 
+/// host_exec 转发链的超时级联（每跳比内层多 10s 宽限，确保内层
+/// `timed_out` 结构化响应能逐层带回，而不是在外层先收到 504）：
+/// server 内核 clamp 600s（`multicc_core::host_exec::MAX_TIMEOUT_MS`）
+/// < 本 Client HTTP 610s < Host 桥 `HOST_EXEC_RPC_TIMEOUT` 620s
+/// < stdio MCP 进程 630s < Codex `tool_timeout_sec` 640s。
+pub const HOST_EXEC_CLIENT_TIMEOUT: Duration = Duration::from_secs(610);
+
 /// Client 侧 RPC 分发器：处理来自 Host 的 `host_exec_req`、`router_tool_req`、`router_tool_abort` 与 `mcp_rpc_req`。
 pub struct ClientRpcDispatcher {
     local_exec_port: u16,
@@ -1044,7 +1061,7 @@ impl ClientRpcDispatcher {
         let http_exec = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(10 * 60))
+            .timeout(HOST_EXEC_CLIENT_TIMEOUT)
             .build()
             .expect("reqwest loopback exec client");
         // router tools 支持长时间 sync dispatch_master（最长 6 小时），仅在断连或 abort 时取消。
@@ -1177,7 +1194,16 @@ impl ClientRpcDispatcher {
         tokio::spawn(async move {
             let allowed = matches!(
                 path.as_str(),
-                "/exec" | "/fs/read" | "/fs/write" | "/fs/edit" | "/fs/list" | "/fs/view_image"
+                "/exec"
+                    | "/fs/read"
+                    | "/fs/write"
+                    | "/fs/edit"
+                    | "/fs/list"
+                    | "/fs/view_image"
+                    | "/jobs/poll"
+                    | "/jobs/kill"
+                    | "/jobs/list"
+                    | "/approvals/list"
             );
             if !allowed {
                 let _ = tx_reply.send(
@@ -1392,6 +1418,7 @@ mod tests {
     #[test]
     fn start_frame_json_redacts_capability_and_base_url() {
         let cfg = LocalRouterConfig {
+            approved_question_id: "local-only-question".into(),
             base_url: "http://127.0.0.1:3000".into(),
             capability: "super_secret_cap_token".into(),
             session_id: "sess-1".into(),
@@ -1402,6 +1429,7 @@ mod tests {
         let payload = cfg.to_start_frame_json();
         let serialized = payload.to_string();
         assert!(!serialized.contains("super_secret_cap_token"));
+        assert!(!serialized.contains("local-only-question"));
         assert!(!serialized.contains("127.0.0.1"));
         assert_eq!(payload["enabled"], true);
         assert_eq!(payload["sessionId"], "sess-1");

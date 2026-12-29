@@ -1180,6 +1180,18 @@ async fn input(
         chat_ws_control::Action::Continue => {}
     }
     let prompt = store::optional_text(&message, "text");
+    if !permission.is_empty()
+        && prompt
+            .as_deref()
+            .is_some_and(multicc_relay_transport::host_exec::is_allow_once_answer)
+        && message.get("userInputRequestId").is_some()
+    {
+        host.send(
+            connection,
+            error_frame("forbidden", "共享会话不能批准主机越界执行"),
+        );
+        return;
+    }
     use chat_ws_control::Command;
     let command = chat_ws_control::command(
         kind,
