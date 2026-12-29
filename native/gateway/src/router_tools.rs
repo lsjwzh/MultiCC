@@ -368,7 +368,9 @@ async fn call_desktop_agent(
                     "Running MultiCC Agent did not confirm displayIndex selection (predates multi-display snap); rebuild/restart MultiCC Agent before targeting secondary displays.",
                 ));
             }
-            if is_snap && parsed.get("ok") == Some(&Value::Bool(true)) && parsed.get("path").is_none()
+            if is_snap
+                && parsed.get("ok") == Some(&Value::Bool(true))
+                && parsed.get("path").is_none()
             {
                 parsed["path"] = payload["path"].clone();
             }
@@ -479,6 +481,7 @@ pub struct Lease {
 impl Lease {
     pub(crate) fn local_config(&self) -> LocalRouterConfig {
         LocalRouterConfig {
+            approved_question_id: String::new(),
             base_url: self.base_url.clone(),
             capability: self.token.clone(),
             session_id: self.turn.session_id.clone(),

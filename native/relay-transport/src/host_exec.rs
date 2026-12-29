@@ -10,13 +10,14 @@ use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -35,7 +36,15 @@ use multicc_core::js::JsString;
 use multicc_core::vault_store::{valid_name, EXCLUDED};
 
 use crate::cli_relay_attachments::{image_media_type_for_path, MAX_RELAY_IMAGE_BYTES};
+use crate::cli_relay_client::LocalRouterConfig;
 use crate::cli_relay_skills::{client_home_dir, default_readonly_skill_roots};
+
+mod approval;
+mod jobs;
+
+pub use approval::ALLOW_ONCE;
+use approval::{load_approval_meta, ApprovalMeta};
+use jobs::read_tail;
 
 pub type AsyncHook =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
@@ -85,7 +94,89 @@ struct ServerState {
     secrets: Option<SecretEnvHook>,
     router: Option<HostExecRouter>,
     exec_lock: Mutex<()>,
+    /// 后台作业与越界审批记录目录（0o700、owner 校验，按 workspace+session 隔离）。
+    jobs_dir: PathBuf,
+    approvals_dir: PathBuf,
+    /// 本机网关问答通道：越界审批卡的推送与一次性消费校验都走这里。
+    local_router: Option<LocalRouterConfig>,
 }
+
+const JOB_TAIL_BYTES: usize = 64 * 1024;
+/// 后台作业轮询等待上限（单次请求内）。
+const JOB_POLL_MAX_WAIT_MS: u64 = 55_000;
+/// 越界审批记录有效期（24 小时）。
+const APPROVAL_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn new_prefixed_id(prefix: &str) -> Result<String, String> {
+    let token = generate_token()?;
+    Ok(format!("{prefix}-{}", &token[..32]))
+}
+
+fn valid_prefixed_id(id: &str, prefix: &str) -> bool {
+    id.strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|hex| {
+            hex.len() == 32
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+}
+
+fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
+    let tmp = path.with_extension("json.tmp");
+    let text = serde_json::to_string(value).map_err(|err| err.to_string())?;
+    std::fs::write(&tmp, text).map_err(|err| err.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|err| err.to_string())
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JobMeta {
+    job_id: String,
+    command: String,
+    cwd: String,
+    pid: u32,
+    started_at_ms: u64,
+    finished_at_ms: Option<u64>,
+    status: String,
+    exit_code: Option<i32>,
+    local_root: String,
+}
+
+fn save_job_meta(dir: &Path, meta: &JobMeta) -> Result<(), String> {
+    let value = serde_json::to_value(meta).map_err(|err| err.to_string())?;
+    write_json_atomic(&dir.join(format!("{}.json", meta.job_id)), &value)
+}
+
+async fn load_job_meta(dir: &Path, job_id: &str) -> Option<JobMeta> {
+    let text = tokio::fs::read_to_string(dir.join(format!("{job_id}.json")))
+        .await
+        .ok()?;
+    let meta: JobMeta = serde_json::from_str(&text).ok()?;
+    (meta.job_id == job_id).then_some(meta)
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JobPollRequest {
+    job_id: String,
+    wait_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JobIdRequest {
+    job_id: String,
+}
+
+
 
 /// 生成 256-bit 随机十六进制 Bearer Token（每回合一次性使用）。
 pub fn generate_token() -> Result<String, String> {
@@ -558,6 +649,7 @@ async fn handle_info(State(state): State<Arc<ServerState>>, headers: HeaderMap) 
             "remoteRoot": state.remote_root,
             "fileMode": state.file_mode,
             "managedRoots": managed_roots,
+            "outOfJailApproval": state.local_router.is_some(),
         })),
     )
         .into_response()
@@ -580,14 +672,18 @@ async fn handle_exec(
     }
 
     let resolved_cwd = match resolve_exec_cwd(req.cwd.as_deref(), &state) {
-        Ok(dir) => dir,
-        Err(err) => {
+        Ok(_) if req.approval_id.is_some() => {
             return (
                 StatusCode::FORBIDDEN,
-                Json(json!({ "ok": false, "error": err })),
+                Json(json!({"ok":false,"error":"审批编号仅适用于原越界目录"})),
             )
                 .into_response();
         }
+        Ok(dir) => dir,
+        Err(reason) => match approval::authorize_cwd(&state, &req, reason).await {
+            Ok(dir) => dir,
+            Err(response) => return response,
+        },
     };
 
     let _guard = state.exec_lock.lock().await;
@@ -606,6 +702,8 @@ async fn handle_exec(
                     duration_ms: started.elapsed().as_millis() as u64,
                     resolved_cwd: resolved_cwd.to_string_lossy().into_owned(),
                     error: Some(format!("命令执行前同步失败: {err}")),
+                    status: None,
+                    job_id: None,
                 }),
             )
                 .into_response();
@@ -657,11 +755,67 @@ async fn handle_exec(
                     duration_ms: started.elapsed().as_millis() as u64,
                     resolved_cwd: resolved_cwd.to_string_lossy().into_owned(),
                     error: Some("blocked by multicc desktop guard".to_string()),
+                    status: None,
+                    job_id: None,
                 }),
             )
                 .into_response();
         }
     };
+
+    // 后台模式（显式 background 或设 detach_after_ms）：输出直接落盘、
+    // 进程进独立进程组，等待者任务在旁写退出码，回合结束/断线都不杀进程。
+    let background_requested = req.background || req.detach_after_ms.is_some();
+    let detach_after_ms = req.detach_after_ms.map(|v| v.min(600_000));
+    let mut bg_job_id: Option<String> = None;
+    let mut bg_out_file: Option<std::fs::File> = None;
+    let mut bg_err_file: Option<std::fs::File> = None;
+    if background_requested {
+        let job_id = match new_prefixed_id("job") {
+            Ok(id) => id,
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"ok":false,"error":err})),
+                )
+                    .into_response()
+            }
+        };
+        let out_path = state.jobs_dir.join(format!("{job_id}.out.log"));
+        let err_path = state.jobs_dir.join(format!("{job_id}.err.log"));
+        let make_file = |path: &Path| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+        };
+        match (make_file(&out_path), make_file(&err_path)) {
+            (Ok(out), Ok(err)) => {
+                bg_job_id = Some(job_id);
+                bg_out_file = Some(out);
+                bg_err_file = Some(err);
+            }
+            (Err(err), _) | (_, Err(err)) => {
+                let detail = err.to_string();
+                return (
+                    StatusCode::OK,
+                    Json(HostExecResponse {
+                        ok: false,
+                        exit_code: None,
+                        timed_out: false,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        resolved_cwd: resolved_cwd.to_string_lossy().into_owned(),
+                        error: Some(format!("无法创建后台作业输出文件: {detail}")),
+                        status: None,
+                        job_id: None,
+                    }),
+                )
+                    .into_response();
+            }
+        }
+    }
 
     let timeout_ms = clamp_timeout_ms(req.timeout_ms);
     #[cfg(windows)]
@@ -692,11 +846,17 @@ async fn handle_exec(
             c
         }
     };
+    #[cfg(unix)]
+    if let Some(id) = &bg_job_id {
+        cmd = jobs::supervisor(cmd, &state.jobs_dir, id);
+    }
     cmd.current_dir(&resolved_cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(!background_requested)
+        .env_remove("MULTICC_HOST_EXEC_APPROVED_QUESTION");
+    cmd
         .env_remove("MULTICC_AGY_REMOTE_ACCOUNT_JSON")
         .env_remove("MULTICC_DATA_ROOT")
         .env_remove("MULTICC_HOST_EXEC_IDENTITY")
@@ -765,7 +925,13 @@ async fn handle_exec(
         }
         forms.push(value);
     }
-    let redactions = normalize_secrets(forms);
+    let redactions = normalize_secrets(forms.iter().cloned());
+
+    let capture_logs = background_requested && !forms.is_empty();
+    if background_requested && !capture_logs {
+        cmd.stdout(Stdio::from(bg_out_file.take().unwrap()))
+            .stderr(Stdio::from(bg_err_file.take().unwrap()));
+    }
 
     let child = match cmd.spawn() {
         Ok(child) => child,
@@ -781,11 +947,139 @@ async fn handle_exec(
                     duration_ms: started.elapsed().as_millis() as u64,
                     resolved_cwd: resolved_cwd.to_string_lossy().into_owned(),
                     error: Some(format!("无法启动本机命令: {err}")),
+                    status: None,
+                    job_id: None,
                 }),
             )
                 .into_response();
         }
     };
+
+    if let Some(job_id) = bg_job_id.clone() {
+        let out_path = state.jobs_dir.join(format!("{job_id}.out.log"));
+        let err_path = state.jobs_dir.join(format!("{job_id}.err.log"));
+        let meta = JobMeta {
+            job_id: job_id.clone(),
+            command: redact_output(effective_command.as_bytes(), &redactions),
+            cwd: resolved_cwd.to_string_lossy().into_owned(),
+            pid: child.id().unwrap_or(0),
+            started_at_ms: now_ms(),
+            finished_at_ms: None,
+            status: "running".to_string(),
+            exit_code: None,
+            local_root: state.local_root.to_string_lossy().into_owned(),
+        };
+        let mut child = child;
+        if let Err(error) = save_job_meta(&state.jobs_dir, &meta) {
+            #[cfg(unix)]
+            if meta.pid > 1 {
+                unsafe {
+                    libc::kill(-(meta.pid as i32), libc::SIGKILL);
+                }
+            }
+            let _ = child.kill().await;
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"ok":false,"error":error})),
+            )
+                .into_response();
+        }
+        let waiter_dir = state.jobs_dir.clone();
+        let after_exec = state.after_exec.clone();
+        tokio::spawn(async move {
+            let mut meta = meta;
+            let status = if capture_logs {
+                let stdout = child.stdout.take().unwrap();
+                let stderr = child.stderr.take().unwrap();
+                let out_filter =
+                    multicc_core::exact_secret::StreamRedactor::new(forms.iter().cloned());
+                let err_filter = multicc_core::exact_secret::StreamRedactor::new(forms);
+                let (status, out, err) = tokio::join!(
+                    child.wait(),
+                    jobs::capture(stdout, bg_out_file.unwrap(), out_filter),
+                    jobs::capture(stderr, bg_err_file.unwrap(), err_filter)
+                );
+                if out.is_err() || err.is_err() {
+                    eprintln!("host_exec: incomplete logs for {}", meta.job_id);
+                }
+                status
+            } else {
+                child.wait().await
+            };
+            if let Some(hook) = after_exec {
+                if hook().await.is_err() {
+                    eprintln!("host_exec: post-command sync failed for {}", meta.job_id);
+                }
+            }
+            meta.status = "done".to_string();
+            meta.finished_at_ms = Some(now_ms());
+            meta.exit_code = status.ok().and_then(|status| status.code());
+            if save_job_meta(&waiter_dir, &meta).is_err() {
+                eprintln!(
+                    "host_exec: failed to persist exit status for {}",
+                    meta.job_id
+                );
+            }
+        });
+        let resolved = resolved_cwd.to_string_lossy().into_owned();
+        if req.background {
+            return (
+                StatusCode::OK,
+                Json(HostExecResponse {
+                    ok: true,
+                    exit_code: None,
+                    timed_out: false,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    resolved_cwd: resolved,
+                    error: None,
+                    status: Some("running".to_string()),
+                    job_id: Some(job_id),
+                }),
+            )
+                .into_response();
+        }
+        // detach_after 窗口：在前台等到完成或窗口到期，剩下的继续在后台跑。
+        let detach_ms = detach_after_ms.unwrap_or(0);
+        let deadline = Instant::now() + Duration::from_millis(detach_ms);
+        let mut done_meta: Option<JobMeta> = None;
+        loop {
+            match load_job_meta(&state.jobs_dir, &job_id).await {
+                Some(meta) if meta.status == "done" => {
+                    done_meta = Some(meta);
+                    break;
+                }
+                _ => {}
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let (stdout, _) = read_tail(&out_path).await;
+        let (stderr, _) = read_tail(&err_path).await;
+        let (status, exit_code) = match done_meta {
+            Some(meta) => ("completed".to_string(), meta.exit_code),
+            None => ("running".to_string(), None),
+        };
+        return (
+            StatusCode::OK,
+            Json(HostExecResponse {
+                ok: true,
+                exit_code,
+                timed_out: false,
+                stdout,
+                stderr,
+                duration_ms: started.elapsed().as_millis() as u64,
+                resolved_cwd: resolved,
+                error: None,
+                status: Some(status),
+                job_id: Some(job_id),
+            }),
+        )
+            .into_response();
+    }
 
     let (ok, exit_code, timed_out, stdout, stderr, mut error) =
         match tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait_with_output())
@@ -841,7 +1135,211 @@ async fn handle_exec(
             duration_ms: started.elapsed().as_millis() as u64,
             resolved_cwd: resolved_cwd.to_string_lossy().into_owned(),
             error,
+            status: None,
+            job_id: None,
         }),
+    )
+        .into_response()
+}
+
+
+fn job_not_found(job_id: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "ok": false, "error": format!("找不到后台作业: {job_id}") })),
+    )
+        .into_response()
+}
+
+async fn handle_job_poll(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(req): Json<JobPollRequest>,
+) -> Response {
+    if let Some(resp) = unauthorized_response(&headers, &state.token) {
+        return resp;
+    }
+    if !valid_prefixed_id(&req.job_id, "job") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "jobId 格式无效" })),
+        )
+            .into_response();
+    }
+    let wait_ms = req.wait_ms.unwrap_or(0).min(JOB_POLL_MAX_WAIT_MS);
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let mut meta = match load_job_meta(&state.jobs_dir, &req.job_id).await {
+        Some(meta) => meta,
+        None => return job_not_found(&req.job_id),
+    };
+    while meta.status == "running" && Instant::now() < deadline {
+        let has_exit = state.jobs_dir.join(format!("{}.exit", req.job_id)).exists();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        match load_job_meta(&state.jobs_dir, &req.job_id).await {
+            Some(fresh) => meta = fresh,
+            None => break,
+        }
+        if has_exit {
+            jobs::refresh(&state.jobs_dir, &mut meta).await;
+        }
+    }
+    jobs::refresh(&state.jobs_dir, &mut meta).await;
+    let status = &meta.status;
+    let out_path = state.jobs_dir.join(format!("{}.out.log", req.job_id));
+    let err_path = state.jobs_dir.join(format!("{}.err.log", req.job_id));
+    let (stdout_tail, stdout_bytes) = read_tail(&out_path).await;
+    let (stderr_tail, stderr_bytes) = read_tail(&err_path).await;
+    let end_ms = meta.finished_at_ms.unwrap_or_else(now_ms);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "jobId": meta.job_id,
+            "status": status,
+            "exitCode": meta.exit_code,
+            "command": meta.command,
+            "cwd": meta.cwd,
+            "pid": meta.pid,
+            "startedAtMs": meta.started_at_ms,
+            "finishedAtMs": meta.finished_at_ms,
+            "durationMs": end_ms.saturating_sub(meta.started_at_ms),
+            "stdoutTail": stdout_tail,
+            "stderrTail": stderr_tail,
+            "stdoutBytes": stdout_bytes,
+            "stderrBytes": stderr_bytes,
+        })),
+    )
+        .into_response()
+}
+
+async fn handle_job_kill(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(req): Json<JobIdRequest>,
+) -> Response {
+    if let Some(resp) = unauthorized_response(&headers, &state.token) {
+        return resp;
+    }
+    if !valid_prefixed_id(&req.job_id, "job") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "jobId 格式无效" })),
+        )
+            .into_response();
+    }
+    let Some(meta) = load_job_meta(&state.jobs_dir, &req.job_id).await else {
+        return job_not_found(&req.job_id);
+    };
+    if meta.status == "done" {
+        return (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "jobId": meta.job_id, "status": "done" })),
+        )
+            .into_response();
+    }
+    #[cfg(unix)]
+    let signaled = meta.job_id == req.job_id
+        && jobs::owns_group(&meta).await
+        && unsafe { libc::kill(-(meta.pid as i32), libc::SIGTERM) == 0 };
+    #[cfg(not(unix))]
+    let signaled = Command::new("taskkill")
+        .args(["/PID", &meta.pid.to_string(), "/T", "/F"])
+        .status()
+        .await
+        .is_ok_and(|status| status.success());
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": signaled,
+            "jobId": meta.job_id,
+            "status": if signaled {
+                "killing".to_string()
+            } else {
+                meta.status.clone()
+            },
+            "error": if signaled { "" } else { "终止信号发送失败" },
+        })),
+    )
+        .into_response()
+}
+
+async fn handle_job_list(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
+    if let Some(resp) = unauthorized_response(&headers, &state.token) {
+        return resp;
+    }
+    let local_root = state.local_root.to_string_lossy().into_owned();
+    let mut jobs: Vec<JobMeta> = Vec::new();
+    if let Ok(mut rd) = tokio::fs::read_dir(&state.jobs_dir).await {
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let stem = entry
+                .file_name()
+                .to_string_lossy()
+                .trim_end_matches(".json")
+                .to_string();
+            if !valid_prefixed_id(&stem, "job") {
+                continue;
+            }
+            if let Some(meta) = load_job_meta(&state.jobs_dir, &stem).await {
+                if meta.local_root == local_root {
+                    jobs.push(meta);
+                }
+            }
+        }
+    }
+    jobs.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms));
+    jobs.truncate(50);
+    for meta in &mut jobs {
+        jobs::refresh(&state.jobs_dir, meta).await;
+    }
+    let jobs: Vec<Value> = jobs
+        .iter()
+        .map(|meta| {
+            json!({
+                "jobId": meta.job_id,
+                "status": meta.status,
+                "exitCode": meta.exit_code,
+                "command": meta.command,
+                "cwd": meta.cwd,
+                "startedAtMs": meta.started_at_ms,
+                "finishedAtMs": meta.finished_at_ms,
+            })
+        })
+        .collect();
+    (StatusCode::OK, Json(json!({ "ok": true, "jobs": jobs }))).into_response()
+}
+
+async fn handle_approval_list(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(resp) = unauthorized_response(&headers, &state.token) {
+        return resp;
+    }
+    let mut approvals: Vec<ApprovalMeta> = Vec::new();
+    if let Ok(mut rd) = tokio::fs::read_dir(&state.approvals_dir).await {
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let stem = entry
+                .file_name()
+                .to_string_lossy()
+                .trim_end_matches(".json")
+                .to_string();
+            if !valid_prefixed_id(&stem, "appr") {
+                continue;
+            }
+            if let Some(meta) = load_approval_meta(&state.approvals_dir, &stem).await {
+                approvals.push(meta);
+            }
+        }
+    }
+    approvals.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+    approvals.truncate(50);
+    let approvals: Vec<Value> = approvals
+        .iter()
+        .map(|meta| serde_json::to_value(meta).unwrap_or(Value::Null))
+        .collect();
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "approvals": approvals })),
     )
         .into_response()
 }
@@ -1159,10 +1657,25 @@ fn redact_output(output: &[u8], secrets: &Secrets) -> String {
 pub async fn start_host_exec_server(
     config: HostExecServerConfig,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), String> {
+    start_host_exec_server_with_router(config, None).await
+}
+
+pub async fn start_host_exec_server_with_router(
+    config: HostExecServerConfig,
+    local_router: Option<LocalRouterConfig>,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), String> {
     let canonical_root = std::fs::canonicalize(&config.local_root).ok();
     let canonical_temp_dir = std::fs::canonicalize(std::env::temp_dir()).ok();
     let managed_roots = load_managed_roots(&config.local_root, config.data_root.as_deref());
     let readonly_roots = default_readonly_skill_roots();
+    let session = local_router
+        .as_ref()
+        .map(|cfg| cfg.session_id.as_str())
+        .filter(|id| !id.is_empty())
+        .unwrap_or(&config.token);
+    let jobs_dir = jobs::jobs_base_dir(&config.local_root, session)?;
+    let approvals_dir = jobs_dir.join("approvals");
+    jobs::private_dir(&approvals_dir)?;
     let state = Arc::new(ServerState {
         local_root: config.local_root,
         canonical_root,
@@ -1177,12 +1690,19 @@ pub async fn start_host_exec_server(
         secrets: config.secrets,
         router: config.router,
         exec_lock: Mutex::new(()),
+        jobs_dir,
+        approvals_dir,
+        local_router,
     });
 
     let app = Router::new()
         .route("/health", get(handle_health))
         .route("/info", get(handle_info))
         .route("/exec", post(handle_exec))
+        .route("/jobs/poll", post(handle_job_poll))
+        .route("/jobs/kill", post(handle_job_kill))
+        .route("/jobs/list", post(handle_job_list))
+        .route("/approvals/list", post(handle_approval_list))
         .route("/fs/read", post(handle_fs_read))
         .route("/fs/write", post(handle_fs_write))
         .route("/fs/edit", post(handle_fs_edit))
@@ -1202,8 +1722,11 @@ pub async fn start_host_exec_server(
     Ok((addr, handle))
 }
 
-/// Rust 原生 stdio MCP server（`multicc-gateway host-exec-mcp`），供已安装 `multicc-gateway`
-/// 的远端机器零 Node 依赖运行；协议与 `render_remote_mcp_script()` 完全一致。
+/// stdio MCP 进程的 HTTP 超时，级联中位于 Host 桥（620s）之外一层：
+/// 比桥晚 10s 放弃，让桥层回送的响应能完整到达。完整级联见
+/// `cli_relay_client::HOST_EXEC_CLIENT_TIMEOUT` 的说明。
+pub const HOST_MCP_HTTP_TIMEOUT: Duration = Duration::from_secs(630);
+
 pub async fn serve_mcp_stdio() -> i32 {
     let base_url = std::env::var("MULTICC_HOST_EXEC_URL")
         .unwrap_or_default()
@@ -1218,21 +1741,24 @@ pub async fn serve_mcp_stdio() -> i32 {
 
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(610))
+        .timeout(HOST_MCP_HTTP_TIMEOUT)
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
     let mut tools = vec![
         json!({
             "name": "host_run_command",
-            "description": format!("Execute a shell command on the user's REAL local development machine ({host_os})."),
+            "description": format!("Execute a shell command on the user's REAL local development machine ({host_os}). For long-running commands set background=true (returns immediately with a job_id) or detach_after_seconds (waits that long, then continues in background); poll with host_exec_poll instead of re-running."),
             "inputSchema": {
                 "type": "object",
                 "required": ["command"],
                 "properties": {
                     "command": { "type": "string" },
                     "cwd": { "type": "string" },
-                    "timeout_seconds": { "type": "number" }
+                    "timeout_seconds": { "type": "number" },
+                    "background": { "type": "boolean" },
+                    "detach_after_seconds": { "type": "number" },
+                    "approval_id": { "type": "string" }
                 }
             }
         }),
@@ -1251,6 +1777,39 @@ pub async fn serve_mcp_stdio() -> i32 {
                     "path": { "type": "string" }
                 }
             }
+        }),
+        json!({
+            "name": "host_exec_poll",
+            "description": "Poll a background job started by host_run_command. Returns status (running/done/orphaned), exit code and redacted stdout/stderr tails. Optionally waits up to wait_seconds for completion.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["job_id"],
+                "properties": {
+                    "job_id": { "type": "string" },
+                    "wait_seconds": { "type": "number" }
+                }
+            }
+        }),
+        json!({
+            "name": "host_exec_kill",
+            "description": "Terminate a running background job (process group).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["job_id"],
+                "properties": {
+                    "job_id": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "host_exec_list_jobs",
+            "description": "List background jobs for this workspace, newest first.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "host_exec_list_approvals",
+            "description": "List out-of-jail execution approval records (awaiting_approval / consumed).",
+            "inputSchema": { "type": "object", "properties": {} }
         }),
     ];
     if file_mode == "remote_mcp" {
@@ -1435,10 +1994,17 @@ async fn call_mcp_tool(
                 .get("timeout_seconds")
                 .and_then(Value::as_f64)
                 .map(|s| (s * 1000.0).round().clamp(1000.0, 600_000.0) as u64);
+            let detach_after_ms = args
+                .get("detach_after_seconds")
+                .and_then(Value::as_f64)
+                .map(|s| (s * 1000.0).round().clamp(0.0, 600_000.0) as u64);
             let body = json!({
                 "command": args.get("command").and_then(Value::as_str).unwrap_or(""),
                 "cwd": args.get("cwd").and_then(Value::as_str),
                 "timeoutMs": timeout_ms,
+                "background": args.get("background").and_then(Value::as_bool).unwrap_or(false),
+                "detachAfterMs": detach_after_ms,
+                "approvalId": args.get("approval_id").and_then(Value::as_str),
             });
             match post_json("/exec", body).await {
                 Ok(res) => {
@@ -1452,7 +2018,19 @@ async fn call_mcp_tool(
                         .get("resolvedCwd")
                         .and_then(Value::as_str)
                         .unwrap_or(local_root);
-                    let mut parts = vec![if timed_out {
+                    let status_str = res.get("status").and_then(Value::as_str).unwrap_or("");
+                    let job_id_str = res.get("jobId").and_then(Value::as_str).unwrap_or("");
+                    let approval_id_str =
+                        res.get("approvalId").and_then(Value::as_str).unwrap_or("");
+                    let mut parts = vec![if status_str == "running" {
+                        format!(
+                            "Command running in background (job_id={job_id_str}, cwd: {cwd}). Poll with host_exec_poll; do not re-run the command."
+                        )
+                    } else if status_str == "awaiting_approval" {
+                        format!(
+                            "Command NOT executed: awaiting user approval (approvalId={approval_id_str}, cwd: {cwd}). Show the approval question to the user and end the turn; after the user confirms, retry in a later turn with approval_id."
+                        )
+                    } else if timed_out {
                         format!("Command timed out after {dur}ms (cwd: {cwd})")
                     } else {
                         format!(
@@ -1493,6 +2071,61 @@ async fn call_mcp_tool(
                 }),
             }
         }
+        "host_exec_poll" => {
+            let wait_ms = args
+                .get("wait_seconds")
+                .and_then(Value::as_f64)
+                .map(|s| (s * 1000.0).round().clamp(0.0, 55_000.0) as u64);
+            let body = json!({
+                "jobId": args.get("job_id").and_then(Value::as_str).unwrap_or(""),
+                "waitMs": wait_ms,
+            });
+            match post_json("/jobs/poll", body).await {
+                Ok(res) => json!({
+                    "isError": res.get("ok").and_then(Value::as_bool) != Some(true),
+                    "content": [{ "type": "text", "text": serde_json::to_string_pretty(&res).unwrap_or_default() }]
+                }),
+                Err(err) => json!({
+                    "isError": true,
+                    "content": [{ "type": "text", "text": format!("Error: {err}") }]
+                }),
+            }
+        }
+        "host_exec_kill" => {
+            let body = json!({
+                "jobId": args.get("job_id").and_then(Value::as_str).unwrap_or(""),
+            });
+            match post_json("/jobs/kill", body).await {
+                Ok(res) => json!({
+                    "isError": res.get("ok").and_then(Value::as_bool) != Some(true),
+                    "content": [{ "type": "text", "text": serde_json::to_string_pretty(&res).unwrap_or_default() }]
+                }),
+                Err(err) => json!({
+                    "isError": true,
+                    "content": [{ "type": "text", "text": format!("Error: {err}") }]
+                }),
+            }
+        }
+        "host_exec_list_jobs" => match post_json("/jobs/list", json!({})).await {
+            Ok(res) => json!({
+                "isError": res.get("ok").and_then(Value::as_bool) != Some(true),
+                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&res).unwrap_or_default() }]
+            }),
+            Err(err) => json!({
+                "isError": true,
+                "content": [{ "type": "text", "text": format!("Error: {err}") }]
+            }),
+        },
+        "host_exec_list_approvals" => match post_json("/approvals/list", json!({})).await {
+            Ok(res) => json!({
+                "isError": res.get("ok").and_then(Value::as_bool) != Some(true),
+                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&res).unwrap_or_default() }]
+            }),
+            Err(err) => json!({
+                "isError": true,
+                "content": [{ "type": "text", "text": format!("Error: {err}") }]
+            }),
+        },
         "host_read_file" => {
             let body = json!({
                 "path": args.get("path").and_then(Value::as_str).unwrap_or(""),
@@ -2332,5 +2965,366 @@ mod tests {
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_exec_background_job_lifecycle_detach_and_kill() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-host-exec-bg-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = generate_token().unwrap();
+        let (addr, handle) = start_host_exec_server(HostExecServerConfig {
+            local_root: dir.clone(),
+            remote_root: "/remote/ws/demo".to_string(),
+            file_mode: "remote_mcp".to_string(),
+            token: token.clone(),
+            before_exec: None,
+            after_exec: None,
+            secrets: None,
+            router: None,
+        })
+        .await
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+        let auth = format!("Bearer {token}");
+        let post_val = |url: String, body: Value| {
+            let c = client.clone();
+            let a = auth.clone();
+            async move {
+                c.post(url)
+                    .header("Authorization", a)
+                    .header("Content-Type", "application/json")
+                    .body(serde_json::to_vec(&body).unwrap())
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // 显式后台：立即返回 running + jobId，轮询等到完成并拿到输出尾。
+        let started: Value = serde_json::from_slice(
+            &post_val(
+                format!("{base}/exec"),
+                json!({ "command": "sleep 0.4; echo bg-done", "background": true }),
+            )
+            .await
+            .bytes()
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(started["ok"], true);
+        assert_eq!(started["status"], "running");
+        let job_id = started["jobId"].as_str().unwrap().to_string();
+        assert!(job_id.starts_with("job-"));
+
+        let polled: Value = serde_json::from_slice(
+            &post_val(
+                format!("{base}/jobs/poll"),
+                json!({ "jobId": job_id, "waitMs": 5000 }),
+            )
+            .await
+            .bytes()
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(polled["status"], "done");
+        assert_eq!(polled["exitCode"], 0);
+        assert!(polled["stdoutTail"].as_str().unwrap().contains("bg-done"));
+
+        // detach_after 窗口：先返回 running，之后轮询完成。
+        let detached: Value = serde_json::from_slice(
+            &post_val(
+                format!("{base}/exec"),
+                json!({ "command": "sleep 0.4; echo detach-done", "detachAfterMs": 50 }),
+            )
+            .await
+            .bytes()
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(detached["status"], "running");
+        let detach_job = detached["jobId"].as_str().unwrap().to_string();
+        let polled2: Value = serde_json::from_slice(
+            &post_val(
+                format!("{base}/jobs/poll"),
+                json!({ "jobId": detach_job, "waitMs": 5000 }),
+            )
+            .await
+            .bytes()
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(polled2["status"], "done");
+        assert!(polled2["stdoutTail"]
+            .as_str()
+            .unwrap()
+            .contains("detach-done"));
+
+        // 终止长睡作业：进程组收到 TERM 后轮询见 done。
+        let sleeper: Value = serde_json::from_slice(
+            &post_val(
+                format!("{base}/exec"),
+                json!({ "command": "sleep 30", "background": true }),
+            )
+            .await
+            .bytes()
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let sleep_job = sleeper["jobId"].as_str().unwrap().to_string();
+        let killed: Value = serde_json::from_slice(
+            &post_val(format!("{base}/jobs/kill"), json!({ "jobId": sleep_job }))
+                .await
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(killed["ok"], true);
+        let polled3: Value = serde_json::from_slice(
+            &post_val(
+                format!("{base}/jobs/poll"),
+                json!({ "jobId": sleep_job, "waitMs": 5000 }),
+            )
+            .await
+            .bytes()
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(polled3["status"], "done");
+
+        // 列表能看到刚跑过的作业。
+        let list: Value = serde_json::from_slice(
+            &post_val(format!("{base}/jobs/list"), json!({}))
+                .await
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list["ok"], true);
+        let ids: Vec<&str> = list["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|job| job["jobId"].as_str())
+            .collect();
+        assert!(ids.contains(&job_id.as_str()));
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_exec_background_logs_are_redacted_across_turns_and_scoped_to_session() {
+        let root = std::env::temp_dir().join(generate_token().unwrap());
+        std::fs::create_dir(&root).unwrap();
+        let start = |session: &str, token: &str| {
+            start_host_exec_server_with_router(
+                HostExecServerConfig {
+                    local_root: root.clone(),
+                    remote_root: "/remote".into(),
+                    file_mode: "remote_mcp".into(),
+                    token: token.into(),
+                    before_exec: None,
+                    after_exec: None,
+                    secrets: None,
+                    router: Some(HostExecRouter {
+                        base_url: "http://127.0.0.1:12345".into(),
+                        capability: "temporary-local-secret".into(),
+                    }),
+                },
+                Some(LocalRouterConfig {
+                    base_url: "http://127.0.0.1:12345".into(),
+                    capability: "never-in-child".into(),
+                    session_id: session.into(),
+                    turn_id: token.into(),
+                    origin_dispatch_id: String::new(),
+                    approved_question_id: String::new(),
+                    image_bridge: String::new(),
+                }),
+            )
+        };
+        let (addr, handle) = start("one", "first").await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let started = client.post(format!("http://{addr}/exec")).bearer_auth("first")
+            .json(&json!({"background":true,"command":r#"sleep 0.1; printf '%s' "$MULTICC_ROUTER_CAPABILITY"; echo finished; echo "$MULTICC_ROUTER_CAPABILITY" >&2"#}))
+            .send().await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(started["status"], "running");
+        handle.abort();
+        let poll = |addr: SocketAddr, token: &str| {
+            client
+                .post(format!("http://{addr}/jobs/poll"))
+                .bearer_auth(token)
+                .json(&json!({"jobId":started["jobId"],"waitMs":5000}))
+                .send()
+        };
+        let (addr, handle) = start("two", "second").await.unwrap();
+        assert_eq!(
+            poll(addr, "second").await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        handle.abort();
+        let (addr, handle) = start("one", "third").await.unwrap();
+        let result = poll(addr, "third")
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(result["status"], "done", "{result}");
+        assert!(result["stdoutTail"].as_str().unwrap().contains("finished"));
+        assert!(!result.to_string().contains("temporary-local-secret"));
+        assert!(!result.to_string().contains("never-in-child"));
+        handle.abort();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_exec_out_of_jail_requires_matching_user_confirmation() {
+        let dir = std::env::temp_dir().join(generate_token().unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let (sent, mut questions) = tokio::sync::mpsc::unbounded_channel();
+        let route = Router::new().route(
+            "/api/internal/router-tools/wait_for_user_answer",
+            post(
+                move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                    assert_eq!(headers["x-multicc-router-capability"], "local-capability");
+                    let args = &body["arguments"];
+                    assert_eq!(args["options"], json!(["拒绝", ALLOW_ONCE]));
+                    let signal = multicc_core::session_question::tool_signal(
+                        "session",
+                        "first",
+                        &multicc_core::js::from_serde(args),
+                    )
+                    .unwrap();
+                    let id = multicc_core::js::to_serde(&signal)["requestId"].clone();
+                    sent.send(id.clone()).unwrap();
+                    Json(json!({"ok":true,"requestId":"http-id","result":{
+                        "ok":true, "status":"waiting_reply_signal_recorded","request_id":id
+                    }}))
+                },
+            ),
+        );
+        let gateway = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
+        let token = generate_token().unwrap();
+        let start = |turn: &str, approved: &str| {
+            start_host_exec_server_with_router(
+                HostExecServerConfig {
+                    local_root: dir.clone(),
+                    remote_root: "/remote".into(),
+                    file_mode: "remote_mcp".into(),
+                    token: token.clone(),
+                    before_exec: None,
+                    after_exec: None,
+                    secrets: None,
+                    router: None,
+                },
+                Some(LocalRouterConfig {
+                    base_url: format!("http://{endpoint}"),
+                    capability: "local-capability".into(),
+                    session_id: "session".into(),
+                    turn_id: turn.into(),
+                    approved_question_id: approved.into(),
+                    origin_dispatch_id: String::new(),
+                    image_bridge: String::new(),
+                }),
+            )
+        };
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let post = |addr: SocketAddr, body: Value| {
+            client
+                .post(format!("http://{addr}/exec"))
+                .bearer_auth(&token)
+                .json(&body)
+                .send()
+        };
+        let (first, handle) = start("first", "").await.unwrap();
+        let body = json!({"command":"pwd","cwd":"/tmp"});
+        let pending = post(first, body.clone())
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(pending["status"], "awaiting_approval", "{pending}");
+        let question = questions.recv().await.unwrap();
+        let mut retry = body;
+        retry["approvalId"] = pending["approvalId"].clone();
+        assert_eq!(
+            post(first, retry.clone()).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        handle.abort();
+        let (other, handle) = start("unrelated", "").await.unwrap();
+        assert_eq!(
+            post(other, retry.clone()).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        handle.abort();
+        let (next, handle) = start("answer", question.as_str().unwrap()).await.unwrap();
+        for (field, changed) in [
+            ("command", json!("ls")),
+            ("cwd", json!("/")),
+            ("env", json!({"TEST":"1"})),
+        ] {
+            let mut modified = retry.clone();
+            modified[field] = changed;
+            assert_eq!(
+                post(next, modified).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let (first, second) = tokio::join!(post(next, retry.clone()), post(next, retry.clone()));
+        let mut responses = [first.unwrap(), second.unwrap()];
+        responses.sort_by_key(|response| response.status());
+        let [allowed, denied] = responses;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let approved = allowed.json::<Value>().await.unwrap();
+        assert_eq!(approved["exitCode"], 0, "{approved}");
+        assert!(approved["stdout"].as_str().unwrap().contains("tmp"));
+        assert_eq!(
+            post(next, retry).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        handle.abort();
+        gateway.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_exec_timeout_cascade_is_strictly_increasing() {
+        // 级联：server 内核 600s < Client 610s < Host 桥 620s < stdio MCP 630s。
+        // 任一外层 <= 内层都会让结构化 `timed_out` 回不来、只剩外层 504。
+        let server_ms = multicc_core::host_exec::MAX_TIMEOUT_MS;
+        let client_ms = crate::cli_relay_client::HOST_EXEC_CLIENT_TIMEOUT.as_millis() as u64;
+        let bridge_ms = crate::cli_relay_bridge::HOST_EXEC_RPC_TIMEOUT.as_millis() as u64;
+        let mcp_ms = HOST_MCP_HTTP_TIMEOUT.as_millis() as u64;
+        assert!(
+            server_ms < client_ms,
+            "server {server_ms} !< client {client_ms}"
+        );
+        assert!(
+            client_ms < bridge_ms,
+            "client {client_ms} !< bridge {bridge_ms}"
+        );
+        assert!(bridge_ms < mcp_ms, "bridge {bridge_ms} !< mcp {mcp_ms}");
     }
 }

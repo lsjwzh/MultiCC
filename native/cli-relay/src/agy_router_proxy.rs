@@ -190,6 +190,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let config = LocalRouterConfig {
+            approved_question_id: String::new(),
             base_url: format!("http://{addr}"),
             capability: "actual-secret-capability".into(),
             session_id: "session".into(),

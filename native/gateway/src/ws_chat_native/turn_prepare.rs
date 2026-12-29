@@ -44,6 +44,7 @@ pub(super) struct RunningTurn {
     pub(super) provider: Option<provider::Provider>,
     pub(super) provider_proxy: Option<provider::Proxy>,
     pub(super) router_turn: crate::router_tools::Turn,
+    pub(super) approved_question_id: String,
     pub(super) relay: Option<provider::CliRelay>,
     pub(super) record: V,
     pub(super) cwd: PathBuf,
@@ -335,9 +336,11 @@ pub(super) async fn prepare_turn(
     )
     .await?;
     let claude_contract = match &runner {
-        TurnRunner::Claude(options) => {
-            Some(launch::resident_contract(&app.data_root, options, provider.as_ref()))
-        }
+        TurnRunner::Claude(options) => Some(launch::resident_contract(
+            &app.data_root,
+            options,
+            provider.as_ref(),
+        )),
         _ => None,
     };
     let route = app
@@ -423,6 +426,16 @@ pub(super) async fn prepare_turn(
     if question.result["ok"] != true {
         return Err(("stale_control", question.result.to_string()));
     }
+    let approved_question_id = host_exec_approval(
+        &snapshot.pending,
+        prompt,
+        answer,
+        delivery.and_then(|item| {
+            item.user_answer_id
+                .as_deref()
+                .map(|request| (request, item.source.as_str()))
+        }),
+    );
 
     let host = &app.native_chat;
     let root = app.data_root.clone();
@@ -570,6 +583,7 @@ pub(super) async fn prepare_turn(
         provider: initial_provider,
         provider_proxy,
         router_turn,
+        approved_question_id,
         relay,
         record: admission_record,
         cwd: state.stored.cwd.clone(),
@@ -638,6 +652,33 @@ async fn resolve_input_context<'a>(
             Ok((Some(delivery), Some(writer), None, previous))
         }
     }
+}
+
+fn host_exec_approval(
+    pending: &V,
+    prompt: &str,
+    direct: Option<&str>,
+    shell: Option<(&str, &str)>,
+) -> String {
+    if prompt.trim() != multicc_relay_transport::host_exec::ALLOW_ONCE {
+        return String::new();
+    }
+    let request = match (direct, shell) {
+        (Some(request), None) => request,
+        (None, Some((request, "task-shell")))
+            if pending.get("resolved") == Some(&V::Bool(true))
+                && pending
+                    .get("resolvedNotification")
+                    .and_then(|notice| notice.get("requestId"))
+                    == Some(&V::from(request)) =>
+        {
+            request
+        }
+        _ => return String::new(),
+    };
+    optional_text(pending, "requestId")
+        .filter(|id| id == request)
+        .unwrap_or_default()
 }
 
 fn validate_pending_question_answer(
@@ -1460,6 +1501,23 @@ mod tests {
             &value(json!({ "pendingCliHandoff": true })),
             &json!({})
         ));
+    }
+
+    #[test]
+    fn host_exec_approval_requires_explicit_matching_user_answer() {
+        let pending = value(
+            json!({"requestId":"q1","resolved":true,"resolvedNotification":{"requestId":"q1"}}),
+        );
+        let allow = multicc_relay_transport::host_exec::ALLOW_ONCE;
+        assert_eq!(host_exec_approval(&pending, allow, Some("q1"), None), "q1");
+        assert_eq!(
+            host_exec_approval(&pending, allow, None, Some(("q1", "task-shell"))),
+            "q1"
+        );
+        assert!(host_exec_approval(&pending, "拒绝", Some("q1"), None).is_empty());
+        assert!(host_exec_approval(&pending, allow, Some("q2"), None).is_empty());
+        assert!(host_exec_approval(&pending, allow, None, Some(("q1", "unattended"))).is_empty());
+        assert!(host_exec_approval(&pending, allow, None, None).is_empty());
     }
 
     #[test]

@@ -34,7 +34,9 @@ use multicc_core::mutagen_runtime::{
     MUTAGEN_VERSION,
 };
 
-use crate::host_exec::{generate_token, start_host_exec_server, AsyncHook, HostExecServerConfig};
+use crate::host_exec::{
+    generate_token, start_host_exec_server_with_router, AsyncHook, HostExecServerConfig,
+};
 
 mod mutagen_session;
 mod remote_gc;
@@ -1049,8 +1051,8 @@ pub async fn serve(args: &[String]) -> i32 {
         hook
     });
 
-    let router_proxy = if let Some(config) = crate::cli_relay_client::LocalRouterConfig::from_env()
-    {
+    let local_router = crate::cli_relay_client::LocalRouterConfig::from_env();
+    let router_proxy = if let Some(config) = local_router.clone() {
         match crate::agy_router_proxy::start(config).await {
             Ok(proxy) => Some(proxy),
             Err(err) => {
@@ -1062,22 +1064,25 @@ pub async fn serve(args: &[String]) -> i32 {
         None
     };
 
-    let (local_addr, server_handle) = match start_host_exec_server(HostExecServerConfig {
-        local_root: local_root.clone(),
-        remote_root: remote_abs_ws.clone(),
-        file_mode: target.file_mode.clone(),
-        token: token.clone(),
-        data_root: None,
-        before_exec: flush_hook.clone(),
-        after_exec: flush_hook,
-        secrets: Some(secrets::host_exec_secrets_from_env()),
-        router: router_proxy
-            .as_ref()
-            .map(|proxy| crate::host_exec::HostExecRouter {
-                base_url: format!("http://{}", proxy.addr),
-                capability: proxy.token.clone(),
-            }),
-    })
+    let (local_addr, server_handle) = match start_host_exec_server_with_router(
+        HostExecServerConfig {
+            data_root: None,
+            local_root: local_root.clone(),
+            remote_root: remote_abs_ws.clone(),
+            file_mode: target.file_mode.clone(),
+            token: token.clone(),
+            before_exec: flush_hook.clone(),
+            after_exec: flush_hook,
+            secrets: Some(secrets::host_exec_secrets_from_env()),
+            router: router_proxy
+                .as_ref()
+                .map(|proxy| crate::host_exec::HostExecRouter {
+                    base_url: format!("http://{}", proxy.addr),
+                    capability: proxy.token.clone(),
+                }),
+        },
+        local_router,
+    )
     .await
     {
         Ok(pair) => pair,

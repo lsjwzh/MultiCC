@@ -120,6 +120,12 @@ env_key = \"MULTICC_CODEX_RELAY_KEY\"\n"
     Ok(())
 }
 
+/// host_exec 超时级联的最外层（Codex MCP client）：server 600s
+/// < Client 610s < Host 桥 620s < stdio MCP 630s < 本值 640s，
+/// 每跳晚 10s 放弃以带回内层结构化响应。级联说明见
+/// `multicc_relay_transport::cli_relay_client::HOST_EXEC_CLIENT_TIMEOUT`。
+const HOST_EXEC_TOOL_TIMEOUT_SEC: u64 = 640;
+
 fn build_codex_mcp_config_args(
     exec_bin: &str,
     router_mcp: Option<&RouterMcpSpec>,
@@ -138,7 +144,10 @@ fn build_codex_mcp_config_args(
         "mcp_servers.multicc_host_exec.enabled=true".to_string(),
         "mcp_servers.multicc_host_exec.required=true".to_string(),
         "mcp_servers.multicc_host_exec.startup_timeout_sec=60".to_string(),
-        "mcp_servers.multicc_host_exec.tool_timeout_sec=610".to_string(),
+        format!(
+            "mcp_servers.multicc_host_exec.tool_timeout_sec={}",
+            HOST_EXEC_TOOL_TIMEOUT_SEC
+        ),
         "mcp_servers.multicc_host_exec.default_tools_approval_mode=\"approve\"".to_string(),
     ];
     if let Some(spec) = router_mcp {
@@ -925,6 +934,7 @@ mod tests {
         );
         let joined = args.join("\n");
         assert!(joined.contains("mcp_servers.multicc_host_exec.env_vars="));
+        assert!(joined.contains("mcp_servers.multicc_host_exec.tool_timeout_sec=640"));
         assert!(joined.contains("mcp_servers.multicc_router.env_vars="));
         assert!(joined.contains("mcp_servers.multicc_router.args=[\"router-mcp\"]"));
         assert!(joined.contains("\"MULTICC_ROUTER_CAPABILITY\""));

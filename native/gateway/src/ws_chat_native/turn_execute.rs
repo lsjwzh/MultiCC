@@ -321,7 +321,11 @@ pub(super) async fn run_turn(
                 .map(|router| router.issue(launched.router_turn))
                 .transpose()
                 .map_err(str::to_owned)?;
-            active.router_lease.as_ref().map(|lease| lease.local_config())
+            active.router_lease.as_ref().map(|lease| {
+                let mut context = lease.local_config();
+                context.approved_question_id = launched.approved_question_id;
+                context
+            })
         };
         let mut active_record = launched.record.clone();
         let writer_started_once = Arc::new(AtomicBool::new(false));
