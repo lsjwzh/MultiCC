@@ -421,3 +421,34 @@ fn chinese_quota_reset_notice_enters_wait_reset_without_date_parser() {
     assert!(notice.contains("Gemini Web2API 5 小时额度已用尽"), "{notice}");
     assert!(!notice.contains("自动重试次数已用尽"), "{notice}");
 }
+
+#[test]
+fn proxy_unavailable_classifies_as_network_with_clear_cooldown_notice() {
+    let msg = "Gemini Web2API 出口代理处于熔断冷却中（proxy_unavailable），请稍候等待自动恢复或在 Web2API 插件面板检查代理池";
+    let no_date = |_: &JsString| f64::NAN;
+    let raw = js_object(vec![("message", js(msg))]);
+    let context = js_object(vec![
+        ("source", js("codex_event")),
+        ("provider", js("codex")),
+        ("attempt", JsValue::Number(1.0)),
+        ("maxAttempts", JsValue::Number(1.0)),
+    ]);
+    let deps = NormalizeDeps {
+        source: JsString::from_rust_str("codex_event"),
+        provider: JsString::from_rust_str("codex"),
+        upstream: JsValue::Null,
+        failure: JsValue::Null,
+        rejection: JsValue::Null,
+        now: 1_000_000.0,
+        known: false,
+    };
+    let decision = decide(&raw, &context, &deps, &no_date, &mut || 0.0);
+    let error = get(&decision, "error").unwrap();
+    assert_eq!(get(&error, "category"), Some(js("network")));
+    let notice = retry_notice(&decision).to_string_lossy();
+    assert!(
+        notice.starts_with("代理出口暂不可用（已进入熔断冷却），未继续重试。"),
+        "{notice}"
+    );
+    assert!(!notice.contains("自动重试次数已用尽"), "{notice}");
+}

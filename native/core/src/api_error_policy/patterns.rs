@@ -52,7 +52,7 @@ pub(super) const TRUSTED_TEXT_SOURCES: [&str; 21] = [
     "classifier_legacy",
 ];
 
-pub(super) const NETWORK_CODES: [&str; 14] = [
+pub(super) const NETWORK_CODES: [&str; 15] = [
     "econnreset",
     "econnrefused",
     "econnaborted",
@@ -64,6 +64,7 @@ pub(super) const NETWORK_CODES: [&str; 14] = [
     "socket_hang_up",
     "stale_connection",
     "network_down",
+    "proxy_unavailable",
     "stream_suspended",
     "connection_closed_mid_response",
     "connection_closed_before_response",
@@ -303,7 +304,7 @@ pub(super) const TEXT_FALLBACK_SESSION_BUSY_SOURCE: &str =
 pub(super) const TEXT_FALLBACK_CONFIG_SOURCE: &str = r"provider (?:config|configuration).*(?:missing|invalid)|missing (?:provider|base url)|cli not installed|spawn failed|\b(?:eacces|enoent|enoexec)\b|\bexit(?:ed)?(?:\s+(?:code|status))?\s*[:=]?\s*-13\b";
 pub(super) const TEXT_FALLBACK_TIMEOUT_SOURCE: &str =
     r"etimedout|timed? out|timeout|deadline exceeded|response stalled|stream idle";
-pub(super) const TEXT_FALLBACK_NETWORK_SOURCE: &str = r"enotfound|dns|tls|certificate|econnreset|connection reset|connection closed|connection ?refused|unable to connect|socket hang|network error|fetch failed|stream disconnected";
+pub(super) const TEXT_FALLBACK_NETWORK_SOURCE: &str = r"enotfound|dns|tls|certificate|econnreset|connection reset|connection closed|connection ?refused|unable to connect|socket hang|network error|fetch failed|stream disconnected|proxy_unavailable|circuit-breaker cooldown|代理处于熔断冷却";
 pub(super) const TEXT_FALLBACK_TRANSIENT_SOURCE: &str = r"\b(?:500|502|503|504|529)\b|overloaded|at capacity|server error|internal server error|service unavailable|bad gateway|system is busy";
 pub(super) const TEXT_FALLBACK_INVALID_SOURCE: &str = r"\b(?:400|404|409|422)\b|invalid request|validation error|unsupported model|model not found|unprocessable";
 

@@ -71,23 +71,29 @@ impl Endpoint {
     }
 
     /// 当本机 Web2API 线路返回模糊的上游断流/空帧/代理熔断错误时，实时查询常驻插件的
-    /// 真实额度窗口，把「no content frame (raw 215 bytes)」等不透明 502 还原成准确的
-    /// 额度耗尽或代理熔断诊断，避免误报「自动重试次数已用尽」。
+    /// 真实额度窗口（若因代理熔断导致实时查询失败，则回退读取尚未重置的缓存快照），
+    /// 把「no content frame (raw 215 bytes)」或连带触发的「proxy_unavailable」还原成
+    /// 准确的额度耗尽或代理熔断诊断，避免误报「自动重试次数已用尽」。
     pub(crate) async fn diagnose_failure(
         &self,
-        app: &App,
+        app: &std::sync::Arc<App>,
+        provider_id: &str,
         detail: &str,
         now_ms: f64,
     ) -> Option<FailureDiagnosis> {
         if !looks_like_ambiguous_upstream_failure(detail) || !self.configured_async(app).await {
             return None;
         }
-        let quota_dto = tokio::time::timeout(Duration::from_secs(5), quota(app))
+        let live_dto = tokio::time::timeout(Duration::from_secs(5), quota(app))
             .await
             .ok()
             .and_then(Result::ok)
             .flatten();
-        diagnose_failure_with_quota(detail, quota_dto.as_ref(), now_ms)
+        if let Some(dto) = live_dto.as_ref() {
+            return diagnose_failure_with_quota(detail, Some(dto), now_ms, true);
+        }
+        let cached_dto = super::provider_balance::cached_web2api_quota(app, provider_id).await;
+        diagnose_failure_with_quota(detail, cached_dto.as_ref(), now_ms, false)
     }
 }
 
@@ -162,15 +168,24 @@ fn diagnose_failure_with_quota(
     detail: &str,
     quota_dto: Option<&Value>,
     now_ms: f64,
+    is_live: bool,
 ) -> Option<FailureDiagnosis> {
     if let Some(dto) = quota_dto {
         if let Some(windows) = dto["windows"].as_array() {
             let exhausted = ["5h", "1wk"].into_iter().find_map(|key| {
                 windows.iter().find(|w| {
-                    w["window"] == key
+                    let pct_exhausted = w["window"] == key
                         && w["usedPercent"]
                             .as_f64()
-                            .is_some_and(|pct| pct >= 99.9)
+                            .is_some_and(|pct| pct >= 99.9);
+                    if !pct_exhausted {
+                        return false;
+                    }
+                    // 缓存快照仅在重置时间尚未到达时采信，避免把已恢复的历史快照误报成仍耗尽。
+                    is_live
+                        || w["resetMs"]
+                            .as_i64()
+                            .is_some_and(|reset_ms| reset_ms as f64 > now_ms)
                 })
             });
             if let Some(win) = exhausted {
@@ -206,7 +221,7 @@ fn diagnose_failure_with_quota(
                 return Some(FailureDiagnosis {
                     detail: message,
                     code: Some("usage_limit_exceeded".to_owned()),
-                    quota_dto: Some(dto.clone()),
+                    quota_dto: is_live.then(|| dto.clone()),
                 });
             }
         }
@@ -216,7 +231,7 @@ fn diagnose_failure_with_quota(
         return Some(FailureDiagnosis {
             detail: "Gemini Web2API 出口代理处于熔断冷却中（proxy_unavailable），请稍候等待自动恢复或在 Web2API 插件面板检查代理池".to_owned(),
             code: Some("proxy_unavailable".to_owned()),
-            quota_dto: quota_dto.cloned(),
+            quota_dto: is_live.then(|| quota_dto.cloned()).flatten(),
         });
     }
     None
@@ -416,15 +431,50 @@ mod tests {
             "stream disconnected before completion: upstream returned no content frame (raw 215 bytes)",
             Some(&exhausted_dto),
             now_ms,
+            true,
         )
         .expect("should diagnose 5h quota exhaustion");
         assert_eq!(diag.code.as_deref(), Some("usage_limit_exceeded"));
+        assert!(diag.quota_dto.is_some());
         assert!(
             diag.detail.contains("Gemini Web2API 5 小时额度已用尽")
                 && diag.detail.contains("约 2 小时 18 分钟后重置")
                 && diag.detail.contains("周额度已用 33.4%"),
             "{}",
             diag.detail
+        );
+
+        // Second-turn proxy circuit-breaker while cached 5h window has not yet reset
+        // still surfaces the true quota exhaustion cause without re-recording stale cache.
+        let cached_diag = diagnose_failure_with_quota(
+            "stream disconnected before completion: proxy_unavailable: all configured proxies are disabled or in circuit-breaker cooldown",
+            Some(&exhausted_dto),
+            now_ms,
+            false,
+        )
+        .expect("should reuse unexpired cached quota during proxy cooldown");
+        assert_eq!(cached_diag.code.as_deref(), Some("usage_limit_exceeded"));
+        assert!(cached_diag.quota_dto.is_none());
+        assert!(
+            cached_diag.detail.contains("Gemini Web2API 5 小时额度已用尽"),
+            "{}",
+            cached_diag.detail
+        );
+
+        // Expired cached quota is ignored so proxy_unavailable reports proxy cooldown instead.
+        let after_reset_ms = 1_798_529_200_000.0;
+        let expired_cached = diagnose_failure_with_quota(
+            "proxy_unavailable: all configured proxies are disabled or in circuit-breaker cooldown",
+            Some(&exhausted_dto),
+            after_reset_ms,
+            false,
+        )
+        .expect("should fall back to proxy cooldown after reset time passed");
+        assert_eq!(expired_cached.code.as_deref(), Some("proxy_unavailable"));
+        assert!(
+            expired_cached.detail.contains("出口代理处于熔断冷却中"),
+            "{}",
+            expired_cached.detail
         );
 
         // When quota is healthy, an opaque empty frame is not misattributed to quota.
@@ -440,6 +490,7 @@ mod tests {
             "stream disconnected before completion: upstream returned no content frame (raw 215 bytes)",
             Some(&healthy_dto),
             now_ms,
+            true,
         )
         .is_none());
 
@@ -448,6 +499,7 @@ mod tests {
             "proxy_unavailable: all configured proxies are disabled or in circuit-breaker cooldown",
             Some(&healthy_dto),
             now_ms,
+            true,
         )
         .expect("should diagnose proxy cooldown");
         assert_eq!(proxy_diag.code.as_deref(), Some("proxy_unavailable"));

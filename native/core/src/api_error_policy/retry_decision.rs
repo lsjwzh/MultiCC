@@ -513,6 +513,18 @@ pub fn retry_notice(decision: &JsValue) -> JsString {
         ]);
     }
     if strict_string(&Some(reason.clone()), "retry_budget_exhausted") {
+        let lower_cause = cause.to_string_lossy().to_ascii_lowercase();
+        if strict_string(&code, "proxy_unavailable")
+            || lower_cause.contains("proxy_unavailable")
+            || lower_cause.contains("circuit-breaker cooldown")
+            || lower_cause.contains("代理处于熔断冷却")
+        {
+            return cat(&[
+                jstr("代理出口暂不可用（已进入熔断冷却），未继续重试。"),
+                cause_notice,
+                user_action,
+            ]);
+        }
         let budget = if strict_string(&get(decision, "budgetExhaustedBy"), "attempts") {
             "\u{81ea}\u{52a8}\u{91cd}\u{8bd5}\u{6b21}\u{6570}\u{5df2}\u{7528}\u{5c3d}\u{3002}"
         } else {
