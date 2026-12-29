@@ -1996,7 +1996,7 @@ func handle(_ req: [String: Any]) -> [String: Any] {
       .trimmingCharacters(in: .whitespacesAndNewlines)
       .lowercased()
     let onScreenOnly = (req["onScreenOnly"] as? Bool) ?? false
-    let limit = min(max(num(req["limit"]) ?? 80, 1), 300)
+    let limit = min(max(Int(num(req["limit"]) ?? 80), 1), 300)
     let opts: CGWindowListOption = onScreenOnly
       ? [.optionOnScreenOnly, .excludeDesktopElements]
       : [.optionAll, .excludeDesktopElements]
@@ -2045,14 +2045,17 @@ func handle(_ req: [String: Any]) -> [String: Any] {
     var rect: [Int]?
     if let r = req["rect"] as? [NSNumber], r.count == 4 { rect = r.map { $0.intValue } }
     var displayId = num(req["displayId"]).flatMap { $0 > 0 ? CGDirectDisplayID($0) : nil }
-    if displayId == nil, let idx = num(req["displayIndex"]), idx >= 1 {
-      var count: UInt32 = 0
-      if CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 {
-        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        if CGGetOnlineDisplayList(count, &ids, &count) == .success, idx <= Int(count) {
-          displayId = ids[idx - 1]
-        } else {
-          return ["ok": false, "error": "displayIndex \(idx) out of range (online: \(count))"]
+    if displayId == nil, let rawIdx = num(req["displayIndex"]) {
+      let idx = Int(rawIdx)
+      if idx >= 1 {
+        var count: UInt32 = 0
+        if CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 {
+          var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+          if CGGetOnlineDisplayList(count, &ids, &count) == .success, idx <= Int(count) {
+            displayId = ids[idx - 1]
+          } else {
+            return ["ok": false, "error": "displayIndex \(idx) out of range (online: \(count))"]
+          }
         }
       }
     }

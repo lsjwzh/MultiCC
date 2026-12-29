@@ -123,8 +123,8 @@ pub async fn run(ctx: &ToolContext, args: &Value) -> ToolOutput {
         "aux_agent_bash",
         command,
         &policy_decision,
-        None,
-        None,
+        ctx.data_root.as_deref(),
+        ctx.session_id.as_deref(),
         Some("builtin"),
     );
     let effective_command: std::borrow::Cow<'_, str> = match policy_decision {
@@ -290,5 +290,39 @@ pub async fn run(ctx: &ToolContext, args: &Value) -> ToolOutput {
         ToolOutput::ok(body, summary)
     } else {
         ToolOutput::err(body, summary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn test_ctx() -> ToolContext {
+        ToolContext::new(std::env::temp_dir(), 10_000)
+    }
+
+    #[tokio::test]
+    async fn bash_denies_osascript_before_spawning_shell() {
+        let out = run(&test_ctx(), &json!({"command": "osascript -e 'return 1'"})).await;
+        assert!(out.is_error, "expected deny, got: {}", out.content);
+        assert!(
+            out.content.contains("desktop guard") && out.content.contains("osascript"),
+            "unexpected output: {}",
+            out.content
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn bash_seatbelt_blocks_indirect_python_screencapture_exec() {
+        let out = run(
+            &test_ctx(),
+            &json!({
+                "command": "python3 -c 'import subprocess, sys; subprocess.run([\"/usr/sbin/screencapture\", \"-x\", \"/tmp/sb-aux-nope.png\"], check=True)'"
+            }),
+        )
+        .await;
+        assert!(out.is_error, "Seatbelt must block indirect /usr/sbin/screencapture");
     }
 }

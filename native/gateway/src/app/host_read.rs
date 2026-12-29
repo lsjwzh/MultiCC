@@ -581,6 +581,15 @@ mod tests {
             claim(&Method::OPTIONS, "/api/host/battery"),
             Some(Claim::Options(Route::Battery))
         ));
+        assert!(matches!(
+            claim(&get, "/api/session-policy/audit"),
+            Some(Claim::Get(Route::SessionPolicyAudit))
+        ));
+        assert!(matches!(
+            claim(&Method::OPTIONS, "/api/session-policy/audit/"),
+            Some(Claim::Options(Route::SessionPolicyAudit))
+        ));
+        assert!(claim(&Method::POST, "/api/session-policy/audit").is_none());
         assert!(claim(&Method::POST, "/api/settings/power").is_none());
     }
 
