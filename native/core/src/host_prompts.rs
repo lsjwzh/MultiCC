@@ -45,6 +45,10 @@ pub fn execution_efficiency_prompt() -> &'static str {
 /// already present in an assembled system prompt or first-turn prefix.
 pub const EXECUTION_EFFICIENCY_MARKER: &str = "[Execution efficiency - batch calls & scope reads]";
 
+/// Marker prefix used to detect whether the desktop capture & control guard is
+/// already present in an assembled system prompt or first-turn prefix.
+pub const DESKTOP_CAPTURE_GUARD_MARKER: &str = "[Desktop capture & control]";
+
 /// Compose the stable system prompt appendix for CLIs that accept a native
 /// append-system-prompt channel (Claude `initialize.appendSystemPrompt`,
 /// Qoder/Codebuddy/Pi `--append-system-prompt`).
@@ -55,12 +59,15 @@ pub fn compose_system_prompt(
     include_efficiency: bool,
 ) -> Option<String> {
     let role = role_prompt.map(str::trim).filter(|s| !s.is_empty());
-    let mut parts: Vec<&str> = Vec::with_capacity(2);
+    let mut parts: Vec<&str> = Vec::with_capacity(3);
     if let Some(role) = role {
         parts.push(role);
     }
     if include_efficiency && !role.is_some_and(|text| text.contains(EXECUTION_EFFICIENCY_MARKER)) {
         parts.push(EXECUTION_EFFICIENCY);
+    }
+    if include_efficiency && !role.is_some_and(|text| text.contains(DESKTOP_CAPTURE_GUARD_MARKER)) {
+        parts.push(DESKTOP_CAPTURE_GUARD);
     }
     if parts.is_empty() {
         None
@@ -80,6 +87,10 @@ pub fn compose_first_turn_prefix(role_prompt: Option<&str>, include_efficiency: 
     let mut out = String::new();
     if include_efficiency && !role.is_some_and(|text| text.contains(EXECUTION_EFFICIENCY_MARKER)) {
         out.push_str(EXECUTION_EFFICIENCY);
+        out.push_str("\n\n");
+    }
+    if include_efficiency && !role.is_some_and(|text| text.contains(DESKTOP_CAPTURE_GUARD_MARKER)) {
+        out.push_str(DESKTOP_CAPTURE_GUARD);
         out.push_str("\n\n");
     }
     if let Some(role) = role {
@@ -287,16 +298,19 @@ mod tests {
 
         let eff_only = compose_system_prompt(None, true).expect("efficiency prompt");
         assert!(eff_only.contains(EXECUTION_EFFICIENCY_MARKER));
+        assert!(eff_only.contains(DESKTOP_CAPTURE_GUARD_MARKER));
         assert!(eff_only.contains("Run non-interactive commands to completion"));
 
         let both = compose_system_prompt(Some("Role A"), true).expect("role + efficiency");
         assert!(both.starts_with("Role A\n\n"));
         assert!(both.contains(EXECUTION_EFFICIENCY_MARKER));
+        assert!(both.contains(DESKTOP_CAPTURE_GUARD_MARKER));
 
         // Idempotent if called again on already-composed prompt.
         let again = compose_system_prompt(Some(&both), true).expect("idempotent");
         assert_eq!(again, both);
         assert_eq!(again.matches(EXECUTION_EFFICIENCY_MARKER).count(), 1);
+        assert_eq!(again.matches(DESKTOP_CAPTURE_GUARD_MARKER).count(), 1);
     }
 
     #[test]
@@ -309,13 +323,16 @@ mod tests {
 
         let eff_only = compose_first_turn_prefix(None, true);
         assert!(eff_only.starts_with(EXECUTION_EFFICIENCY_MARKER));
+        assert!(eff_only.contains(DESKTOP_CAPTURE_GUARD_MARKER));
         assert!(eff_only.ends_with("\n\n"));
         assert!(!eff_only.contains("[Role prompt]"));
 
         let both = compose_first_turn_prefix(Some("Reviewer"), true);
         assert!(both.contains(EXECUTION_EFFICIENCY_MARKER));
+        assert!(both.contains(DESKTOP_CAPTURE_GUARD_MARKER));
         assert!(both.contains("[Role prompt]\nReviewer\n[End of role prompt]\n\n"));
         assert_eq!(both.matches(EXECUTION_EFFICIENCY_MARKER).count(), 1);
+        assert_eq!(both.matches(DESKTOP_CAPTURE_GUARD_MARKER).count(), 1);
     }
 
     #[test]

@@ -119,9 +119,13 @@ pub async fn serve(mut options: ServeOptions) -> i32 {
         })
         .await;
     }
-    match multicc_core::desktop_guard::install_and_shim_own_path(&app.data_root) {
+    let current_exe = std::env::current_exe().ok();
+    match multicc_core::desktop_guard::install_and_shim_own_path_with_gateway(
+        &app.data_root,
+        current_exe.as_deref(),
+    ) {
         Some(bin) => log(&format!(
-            "desktop guard active: {} precedes PATH for every session child",
+            "desktop guard active: {} precedes PATH (ZDOTDIR + PreToolUse hook armed) for every session child",
             bin.display()
         )),
         None => log("desktop guard unavailable: session PATH left untouched"),

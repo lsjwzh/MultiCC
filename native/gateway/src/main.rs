@@ -51,6 +51,16 @@ fn main() {
         turn_hook::run();
         return;
     }
+    if args.first().map(String::as_str) == Some(multicc_core::desktop_guard::HOOK_COMMAND) {
+        use std::io::Read as _;
+        let mut input = String::new();
+        if std::io::stdin().read_to_string(&mut input).is_ok() {
+            if let Some(decision) = multicc_core::desktop_guard::evaluate_pre_tool_use(&input) {
+                println!("{decision}");
+            }
+        }
+        return;
+    }
     if args.first().map(String::as_str) == Some(multicc_core::acp_bridge::MODEL_ERROR_COMMAND) {
         let lane = args.get(1).map(String::as_str).unwrap_or("");
         let model = args.get(2).map(String::as_str).unwrap_or("");

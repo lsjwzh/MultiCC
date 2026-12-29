@@ -201,13 +201,18 @@ impl Launch {
                 command.env(key, value);
             }
         }
-        if let Some(path) = multicc_core::desktop_guard::session_path(&self.data_root) {
-            command.env("PATH", path);
+        if let Some(vars) = multicc_core::desktop_guard::session_env(&self.data_root) {
+            for (key, value) in vars {
+                command.env(key, value);
+            }
         }
         if let Some(model) = &self.model {
             command.arg("--model").arg(model);
         }
         let flag = "--config";
+        if let Some(hook_cfg) = multicc_core::desktop_guard::codex_hook_config(&self.data_root) {
+            command.arg(flag).arg(hook_cfg);
+        }
         if let Some(proxy) = &self.proxy {
             materialize_subagent_agents(&proxy.home, proxy.subagent_model.as_deref())?;
             let active_provider = resolve_proxy_model_provider(&proxy.home, self.thread.as_deref());
