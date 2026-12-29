@@ -1521,6 +1521,11 @@
       ]
     },
     {
+      "path": "tests/test-chat-workspace-errors.js",
+      "tier": "other",
+      "lane": "deterministic"
+    },
+    {
       "path": "tests/test-chat-worktree-status.js",
       "tier": "flow",
       "lane": "deterministic",
