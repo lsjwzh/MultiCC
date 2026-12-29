@@ -6064,5 +6064,12 @@
   "airEmpSkillsAutoSourceAux": "Aux Advisor",
   "airEmpSkillsAutoSourceLocal": "Local Match",
   "airEmpSkillsTierCore": "Core",
-  "airEmpSkillsTierOptional": "Optional"
+  "airEmpSkillsTierOptional": "Optional",
+  "chatErrAirRequestFailed": "Could not prepare this session's workspace (the project folder may have been deleted/moved, or its Git base branch is missing). Check the project directory or switch to a valid project in MultiCC.",
+  "chatErrWorkspaceDirectoryMissing": "The project directory does not exist (it may have been deleted, moved, or renamed). Restore the folder or switch to a valid project directory in MultiCC.",
+  "chatErrWorkspaceGitRepoMissing": "The project directory's Git repository is missing (the folder may have been emptied or moved to Trash). Restore it from Trash/backup or switch to a new project directory in MultiCC.",
+  "chatErrWorkspaceBaseBranchMissing": "The configured Git base branch is missing in this project (the repo may have been re-initialized or the branch deleted/renamed). Restore the repo, recreate the base branch, or switch to a new project directory in MultiCC.",
+  "chatErrWorkspaceBranchMissing": "This session's worktree branch is missing in the project repository (the repo may have been reset or the branch pruned). Restore from backup or start a new session.",
+  "chatErrWorkspaceWorktreeMissing": "This session's worktree folder no longer exists (it may have been manually deleted). Start a new session or restore the directory and retry.",
+  "chatErrSessionWorkspaceUnavailable": "This session's workspace is currently unavailable (the project directory or Git repository may be missing or damaged). Check the project folder or try again."
 }

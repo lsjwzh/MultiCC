@@ -1,5 +1,25 @@
 part of 'chat_provider.dart';
 
+const Map<String, String> _bareChatErrorKeys = {
+  'task_switching': 'taskSwitchingRefused',
+  'air_request_failed': 'chatErrAirRequestFailed',
+  'workspace_directory_missing': 'chatErrWorkspaceDirectoryMissing',
+  'workspace_directory_path_missing': 'chatErrWorkspaceDirectoryMissing',
+  'workspace_directory_not_found': 'chatErrWorkspaceDirectoryMissing',
+  'workspace_git_repo_missing': 'chatErrWorkspaceGitRepoMissing',
+  'workspace_base_branch_missing': 'chatErrWorkspaceBaseBranchMissing',
+  'workspace_branch_missing': 'chatErrWorkspaceBranchMissing',
+  'workspace_worktree_missing': 'chatErrWorkspaceWorktreeMissing',
+  'session_workspace_unavailable': 'chatErrSessionWorkspaceUnavailable',
+};
+
+String _humanizeChatErrorText(String text) {
+  final key = _bareChatErrorKeys[text.trim()];
+  if (key == null) return text;
+  final translated = t(key);
+  return translated == key ? text : translated;
+}
+
 bool _isRecoverableCodexReconnectErrorText(String text) {
   // 与 public/chat-event-controller.js 的同名判定逐字对齐：前缀是车道展示名，2026-09-24
   // 改名后一次性车道写 "Codex Exec 出错："（原来 "Codex"），三种拼法都收，否则一次

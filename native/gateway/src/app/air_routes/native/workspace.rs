@@ -506,11 +506,28 @@ async fn maintain_paused(app: &App, record: Value, operation: Operation) -> Resu
         idle(app, session).await?;
     }
     let result = match operation {
-        Operation::Hibernate => directory_list::detach_worktree(&dir.path, &path, branch).await?,
+        Operation::Hibernate => directory_list::detach_worktree(&dir.path, &path, branch)
+            .await
+            .map_err(|err| {
+                directory_list::WorkspaceError::from_worktree_error(
+                    &dir.name, &dir.path, branch, &path, err,
+                )
+            })?,
         Operation::Restore => {
-            let worktree =
-                directory_list::restore_worktree(&dir.path, id, &dir.base_branch).await?;
-            let head = directory_list::validate_worktree(&dir.path, &worktree, branch).await?;
+            let worktree = directory_list::restore_worktree(&dir.path, id, &dir.base_branch)
+                .await
+                .map_err(|err| {
+                    directory_list::WorkspaceError::from_worktree_error(
+                        &dir.name, &dir.path, branch, &path, err,
+                    )
+                })?;
+            let head = directory_list::validate_worktree(&dir.path, &worktree, branch)
+                .await
+                .map_err(|err| {
+                    directory_list::WorkspaceError::from_worktree_error(
+                        &dir.name, &dir.path, branch, &worktree, err,
+                    )
+                })?;
             json!({"worktreePath":worktree,"head":head})
         }
     };
@@ -573,6 +590,54 @@ fn reclaim_failure_cooldowns(
         std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
     > = std::sync::OnceLock::new();
     COOLDOWNS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn is_reclaim_skip(error: &Failure) -> bool {
+    error.status == 409
+        && matches!(
+            error.code.as_str(),
+            "workspace_busy"
+                | "workspace_service_active"
+                | "workspace_mutagen_linked"
+                | "workspace_mutagen_lock_unavailable"
+                | "workspace_mutagen_status_unavailable"
+                | "workspace_restore_capacity"
+                | "workspace_resident_capacity"
+                | "workspace_execution_capacity"
+                | "workspace_lease_unavailable"
+        )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RestoreError {
+    pub(crate) status: u16,
+    pub(crate) code: String,
+    pub(crate) message: String,
+}
+
+impl RestoreError {
+    fn from_failure(error: Failure) -> Self {
+        let message = if error.message.trim().is_empty() || error.message == "Request failed" {
+            error.code.clone()
+        } else {
+            error.message
+        };
+        Self {
+            status: error.status,
+            code: error.code,
+            message,
+        }
+    }
+}
+
+impl std::fmt::Display for RestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.message.is_empty() {
+            f.write_str(&self.code)
+        } else {
+            f.write_str(&self.message)
+        }
+    }
 }
 
 pub(super) async fn reclaim(app: &Arc<App>, request: &Value) -> Result<Value> {
@@ -661,9 +726,12 @@ pub(super) async fn reclaim(app: &Arc<App>, request: &Value) -> Result<Value> {
                     cooldowns.remove(sid);
                 }
             }
-            Err(error) if error.status == 409 => skipped += 1,
+            Err(error) if is_reclaim_skip(&error) => skipped += 1,
             Err(error) => {
-                eprintln!("[multicc/air] reclaim {}: {}", sid, error.code);
+                eprintln!(
+                    "[multicc/air] reclaim {}: {} ({})",
+                    sid, error.code, error.message
+                );
                 if let Ok(mut cooldowns) = reclaim_failure_cooldowns().lock() {
                     cooldowns.insert(sid.to_owned(), std::time::Instant::now());
                 }
@@ -681,8 +749,10 @@ pub(super) async fn reclaim(app: &Arc<App>, request: &Value) -> Result<Value> {
 pub(crate) async fn restore(
     app: &Arc<App>,
     session: &str,
-) -> std::result::Result<Option<Value>, String> {
-    let owner = app.session_records()?;
+) -> std::result::Result<Option<Value>, RestoreError> {
+    let owner = app
+        .session_records()
+        .map_err(|error| RestoreError::from_failure(error.into()))?;
     let key = js::JsString::from(session);
     let needs_restore = tokio::task::spawn_blocking(move || {
         Ok::<_, String>(owner.session(&key)?.is_some_and(|record| {
@@ -694,25 +764,26 @@ pub(crate) async fn restore(
         }))
     })
     .await
-    .map_err(|error| error.to_string())??;
+    .map_err(|error| RestoreError::from_failure(error.to_string().into()))?
+    .map_err(|error| RestoreError::from_failure(error.into()))?;
     if !needs_restore {
         return Ok(None);
     }
     let lock = app.task_routes_write.lock().await;
-    let (sessions, _) = snapshot(app).await.map_err(|error| error.code)?;
+    let (sessions, _) = snapshot(app).await.map_err(RestoreError::from_failure)?;
     let Some(record) = sessions.into_iter().find(|record| record["id"] == session) else {
         return Ok(None);
     };
     let record = match text(&record["workspaceState"]) {
         "hibernating" => maintain(app, record, Operation::Hibernate)
             .await
-            .map_err(|error| error.code)?,
+            .map_err(RestoreError::from_failure)?,
         "hibernated" | "thawing" => record,
         _ => return Ok(None),
     };
     let restored = maintain(app, record, Operation::Restore)
         .await
-        .map_err(|error| error.code)?;
+        .map_err(RestoreError::from_failure)?;
     drop(lock);
     if let Err(error) = super::refresh_after_write(app).await {
         eprintln!("[multicc/air] refresh after workspace restore: {error}");

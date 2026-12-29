@@ -48,7 +48,9 @@ pub(crate) async fn dispatch_target(
         Ok(json!({"chatId":id,"taskId":task_id,"label":store::text(record,"label")}))
     })
     .await?;
-    super::air_workspace::restore(app, target).await?;
+    super::air_workspace::restore(app, target)
+        .await
+        .map_err(|error| error.message)?;
     let session = app.native_chat.session(app, target).await?;
     if !shell::supported(&*session.lock().await) {
         return Err("target_execution_unavailable".into());
@@ -393,7 +395,9 @@ pub(crate) async fn wake_session(app: &Arc<App>, id: &str) -> Result<(), String>
     })
     .await?;
     if let Some(task) = task {
-        super::air_workspace::restore(app, id).await?;
+        super::air_workspace::restore(app, id)
+            .await
+            .map_err(|error| error.message)?;
         let session = app.native_chat.session(app, id).await?;
         let busy = {
             let state = session.lock().await;

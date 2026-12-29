@@ -1224,10 +1224,26 @@
           // A refusal that carries its own reason is shown as prose: the bare
           // code tells the person waiting to send nothing they can act on.
           {
+            const BARE_ERROR_KEYS = {
+              task_switching: 'taskSwitchingRefused',
+              air_request_failed: 'chatErrAirRequestFailed',
+              workspace_directory_missing: 'chatErrWorkspaceDirectoryMissing',
+              workspace_directory_path_missing: 'chatErrWorkspaceDirectoryMissing',
+              workspace_directory_not_found: 'chatErrWorkspaceDirectoryMissing',
+              workspace_git_repo_missing: 'chatErrWorkspaceGitRepoMissing',
+              workspace_base_branch_missing: 'chatErrWorkspaceBaseBranchMissing',
+              workspace_branch_missing: 'chatErrWorkspaceBranchMissing',
+              workspace_worktree_missing: 'chatErrWorkspaceWorktreeMissing',
+              session_workspace_unavailable: 'chatErrSessionWorkspaceUnavailable',
+            };
             const isWriterFence = message.code === 'writer_stop_unverified';
             if (isWriterFence) clearWriterFenceError();
-            const rawError = message.error === 'task_switching'
-              ? host.translate?.('taskSwitchingRefused') || message.error
+            const bareKey = BARE_ERROR_KEYS[message.error];
+            const translatedBare = bareKey && typeof host.translate === 'function'
+              ? host.translate(bareKey)
+              : '';
+            const rawError = translatedBare && translatedBare !== bareKey
+              ? translatedBare
               : (message.error || 'Unknown chat error');
             const localizedFence = isWriterFence && typeof host.translate === 'function'
               ? host.translate('writerStopUnverifiedNotice', { detail: rawError })

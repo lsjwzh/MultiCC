@@ -72,6 +72,13 @@ impl From<String> for Failure {
     }
 }
 
+impl From<crate::app::directory_list::WorkspaceError> for Failure {
+    fn from(error: crate::app::directory_list::WorkspaceError) -> Self {
+        eprintln!("[multicc/air] {}: {}", error.code, error.detail);
+        Self::new(error.status, error.code, error.message)
+    }
+}
+
 type Result<T> = std::result::Result<T, Failure>;
 
 struct Inputs {

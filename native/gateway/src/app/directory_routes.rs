@@ -446,15 +446,343 @@ fn check_registry_paths(tables: &RecordTables, expected: &RegistryPaths) -> Resu
 
 pub(crate) struct WorkspaceDirectory {
     pub(crate) id: String,
+    pub(crate) name: String,
     pub(crate) path: PathBuf,
     pub(crate) base_branch: String,
+}
+
+/// Structured, user-actionable workspace validation and Git worktree error.
+/// Keeps a stable machine-readable `code` and a human-readable `message` while
+/// preserving raw OS/Git output in `detail` for server logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkspaceError {
+    pub(crate) status: u16,
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+    pub(crate) detail: String,
+}
+
+impl std::fmt::Display for WorkspaceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+pub(crate) fn format_project_label(name: &str, path: &str) -> String {
+    let name = name.trim();
+    let path = path.trim();
+    match (name.is_empty(), path.is_empty()) {
+        (false, false) => format!("项目「{name}」（{path}）"),
+        (false, true) => format!("项目「{name}」"),
+        (true, false) => format!("项目目录（{path}）"),
+        (true, true) => "该项目目录".to_owned(),
+    }
+}
+
+impl WorkspaceError {
+    pub(crate) fn directory_not_found(dir_id: &str) -> Self {
+        Self {
+            status: 404,
+            code: "workspace_directory_not_found",
+            message:
+                "找不到该项目目录记录（可能已从 MultiCC 中移除）。请在新的项目目录中重新发起对话。"
+                    .into(),
+            detail: format!("workspace_directory_not_found: {dir_id}"),
+        }
+    }
+
+    pub(crate) fn directory_path_missing(
+        name: &str,
+        path: &str,
+        detail: impl Into<String>,
+    ) -> Self {
+        let label = format_project_label(name, path);
+        let message = if path.trim().is_empty() {
+            format!(
+                "{label}未配置有效路径。请在 MultiCC 中检查项目目录设置，或切换到其他项目目录。"
+            )
+        } else {
+            format!(
+                "{label}不存在，可能已被删除、移动或重命名。请恢复原目录，或在 MultiCC 中切换到新的项目目录。"
+            )
+        };
+        Self {
+            status: 409,
+            code: "workspace_directory_path_missing",
+            message,
+            detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn directory_permission_denied(
+        name: &str,
+        path: &str,
+        detail: impl Into<String>,
+    ) -> Self {
+        let label = format_project_label(name, path);
+        Self {
+            status: 409,
+            code: "workspace_directory_permission_denied",
+            message: format!(
+                "无法访问{label}：权限不足。请检查目录权限或 macOS 完全磁盘访问权限。"
+            ),
+            detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn directory_home_or_above(name: &str, path: &Path) -> Self {
+        let path_text = path.to_string_lossy();
+        let label = format_project_label(name, &path_text);
+        Self {
+            status: 409,
+            code: "workspace_directory_home_or_above",
+            message: format!(
+                "{label}不能是用户主目录（$HOME）或其上级目录，请在 MultiCC 中选择具体的项目子目录。"
+            ),
+            detail: format!("workspace_directory_home_or_above: {path_text}"),
+        }
+    }
+
+    pub(crate) fn git_repo_missing(name: &str, path: &Path, detail: impl Into<String>) -> Self {
+        let path_text = path.to_string_lossy();
+        let label = format_project_label(name, &path_text);
+        Self {
+            status: 409,
+            code: "workspace_git_repo_missing",
+            message: format!(
+                "{label}的 Git 仓库已丢失（可能项目目录被清空、删除或移至废纸篓）。请从废纸篓或备份恢复原目录，或在 MultiCC 中切换到新的项目目录。"
+            ),
+            detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn base_branch_missing(
+        name: &str,
+        path: &Path,
+        base_branch: &str,
+        detail: impl Into<String>,
+    ) -> Self {
+        let path_text = path.to_string_lossy();
+        let label = format_project_label(name, &path_text);
+        let branch = base_branch.trim();
+        let message = if branch.is_empty() {
+            format!(
+                "{label}缺少基准分支配置（可能项目目录被清空或重新初始化）。请恢复原仓库，或在 MultiCC 中重新配置项目目录。"
+            )
+        } else {
+            format!(
+                "{label}缺少基准分支「{branch}」（可能项目目录被清空/重新初始化，或该分支已被删除/重命名）。请恢复原仓库或重建分支「{branch}」，或在 MultiCC 中切换到新的项目目录。"
+            )
+        };
+        Self {
+            status: 409,
+            code: "workspace_base_branch_missing",
+            message,
+            detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn branch_missing(
+        name: &str,
+        path: &Path,
+        branch: &str,
+        detail: impl Into<String>,
+    ) -> Self {
+        let path_text = path.to_string_lossy();
+        let label = format_project_label(name, &path_text);
+        Self {
+            status: 409,
+            code: "workspace_branch_missing",
+            message: format!(
+                "{label}中找不到该会话的工作分支「{branch}」（可能仓库已被重新初始化或分支被清理）。请从备份恢复原仓库，或在新的会话中继续。"
+            ),
+            detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn worktree_missing(
+        name: &str,
+        repo: &Path,
+        worktree: &Path,
+        detail: impl Into<String>,
+    ) -> Self {
+        let repo_text = repo.to_string_lossy();
+        let label = format_project_label(name, &repo_text);
+        Self {
+            status: 409,
+            code: "workspace_worktree_missing",
+            message: format!(
+                "{label}中该会话的工作区目录（{}）已不存在（可能被手动删除）。请新建会话，或在恢复目录后重试。",
+                worktree.display()
+            ),
+            detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn readiness_failed(name: &str, path: &Path, detail: String) -> Self {
+        let path_text = path.to_string_lossy();
+        let label = format_project_label(name, &path_text);
+        let trimmed = detail.trim();
+        let message = if trimmed.is_empty() {
+            format!("{label}工作区环境检查失败，请检查项目目录与 Git 状态。")
+        } else {
+            format!("{label}工作区准备失败：{trimmed}")
+        };
+        Self {
+            status: 409,
+            code: "workspace_readiness_failed",
+            message,
+            detail,
+        }
+    }
+
+    pub(crate) fn worktree_invalid(
+        name: &str,
+        repo: &Path,
+        code: &'static str,
+        detail: impl Into<String>,
+    ) -> Self {
+        let repo_text = repo.to_string_lossy();
+        let label = format_project_label(name, &repo_text);
+        let detail = detail.into();
+        let message = if code == "wake_sync_recovery_required" {
+            format!("{label}的会话工作区同步状态需要恢复，请检查该工作区的 Git 状态后再试。")
+        } else {
+            format!(
+                "{label}的会话工作区 Git 状态异常（{code}），可能目录或分支被外部修改。请检查仓库状态，或新建会话继续。"
+            )
+        };
+        Self {
+            status: 409,
+            code,
+            message,
+            detail,
+        }
+    }
+
+    pub(crate) fn internal(detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        Self {
+            status: 500,
+            code: "air_request_failed",
+            message: "工作区操作失败，请检查项目目录状态或查看 MultiCC 日志。".into(),
+            detail,
+        }
+    }
+
+    pub(crate) fn from_worktree_error(
+        name: &str,
+        repo: &Path,
+        branch: &str,
+        worktree: &Path,
+        raw: String,
+    ) -> Self {
+        let lower = raw.to_ascii_lowercase();
+        if raw.starts_with("WORKTREE_BRANCH_MISSING") {
+            return Self::branch_missing(name, repo, branch, raw);
+        }
+        if raw.starts_with("WORKTREE_PATH_MISSING") {
+            return Self::worktree_missing(name, repo, worktree, raw);
+        }
+        if raw == "wake_sync_recovery_required" {
+            return Self::worktree_invalid(name, repo, "wake_sync_recovery_required", raw);
+        }
+        if matches!(
+            raw.as_str(),
+            "WORKTREE_NOT_REGISTERED"
+                | "WORKTREE_BRANCH_MISMATCH"
+                | "WORKTREE_IDENTITY_CONFLICT"
+                | "WORKTREE_HEAD_CHANGED"
+        ) {
+            return Self::worktree_invalid(name, repo, "workspace_worktree_invalid", raw);
+        }
+        if lower.contains("not a git repository") {
+            return Self::git_repo_missing(name, repo, raw);
+        }
+        if lower.contains("no such file or directory") || lower.contains("os error 2") {
+            if !repo.exists() {
+                return Self::directory_path_missing(name, &repo.to_string_lossy(), raw);
+            }
+            return Self::worktree_missing(name, repo, worktree, raw);
+        }
+        if lower.contains("permission denied") || lower.contains("operation not permitted") {
+            return Self::directory_permission_denied(name, &repo.to_string_lossy(), raw);
+        }
+        Self::worktree_invalid(name, repo, "workspace_worktree_invalid", raw)
+    }
+
+    pub(crate) fn from_materialize_error(
+        name: &str,
+        repo: &Path,
+        base_branch: &str,
+        worktree: &Path,
+        raw: String,
+    ) -> Self {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("not a git repository")
+            || raw == "workspace_repo_unavailable"
+            || raw == "workspace_repo_mismatch"
+        {
+            return Self::git_repo_missing(name, repo, raw);
+        }
+        if lower.contains("needed a single revision")
+            || lower.contains("not a valid ref")
+            || lower.contains("unknown revision")
+            || lower.contains("invalid reference")
+            || lower.contains("bad revision")
+        {
+            return Self::base_branch_missing(name, repo, base_branch, raw);
+        }
+        if lower.contains("permission denied") || lower.contains("operation not permitted") {
+            return Self::directory_permission_denied(name, &repo.to_string_lossy(), raw);
+        }
+        if lower.contains("no such file or directory") || lower.contains("os error 2") {
+            if !repo.exists() {
+                return Self::directory_path_missing(name, &repo.to_string_lossy(), raw);
+            }
+            return Self::worktree_missing(name, repo, worktree, raw);
+        }
+        Self::worktree_invalid(name, repo, "workspace_worktree_invalid", raw)
+    }
+
+    pub(crate) fn to_task_rule(&self) -> String {
+        format!(
+            "TASK_RULE:{}",
+            json!({
+                "code": self.code,
+                "message": self.message,
+                "status": self.status,
+            })
+        )
+    }
+
+    pub(crate) fn static_code(code: &str) -> &'static str {
+        match code {
+            "workspace_directory_not_found" => "workspace_directory_not_found",
+            "workspace_directory_path_missing" => "workspace_directory_path_missing",
+            "workspace_directory_permission_denied" => "workspace_directory_permission_denied",
+            "workspace_directory_home_or_above" => "workspace_directory_home_or_above",
+            "workspace_git_repo_missing" => "workspace_git_repo_missing",
+            "workspace_base_branch_missing" => "workspace_base_branch_missing",
+            "workspace_branch_missing" => "workspace_branch_missing",
+            "workspace_worktree_missing" => "workspace_worktree_missing",
+            "workspace_readiness_failed" => "workspace_readiness_failed",
+            "workspace_worktree_invalid" => "workspace_worktree_invalid",
+            "wake_sync_recovery_required" => "wake_sync_recovery_required",
+            "workspace_busy" => "workspace_busy",
+            "workspace_identity_conflict" => "workspace_identity_conflict",
+            "invalid_worktree_branch" => "invalid_worktree_branch",
+            "invalid_worktree_path" => "invalid_worktree_path",
+            _ => "session_workspace_unavailable",
+        }
+    }
 }
 
 /// The caller acquires the admission fence before starting workspace operations.
 pub(crate) async fn ensure_workspace_directory(
     app: &App,
     dir_id: &str,
-) -> Result<WorkspaceDirectory, String> {
+) -> Result<WorkspaceDirectory, WorkspaceError> {
     // Directory updates and removal also acquire this lock. Session callers
     // may revalidate their persisted identity before publishing a binding.
     let _directory = app.directory_write.lock().await;
@@ -463,29 +791,71 @@ pub(crate) async fn ensure_workspace_directory(
     let directory = directory_list::read_records(app, move |tables| {
         tables.directories.get(&read_key).cloned()
     })
-    .await?
-    .ok_or("workspace_directory_not_found")?;
-    let path_field = directory
-        .get("path")
-        .cloned()
-        .ok_or("workspace_directory_path_missing")?;
-    let V::String(path) = &path_field else {
-        return Err("workspace_directory_path_missing".into());
+    .await
+    .map_err(WorkspaceError::internal)?
+    .ok_or_else(|| WorkspaceError::directory_not_found(dir_id))?;
+    let dir_name = match directory.get("name") {
+        Some(V::String(name)) => name.to_string_lossy(),
+        _ => String::new(),
     };
-    let path = path.to_string_lossy();
-    if path.is_empty() {
-        return Err("workspace_directory_path_missing".into());
+    let path_field = directory.get("path").cloned().ok_or_else(|| {
+        WorkspaceError::directory_path_missing(&dir_name, "", "workspace_directory_path_missing")
+    })?;
+    let V::String(raw_path) = &path_field else {
+        return Err(WorkspaceError::directory_path_missing(
+            &dir_name,
+            "",
+            "workspace_directory_path_missing",
+        ));
+    };
+    let raw_path = raw_path.to_string_lossy();
+    if raw_path.is_empty() {
+        return Err(WorkspaceError::directory_path_missing(
+            &dir_name,
+            "",
+            "workspace_directory_path_missing",
+        ));
     }
-    let path = fs::canonicalize(path)
+    let path = fs::canonicalize(&raw_path).await.map_err(|err| {
+        let detail = format!("workspace_directory_path_missing: {err}");
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            WorkspaceError::directory_permission_denied(&dir_name, &raw_path, detail)
+        } else {
+            WorkspaceError::directory_path_missing(&dir_name, &raw_path, detail)
+        }
+    })?;
+    let home = real_path(&app.home_dir)
         .await
-        .map_err(|err| format!("workspace_directory_path_missing: {err}"))?;
-    let home = real_path(&app.home_dir).await?;
+        .map_err(WorkspaceError::internal)?;
     if is_home_or_above(&path.to_string_lossy(), &home.to_string_lossy()) {
-        return Err("workspace_directory_home_or_above".into());
+        return Err(WorkspaceError::directory_home_or_above(&dir_name, &path));
+    }
+    let already_initialized = directory.get("gitInitialized") == Some(&V::Bool(true));
+    if already_initialized {
+        match git_run(&path, &["rev-parse", "--is-inside-work-tree"]).await {
+            Ok(out) if out.trim() == "true" => {}
+            Ok(out) => {
+                return Err(WorkspaceError::git_repo_missing(
+                    &dir_name,
+                    &path,
+                    format!("workspace_git_repo_missing: rev-parse returned {out}"),
+                ));
+            }
+            Err(err) if err.to_ascii_lowercase().contains("not a git repository") => {
+                return Err(WorkspaceError::git_repo_missing(
+                    &dir_name,
+                    &path,
+                    format!("workspace_git_repo_missing: {err}"),
+                ));
+            }
+            Err(_) => {
+                // Fall through to `ensure_ready` so specific git/permission diagnostics run.
+            }
+        }
     }
     let current_branch = readiness::ensure_ready(&path)
         .await
-        .map_err(|err| err.message)?;
+        .map_err(|err| WorkspaceError::readiness_failed(&dir_name, &path, err.message))?;
     let configured = directory.get("baseBranch").cloned();
     let base_branch = match &configured {
         Some(V::String(branch)) if !branch.is_empty() => branch.to_string_lossy(),
@@ -494,7 +864,14 @@ pub(crate) async fn ensure_workspace_directory(
     let reference = format!("refs/heads/{base_branch}");
     git_run(&path, &["show-ref", "--verify", "--hash", &reference])
         .await
-        .map_err(|err| format!("workspace_base_branch_missing: {err}"))?;
+        .map_err(|err| {
+            WorkspaceError::base_branch_missing(
+                &dir_name,
+                &path,
+                &base_branch,
+                format!("workspace_base_branch_missing: {err}"),
+            )
+        })?;
     if directory.get("gitInitialized") != Some(&V::Bool(true))
         || directory.get("baseBranch") != Some(&V::from(base_branch.as_str()))
     {
@@ -527,10 +904,18 @@ pub(crate) async fn ensure_workspace_directory(
                 .then_some(())
             },
         )
-        .await?;
+        .await
+        .map_err(|err| {
+            if err == "workspace_directory_not_found" {
+                WorkspaceError::directory_not_found(dir_id)
+            } else {
+                WorkspaceError::internal(err)
+            }
+        })?;
     }
     Ok(WorkspaceDirectory {
         id: dir_id.to_owned(),
+        name: dir_name,
         path,
         base_branch,
     })
@@ -1888,5 +2273,74 @@ mod tests {
             ),
             Some(Route::DirUncommitted)
         );
+    }
+
+    #[test]
+    fn workspace_error_formats_actionable_chinese_messages_and_classifies_git_errors() {
+        let missing_dir = WorkspaceError::directory_path_missing(
+            "驾驶舱项目",
+            "/tmp/deleted-project",
+            "No such file or directory",
+        );
+        assert_eq!(missing_dir.status, 409);
+        assert_eq!(missing_dir.code, "workspace_directory_path_missing");
+        assert!(missing_dir.message.contains("驾驶舱项目"));
+        assert!(missing_dir.message.contains("/tmp/deleted-project"));
+        assert!(missing_dir.message.contains("不存在"));
+
+        let missing_branch = WorkspaceError::base_branch_missing(
+            "驾驶舱项目",
+            Path::new("/tmp/repo"),
+            "sprint/default",
+            "fatal: 'refs/heads/sprint/default' - not a valid ref",
+        );
+        assert_eq!(missing_branch.status, 409);
+        assert_eq!(missing_branch.code, "workspace_base_branch_missing");
+        assert!(missing_branch.message.contains("驾驶舱项目"));
+        assert!(missing_branch.message.contains("sprint/default"));
+
+        let lost_repo = WorkspaceError::git_repo_missing(
+            "驾驶舱项目",
+            Path::new("/tmp/repo"),
+            "fatal: not a git repository",
+        );
+        assert_eq!(lost_repo.status, 409);
+        assert_eq!(lost_repo.code, "workspace_git_repo_missing");
+        assert!(lost_repo.message.contains("Git 仓库已丢失"));
+
+        let branch_missing = WorkspaceError::from_worktree_error(
+            "驾驶舱项目",
+            Path::new("/tmp/repo"),
+            "multicc/s1",
+            Path::new("/tmp/repo/.multicc-worktrees/s1"),
+            "WORKTREE_BRANCH_MISSING: fatal: not a valid ref".into(),
+        );
+        assert_eq!(branch_missing.code, "workspace_branch_missing");
+        assert!(branch_missing.message.contains("multicc/s1"));
+
+        let mat_missing_base = WorkspaceError::from_materialize_error(
+            "驾驶舱项目",
+            Path::new("/tmp/repo"),
+            "sprint/default",
+            Path::new("/tmp/repo/.multicc-worktrees/s1"),
+            "fatal: Needed a single revision".into(),
+        );
+        assert_eq!(mat_missing_base.code, "workspace_base_branch_missing");
+        assert!(mat_missing_base.message.contains("sprint/default"));
+
+        let mat_no_git = WorkspaceError::from_materialize_error(
+            "驾驶舱项目",
+            Path::new("/tmp/repo"),
+            "main",
+            Path::new("/tmp/repo/.multicc-worktrees/s1"),
+            "fatal: not a git repository (or any of the parent directories): .git".into(),
+        );
+        assert_eq!(mat_no_git.code, "workspace_git_repo_missing");
+
+        let rule = missing_branch.to_task_rule();
+        let parsed: Value = serde_json::from_str(rule.strip_prefix("TASK_RULE:").unwrap()).unwrap();
+        assert_eq!(parsed["code"], "workspace_base_branch_missing");
+        assert_eq!(parsed["status"], 409);
+        assert_eq!(parsed["message"], missing_branch.message);
     }
 }

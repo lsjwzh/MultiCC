@@ -155,16 +155,46 @@ async fn blocking<T: Send + 'static>(
 
 fn checkout(dir: &Value, id: &str) -> Result<(PathBuf, PathBuf, String, String), String> {
     owner::check_id(id)?;
-    let path = dir["path"].as_str().ok_or("directory path missing")?;
-    let repo = Path::new(path)
-        .canonicalize()
-        .map_err(|_| fail(400, "directory path missing on disk"))?;
+    let name = dir["name"].as_str().unwrap_or("");
+    let raw_path = dir["path"].as_str().unwrap_or("");
+    if raw_path.is_empty() {
+        let err = directory_list::WorkspaceError::directory_path_missing(
+            name,
+            "",
+            "directory path missing",
+        );
+        return Err(fail(400, &err.message));
+    }
+    let repo = Path::new(raw_path).canonicalize().map_err(|os_err| {
+        let err = if os_err.kind() == std::io::ErrorKind::PermissionDenied {
+            directory_list::WorkspaceError::directory_permission_denied(
+                name,
+                raw_path,
+                os_err.to_string(),
+            )
+        } else {
+            directory_list::WorkspaceError::directory_path_missing(
+                name,
+                raw_path,
+                os_err.to_string(),
+            )
+        };
+        fail(400, &err.message)
+    })?;
     let path = repo.join(WORKTREE_SUBDIR).join(id);
     let branch = format!("multicc/{id}");
     let base = dir["baseBranch"]
         .as_str()
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| fail(400, "directory base branch missing"))?;
+        .ok_or_else(|| {
+            let err = directory_list::WorkspaceError::base_branch_missing(
+                name,
+                &repo,
+                "",
+                "directory base branch missing",
+            );
+            fail(400, &err.message)
+        })?;
     Ok((repo, path, branch, format!("refs/heads/{base}")))
 }
 

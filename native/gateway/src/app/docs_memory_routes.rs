@@ -408,7 +408,8 @@ pub async fn handle(
                     }
                     Ok(None) => {}
                     Err(error) => eprintln!(
-                        "[multicc/docs-registry] could not auto-thaw worktree {session_id} for service {id}: {error}"
+                        "[multicc/docs-registry] could not auto-thaw worktree {session_id} for service {id}: {} ({})",
+                        error.code, error.message
                     ),
                 }
             }
