@@ -131,51 +131,61 @@ class _ChatEmployeeMentionsState extends State<ChatEmployeeMentions> {
     if (!_loading && !_failed && matches.isEmpty) {
       return const SizedBox.shrink();
     }
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
-      child: Material(
-        elevation: 2,
-        borderRadius: BorderRadius.circular(10),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 180),
-          child: _loading
-              ? const Padding(
-                  padding: EdgeInsets.all(12),
-                  child: Text('正在加载虚拟员工…'),
-                )
-              : _failed
-              ? TextButton(
-                  onPressed: () {
-                    setState(() {
-                      _load();
-                    });
-                  },
-                  child: const Text('员工列表加载失败，点击重试'),
-                )
-              : ListView.builder(
-                  shrinkWrap: true,
-                  itemCount: matches.length,
-                  itemBuilder: (context, index) {
-                    final employee = matches[index];
-                    final name = '${employee['name']}'.trim();
-                    final duplicate =
-                        all
-                            .where(
-                              (other) =>
-                                  '${other['name'] ?? ''}'.trim() == name,
-                            )
-                            .length >
-                        1;
-                    return ListTile(
-                      dense: true,
-                      leading: Text('${employee['avatar'] ?? '👤'}'),
-                      title: Text(name),
-                      subtitle: duplicate ? const Text('重名，请先修改员工名称') : null,
-                      enabled: !duplicate,
-                      onTap: duplicate ? null : () => _insert(name),
-                    );
-                  },
-                ),
+    // Share the TextField tap region so iOS / desktop `onTapOutside` handlers
+    // do not unfocus the input on pointer-down and dismiss the list before
+    // `ListTile.onTap` or the retry button fires.
+    return TextFieldTapRegion(
+      child: ExcludeFocus(
+        child: Padding(
+          padding: const EdgeInsets.only(bottom: 6),
+          child: Material(
+            elevation: 2,
+            borderRadius: BorderRadius.circular(10),
+            clipBehavior: Clip.antiAlias,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 180),
+              child: _loading
+                  ? const Padding(
+                      padding: EdgeInsets.all(12),
+                      child: Text('正在加载虚拟员工…'),
+                    )
+                  : _failed
+                  ? TextButton(
+                      onPressed: () {
+                        setState(() {
+                          _load();
+                        });
+                      },
+                      child: const Text('员工列表加载失败，点击重试'),
+                    )
+                  : ListView.builder(
+                      shrinkWrap: true,
+                      itemCount: matches.length,
+                      itemBuilder: (context, index) {
+                        final employee = matches[index];
+                        final name = '${employee['name']}'.trim();
+                        final duplicate =
+                            all
+                                .where(
+                                  (other) =>
+                                      '${other['name'] ?? ''}'.trim() == name,
+                                )
+                                .length >
+                            1;
+                        return ListTile(
+                          dense: true,
+                          leading: Text('${employee['avatar'] ?? '👤'}'),
+                          title: Text(name),
+                          subtitle: duplicate
+                              ? const Text('重名，请先修改员工名称')
+                              : null,
+                          enabled: !duplicate,
+                          onTap: duplicate ? null : () => _insert(name),
+                        );
+                      },
+                    ),
+            ),
+          ),
         ),
       ),
     );
