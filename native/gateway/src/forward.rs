@@ -230,6 +230,13 @@ async fn dispatch(
         )
         .await;
     }
+    if crate::app::provider_relay::claims_codex_voice_transcribe(
+        request.method(),
+        request.uri().path(),
+    ) {
+        let (peer, _) = upstream.addresses();
+        return crate::app::provider_relay::handle_codex_voice_transcribe(app, request, peer).await;
+    }
     if crate::app::provider_relay::claims_inference(request.uri().path()) {
         let (peer, _) = upstream.addresses();
         return crate::app::provider_relay::handle_inference(app, request, peer).await;
