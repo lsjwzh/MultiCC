@@ -418,7 +418,10 @@ fn chinese_quota_reset_notice_enters_wait_reset_without_date_parser() {
     );
     let notice = retry_notice(&decision).to_string_lossy();
     assert!(notice.contains("额度或限流窗口尚未恢复"), "{notice}");
-    assert!(notice.contains("Gemini Web2API 5 小时额度已用尽"), "{notice}");
+    assert!(
+        notice.contains("Gemini Web2API 5 小时额度已用尽"),
+        "{notice}"
+    );
     assert!(!notice.contains("自动重试次数已用尽"), "{notice}");
 }
 

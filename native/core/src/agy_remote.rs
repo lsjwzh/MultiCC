@@ -1355,8 +1355,18 @@ mod tests {
             agy_args: &local_args,
             prompt: "hello",
         });
-        assert_eq!(cmd.matches("'--settings'").count(), 1, "must emit exactly one --settings: {cmd}");
-        assert!(!cmd.contains("/Users/local/hook"), "must strip local hook path: {cmd}");
-        assert!(cmd.contains("command(*)"), "must keep remote deny permissions: {cmd}");
+        assert_eq!(
+            cmd.matches("'--settings'").count(),
+            1,
+            "must emit exactly one --settings: {cmd}"
+        );
+        assert!(
+            !cmd.contains("/Users/local/hook"),
+            "must strip local hook path: {cmd}"
+        );
+        assert!(
+            cmd.contains("command(*)"),
+            "must keep remote deny permissions: {cmd}"
+        );
     }
 }

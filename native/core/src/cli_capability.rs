@@ -1431,18 +1431,41 @@ mod tests {
 
     #[test]
     fn hook_strategy_covers_every_registered_cli_family() {
-        assert_eq!(hook_strategy("claude"), HookStrategy::ClaudeSettingsPreToolUse);
-        assert_eq!(hook_strategy("claude-exp"), HookStrategy::ClaudeSettingsPreToolUse);
-        assert_eq!(hook_strategy("codebuddy"), HookStrategy::ClaudeSettingsPreToolUse);
+        assert_eq!(
+            hook_strategy("claude"),
+            HookStrategy::ClaudeSettingsPreToolUse
+        );
+        assert_eq!(
+            hook_strategy("claude-exp"),
+            HookStrategy::ClaudeSettingsPreToolUse
+        );
+        assert_eq!(
+            hook_strategy("codebuddy"),
+            HookStrategy::ClaudeSettingsPreToolUse
+        );
         assert_eq!(hook_strategy("codex"), HookStrategy::CodexConfigPreToolUse);
-        assert_eq!(hook_strategy("codex-exp"), HookStrategy::CodexConfigPreToolUse);
+        assert_eq!(
+            hook_strategy("codex-exp"),
+            HookStrategy::CodexConfigPreToolUse
+        );
         assert_eq!(hook_strategy("agy"), HookStrategy::AgySettingsPreToolUse);
         assert_eq!(hook_strategy("pi"), HookStrategy::PiExtension);
         assert_eq!(hook_strategy("opencode"), HookStrategy::OpenCodePlugin);
         assert_eq!(hook_strategy("builtin"), HookStrategy::InProcessRust);
         assert_eq!(hook_strategy("grok"), HookStrategy::AcpPermissionOnly);
-        for cli in ["qoder", "kimi", "dsh", "commandcode", "zcode", "unknown-future-cli"] {
-            assert_eq!(hook_strategy(cli), HookStrategy::ShellGuardOnly, "cli={cli}");
+        for cli in [
+            "qoder",
+            "kimi",
+            "dsh",
+            "commandcode",
+            "zcode",
+            "unknown-future-cli",
+        ] {
+            assert_eq!(
+                hook_strategy(cli),
+                HookStrategy::ShellGuardOnly,
+                "cli={cli}"
+            );
         }
     }
 }

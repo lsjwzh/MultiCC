@@ -353,7 +353,9 @@ pub fn record_decision_from_env(
             Some(sanitize_command_preview(command)),
             reason.clone(),
         ),
-        PolicyDecision::Deny { rule_id, reason } => (rule_id.as_str(), "deny", None, reason.clone()),
+        PolicyDecision::Deny { rule_id, reason } => {
+            (rule_id.as_str(), "deny", None, reason.clone())
+        }
     };
 
     let root_buf;
@@ -631,9 +633,18 @@ mod tests {
         assert_eq!(recent.len(), 2);
         assert_eq!(recent[0]["action"], "deny");
         let preview = recent[0]["commandPreview"].as_str().unwrap();
-        assert!(!preview.contains("supersecret123"), "secret leaked: {preview}");
-        assert!(!preview.contains("key=secret"), "query secret leaked: {preview}");
-        assert!(preview.contains("[REDACTED]"), "missing redaction marker: {preview}");
+        assert!(
+            !preview.contains("supersecret123"),
+            "secret leaked: {preview}"
+        );
+        assert!(
+            !preview.contains("key=secret"),
+            "query secret leaked: {preview}"
+        );
+        assert!(
+            preview.contains("[REDACTED]"),
+            "missing redaction marker: {preview}"
+        );
         assert_eq!(recent[1]["action"], "rewrite");
 
         let sb = install_seatbelt_profile(&root).unwrap();
@@ -687,7 +698,10 @@ mod tests {
             .args(["-p", SEATBELT_PROFILE, "/bin/sh", "-c", "echo ok"])
             .output()
             .unwrap();
-        assert!(ok_cmd.status.success(), "Seatbelt must allow benign commands");
+        assert!(
+            ok_cmd.status.success(),
+            "Seatbelt must allow benign commands"
+        );
 
         for cmd in [
             "/usr/sbin/screencapture -x /tmp/multicc-sb-nope.png",

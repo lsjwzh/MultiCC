@@ -23,7 +23,12 @@ pub fn catalog_for(image_bridge: bool, desktop_tools: bool) -> Value {
         catalog["tools"]
             .as_array_mut()
             .expect("tool array")
-            .retain(|tool| !matches!(tool["name"].as_str(), Some("desktop_inspect" | "desktop_snap")));
+            .retain(|tool| {
+                !matches!(
+                    tool["name"].as_str(),
+                    Some("desktop_inspect" | "desktop_snap")
+                )
+            });
     }
     catalog
 }

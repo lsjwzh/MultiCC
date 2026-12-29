@@ -553,9 +553,7 @@ async fn run_with_secrets_inner(
         None,
     );
     let effective_command: std::borrow::Cow<'_, str> = match policy_decision {
-        multicc_core::session_policy::PolicyDecision::Allow => {
-            std::borrow::Cow::Borrowed(command)
-        }
+        multicc_core::session_policy::PolicyDecision::Allow => std::borrow::Cow::Borrowed(command),
         multicc_core::session_policy::PolicyDecision::Rewrite {
             command: rewritten, ..
         } => std::borrow::Cow::Owned(rewritten),

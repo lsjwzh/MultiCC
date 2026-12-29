@@ -175,9 +175,7 @@ fn diagnose_failure_with_quota(
             let exhausted = ["5h", "1wk"].into_iter().find_map(|key| {
                 windows.iter().find(|w| {
                     let pct_exhausted = w["window"] == key
-                        && w["usedPercent"]
-                            .as_f64()
-                            .is_some_and(|pct| pct >= 99.9);
+                        && w["usedPercent"].as_f64().is_some_and(|pct| pct >= 99.9);
                     if !pct_exhausted {
                         return false;
                     }
@@ -456,7 +454,9 @@ mod tests {
         assert_eq!(cached_diag.code.as_deref(), Some("usage_limit_exceeded"));
         assert!(cached_diag.quota_dto.is_none());
         assert!(
-            cached_diag.detail.contains("Gemini Web2API 5 小时额度已用尽"),
+            cached_diag
+                .detail
+                .contains("Gemini Web2API 5 小时额度已用尽"),
             "{}",
             cached_diag.detail
         );

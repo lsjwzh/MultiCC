@@ -749,18 +749,14 @@ pub fn apply_claude_hook_settings(root: &Path, settings: &mut Value) {
     let Some(fields) = settings.as_object_mut() else {
         return;
     };
-    let hooks = fields
-        .entry("hooks")
-        .or_insert_with(|| json!({}));
+    let hooks = fields.entry("hooks").or_insert_with(|| json!({}));
     if !hooks.is_object() {
         *hooks = json!({});
     }
     let Some(hooks_obj) = hooks.as_object_mut() else {
         return;
     };
-    let groups = hooks_obj
-        .entry("PreToolUse")
-        .or_insert_with(|| json!([]));
+    let groups = hooks_obj.entry("PreToolUse").or_insert_with(|| json!([]));
     if !groups.is_array() {
         *groups = json!([]);
     }
@@ -1030,7 +1026,10 @@ mod tests {
             .env(GUARD_BIN_ENV, &bin)
             .env("ZDOTDIR", &zdir)
             .env_remove(ORIG_ZDOTDIR_ENV)
-            .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display()))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display()),
+            )
             .output()
             .unwrap();
         assert!(
@@ -1088,7 +1087,11 @@ mod tests {
         apply_claude_hook_settings(&root, &mut settings);
         apply_claude_hook_settings(&root, &mut settings);
         let pre = settings["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(pre.len(), 2, "must append once without clobbering existing hooks");
+        assert_eq!(
+            pre.len(),
+            2,
+            "must append once without clobbering existing hooks"
+        );
         assert_eq!(pre[1]["matcher"], "Bash");
         assert_eq!(pre[1]["hooks"][0]["command"], cmd);
 
@@ -1145,8 +1148,12 @@ mod tests {
         let first = std::env::split_paths(&path).next().unwrap();
         assert_eq!(first, bin_dir(&root));
         let env_vars = session_env(&root).expect("session env");
-        assert!(env_vars.iter().any(|(k, v)| *k == "ZDOTDIR" && Path::new(v) == zdotdir(&root)));
-        assert!(env_vars.iter().any(|(k, v)| *k == "BASH_ENV" && Path::new(v) == bash_env_path(&root)));
+        assert!(env_vars
+            .iter()
+            .any(|(k, v)| *k == "ZDOTDIR" && Path::new(v) == zdotdir(&root)));
+        assert!(env_vars
+            .iter()
+            .any(|(k, v)| *k == "BASH_ENV" && Path::new(v) == bash_env_path(&root)));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

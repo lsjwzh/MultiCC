@@ -239,7 +239,8 @@ pub(super) const MODEL_ENTITLEMENT: [&str; 6] = [
 ];
 
 pub(super) const RESET_IN_TEXT_SOURCE: &str = r"\breset(?:s|ting)?\s+in\s+(\d+(?:\.\d+)?)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)\b";
-pub(super) const RESET_IN_ZH_TEXT_SOURCE: &str = r"(?:约\s*)?((?:\d+\s*(?:天|小时|分钟?|秒)\s*)+)后(?:重置|恢复)";
+pub(super) const RESET_IN_ZH_TEXT_SOURCE: &str =
+    r"(?:约\s*)?((?:\d+\s*(?:天|小时|分钟?|秒)\s*)+)后(?:重置|恢复)";
 pub(super) const RESET_AT_TEXT_SOURCE: &str = r"\breset(?:s|ting)?\s+(?:at|on)\s+(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:\s*(?:Z|[+-]\d{2}:?\d{2}))?)";
 
 pub(super) const QUOTA_GUARD_CODE_SOURCE: &str = r#""code"\s*:\s*"quota[_-]?guard"#;

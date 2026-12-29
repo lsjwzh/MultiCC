@@ -390,10 +390,7 @@ pub(crate) async fn record_web2api_quota(
 
 /// 当 Web2API 代理处于熔断冷却导致实时 `/admin/api/quota` 查询也失败时，
 /// 回退读取最近一次落盘的额度快照，以便仍能识别尚未重置的 5h/周额度耗尽。
-pub(crate) async fn cached_web2api_quota(
-    app: &Arc<App>,
-    provider_id: &str,
-) -> Option<Value> {
+pub(crate) async fn cached_web2api_quota(app: &Arc<App>, provider_id: &str) -> Option<Value> {
     if provider_id.trim().is_empty() {
         return None;
     }

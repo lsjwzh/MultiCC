@@ -616,7 +616,9 @@ pub async fn session_policy_audit(app: &super::App, ctx: &RequestCtx) -> Respons
         multicc_core::session_policy::read_audit_summary(&data_root, limit)
     })
     .await
-    .unwrap_or_else(|_| json!({"ok": false, "available": false, "error": "audit read task failed"}));
+    .unwrap_or_else(
+        |_| json!({"ok": false, "available": false, "error": "audit read task failed"}),
+    );
     let status = if summary.get("ok") == Some(&Value::Bool(false)) {
         500
     } else {

@@ -708,9 +708,9 @@ pub(super) fn map(turn: &Turn, tool: &str, schema: &Value, args: Value) -> Resul
                     .ok_or_else(|| invalid("filename must be a string"))?
                     .trim();
                 if !name.is_empty() {
-                    let valid_chars = name.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
-                    });
+                    let valid_chars = name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
                     if name.len() > 120
                         || !valid_chars
                         || name.starts_with('.')
@@ -736,7 +736,9 @@ pub(super) fn map(turn: &Turn, tool: &str, schema: &Value, args: Value) -> Resul
                     .as_u64()
                     .and_then(|n| u32::try_from(n).ok())
                     .filter(|&n| n >= 1)
-                    .ok_or_else(|| invalid("display_id must be an integer between 1 and 4294967295"))?;
+                    .ok_or_else(|| {
+                        invalid("display_id must be an integer between 1 and 4294967295")
+                    })?;
                 req["displayId"] = json!(did);
             }
             if let Some(raw_idx) = args.get("display_index").filter(|v| !v.is_null()) {
@@ -958,9 +960,14 @@ mod tests {
         }
 
         // Invalid action rejected.
-        let err = map(&turn, "desktop_inspect", &inspect_schema, json!({"action": "exec"}))
-            .err()
-            .expect("invalid action must fail");
+        let err = map(
+            &turn,
+            "desktop_inspect",
+            &inspect_schema,
+            json!({"action": "exec"}),
+        )
+        .err()
+        .expect("invalid action must fail");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
 
         // Valid desktop_snap with safe filename, display_index and rect.
