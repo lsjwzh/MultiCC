@@ -182,9 +182,10 @@ fn auth_error(reason: &'static str) -> CodexTranscribeError {
 pub async fn ensure_auth(app: &Arc<App>) -> Result<CodexTranscribeAuth, CodexTranscribeError> {
     let settings = Arc::clone(&app.voice_native.settings);
     let data_root = app.data_root.clone();
-    let account_ref = tokio::task::spawn_blocking(move || configured_account_ref(&settings, &data_root))
-        .await
-        .unwrap_or_default();
+    let account_ref =
+        tokio::task::spawn_blocking(move || configured_account_ref(&settings, &data_root))
+            .await
+            .unwrap_or_default();
     let auth = read_auth_async(&app.home_dir, &account_ref).await;
     if let Ok((access_token, account_id)) = parse_codex_auth(&auth, now_ms()) {
         return Ok(CodexTranscribeAuth {
@@ -193,7 +194,10 @@ pub async fn ensure_auth(app: &Arc<App>) -> Result<CodexTranscribeAuth, CodexTra
             account_ref,
         });
     }
-    let final_auth = if matches!(parse_codex_auth(&auth, now_ms()), Err("access_token_expired")) {
+    let final_auth = if matches!(
+        parse_codex_auth(&auth, now_ms()),
+        Err("access_token_expired")
+    ) {
         let _ = crate::app::account_routes::refresh_account(app, Vendor::Codex, &account_ref, true)
             .await;
         read_auth_async(&app.home_dir, &account_ref).await
@@ -323,9 +327,7 @@ async fn build_http_client(app: &App, endpoint: &str) -> Result<reqwest::Client,
         }
     }
     let built = builder.build().map_err(|error| error.to_string())?;
-    let mut cache = CLIENTS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let mut cache = CLIENTS.lock().unwrap_or_else(|error| error.into_inner());
     if cache.len() >= 16 {
         cache.clear();
     }
@@ -468,16 +470,13 @@ pub async fn transcribe_target_audio(
             "Codex 转写返回格式异常",
         )
     })?;
-    let transcript = parsed
-        .get("text")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            CodexTranscribeError::new(
-                502,
-                "codex_transcribe_invalid_response",
-                "Codex 转写返回缺少 text 字段",
-            )
-        })?;
+    let transcript = parsed.get("text").and_then(Value::as_str).ok_or_else(|| {
+        CodexTranscribeError::new(
+            502,
+            "codex_transcribe_invalid_response",
+            "Codex 转写返回缺少 text 字段",
+        )
+    })?;
     Ok(transcript.trim().to_owned())
 }
 
@@ -509,10 +508,7 @@ mod tests {
             r#"{"codex":"0123456789abcdef"}"#,
         )
         .unwrap();
-        assert_eq!(
-            configured_account_ref(&settings, &dir),
-            "0123456789abcdef"
-        );
+        assert_eq!(configured_account_ref(&settings, &dir), "0123456789abcdef");
 
         // Explicit setting wins over selection.
         let mut updates = serde_json::Map::new();
@@ -521,10 +517,7 @@ mod tests {
             Value::String("fedcba9876543210".to_string()),
         );
         settings.apply_settings(&updates).unwrap();
-        assert_eq!(
-            configured_account_ref(&settings, &dir),
-            "fedcba9876543210"
-        );
+        assert_eq!(configured_account_ref(&settings, &dir), "fedcba9876543210");
 
         // "global" maps to the CLI auth file (empty ref).
         updates.insert(SETTING_KEY.to_string(), Value::String("global".to_string()));
@@ -532,12 +525,12 @@ mod tests {
         assert_eq!(configured_account_ref(&settings, &dir), "");
 
         // Invalid values fall back to selection, never become a path.
-        updates.insert(SETTING_KEY.to_string(), Value::String("../evil".to_string()));
-        let _ = settings.apply_settings(&updates);
-        assert_eq!(
-            configured_account_ref(&settings, &dir),
-            "0123456789abcdef"
+        updates.insert(
+            SETTING_KEY.to_string(),
+            Value::String("../evil".to_string()),
         );
+        let _ = settings.apply_settings(&updates);
+        assert_eq!(configured_account_ref(&settings, &dir), "0123456789abcdef");
     }
 
     #[test]
@@ -564,9 +557,15 @@ mod tests {
             canonical_audio_mime("audio/webm;codecs=opus"),
             Some(("audio/webm", "webm"))
         );
-        assert_eq!(canonical_audio_mime("audio/x-m4a"), Some(("audio/mp4", "m4a")));
+        assert_eq!(
+            canonical_audio_mime("audio/x-m4a"),
+            Some(("audio/mp4", "m4a"))
+        );
         assert_eq!(canonical_audio_mime("text/plain"), None);
-        assert_eq!(detect_audio_mime(b"RIFF\0\0\0\0WAVEfmt "), Some("audio/wav"));
+        assert_eq!(
+            detect_audio_mime(b"RIFF\0\0\0\0WAVEfmt "),
+            Some("audio/wav")
+        );
         assert_eq!(detect_audio_mime(b"\x1aE\xdf\xa3rest"), Some("audio/webm"));
         assert_eq!(detect_audio_mime(b"\0\0\0\x18ftypM4A "), Some("audio/mp4"));
         assert_eq!(detect_audio_mime(b"OggS...."), Some("audio/ogg"));
@@ -643,8 +642,7 @@ mod tests {
 
     #[tokio::test]
     async fn transcribe_posts_multipart_with_codex_auth_headers() {
-        let (endpoint, server) =
-            mock_http_once("200 OK", r#"{"text":"  hello codex  "}"#).await;
+        let (endpoint, server) = mock_http_once("200 OK", r#"{"text":"  hello codex  "}"#).await;
         let target = test_target(endpoint);
         let text = transcribe_target_audio(&target, "audio/wav", b"RIFFDATA")
             .await
