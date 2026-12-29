@@ -66,6 +66,7 @@ aux_runs/
 notes.json
 ui-layout.json
 chat_history/
+builtin-sessions/
 /events/
 logs/
 artifacts/
