@@ -2452,3 +2452,29 @@ async fn codex_proxy_fixes_compaction_model_allows_custom_models_and_exposes_com
     srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn make_native_codex_official_preserves_model_effort_and_passthrough_flag() {
+    let dir = std::env::temp_dir();
+    let mut provider = Provider::make_native_codex_official(
+        &dir,
+        Some("gpt-5.4".to_string()),
+        Some("high".to_string()),
+    );
+    provider.smart_route = Some(SmartRouteMeta {
+        tier: Some("complex".to_string()),
+        preferred_tier: None,
+        routing: json!({ "source": "smart", "tier": "complex" }),
+    });
+    assert!(provider.is_native_codex_official());
+    assert_eq!(provider.id, "codex-official");
+    assert_eq!(provider.name, "Codex Official");
+    assert_eq!(provider.model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(provider.effort(), Some("high"));
+    assert!(provider.cli_relay(3000).is_none());
+    let (payload, _) = provider
+        .auto_route_payload("selected", None)
+        .expect("codex-official smart route should emit auto_route payload");
+    assert_eq!(payload["providerId"], "codex-official");
+    assert_eq!(payload["model"], "gpt-5.4");
+}
