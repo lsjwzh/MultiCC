@@ -28,8 +28,15 @@
   };
   const trim = id => (el(id)?.value || '').trim();
 
-  // 三家流式 ASR 的 provider id：选项顺序、徽标顺序、摘要里点名的顺序都是这一份。
-  const ASR_PROVIDERS = ['openai', 'volcano', 'funasr'];
+  // 四家流式 ASR 的 provider id：选项顺序、徽标顺序、摘要里点名的顺序都是这一份。
+  const ASR_PROVIDERS = ['codex', 'openai', 'volcano', 'funasr'];
+
+  // Codex 官方账号 id 只有两种合法形态：本机 CLI 登录（"global"）或 16 位小写 hex。
+  // 别的值既不该塞进请求，也不该从账号列表里露出来。
+  const CODEX_ACCOUNT_ID_RE = /^[0-9a-f]{16}$/;
+  function isCodexAccountId(value) {
+    return value === 'global' || CODEX_ACCOUNT_ID_RE.test(value);
+  }
 
   let context = null;
   // ASR 那一块默认收起：它一共九栏、平时只改一次，摘要行已经说清了现状。
@@ -431,9 +438,10 @@
     const body = make('div', null, 'air-voice-asr-body');
     body.id = 'air-voice-asr-body';
     body.hidden = !asrOpen;
-    // 三家的显示名：取值顺序跟 ASR_PROVIDERS 一致，key 一张一张列出来，别用模板拼
+    // 四家的显示名：取值顺序跟 ASR_PROVIDERS 一致，key 一张一张列出来，别用模板拼
     // ——i18n 清单要能一眼数清这一块到底用了哪些 key。
     const providerLabels = {
+      codex: t('airVoiceAsrProviderCodex'),
       openai: t('airVoiceAsrProviderOpenai'),
       volcano: t('airVoiceAsrProviderVolcano'),
       funasr: t('airVoiceAsrProviderFunasr'),
@@ -447,7 +455,25 @@
     }
     // 本地模型排在最前：它是 auto 下的首选 provider，也是唯一需要「安装」的一项。
     body.append(localModelGroup(), row(t('airVoiceAsrProviderLabel'), select));
+    // Codex 官方账号转写：账号下拉的选项由 /api/codex/accounts 现拉（见 paintCodexAccounts）。
+    // 先垫一条「跟随当前」占位，列表还没回来或拉失败时下拉也不至于是一片空白。
+    const codexSelect = make('select');
+    codexSelect.id = 'asr-codex-account';
+    const codexAuto = make('option', t('airVoiceAsrCodexAccountAuto'));
+    codexAuto.value = '';
+    codexSelect.append(codexAuto);
+    const codexHint = make('div', null, 'air-voice-hint air-voice-hint-block');
+    codexHint.append(make('div', t('airVoiceAsrCodexHint')));
+    const codexAccountsStatus = make('span');
+    codexAccountsStatus.id = 'asr-codex-accounts-status';
+    codexAccountsStatus.className = 'air-voice-status';
+    codexHint.append(codexAccountsStatus);
+    const codexGroup = asrGroup(t('airVoiceAsrGroupCodex'), 'asr-codex-badge', [
+      row(t('airVoiceAsrCodexAccountLabel'), codexSelect),
+    ]);
+    codexGroup.append(codexHint);
     body.append(
+      codexGroup,
       asrGroup(t('airVoiceAsrGroupOpenai'), 'asr-openai-badge', [
         row(t('airVoiceFieldApiKey'), keyInput('asr-openai-key', 'sk-...')),
         row(t('airVoiceFieldEndpoint'), input('asr-openai-url', 'text', 'wss://api.openai.com/v1/realtime')),
@@ -546,7 +572,7 @@
     node.style.color = ready ? 'var(--accent)' : 'var(--faint)';
   }
 
-  // 服务端默认是 auto（「按会话挑」）。旧页那个 select 只有三家，遇到 auto 会选成空 ——
+  // 服务端默认是 auto（「按会话挑」）。旧页那个 select 只有几家，遇到 auto 会选成空 ——
   // 这里按需补一项，默认状态下这一栏不至于看起来没选任何东西。
   function setAsrProvider(value) {
     const select = el('asr-provider');
@@ -563,16 +589,63 @@
     select.value = known ? value : 'auto';
   }
 
+  function codexAccountOption(value, label) {
+    const option = make('option', label);
+    option.value = value;
+    return option;
+  }
+
+  // Codex 官方账号下拉。账号表由 /api/codex/accounts 现拉：只收已登录的账号，
+  // 本机 CLI 登录（cliLogin.loggedIn）单独作为 "global" 一项。
+  // accounts 为 null 表示这次没拉到列表：保留已有选项，只保证配置值仍能被选中，
+  // 同时把失败提示挂到 hint 下面 —— 绝不抛出，别把整块面板连累成加载失败。
+  function paintCodexAccounts(accounts, configured) {
+    const select = el('asr-codex-account');
+    if (!select) return;
+    const wanted = typeof configured === 'string' ? configured.trim() : '';
+    const status = el('asr-codex-accounts-status');
+    if (!accounts || accounts.ok === false) {
+      if (wanted && !Array.from(select.options).some(option => option.value === wanted)) {
+        select.append(codexAccountOption(wanted, wanted));
+      }
+      select.value = wanted;
+      setStatus([status], t('airVoiceAsrCodexAccountsFailed'), 'err');
+      return;
+    }
+    const options = [codexAccountOption('', t('airVoiceAsrCodexAccountAuto'))];
+    const seen = new Set(['']);
+    const list = Array.isArray(accounts.accounts) ? accounts.accounts : [];
+    for (const account of list) {
+      if (!account || account.loggedIn !== true || !isCodexAccountId(account.id) || seen.has(account.id)) continue;
+      seen.add(account.id);
+      options.push(codexAccountOption(account.id, account.label || account.email || account.id));
+    }
+    const cli = accounts.cliLogin || {};
+    if (cli.loggedIn === true && !seen.has('global')) {
+      seen.add('global');
+      const base = t('airVoiceAsrCodexCliAccount');
+      options.push(codexAccountOption('global', cli.email ? `${base} (${cli.email})` : base));
+    }
+    // 配置里记着的账号可能已经不在列表里（退出登录 / 列表临时不包含它）：
+    // 补一条同名选项，别让已有选择凭空消失。
+    if (wanted && !seen.has(wanted)) options.push(codexAccountOption(wanted, wanted));
+    select.replaceChildren(...options);
+    select.value = wanted;
+    setStatus([status], '', '');
+  }
+
   function paintAsrSummary(asr, status) {
     const node = el('asr-summary');
     if (!node) return;
     const full = {
+      codex: t('airVoiceAsrNameCodex'),
       openai: t('airVoiceAsrNameOpenai'),
       volcano: t('airVoiceAsrNameVolcano'),
       funasr: t('airVoiceAsrNameFunasr'),
     };
     const short = {
       local: t('airVoiceAsrShortLocal'),
+      codex: t('airVoiceAsrShortCodex'),
       openai: t('airVoiceAsrShortOpenai'),
       volcano: t('airVoiceAsrShortVolcano'),
       funasr: t('airVoiceAsrShortFunasr'),
@@ -591,7 +664,7 @@
 
   // ── 语音输入能不能用 ─────────────────────────────────────────────────
   // 同 src/voice/readiness.js 的口径：本地模型就绪，或任何一家云端（Whisper / 精修 key
-  // 也能转写 / 三家流式）配了凭据，就算能用。都没有时面板顶上挂一条，并把 ASR 那块
+  // 也能转写 / 四家流式）配了凭据，就算能用。都没有时面板顶上挂一条，并把 ASR 那块
   // 展开到本地模型 —— 用户从麦克风那张引导卡点「改用云端」过来，第一眼就该看见要填哪。
   let setupExpanded = false;
   function paintSetup(data, status) {
@@ -626,7 +699,7 @@
     return node;
   }
 
-  function apply(data) {
+  function apply(data, codexAccounts = null) {
     const asr = data.asr || {};
     const status = asr.status || {};
     setValue('vs-base-url', data.baseUrl);
@@ -647,6 +720,8 @@
     setValue('asr-volc-url', asr.volcUrl);
     setValue('asr-funasr-url', asr.funasrUrl);
     setValue('asr-funasr-mode', asr.funasrMode);
+    paintCodexAccounts(codexAccounts, asr.codexAccountId || '');
+    setBadge('asr-codex-badge', status.codex && status.codex.ready);
     setBadge('asr-openai-badge', status.openai && status.openai.ready);
     setBadge('asr-volc-badge', status.volcano && status.volcano.ready);
     setBadge('asr-funasr-badge', status.funasr && status.funasr.ready);
@@ -655,11 +730,25 @@
     paintSetup(data, status);
   }
 
+  // 账号列表拉不到时返回 null，由 paintCodexAccounts 挂失败提示 —— 这一路失败
+  // 不能冒泡到 load() 的 catch，否则整块语音设置都会显示成加载失败。
+  async function fetchCodexAccounts() {
+    try {
+      return await context.api('/api/codex/accounts');
+    } catch (_) {
+      return null;
+    }
+  }
+
   async function load() {
     const error = el('air-voice-error');
     if (error) { error.textContent = ''; error.hidden = true; }
     try {
-      apply((await context.api('/api/settings/voice')) || {});
+      const [data, codexAccounts] = await Promise.all([
+        context.api('/api/settings/voice'),
+        fetchCodexAccounts(),
+      ]);
+      apply(data || {}, codexAccounts);
     } catch (err) {
       if (error) {
         error.textContent = t('airAdminLoadFailed', { message: err.message || String(err) });
@@ -723,6 +812,10 @@
     put('volcUrl', 'asr-volc-url');
     put('funasrUrl', 'asr-funasr-url');
     put('funasrMode', 'asr-funasr-mode');
+    // codexAccountId 无条件带上（空串也要）：空串就是「跟随当前」，清空得回传得出去。
+    // 只放行两种合法形态，别的值一律当空串，别把来路不明的字符串送到后端。
+    const codexAccountId = trim('asr-codex-account');
+    asr.codexAccountId = isCodexAccountId(codexAccountId) ? codexAccountId : '';
     try {
       await context.api('/api/settings/voice', { asr });
       setStatus([status], t('saved'), 'ok');

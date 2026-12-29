@@ -7,6 +7,7 @@
 //! * `/voice-gateway/web` HTTP + WebSocket reverse proxy
 
 pub mod asr_installer;
+pub mod codex_transcribe;
 pub mod gateway_service;
 pub mod local_asr;
 pub mod proxy;
@@ -39,7 +40,7 @@ pub struct VoiceNativeRuntime {
 
 impl VoiceNativeRuntime {
     pub fn new(package_root: &Path, data_root: &Path, home_dir: &Path, public_port: u16) -> Self {
-        let settings = Arc::new(VoiceSettingsStore::new(package_root, data_root));
+        let settings = Arc::new(VoiceSettingsStore::new(package_root, data_root, home_dir));
         let asr_installer = Arc::new(AsrInstaller::new(home_dir));
         let local_asr = Arc::new(LocalAsrEngine::new(package_root, home_dir));
         let qwen_installer = Arc::new(QwenAudioInstaller::new(home_dir));

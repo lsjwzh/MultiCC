@@ -1559,7 +1559,7 @@ mod tests {
         ));
         let _ = std::fs::create_dir_all(&tmp);
         let engine = LocalAsrEngine::new(&tmp, &tmp);
-        let settings = VoiceSettingsStore::new(&tmp, &tmp);
+        let settings = VoiceSettingsStore::new(&tmp, &tmp, &tmp);
         let installer = AsrInstaller::new(&tmp);
         // When model files are absent, warmup returns false without error or panic.
         assert!(!engine.warmup_blocking(&settings, &installer));
@@ -1582,7 +1582,7 @@ mod tests {
             // Skip cleanly on CI machines without local SenseVoice models / dylib.
             return;
         }
-        let settings = VoiceSettingsStore::new(&pkg, &home);
+        let settings = VoiceSettingsStore::new(&pkg, &home, &home);
         let installer = AsrInstaller::new(&home);
         if engine.is_available(&settings, &installer) {
             assert!(engine.warmup_blocking(&settings, &installer));
@@ -1682,7 +1682,7 @@ mod tests {
         std::fs::write(sv_dir.join(SENSE_VOICE_TOKENS_FILE), b"dummy").unwrap();
 
         let engine = LocalAsrEngine::new(&tmp, &tmp);
-        let settings = VoiceSettingsStore::new(&tmp, &tmp);
+        let settings = VoiceSettingsStore::new(&tmp, &tmp, &tmp);
         let installer = AsrInstaller::new(&tmp);
         // Empty and 1-byte (sub-sample) inputs short-circuit before dlopen.
         let res = engine
@@ -1711,7 +1711,7 @@ mod tests {
         std::fs::create_dir_all(&model_dir).unwrap();
 
         let engine = LocalAsrEngine::new(&tmp, &tmp);
-        let settings = VoiceSettingsStore::new(&tmp, &tmp);
+        let settings = VoiceSettingsStore::new(&tmp, &tmp, &tmp);
         let installer = AsrInstaller::new(&tmp);
 
         // Default baseline is sense-voice-funasr-nano.

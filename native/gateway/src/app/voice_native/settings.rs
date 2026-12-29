@@ -18,6 +18,7 @@ use multicc_core::voice_words;
 use serde_json::{json, Map, Value};
 
 use super::asr_installer::AsrInstaller;
+use super::codex_transcribe;
 use super::local_asr::LocalAsrEngine;
 
 const MAX_VOICE_EXAMPLES: usize = 100;
@@ -58,6 +59,7 @@ fn dotenv_stamp(path: &Path) -> DotenvStamp {
 pub struct VoiceSettingsStore {
     env_file: PathBuf,
     data_root: PathBuf,
+    home_dir: PathBuf,
     /// Process-local runtime overrides applied by `POST /api/settings/voice`.
     /// `Some(v)` overrides with value `v`; `None` means explicitly cleared.
     overlay: RwLock<BTreeMap<String, Option<String>>>,
@@ -67,10 +69,11 @@ pub struct VoiceSettingsStore {
 }
 
 impl VoiceSettingsStore {
-    pub fn new(package_root: &Path, data_root: &Path) -> Self {
+    pub fn new(package_root: &Path, data_root: &Path, home_dir: &Path) -> Self {
         Self {
             env_file: dotenv::config_path(package_root),
             data_root: data_root.to_path_buf(),
+            home_dir: home_dir.to_path_buf(),
             overlay: RwLock::new(BTreeMap::new()),
             dotenv_cache: RwLock::new(None),
         }
@@ -175,12 +178,19 @@ impl VoiceSettingsStore {
         let funasr_ready = !funasr_url.is_empty();
         let whisper_ready = self.effective_env("WHISPER_API_KEY").is_some()
             || self.effective_env("OPENROUTER_API_KEY").is_some();
+        let codex_status =
+            codex_transcribe::status(self, &self.data_root, &self.home_dir);
+        let codex_ready = codex_status["ready"].as_bool().unwrap_or(false);
         let configured = self
             .effective_env("ASR_PROVIDER")
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_else(|| "auto".to_string());
-        let resolved_default = if configured != "auto" && !configured.is_empty() {
+        let resolved_default = if configured == "codex" {
+            "codex"
+        } else if configured != "auto" && !configured.is_empty() {
             configured.as_str()
+        } else if codex_ready {
+            "codex"
         } else if local_ready {
             "local"
         } else if openai_ready {
@@ -197,6 +207,7 @@ impl VoiceSettingsStore {
         json!({
             "default": resolved_default,
             "local": local_status,
+            "codex": codex_status,
             "openai": {
                 "ready": openai_ready,
             },
@@ -612,7 +623,7 @@ mod tests {
     #[test]
     fn dotenv_cache_hits_on_unchanged_missing_and_present_and_refreshes_on_change() {
         let dir = unique_temp_dir("cache");
-        let store = VoiceSettingsStore::new(&dir, &dir);
+        let store = VoiceSettingsStore::new(&dir, &dir, &dir);
 
         // Missing file is cached as empty map and reuses the same Arc.
         let m1 = store.read_dotenv_arc();
