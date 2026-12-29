@@ -1,6 +1,8 @@
 use super::*;
 use multicc_core::exact_secret::StreamRedactor;
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::time::UNIX_EPOCH;
 use tokio::io::{AsyncRead, AsyncSeekExt};
 
 pub(super) fn private_dir(path: &Path) -> Result<(), String> {
