@@ -467,8 +467,7 @@
       maxAttempts: Math.max(MIN_ATTEMPTS, candidates.length),
       sticky: draft.sticky !== false,
       preferMaxQuota: draft.preferMaxQuota !== false,
-      // 混用官方账号与别人配的线路是允许的，默认就这样跑：跨信任域时一律带上
-      // allowCrossTrust（服务端只有在它为 true 时才放行跨信任池）。
+      // 混用官方账号与他人自管线路已默认放行；保留 allowCrossTrust 字段以兼容 v1 schema。
       allowCrossTrust: crossesTrust(candidates, providers),
       cliSwitch: difficulty ? 'routing' : 'failover',
     };

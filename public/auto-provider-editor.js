@@ -603,8 +603,8 @@
     }
     const crossCli = selectionCrossesCli(cleanCandidates);
     const providers = Array.isArray(draft.providers) ? draft.providers : [];
-    // 混用官方账号与他人自管 Provider 是允许的，默认就这样跑：跨信任域时一律带上
-    // allowCrossTrust（服务端只有在它为 true 时才放行跨信任池），不再要求勾选确认。
+    // 混用官方账号与他人自管 Provider 已默认放行，不再要求勾选确认；保留
+    // allowCrossTrust 字段以兼容 v1 schema 与既有读取方。
     const crossesTrust = selectionCrossesTrust(cleanCandidates, providers);
     // The server derives the turn's attempt budget from the enabled pool: it
     // keeps switching until every line has failed. The wire field stays for

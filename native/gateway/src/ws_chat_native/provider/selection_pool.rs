@@ -266,53 +266,136 @@ pub(in crate::ws_chat_native) fn last_route(record: &V) -> Option<Value> {
     }))
 }
 
-pub(super) fn load_limit_entries(root: &Path) -> V {
+pub(super) fn load_limit_entries(root: &Path) -> Value {
     let limits_file = root.join("provider-limit-cache.db");
     if limits_file.try_exists().unwrap_or(false) {
         provider_limit_store::Store::open_existing(&limits_file)
             .ok()
             .and_then(|store| store.snapshot().ok())
-            .unwrap_or(V::Null)
+            .map(|snap| js::to_serde(&snap))
+            .unwrap_or(Value::Null)
     } else {
-        V::Null
+        Value::Null
     }
 }
 
+pub(super) fn effective_agy_account_id(home: &Path, record_json: &Value) -> Option<String> {
+    record_json["cliAccounts"]["agy"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| multicc_core::agy_accounts::active_id(home))
+}
+
+fn is_active_availability_block(entry: &Value, now: f64) -> bool {
+    let Some(summary) = entry.get("summary").and_then(Value::as_object) else {
+        return false;
+    };
+    if summary.get("kind").and_then(Value::as_str) != Some("availability") {
+        return false;
+    }
+    if summary.get("revoked") == Some(&Value::Bool(true)) {
+        return true;
+    }
+    let status = summary
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase);
+    let blocked_until = summary
+        .get("blockedUntilMs")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite());
+    status.as_deref() == Some("rejected") && blocked_until.is_some_and(|until| until > now)
+}
+
+pub(super) fn limit_entry_for_candidate(
+    entries: &Value,
+    home: &Path,
+    record_json: &Value,
+    lane: &str,
+    provider_id: &str,
+    now: f64,
+) -> Option<Value> {
+    let key = format!("{lane}:{provider_id}");
+    let db_entry = entries
+        .get("entries")
+        .and_then(|map| map.get(&key))
+        .cloned();
+    if lane != "agy" {
+        return db_entry;
+    }
+    if let Some(existing) = db_entry.as_ref() {
+        if is_active_availability_block(existing, now) {
+            return Some(existing.clone());
+        }
+    }
+    let acct_id = effective_agy_account_id(home, record_json);
+    multicc_cli_relay::agy_quota::cached_limit_entry(home, acct_id.as_deref()).or(db_entry)
+}
+
 pub(super) fn is_candidate_exhausted(
-    entries: &V,
+    entries: &Value,
+    home: &Path,
+    record_json: &Value,
     lane: &str,
     provider_id: &str,
     model: Option<&str>,
     now: f64,
 ) -> bool {
-    let key = format!("{lane}:{provider_id}");
-    let entry = entries.get("entries").and_then(|map| map.get(&key));
-    let Some(entry) = entry else {
+    let Some(entry) = limit_entry_for_candidate(entries, home, record_json, lane, provider_id, now)
+    else {
         return false;
     };
-    let facts = json!({"entry": js::to_serde(entry), "model": model, "now": now});
-    auto_provider_policy::limit_state(&facts.to_string())
+    let facts = json!({"entry": entry, "model": model, "now": now});
+    if auto_provider_policy::limit_state(&facts.to_string())
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .is_some_and(|state| state["state"] == "exhausted")
+    {
+        return true;
+    }
+    if lane == "agy" && entry.pointer("/summary/groups").is_some() {
+        return match model.map(str::trim).filter(|m| !m.is_empty()) {
+            Some(m) => {
+                !multicc_core::smart_routing::evaluate_quota_health(
+                    Some(&entry),
+                    now,
+                    5.0 * 60_000.0,
+                    Some(m),
+                    "agy",
+                    true,
+                    0,
+                    None,
+                )
+                .usable
+            }
+            None => {
+                multicc_core::smart_routing::agy_all_buckets_exhausted(&entry, now, 5.0 * 60_000.0)
+            }
+        };
+    }
+    false
 }
 
 /// Whether a cache-locked line should be given up instead of reused: the same
 /// gate `choose` applies before reusing its sticky line (exhausted, or at/above
 /// [`auto_provider_policy::NEAR_LIMIT_PERCENT`] of its window).
 pub(super) fn is_candidate_unfit_for_reuse(
-    entries: &V,
+    entries: &Value,
+    home: &Path,
+    record_json: &Value,
     lane: &str,
     provider_id: &str,
     model: Option<&str>,
     now: f64,
 ) -> bool {
-    let key = format!("{lane}:{provider_id}");
-    let Some(entry) = entries.get("entries").and_then(|map| map.get(&key)) else {
+    let Some(entry) = limit_entry_for_candidate(entries, home, record_json, lane, provider_id, now)
+    else {
         return false;
     };
-    let facts = json!({"entry": js::to_serde(entry), "model": model, "now": now});
-    auto_provider_policy::limit_state(&facts.to_string())
+    let facts = json!({"entry": entry, "model": model, "now": now});
+    if auto_provider_policy::limit_state(&facts.to_string())
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .is_some_and(|state| {
@@ -321,6 +404,33 @@ pub(super) fn is_candidate_unfit_for_reuse(
                     .as_f64()
                     .is_some_and(|used| used >= auto_provider_policy::NEAR_LIMIT_PERCENT)
         })
+    {
+        return true;
+    }
+    if lane == "agy" && entry.pointer("/summary/groups").is_some() {
+        return match model.map(str::trim).filter(|m| !m.is_empty()) {
+            Some(m) => {
+                let health = multicc_core::smart_routing::evaluate_quota_health(
+                    Some(&entry),
+                    now,
+                    5.0 * 60_000.0,
+                    Some(m),
+                    "agy",
+                    true,
+                    0,
+                    None,
+                );
+                !health.usable
+                    || health
+                        .used_percent
+                        .is_some_and(|used| used >= auto_provider_policy::NEAR_LIMIT_PERCENT)
+            }
+            None => {
+                multicc_core::smart_routing::agy_all_buckets_exhausted(&entry, now, 5.0 * 60_000.0)
+            }
+        };
+    }
+    false
 }
 
 pub(super) fn cli_switch_enabled(selection: &Value) -> bool {
@@ -446,6 +556,7 @@ pub(in crate::ws_chat_native) fn next_cross_cli_candidate(
     }
     let now = auth_runtime::now_ms();
     let entries = load_limit_entries(root);
+    let record_json = js::to_serde(record);
     let mut healthy = Vec::new();
     let mut cooling = Vec::new();
     for cand in candidates {
@@ -458,6 +569,8 @@ pub(in crate::ws_chat_native) fn next_cross_cli_candidate(
         }
         if is_candidate_exhausted(
             &entries,
+            home,
+            &record_json,
             &cand.lane,
             &cand.provider_id,
             cand.model.as_deref(),
@@ -506,12 +619,15 @@ pub(in crate::ws_chat_native) fn should_preempt_cross_cli(
     }
     let now = auth_runtime::now_ms();
     let entries = load_limit_entries(root);
+    let record_json = js::to_serde(record);
     let has_healthy_current = candidates
         .iter()
         .filter(|cand| cand.lane == current_lane)
         .any(|cand| {
             !is_candidate_exhausted(
                 &entries,
+                home,
+                &record_json,
                 &cand.lane,
                 &cand.provider_id,
                 cand.model.as_deref(),
@@ -538,6 +654,8 @@ pub(in crate::ws_chat_native) fn should_preempt_cross_cli(
         .find(|cand| {
             !is_candidate_exhausted(
                 &entries,
+                home,
+                &record_json,
                 &cand.lane,
                 &cand.provider_id,
                 cand.model.as_deref(),
@@ -1159,12 +1277,7 @@ pub(super) fn collect_agy_provider_info(
     home: &Path,
     record_json: &Value,
 ) -> (String, Vec<String>, bool) {
-    let explicit_id = record_json["cliAccounts"]["agy"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let active = explicit_id.or_else(|| multicc_core::agy_accounts::active_id(home));
+    let active = effective_agy_account_id(home, record_json);
     let (provider_name, is_official) = match active.as_deref() {
         Some(acct_id) => {
             if let Some((label, _)) = multicc_core::agy_accounts::get_remote_account(home, acct_id)
@@ -1409,8 +1522,7 @@ pub(super) fn build_smart_candidates_for_pool(
                 (name, row_model, Vec::new(), official)
             }
         };
-        let key = format!("{lane}:{id}");
-        let entry = snap_json.get("entries").and_then(|m| m.get(&key)).cloned();
+        let entry = limit_entry_for_candidate(&snap_json, home, record_json, &lane, id, now);
         let guard_blocked_reason = quota_guard_blocked_reason(
             &base_guard_config,
             &list,
@@ -1643,10 +1755,10 @@ pub(super) fn claude_pool_sticky<'a>(record: &'a Value, selection: &Value) -> Op
         .as_str()
         .filter(|_| {
             selection["sticky"] == true
-                && record["autoProviderLastRoute"]["selectionKey"]
-                    == multicc_core::auto_provider_selection_key::key_of(
-                        &record["providerSelection"],
-                    )
+                && multicc_core::auto_provider_selection_key::keys_match(
+                    record["autoProviderLastRoute"]["selectionKey"].as_str(),
+                    &record["providerSelection"],
+                )
         })
 }
 

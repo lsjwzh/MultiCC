@@ -2501,3 +2501,239 @@ fn make_native_codex_official_preserves_model_effort_and_passthrough_flag() {
     assert_eq!(claude_payload["model"], "claude-opus-5-5");
     assert_eq!(claude_payload["effort"], "high");
 }
+
+#[test]
+fn agy_per_account_quota_cache_steers_smart_routing_and_reuse_checks() {
+    let dir = std::env::temp_dir().join(format!(
+        "multicc-agy-per-account-quota-{}",
+        random_id::random_uuid_v4().unwrap()
+    ));
+    let home = dir.join("home");
+    let root = dir.join("data");
+    std::fs::create_dir_all(&root).unwrap();
+    let agy_root = multicc_core::agy_accounts::account_root(&home);
+    std::fs::create_dir_all(agy_root.join("model-cache")).unwrap();
+    std::fs::create_dir_all(agy_root.join("quota-cache")).unwrap();
+    std::fs::write(agy_root.join("active.json"), r#"{"id":"008c8b7ced2cdeb9"}"#).unwrap();
+    std::fs::write(
+        agy_root.join("008c8b7ced2cdeb9.json"),
+        serde_json::to_string(&json!({
+            "id": "008c8b7ced2cdeb9",
+            "kind": "remote",
+            "label": "shared-a",
+            "remote": { "transport": "ssh", "sshTarget": "a@example.com", "sshPort": 22 }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        agy_root.join("119d9c8dfe3defa0.json"),
+        serde_json::to_string(&json!({
+            "id": "119d9c8dfe3defa0",
+            "kind": "remote",
+            "label": "shared-b",
+            "remote": { "transport": "ssh", "sshTarget": "b@example.com", "sshPort": 22 }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    for acct in ["008c8b7ced2cdeb9", "119d9c8dfe3defa0"] {
+        std::fs::write(
+            agy_root.join(format!("model-cache/{acct}.json")),
+            serde_json::to_string(&json!({
+                "fetched": 1797235136,
+                "models": {
+                    "gemini-4-neon-high": "Gemini 4 Neon (High)",
+                    "claude-opus-5-5-high": "Claude Opus 5.5 (High)"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    let now = auth_runtime::now_ms();
+    // Active account A: Claude/GPT exhausted (0%), Gemini healthy (85%).
+    std::fs::write(
+        agy_root.join("quota-cache/008c8b7ced2cdeb9.json"),
+        serde_json::to_string(&json!({
+            "fetchedAt": now - 5_000.0,
+            "status": "ok",
+            "summary": {
+                "groups": [
+                    { "name": "Claude and GPT models", "buckets": [{ "window": "5h", "remaining_fraction": 0.0, "resetMs": now + 3_600_000.0 }] },
+                    { "name": "Gemini Models", "buckets": [{ "window": "5h", "remaining_fraction": 0.85, "resetMs": now + 3_600_000.0 }] }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // Pinned account B: both buckets exhausted.
+    std::fs::write(
+        agy_root.join("quota-cache/119d9c8dfe3defa0.json"),
+        serde_json::to_string(&json!({
+            "fetchedAt": now - 5_000.0,
+            "status": "ok",
+            "summary": {
+                "groups": [
+                    { "name": "Claude and GPT models", "buckets": [{ "window": "5h", "remaining_fraction": 0.0, "resetMs": now + 3_600_000.0 }] },
+                    { "name": "Gemini Models", "buckets": [{ "window": "5h", "remaining_fraction": 0.0, "resetMs": now + 3_600_000.0 }] }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let selection = json!({
+        "mode": "auto",
+        "cliSwitch": "routing",
+        "routing": { "provider": "smart", "tiering": "intelligence" },
+        "candidates": [
+            {"providerId": "agy-native:agy", "cli": "agy", "enabled": true, "autoModel": true, "priority": 1}
+        ]
+    });
+    let active_record = json!({"id": "s1", "cli": "agy", "providerSelection": selection});
+    let pinned_record = json!({
+        "id": "s2",
+        "cli": "agy",
+        "cliAccounts": { "agy": "119d9c8dfe3defa0" },
+        "providerSelection": selection
+    });
+    let logins = LocalLogins::read(&root).unwrap();
+
+    // 1) Active account A: smart routing loads A's per-bucket quota and steers around exhausted Claude bucket to Gemini.
+    let (_, cands) = build_smart_candidates_for_pool(
+        &root,
+        &home,
+        &active_record,
+        &selection,
+        &logins,
+        "agy",
+        true,
+        &[],
+        &[],
+    );
+    assert_eq!(cands.len(), 1);
+    assert!(
+        cands[0]
+            .limit_entry
+            .as_ref()
+            .and_then(|e| e.pointer("/summary/groups"))
+            .is_some(),
+        "AGY smart candidate must receive per-account summary.groups"
+    );
+    let decision = multicc_core::smart_routing::select_best(
+        &multicc_core::smart_routing::SmartSelectRequest {
+            home_cli: "agy".to_string(),
+            now_ms: now,
+            stale_after_ms: 5.0 * 60_000.0,
+            task: multicc_core::smart_routing::TaskEvalInput {
+                text: "分析复杂架构问题并给出迁移方案".to_string(),
+                ..Default::default()
+            },
+            candidates: cands,
+            attempted_provider_ids: vec![],
+            sticky_cli: None,
+            sticky_provider_id: None,
+            sticky: true,
+            prefer_max_quota: true,
+            allow_auto_effort: true,
+            allow_cross_cli: true,
+            background_active: false,
+            preference: multicc_core::smart_routing::SmartPreference::Balanced,
+            sticky_hysteresis: multicc_core::smart_routing::DEFAULT_STICKY_HYSTERESIS,
+            cross_cli_penalty: multicc_core::smart_routing::DEFAULT_CROSS_CLI_PENALTY,
+        },
+    );
+    assert_eq!(
+        decision.chosen.as_ref().and_then(|c| c.model.as_deref()),
+        Some("gemini-4-neon-high"),
+        "exhausted Claude bucket must leave Gemini bucket selectable"
+    );
+
+    // 2) Cache-lock reuse & exhaustion checks respect per-bucket model & per-session pinned account.
+    let empty_db = Value::Null;
+    assert!(
+        is_candidate_unfit_for_reuse(
+            &empty_db,
+            &home,
+            &active_record,
+            "agy",
+            "agy-native:agy",
+            Some("claude-opus-5-5-high"),
+            now,
+        ),
+        "cache-locked Claude model on AGY must be unfit for reuse when Claude bucket is 0%"
+    );
+    assert!(
+        !is_candidate_unfit_for_reuse(
+            &empty_db,
+            &home,
+            &active_record,
+            "agy",
+            "agy-native:agy",
+            Some("gemini-4-neon-high"),
+            now,
+        ),
+        "cache-locked Gemini model on AGY stays reusable when Gemini bucket is 85%"
+    );
+    assert!(
+        !is_candidate_exhausted(
+            &empty_db,
+            &home,
+            &active_record,
+            "agy",
+            "agy-native:agy",
+            None,
+            now,
+        ),
+        "unpinned autoModel AGY line is not exhausted while Gemini bucket still has quota"
+    );
+    assert!(
+        is_candidate_exhausted(
+            &empty_db,
+            &home,
+            &pinned_record,
+            "agy",
+            "agy-native:agy",
+            None,
+            now,
+        ),
+        "session pinned to exhausted AGY account B must be marked exhausted"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claude_pool_sticky_survives_allow_cross_trust_flag_change() {
+    let legacy_sel = json!({
+        "version": 1,
+        "mode": "auto",
+        "protocol": "anthropic",
+        "candidates": [{"providerId": "p1", "enabled": true}],
+        "maxAttempts": 2,
+        "sticky": true,
+        "preferMaxQuota": true,
+        "allowCrossTrust": false
+    });
+    let current_sel = json!({
+        "version": 1,
+        "mode": "auto",
+        "protocol": "anthropic",
+        "candidates": [{"providerId": "p1", "enabled": true}],
+        "maxAttempts": 2,
+        "sticky": true,
+        "preferMaxQuota": true,
+        "allowCrossTrust": true
+    });
+    let record = json!({
+        "providerSelection": current_sel,
+        "autoProviderLastRoute": {
+            "providerId": "p1",
+            "selectionKey": multicc_core::auto_provider_selection_key::key_of(&legacy_sel)
+        }
+    });
+    assert_eq!(claude_pool_sticky(&record, &current_sel), Some("p1"));
+}
