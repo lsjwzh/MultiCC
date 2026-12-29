@@ -421,14 +421,12 @@ impl Provider {
         let line_policy = multicc_core::smart_routing::LinePolicy {
             home_cli: home_cli.clone(),
             allow_cross_cli: true,
-            allow_cross_trust: sel["allowCrossTrust"] == true,
             background_active: false,
-            sticky_provider_id: sticky_pid,
             attempted_provider_ids: attempted_providers.to_vec(),
         };
         if smart_candidates
             .iter()
-            .all(|c| line_policy.exclusion(c, &smart_candidates).is_some())
+            .all(|c| line_policy.exclusion(c).is_some())
         {
             return Ok(None);
         }
@@ -537,12 +535,11 @@ impl Provider {
             candidates: smart_candidates,
             attempted_provider_ids: line_policy.attempted_provider_ids,
             sticky_cli: Some(home_cli),
-            sticky_provider_id: line_policy.sticky_provider_id,
+            sticky_provider_id: sticky_pid,
             sticky: sel["sticky"] != false,
             prefer_max_quota: sel["preferMaxQuota"] != false,
             allow_auto_effort,
             allow_cross_cli: line_policy.allow_cross_cli,
-            allow_cross_trust: line_policy.allow_cross_trust,
             background_active: line_policy.background_active,
             preference,
             sticky_hysteresis: multicc_core::smart_routing::DEFAULT_STICKY_HYSTERESIS,

@@ -1554,7 +1554,7 @@ pub(super) async fn prepare_smart_verdict(
     let home_for_health = app.home_dir.clone();
     let selection_for_aux = selection.clone();
     let record_for_aux = record.clone();
-    let line_policy = claude_pool_line_policy(record, selection, attempted);
+    let line_policy = claude_pool_line_policy(attempted);
     let logins = local_logins(root).await.ok()?;
     let (health_notes, candidate_catalog) = tokio::task::spawn_blocking(move || {
         let now = auth_runtime::now_ms();
@@ -1623,16 +1623,12 @@ pub(super) fn claude_pool_sticky<'a>(record: &'a Value, selection: &Value) -> Op
 /// Line rules for the claude-lane pool. `prepare_smart_verdict` builds the Aux
 /// table from it and `choose` picks with it, so the two cannot drift apart.
 pub(super) fn claude_pool_line_policy(
-    record: &Value,
-    selection: &Value,
     attempted: &[String],
 ) -> multicc_core::smart_routing::LinePolicy {
     multicc_core::smart_routing::LinePolicy {
         home_cli: "claude".to_string(),
         allow_cross_cli: false,
-        allow_cross_trust: selection["allowCrossTrust"] == true,
         background_active: false,
-        sticky_provider_id: claude_pool_sticky(record, selection).map(ToOwned::to_owned),
         attempted_provider_ids: attempted.to_vec(),
     }
 }
@@ -1980,7 +1976,7 @@ pub(super) fn choose(
             .as_ref()
             .filter(|v| v.source.as_deref() == Some("jev") && v.ok)
             .map(|v| (v.tier_index, v.tier_count, v.code.clone()));
-        let line_policy = claude_pool_line_policy(record, selection, attempted);
+        let line_policy = claude_pool_line_policy(attempted);
         let req = multicc_core::smart_routing::SmartSelectRequest {
             home_cli: line_policy.home_cli.clone(),
             now_ms: now,
@@ -2002,12 +1998,11 @@ pub(super) fn choose(
             candidates: smart_candidates,
             attempted_provider_ids: line_policy.attempted_provider_ids,
             sticky_cli: Some("claude".to_string()),
-            sticky_provider_id: line_policy.sticky_provider_id,
+            sticky_provider_id: sticky.map(ToOwned::to_owned),
             sticky: selection["sticky"] == true,
             prefer_max_quota: selection["preferMaxQuota"] != false,
             allow_auto_effort: selection["routing"]["allowAutoEffort"] != false,
             allow_cross_cli: line_policy.allow_cross_cli,
-            allow_cross_trust: line_policy.allow_cross_trust,
             background_active: line_policy.background_active,
             preference: multicc_core::smart_routing::SmartPreference::parse(
                 selection["routing"]["preference"].as_str(),

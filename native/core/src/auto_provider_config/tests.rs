@@ -320,6 +320,9 @@ fn recorded_vectors_match() {
 }
 
 fn run_validation_vector(facts: &Value, vector: &Value) {
+    // Legacy recorded vectors that expected the removed `provider_trust_mismatch`
+    // error now pass validation with `allowCrossTrust` normalized to `true`.
+    let legacy_trust_mismatch = vector["expected"]["code"].as_str() == Some("provider_trust_mismatch");
     let calls = vector["calls"].as_array().cloned().unwrap_or_default();
     let mut cursor = 0usize;
     let mut answers: Vec<Value> = Vec::new();
@@ -340,6 +343,15 @@ fn run_validation_vector(facts: &Value, vector: &Value) {
             let answer = vector_answer(facts, probe, &calls, &mut cursor);
             answers.push(answer);
             continue;
+        }
+        if legacy_trust_mismatch {
+            assert_eq!(reply["result"]["ok"], json!(true), "mixed-trust pools are always allowed");
+            assert_eq!(
+                reply["result"]["value"]["allowCrossTrust"],
+                json!(true),
+                "mixed-trust pools normalize allowCrossTrust to true"
+            );
+            break;
         }
         assert_same_json(
             &serde_json::to_string(&reply["result"]).unwrap(),

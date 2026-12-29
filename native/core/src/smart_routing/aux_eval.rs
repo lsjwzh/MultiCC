@@ -163,9 +163,7 @@ pub fn inherited_verdict(tier: TaskTier) -> ExternalVerdict {
 pub struct LinePolicy {
     pub home_cli: String,
     pub allow_cross_cli: bool,
-    pub allow_cross_trust: bool,
     pub background_active: bool,
-    pub sticky_provider_id: Option<String>,
     pub attempted_provider_ids: Vec<String>,
 }
 
@@ -175,9 +173,7 @@ impl LinePolicy {
         Self {
             home_cli: String::new(),
             allow_cross_cli: true,
-            allow_cross_trust: true,
             background_active: false,
-            sticky_provider_id: None,
             attempted_provider_ids: Vec::new(),
         }
     }
@@ -186,32 +182,13 @@ impl LinePolicy {
         Self {
             home_cli: req.home_cli.clone(),
             allow_cross_cli: req.allow_cross_cli,
-            allow_cross_trust: req.allow_cross_trust,
             background_active: req.background_active,
-            sticky_provider_id: req.sticky_provider_id.clone(),
             attempted_provider_ids: req.attempted_provider_ids.clone(),
         }
     }
 
-    /// The trust domain (official or not) a pick must stay in: the sticky line's,
-    /// when cross-trust switching is off. With no sticky line there is no domain to
-    /// cross from yet, so none is pinned.
-    fn pinned_trust(&self, pool: &[SmartCandidateInput]) -> Option<bool> {
-        if self.allow_cross_trust {
-            return None;
-        }
-        let sticky = self.sticky_provider_id.as_deref()?;
-        pool.iter()
-            .find(|c| c.provider_id == sticky && c.enabled)
-            .map(|c| c.is_official)
-    }
-
-    /// Why `c` can never be picked from `pool`, or `None` when it may be.
-    pub fn exclusion(
-        &self,
-        c: &SmartCandidateInput,
-        pool: &[SmartCandidateInput],
-    ) -> Option<&'static str> {
+    /// Why `c` can never be picked from the pool, or `None` when it may be.
+    pub fn exclusion(&self, c: &SmartCandidateInput) -> Option<&'static str> {
         if !c.enabled {
             return Some("disabled");
         }
@@ -233,12 +210,6 @@ impl LinePolicy {
             if !self.allow_cross_cli {
                 return Some("cross_cli_disabled");
             }
-        }
-        if self
-            .pinned_trust(pool)
-            .is_some_and(|official| c.is_official != official)
-        {
-            return Some("cross_trust_blocked");
         }
         None
     }
@@ -344,7 +315,7 @@ pub fn build_aux_candidate_specs(
             break;
         }
         // Never offer the Aux evaluator a line the smart pool would reject anyway.
-        if policy.exclusion(c, candidates).is_some() {
+        if policy.exclusion(c).is_some() {
             continue;
         }
         let base_health = if c.cli == "agy" && c.auto_model {
