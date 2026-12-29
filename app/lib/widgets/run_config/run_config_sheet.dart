@@ -1113,11 +1113,12 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
     setState(_clearUnavailableEffort);
   }
 
-  /// 换到一条新车道时的默认线路：官方那条，找不到就用第一条。
+  /// 内置执行器留空跟随 AI 助手，其他车道优先官方线路，再用第一条。
   String _seedProviderFor(
     SessionCli cli,
     List<Map<String, dynamic>> providers,
   ) {
+    if (cli == SessionCli.builtin) return '';
     final official = defaultOfficialProviderId(cli.poolKey, providers);
     if (official != null) return official;
     return providers.isEmpty ? '' : (providers.first['id']?.toString() ?? '');

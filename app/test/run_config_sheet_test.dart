@@ -2787,9 +2787,11 @@ void main() {
     return _json(404, {'error': 'not found'});
   });
 
-  testWidgets('会话面板：从 codex-exp 换到 claude，子 agent 套上 Claude 家族默认', (
-    tester,
-  ) async {
+  Future<_Captured> switchFromCodex(
+    WidgetTester tester,
+    SessionCli target, {
+    bool draft = false,
+  }) async {
     final s = await settings(host: 'http://server.example');
     final out = _Captured();
     await _open(
@@ -2802,22 +2804,31 @@ void main() {
         effort: 'medium',
         settings: s,
         httpClient: laneSwitchClient(),
-        cliAvailability: const {
-          SessionCli.codex: true,
-          SessionCli.claude: true,
-        },
+        draft: draft,
+        cliAvailability: {SessionCli.codex: true, target: true},
       ),
       out,
     );
-    // 打开时还是随主：Codex 家族没有全局默认。
     expect(find.text('跟随主线路'), findsOneWidget);
-
-    await tester.ensureVisible(
-      find.byKey(const Key('run-cli-option-claude')),
-    );
-    await tester.tap(find.byKey(const Key('run-cli-option-claude')));
+    final option = find.byKey(Key('run-cli-option-${target.name}'));
+    await tester.ensureVisible(option);
+    await tester.tap(option);
     await tester.pumpAndSettle();
+    return out;
+  }
 
+  testWidgets('切换到内置执行器时跟随 AI 助手，不自动选择首个官方账号', (tester) async {
+    final out = await switchFromCodex(tester, SessionCli.builtin);
+    expect(find.text('默认（跟随 AI 助手配置）'), findsWidgets);
+    await _save(tester);
+    expect(out.value?.switchToCli, 'builtin');
+    expect(out.value?.provider, '');
+  });
+
+  testWidgets('会话面板：从 codex-exp 换到 claude，子 agent 套上 Claude 家族默认', (
+    tester,
+  ) async {
+    final out = await switchFromCodex(tester, SessionCli.claude);
     // 换道后直接显示「跟随全局默认」，保存时带上这条路由 —— 不能发成显式
     // null 把服务端刚按 switch-cli 套上的默认抹掉。
     expect(find.text('跟随全局默认'), findsOneWidget);
@@ -2830,34 +2841,7 @@ void main() {
   });
 
   testWidgets('草稿面板：换到 Claude 家族车道时预填家族默认', (tester) async {
-    final s = await settings(host: 'http://server.example');
-    final out = _Captured();
-    await _open(
-      tester,
-      RunConfigSheet(
-        cli: SessionCli.codexExp,
-        providers: codexProviders,
-        provider: 'codex-official',
-        model: '',
-        effort: 'medium',
-        settings: s,
-        httpClient: laneSwitchClient(),
-        draft: true,
-        cliAvailability: const {
-          SessionCli.codex: true,
-          SessionCli.claude: true,
-        },
-      ),
-      out,
-    );
-    expect(find.text('跟随主线路'), findsOneWidget);
-
-    await tester.ensureVisible(
-      find.byKey(const Key('run-cli-option-claude')),
-    );
-    await tester.tap(find.byKey(const Key('run-cli-option-claude')));
-    await tester.pumpAndSettle();
-
+    final out = await switchFromCodex(tester, SessionCli.claude, draft: true);
     expect(find.text('跟随全局默认'), findsOneWidget);
     final line = tester.widget<Text>(
       find.byKey(const ValueKey('run-subagent-default-line')),
