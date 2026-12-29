@@ -2,6 +2,13 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.27 - macOS 26 Rust gate, standalone screen control, and Web2API quota tracking (2026-12-29)
+
+- **Move Rust release gate macOS jobs to `macos-26`**: switch `parity` and `gateway-tests` in `.github/workflows/rust-kernels.yml` (and preflight evidence verification in `scripts/release-rust-evidence.js`) from `macos-15` to `macos-26` to avoid hosted runner acquisition timeouts (supersedes unreleased tag `v2.27.26`).
+- **Add standalone screen control entry in Air**: open view-only remote screen control directly from the web sidebar or mobile/app top bar without requiring an active task, with updated mobile navigation and remote-screen tests.
+- **Add Web2API quota tracking and estimated token readouts**: support local `gemini-web2api` quota polling and gateway balance integration, and display estimated turn usage and cache-unreported hints across Web and Flutter.
+- **Harden Flutter provider switching and quota sync**: prevent stale or late vendor quota responses from overwriting the newly selected provider's limit bar.
+
 ## v2.27.26 - Switch macOS release builds to macos-26 with minos floor gate (2026-12-29)
 
 - **Switch macOS release packaging runners to `macos-26`**: move `Package darwin-arm64` and `Package darwin-x64` in `.github/workflows/desktop-release.yml` off the congested `macos-15` hosted pool to avoid 15-minute runner acquisition timeouts (supersedes unreleased tag `v2.27.25`).
