@@ -2,6 +2,14 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.28 - Relay host-exec approvals and background jobs, API error policy, and Air employee runtime defaults (2026-12-29)
+
+- **Coordinate host-exec across relay turns**: verify one-time cwd approvals and coordinate background jobs across relay turns in Rust, with hardened approval and background-job handling from code review and ported host-exec test configs passing `data_root`.
+- **Harden API error policy and retry decisions**: extend `api_error_policy` envelopes, patterns, and retry-time logic, and remap Codex models across providers during compaction and switches.
+- **Improve smart routing and provider selection**: refine `agy_quota`, provider proxy/selection pool, quota health, and auto-provider selection key/runtime turn machine.
+- **Default Air employee runtime to global smart routing**: align the employee runtime with `MultiCCRunConfig`, streamline the editor UI, and add an aux local skill advisor.
+- **Polish Flutter run config and chat UX**: update run-config sheets/lanes/models, employee mentions, and session creation dialogs, with matching tests.
+
 ## v2.27.27 - macOS 26 Rust gate, standalone screen control, and Web2API quota tracking (2026-12-29)
 
 - **Move Rust release gate macOS jobs to `macos-26`**: switch `parity` and `gateway-tests` in `.github/workflows/rust-kernels.yml` (and preflight evidence verification in `scripts/release-rust-evidence.js`) from `macos-15` to `macos-26` to avoid hosted runner acquisition timeouts (supersedes unreleased tag `v2.27.26`).
