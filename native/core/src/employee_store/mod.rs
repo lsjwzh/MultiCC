@@ -1,5 +1,6 @@
 //! 虚拟员工权威仓储（路线 B）：独立 `employees.sqlite`，保存员工档案、
 //! 全局缓存失效 epoch、待采纳经验建议与持久设备租约互斥锁。
+pub mod defaults;
 pub mod distill;
 pub mod distill_jobs;
 pub mod leases;
@@ -453,9 +454,15 @@ impl EmployeeStore {
                     .map_err(|e| EmployeeError::Storage(format!("创建数据目录失败：{e}")))?;
             }
         }
+        // 只有全新物理库才入职默认员工；复用同一文件（重启、复查、归档后重开）
+        // 不再种子，避免用户删除的默认员工被复活。`:memory:` 路径视同内存库，不种。
+        let fresh_file = !path.exists() && path.as_os_str() != std::ffi::OsStr::new(":memory:");
         let conn = Connection::open(path)
             .map_err(|e| EmployeeError::Storage(format!("打开 employees.sqlite 失败：{e}")))?;
         let store = Self::init_conn(conn)?;
+        if fresh_file {
+            defaults::seed(&store.conn)?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

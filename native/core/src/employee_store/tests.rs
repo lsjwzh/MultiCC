@@ -751,3 +751,50 @@ fn task_defaults_switching_cli_drops_cli_bound_fields_unless_explicit() {
     assert_eq!(orphan_default["runtime"]["cli"], "claude");
     assert!(orphan_default["runtime"].get("model").is_none());
 }
+
+#[test]
+fn fresh_file_store_seeds_two_default_employees_and_never_resurrects() {
+    let dir = std::env::temp_dir().join(format!(
+        "multicc-employee-defaults-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("employees.sqlite");
+
+    // 全新物理库：自动入职两名默认员工，档案字段齐备。
+    let store = EmployeeStore::open(&db).unwrap();
+    let seeded = store.list(false).unwrap();
+    assert_eq!(seeded.len(), 2);
+    assert_eq!(seeded[0].id, defaults::DEFAULT_LEAD_PROGRAMMER_ID);
+    assert_eq!(seeded[0].name, "主程序员");
+    assert_eq!(seeded[1].id, defaults::DEFAULT_TEST_ENGINEER_ID);
+    assert_eq!(seeded[1].name, "测试工程师");
+    for emp in &seeded {
+        assert_eq!(emp.department, "Engineering");
+        assert!(emp.role_prompt.contains("virtual team"));
+        assert!(emp.default_dir_id.is_none());
+        assert!(emp.archived_at.is_none());
+        assert_eq!(emp.version, 1);
+    }
+
+    // 重开同一文件：不重复种子。
+    let reopened = EmployeeStore::open(&db).unwrap();
+    assert_eq!(reopened.list(false).unwrap().len(), 2);
+
+    // 内存库永不种子：测试与一次性探查拿到空库。
+    let mem = EmployeeStore::open_in_memory().unwrap();
+    assert!(mem.list(false).unwrap().is_empty());
+
+    // 归档全部默认员工后重开：不得复活。
+    let mut mutable = reopened;
+    for emp in store.list(false).unwrap() {
+        mutable.set_archived(&emp.id, true).unwrap();
+    }
+    drop(mutable);
+    let after_archive = EmployeeStore::open(&db).unwrap();
+    assert!(after_archive.list(false).unwrap().is_empty());
+    assert_eq!(after_archive.list(true).unwrap().len(), 2);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
