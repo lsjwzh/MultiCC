@@ -34,6 +34,9 @@ pub enum Route {
     PresetsOptions,
     PresetsMerge,
     PresetsMergeOptions,
+    SmartRulesGet,
+    SmartRulesPut,
+    SmartRulesOptions,
     IntelligenceCatalogGet,
     IntelligenceCatalogOptions,
     IntelligenceCatalogRefreshPost,
@@ -550,6 +553,9 @@ pub fn claim(method: &Method, path: &str) -> Option<Route> {
         ("run-config/presets", "OPTIONS") => Some(Route::PresetsOptions),
         ("run-config/presets/merge", "POST") => Some(Route::PresetsMerge),
         ("run-config/presets/merge", "OPTIONS") => Some(Route::PresetsMergeOptions),
+        ("run-config/smart-rules", "GET" | "HEAD") => Some(Route::SmartRulesGet),
+        ("run-config/smart-rules", "PUT") => Some(Route::SmartRulesPut),
+        ("run-config/smart-rules", "OPTIONS") => Some(Route::SmartRulesOptions),
         ("intelligence-catalog", "GET" | "HEAD") => Some(Route::IntelligenceCatalogGet),
         ("intelligence-catalog", "OPTIONS") => Some(Route::IntelligenceCatalogOptions),
         ("intelligence-catalog/refresh", "POST") => Some(Route::IntelligenceCatalogRefreshPost),
@@ -757,6 +763,15 @@ mod tests {
         assert_eq!(claim(&Method::GET, "/api/run-config/presets//"), None);
         assert_eq!(claim(&Method::GET, "/API/run-config/presets"), None);
         assert_eq!(claim(&Method::GET, "/api/run%2Dconfig/presets"), None);
+        let rules = "/api/run-config/smart-rules";
+        assert_eq!(claim(&Method::GET, rules), Some(Route::SmartRulesGet));
+        assert_eq!(claim(&Method::HEAD, rules), Some(Route::SmartRulesGet));
+        assert_eq!(claim(&Method::PUT, rules), Some(Route::SmartRulesPut));
+        assert_eq!(
+            claim(&Method::OPTIONS, rules),
+            Some(Route::SmartRulesOptions)
+        );
+        assert_eq!(claim(&Method::POST, rules), None);
         assert_eq!(
             claim(&Method::HEAD, "/api/Download/"),
             Some(Route::Download)

@@ -607,6 +607,7 @@ class RunConfigPresetStore {
   final String fallbackLane;
 
   static const _timeout = Duration(seconds: 8);
+  static const _smartRulesPath = '/api/run-config/smart-rules';
 
   Map<String, String> _headers() {
     final h = <String, String>{'Content-Type': 'application/json'};
@@ -617,22 +618,53 @@ class RunConfigPresetStore {
 
   Future<http.Response> _send(
     String method,
-    String path,
-    Map<String, dynamic> body,
-  ) {
+    String path, [
+    Map<String, dynamic>? body,
+  ]) {
     final url = Uri.parse(settings!.buildHttpUrl(path));
     final encoded = jsonEncode(body);
     final client = httpClient;
     if (client == null) {
       return switch (method) {
+        'GET' => http.get(url, headers: _headers()),
         'PUT' => http.put(url, headers: _headers(), body: encoded),
         _ => http.post(url, headers: _headers(), body: encoded),
       };
     }
     return switch (method) {
+      'GET' => client.get(url, headers: _headers()),
       'PUT' => client.put(url, headers: _headers(), body: encoded),
       _ => client.post(url, headers: _headers(), body: encoded),
     };
+  }
+
+  Future<String?> loadLastSmartRules() async {
+    if (settings == null) return null;
+    try {
+      final res = await _send('GET', _smartRulesPath).timeout(_timeout);
+      if (res.statusCode != 200) return null;
+      final decoded = jsonDecode(utf8.decode(res.bodyBytes));
+      final rules = decoded is Map ? decoded['customRules'] : null;
+      return rules is String ? rules : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> saveLastSmartRules(SessionProviderSelection? selection) async {
+    final routing = selection?.routing;
+    if (settings == null ||
+        routing == null ||
+        routing.provider != 'smart' ||
+        routing.evaluator == 'local') {
+      return;
+    }
+    final res = await _send('PUT', _smartRulesPath, {
+      'customRules': routing.customRules ?? '',
+    }).timeout(_timeout);
+    if (res.statusCode != 200) {
+      throw StateError('保存自定义选线规则失败（HTTP ${res.statusCode}）');
+    }
   }
 
   /// 读 SharedPreferences 里的**原始** JSON 数组。保留整条对象（含 Web 写入

@@ -353,7 +353,9 @@ pub async fn handle(
         Route::SecretsDelete => return secrets_vault::remove(&app, &ctx).await,
         Route::SecretsReveal => return secrets_vault::reveal(&app, &ctx).await,
         Route::GitAuth(route) => return git_auth::handle(&app, route, &ctx, &body).await,
-        Route::PresetsOptions | Route::QuotaGuardOptions => return options(&ctx, "GET,HEAD,PUT"),
+        Route::PresetsOptions | Route::SmartRulesOptions | Route::QuotaGuardOptions => {
+            return options(&ctx, "GET,HEAD,PUT");
+        }
         Route::IntelligenceCatalogOptions => return options(&ctx, "GET,HEAD"),
         Route::IntelligenceCatalogRefreshOptions => return options(&ctx, "POST"),
         Route::IntelligenceCatalogOverridesOptions => return options(&ctx, "PUT"),
@@ -614,6 +616,8 @@ pub async fn handle(
             Route::PresetsGet => run_config_presets::get(root),
             Route::PresetsPut => run_config_presets::put(root, &body),
             Route::PresetsMerge => run_config_presets::merge(root, &body),
+            Route::SmartRulesGet => run_config_presets::get_smart_rules(root),
+            Route::SmartRulesPut => run_config_presets::put_smart_rules(root, &body),
             Route::UploadStats => uploads::stats(),
             Route::UploadCleanup => uploads::cleanup(),
             _ => unreachable!("answered above"),
@@ -625,7 +629,10 @@ pub async fn handle(
         Ok((status, text)) => {
             // The Node route set this before its availability check, so 304s
             // carry it too.
-            let extra: &[(&str, &str)] = if route == Route::ProviderLimitHistoryGet {
+            let extra: &[(&str, &str)] = if matches!(
+                route,
+                Route::ProviderLimitHistoryGet | Route::SmartRulesGet | Route::SmartRulesPut
+            ) {
                 &[("Cache-Control", "no-store")]
             } else {
                 &[]

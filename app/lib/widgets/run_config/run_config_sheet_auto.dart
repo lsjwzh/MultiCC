@@ -661,7 +661,10 @@ mixin RunConfigAutoSection on RunConfigSheetBase {
           _smartEvaluator = preset.evaluator;
           _allowAutoEffort = preset.allowAutoEffort;
           _reevalIntervalMs = preset.reevalIntervalMs;
-          _smartRulesCtrl.text = preset.customRules;
+          _smartRulesEdited = true;
+          _smartRulesCtrl.text = widget.draft && preset.id == officialGlobalSmartPresetId
+              ? _lastSmartRules ?? preset.customRules
+              : preset.customRules;
         }
         // 之后改池子再点「更新预设」写回的就是这一条。
         _activePresetId = preset.id;
@@ -933,6 +936,7 @@ mixin RunConfigAutoSection on RunConfigSheetBase {
         TextField(
           key: const ValueKey('run-smart-rules'),
           controller: _smartRulesCtrl,
+          onChanged: (_) => _smartRulesEdited = true,
           maxLength: 1000,
           maxLines: 3,
           minLines: 2,

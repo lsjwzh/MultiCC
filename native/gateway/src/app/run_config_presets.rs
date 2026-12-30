@@ -17,11 +17,44 @@ use super::express::js_json_value;
 /// is refused instead of truncated.
 pub const MAX_BODY_ENTRIES: usize = 100;
 pub const FILE_NAME: &str = "run-config-presets.json";
+const SMART_RULES_FILE: &str = "run-config-smart-rules.json";
 /// Where the user's edits to the built-in 「全局智能」 preset live. Kept out of
 /// `presets` so the override can never take one of the 20 user-named slots,
 /// be reordered by the merge, or be mistaken for a user preset by a reader
 /// that does not know about it.
 pub const OFFICIAL_OVERRIDE_KEY: &str = "officialOverride";
+
+pub(super) fn get_smart_rules(data_root: &Path) -> (u16, Value) {
+    let rules = match std::fs::read(data_root.join(SMART_RULES_FILE)) {
+        Ok(bytes) => serde_json::from_slice::<String>(&bytes).map(Some).ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    };
+    match rules {
+        Some(rules) => (200, json!({ "ok": true, "customRules": rules })),
+        None => (
+            500,
+            json!({ "error": "读取上次的自定义选线规则失败", "code": "smart_rules_read_failed" }),
+        ),
+    }
+}
+
+pub(super) fn put_smart_rules(data_root: &Path, body: &Value) -> (u16, Value) {
+    let Some(rules) = body.get("customRules").and_then(Value::as_str) else {
+        return (
+            400,
+            json!({ "error": "customRules 必须是字符串", "code": "invalid_smart_rules" }),
+        );
+    };
+    let rules = json!(multicc_core::smart_routing::clean_custom_rules(rules).unwrap_or_default());
+    if state_file::write_json_atomic(&data_root.join(SMART_RULES_FILE), &rules).is_err() {
+        return (
+            500,
+            json!({ "error": "保存自定义选线规则失败", "code": "smart_rules_write_failed" }),
+        );
+    }
+    (200, json!({ "ok": true, "customRules": rules }))
+}
 
 fn unavailable() -> (u16, Value) {
     (
@@ -330,6 +363,23 @@ mod tests {
             "id": id, "name": id, "protocol": "anthropic", "savedAt": saved_at,
             "candidates": [{"providerId": "a", "model": "m"}, {"providerId": "b", "model": "m"}],
         })
+    }
+
+    #[test]
+    fn last_smart_rules_are_shared_and_an_explicit_clear_survives() {
+        let dir = temp("smart-rules");
+        assert!(get_smart_rules(&dir).1["customRules"].is_null());
+        assert_eq!(
+            put_smart_rules(&dir, &json!({"customRules": "  优先用包月订阅  "})).0,
+            200
+        );
+        assert_eq!(get_smart_rules(&dir).1["customRules"], "优先用包月订阅");
+        assert_eq!(put(&dir, &json!({"presets": [preset("one", 1)]})).0, 200);
+        assert_eq!(put_smart_rules(&dir, &json!({"customRules": null})).0, 400);
+        assert_eq!(get_smart_rules(&dir).1["customRules"], "优先用包月订阅");
+        assert_eq!(put_smart_rules(&dir, &json!({"customRules": " "})).0, 200);
+        assert_eq!(get_smart_rules(&dir).1["customRules"], "");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

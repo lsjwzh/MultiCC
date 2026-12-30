@@ -1263,34 +1263,22 @@ test('open() 在未显式配置线路时支持 options.defaultPresetId 自动套
   assert.ok(src.includes('await applyPreset(options.defaultPresetId)'));
 });
 
-test('自定义选线规则沿用上次提交，已配置的规则和主动清空优先', () => {
-  const storage = new Map();
-  const originalWindow = global.window;
-  global.window = { localStorage: {
-    getItem: key => storage.get(key) ?? null,
-    setItem: (key, value) => storage.set(key, value),
-  } };
-  try {
-    const preference = run.smartRulesPreference();
-    const useLast = { useLast: true };
-    const preferLast = { useLast: true, preferLast: true };
-    assert.equal(preference.initial('上次任务的规则', preferLast), '上次任务的规则');
-    preference.remember({ routing: { provider: 'smart', evaluator: 'aux', customRules: '优先用包月订阅' } });
-    const reopened = run.smartRulesPreference();
-    assert.equal(reopened.initial(undefined, useLast), '优先用包月订阅');
-    assert.equal(reopened.initial('上次任务的规则', preferLast), '优先用包月订阅');
-    assert.equal(reopened.initial('任务自己的规则', useLast), '任务自己的规则');
-    assert.equal(reopened.initial('', useLast), '');
-    assert.equal(reopened.initial(undefined), '');
-    assert.equal(run.smartRulesPreference('other-machine').initial(undefined, useLast), '');
-
-    reopened.remember({ routing: { provider: 'smart', evaluator: 'local' } });
-    reopened.remember({ mode: 'auto', cliSwitch: 'failover' });
-    assert.equal(reopened.initial(undefined, useLast), '优先用包月订阅');
-    reopened.remember({ routing: { provider: 'smart', evaluator: 'aux' } });
-    assert.equal(run.smartRulesPreference().initial('上次任务的规则', preferLast), '');
-  } finally {
-    if (originalWindow === undefined) delete global.window;
-    else global.window = originalWindow;
-  }
+test('自定义选线规则从服务端读取，另一端保存及清空后立即可见', async () => {
+  let stored = null;
+  const connect = () => run.smartRulesPreference(async (path, body, method) => {
+    assert.equal(path, '/api/run-config/smart-rules');
+    if (method === 'PUT') stored = body.customRules;
+    else assert.equal(method, 'GET');
+    return { customRules: stored };
+  });
+  const first = connect();
+  const second = connect();
+  assert.equal(await second.load(), null);
+  await first.remember({ routing: { provider: 'smart', evaluator: 'aux', customRules: '优先用包月订阅' } });
+  assert.equal(await second.load(), '优先用包月订阅');
+  await second.remember({ routing: { provider: 'smart', evaluator: 'local' } });
+  await second.remember({ mode: 'auto', cliSwitch: 'failover' });
+  assert.equal(await first.load(), '优先用包月订阅');
+  await second.remember({ routing: { provider: 'smart', evaluator: 'aux' } });
+  assert.equal(await first.load(), '');
 });

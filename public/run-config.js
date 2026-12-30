@@ -33,7 +33,6 @@
   const AUTO_MODEL_VALUE = '__auto_model__';
   // auto-provider-editor.js 存预设用的 localStorage 键（那个模块没导出这个常量）。
   const PRESET_KEY = 'multicc.autoProvider.presets.v1';
-  const LAST_SMART_RULES_KEY = 'multicc.runConfig.lastSmartRules.v1';
   const DEFAULT_TIERING = 'manual';
   const PRICE_TIERING = 'price';
   const INTELLIGENCE_TIERING = 'intelligence';
@@ -632,20 +631,17 @@
     } catch (_) { return []; }
   }
 
-  function smartRulesPreference(machineId) {
-    const key = machineId ? `${LAST_SMART_RULES_KEY}:${machineId}` : LAST_SMART_RULES_KEY;
+  function smartRulesPreference(request) {
+    const path = '/api/run-config/smart-rules';
     return {
-      initial(configuredRules, { useLast = false, preferLast = false } = {}) {
-        const configured = typeof configuredRules === 'string' ? configuredRules : null;
-        if (!useLast || (configured !== null && !preferLast)) return configured ?? '';
-        try { return scope()?.localStorage?.getItem(key) ?? configured ?? ''; }
-        catch (_) { return configured ?? ''; }
+      async load() {
+        const response = await request(path, undefined, 'GET');
+        return typeof response?.customRules === 'string' ? response.customRules : null;
       },
-      remember(selection) {
+      async remember(selection) {
         const routing = selection.routing;
         if (routing?.provider !== 'smart' || routing.evaluator === 'local') return;
-        try { scope()?.localStorage?.setItem(key, routing.customRules ?? ''); }
-        catch (_) { /* 浏览器禁用存储时仍可保存运行配置。 */ }
+        await request(path, { customRules: routing.customRules ?? '' }, 'PUT');
       },
     };
   }
@@ -758,8 +754,7 @@
     return canonicalChoiceCli(cli);
   }
 
-  let requestOverride = null; // 远程目标时 open() 换成走机器代理的请求函数
-  function request(url, body, method = 'POST') { if (requestOverride) return requestOverride(url, body, method);
+  function localRequest(url, body, method = 'POST') {
     const options = { method, headers: { Accept: 'application/json' } };
     if (body !== undefined) {
       options.headers['Content-Type'] = 'application/json';
@@ -789,7 +784,8 @@
     const editorApi = scope() && scope().MultiCCAutoProviderEditor;
     const controls = (scope() && scope().MultiCCRunConfigControls) || controlApi;
     if (!doc || !catalogApi || !aiApi || !controls) throw new Error(tt('runConfigComponentsMissing', '运行配置组件没有加载。'));
-    requestOverride = (options && typeof options.request === 'function') ? options.request : null;
+    const requestOverride = typeof options?.request === 'function' ? options.request : null;
+    const request = requestOverride || localRequest;
     const draft = !entry.sessionId;
     const terminalDraft = draft && entry.purpose === 'terminal';
     const stored = entry.configuration || {};
@@ -818,7 +814,9 @@
     let allowAutoEffort = true;
     let preferMaxQuota = true;
     let reevalIntervalMs = DEFAULT_REEVAL_INTERVAL_MS;
-    const rulesPreference = smartRulesPreference(options?.machineId);
+    const rulesPreference = smartRulesPreference(request);
+    let lastSmartRules = null;
+    let rulesEdited = false;
     let smartPoolMode = POOL_MODE_EXCLUDE;
     let smartExcluded = new Set();
     let warmingOtherClis = false;
@@ -828,9 +826,7 @@
     let activePresetId = '';
     let jev = null;
     let configuredRouting = config.providerSelection?.routing;
-    let customRules = rulesPreference.initial(configuredRouting?.customRules, {
-      useLast: draft, preferLast: options?.preferLastSmartRules,
-    });
+    let customRules = configuredRouting?.customRules ?? '';
     let loading = false;
     let epoch = 0;
     let loginPolicy;
@@ -1171,7 +1167,7 @@
       onPreference: value => { smartPreference = value; renderAuto(); renderFooter(); },
       onEvaluator: value => { evaluator = value; renderAuto(); renderFooter(); },
       onReeval: value => { reevalIntervalMs = value; renderFooter(); },
-      onCustomRules: value => { customRules = value; renderFooter(); },
+      onCustomRules: value => { rulesEdited = true; customRules = value; renderFooter(); },
       onPoolMode: value => {
         if (smartPoolMode === value) return;
         smartPoolMode = value;
@@ -1261,7 +1257,7 @@
     dialog.tabIndex = -1;
     try { dialog.focus({ preventScroll: true }); } catch (_) { dialog.focus(); }
     dialog.onclose = () => {
-      closed = true; ++epoch; requestOverride = null; catalogLoader.close();
+      closed = true; ++epoch; catalogLoader.close();
       modelCatalogSync.stop();
       dialog.remove();
     };
@@ -1969,7 +1965,8 @@
       evaluator = SMART_EVALUATORS.includes(preset.evaluator) ? preset.evaluator : DEFAULT_EVALUATOR;
       const presetJev = controls.routingFromPresetJev(preset);
       if (presetJev) { configuredRouting = presetJev; if (jev) { jev.element.remove(); jev = null; } }
-      customRules = rulesPreference.initial(preset.customRules, { useLast: draft && official });
+      rulesEdited = true;
+      customRules = (draft && official ? lastSmartRules : null) ?? preset.customRules ?? '';
       if (preset.allowAutoEffort != null) allowAutoEffort = preset.allowAutoEffort !== false;
       if (preset.preferMaxQuota != null) preferMaxQuota = preset.preferMaxQuota !== false;
       if (preset.reevalIntervalMs != null && Number.isFinite(Number(preset.reevalIntervalMs))) {
@@ -2094,10 +2091,10 @@
       // 子任务的高级设置和固定一条共用：留空 = 跟随主线路（resolveSubagent 会给 null）。
       const subagent = collectSubagent();
       if (draft) {
+        await rulesPreference.remember(selection);
         await onSaved({ ...binding, cli: primary.cli, provider: primary.providerId, providerSelection: selection,
           model: primary.model || null, effort: null, ...preferences.fields(false), subagent,
           ...(subagentFollowsGlobal(subagent) ? { subagentInherited: true } : {}) });
-        rulesPreference.remember(selection);
         await finishSubagentSync();
         if (built.note) presetStatus.textContent = built.note;
         return;
@@ -2109,7 +2106,7 @@
       }
       await request(base, { ...binding, provider: primary.providerId, providerSelection: selection, model: primary.model || null, ...preferences.fields(false), subagent,
         ...(subagentFollowsGlobal(subagent) ? { subagentInherited: true } : {}) }, 'PATCH');
-      rulesPreference.remember(selection);
+      await rulesPreference.remember(selection);
       await onSaved();
       await finishSubagentSync();
       if (built.note) presetStatus.textContent = built.note;
@@ -2299,8 +2296,15 @@
     async function boot() {
       accounts.boot();
       setBusy(true);
-      try { await loadCatalog(currentCli); } catch (_) { /* 渲染里会把失败说出来 */ }
+      const [, lastRules] = await Promise.all([
+        loadCatalog(currentCli).catch(() => null),
+        draft ? rulesPreference.load().catch(() => null) : null,
+      ]);
       if (closed || !dialog.open) return;
+      lastSmartRules = lastRules;
+      if (!rulesEdited && lastRules !== null && (options?.preferLastSmartRules || configuredRouting?.customRules == null)) {
+        customRules = lastRules;
+      }
       providers = providersOf(currentCli);
       let desired = clean(config.provider);
       const items = lineItems(desired);

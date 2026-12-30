@@ -63,6 +63,42 @@ void main() {
     headers: {'content-type': 'application/json'},
   );
 
+  test('上次选线规则由不同客户端共享，清空后仍返回空串', () async {
+    final settings = await mockSettings();
+    String? serverRules;
+    RunConfigPresetStore connect() => RunConfigPresetStore(
+      settings: settings,
+      httpClient: MockClient((request) async {
+        expect(request.url.path, '/api/run-config/smart-rules');
+        expect(request.headers['X-Access-Token'], 'secret');
+        if (request.method == 'PUT') {
+          serverRules = jsonDecode(request.body)['customRules'] as String;
+        } else {
+          expect(request.method, 'GET');
+        }
+        return jsonResponse(200, {'customRules': serverRules});
+      }),
+    );
+
+    SessionProviderSelection selection(String? rules) => SessionProviderSelection(
+      protocol: 'anthropic',
+      candidates: const [],
+      maxAttempts: 2,
+      routing: SessionProviderRouting(
+        provider: 'smart',
+        evaluator: 'aux',
+        customRules: rules,
+      ),
+    );
+    final first = connect();
+    final second = connect();
+    expect(await second.loadLastSmartRules(), isNull);
+    await first.saveLastSmartRules(selection('优先用包月订阅'));
+    expect(await second.loadLastSmartRules(), '优先用包月订阅');
+    await second.saveLastSmartRules(selection(null));
+    expect(await first.loadLastSmartRules(), '');
+  });
+
   Future<List<dynamic>> storedRaw() async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(runConfigPresetKey);

@@ -255,6 +255,10 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
   String _smartPoolMode = 'exclude';
   final Set<String> _smartExcluded = <String>{};
   final TextEditingController _smartRulesCtrl = TextEditingController();
+  String? _lastSmartRules;
+  bool _smartRulesEdited = false;
+  bool _loadingSmartRules = false;
+  bool _savingSmartRules = false;
   late final RunConfigPresetStore _presetStore = RunConfigPresetStore(
     settings: widget.settings,
     httpClient: widget.httpClient,
@@ -310,6 +314,19 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
     }
     _agentCtrl = TextEditingController(text: widget.agent ?? '');
     _seedAuto();
+    if (widget.draft && widget.settings != null) {
+      _loadingSmartRules = true;
+      unawaited(_presetStore.loadLastSmartRules().then((rules) {
+        if (!mounted) return;
+        setState(() {
+          _loadingSmartRules = false;
+          _lastSmartRules = rules;
+          if (!_smartRulesEdited && rules != null) {
+            _smartRulesCtrl.text = rules;
+          }
+        });
+      }));
+    }
     _rows.removeWhere((row) => _pool.blocked(row.providerId));
     if (widget.providerSelection != null) _mode = RunConfigMode.auto;
     // 先用进程内缓存认一次（名字立刻能显示），预设表取回来后再认一次。
@@ -1224,7 +1241,7 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
     Navigator.pop(context, result.outcome);
   }
 
-  void _submitAuto() {
+  Future<void> _submitAuto() async {
     final result = _autoSelectionResult();
     if (!result.ok) {
       setState(() => _autoError = result.error ?? '');
@@ -1245,6 +1262,21 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
         : collected;
     final selection = _stampPreset(result.selection);
     final presetName = runConfigPresetNameFor(selection);
+    if (widget.draft &&
+        widget.settings != null &&
+        _order == RunPickOrder.smart &&
+        _smartEvaluator != 'local') {
+      setState(() => _savingSmartRules = true);
+      try {
+        await _presetStore.saveLastSmartRules(selection);
+      } catch (e) {
+        if (mounted) setState(() => _autoError = runConfigSaveFailureText(e));
+        return;
+      } finally {
+        if (mounted) setState(() => _savingSmartRules = false);
+      }
+      if (!mounted) return;
+    }
     // 套用官方「全局智能」时，面板里的 smart 设置是机器级覆盖层：随这次保存
     // 异步写回，失败静默、不打断会话保存。
     final officialOverride = _officialSmartOverrideEntry();
@@ -1446,7 +1478,13 @@ abstract class RunConfigSheetBase extends State<RunConfigSheet>
       !_providers.any((provider) => provider['id'] == _provider);
 
   bool get _canSubmit {
+    if (_savingSmartRules) return false;
     if (_mode != RunConfigMode.fixed) {
+      if (_loadingSmartRules &&
+          _order == RunPickOrder.smart &&
+          _smartEvaluator != 'local') {
+        return false;
+      }
       if (_order == RunPickOrder.smart && _smartPoolMode == 'exclude') {
         return _autoSelectionResult().ok;
       }
@@ -2856,6 +2894,16 @@ Future<void> openRunConfigSheet(
       SnackBar(content: Text(runConfigSaveFailureText(e))),
     );
     return;
+  }
+  try {
+    await RunConfigPresetStore(
+      settings: settings,
+      httpClient: httpClient,
+    ).saveLastSmartRules(picked.providerSelection);
+  } catch (e) {
+    messenger.showSnackBar(
+      SnackBar(content: Text('上次选线规则同步失败：$e')),
+    );
   }
   // 同步是保存之后的第二步：任务自己那份配置已经落盘，这一步失败只提示、不回滚
   // （面板上勾的正是「顺便套用到其它任务」，不该因为它把这次保存也吞掉）。
