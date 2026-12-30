@@ -56,6 +56,12 @@ fn dotenv_stamp(path: &Path) -> DotenvStamp {
     }
 }
 
+pub struct WhisperConfig {
+    pub base_url: String,
+    pub model: String,
+    pub api_key: Option<String>,
+}
+
 pub struct VoiceSettingsStore {
     env_file: PathBuf,
     data_root: PathBuf,
@@ -145,6 +151,39 @@ impl VoiceSettingsStore {
             .filter(|v| !v.is_empty())
     }
 
+    /// Shared by settings, readiness, streaming and uploaded audio. Only the
+    /// official OpenRouter endpoint can inherit its general-purpose credential.
+    pub fn whisper_config(&self) -> WhisperConfig {
+        const ROUTER: &str = "https://openrouter.ai/api/v1";
+        let dedicated = self.effective_env("WHISPER_API_KEY");
+        let base_url = self.effective_env("WHISPER_BASE_URL").unwrap_or_else(|| {
+            if dedicated.is_some() {
+                "https://api.openai.com/v1".to_owned()
+            } else {
+                ROUTER.to_owned()
+            }
+        });
+        let router = base_url.trim_end_matches('/') == ROUTER;
+        let api_key = dedicated.or_else(|| {
+            if router {
+                self.effective_env("OPENROUTER_API_KEY")
+            } else {
+                None
+            }
+        });
+        let model = match self.effective_env("WHISPER_MODEL") {
+            Some(value) if router && value == "whisper-large-v3-turbo" => format!("openai/{value}"),
+            Some(value) => value,
+            None if router => "openai/whisper-large-v3-turbo".to_owned(),
+            None => "whisper-1".to_owned(),
+        };
+        WhisperConfig {
+            base_url,
+            model,
+            api_key,
+        }
+    }
+
     pub fn qwen_config(&self) -> QwenAudioConfig {
         let api_key = self
             .effective_env("QWEN_AUDIO_DASHSCOPE_API_KEY")
@@ -176,8 +215,7 @@ impl VoiceSettingsStore {
             && self.effective_env("VOLC_ASR_ACCESS_TOKEN").is_some();
         let funasr_url = self.effective_env("FUNASR_WS_URL").unwrap_or_default();
         let funasr_ready = !funasr_url.is_empty();
-        let whisper_ready = self.effective_env("WHISPER_API_KEY").is_some()
-            || self.effective_env("OPENROUTER_API_KEY").is_some();
+        let whisper_ready = self.whisper_config().api_key.is_some();
         let codex_status = codex_transcribe::status(self, &self.data_root, &self.home_dir);
         let codex_ready = codex_status["ready"].as_bool().unwrap_or(false);
         let configured = self
@@ -252,12 +290,12 @@ impl VoiceSettingsStore {
         let active_model = local_asr.active_model(self);
         let download = asr_installer.status_for(active_model);
         let whisper_key = self.effective_env("WHISPER_API_KEY").unwrap_or_default();
-        let openrouter_key = self.effective_env("OPENROUTER_API_KEY").unwrap_or_default();
+        let router_fallback = whisper_key.is_empty() && self.whisper_config().api_key.is_some();
         json!({
             "localAvailable": local_available,
             "cloudKeys": {
                 "whisper": !whisper_key.is_empty(),
-                "openrouter": !openrouter_key.is_empty(),
+                "openrouter": router_fallback,
             },
             "streaming": streaming,
             "download": download,
@@ -298,6 +336,9 @@ impl VoiceSettingsStore {
             }
         }
 
+        let whisper = self.whisper_config();
+        env_obj.insert("WHISPER_BASE_URL".into(), Value::String(whisper.base_url));
+        env_obj.insert("WHISPER_MODEL".into(), Value::String(whisper.model));
         let asr_status = self.streaming_status(asr_installer, local_asr);
         let tts_status = self.tts_status();
         json!({
@@ -617,6 +658,38 @@ mod tests {
         ));
         let _ = std::fs::create_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn whisper_presets_scope_legacy_credentials_to_openrouter() {
+        let dir = unique_temp_dir("whisper");
+        let store = VoiceSettingsStore::new(&dir, &dir, &dir);
+        let set = |key: &str, value: Option<&str>| {
+            store
+                .overlay
+                .write()
+                .unwrap()
+                .insert(key.to_owned(), value.map(str::to_owned));
+        };
+        set("WHISPER_BASE_URL", None);
+        set("WHISPER_MODEL", None);
+        set("WHISPER_API_KEY", None);
+        set("OPENROUTER_API_KEY", Some("router"));
+        let cfg = store.whisper_config();
+        assert_eq!(cfg.base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(cfg.model, "openai/whisper-large-v3-turbo");
+        assert_eq!(cfg.api_key.as_deref(), Some("router"));
+        set("WHISPER_BASE_URL", Some("https://example.org/v1"));
+        assert!(store.whisper_config().api_key.is_none());
+        set("WHISPER_API_KEY", Some("dedicated"));
+        set("WHISPER_MODEL", Some("custom"));
+        assert_eq!(store.whisper_config().model, "custom");
+        assert_eq!(store.whisper_config().api_key.as_deref(), Some("dedicated"));
+        set("WHISPER_BASE_URL", None);
+        set("WHISPER_MODEL", None);
+        assert_eq!(store.whisper_config().base_url, "https://api.openai.com/v1");
+        assert_eq!(store.whisper_config().model, "whisper-1");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

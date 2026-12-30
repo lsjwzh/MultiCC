@@ -1107,7 +1107,8 @@ pub(super) async fn run_whisper_turn<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let Some(api_key) = config_non_empty(app, &["WHISPER_API_KEY", "OPENROUTER_API_KEY"]) else {
+    let whisper = app.voice_native.settings.whisper_config();
+    let Some(api_key) = whisper.api_key else {
         return send_ws_error(
             client_ws,
             "voice_not_ready",
@@ -1115,10 +1116,11 @@ where
         )
         .await;
     };
-    let base_url = config_non_empty(app, &["WHISPER_BASE_URL"])
-        .unwrap_or_else(|| "https://api.openai.com/v1".to_owned());
-    let endpoint = format!("{}/audio/transcriptions", base_url.trim_end_matches('/'));
-    let model = config_non_empty(app, &["WHISPER_MODEL"]).unwrap_or_else(|| "whisper-1".to_owned());
+    let endpoint = format!(
+        "{}/audio/transcriptions",
+        whisper.base_url.trim_end_matches('/')
+    );
+    let model = whisper.model;
     let language = config_non_empty(app, &["WHISPER_LANGUAGE"]).or_else(|| {
         let trimmed = lang.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_owned())

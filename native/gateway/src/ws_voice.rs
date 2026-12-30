@@ -275,7 +275,7 @@ pub async fn handle_stt(app: Arc<App>, request: Request<Body>, peer: SocketAddr)
         .voice_native
         .local_asr
         .is_available(&app.voice_native.settings, &app.voice_native.asr_installer);
-    let cloud_api_key = config_non_empty(&app, &["WHISPER_API_KEY", "OPENROUTER_API_KEY"]);
+    let whisper = app.voice_native.settings.whisper_config();
     let asr_setting = app
         .voice_native
         .settings
@@ -289,7 +289,9 @@ pub async fn handle_stt(app: Arc<App>, request: Request<Body>, peer: SocketAddr)
     );
     let prefer_codex = asr_setting == "codex"
         || ((asr_setting.is_empty() || asr_setting == "auto") && codex_ready);
-    if !local_ready && cloud_api_key.is_none() && !prefer_codex && !codex_ready {
+    if whisper.api_key.is_none()
+        && (asr_setting == "whisper" || (!local_ready && !prefer_codex && !codex_ready))
+    {
         let readiness = multicc_core::voice_routes::readiness_body(
             &app.voice_native.readiness_facts(),
         )
@@ -298,7 +300,7 @@ pub async fn handle_stt(app: Arc<App>, request: Request<Body>, peer: SocketAddr)
             &ctx,
             503,
             &json!({
-                "error": "本地 ASR 未就绪，且 WHISPER_API_KEY 或 OPENROUTER_API_KEY 未设置",
+                "error": "当前转写接口未配置可用密钥",
                 "code": multicc_core::voice_routes::NOT_READY,
                 "readiness": readiness,
             }),
@@ -394,7 +396,7 @@ pub async fn handle_stt(app: Arc<App>, request: Request<Body>, peer: SocketAddr)
     }
 
     // 1. Prefer in-process local offline SenseVoice ASR when installed and enabled.
-    if local_ready {
+    if local_ready && asr_setting != "whisper" {
         if let Some(audio_bytes) = extract_multipart_audio_bytes(&content_type, &collected) {
             let local_asr = Arc::clone(&app.voice_native.local_asr);
             let settings = Arc::clone(&app.voice_native.settings);
@@ -427,7 +429,7 @@ pub async fn handle_stt(app: Arc<App>, request: Request<Body>, peer: SocketAddr)
     }
 
     // 2. Fallback to cloud Whisper-compatible endpoint when configured.
-    let Some(api_key) = cloud_api_key else {
+    let Some(api_key) = whisper.api_key else {
         let readiness = multicc_core::voice_routes::readiness_body(
             &app.voice_native.readiness_facts(),
         )
@@ -436,7 +438,7 @@ pub async fn handle_stt(app: Arc<App>, request: Request<Body>, peer: SocketAddr)
             &ctx,
             503,
             &json!({
-                "error": "本地 ASR 未就绪，且 WHISPER_API_KEY 或 OPENROUTER_API_KEY 未设置",
+                "error": "当前转写接口未配置可用密钥",
                 "code": multicc_core::voice_routes::NOT_READY,
                 "readiness": readiness,
             }),
@@ -445,10 +447,8 @@ pub async fn handle_stt(app: Arc<App>, request: Request<Body>, peer: SocketAddr)
     };
 
     let t0 = std::time::Instant::now();
-    let base_url = config_non_empty(&app, &["WHISPER_BASE_URL"])
-        .unwrap_or_else(|| "https://api.openai.com/v1".to_owned());
-    let model =
-        config_non_empty(&app, &["WHISPER_MODEL"]).unwrap_or_else(|| "whisper-1".to_owned());
+    let base_url = whisper.base_url;
+    let model = whisper.model;
     let language = config_non_empty(&app, &["WHISPER_LANGUAGE"]);
     let prompt = config_non_empty(&app, &["WHISPER_PROMPT"]);
     let endpoint = format!("{}/audio/transcriptions", base_url.trim_end_matches('/'));
@@ -727,7 +727,7 @@ fn resolve_asr_provider(
                 && config_non_empty(app, &["VOLC_ASR_ACCESS_TOKEN"]).is_some();
             let has_funasr = config_non_empty(app, &["FUNASR_WS_URL", "ASR_WS_URL"]).is_some();
             let has_whisper =
-                config_non_empty(app, &["WHISPER_API_KEY", "OPENROUTER_API_KEY"]).is_some();
+                app.voice_native.settings.whisper_config().api_key.is_some();
             select_auto_provider(
                 has_codex,
                 has_local,

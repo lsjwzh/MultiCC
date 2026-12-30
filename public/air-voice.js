@@ -2,15 +2,7 @@
 
 // Air 原生「语音设置」面板 —— 旧 manage 页 voice 那一格（原生 DOM，不再嵌旧 manage 页）。
 //
-// 这一格是四块拼出来的，来源不同、i18n 规矩也不同：
-//   ① 全局实时语音 Gateway 那一块**直接复用**旧页的 manage-qwen-audio.js：它本来就是纯
-//      id 驱动的（读 #qwen-audio-key 那几个输入框、往 #qwen-audio-global 里画一行状态），
-//      所以这里只要按同一批 id 把输入框画出来，渲染完调一次 initialize()，之后每次
-//      refresh() 再调 loadPanel()。它的文案是硬编码中文 —— 同一份模块还挂在旧页上，
-//      不能为 Air 改词，所以这一块不参与 t()。
-//   ② 精修（OpenRouter）、③ Whisper STT、④ 流式 ASR：旧页的实现在 manage.js 里，函数
-//      绑死在旧页的 DOM 上（全局弹窗、id 查找），搬不过来，这里按原字段重写。t() 只覆盖
-//      这三块（含我自己画的卡片抬头）。
+// 识别引擎和对应参数在同一处保存。实时通话沿用 manage-qwen-audio.js。
 //
 // 密钥栏三条规矩跟旧页一致，也是最容易写错的一条：
 //   · 列表接口回来的是打码值，只配当「有没有」的证据，永远不写进 value；
@@ -582,7 +574,7 @@
     const providerLabels = {
       auto: t('airVoiceAsrProviderAuto'),
       local: t('airVoiceLocalTitle'),
-      whisper: 'Whisper',
+      whisper: t('airVoiceWhisperTitle'),
       codex: t('airVoiceAsrProviderCodex'),
       openai: t('airVoiceAsrProviderOpenai'),
       volcano: t('airVoiceAsrProviderVolcano'),
@@ -615,6 +607,7 @@
     ]);
     codexGroup.append(codexHint);
     body.append(
+      whisperGroup(),
       codexGroup,
       asrGroup(t('airVoiceAsrGroupOpenai'), 'asr-openai-badge', [
         row(t('airVoiceFieldApiKey'), keyInput('asr-openai-key', 'sk-...')),
@@ -647,33 +640,50 @@
     return section;
   }
 
-  // 兼容保留的 OpenRouter 与 Whisper 连接设置。
-  function openrouterCard() {
-    const section = optionalCard('voice-openrouter', t('airVoiceOpenrouterTitle'));
-    section.append(
-      make('p', t('airVoiceOpenrouterDesc'), 'air-voice-desc'),
-      row(t('airVoiceFieldEndpoint'), input('vs-base-url', 'text', 'https://openrouter.ai/api/v1')),
-      row(t('airVoiceFieldApiKey'), keyInput('vs-api-key', 'sk-or-v1-...')),
-      row(t('airVoiceFieldModel'), input('vs-model', 'text', 'google/gemini-2.0-flash-001')),
-    );
-    const status = make('span');
-    status.id = 'vs-status';
-    status.className = 'air-voice-status';
-    const save = button(t('save'), () => saveVoice('vs'), 'primary');
-    save.id = 'vs-save';
-    const footer = make('div', null, 'air-voice-save');
-    footer.append(save, status);
-    section.append(footer);
-    return section;
+  const WHISPER_PRESETS = {
+    openrouter: { name: 'OpenRouter', url: 'https://openrouter.ai/api/v1', model: 'openai/whisper-large-v3-turbo' },
+    openai: { name: 'OpenAI', url: 'https://api.openai.com/v1', model: 'whisper-1' },
+    groq: { name: 'Groq', url: 'https://api.groq.com/openai/v1', model: 'whisper-large-v3-turbo' },
+  };
+  const cleanEndpoint = url => (url || '').trim().replace(/\/+$/, '');
+  let savedWhisper = {};
+
+  function whisperKeyAvailable(url) {
+    if (savedWhisper.hasWhisperKey) return url === savedWhisper.url;
+    return savedWhisper.hasKey && url === WHISPER_PRESETS.openrouter.url;
   }
 
-  function whisperCard() {
-    const section = optionalCard('voice-whisper', t('airVoiceWhisperTitle'));
+  function showWhisperPreset(id, reset) {
+    const preset = WHISPER_PRESETS[id];
+    const endpoint = el('ws-base-url');
+    endpoint.readOnly = !!preset;
+    if (reset) {
+      setValue('ws-base-url', preset?.url || savedWhisper.customUrl);
+      setValue('ws-model', preset?.model || savedWhisper.customModel);
+    }
+    setKeyHint('ws-api-key', whisperKeyAvailable(cleanEndpoint(endpoint.value)), t('airVoiceWhisperKeyHint'));
+  }
+
+  function whisperGroup() {
+    const section = make('div', null, 'air-voice-group');
+    section.id = 'voice-whisper';
+    section.hidden = true;
+    const preset = make('select');
+    preset.id = 'ws-preset';
+    for (const [id, entry] of Object.entries({ ...WHISPER_PRESETS, custom: { name: t('voiceWhisperCustom') } })) {
+      const option = make('option', entry.name);
+      option.value = id;
+      preset.append(option);
+    }
+    preset.onchange = () => showWhisperPreset(preset.value, true);
+    const endpoint = input('ws-base-url', 'url', 'https://example.com/v1');
+    endpoint.oninput = () => setKeyHint('ws-api-key', whisperKeyAvailable(cleanEndpoint(endpoint.value)), t('airVoiceWhisperKeyHint'));
     section.append(
+      row(t('voiceWhisperPreset'), preset),
       make('p', t('airVoiceWhisperDesc'), 'air-voice-desc'),
-      row(t('airVoiceFieldEndpoint'), input('ws-base-url', 'text', 'https://openrouter.ai/api/v1')),
+      row(t('airVoiceFieldEndpoint'), endpoint),
       row(t('airVoiceFieldApiKey'), keyInput('ws-api-key', t('airVoiceWhisperKeyHint'))),
-      row(t('airVoiceFieldModel'), input('ws-model', 'text', 'whisper-large-v3-turbo')),
+      row(t('airVoiceFieldModel'), input('ws-model', 'text', 'whisper-1')),
       row(t('airVoiceFieldLanguage'), (() => {
         const inline = make('div', null, 'air-voice-inline');
         inline.append(input('ws-language', 'text', 'zh'), make('span', t('airVoiceWhisperLangHint'), 'air-voice-hint'));
@@ -681,18 +691,9 @@
       })()),
       row(t('airVoiceFieldPrompt'), input('ws-prompt', 'text', 'React, useState, TypeScript, Claude Code, MultiCC, SSE')),
     );
-    // prompt 的说明在输入框下面两行，跟旧页一样左缩进对齐到控件那一列。
     const hint = make('div', null, 'air-voice-hint air-voice-hint-block');
-    hint.append(make('div', t('airVoiceWhisperPromptHint')), make('div', t('airVoiceWhisperPromptHint2')));
+    hint.textContent = t('airVoiceWhisperPromptHint');
     section.append(hint);
-    const status = make('span');
-    status.id = 'ws-status';
-    status.className = 'air-voice-status';
-    const save = button(t('save'), () => saveVoice('ws'), 'primary');
-    save.id = 'ws-save';
-    const footer = make('div', null, 'air-voice-save');
-    footer.append(save, status);
-    section.append(footer);
     return section;
   }
 
@@ -723,7 +724,7 @@
       el(`asr-${id}-badge`).closest('.air-voice-group').hidden = name !== value;
     }
     el('asr-offline').open = value === 'local';
-    el('voice-whisper').open = value === 'whisper';
+    el('voice-whisper').hidden = value !== 'whisper';
   }
 
   function setAsrProvider(value) {
@@ -796,7 +797,7 @@
     if (!node) return;
     const full = {
       local: t('airVoiceLocalTitle'),
-      whisper: 'Whisper',
+      whisper: t('airVoiceWhisperTitle'),
       codex: t('airVoiceAsrNameCodex'),
       openai: t('airVoiceAsrNameOpenai'),
       volcano: t('airVoiceAsrNameVolcano'),
@@ -830,7 +831,7 @@
     const node = el('air-voice-setup');
     if (!node) return;
     const dl = (status.local && status.local.download) || {};
-    const cloud = !!(data.hasWhisperKey || data.hasKey)
+    const cloud = !!(status.whisper?.ready ?? whisperKeyAvailable(savedWhisper.url))
       || ASR_PROVIDERS.some(name => status[name] && status[name].ready);
     const ready = !!(status.local && status.local.ready) || cloud;
     node.hidden = ready;
@@ -862,12 +863,18 @@
     paintTts(data.tts);
     const asr = data.asr || {};
     const status = asr.status || {};
-    setValue('vs-base-url', data.baseUrl);
-    setKeyHint('vs-api-key', data.hasKey, 'sk-or-v1-...');
-    setValue('vs-model', data.model);
-    setValue('ws-base-url', data.whisperBaseUrl);
-    setKeyHint('ws-api-key', data.hasWhisperKey, t('airVoiceWhisperKeyHint'));
-    setValue('ws-model', data.whisperModel);
+    const url = cleanEndpoint(data.whisperBaseUrl) || WHISPER_PRESETS.openrouter.url;
+    const preset = Object.keys(WHISPER_PRESETS).find(id => WHISPER_PRESETS[id].url === url) || 'custom';
+    const legacy = preset === 'openrouter' && data.whisperModel === 'whisper-large-v3-turbo';
+    savedWhisper = {
+      url, hasWhisperKey: !!data.hasWhisperKey, hasKey: !!data.hasKey,
+      customUrl: preset === 'custom' ? url : '',
+      customModel: preset === 'custom' ? data.whisperModel : '',
+    };
+    setValue('ws-preset', preset);
+    setValue('ws-base-url', url);
+    setValue('ws-model', (!legacy && data.whisperModel) || WHISPER_PRESETS[preset]?.model);
+    showWhisperPreset(preset, false);
     setValue('ws-language', data.whisperLanguage || 'zh');
     setValue('ws-prompt', data.whisperPrompt);
     setAsrProvider(asr.provider || '');
@@ -941,43 +948,27 @@
   }
 
   // ── 写回 ─────────────────────────────────────────────────────────────
-  // 保存只提交当前展开的表单，避免一并修改另一张卡片中的配置。
-  async function saveVoice(prefix) {
-    const status = [el(prefix + '-status')];
-    const buttons = [el(prefix + '-save')];
-    const body = {};
-    const put = (key, id) => { const value = trim(id); if (value) body[key] = value; };
-    if (prefix === 'vs') {
-      put('baseUrl', 'vs-base-url');
-      put('apiKey', 'vs-api-key');
-      put('model', 'vs-model');
-    } else {
-      put('whisperBaseUrl', 'ws-base-url');
-      put('whisperApiKey', 'ws-api-key');
-      put('whisperModel', 'ws-model');
-      body.whisperLanguage = trim('ws-language');
-      body.whisperPrompt = trim('ws-prompt');
-    }
-
-    if (!Object.keys(body).length) { setStatus(status, t('airVoiceNoChanges'), ''); return; }
-    buttons.forEach(node => { node.disabled = true; });
-    setStatus(status, t('airAdminSaving'), '');
-    try {
-      await context.api('/api/settings/voice', body);
-      setStatus(status, t('saved'), 'ok');
-      context.notice(t('airVoiceSavedNotice'));
-      // 存完重新读一次：服务端回显才是唯一真相，也顺手清掉刚填进去的明文密钥。
-      await load();
-    } catch (err) {
-      setStatus(status, t('saveFailed', { error: err.message || String(err) }), 'err');
-    } finally {
-      buttons.forEach(node => { node.disabled = false; });
-    }
-  }
-
   async function saveAsr() {
     const status = el('asr-status');
-    const asr = { provider: trim('asr-provider') }; // provider 永远带上
+    const asr = { provider: trim('asr-provider') };
+    const body = { asr };
+    if (asr.provider === 'whisper') {
+      const url = cleanEndpoint(trim('ws-base-url'));
+      const key = trim('ws-api-key');
+      if (!/^https?:\/\//i.test(url) || !el('ws-base-url').checkValidity() || !trim('ws-model')) {
+        setStatus([status], t('voiceWhisperInvalid'), 'err');
+        return;
+      }
+      if (!key && !whisperKeyAvailable(url)) {
+        setStatus([status], t('voiceWhisperKeyRequired'), 'err');
+        return;
+      }
+      body.whisperBaseUrl = url;
+      body.whisperModel = trim('ws-model');
+      body.whisperLanguage = trim('ws-language');
+      body.whisperPrompt = trim('ws-prompt');
+      if (key) body.whisperApiKey = key;
+    }
     const put = (key, id) => { const value = trim(id); if (value) asr[key] = value; };
     if (asr.provider === 'openai') {
       put('openaiApiKey', 'asr-openai-key');
@@ -996,7 +987,8 @@
       asr.codexAccountId = isCodexAccountRef(account) ? account : '';
     }
     try {
-      await context.api('/api/settings/voice', { asr });
+      await context.api('/api/settings/voice', body);
+      setValue('ws-api-key', '');
       setStatus([status], t('saved'), 'ok');
       context.notice(t('airVoiceAsrSavedNotice'));
       await load();
@@ -1017,8 +1009,7 @@
     const model = make('strong', '—');
     model.id = 'voice-aux-model';
     refine.append(row(t('voiceAuxModel'), model));
-    wrap.append(error, setupBanner(), asrCard(), refine, ttsCard(), qwenCard(),
-      whisperCard(), openrouterCard());
+    wrap.append(error, setupBanner(), asrCard(), refine, ttsCard(), qwenCard());
     host.replaceChildren(wrap);
     // qwen 那块是纯 id 驱动的：DOM 已经就位，这时挂上它（initialize 会设 notify 并立刻
     // loadPanel），之后每次 refresh() 只要再调一次 loadPanel 就行，不会重复绑事件。
