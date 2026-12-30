@@ -356,6 +356,9 @@ pub fn normalize(raw: &Value, host: Host) -> Value {
                 .map(|a| json!(clean(a, 80)))
                 .collect::<Vec<_>>();
             let mut task = json!({"id":id,"moduleId":if t["moduleId"].is_string(){t["moduleId"].clone()}else{Value::Null},"title":clean(&t["title"],40),"status":if ["active","done","archived"].contains(&text(&t["status"])){text(&t["status"])}else{"active"},"deleting":t["deleting"]==true,"archivedFromStatus":if t["archivedFromStatus"]=="done"{"done"}else{"active"},"areas":areas,"createdAt":num(&t["createdAt"]),"updatedAt":num(&t["updatedAt"]),"refs":refs,"origin":if ["board","session"].contains(&text(&t["origin"])){t["origin"].clone()}else{origin(&json!(id))}});
+            if let Some(topic) = classification::topic_name(text(&t["aiTopic"])) {
+                task["aiTopic"] = json!(topic);
+            }
             if t["titleSource"] == "manual" {
                 task["titleSource"] = json!("manual");
             }

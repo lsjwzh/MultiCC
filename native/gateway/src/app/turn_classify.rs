@@ -21,8 +21,8 @@ use multicc_core::{
     session_delivery::SYSTEM_PREFIX,
     task_domain::{board, classification, clean, num},
     turn_classify::{
-        build_conversation_prompt, build_system_prompt, latest_anchor_message_id, parse_output,
-        TurnClassifyVerdict,
+        build_conversation_prompt, build_system_prompt_with_topics, latest_anchor_message_id,
+        parse_output, TurnClassifyVerdict,
     },
 };
 use serde_json::{json, Value};
@@ -92,6 +92,7 @@ pub(crate) struct CommitOutcome {
     pub dir_id: Option<String>,
     pub task_id: Option<String>,
     pub goal: String,
+    pub topic: Option<String>,
     pub committed_at: f64,
 }
 
@@ -253,6 +254,7 @@ fn sync_task_board_after_classify(
     session_id: &str,
     dir_id: Option<&str>,
     goal: &str,
+    topic: Option<&str>,
     committed_at: f64,
     activity_ts: Option<f64>,
     preserve_activity: bool,
@@ -339,6 +341,17 @@ fn sync_task_board_after_classify(
         });
 
         let mut changed = board::add_ref(task_mut, &ref_obj, &json!(resolved_ref_ts), Some(200));
+        // One board commit for the title and its topic. On a revision retry
+        // keep the first accepted assignment, even if task_tag renamed it.
+        if task_mut["status"] != "archived"
+            && task_mut["deleting"] != true
+            && classification::topic_name(task_mut["aiTopic"].as_str().unwrap_or("")).is_none()
+        {
+            if let Some(name) = topic {
+                task_mut["aiTopic"] = json!(name);
+                changed = true;
+            }
+        }
         let rewritten_title = if should_rewrite {
             task_mut["title"] = json!(clean_goal);
             if !preserve_activity {
@@ -500,29 +513,37 @@ pub(crate) async fn run_turn_classify(app: Arc<App>, trigger: TurnClassifyTrigge
         .clone()
         .or_else(|| trigger.latest_reply.clone())
         .unwrap_or_default();
-    let related_tasks = if !search_user.is_empty() || !search_reply.is_empty() {
-        let root = app.data_root.clone();
-        let sid = session_id.clone();
-        let exclude: Vec<String> = task_id.iter().cloned().collect();
-        tokio::task::spawn_blocking(move || {
-            let Ok(board_val) = task_native::read_board(&root) else {
-                return Vec::new();
-            };
-            task_board_classify::related_tasks_for_turn(
-                &root,
-                &board_val,
-                &sid,
-                &search_user,
-                &search_reply,
-                &exclude,
-            )
-        })
-        .await
-        .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let mut system_prompt = build_system_prompt(prior_goal.as_deref());
+    let (related_tasks, topic_names) =
+        if task_id.is_some() || !search_user.is_empty() || !search_reply.is_empty() {
+            let root = app.data_root.clone();
+            let sid = session_id.clone();
+            let exclude: Vec<String> = task_id.iter().cloned().collect();
+            tokio::task::spawn_blocking(move || {
+                let Ok(board_val) = task_native::read_board(&root) else {
+                    return (Vec::new(), None);
+                };
+                let related = task_board_classify::related_tasks_for_turn(
+                    &root,
+                    &board_val,
+                    &sid,
+                    &search_user,
+                    &search_reply,
+                    &exclude,
+                );
+                let names = exclude.first().and_then(|id| {
+                    super::air_routes::native::topics::naming_candidates(
+                        &root, &board_val, id, &related,
+                    )
+                });
+                (related, names)
+            })
+            .await
+            .unwrap_or_default()
+        } else {
+            (Vec::new(), None)
+        };
+    let mut system_prompt =
+        build_system_prompt_with_topics(prior_goal.as_deref(), topic_names.as_deref());
     if let Some(related_section) = task_board_classify::format_related_tasks_section(&related_tasks)
     {
         system_prompt.push_str("\n\n");
@@ -665,6 +686,16 @@ pub(crate) async fn run_turn_classify(app: Arc<App>, trigger: TurnClassifyTrigge
                 let sid_owned = session_id.clone();
                 let dir_owned = committed.dir_id.clone();
                 let goal_owned = committed.goal.clone();
+                let topic = topic_names.and_then(|names| {
+                    let proposed = committed.topic.as_ref()?;
+                    let key = proposed.to_lowercase();
+                    Some(
+                        names
+                            .into_iter()
+                            .find(|name| name.to_lowercase() == key)
+                            .unwrap_or_else(|| proposed.clone()),
+                    )
+                });
                 let first_user_owned = history_ctx.first_user_text.clone();
                 let user_msg_owned = history_ctx.latest_user_id.clone();
                 let assistant_msg_owned = history_ctx.latest_assistant_id.clone();
@@ -676,6 +707,7 @@ pub(crate) async fn run_turn_classify(app: Arc<App>, trigger: TurnClassifyTrigge
                         &sid_owned,
                         dir_owned.as_deref(),
                         &goal_owned,
+                        topic.as_deref(),
                         committed_at,
                         activity_ts,
                         preserve_activity,
@@ -1630,6 +1662,7 @@ mod tests {
             "task-old",
             Some("d1"),
             "历史任务摘要",
+            Some("项目运维"),
             dec_now,
             Some(sept_ts),
             true,
@@ -1646,6 +1679,7 @@ mod tests {
         )
         .unwrap();
         let task = &board["tasks"]["tsk_old"];
+        assert_eq!(task["aiTopic"], "项目运维");
         assert_eq!(
             task["status"], "done",
             "background rescan must not reopen done task"

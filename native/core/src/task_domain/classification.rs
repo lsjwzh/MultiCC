@@ -601,6 +601,18 @@ pub fn run(v: &Value) -> Value {
     out
 }
 
+/// Validate both inline title classifications and historical topic batches.
+pub fn topic_name(raw: &str) -> Option<String> {
+    let name = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!name.is_empty()
+        && !matches!(name.as_str(), "待归类" | "待归集")
+        && !is_placeholder_title(&name)
+        && name.chars().count() <= 32
+        && !name.chars().any(char::is_control)
+        && crate::task_shell::redact_message(&name) == name)
+        .then_some(name)
+}
+
 pub const PENDING_TASK_TITLES: &[&str] = &["新任务", "待命名任务"];
 
 pub fn is_placeholder_title(value: &str) -> bool {

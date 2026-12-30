@@ -54,6 +54,8 @@ pub(crate) mod native;
 pub enum Route {
     SyncGet,
     PageGet,
+    TopicsGet,
+    TopicsPost,
     SnapshotGet,
     ArchiveInactivePost,
     ReclaimPost,
@@ -103,6 +105,16 @@ static LAYERS: &[Layer] = &[
         segs: &[Lit("air"), Lit("page")],
         method: "GET",
         kind: Route::PageGet,
+    },
+    Layer {
+        segs: &[Lit("air"), Lit("topics")],
+        method: "GET",
+        kind: Route::TopicsGet,
+    },
+    Layer {
+        segs: &[Lit("air"), Lit("topics")],
+        method: "POST",
+        kind: Route::TopicsPost,
     },
     Layer {
         segs: &[Lit("air")],
@@ -395,7 +407,9 @@ pub async fn handle(
     ctx: &RequestCtx,
     body: &Value,
 ) -> Response<Body> {
-    let write = ctx.method == Method::POST;
+    // Topic inference only writes its own derived cache. Never hold either
+    // task mutation lock while waiting for the auxiliary model.
+    let write = ctx.method == Method::POST && route != Route::TopicsPost;
     let serialized = if write {
         Some(app.air_write.lock().await)
     } else {
@@ -441,6 +455,17 @@ async fn answer(app: &Arc<App>, ctx: &RequestCtx, route: Route, body: &Value) ->
                 call(app, ctx, payload("sync", fields), AIR, false).await,
             )
         }
+        Route::TopicsGet | Route::TopicsPost => finish(
+            ctx,
+            call(
+                app,
+                ctx,
+                json!({"op":"topics","infer":route == Route::TopicsPost}),
+                AIR,
+                false,
+            )
+            .await,
+        ),
         Route::PageGet => {
             let mut fields = Vec::new();
             for key in [
@@ -734,6 +759,8 @@ mod tests {
         let post = Method::POST;
         assert_eq!(claim(&get, "/api/air/sync"), Some(Route::SyncGet));
         assert_eq!(claim(&Method::HEAD, "/api/air/sync"), Some(Route::SyncGet));
+        assert_eq!(claim(&get, "/api/air/topics"), Some(Route::TopicsGet));
+        assert_eq!(claim(&post, "/api/air/topics"), Some(Route::TopicsPost));
         assert_eq!(claim(&get, "/api/air/page"), Some(Route::PageGet));
         assert_eq!(claim(&Method::HEAD, "/api/air/page"), Some(Route::PageGet));
         assert_eq!(claim(&get, "/api/air"), Some(Route::SnapshotGet));

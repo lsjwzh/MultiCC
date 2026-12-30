@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const { readFolders, move, fetchMembers } = require('../public/air-task-groups');
+const { readFolders, move, fetchMembers, topicSync, topicFolders } = require('../public/air-task-groups');
 
 const folders = [
   { id: 'folder:1', name: 'Design', ids: ['t1', 't2'] },
@@ -94,4 +94,90 @@ test('late results cannot replace a new snapshot and cached members yield to liv
   assert.equal(memberList(async () => ({ tasks: [{ id: 't1' }] })).tasks.length, 2);
   await new Promise(setImmediate);
   assert.deepEqual([...memberList().tasks].map(t => t.id), ['t1']);
+});
+
+test('AI topics spanning different workspaces yield to personal moves, including while a job runs', () => {
+  const response = { groups: [
+    { name: 'Research', ids: ['t1', 't4', 't5'] }, { name: 'Other', ids: ['t2'] },
+  ], ungrouped: ['t3', 't6'] };
+  const before = topicFolders(response, folders, 'Waiting');
+  assert.deepEqual(before, [
+    { id: 'topic:research', name: 'Research', ids: ['t4', 't5'] },
+    { id: 'topic:', name: 'Waiting', ids: ['t6'] },
+  ]);
+  const moved = move(folders, 't5', 'folder:1');
+  assert.deepEqual(topicFolders(response, moved, 'Waiting')[0].ids, ['t4']);
+  assert.deepEqual(topicFolders(response, move(moved,'t5',''), 'Waiting'), before);
+});
+
+test('live title assignments join an existing topic or open a new one before the next batch', () => {
+  const stale = { groups: [{ name: 'Old', ids: ['t7', 't9'] }, { name: 'Orders', ids: ['t6'] }], ungrouped: ['t8'] };
+  const live = [
+    { id: 't7', title: 'Export records', aiTopic: 'Orders' },
+    { id: 't8', title: 'Track outreach', aiTopic: 'Creators' },
+    { id: 't9', status: 'archived', aiTopic: 'Old' },
+    { id: 't1', aiTopic: 'Orders' },
+  ];
+  assert.deepEqual(topicFolders(stale, folders, 'Waiting', live), [
+    { id: 'topic:orders', name: 'Orders', ids: ['t7', 't6'] },
+    { id: 'topic:creators', name: 'Creators', ids: ['t8'] },
+  ]);
+});
+
+test('automatic topic jobs are serialized, pause when hidden and resume without extra inference', async () => {
+  const timers = [], calls = [];
+  let active = true;
+  const states = ['pending', 'busy', 'pending', 'ready'];
+  const controller = topicSync({
+    api: async (path, body) => {
+      assert.equal(path, '/api/air/topics');
+      calls.push(body === undefined ? 'read' : 'infer');
+      return { state: states.shift(), groups: [], ungrouped: [] };
+    },
+    schedule: fn => timers.push(fn), active: () => active, repaint() {},
+  });
+  const initial = controller.sync('a');
+  controller.sync('a');
+  await initial;
+  controller.sync('a');
+  assert.deepEqual(calls, ['read']);
+  active = false;
+  timers.shift()();
+  assert.equal(calls.length, 1);
+  active = true;
+  await controller.sync('a');
+  while (timers.length) {
+    timers.shift()();
+    await new Promise(setImmediate);
+  }
+  assert.equal(controller.result().state, 'ready');
+  controller.sync('a');
+  assert.deepEqual(calls, ['read', 'infer', 'infer', 'infer']);
+  assert.equal(timers.length, 0);
+  controller.sync('b');
+  assert.equal(timers.length, 1);
+});
+
+test('unconfigured model, errors and retry retain existing topics without a retry loop', async () => {
+  const groups = [{ name: 'UI', ids: ['t1'] }];
+  let calls = 0;
+  const controller = topicSync({
+    api: async () => {
+      calls++;
+      if (calls === 2) throw new Error('offline');
+      return { state: calls === 1 ? 'disabled' : 'ready', groups, ungrouped: [] };
+    },
+    active: () => true, repaint() {}, schedule: () => assert.fail('unexpected retry'),
+  });
+  await controller.sync('a');
+  assert.equal(controller.result().state, 'disabled');
+  controller.invalidate();
+  await controller.sync('a');
+  assert.equal(controller.result().state, 'failed');
+  assert.deepEqual(controller.result().groups, groups);
+  controller.sync('b');
+  assert.equal(calls, 2);
+  controller.refresh();
+  await new Promise(setImmediate);
+  assert.equal(controller.result().state, 'ready');
 });
