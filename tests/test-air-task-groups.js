@@ -41,36 +41,56 @@ test('missing group members are requested in bounded pages, even beyond the 200-
 
 function board() {
   const storage = new Map([['air:task-folders', JSON.stringify(folders)], ['air:task-folder-selection', 'folder:1']]);
-  let blocked = false;
+  let blocked = false, data = { revision: 0, folders: [] };
   const notices = [];
   const window = {
-    addEventListener() {},
+    document: { addEventListener() {} }, setInterval() {},
     localStorage: {
       getItem: key => storage.get(key),
-      setItem(key, value) { if (blocked) throw new Error('unavailable'); storage.set(key, value); },
+      removeItem: key => storage.delete(key),
+      setItem: (key, value) => storage.set(key, value),
     },
   };
-  vm.runInNewContext(fs.readFileSync(require.resolve('../public/air-task-groups'), 'utf8'), { window, URLSearchParams });
+  vm.runInNewContext(fs.readFileSync(require.resolve('../public/air-task-groups'), 'utf8'), { window, URLSearchParams, setTimeout });
   const create = () => window.MultiCCAirTaskGroups.create({
     t: key => key, repaint() {}, notice: msg => notices.push(msg),
+    api: async (path, body) => {
+      assert.equal(path, '/api/air/groups');
+      if (body) {
+        if (blocked) throw new Error('unavailable');
+        if (body.revision !== data.revision) throw Object.assign(new Error(), { code: 'group_conflict' });
+        data = { revision: data.revision + 1, folders: structuredClone(body.folders) };
+      }
+      return structuredClone(data);
+    },
   });
-  return { create, storage, notices, block: () => { blocked = true; } };
+  return { create, storage, notices, block: value => { blocked = value; } };
 }
 
-test('task creation, deletion and selection persist, with failed storage writes rolled back', () => {
-  const { create, block, notices } = board();
+test('legacy folders migrate once, stale clients refresh and failed saves preserve membership', async () => {
+  const { create, storage, block, notices } = board();
   const groups = create();
-  groups.add('t4', groups.selected().id);
-  groups.remove('t2');
-  assert.deepEqual([...create().selected().ids], ['t4', 't1']);
-  block();
-  groups.add('t5', groups.selected().id);
+  block(true);
+  await groups.refresh();
+  assert.ok(storage.has('air:task-folders'));
+  block(false);
+  await groups.refresh();
+  assert.ok(!storage.has('air:task-folders'));
+  const other = create();
+  await other.refresh();
+  await groups.add('t4', groups.selected().id);
+  await groups.remove('t2');
+  await other.add('t6', 'folder:1');
+  assert.deepEqual([...other.selected().ids], ['t4', 't1']);
+  block(true);
+  await groups.add('t5', groups.selected().id);
   assert.deepEqual([...groups.selected().ids], ['t4', 't1']);
-  assert.deepEqual(notices, ['airGroupSaveFailed']);
+  assert.deepEqual(notices, ['airGroupConflict', 'airGroupSaveFailed']);
 });
 
 test('late results cannot replace a new snapshot and cached members yield to live rows', async () => {
   const groups = board().create();
+  await groups.refresh();
   const data = { cursor: 'g:1', tasks: [{ id: 't1' }, { id: 'other' }] };
   let finish, paints = 0;
   const redraw = () => { paints++; };
