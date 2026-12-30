@@ -554,8 +554,14 @@ class VoiceDictationService extends ChangeNotifier {
   /// final 变动到发起润色之间的去抖，和 web 的 250ms 一致。
   final Duration refineDebounce;
 
+  /// Codex 能在停顿前返回累计全文，稳定片刻再预润色。
+  final Duration partialRefineDebounce;
+
   /// 点发送后，最多再等这么久让服务端把最后一段落成 final。
   final Duration finalGrace;
+
+  /// Codex 停麦后可能需要重新上传整段音频，等待最后一版转写。
+  final Duration codexFinalGrace;
 
   /// 点发送时如果服务端 `ready` 还没到，最多等这么久让预缓冲刷完再发 stop。
   final Duration readyGrace;
@@ -592,7 +598,9 @@ class VoiceDictationService extends ChangeNotifier {
     VoiceMicOpener? micOpener,
     http.Client? httpClient,
     this.refineDebounce = const Duration(milliseconds: 250),
+    this.partialRefineDebounce = const Duration(milliseconds: 900),
     this.finalGrace = const Duration(milliseconds: 2500),
+    this.codexFinalGrace = const Duration(seconds: 10),
     this.readyGrace = const Duration(seconds: 2),
     this.idleKeepAlive = defaultIdleKeepAlive,
     this.cancelDrainTimeout = defaultCancelDrainTimeout,
@@ -704,14 +712,16 @@ class VoiceDictationService extends ChangeNotifier {
   Completer<bool>? _readyCompleter;
   Completer<void>? _doneCompleter;
 
+  bool _codexTurn = false;
+  String get _transcript => (_rawFinal + _rawPartial).trim();
+  String _refineSource = '';
   Timer? _refineTimer;
   int _refineSeq = 0;
   Future<void>? _refineInFlight;
 
   // ── 生命周期 ──────────────────────────────────────────────────────────────
 
-  /// 开麦并开始流式识别。返回是否真的进入了识别状态；false 时调用方应回退到
-  /// 旧的整段上传流程。
+  /// 开麦并开始流式识别。返回是否真的进入了识别状态。
   ///
   /// 开麦（默认 16kHz）与 `/ws/voice` 建连/复用并行执行：麦克风就绪后立刻切到
   /// [VoiceDictationState.listening] 并把 PCM16 帧暂存进 [_preBuffer]，等服务端
@@ -763,7 +773,7 @@ class VoiceDictationService extends ChangeNotifier {
     // 用户松手时最后半句往往还在上游，等一小会儿它落成 final / done 再取文本。
     final before = _rawFinal;
     if (!_turnDone && _wsReady && _socket != null) {
-      final deadline = DateTime.now().add(finalGrace);
+      final deadline = DateTime.now().add(_codexTurn ? codexFinalGrace : finalGrace);
       while (!_turnDone && DateTime.now().isBefore(deadline)) {
         final remaining = deadline.difference(DateTime.now());
         if (remaining <= Duration.zero) break;
@@ -780,16 +790,16 @@ class VoiceDictationService extends ChangeNotifier {
         if (generation != _generation || _state == VoiceDictationState.failed) {
           return _snapshot();
         }
-        if (_turnDone || _rawFinal != before) break;
+        if (_turnDone || (!_codexTurn && _rawFinal != before)) break;
       }
     }
 
     // 去抖还没到点就立刻跑一次；已经在跑就等它，超时按现有结果发。
     if (autoRefine) {
-      if (_refineTimer != null) {
-        _refineTimer!.cancel();
+      final raw = _transcript;
+      if (_refineTimer != null || raw != _refineSource) {
+        _refineTimer?.cancel();
         _refineTimer = null;
-        final raw = _rawFinal.trim();
         if (raw.isNotEmpty) {
           try {
             await _runRefine(generation, raw).timeout(refineGrace);
@@ -1154,23 +1164,24 @@ class VoiceDictationService extends ChangeNotifier {
       case 'partial':
         final full = (msg['text'] ?? '').toString();
         // text 是累计全文；只把「超出已定稿部分」当作待定的灰字。
-        _rawPartial = full.startsWith(_rawFinal)
-            ? full.substring(_rawFinal.length)
-            : full;
+        // Codex 可能重写前半句，不能把整句再接在旧定稿后。
+        if (!full.startsWith(_rawFinal)) _rawFinal = '';
+        _rawPartial = full.substring(_rawFinal.length);
+        if (autoRefine) _scheduleRefine(generation, partial: true);
         notifyListeners();
         break;
       case 'final':
         _rawFinal = (msg['text'] ?? '').toString();
         _rawPartial = '';
-        notifyListeners();
-        // 收到定稿后按去抖触发自动润色（默认开启，与 Web 端对齐）。
         if (autoRefine) _scheduleRefine(generation);
+        notifyListeners();
         break;
       case 'done':
         final text = (msg['text'] ?? '').toString();
         if (text.isNotEmpty) {
           _rawFinal = text;
           _rawPartial = '';
+          if (autoRefine) _scheduleRefine(generation);
           notifyListeners();
         }
         _turnDone = true;
@@ -1188,6 +1199,7 @@ class VoiceDictationService extends ChangeNotifier {
 
   void _onReady(int generation, Map<String, dynamic> msg) {
     if (generation != _generation) return;
+    _codexTurn = (msg['provider'] ?? _turnProvider) == 'codex';
     final rate = msg['sampleRate'];
     final parsed = rate is int ? rate : int.tryParse('$rate');
     _serverSampleRate = (parsed != null && parsed > 0)
@@ -1263,17 +1275,28 @@ class VoiceDictationService extends ChangeNotifier {
 
   // ── 润色 ──────────────────────────────────────────────────────────────────
 
-  void _scheduleRefine(int generation) {
+  void _scheduleRefine(int generation, {bool partial = false}) {
+    final raw = _transcript;
+    if (raw != _refineSource) {
+      // 在新文本到达时立即作废旧响应，避免去抖期间旧稿覆盖末句。
+      _refineSeq++;
+      _refined = '';
+      _refineInFlight = null;
+      _refineTimer?.cancel();
+      _refineTimer = null;
+      _refineSource = raw;
+    }
+    if (raw.isEmpty || _refined.isNotEmpty || _refineInFlight != null) return;
+    if (partial && (!_codexTurn || _refineTimer != null)) return;
     _refineTimer?.cancel();
-    final raw = _rawFinal.trim();
-    if (raw.isEmpty) return;
-    _refineTimer = Timer(refineDebounce, () {
+    _refineTimer = Timer(partial ? partialRefineDebounce : refineDebounce, () {
       _refineTimer = null;
       _runRefine(generation, raw);
     });
   }
 
   Future<void> _runRefine(int generation, String raw) {
+    _refineSource = raw;
     final seq = ++_refineSeq;
     final headers = <String, String>{'Content-Type': 'application/json'};
     if (settings.token.isNotEmpty) headers['X-Access-Token'] = settings.token;
@@ -1285,7 +1308,7 @@ class VoiceDictationService extends ChangeNotifier {
           body: jsonEncode({'raw': raw}),
         );
         // 迟到的润色不能盖掉更新的一版，也不能污染下一轮听写。
-        if (seq != _refineSeq || generation != _generation) return;
+        if (seq != _refineSeq || generation != _generation || !isBusy) return;
         if (res.statusCode != 200) return;
         final data = jsonDecode(utf8.decode(res.bodyBytes));
         if (data is! Map || data['ok'] != true) return;
@@ -1307,8 +1330,8 @@ class VoiceDictationService extends ChangeNotifier {
   // ── 内部状态 ──────────────────────────────────────────────────────────────
 
   VoiceDictationResult _snapshot() {
-    final raw = (_rawFinal.trim().isEmpty ? _rawPartial : _rawFinal).trim();
-    final refined = _refined.trim();
+    final raw = _transcript;
+    final refined = raw == _refineSource ? _refined.trim() : '';
     return VoiceDictationResult(
       raw: raw,
       refined: refined,
@@ -1320,6 +1343,7 @@ class VoiceDictationService extends ChangeNotifier {
     _rawFinal = '';
     _rawPartial = '';
     _refined = '';
+    _refineSource = '';
     _error = VoiceDictationError.none;
     _errorDetail = '';
     _errorCode = '';
@@ -1338,6 +1362,7 @@ class VoiceDictationService extends ChangeNotifier {
     _reusedChannelThisTurn = false;
     _reconnectedThisTurn = false;
     _turnProvider = provider;
+    _codexTurn = provider == 'codex';
     _preBuffer.clear();
     _preBufferBytes = 0;
     _clearLiveBuffer();

@@ -52,14 +52,18 @@
   }
 
   let context = null;
-  // ASR 那一块默认收起：它一共九栏、平时只改一次，摘要行已经说清了现状。
+  // 默认显示当前引擎的配置。
   // 状态放在模块上而不是 DOM 上 —— 面板重开时用户上次展开过的那一版还在。
-  let asrOpen = false;
+  let asrOpen = true;
 
   const style = document.createElement('style');
   style.textContent = `
 .air-voice { display: grid; gap: 14px; min-width: 0; }
 .air-voice-card { min-width: 0; }
+.air-voice [hidden] { display: none !important; }
+.air-voice details > summary { cursor: pointer; padding: 10px 0; color: var(--text); font-weight: 600; }
+.air-voice .air-voice-desc, .air-voice .air-voice-summary { font-size: 13px; }
+.air-voice .air-voice-summary { padding: 10px 12px; border-radius: 8px; background: var(--hairline); }
 .air-voice-desc { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.6; }
 /* 旧页那种「左标签右控件」的一行。窄屏上标签先落一行，控件不再被挤成一条缝。 */
 .air-voice-row { display: grid; grid-template-columns: 132px minmax(0, 1fr); align-items: center; gap: 8px 10px; margin-top: 10px; }
@@ -164,6 +168,13 @@
     return section;
   }
 
+  function optionalCard(id, title) {
+    const details = make('details', null, 'admin-panel air-voice-card');
+    details.id = id;
+    details.append(make('summary', title));
+    return details;
+  }
+
   function setStatus(nodes, text, tone) {
     for (const node of nodes) {
       if (!node) continue;
@@ -176,7 +187,7 @@
   // 这几个 id 是那份模块的接口，不是我的排版选择：它按 id 读写，认不得别的名字。
   // 三个按钮的 onclick 直接落到它挂在 window 上的函数（保存 / 安装 / 安装并启用）。
   function qwenCard() {
-    const section = card('VOICE', t('airVoiceQwenTitle'));
+    const section = optionalCard('voice-call', t('airVoiceQwenTitle'));
     // 这一段是旧页那张卡的说明，跟它下面那行状态属于同一块功能；但它是**我**画在面板里的
     // 文案（不是 manage-qwen-audio.js 渲染的），所以照样走 t()。真正没走 t() 的是那份模块
     // 自己渲染的东西：#qwen-audio-global 里那一行、它的状态文字，以及安装按钮的文案
@@ -300,7 +311,7 @@
       head.append(make('strong', meta.name ? t(meta.name) : m.id));
       head.append(make('span', formatBytes(m.totalBytes || 0), 'air-voice-model-tag'));
       if (m.isDefault) head.append(make('span', t('airVoiceLocalTagDefault'), 'air-voice-model-tag'));
-      if (m.active) head.append(make('span', t('airVoiceLocalTagActive'), 'air-voice-model-tag active'));
+      if (m.active && m.installed) head.append(make('span', t('airVoiceLocalTagActive'), 'air-voice-model-tag active'));
       const descText = meta.desc ? t(meta.desc) : (m.dir || '');
       const statusSuffix = m.state === 'downloading'
         ? ` · ${localProgressText(m)}`
@@ -376,11 +387,20 @@
 
   // 面板被切走时 DOM 会被 replaceChildren 换掉，没有 destroy 钩子 —— 所以每轮先看状态节点
   // 还在不在文档里，不在就自己停。下载在服务端照跑，回来时 load() 会重新读到进度。
+  async function refreshLocalModel() {
+    // Polling a download must not reset the provider or unfinished credential edits.
+    const data = await context.api('/api/settings/voice');
+    const status = data.asr?.status || {};
+    paintLocalModel(status.local?.download);
+    paintAsrSummary(data.asr || {}, status);
+    paintSetup(data, status);
+  }
+
   function startLocalPoll() {
     if (localPoll) return;
     localPoll = setInterval(async () => {
       if (!el('asr-local-status') || !document.contains(el('asr-local-status'))) { stopLocalPoll(); return; }
-      try { await load(); } catch (_) { stopLocalPoll(); }
+      try { await refreshLocalModel(); } catch (_) { /* retry next tick */ }
     }, 1500);
   }
 
@@ -397,7 +417,7 @@
       const payload = modelId ? { action, model: modelId } : { action };
       const result = await context.api('/api/settings/voice/asr-model', payload);
       if (result && result.status) paintLocalModel(result.status);
-      void load(); // the setup banner above follows the same state
+      await refreshLocalModel();
       if (action === 'download') context?.notice?.(t('airVoiceLocalDownloadStarted'));
       else if (action === 'select') context?.notice?.(t('airVoiceLocalSwitchedNotice'));
       else if (result && result.cancelled) context?.notice?.(t('airVoiceLocalCancelledNotice'));
@@ -451,9 +471,10 @@
     const body = make('div', null, 'air-voice-asr-body');
     body.id = 'air-voice-asr-body';
     body.hidden = !asrOpen;
-    // 四家的显示名：取值顺序跟 ASR_PROVIDERS 一致，key 一张一张列出来，别用模板拼
-    // ——i18n 清单要能一眼数清这一块到底用了哪些 key。
     const providerLabels = {
+      auto: t('airVoiceAsrProviderAuto'),
+      local: t('airVoiceLocalTitle'),
+      whisper: 'Whisper',
       codex: t('airVoiceAsrProviderCodex'),
       openai: t('airVoiceAsrProviderOpenai'),
       volcano: t('airVoiceAsrProviderVolcano'),
@@ -461,13 +482,13 @@
     };
     const select = make('select');
     select.id = 'asr-provider';
-    for (const provider of ASR_PROVIDERS) {
+    for (const provider of ['auto', 'local', ...ASR_PROVIDERS, 'whisper']) {
       const option = make('option', providerLabels[provider]);
       option.value = provider;
       select.append(option);
     }
-    // 本地模型排在最前：它是 auto 下的首选 provider，也是唯一需要「安装」的一项。
-    body.append(localModelGroup(), row(t('airVoiceAsrProviderLabel'), select));
+    select.onchange = () => showProvider(select.value);
+    body.append(row(t('airVoiceAsrProviderLabel'), select));
     // Codex 账号/线路转写：官方账号 + 所有 Codex 线路（含借道），选项见 paintCodexAccounts。
     // 先垫一条「跟随当前」占位，列表还没回来或拉失败时下拉也不至于是一片空白。
     const codexSelect = make('select');
@@ -511,16 +532,18 @@
     save.id = 'asr-save';
     footer.append(save, status);
     body.append(footer);
-    section.append(body);
+    const offline = make('details');
+    offline.id = 'asr-offline';
+    offline.append(make('summary', t('airVoiceLocalTitle')), localModelGroup());
+    section.append(body, offline);
     return section;
   }
 
-  // ── ② 精修（OpenRouter）＋ ③ Whisper STT ──────────────────────────────
-  // 两块共用一条保存路径：旧页那张 Save 写的就是同一个 body（精修三项 + Whisper 五项），
-  // 拆成两个接口反而是我编出来的。所以两边都调 saveVoice()，两张卡各自显示同一结果。
-  function refineCard() {
-    const section = card('REFINE', t('airVoiceRefineTitle'));
+  // 兼容保留的 OpenRouter 与 Whisper 连接设置。
+  function openrouterCard() {
+    const section = optionalCard('voice-openrouter', t('airVoiceOpenrouterTitle'));
     section.append(
+      make('p', t('airVoiceOpenrouterDesc'), 'air-voice-desc'),
       row(t('airVoiceFieldEndpoint'), input('vs-base-url', 'text', 'https://openrouter.ai/api/v1')),
       row(t('airVoiceFieldApiKey'), keyInput('vs-api-key', 'sk-or-v1-...')),
       row(t('airVoiceFieldModel'), input('vs-model', 'text', 'google/gemini-2.0-flash-001')),
@@ -528,7 +551,7 @@
     const status = make('span');
     status.id = 'vs-status';
     status.className = 'air-voice-status';
-    const save = button(t('save'), () => saveVoice(), 'primary');
+    const save = button(t('save'), () => saveVoice('vs'), 'primary');
     save.id = 'vs-save';
     const footer = make('div', null, 'air-voice-save');
     footer.append(save, status);
@@ -537,8 +560,9 @@
   }
 
   function whisperCard() {
-    const section = card('STT', t('airVoiceWhisperTitle'));
+    const section = optionalCard('voice-whisper', t('airVoiceWhisperTitle'));
     section.append(
+      make('p', t('airVoiceWhisperDesc'), 'air-voice-desc'),
       row(t('airVoiceFieldEndpoint'), input('ws-base-url', 'text', 'https://openrouter.ai/api/v1')),
       row(t('airVoiceFieldApiKey'), keyInput('ws-api-key', t('airVoiceWhisperKeyHint'))),
       row(t('airVoiceFieldModel'), input('ws-model', 'text', 'whisper-large-v3-turbo')),
@@ -556,7 +580,7 @@
     const status = make('span');
     status.id = 'ws-status';
     status.className = 'air-voice-status';
-    const save = button(t('save'), () => saveVoice(), 'primary');
+    const save = button(t('save'), () => saveVoice('ws'), 'primary');
     save.id = 'ws-save';
     const footer = make('div', null, 'air-voice-save');
     footer.append(save, status);
@@ -585,21 +609,19 @@
     node.style.color = ready ? 'var(--accent)' : 'var(--faint)';
   }
 
-  // 服务端默认是 auto（「按会话挑」）。旧页那个 select 只有几家，遇到 auto 会选成空 ——
-  // 这里按需补一项，默认状态下这一栏不至于看起来没选任何东西。
+  function showProvider(value) {
+    for (const name of ASR_PROVIDERS) {
+      const id = name === 'volcano' ? 'volc' : name;
+      el(`asr-${id}-badge`).closest('.air-voice-group').hidden = name !== value;
+    }
+    el('asr-offline').open = value === 'local';
+    el('voice-whisper').open = value === 'whisper';
+  }
+
   function setAsrProvider(value) {
     const select = el('asr-provider');
-    if (!select) return;
-    const known = ASR_PROVIDERS.includes(value);
-    const extra = select.querySelector('option[value="auto"]');
-    if (!known && !extra) {
-      const option = make('option', t('airVoiceAsrProviderAuto'));
-      option.value = 'auto';
-      select.append(option);
-    } else if (known && extra) {
-      extra.remove();
-    }
-    select.value = known ? value : 'auto';
+    select.value = ['local', 'whisper', ...ASR_PROVIDERS].includes(value) ? value : 'auto';
+    showProvider(select.value);
   }
 
   function codexAccountOption(value, label) {
@@ -665,6 +687,8 @@
     const node = el('asr-summary');
     if (!node) return;
     const full = {
+      local: t('airVoiceLocalTitle'),
+      whisper: 'Whisper',
       codex: t('airVoiceAsrNameCodex'),
       openai: t('airVoiceAsrNameOpenai'),
       volcano: t('airVoiceAsrNameVolcano'),
@@ -677,16 +701,16 @@
       volcano: t('airVoiceAsrShortVolcano'),
       funasr: t('airVoiceAsrShortFunasr'),
     };
-    const provider = asr.provider || '';
-    // local 排在云 provider 前面：它是 auto 的首选，能用了就该第一个被看见。
-    const ready = ['local', ...ASR_PROVIDERS]
-      .filter(name => status[name] && status[name].ready).map(name => short[name]);
-    node.textContent = t('airVoiceAsrSummary', { provider: full[provider] || provider || '—' })
-      + (ready.length
-        ? t('airVoiceAsrSummaryReady', { list: ready.join(t('airVoiceAsrListSep')) })
+    const provider = asr.provider || 'auto';
+    const resolved = provider === 'auto' ? status.default : provider;
+    const ready = ['local', ...ASR_PROVIDERS, 'whisper']
+      .filter(name => status[name]?.ready).map(name => short[name] || 'Whisper');
+    const current = full[resolved] || t('airVoiceAsrNotConfigured');
+    node.textContent = t('airVoiceAsrSummary', { provider: current })
+      + (resolved && full[resolved] && !status[resolved]?.ready ? ' · ' + t('airVoiceAsrNotConfigured') : '')
+      + (ready.length ? t('airVoiceAsrSummaryReady', { list: ready.join(t('airVoiceAsrListSep')) })
         : t('airVoiceAsrSummaryNone'));
-    // 一家都没配时这句话是要人去动手的，给它一个能被看见的颜色。
-    node.style.color = ready.length ? 'var(--muted)' : 'var(--accent)';
+    node.style.color = status[resolved]?.ready ? 'var(--text)' : 'var(--accent)';
   }
 
   // ── 语音输入能不能用 ─────────────────────────────────────────────────
@@ -802,22 +826,23 @@
   }
 
   // ── 写回 ─────────────────────────────────────────────────────────────
-  // 精修 + Whisper 共用一个 body（旧页就是这么组装的）：只带有值的键，但 language /
-  // prompt 这两项**无条件带上** —— 它们是纯文本，清空就是「改成空」。（因此 body 实际上
-  // 不会为空，下面那条 No changes 分支只是照搬旧页的口径留着。）
-  async function saveVoice() {
-    const status = [el('vs-status'), el('ws-status')];
-    const buttons = ['vs-save', 'ws-save'].map(el).filter(Boolean);
+  // 保存只提交当前展开的表单，避免一并修改另一张卡片中的配置。
+  async function saveVoice(prefix) {
+    const status = [el(prefix + '-status')];
+    const buttons = [el(prefix + '-save')];
     const body = {};
     const put = (key, id) => { const value = trim(id); if (value) body[key] = value; };
-    put('baseUrl', 'vs-base-url');
-    put('apiKey', 'vs-api-key');
-    put('model', 'vs-model');
-    put('whisperBaseUrl', 'ws-base-url');
-    put('whisperApiKey', 'ws-api-key');
-    put('whisperModel', 'ws-model');
-    body.whisperLanguage = trim('ws-language');
-    body.whisperPrompt = trim('ws-prompt');
+    if (prefix === 'vs') {
+      put('baseUrl', 'vs-base-url');
+      put('apiKey', 'vs-api-key');
+      put('model', 'vs-model');
+    } else {
+      put('whisperBaseUrl', 'ws-base-url');
+      put('whisperApiKey', 'ws-api-key');
+      put('whisperModel', 'ws-model');
+      body.whisperLanguage = trim('ws-language');
+      body.whisperPrompt = trim('ws-prompt');
+    }
 
     if (!Object.keys(body).length) { setStatus(status, t('airVoiceNoChanges'), ''); return; }
     buttons.forEach(node => { node.disabled = true; });
@@ -839,19 +864,22 @@
     const status = el('asr-status');
     const asr = { provider: trim('asr-provider') }; // provider 永远带上
     const put = (key, id) => { const value = trim(id); if (value) asr[key] = value; };
-    put('openaiApiKey', 'asr-openai-key');
-    put('openaiUrl', 'asr-openai-url');
-    put('openaiModel', 'asr-openai-model');
-    put('volcAppId', 'asr-volc-appid');
-    put('volcAccessToken', 'asr-volc-token');
-    put('volcResourceId', 'asr-volc-resource');
-    put('volcUrl', 'asr-volc-url');
-    put('funasrUrl', 'asr-funasr-url');
-    put('funasrMode', 'asr-funasr-mode');
-    // codexAccountId 无条件带上（空串也要）：空串就是「跟随当前」，清空得回传得出去。
-    // 只放行合法账号/线路 ref，别的值一律当空串，别把来路不明的字符串送到后端。
-    const codexAccountId = trim('asr-codex-account');
-    asr.codexAccountId = isCodexAccountRef(codexAccountId) ? codexAccountId : '';
+    if (asr.provider === 'openai') {
+      put('openaiApiKey', 'asr-openai-key');
+      put('openaiUrl', 'asr-openai-url');
+      put('openaiModel', 'asr-openai-model');
+    } else if (asr.provider === 'volcano') {
+      put('volcAppId', 'asr-volc-appid');
+      put('volcAccessToken', 'asr-volc-token');
+      put('volcResourceId', 'asr-volc-resource');
+      put('volcUrl', 'asr-volc-url');
+    } else if (asr.provider === 'funasr') {
+      put('funasrUrl', 'asr-funasr-url');
+      put('funasrMode', 'asr-funasr-mode');
+    } else if (asr.provider === 'codex') {
+      const account = trim('asr-codex-account');
+      asr.codexAccountId = isCodexAccountRef(account) ? account : '';
+    }
     try {
       await context.api('/api/settings/voice', { asr });
       setStatus([status], t('saved'), 'ok');
@@ -869,7 +897,10 @@
     const error = make('p', null, 'admin-empty error air-voice-error');
     error.id = 'air-voice-error';
     error.hidden = true;
-    wrap.append(error, setupBanner(), qwenCard(), asrCard(), refineCard(), whisperCard());
+    const refine = make('section', null, 'admin-panel');
+    refine.append(make('h3', t('airVoiceRefineTitle')), make('p', t('airVoiceRefineDesc'), 'air-voice-desc'));
+    wrap.append(error, setupBanner(), asrCard(), refine,
+      whisperCard(), openrouterCard(), qwenCard());
     host.replaceChildren(wrap);
     // qwen 那块是纯 id 驱动的：DOM 已经就位，这时挂上它（initialize 会设 notify 并立刻
     // loadPanel），之后每次 refresh() 只要再调一次 loadPanel 就行，不会重复绑事件。

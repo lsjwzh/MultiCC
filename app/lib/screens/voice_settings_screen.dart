@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../widgets/named_back_button.dart';
+import '../i18n.dart';
 
 import '../services/manage_service.dart';
 import '../services/settings_service.dart';
@@ -7,7 +8,7 @@ import '../theme.dart';
 import '../widgets/voice_setup_panel.dart';
 
 /// 语音设置 — 镜像网页 manage 页「语音设置」面板：查看 ASR（实时语音识别）、
-/// TTS（语音合成）、Whisper（离线转写）、OpenRouter 配置状态。密钥类项只读，
+/// TTS（语音合成）、Whisper（云端转写）、OpenRouter 配置状态。密钥类项只读，
 /// 仍需在网页管理台修改（移动端不处理敏感凭据）；本地离线模型不是密钥，顶上
 /// 那一格可以直接下载 / 取消 / 重试并看着进度装好（[VoiceSetupPanel]）。
 class VoiceSettingsScreen extends StatefulWidget {
@@ -78,9 +79,15 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
                       child: ListView(
                         padding: const EdgeInsets.all(12),
                         children: [
-                          VoiceSetupPanel(manage: _manage),
-                          const SizedBox(height: 12),
                           _asrCard(),
+                          const SizedBox(height: 12),
+                          VoiceSetupPanel(manage: _manage, localOnly: true),
+                          const SizedBox(height: 12),
+                          _section(
+                            title: t('airVoiceRefineTitle'),
+                            icon: Icons.auto_fix_high,
+                            children: [_Hint(t('airVoiceRefineDesc'))],
+                          ),
                           const SizedBox(height: 12),
                           _ttsCard(),
                           const SizedBox(height: 12),
@@ -88,7 +95,7 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
                           const SizedBox(height: 12),
                           _openrouterCard(),
                           const SizedBox(height: 8),
-                          const _Hint('密钥类配置请在网页管理台修改。'),
+                          const _Hint('更换识别引擎或修改密钥，请前往网页管理台的语音设置。'),
                         ],
                       ),
                     ),
@@ -97,13 +104,20 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
 
   Widget _asrCard() {
     final asr = (_cfg!['asr'] as Map?) ?? {};
-    final provider = (asr['provider'] ?? '') as String;
-    // 服务端的 asr.status 是逐家就绪表（{default, local, openai, …}），不是一句话。
+    final configured = asr['provider'] ?? 'auto';
     final statusMap = (asr['status'] as Map?) ?? const {};
-    final ready = ['codex', 'local', 'openai', 'volcano', 'funasr']
-        .where((k) => (statusMap[k] as Map?)?['ready'] == true)
-        .toList();
-    final status = ready.isEmpty ? 'missing' : 'ready: ${ready.join(', ')}';
+    final provider = configured == 'auto' || configured == ''
+        ? statusMap['default']
+        : configured;
+    final ready = (statusMap[provider] as Map?)?['ready'] == true;
+    final names = {
+      'local': t('airVoiceLocalTitle'),
+      'openai': 'OpenAI Realtime',
+      'codex': 'Codex',
+      'volcano': '火山引擎',
+      'funasr': 'FunASR',
+      'whisper': 'Whisper',
+    };
     final codexAccount = (asr['codexAccountId'] ?? '') as String;
     final codexStatus = (statusMap['codex'] as Map?) ?? const {};
     final codexAccountLabel = codexAccount.isEmpty
@@ -116,20 +130,21 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
                 ? 'Codex 线路 ${codexAccount.substring('provider:'.length)}'
                 : codexAccount;
     return _section(
-      title: '实时语音识别 (ASR)',
+      title: t('airVoiceAsrTitle'),
       icon: Icons.mic_outlined,
       children: [
-        _row('Provider', provider.isEmpty ? '未设置' : provider),
-        _row('状态', status.isEmpty ? '—' : status,
-            valueColor: _statusColor(status)),
-        if (provider == 'codex' || codexStatus.isNotEmpty)
+        _row('当前引擎', names[provider] ?? '暂无可用引擎'),
+        if (configured == 'auto') _row('选择方式', '自动（优先 Codex，其次本地）'),
+        _row('状态', ready ? '已就绪' : '未就绪',
+            valueColor: ready ? AppColors.accent : AppColors.danger),
+        if (provider == 'codex')
           _row('Codex 账号', codexAccountLabel),
         if (provider == 'openai') ...[
           _row('URL', (asr['openaiUrl'] ?? '') as String),
           _row('模型', (asr['openaiModel'] ?? '') as String),
           _row('API Key', asr['hasOpenaiKey'] == true ? '已配置' : '未配置',
               valueColor: asr['hasOpenaiKey'] == true ? AppColors.accent : AppColors.muted),
-        ] else if (provider == 'volc') ...[
+        ] else if (provider == 'volcano') ...[
           _row('URL', (asr['volcUrl'] ?? '') as String),
           _row('Resource ID', (asr['volcResourceId'] ?? '') as String),
           _row('App ID', asr['hasVolcAppId'] == true ? '已配置' : '未配置'),
@@ -145,14 +160,17 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
   Widget _ttsCard() {
     final tts = (_cfg!['tts'] as Map?) ?? {};
     final provider = (tts['provider'] ?? '') as String;
-    final status = (tts['status'] ?? '') as String;
+    final status = tts['status'];
+    final ready = status is Map
+        ? ((status[provider] as Map?)?['ready'] == true)
+        : status == 'ready' || status == 'ok' || status == 'running';
     return _section(
-      title: '语音合成 (TTS)',
+      title: '语音播报 · 把文字读出来',
       icon: Icons.volume_up_outlined,
       children: [
-        _row('Provider', provider.isEmpty ? '未设置' : provider),
-        _row('状态', status.isEmpty ? '—' : status,
-            valueColor: _statusColor(status)),
+        _row('播报引擎', provider.isEmpty ? '未设置' : provider),
+        _row('状态', ready ? '已就绪' : '未就绪',
+            valueColor: ready ? AppColors.accent : AppColors.muted),
         if (provider == 'edge') ...[
           _row('Voice', (tts['edgeVoice'] ?? '') as String),
         ] else if (provider == 'openai') ...[
@@ -170,9 +188,10 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
 
   Widget _whisperCard() {
     return _section(
-      title: 'Whisper 离线转写',
+      title: t('airVoiceWhisperTitle'),
       icon: Icons.graphic_eq_outlined,
       children: [
+        _Hint(t('airVoiceWhisperDesc')),
         _row('Base URL', (_cfg!['whisperBaseUrl'] ?? '') as String),
         _row('模型', (_cfg!['whisperModel'] ?? '') as String),
         _row('API Key', _cfg!['hasWhisperKey'] == true ? '已配置' : '未配置',
@@ -186,22 +205,16 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
 
   Widget _openrouterCard() {
     return _section(
-      title: 'OpenRouter (LLM)',
+      title: t('airVoiceOpenrouterTitle'),
       icon: Icons.cloud_outlined,
       children: [
+        _Hint(t('airVoiceOpenrouterDesc')),
         _row('Base URL', (_cfg!['baseUrl'] ?? '') as String),
         _row('模型', (_cfg!['model'] ?? '') as String),
         _row('API Key', _cfg!['hasKey'] == true ? '已配置' : '未配置',
             valueColor: _cfg!['hasKey'] == true ? AppColors.accent : AppColors.muted),
       ],
     );
-  }
-
-  Color _statusColor(String status) {
-    final s = status.toLowerCase();
-    if (s.contains('ok') || s.contains('ready') || s.contains('running')) return AppColors.accent;
-    if (s.contains('error') || s.contains('fail') || s.contains('missing')) return AppColors.danger;
-    return AppColors.muted;
   }
 
   Widget _section({
@@ -223,9 +236,9 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
             children: [
               Icon(icon, size: 18, color: AppColors.blue),
               const SizedBox(width: 8),
-              Text(title,
+              Expanded(child: Text(title,
                   style: const TextStyle(
-                      color: AppColors.textBright, fontSize: 14, fontWeight: FontWeight.w600)),
+                      color: AppColors.textBright, fontSize: 14, fontWeight: FontWeight.w600))),
             ],
           ),
           const SizedBox(height: 10),

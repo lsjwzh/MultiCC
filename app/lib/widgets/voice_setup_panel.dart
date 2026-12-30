@@ -22,6 +22,7 @@ class VoiceSetupPanel extends StatefulWidget {
     this.initial,
     this.onOpenSettings,
     this.hideWhenReady = false,
+    this.localOnly = false,
   });
 
   final ManageService manage;
@@ -34,6 +35,9 @@ class VoiceSetupPanel extends StatefulWidget {
 
   /// 设置页里：已经能用就整格不画，别占位置。
   final bool hideWhenReady;
+
+  /// 设置页展示本地安装状态，云端可用不代表离线模型已安装。
+  final bool localOnly;
 
   @override
   State<VoiceSetupPanel> createState() => _VoiceSetupPanelState();
@@ -64,10 +68,14 @@ class _VoiceSetupPanelState extends State<VoiceSetupPanel> {
   Map<String, dynamic> get _download =>
       ((_r?['download'] as Map?) ?? const {}).cast<String, dynamic>();
 
-  bool get _ready => _r?['ready'] == true;
+  bool get _ready =>
+      widget.localOnly ? _download['state'] == 'ready' : _r?['ready'] == true;
 
-  String get _reason =>
-      _ready ? 'ready' : (_r?['reason'] ?? 'missing').toString();
+  String get _reason => widget.localOnly
+      ? (_download['state'] ?? 'missing').toString()
+      : _ready
+      ? 'ready'
+      : (_r?['reason'] ?? 'missing').toString();
 
   Future<void> _refresh() async {
     try {
@@ -153,7 +161,9 @@ class _VoiceSetupPanelState extends State<VoiceSetupPanel> {
     String? action;
     switch (reason) {
       case 'ready':
-        desc = t('voiceGuideReadyDesc');
+        desc = t(
+          widget.localOnly ? 'airVoiceLocalReadyDesc' : 'voiceGuideReadyDesc',
+        );
         descColor = AppColors.accent;
       case 'downloading':
         desc = t('voiceGuideDownloading');
@@ -174,9 +184,11 @@ class _VoiceSetupPanelState extends State<VoiceSetupPanel> {
         final total = (dl['totalBytes'] is num)
             ? (dl['totalBytes'] as num).round()
             : 0;
-        desc = t('voiceGuideMissing', {
-          'size': total > 0 ? formatBytes(total) : '253 MB',
-        });
+        desc = widget.localOnly
+            ? t('airVoiceLocalMissingDesc')
+            : t('voiceGuideMissing', {
+                'size': total > 0 ? formatBytes(total) : '253 MB',
+              });
         actionLabel = t('voiceGuideDownload');
         action = 'download';
     }
@@ -206,7 +218,11 @@ class _VoiceSetupPanelState extends State<VoiceSetupPanel> {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  _ready ? t('voiceGuideReadyTitle') : t('voiceGuideTitle'),
+                  widget.localOnly
+                      ? t('airVoiceLocalTitle')
+                      : _ready
+                      ? t('voiceGuideReadyTitle')
+                      : t('voiceGuideTitle'),
                   style: const TextStyle(
                     color: AppColors.textBright,
                     fontSize: 14,
@@ -282,7 +298,7 @@ class _VoiceSetupPanelState extends State<VoiceSetupPanel> {
                   reason == 'downloading' || dl['downloadingModel'] != null,
             ),
           ],
-          if (!_ready) ...[
+          if (!_ready && !widget.localOnly) ...[
             const SizedBox(height: 8),
             Text(
               t('voiceGuideCloudOnWeb'),
@@ -324,9 +340,7 @@ class _VoiceSetupPanelState extends State<VoiceSetupPanel> {
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(8),
-          border: Border.all(
-            color: active ? AppColors.accent : AppColors.line,
-          ),
+          border: Border.all(color: active ? AppColors.accent : AppColors.line),
         ),
         child: Row(
           children: [
@@ -344,7 +358,7 @@ class _VoiceSetupPanelState extends State<VoiceSetupPanel> {
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    '${formatBytes(total)}${active ? ' · ${t('airVoiceLocalTagActive')}' : ''}',
+                    '${formatBytes(total)}${active && installed ? ' · ${t('airVoiceLocalTagActive')}' : ''}',
                     style: const TextStyle(
                       color: AppColors.muted,
                       fontSize: 11,
@@ -368,7 +382,10 @@ class _VoiceSetupPanelState extends State<VoiceSetupPanel> {
               else
                 Text(
                   t('airVoiceLocalBadgeReady'),
-                  style: const TextStyle(color: AppColors.accent, fontSize: 11.5),
+                  style: const TextStyle(
+                    color: AppColors.accent,
+                    fontSize: 11.5,
+                  ),
                 )
             else
               OutlinedButton(

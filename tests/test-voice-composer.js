@@ -705,3 +705,39 @@ test('voice-composer opens HUD immediately, parallels ticket with mic on cold st
 
   composer.cancelStreamingVoice();
 });
+
+test('Codex-only readiness streams even on an early click and waits for the stop transcript', async () => {
+  const ids = hudIds();
+  const micButton = fakeElement();
+  const commits = [];
+  let callbacks;
+  let stops = 0;
+  const { api } = loadVoice({
+    document: voiceDocument(ids),
+    window: {
+      navigator: { mediaDevices: {} }, AudioWorkletNode: class {},
+      VoiceStream: class {
+        constructor(opts) { callbacks = opts; }
+        async start() {}
+        stop() { stops++; }
+        abort() { assert.fail('commit must flush, not abort'); }
+      },
+    },
+  });
+  const composer = api.createVoiceComposer({
+    micButton, input: input(), onCommit: text => commits.push(text),
+    fetch: async url => ({ json: async () => url === '/api/settings/voice'
+      ? { asr: { provider: 'codex', status: { codex: { ready: true } } } }
+      : { ok: true, text: '完整句子。' } }),
+  });
+  await micButton.onclick();
+  callbacks.onText('完整', false);
+  const commit = composer.commitStreamingVoice();
+  await composer.commitStreamingVoice();
+  assert.equal(stops, 1);
+  assert.deepEqual(commits, []);
+  callbacks.onText('完整句子', true);
+  callbacks.onDone('完整句子');
+  await commit;
+  assert.deepEqual(commits, ['完整句子。']);
+});
