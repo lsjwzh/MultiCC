@@ -425,6 +425,7 @@ class AirTask {
     required this.id,
     required this.dirId,
     required this.title,
+    this.aiTopic,
     required this.status,
     required this.recordType,
     required this.updatedAt,
@@ -451,6 +452,7 @@ class AirTask {
   final String id;
   final String dirId;
   final String title;
+  final String? aiTopic;
 
   /// 生命周期，只有 `active` / `done` / `archived` 三个取值 —— 「执行中」不在里
   /// 面（同 `src/workspace/air-routes.js`）。要问「这一轮在不在跑」看 [runState]。
@@ -511,6 +513,7 @@ class AirTask {
       id: '${json['id']}',
       dirId: '${json['dirId']}',
       title: '${json['title'] ?? ''}',
+      aiTopic: json['aiTopic'] as String?,
       status: '${json['status'] ?? ''}',
       recordType: '${json['recordType'] ?? ''}',
       updatedAt: (json['updatedAt'] as num?)?.toInt() ?? 0,
@@ -549,6 +552,7 @@ class AirTask {
         id: id,
         dirId: dirId,
         title: title,
+        aiTopic: aiTopic,
         status: status,
         recordType: recordType,
         updatedAt: updatedAt,
@@ -973,6 +977,34 @@ class AirService {
   Future<Map<String, dynamic>> readAirPage(Map<String, dynamic> query) =>
       _get(_airQuery('/api/air/page', query));
 
+  Future<Map<String, dynamic>> readTaskGroups() => _get('/api/air/groups');
+
+  Future<Map<String, dynamic>> saveTaskGroups(
+    int revision,
+    List<Map<String, dynamic>> folders,
+  ) async {
+    final response = await _request(
+      'POST',
+      '/api/air/groups',
+      body: {'revision': revision, 'folders': folders},
+    );
+    if (response.statusCode == 409) {
+      throw const AirTaskActionException('group_conflict');
+    }
+    return _checked(response);
+  }
+
+  Future<Map<String, dynamic>> readTaskTopics() => _get('/api/air/topics');
+
+  // The gateway allows the auxiliary model up to two minutes per batch.
+  Future<Map<String, dynamic>> groupTaskTopics() async => _checked(
+    await _request(
+      'POST',
+      '/api/air/topics',
+      timeout: const Duration(seconds: 130),
+    ),
+  );
+
   /// 上一份 `/api/air` 快照的 ETag 与正文。快照每 15 秒轮询一次，绝大多数轮次
   /// 内容没变：带上 If-None-Match，服务端回 304（`src/workspace/air-routes.js`
   /// 的 conditionalBody，Web air.js 同一约定），就不必经隧道再搬一遍 ~900KB。
@@ -1015,6 +1047,7 @@ class AirService {
     Map<String, dynamic>? body,
     Map<String, String> extraHeaders = const {},
     bool taskDeletion = false,
+    Duration timeout = const Duration(seconds: 30),
   }) async {
     final uri = Uri.parse(settings.buildHttpUrl(path));
     final headers = {
@@ -1035,7 +1068,7 @@ class AirService {
     // 客户端等待结束不代表服务端停止，不能据此判断删除失败或自动重试。
     try {
       return await request.timeout(
-        taskDeletion ? const Duration(minutes: 2) : const Duration(seconds: 30),
+        taskDeletion ? const Duration(minutes: 2) : timeout,
       );
     } on TimeoutException {
       if (taskDeletion) {

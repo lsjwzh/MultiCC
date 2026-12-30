@@ -5,6 +5,7 @@ import '../../services/air_service.dart';
 import '../../services/air_sync_service.dart';
 import '../../theme.dart';
 import 'air_panels.dart';
+import 'air_task_groups.dart';
 import 'air_task_status.dart';
 
 /// 手机控制台：上段「等我处理」限条，下段是一份不限条数的任务清单（搜索 + 状态格 +
@@ -326,14 +327,23 @@ class _AirMobileWorkspaceState extends State<AirMobileWorkspace> {
             ],
           ),
           const SizedBox(height: 8),
-          TextField(
-            key: const ValueKey('air-mobile-task-search'),
-            decoration: InputDecoration(
-              prefixIcon: const Icon(Icons.search),
-              hintText: t('airAdminSearchTasksLabel'),
-              filled: true,
-            ),
-            onChanged: (v) => setState(() => _query = v),
+          Row(
+            key: const ValueKey('air-mobile-search-row'),
+            children: [
+              Expanded(
+                child: TextField(
+                  key: const ValueKey('air-mobile-task-search'),
+                  decoration: InputDecoration(
+                    prefixIcon: const Icon(Icons.search),
+                    hintText: t('airAdminSearchTasksLabel'),
+                    filled: true,
+                  ),
+                  onChanged: (v) => setState(() => _query = v),
+                ),
+              ),
+              if (sync != null)
+                AirGroupButton(sync: sync, onOpenTask: widget.onOpenTask),
+            ],
           ),
           const SizedBox(height: 12),
           // 桌面那排统计格在手机上放不下，这里换成一行带数量的小格。
