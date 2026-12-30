@@ -20,6 +20,7 @@ import 'air_attention_screen.dart';
 import 'air_directory_search.dart';
 import 'air_directory_task_panel.dart';
 import 'air_panels.dart';
+import 'air_task_groups.dart';
 import 'air_task_status.dart';
 import 'air_task_actions.dart';
 
@@ -778,6 +779,7 @@ class _AirConsoleBodyState extends State<AirConsoleBody> {
             // 控制台先回答「现在有什么在等我 / 在跑 / 刚动过」，再回答「我有哪些
             // 目录」。统计与工具不再占首屏 —— 它们收进底部的「更多」。
             _TaskStream(
+              sync: _sync,
               attention: previews['needs'] ?? attention,
               running: previews['running'] ?? runningTasks,
               recent: previews['recent'] ?? recent,
@@ -1370,6 +1372,7 @@ class _AssistantCard extends StatelessWidget {
 /// 因此这里数出来的东西和侧栏、目录首页说的是同一件事。
 class _TaskStream extends StatelessWidget {
   const _TaskStream({
+    required this.sync,
     required this.attention,
     required this.running,
     required this.recent,
@@ -1382,6 +1385,7 @@ class _TaskStream extends StatelessWidget {
   /// 对应格子的抽屉和目录首页里。
   static const int limit = 4;
 
+  final AirSyncService sync;
   final List<AirTask> attention;
   final List<AirTask> running;
   final List<AirTask> recent;
@@ -1408,6 +1412,7 @@ class _TaskStream extends StatelessWidget {
     return _Panel(
       eyebrow: 'TASK FIRST',
       title: t('airRecentTasks'),
+      action: AirGroupButton(sync: sync, onOpenTask: onOpenTask),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
