@@ -20,6 +20,8 @@ test('artifact policy rejects new APKs, backups, runtime state and raw audit dum
     entry('release.apk', Buffer.concat([Buffer.from([0]), Buffer.alloc(1024 * 1024 + 1)])),
     entry('server.js.bak.next', 'backup'),
     entry('sessions.json', '{}'),
+    entry('local-cli-sync-state.json', '{}'),
+    entry('local-cli-sync-backups/20261230T000000000Z-codex/config.toml', ''),
     entry('npm-audit-new.json', '{}'),
   ];
   const result = evaluatePolicy(files, { accepted: {} });
@@ -27,6 +29,8 @@ test('artifact policy rejects new APKs, backups, runtime state and raw audit dum
   assert.ok(result.unexpected.some(item => item === 'large-binary:release.apk'));
   assert.ok(result.unexpected.some(item => item === 'backup:server.js.bak.next'));
   assert.ok(result.unexpected.some(item => item === 'runtime-state:sessions.json'));
+  assert.ok(result.unexpected.some(item => item === 'runtime-state:local-cli-sync-state.json'));
+  assert.ok(result.unexpected.some(item => item === 'runtime-state:local-cli-sync-backups/20261230T000000000Z-codex/config.toml'));
   assert.ok(result.unexpected.some(item => item === 'raw-audit-dump:npm-audit-new.json'));
 });
 

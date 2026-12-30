@@ -234,6 +234,10 @@ services/openrouter-usage/
 # Rust provider store coordination (runtime data)
 /providers.json.lock
 /official-provider-selection.json.lock
+# Local CLI sync state and pre-sync config backups (runtime data)
+/local-cli-sync-state.json
+/local-cli-sync-state.json.tmp.*
+/local-cli-sync-backups/
 
 # Private computer pairing registry and atomic-write coordination
 /machines.json
