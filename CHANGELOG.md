@@ -2,6 +2,11 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.30 - Air task group navigation and longer question lists (2026-12-30)
+
+- Fix an error that prevented the Air task group board from showing navigation when opened. Folder and topic buttons now appear as their data loads.
+- Session questions now keep all choices when a list has more than 12 options. Updated tool guidance tells agents when to allow multiple selections.
+
 ## v2.27.29 - Cross-machine queue rescue, Agent build 14 permission guide, and voice settings refinements (2026-12-30)
 
 - **Organize Air tasks in shared folders**. Devices connected to the same MultiCC server share folders. Conflicting edits prompt a review before saving. Task directories and worktrees stay in place.
