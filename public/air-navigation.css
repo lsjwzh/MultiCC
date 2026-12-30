@@ -141,8 +141,7 @@
 .console-directory-grid small.directory-card-needs { color: var(--warning); font-weight: 600; }
 .console-directory-grid small.directory-card-unmerged { color: #98630c; font-weight: 600; }
 /* 从控制台点开的目录页 = 盖在控制台上的一层（air-navigation.js 的 renderLayer）：
-   升起来、关掉时落下去。位移只在动画那一下存在 —— 平时 #task-layout 不能带 transform，
-   否则展开态的对话浮层（position: fixed）会被它困在这一格里。 */
+   升起来、关掉时落下去。只在过渡期间设置位移。 */
 #task-layout.is-console-layer:not([hidden]) { animation: air-layer-in .22s ease-out; }
 #task-layout.is-console-layer.is-leaving { animation: air-layer-out .16s ease-in forwards; }
 @keyframes air-layer-in { from { opacity: 0; transform: translateY(18px); } to { opacity: 1; transform: none; } }
@@ -276,7 +275,6 @@
   .sidebar-auto-hide.sidebar-revealed #sidebar {
     transform: translateX(0); box-shadow: 6px 0 24px #263f5d24;
   }
-  .sidebar-auto-hide #chat-layer.is-expanded { left: var(--rail-w, 0px); }
   .sidebar-auto-hide #sidebar-edge {
     position: fixed; inset: 0 auto 0 var(--rail-w, 0px); z-index: 35; display: grid; place-items: center;
     width: 10px; padding: 0; border: 0; border-radius: 0; background: transparent;
