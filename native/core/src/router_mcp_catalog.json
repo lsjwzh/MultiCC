@@ -103,7 +103,6 @@
           },
           "options": {
             "type": "array",
-            "maxItems": 12,
             "uniqueItems": true,
             "items": {
               "type": "string",
@@ -921,7 +920,6 @@
           },
           "options": {
             "type": "array",
-            "maxItems": 12,
             "uniqueItems": true,
             "items": {
               "type": "string",
