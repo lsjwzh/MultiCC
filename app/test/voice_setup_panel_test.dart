@@ -87,10 +87,12 @@ void main() {
       return http.Response(
         jsonEncode({
           'apiKey': 'masked',
+          'whisperBaseUrl': 'https://openrouter.ai/api/v1',
           'asr': {
             'provider': selected['asr'],
             'status': {
               'codex': {'ready': true},
+              'whisper': {'ready': true},
               'local': {
                 'libraryFound': true,
                 'sherpaVersion': '1.13.4',
@@ -126,6 +128,13 @@ void main() {
     expect(find.text(t('voiceNotLoaded')), findsOneWidget);
     expect(find.text(t('voiceInstalled')), findsOneWidget);
     expect(find.text('Codex'), findsWidgets);
+    expect(find.text(t('voiceWhisperPreset')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('voice-asr-provider')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(t('airVoiceWhisperTitle')).last);
+    await tester.pumpAndSettle();
+    expect(find.text(t('voiceWhisperPreset')), findsOneWidget);
+    expect(find.text('OpenRouter'), findsOneWidget);
     for (final section in ['asr', 'tts']) {
       final picker = find.byKey(ValueKey('voice-$section-provider'));
       await tester.ensureVisible(picker);

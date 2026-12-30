@@ -114,10 +114,6 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
                   _ttsCard(),
                   const SizedBox(height: 12),
                   _callCard(),
-                  ExpansionTile(
-                    title: Text(t('voiceAdvanced')),
-                    children: [_whisperCard(), _openrouterCard()],
-                  ),
                   _Hint(t('voiceConfigKeys')),
                 ],
               ),
@@ -226,6 +222,7 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
         ? statusMap['default']
         : configured;
     final ready = (statusMap[provider] as Map?)?['ready'] == true;
+    final selected = _choices['asr'] ?? configured;
     final names = {
       'auto': t('airVoiceAsrProviderAuto'),
       'local': t('airVoiceLocalTitle'),
@@ -233,7 +230,7 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
       'codex': 'Codex',
       'volcano': '火山引擎',
       'funasr': 'FunASR',
-      'whisper': 'Whisper',
+      'whisper': t('airVoiceWhisperTitle'),
     };
     final local = _local;
     String flag(String key, String yes, String no) => t(
@@ -275,6 +272,27 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
           names,
           statusMap,
         ),
+        if (selected == 'whisper') ..._whisperDetails(),
+        if (selected == 'codex') _row('Codex 账号', codexAccountLabel),
+        if (selected == 'openai') ...[
+          _row('URL', (asr['openaiUrl'] ?? '') as String),
+          _row('模型', (asr['openaiModel'] ?? '') as String),
+          _row(
+            'API Key',
+            asr['hasOpenaiKey'] == true ? '已配置' : '未配置',
+            valueColor: asr['hasOpenaiKey'] == true
+                ? AppColors.accent
+                : AppColors.muted,
+          ),
+        ] else if (selected == 'volcano') ...[
+          _row('URL', (asr['volcUrl'] ?? '') as String),
+          _row('Resource ID', (asr['volcResourceId'] ?? '') as String),
+          _row('App ID', asr['hasVolcAppId'] == true ? '已配置' : '未配置'),
+          _row('Token', asr['hasVolcToken'] == true ? '已配置' : '未配置'),
+        ] else if (selected == 'funasr') ...[
+          _row('URL', (asr['funasrUrl'] ?? '') as String),
+          _row('Mode', (asr['funasrMode'] ?? '') as String),
+        ],
         const Divider(),
         _row(t('voiceRuntime'), 'sherpa-onnx · $library'),
         _row(
@@ -293,26 +311,6 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
         ),
         if (local['reason'] != null) _Hint(local['reason'].toString()),
         _Hint(t('voiceRuntimeHint')),
-        if (provider == 'codex') _row('Codex 账号', codexAccountLabel),
-        if (provider == 'openai') ...[
-          _row('URL', (asr['openaiUrl'] ?? '') as String),
-          _row('模型', (asr['openaiModel'] ?? '') as String),
-          _row(
-            'API Key',
-            asr['hasOpenaiKey'] == true ? '已配置' : '未配置',
-            valueColor: asr['hasOpenaiKey'] == true
-                ? AppColors.accent
-                : AppColors.muted,
-          ),
-        ] else if (provider == 'volcano') ...[
-          _row('URL', (asr['volcUrl'] ?? '') as String),
-          _row('Resource ID', (asr['volcResourceId'] ?? '') as String),
-          _row('App ID', asr['hasVolcAppId'] == true ? '已配置' : '未配置'),
-          _row('Token', asr['hasVolcToken'] == true ? '已配置' : '未配置'),
-        ] else if (provider == 'funasr') ...[
-          _row('URL', (asr['funasrUrl'] ?? '') as String),
-          _row('Mode', (asr['funasrMode'] ?? '') as String),
-        ],
       ],
     );
   }
@@ -361,45 +359,32 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
     );
   }
 
-  Widget _whisperCard() {
-    return _section(
-      title: t('airVoiceWhisperTitle'),
-      icon: Icons.graphic_eq_outlined,
-      children: [
-        _Hint(t('airVoiceWhisperDesc')),
-        _row('Base URL', (_cfg!['whisperBaseUrl'] ?? '') as String),
-        _row('模型', (_cfg!['whisperModel'] ?? '') as String),
-        _row(
-          'API Key',
-          _cfg!['hasWhisperKey'] == true ? '已配置' : '未配置',
-          valueColor: _cfg!['hasWhisperKey'] == true
-              ? AppColors.accent
-              : AppColors.muted,
-        ),
-        _row('语言', (_cfg!['whisperLanguage'] ?? '') as String),
-        if ((_cfg!['whisperPrompt'] as String?)?.isNotEmpty == true)
-          _row('Prompt', _cfg!['whisperPrompt'] as String),
-      ],
+  List<Widget> _whisperDetails() {
+    final url = (_cfg!['whisperBaseUrl'] ?? '').toString().trim().replaceAll(
+      RegExp(r'/+$'),
+      '',
     );
-  }
-
-  Widget _openrouterCard() {
-    return _section(
-      title: t('airVoiceOpenrouterTitle'),
-      icon: Icons.cloud_outlined,
-      children: [
-        _Hint(t('airVoiceOpenrouterDesc')),
-        _row('Base URL', (_cfg!['baseUrl'] ?? '') as String),
-        _row('模型', (_cfg!['model'] ?? '') as String),
-        _row(
-          'API Key',
-          _cfg!['hasKey'] == true ? '已配置' : '未配置',
-          valueColor: _cfg!['hasKey'] == true
-              ? AppColors.accent
-              : AppColors.muted,
-        ),
-      ],
-    );
+    final preset = switch (url) {
+      'https://openrouter.ai/api/v1' => 'OpenRouter',
+      'https://api.openai.com/v1' => 'OpenAI',
+      'https://api.groq.com/openai/v1' => 'Groq',
+      _ => t('voiceWhisperCustom'),
+    };
+    final hasKey =
+        _cfg!['hasWhisperKey'] == true ||
+        (preset == 'OpenRouter' && _cfg!['hasKey'] == true);
+    return [
+      _row(t('voiceWhisperPreset'), preset),
+      _row(t('airVoiceFieldEndpoint'), url),
+      _row(t('airVoiceFieldModel'), (_cfg!['whisperModel'] ?? '').toString()),
+      _row('API Key', hasKey ? '已配置' : '未配置'),
+      _row(
+        t('airVoiceFieldLanguage'),
+        (_cfg!['whisperLanguage'] ?? '').toString(),
+      ),
+      if ((_cfg!['whisperPrompt'] as String?)?.isNotEmpty == true)
+        _row(t('airVoiceFieldPrompt'), _cfg!['whisperPrompt'] as String),
+    ];
   }
 
   Widget _section({

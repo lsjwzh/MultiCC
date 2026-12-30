@@ -247,9 +247,14 @@ test('voice settings distinguish the active recognizer, local runtime, model fil
     asr: { provider: 'codex', status: { local, codex: { ready: true } } },
     tts: { provider: 'edge', status: { edge: { ready: true } } },
   };
+  const writes = [];
   await context.MultiCCAirVoice.render(fakeElement(), {
-    api: async url => url === '/api/settings/voice' ? config
-      : url === '/api/aux/config' ? { model: 'helper-test' } : {},
+    notice() {},
+    api: async (url, body) => {
+      if (body) writes.push(JSON.parse(JSON.stringify(body)));
+      return url === '/api/settings/voice' ? config
+        : url === '/api/aux/config' ? { model: 'helper-test' } : {};
+    },
   });
   assert.equal(el('air-voice-error').textContent, '');
   assert.equal(el('asr-provider').value, 'codex');
@@ -263,4 +268,35 @@ test('voice settings distinguish the active recognizer, local runtime, model fil
   delete local.libraryFound;
   await context.MultiCCAirVoice.refresh();
   assert.equal(facts()[0], 'sherpa-onnx · voiceUnknown');
+  assert.equal(el('voice-openrouter'), undefined);
+  assert.equal(el('voice-whisper').hidden, true);
+  assert.equal(el('voice-whisper').parentElement, el('air-voice-asr-body'));
+  const choose = (id, value) => { el(id).value = value; el(id).onchange(); };
+  choose('asr-provider', 'whisper');
+  assert.equal(el('voice-whisper').hidden, false);
+  assert.equal(el('ws-preset').value, 'openrouter');
+  assert.equal(el('ws-model').value, 'openai/whisper-large-v3-turbo');
+  el('ws-base-url').checkValidity = () => true;
+  el('ws-api-key').value = 'test-router';
+  choose('ws-preset', 'groq');
+  assert.equal(el('ws-api-key').value, '');
+  assert.equal(el('ws-model').value, 'whisper-large-v3-turbo');
+  await el('asr-save').onclick();
+  assert.equal(writes.length, 0);
+  el('ws-api-key').value = 'test-groq';
+  await el('asr-save').onclick();
+  assert.deepEqual(writes[0], {
+    asr: { provider: 'whisper' }, whisperBaseUrl: 'https://api.groq.com/openai/v1',
+    whisperModel: 'whisper-large-v3-turbo', whisperApiKey: 'test-groq',
+    whisperLanguage: 'zh', whisperPrompt: '',
+  });
+  choose('asr-provider', 'whisper');
+  choose('ws-preset', 'openai');
+  assert.equal(el('ws-model').value, 'whisper-1');
+  choose('ws-preset', 'custom');
+  assert.equal(el('ws-base-url').readOnly, false);
+  choose('asr-provider', 'local');
+  assert.equal(el('voice-whisper').hidden, true);
+  await el('asr-save').onclick();
+  assert.deepEqual(writes[1], { asr: { provider: 'local' } });
 });
