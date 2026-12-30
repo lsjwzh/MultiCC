@@ -6,11 +6,13 @@ use std::collections::HashSet;
 
 pub const MAX_QUESTION_LENGTH: usize = 16 * 1024;
 pub const MAX_REASON_LENGTH: usize = 4 * 1024;
-const MAX_OPTION_LENGTH: usize = 512;
-const MAX_OPTIONS: usize = 12;
+pub const MAX_OPTION_LENGTH: usize = 512;
+pub const MAX_OPTIONS: usize = 12;
+pub const SELECTION_GUIDANCE: &str = "Set allow_multiple to true when the user may choose more than one option, such as independent items in a checklist. Leave it false for mutually exclusive choices. If you retry the tool with fewer options, preserve the selection mode.";
 const PROMPT: &[&str] = &[
     "[Waiting for a user answer] When you are about to end the turn with a blocking question (a missing user decision, confirmation, choice, or required information means the task cannot safely continue), you must first call the MultiCC MCP tool wait_for_user_answer; the old name request_user_input exists only for compatibility.",
     "The tool may appear as multicc_router.wait_for_user_answer or mcp__multicc_router__wait_for_user_answer. After a successful call, present the same question and options to the user as the final reply of this turn, then end the turn without running further tools.",
+    SELECTION_GUIDANCE,
     "Do not call it when you can reasonably continue with the information you have. Ordinary suggestions, optional follow-up work, and polite rhetorical questions do not require waiting for the user.",
 ];
 const CODEX_CONSTRAINT: &[&str] = &[

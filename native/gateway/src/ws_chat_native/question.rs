@@ -180,6 +180,8 @@ pub(super) async fn open(
         prompt.push_str("\n\n");
     }
     prompt.push_str(guidance);
+    prompt.push(' ');
+    prompt.push_str(session_question::SELECTION_GUIDANCE);
     launch.disallowed_tools.push("AskUserQuestion".into());
     for key in ["NO_PROXY", "no_proxy"] {
         let previous = launch.env.get(key).and_then(Value::as_str).unwrap_or("");
@@ -258,7 +260,9 @@ async fn mcp(State(tool): State<Arc<Tool>>, req: Request) -> Response {
             "description":"Record a blocking question and its options for the user. Present it as the final reply and end the turn.",
             "inputSchema":{"type":"object","required":["question"],"properties":{
                 "question":{"type":"string"},"reason":{"type":"string"},
-                "options":{"type":"array","items":{"type":"string"}},"allow_multiple":{"type":"boolean"}
+                "options":{"type":"array","maxItems":session_question::MAX_OPTIONS,"uniqueItems":true,
+                    "items":{"type":"string","minLength":1,"maxLength":session_question::MAX_OPTION_LENGTH}},
+                "allow_multiple":{"type":"boolean","default":false,"description":session_question::SELECTION_GUIDANCE}
             }}
         }]}),
         "tools/call" if params.get("name") == Some(&V::from("wait_for_user_answer")) => {
