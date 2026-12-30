@@ -260,7 +260,7 @@ async fn mcp(State(tool): State<Arc<Tool>>, req: Request) -> Response {
             "description":"Record a blocking question and its options for the user. Present it as the final reply and end the turn.",
             "inputSchema":{"type":"object","required":["question"],"properties":{
                 "question":{"type":"string"},"reason":{"type":"string"},
-                "options":{"type":"array","maxItems":session_question::MAX_OPTIONS,"uniqueItems":true,
+                "options":{"type":"array","uniqueItems":true,
                     "items":{"type":"string","minLength":1,"maxLength":session_question::MAX_OPTION_LENGTH}},
                 "allow_multiple":{"type":"boolean","default":false,"description":session_question::SELECTION_GUIDANCE}
             }}

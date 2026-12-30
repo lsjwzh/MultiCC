@@ -7,8 +7,7 @@ use std::collections::HashSet;
 pub const MAX_QUESTION_LENGTH: usize = 16 * 1024;
 pub const MAX_REASON_LENGTH: usize = 4 * 1024;
 pub const MAX_OPTION_LENGTH: usize = 512;
-pub const MAX_OPTIONS: usize = 12;
-pub const SELECTION_GUIDANCE: &str = "Set allow_multiple to true when the user may choose more than one option, such as independent items in a checklist. Leave it false for mutually exclusive choices. If you retry the tool with fewer options, preserve the selection mode.";
+pub const SELECTION_GUIDANCE: &str = "Set allow_multiple to true when the user may choose more than one option, such as independent items in a checklist. Leave it false for mutually exclusive choices.";
 const PROMPT: &[&str] = &[
     "[Waiting for a user answer] When you are about to end the turn with a blocking question (a missing user decision, confirmation, choice, or required information means the task cannot safely continue), you must first call the MultiCC MCP tool wait_for_user_answer; the old name request_user_input exists only for compatibility.",
     "The tool may appear as multicc_router.wait_for_user_answer or mcp__multicc_router__wait_for_user_answer. After a successful call, present the same question and options to the user as the final reply of this turn, then end the turn without running further tools.",
@@ -65,7 +64,6 @@ pub fn adapter_signal(input: &V) -> V {
             .iter()
             .map(|option| clipped(option, MAX_OPTION_LENGTH))
             .filter(|option| !option.is_empty() && seen.insert(option.clone()))
-            .take(MAX_OPTIONS)
             .collect(),
         _ => Vec::new(),
     };
@@ -135,7 +133,7 @@ pub fn tool_signal(session: &str, turn: &str, input: &V) -> Result<V, V> {
     let reason = checked_text(&field(input, "reason"), "reason", MAX_REASON_LENGTH, false)?;
     let options = match input.get("options") {
         None | Some(V::Null) => Vec::new(),
-        Some(V::Array(options)) if options.len() <= MAX_OPTIONS => {
+        Some(V::Array(options)) => {
             let options = options
                 .iter()
                 .map(|option| checked_text(option, "option", MAX_OPTION_LENGTH, true))
@@ -144,11 +142,6 @@ pub fn tool_signal(session: &str, turn: &str, input: &V) -> Result<V, V> {
                 return Err(invalid("options must be unique"));
             }
             options
-        }
-        Some(V::Array(_)) => {
-            return Err(invalid(&format!(
-                "options cannot exceed {MAX_OPTIONS} items"
-            )))
         }
         _ => return Err(invalid("options must be an array")),
     };
@@ -342,4 +335,31 @@ pub fn request(op: &str, input: &str) -> Result<String, String> {
         _ => return Err(format!("unknown session question operation: {op}")),
     };
     js::json_stringify(&output).ok_or_else(|| "session question output undefined".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_multiselect_retains_all_options_on_both_question_paths() {
+        let options = V::Array(
+            (1..=40)
+                .map(|index| V::from(format!("Option {index}")))
+                .collect(),
+        );
+        let input = V::object(vec![
+            ("question", V::from("Which items?")),
+            ("options", options.clone()),
+            ("allowMultiple", V::Bool(true)),
+            ("allow_multiple", V::Bool(true)),
+        ]);
+
+        let tool = tool_signal("session", "turn", &input).unwrap();
+        let adapted = adapter_signal(&input);
+        for signal in [tool, adapted] {
+            assert_eq!(signal.get("options"), Some(&options));
+            assert_eq!(signal.get("allowMultiple"), Some(&V::Bool(true)));
+        }
+    }
 }
