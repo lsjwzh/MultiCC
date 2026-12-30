@@ -911,7 +911,8 @@ main { min-width: 0; flex: 1; display: flex; flex-direction: column; background:
 .directory-task-row strong, .directory-task-row small { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .directory-task-row strong { color: #35536d; font-size: 11px; }
 .directory-task-row time { color: #8c9aaa; font-size: 8px; }
-.directory-task-mark { color: #3b8edc; font-size: 18px; }
+.directory-task-mark { justify-content: center; font-size: 14px; }
+.directory-task-row .task-meta > .mc-status { margin-right: 4px; }
 .directory-task-empty { grid-column: 1 / -1; padding: 26px; text-align: center; font-size: 11px; }
 .directory-task-controls { grid-template-columns: minmax(0, 1fr) auto; margin: 0; padding: 10px 14px; border-bottom: 1px solid #e8eef5; background: #f8fbfe; }
 /* 分页条：当前页末尾。一页 20 条由 air-task-pager.js 定，只有一页时整条收起，
