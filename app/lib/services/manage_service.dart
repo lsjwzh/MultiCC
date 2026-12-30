@@ -1197,16 +1197,26 @@ class ManageService {
         .cast<String, dynamic>();
   }
 
-  // ── Voice settings (read-only: keys are sensitive, edit stays on web) ───────
+  // ── Voice settings (credentials stay on the web) ───────
 
   /// Returns the full voice-config shape (asr / tts / whisper / openrouter).
   Future<Map<String, dynamic>> fetchVoiceSettings() async {
-    final res = await http
-        .get(Uri.parse(_url('/api/settings/voice')), headers: _headers)
-        .timeout(const Duration(seconds: 10));
+    final res = await _send('GET', '/api/settings/voice');
     if (res.statusCode >= 400) _throw(res);
     return (jsonDecode(utf8.decode(res.bodyBytes)) as Map)
         .cast<String, dynamic>();
+  }
+
+  /// Only send the provider name. Other settings (including masked keys) stay untouched.
+  Future<void> saveVoiceProvider({required bool playback, required String provider}) async {
+    final res = await _send(
+      'POST',
+      '/api/settings/voice',
+      body: jsonEncode({
+        (playback ? 'tts' : 'asr'): {'provider': provider},
+      }),
+    );
+    if (res.statusCode >= 400) _throwWrite(res);
   }
 
   /// Can voice input run right now (src/voice/readiness.js)? `{ready, engine,

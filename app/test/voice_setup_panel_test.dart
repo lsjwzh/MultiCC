@@ -11,6 +11,7 @@ import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:multicc_app/i18n.dart';
+import 'package:multicc_app/screens/voice_settings_screen.dart';
 import 'package:multicc_app/services/manage_service.dart';
 import 'package:multicc_app/services/settings_service.dart';
 import 'package:multicc_app/services/voice_clip_recorder.dart';
@@ -65,6 +66,88 @@ void main() {
     VoiceComposerController.debugDictationBuilder = null;
     VoiceComposerController.debugClipBuilder = null;
     VoiceComposerController.debugReadinessProbe = null;
+  });
+
+  testWidgets('语音设置同时展示本地运行库与云端引擎，保存只修改所选引擎', (tester) async {
+    final settings = await _settings();
+    final writes = <dynamic>[];
+    final selected = {'asr': 'codex', 'tts': 'edge'};
+    final client = MockClient((req) async {
+      if (req.url.path == '/api/aux/config') {
+        return http.Response('{"model":"helper-test"}', 200);
+      }
+      expect(req.url.path, '/api/settings/voice');
+      if (req.method == 'POST') {
+        final body = jsonDecode(req.body) as Map;
+        writes.add(body);
+        final section = body.keys.single;
+        selected[section] = body[section]['provider'];
+        return http.Response('{"ok":true}', 200);
+      }
+      return http.Response(
+        jsonEncode({
+          'apiKey': 'masked',
+          'asr': {
+            'provider': selected['asr'],
+            'status': {
+              'codex': {'ready': true},
+              'local': {
+                'libraryFound': true,
+                'sherpaVersion': '1.13.4',
+                'ready': true,
+                'modelsPresent': true,
+                'loaded': false,
+                'model': 'sense-voice-funasr-nano',
+                'download': {'state': 'ready'},
+              },
+            },
+          },
+          'tts': {
+            'provider': selected['tts'],
+            'status': {
+              'edge': {'ready': true},
+              'openai': {'ready': true},
+            },
+          },
+        }),
+        200,
+      );
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: VoiceSettingsScreen(
+          settings: settings,
+          manage: ManageService(settings: settings, httpClient: client),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('sherpa-onnx · 1.13.4'), findsOneWidget);
+    expect(find.text(t('voiceNotLoaded')), findsOneWidget);
+    expect(find.text(t('voiceInstalled')), findsOneWidget);
+    expect(find.text('Codex'), findsWidgets);
+    for (final section in ['asr', 'tts']) {
+      final picker = find.byKey(ValueKey('voice-$section-provider'));
+      await tester.ensureVisible(picker);
+      await tester.pumpAndSettle();
+      await tester.tap(picker);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.text(section == 'asr' ? t('airVoiceLocalTitle') : 'OpenAI').last,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(ValueKey('voice-$section-save')));
+      await tester.pumpAndSettle();
+    }
+    expect(writes, [
+      {
+        'asr': {'provider': 'local'},
+      },
+      {
+        'tts': {'provider': 'openai'},
+      },
+    ]);
+    expect(find.text('helper-test'), findsOneWidget);
   });
 
   testWidgets('云端已就绪时本地设置仍显示离线模型缺失', (tester) async {

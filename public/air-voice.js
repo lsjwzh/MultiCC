@@ -60,6 +60,10 @@
   style.textContent = `
 .air-voice { display: grid; gap: 14px; min-width: 0; }
 .air-voice-card { min-width: 0; }
+.air-voice-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(195px, 100%), 1fr)); gap: 12px; margin: 14px 0 8px; }
+.air-voice-facts > div { display: grid; align-content: start; gap: 4px; min-width: 0; }
+.air-voice-facts span { color: var(--muted); font-size: 12px; }
+.air-voice-facts strong { font-size: 13px; overflow-wrap: anywhere; }
 .air-voice [hidden] { display: none !important; }
 .air-voice details > summary { cursor: pointer; padding: 10px 0; color: var(--text); font-weight: 600; }
 .air-voice .air-voice-desc, .air-voice .air-voice-summary { font-size: 13px; }
@@ -183,6 +187,86 @@
     }
   }
 
+  const TTS_NAMES = { edge: 'Edge TTS', openai: 'OpenAI', volcano: 'Volcano' };
+
+  function ttsCard() {
+    const section = card('TTS', t('voiceTtsTitle'));
+    const fields = make('div');
+    fields.id = 'voice-tts-fields';
+    const select = make('select');
+    select.id = 'voice-tts-provider';
+    const state = make('p', '', 'air-voice-desc');
+    state.id = 'voice-tts-state';
+    const status = make('span', '', 'air-voice-status');
+    const footer = make('div', null, 'air-voice-save');
+    const save = button(t('save'), async () => {
+      const tts = { provider: select.value };
+      for (const field of fields.querySelectorAll('input')) {
+        const value = field.value.trim();
+        if (value && value !== field.defaultValue) tts[field.name] = value;
+      }
+      select.disabled = save.disabled = true;
+      try {
+        await context.api('/api/settings/voice', { tts });
+        fields.replaceChildren();
+        setStatus([status], t('saved'), 'ok');
+        const data = await context.api('/api/settings/voice');
+        paintTts(data.tts);
+      } catch (err) {
+        setStatus([status], t('saveFailed', { error: err.message || String(err) }), 'err');
+        save.disabled = false;
+      } finally { select.disabled = false; }
+    }, 'primary');
+    save.id = 'voice-tts-save';
+    footer.append(save, status);
+    section.append(make('p', t('voiceTtsDesc'), 'air-voice-desc'),
+      row(t('voiceTtsEngine'), select), state, fields, footer, make('p', t('voiceEngineSaveHint'), 'air-voice-desc'));
+    return section;
+  }
+
+  function paintTts(tts = {}) {
+    const select = el('voice-tts-provider');
+    select.replaceChildren(...Object.entries(TTS_NAMES).map(([id, label]) => {
+      const option = make('option', id === 'volcano' ? t('airVoiceAsrNameVolcano') : label);
+      option.value = id;
+      return option;
+    }));
+    select.value = tts.provider || 'edge';
+    select.onchange = () => {
+      const id = select.value;
+      const state = tts.status?.[id];
+      el('voice-tts-state').textContent = [
+        state?.ready ? t('voiceEngineReady') : t('voiceNotReady'),
+        state?.reason,
+      ].filter(Boolean).join(' · ');
+      const fields = el('voice-tts-fields');
+      fields.replaceChildren();
+      const voice = input('voice-tts-voice');
+      voice.name = id + 'Voice';
+      voice.defaultValue = tts[voice.name] || '';
+      fields.append(row(t('voiceTtsVoice'), voice));
+      const missing = [];
+      function credential(key, label, present) {
+        const node = keyInput('voice-tts-' + key, present ? t('airVoiceKeyConfiguredHint') : label);
+        node.name = key;
+        if (!present) missing.push(node);
+        fields.append(row(label, node));
+      }
+      if (id === 'openai') {
+        credential('openaiApiKey', t('airVoiceFieldApiKey'), state?.ready || tts.hasOpenaiKey);
+      } else if (id === 'volcano') {
+        credential('volcanoAppId', t('airVoiceFieldAppId'), state?.ready || tts.hasVolcanoAppId);
+        credential('volcanoToken', t('airVoiceFieldAccessToken'), state?.ready || tts.hasVolcanoToken);
+      }
+      fields.oninput = () => {
+        el('voice-tts-save').disabled = !id || (id === 'edge' && !state?.ready)
+          || missing.some(node => !node.value.trim());
+      };
+      fields.oninput();
+    };
+    select.onchange();
+  }
+
   // ── ① 全局实时语音 Gateway（复用 manage-qwen-audio.js）──────────────────
   // 这几个 id 是那份模块的接口，不是我的排版选择：它按 id 读写，认不得别的名字。
   // 三个按钮的 onclick 直接落到它挂在 window 上的函数（保存 / 安装 / 安装并启用）。
@@ -245,10 +329,7 @@
   }
 
   // ── ④-a 本地语音模型 ─────────────────────────────────────────────────
-  // 这块不是「配置」而是「安装」：sherpa-onnx addon 跟着 npm 包一起来，229MB 权重不会
-  // ——它们放在 ~/.multicc/asr-models，独立版装上就是空的。传输在服务端
-  // （src/voice/asr-model-installer.js：可续传、单飞、镜像回退），这里只画状态、发动作、
-  // 下载期间轮询。文案全部走 t()，服务端只回机器状态（state），不回中文。
+  // 运行库、下载的模型文件和已加载的识别器是独立状态。
   let localPoll = null;
   let localLastState = '';
 
@@ -294,6 +375,28 @@
       desc: 'airVoiceLocalModelFireRedAsr2Desc',
     },
   };
+
+  function paintRuntime(local = {}) {
+    const facts = el('voice-runtime-facts');
+    const state = (value, yes, no) => value === true ? yes : value === false ? no : t('voiceUnknown');
+    const model = local.activeModel || local.model;
+    const name = LOCAL_MODEL_META[model]?.name;
+    const library = state(local.libraryFound, local.sherpaVersion || t('voiceFound'), t('voiceMissing'));
+    const entries = [
+      [t('voiceRuntime'), 'sherpa-onnx · ' + library],
+      [t('voiceLocalModel'), name ? t(name) : model || '—'],
+      [t('voiceWeights'), state(local.modelsPresent, t('voiceInstalled'), t('voiceNotInstalled'))],
+      [t('voiceLoadingState'), state(local.loaded, t('voiceLoaded'), t('voiceNotLoaded'))],
+    ];
+    facts.replaceChildren(...entries.map(([label, value]) => {
+      const item = make('div');
+      item.append(make('span', label), make('strong', value));
+      return item;
+    }));
+    const reason = el('voice-runtime-reason');
+    reason.textContent = local.reason || '';
+    reason.hidden = !local.reason;
+  }
 
   function paintLocalModels(dl, state) {
     const list = el('asr-local-models');
@@ -391,6 +494,7 @@
     // Polling a download must not reset the provider or unfinished credential edits.
     const data = await context.api('/api/settings/voice');
     const status = data.asr?.status || {};
+    paintRuntime(status.local);
     paintLocalModel(status.local?.download);
     paintAsrSummary(data.asr || {}, status);
     paintSetup(data, status);
@@ -466,7 +570,11 @@
     section.append(make('p', t('airVoiceAsrDesc'), 'air-voice-desc'));
     const summary = make('p', '', 'air-voice-summary');
     summary.id = 'asr-summary';
-    section.append(summary);
+    const facts = make('div', null, 'air-voice-facts');
+    facts.id = 'voice-runtime-facts';
+    const reason = make('p', '', 'air-voice-status err');
+    reason.id = 'voice-runtime-reason';
+    section.append(summary, facts, reason, make('p', t('voiceRuntimeHint'), 'air-voice-desc'));
 
     const body = make('div', null, 'air-voice-asr-body');
     body.id = 'air-voice-asr-body';
@@ -531,7 +639,7 @@
     const save = button(t('save'), () => saveAsr(), 'primary');
     save.id = 'asr-save';
     footer.append(save, status);
-    body.append(footer);
+    body.append(footer, make('p', t('voiceEngineSaveHint'), 'air-voice-desc'));
     const offline = make('details');
     offline.id = 'asr-offline';
     offline.append(make('summary', t('airVoiceLocalTitle')), localModelGroup());
@@ -751,6 +859,7 @@
   }
 
   function apply(data, codexAccounts = null) {
+    paintTts(data.tts);
     const asr = data.asr || {};
     const status = asr.status || {};
     setValue('vs-base-url', data.baseUrl);
@@ -776,6 +885,7 @@
     setBadge('asr-openai-badge', status.openai && status.openai.ready);
     setBadge('asr-volc-badge', status.volcano && status.volcano.ready);
     setBadge('asr-funasr-badge', status.funasr && status.funasr.ready);
+    paintRuntime(status.local);
     paintLocalModel(status.local && status.local.download);
     paintAsrSummary(asr, status);
     paintSetup(data, status);
@@ -804,6 +914,11 @@
     const error = el('air-voice-error');
     if (error) { error.textContent = ''; error.hidden = true; }
     try {
+      const auxNode = el('voice-aux-model');
+      // The auxiliary endpoint is optional. It must not block the microphone settings.
+      Promise.resolve().then(() => context.api('/api/aux/config')).then(config => {
+        auxNode.textContent = config?.model || '—';
+      }).catch(() => { auxNode.textContent = t('voiceUnknown'); });
       const [data, codexAccounts] = await Promise.all([
         context.api('/api/settings/voice'),
         fetchCodexAccounts(),
@@ -899,8 +1014,11 @@
     error.hidden = true;
     const refine = make('section', null, 'admin-panel');
     refine.append(make('h3', t('airVoiceRefineTitle')), make('p', t('airVoiceRefineDesc'), 'air-voice-desc'));
-    wrap.append(error, setupBanner(), asrCard(), refine,
-      whisperCard(), openrouterCard(), qwenCard());
+    const model = make('strong', '—');
+    model.id = 'voice-aux-model';
+    refine.append(row(t('voiceAuxModel'), model));
+    wrap.append(error, setupBanner(), asrCard(), refine, ttsCard(), qwenCard(),
+      whisperCard(), openrouterCard());
     host.replaceChildren(wrap);
     // qwen 那块是纯 id 驱动的：DOM 已经就位，这时挂上它（initialize 会设 notify 并立刻
     // loadPanel），之后每次 refresh() 只要再调一次 loadPanel 就行，不会重复绑事件。

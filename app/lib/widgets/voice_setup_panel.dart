@@ -9,6 +9,19 @@ import '../services/settings_service.dart';
 import '../theme.dart';
 import '../utils/format.dart';
 
+String voiceModelLabel(String id) {
+  switch (id) {
+    case 'sense-voice-funasr-nano':
+      return t('airVoiceLocalModelSenseVoiceName');
+    case 'funasr-nano':
+      return t('airVoiceLocalModelFunasrNanoName');
+    case 'fire-red-asr2':
+      return t('airVoiceLocalModelFireRedAsr2Name');
+    default:
+      return id;
+  }
+}
+
 /// 「语音输入还没准备好」—— 本地离线模型的安装面板（对应网页 voice-readiness.js）。
 ///
 /// 两处用它：点麦克风时服务端说用不了（[showVoiceSetupSheet] 弹底部面板），以及语音
@@ -23,6 +36,7 @@ class VoiceSetupPanel extends StatefulWidget {
     this.onOpenSettings,
     this.hideWhenReady = false,
     this.localOnly = false,
+    this.onModelChanged,
   });
 
   final ManageService manage;
@@ -38,6 +52,7 @@ class VoiceSetupPanel extends StatefulWidget {
 
   /// 设置页展示本地安装状态，云端可用不代表离线模型已安装。
   final bool localOnly;
+  final VoidCallback? onModelChanged;
 
   @override
   State<VoiceSetupPanel> createState() => _VoiceSetupPanelState();
@@ -77,11 +92,16 @@ class _VoiceSetupPanelState extends State<VoiceSetupPanel> {
       ? 'ready'
       : (_r?['reason'] ?? 'missing').toString();
 
-  Future<void> _refresh() async {
+  Future<void> _refresh({bool afterAction = false}) async {
     try {
       final r = await widget.manage.fetchVoiceReadiness();
       if (!mounted) return;
+      final previous = _reason;
       setState(() => _r = r);
+      if (_reason != 'downloading' &&
+          (previous == 'downloading' || afterAction)) {
+        widget.onModelChanged?.call();
+      }
     } catch (_) {
       // 读不到就保留上一份；轮询下一轮再试。
     }
@@ -109,7 +129,7 @@ class _VoiceSetupPanelState extends State<VoiceSetupPanel> {
       }
     }
     if (mounted) setState(() => _busy = false);
-    await _refresh();
+    await _refresh(afterAction: true);
   }
 
   String _progressText() {
@@ -314,19 +334,6 @@ class _VoiceSetupPanelState extends State<VoiceSetupPanel> {
     List<Map<String, dynamic>> models, {
     required bool downloadingAny,
   }) {
-    String labelFor(String id) {
-      switch (id) {
-        case 'sense-voice-funasr-nano':
-          return t('airVoiceLocalModelSenseVoiceName');
-        case 'funasr-nano':
-          return t('airVoiceLocalModelFunasrNanoName');
-        case 'fire-red-asr2':
-          return t('airVoiceLocalModelFireRedAsr2Name');
-        default:
-          return id;
-      }
-    }
-
     return models.map((m) {
       final id = (m['id'] ?? '').toString();
       final state = (m['state'] ?? 'missing').toString();
@@ -349,7 +356,7 @@ class _VoiceSetupPanelState extends State<VoiceSetupPanel> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    labelFor(id),
+                    voiceModelLabel(id),
                     style: const TextStyle(
                       color: AppColors.textBright,
                       fontSize: 12.5,
