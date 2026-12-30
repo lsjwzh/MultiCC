@@ -38,6 +38,7 @@
 
 - 本地编译、服务重启、自动更新和正式发版都必须保护已安装的 `/Applications/MultiCC Agent.app` 的辅助功能与屏幕录制授权。源码哈希、Build 号或图标变化不能单独作为覆盖安装的依据。
 - 本地开发优先复用兼容且验签通过的官方预签名 Agent。确需编译时使用稳定的本地开发签名身份（如 Apple Development），不得将正式发布私钥复制到开发环境。Ad-hoc 临时签名仅用于显式选择的隔离测试，不得自动降级使用。
+- 复用官方预签名 Agent 的具体流程：从 GitHub Release 下载与当前 `package.json` 版本匹配的 macOS Standalone 包，并用 `SHA256SUMS.txt` 校验压缩包；将包内 `scripts/macos-agent/prebuilt/MultiCC Agent.app` 解到仓库外临时目录；确认 `codesign --verify --strict` 满足 `identifier "com.multicc.agent"` 且 `OU = "ZLU7927WFP"`、Bundle ID 为 `com.multicc.agent`、`Contents/Resources/source.sha256` 与本机 `scripts/macos-agent/agent-build.json` 的 `sourceSha256` 一致；验证通过后以 `MULTICC_AGENT_PREBUILT=<prebuilt 目录> sh scripts/install-agent.sh install` 安装，完成后清理临时文件。验证失败或版本/源码不匹配时不得覆盖已安装 Agent；从 Ad-hoc 切换为正式签名后，须提醒用户在系统设置中移除旧条目并重新授权一次。
 - 自动替换前必须验证候选包完整性及签名身份连续性。若旧版为 Ad-hoc 且代码哈希将变化、签名身份将切换（含 Ad-hoc 转正式签名），或无法确认授权可延续，必须保留原应用和运行中的服务，提示风险并由用户手动升级。不得先停服再检查。
 - 官方 macOS Desktop 和 Standalone 发布包必须内置完整的 Developer ID 预签名 Agent，校验发布者、Bundle ID、源码摘要和签名完整性。缺包或验签失败必须中止，禁止在用户机器上回退到本地编译或重新签名。
 - 升级前后通过 Agent 状态接口核对辅助功能与屏幕录制权限。权限丢失或无法验证时立即告警，说明远程控制和解锁受影响及恢复步骤。修改安装、启动或发布逻辑时，回归验证同身份升级、无证书、临时签名迁移及验签失败场景。
