@@ -511,3 +511,120 @@ async fn air_groups_persist_and_reject_stale_writers() {
     assert_eq!(g.post_json(path, &saved).await.status(), 500);
     assert_eq!(fs::read_to_string(file).unwrap(), "bad");
 }
+
+#[tokio::test]
+async fn air_groups_delete_requires_confirmed_snapshot_and_respects_manual_overrides() {
+    let g = Gateway::start().await;
+    let path = "/api/air/groups/delete";
+    let file = g.root.join("data/task_board.json");
+    let board = json!({"schemaVersion":2,"modules":{},"tasks":{
+        "a":{"id":"a","dirId":"one","title":"A","aiTopic":"UI","status":"active"},
+        "b":{"id":"b","dirId":"two","title":"B","aiTopic":"ui","status":"active"},
+        "c":{"id":"c","dirId":"one","title":"C","aiTopic":"UI","status":"active"},
+        "d":{"id":"d","dirId":"one","title":"D","aiTopic":"UI","status":"archived"}
+    }});
+    fs::write(&file, board.to_string()).unwrap();
+    let folders = json!([{"id":"folder:1","name":"Personal","ids":["c"]}]);
+    assert_eq!(
+        g.post_json("/api/air/groups", &json!({"revision":0,"folders":folders}))
+            .await
+            .status(),
+        200
+    );
+    // Legacy clients cannot bypass confirmation with a whole-list save.
+    assert_eq!(
+        g.post_json("/api/air/groups", &json!({"revision":1,"folders":[]}))
+            .await
+            .status(),
+        400
+    );
+    let mut req = json!({"revision":1,"groupId":"topic:ui","taskIds":["b","a"]});
+    assert_eq!(g.post_json(path, &req).await.status(), 400);
+    req["confirmed"] = json!(true);
+    for (key, value) in [
+        ("groupId", json!("topic:")),
+        ("groupId", json!("dir:one")),
+        ("groupId", json!("all")),
+        ("revision", json!(0)),
+        ("taskIds", json!(["a"])),
+        ("taskIds", json!(["a", "c"])),
+        ("taskIds", json!(["b", "b"])),
+        ("taskIds", json!(["a", "b", "d"])),
+    ] {
+        let mut wrong = req.clone();
+        wrong[key] = value;
+        assert_eq!(g.post_json(path, &wrong).await.status(), 409, "{wrong}");
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), board.to_string());
+    let result = g.post_json(path, &req).await.json::<Value>().await.unwrap();
+    assert_eq!(result["skipped"], json!([]), "{result} {}", g.log());
+    assert_eq!(result["deleted"].as_array().unwrap().len(), 2);
+    assert_eq!(result["folders"], folders);
+    assert_eq!(g.post_json(path, &req).await.status(), 409);
+    let disk: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert!(disk["tasks"]["a"].is_null() && disk["tasks"]["b"].is_null());
+    assert_eq!(disk["tasks"]["c"]["id"], "c");
+    assert_eq!(disk["tasks"]["d"]["id"], "d");
+    req["groupId"] = json!("folder:1");
+    req["taskIds"] = json!(["c"]);
+    let result = g.post_json(path, &req).await.json::<Value>().await.unwrap();
+    assert_eq!(result["folders"], json!([]), "{result}");
+    assert_eq!(result["deleted"], json!(["c"]));
+    assert_eq!(result["revision"], 2);
+    assert_eq!(g.post_json(path, &req).await.status(), 409);
+    let empty = json!({"revision":2,"folders":[{"id":"folder:2","name":"Empty","ids":[]}]});
+    assert_eq!(g.post_json("/api/air/groups", &empty).await.status(), 200);
+    let empty_req = json!({"revision":3,"groupId":"folder:2","taskIds":[],"confirmed":true});
+    let result = g
+        .post_json(path, &empty_req)
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(result["folders"], json!([]));
+    assert_eq!(result["deleted"], json!([]));
+}
+
+#[tokio::test]
+async fn air_groups_delete_keeps_protected_tasks_and_never_follows_merges_outside_group() {
+    let g = Gateway::start().await;
+    let file = g.root.join("data/task_board.json");
+    let board = json!({"schemaVersion":2,"modules":{},"tasks":{
+        "safe":{"id":"safe","title":"Safe","status":"active"},
+        "old":{"id":"old","title":"Old","mergedInto":"outside"},
+        "outside":{"id":"outside","title":"Other","status":"active"},
+        "unsafe":{"id":"unsafe","title":"Unknown workspace","worktreePath":"/not-a-worktree","status":"active"}
+    }});
+    fs::write(&file, board.to_string()).unwrap();
+    let ids = json!(["old", "safe", "unsafe", "gone"]);
+    let folders = json!([{"id":"folder:1","name":"Personal","ids":ids}]);
+    assert_eq!(
+        g.post_json("/api/air/groups", &json!({"revision":0,"folders":folders}))
+            .await
+            .status(),
+        200
+    );
+    let req =
+        json!({"revision":1,"groupId":"folder:1","taskIds":ids,"confirmed":true,"force":true});
+    let result = g
+        .post_json("/api/air/groups/delete", &req)
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        result["folders"][0]["ids"],
+        json!(["old", "unsafe"]),
+        "{result} {}",
+        g.log()
+    );
+    assert_eq!(result["skipped"][0]["reason"], "task_group_lineage");
+    assert_eq!(
+        result["skipped"][1]["reason"],
+        "task_workspace_unverifiable"
+    );
+    let disk: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(disk["tasks"]["outside"]["id"], "outside");
+    assert!(disk["tasks"]["safe"].is_null());
+    assert_eq!(disk["tasks"]["unsafe"]["id"], "unsafe");
+}
