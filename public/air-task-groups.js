@@ -377,11 +377,11 @@
       }
       nav.scrollTop = navTop;
       nav.scrollLeft = navLeft;
-      const active = nav.querySelector('[aria-pressed="true"]');
-      if (focus) active?.focus({ preventScroll: true });
-      if (active && nav.dataset.selection !== selection) {
+      const selectedButton = nav.querySelector('[aria-pressed="true"]');
+      if (focus) selectedButton?.focus({ preventScroll: true });
+      if (selectedButton && nav.dataset.selection !== selection) {
         nav.dataset.selection = selection;
-        const box = active.getBoundingClientRect(), bounds = nav.getBoundingClientRect();
+        const box = selectedButton.getBoundingClientRect(), bounds = nav.getBoundingClientRect();
         if (box.left < bounds.left || box.right > bounds.right) nav.scrollLeft += box.left - bounds.left - 8;
         if (box.top < bounds.top || box.bottom > bounds.bottom) nav.scrollTop += box.top - bounds.top - 8;
       }

@@ -52,9 +52,10 @@ function board() {
     },
   };
   vm.runInNewContext(fs.readFileSync(require.resolve('../public/air-task-groups'), 'utf8'), { window, URLSearchParams, setTimeout });
-  const create = () => window.MultiCCAirTaskGroups.create({
+  const create = (options = {}) => window.MultiCCAirTaskGroups.create({
     t: key => key, repaint() {}, notice: msg => notices.push(msg),
     api: async (path, body) => {
+      if (path === '/api/air/topics') return { state: 'ready', groups: [{ name: 'Build', ids: ['t4'] }], ungrouped: [] };
       assert.equal(path, '/api/air/groups');
       if (body) {
         if (blocked) throw new Error('unavailable');
@@ -63,9 +64,33 @@ function board() {
       }
       return structuredClone(data);
     },
+    ...options,
   });
   return { create, storage, notices, block: value => { blocked = value; } };
 }
+
+test('opening the group board renders navigation before and after folders and topics load', async () => {
+  const { create, storage } = board();
+  storage.delete('air:task-folder-selection');
+  const element = () => ({
+    children: [], dataset: {}, classList: { add() {} },
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = nodes; },
+    setAttribute(key, value) { this[key] = value; },
+    getBoundingClientRect() { return {}; },
+  });
+  const nav = element();
+  nav.contains = () => false;
+  nav.querySelector = () => nav.children.find(node => node['aria-pressed'] === 'true');
+  const groups = create({ make: element, action: element, active: () => true });
+  const data = { cursor: 'g:1', tasks: [{ id: 't4' }] };
+  groups.render(nav, [], data);
+  assert.equal(nav.querySelector().title, 'airAdminAllTasks');
+  await new Promise(setImmediate);
+  groups.render(nav, [], data);
+  assert.ok(nav.children.some(node => node.title === 'Build'));
+  assert.ok(nav.children.some(node => node.children.some(button => button.title === 'Design')));
+});
 
 test('legacy folders migrate once, stale clients refresh and failed saves preserve membership', async () => {
   const { create, storage, block, notices } = board();
