@@ -81,11 +81,11 @@ Install v2.16.0 or later on both computers and the updated mobile app, and use a
 
 | System | Device | Installer |
 |---|---|---|
-| macOS 13+ | Apple silicon (M1 / M2 / M3 / M4 and later) | [Download DMG](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.29/multicc-desktop-2.27.29-macos-arm64.dmg) |
-| macOS 13+ | Intel | [Download DMG](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.29/multicc-desktop-2.27.29-macos-x64.dmg) |
-| Windows | 64-bit Intel / AMD | [Download installer](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.29/multicc-desktop-2.27.29-windows-x64.exe) |
-| Linux | 64-bit Intel / AMD, general distributions | [Download AppImage](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.29/multicc-desktop-2.27.29-linux-x64.AppImage) |
-| Linux | 64-bit Intel / AMD, Debian / Ubuntu | [Download DEB](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.29/multicc-desktop-2.27.29-linux-x64.deb) |
+| macOS 13+ | Apple silicon (M1 / M2 / M3 / M4 and later) | [Download DMG](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.30/multicc-desktop-2.27.30-macos-arm64.dmg) |
+| macOS 13+ | Intel | [Download DMG](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.30/multicc-desktop-2.27.30-macos-x64.dmg) |
+| Windows | 64-bit Intel / AMD | [Download installer](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.30/multicc-desktop-2.27.30-windows-x64.exe) |
+| Linux | 64-bit Intel / AMD, general distributions | [Download AppImage](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.30/multicc-desktop-2.27.30-linux-x64.AppImage) |
+| Linux | 64-bit Intel / AMD, Debian / Ubuntu | [Download DEB](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.30/multicc-desktop-2.27.30-linux-x64.deb) |
 
 ### Mobile app
 
@@ -93,7 +93,7 @@ The mobile app connects to your own MultiCC server. Install the desktop app or d
 
 | System | Download |
 |---|---|
-| Android | [Official signed APK](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.29/multicc.apk) |
+| Android | [Official signed APK](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.30/multicc.apk) |
 | iPhone / iPad | [App Store](https://apps.apple.com/app/id6807642727) (availability follows Apple review) |
 
 <details>
@@ -103,15 +103,15 @@ Standalone packages include Node.js. Use the [one-line installer](#quick-start) 
 
 | System | Architecture | Package |
 |---|---|---|
-| macOS 11+ | Apple silicon | [Download](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.29/multicc-standalone-2.27.29-darwin-arm64.tar.gz) |
-| macOS 11+ | Intel | [Download](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.29/multicc-standalone-2.27.29-darwin-x64.tar.gz) |
-| Linux | x64 | [Download](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.29/multicc-standalone-2.27.29-linux-x64.tar.gz) |
-| Linux | ARM64 | [Download](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.29/multicc-standalone-2.27.29-linux-arm64.tar.gz) |
-| Windows | x64 | [Download](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.29/multicc-standalone-2.27.29-win32-x64.zip) |
+| macOS 11+ | Apple silicon | [Download](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.30/multicc-standalone-2.27.30-darwin-arm64.tar.gz) |
+| macOS 11+ | Intel | [Download](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.30/multicc-standalone-2.27.30-darwin-x64.tar.gz) |
+| Linux | x64 | [Download](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.30/multicc-standalone-2.27.30-linux-x64.tar.gz) |
+| Linux | ARM64 | [Download](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.30/multicc-standalone-2.27.30-linux-arm64.tar.gz) |
+| Windows | x64 | [Download](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.30/multicc-standalone-2.27.30-win32-x64.zip) |
 
 </details>
 
-Desktop and standalone version: **v2.27.29**. See [Releases](https://github.com/lsjwzh/MultiCC/releases) for checksums, signing information, and older versions; [download SHA256SUMS.txt](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.29/SHA256SUMS.txt). [Desktop installation guide](docs/desktop.md).
+Desktop and standalone version: **v2.27.30**. See [Releases](https://github.com/lsjwzh/MultiCC/releases) for checksums, signing information, and older versions; [download SHA256SUMS.txt](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.30/SHA256SUMS.txt). [Desktop installation guide](docs/desktop.md).
 
 ## Choose how to work
 
@@ -248,12 +248,12 @@ The versioned installer below is for the desktop-compatible standalone distribut
 
 ```bash
 # macOS / Linux
-curl -sSL https://raw.githubusercontent.com/lsjwzh/MultiCC/v2.27.29/install.sh | bash
+curl -sSL https://raw.githubusercontent.com/lsjwzh/MultiCC/v2.27.30/install.sh | bash
 ```
 
 ```powershell
 # Windows PowerShell
-irm https://raw.githubusercontent.com/lsjwzh/MultiCC/v2.27.29/install.ps1 | iex
+irm https://raw.githubusercontent.com/lsjwzh/MultiCC/v2.27.30/install.ps1 | iex
 ```
 
 One line, no flags: the tag in the URL *is* the version. The script downloads that
