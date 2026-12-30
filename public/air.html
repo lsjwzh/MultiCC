@@ -25,6 +25,7 @@
   <link rel="stylesheet" href="air-mobile.css" />
   <link rel="stylesheet" href="air-directory-workbench.css" />
   <link rel="stylesheet" href="air-console-workbench.css" />
+  <link rel="stylesheet" href="air-task-groups.css" />
   <link rel="stylesheet" href="air-provider.css" />
   <link rel="stylesheet" href="shared/attachment-preview.css" />
   <link rel="stylesheet" href="air-machines.css" />
@@ -115,7 +116,9 @@
     <section id="task-sidebar" aria-label="最近任务" data-i18n-aria-label="airRecentTasks">
       <div class="section-heading task-heading">
         <div><strong id="task-list-title" data-i18n="airRecentTasks">最近任务</strong></div>
-        <span id="task-count"></span><button id="recent-all" type="button" data-i18n="airRecentAll">全部 ›</button>
+        <span id="task-count"></span>
+        <button id="recent-groups" type="button" data-i18n="airGroupShort">分组</button>
+        <button id="recent-all" type="button" data-i18n="airRecentAll">全部 ›</button>
       </div>
       <!-- 开的不是另一张表单，是把 #quick-task-form 搬进 #quick-task-dialog：
            同一套输入框、同样的 AI 配置与角色胶囊，写完就直接创建并执行。 -->
@@ -816,6 +819,7 @@
   <!-- 目录首页的目录排序：与 App 共享的服务端 ui-layout（dirOrder）。控制台在
        air-admin.js 里渲染，必须排在它前面。 -->
   <script src="ui-layout-store.js"></script>
+  <script src="air-task-groups.js"></script>
   <script src="air-machines.js"></script><script src="air-quick-machine.js"></script><script src="air-admin.js"></script>
   <script src="qrcode.min.js"></script>
   <!-- 通知标题的唯一来源（pwa.js 的本地通知兜底也读它）。 -->

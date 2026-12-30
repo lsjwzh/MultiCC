@@ -137,6 +137,7 @@
           if (!confirmRiskyTaskDelete(title, error)) return;
           await api(path, { force: true }, 'DELETE');
         }
+        window.MultiCCAirAdmin?.forgetTaskGroup?.(selectedId);
         if (selectedId === getTaskId()) navigate(getDirectoryId());
         await refresh();
         notice(t('airTaskDeleted'));

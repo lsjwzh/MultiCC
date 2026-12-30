@@ -1172,6 +1172,15 @@
       ]
     },
     {
+      "path": "tests/test-air-task-groups.js",
+      "tier": "other",
+      "lane": "deterministic",
+      "owner": "npm:test:core",
+      "entrypoints": [
+        "npm:test:task-first"
+      ]
+    },
+    {
       "path": "tests/test-air-task-motion.js",
       "tier": "other",
       "lane": "deterministic",

@@ -123,13 +123,15 @@
       root.history.replaceState({ ...root.history.state, airSettingsCategory: 'airSettingsComputer' }, '', `${root.location.pathname}?${params}${root.location.hash}`);
     }
   }
-  // 控制台两种看法，顶上一道 tab 直接切：tasks = 以任务为主（待办流 + 目录 + 更多，
-  // 原样）；dirs = 只铺目录卡，点一张就在当前窗口开那个目录（盖在控制台上的一层，
-  // 关掉回到这里 —— 见 air-navigation.js 的 is-console-layer）。选择记在本机：
-  // 从目录退回来、刷新、下次打开都还是同一种看法。
+  // 分组看法复用任务清单。组的选择独立于原清单的目录筛选。
+  const taskGroups = root.MultiCCAirTaskGroups?.create({
+    make, action, t, notice: message => currentContext?.notice?.(message),
+    repaint: () => { if (consoleView === 'groups') repaintConsoleList?.(); },
+  });
+  const viewName = value => value === 'dirs' || (taskGroups && value === 'groups') ? value : 'tasks';
   const CONSOLE_VIEW_KEY = 'air:console-view';
   let consoleView = (() => {
-    try { return root.localStorage.getItem(CONSOLE_VIEW_KEY) === 'dirs' ? 'dirs' : 'tasks'; } catch (_) { return 'tasks'; }
+    try { return viewName(root.localStorage.getItem(CONSOLE_VIEW_KEY)); } catch (_) { return 'tasks'; }
   })();
   // 输入法组合期（拼音还没选词）里整页重建，等于把搜索框从文档里摘走：浏览器会就此
   // 结束这次组合，一个字也提交不了 —— 中文打不出来，英文却没事（英文的每个字符本来
@@ -572,6 +574,8 @@
     // 完整列表、以及手机单独那一页「最近任务」都是同一份数据的缩小版，现在合成这一份：
     // 筛选格带数，搜索走顶栏那个输入框，服务端一页 50 条、滚到底自动接下一页。
     // 只有上面「等我处理」那一段仍然限条（它要的是「现在先看哪几条」）。
+    const groupNav = make('nav', null, 'task-folders');
+    groupNav.setAttribute('aria-label', t('airGroupBoard'));
     const listPanel = make('section', null, 'admin-panel console-task-panel');
     listPanel.id = 'console-task-panel';
     const chips = make('div', null, 'console-task-filters');
@@ -661,7 +665,7 @@
     const openRow = (task, extra = {}) => taskRow(task, context, extra);
     consoleSearch ??= root.MultiCCTaskSearch?.createSearch({
       request: path => currentContext.api(path),
-      readQuery: () => consoleView === 'tasks' ? consoleFilter.query : '',
+      readQuery: () => consoleView === 'dirs' ? '' : consoleFilter.query,
       fullText: () => consoleFilter.fullText,
       revision: () => currentContext.data?.cursor,
       limit: TASK_LIST_LIMIT,
@@ -682,10 +686,11 @@
     // searchFilter()：服务端那次和「还没回来/报错」的本地退路必须同一份口径。
     function listQuery() {
       const querying = !!consoleFilter.query.trim();
-      const filter = querying ? searchFilter(consoleFilter) : consoleFilter;
+      const scope = consoleView === 'groups' ? { ...consoleFilter, dir: taskGroups.directory() || 'all' } : consoleFilter;
+      const filter = querying ? searchFilter(scope) : scope;
       const results = querying ? consoleSearch?.results() : null;
       return { querying, filter, results, options: {
-        dirId: consoleFilter.dir === 'all' ? '' : consoleFilter.dir, status: filter.status,
+        dirId: filter.dir === 'all' ? '' : filter.dir, status: filter.status,
         assignee: consoleFilter.assignee === 'all' ? '' : consoleFilter.assignee,
         query: results ? '' : filter.query, ids: root.MultiCCAirSync?.searchIds(results),
         sort: filter.status === 'error' ? 'oldest' : consoleFilter.sort, limit: CONSOLE_PAGE_SIZE, visits: readVisits(),
@@ -693,9 +698,14 @@
     }
     let hasMore = false;
     function paintTaskList() {
+      const grouped = consoleView === 'groups';
+      if (grouped) taskGroups.render(groupNav, orderedDirectories(), data.taskStats);
+      const members = grouped && taskGroups.members(data, context.api, () => repaintConsoleList?.());
       const { querying, filter, results, options } = listQuery();
-      const signature = JSON.stringify(options);
+      const signature = JSON.stringify([options, members ? taskGroups.selected().id : null]);
       if (consoleList.signature !== signature) {
+        const scroll = grouped && listPanel.querySelector('.wb-console-scroll');
+        if (scroll) scroll.scrollTop = 0;
         Object.assign(consoleList, { signature, extra: [], loaded: 1, local: CONSOLE_PAGE_SIZE, loading: false, serial: consoleList.serial + 1 });
       }
       // 第 1 页走实时同步（状态变了当场就变）；后续页是 loadMore 攒下的，逐条换成
@@ -703,7 +713,7 @@
       // 读不到（离线 / 旧 server 没有分页接口）就退回快照里那份本地数据，清单从不空着。
       // 首次换口径时那一下还在路上：先用本地数据顶着，不让清单闪成空白。回来之后只
       // 重画清单（不惊动整页），所以给它一个自己的回调。
-      const remote = root.MultiCCAirLive?.page('console', { ...options, page: 1 }, () => repaintConsoleList?.());
+      const remote = !members && root.MultiCCAirLive?.page('console', { ...options, page: 1 }, () => repaintConsoleList?.());
       const first = remote && !remote.errorAt && !(remote.loading && !remote.tasks.length) ? remote : null;
       let shown, total;
       if (first) {
@@ -716,16 +726,26 @@
         consoleList.remote = true;
       } else {
         consoleList.remote = false;
-        // 没有实时同步（旧 server / 测试夹具）：本地筛完再按同样的步长往下放。
-        const ranked = querying ? rankedRows(tasks, filter, context.directoryName, results) : null;
-        const rows = ranked || filterTasks(tasks, filter, context.directoryName).map(task => ({ task }));
+        // 自定义分组和没有实时同步的页面共用本地筛选、排序和分页。
+        const pool = members ? members.tasks : tasks;
+        const ranked = querying ? rankedRows(pool, filter, context.directoryName, results) : null;
+        const rows = ranked || filterTasks(pool, filter, context.directoryName).map(task => ({ task }));
         if (!ranked) sortRows(rows);
         total = rows.length;
         shown = rows.slice(0, consoleList.local);
         hasMore = shown.length < rows.length;
       }
-      allList.replaceChildren(...shown.map(({ task, snippet }) => openRow(task, { deletable: true, snippet })));
-      if (!shown.length && !first?.loading) allList.append(make('p', t('airAdminNoMatchingTasks'), 'admin-empty'));
+      allList.replaceChildren(...shown.map(({ task, snippet }) => {
+        const row = openRow(task, { deletable: true, snippet });
+        if (grouped) taskGroups.decorate(row, task);
+        return row;
+      }));
+      if (members?.loading) allList.append(make('p', t('loading'), 'admin-empty'));
+      else if (members?.failed) allList.append(action(t('airGroupRetry'), taskGroups.retry, 'admin-empty'));
+      else if (!shown.length && !first?.loading) {
+        const emptyGroup = members && !members.tasks.length;
+        allList.append(make('p', t(emptyGroup ? 'airGroupEmpty' : 'airAdminNoMatchingTasks'), 'admin-empty'));
+      }
       listNote.textContent = t('airAdminNItems', { n: total });
       loadMoreButton.hidden = !hasMore;
       loadMoreButton.disabled = consoleList.loading;
@@ -796,7 +816,8 @@
     viewSwitch.id = 'console-view-switch';
     viewSwitch.setAttribute('role', 'tablist');
     viewSwitch.setAttribute('aria-label', t('airConsole'));
-    for (const [view, key] of [['tasks', 'docsScopeTask'], ['dirs', 'docsScopeDir']]) {
+    for (const [view, key] of [['tasks', 'docsScopeTask'], ['dirs', 'docsScopeDir'], ['groups', 'airGroupBoard']]) {
+      if (view === 'groups' && !taskGroups) continue;
       const tab = make('button', t(key));
       tab.type = 'button';
       tab.id = `console-view-${view}`;
@@ -821,7 +842,7 @@
     attentionHead.append(make('h2', t('airTodoSectionTitle')), action(t('airRecentAll'), () => setMode('attention')));
     const cards = make('div', null, 'console-priority-grid');
     attention.append(attentionHead, cards);
-    flow.append(attention, listPanel);
+    flow.append(attention, groupNav, listPanel);
 
     // 目录卡网格：二三十个目录直接平铺，不分页。卡片与 air.js 的目录库同一种
     // （.directory-card：按钮 + 备忘入口），排序用与 App 共享的 ui-layout 语义。
@@ -848,6 +869,8 @@
     // 节点不拆：切回任务看法不用重画，手机那张卡也照旧挂着）；搜索框跟着改搜目录。
     function applyView() {
       home.dataset.view = consoleView;
+      groupNav.hidden = consoleView !== 'groups';
+      dirPick.hidden = consoleView === 'groups';
       for (const tab of viewSwitch.children) tab.setAttribute('aria-selected', String(tab.dataset.consoleView === consoleView));
       homeSearch.placeholder = t(consoleView === 'dirs' ? 'airSearchNameOrPath' : 'airAdminSearchPlaceholder');
       homeSearch.value = consoleView === 'dirs' ? consoleHomeQuery : consoleFilter.query;
@@ -910,6 +933,7 @@
     // 「等我处理」那一段：限条（张数还要按可用高度裁），完整清单在 ?view=attention。
     // 顶栏搜索在任务看法里同时收窄这一段与下面的清单。
     function paintFlow() {
+      if (consoleView === 'groups') return;
       const needle = consoleFilter.query.trim().toLowerCase();
       const live = root.MultiCCAirLive;
       const preview = (key, status, limit, fallback) => {
@@ -1008,7 +1032,11 @@
     paintDirectories();
     watchPriorityFit(cards);
     // 目录排布在服务端 ui-layout.json 里；首帧先按默认顺序画出来，拿到排布再覆盖。
-    if (layout?.ready) layout.ready().then(() => { if (directoryGrid.isConnected) paintDirectories(); });
+    if (layout?.ready) layout.ready().then(() => {
+      if (!directoryGrid.isConnected) return;
+      paintDirectories();
+      if (consoleView === 'groups') taskGroups.render(groupNav, orderedDirectories(), data.taskStats);
+    });
 
     if (homeSearchFocus) {
       try { homeSearch.focus(); homeSearch.setSelectionRange?.(homeSearchCaret, homeSearchCaret); } catch (_) { /* noop */ }
@@ -1837,15 +1865,17 @@
     // The shell's console badge shows the same set the panel's first section does.
     todoTasks,
     showAllTasks: () => { consoleFilter.status = 'all'; consoleFilter.query = ''; consoleFilter.dir = 'all'; },
-    // 手机底部导航的「控制台 / 项目」两项就是控制台的两种看法（页内那道 tab 在手机上
-    // 藏着）：由 air-mobile.js 切，和桌面 tab 记在同一个键上。
+    // 手机底部的控制台、项目与桌面 tab 共用视图偏好。
     consoleView: () => consoleView,
     setConsoleView: view => {
-      consoleView = view === 'dirs' ? 'dirs' : 'tasks';
+      consoleView = viewName(view);
       try { root.localStorage.setItem(CONSOLE_VIEW_KEY, consoleView); } catch (_) { /* 无痕模式 */ }
     },
     // 清单按某个项目在看时，新建任务默认落到那个项目（弹窗里仍可改）。
-    consoleDirectory: () => (consoleFilter.dir === 'all' ? null : consoleFilter.dir),
+    consoleDirectory: () => consoleView === 'groups' ? taskGroups?.directory() : (consoleFilter.dir === 'all' ? null : consoleFilter.dir),
+    activeGroup: () => consoleView === 'groups' && !el('console-center')?.hidden ? taskGroups?.selected()?.id : null,
+    forgetTaskGroup: taskId => taskGroups?.remove(taskId),
+    addToGroup: (taskId, groupId) => taskGroups?.add(taskId, groupId),
     refresh: context => render(activeMode || 'overview', context, true),
     bindServiceDialog,
     // 状态与「在不在跑」的唯一判定，侧栏（air.js）和控制台共用这一份，所以一条

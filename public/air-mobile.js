@@ -17,7 +17,7 @@
   const admin = () => root.MultiCCAirAdmin;
   // 底部导航三项：控制台 / 定时任务 / 项目。原来的「最近任务」一项并进了控制台那份
   // 不截条数的清单（air-admin.js）；「项目」就是控制台的「按目录」看法 —— 手机上
-  // 页内那道 tab 藏着，由这两项承担。目录首页（tasks）与目录库（library）都归「项目」。
+  // 控制台内可以切换任务与分组，目录首页（tasks）与目录库（library）都归「项目」。
   const NAV = [['tasks', '▦', 'airConsole'], ['schedules', '◷', 'airScheduledTasks'], ['dirs', '▤', 'airWorkspace']];
   function navTarget(view) {
     if (view === 'schedules') return ctx.setMode('schedules');
@@ -26,7 +26,7 @@
   }
   function navActive(view) {
     if (ctx.mode === 'schedules') return view === 'schedules';
-    if (ctx.mode === 'overview') return view === admin().consoleView();
+    if (ctx.mode === 'overview') return view === (admin().consoleView() === 'groups' ? 'tasks' : admin().consoleView());
     return view === 'dirs' && (ctx.mode === 'tasks' || ctx.mode === 'library');
   }
   function mount() {

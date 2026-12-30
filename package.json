@@ -45,7 +45,7 @@
     "lab:down": "docker compose -f docker/task-shell/compose.yaml down",
     "lab:logs": "docker compose -f docker/task-shell/compose.yaml logs --tail=100 lab",
     "test:release:clean-install": "node scripts/build-task-shell-image.js --clean-install && docker run --rm --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=512 --memory=3g --shm-size=256m multicc-clean-install-test:local",
-    "test:task-first": "node --test tests/test-air-cli-update.js tests/test-air-task-motion.js tests/test-air-manage-shell.js tests/test-air-ops.js tests/test-air-usage.js tests/test-air-paint-budget.js tests/test-air-provider-trend.js",
+    "test:task-first": "node --test tests/test-air-cli-update.js tests/test-air-task-groups.js tests/test-air-task-motion.js tests/test-air-manage-shell.js tests/test-air-ops.js tests/test-air-usage.js tests/test-air-paint-budget.js tests/test-air-provider-trend.js",
     "command-code:build": "node scripts/build-task-shell-image.js --command-code",
     "command-code:up": "docker compose -f docker/command-code/compose.yaml up -d --wait",
     "command-code:down": "docker compose -f docker/command-code/compose.yaml down",

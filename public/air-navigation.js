@@ -68,6 +68,7 @@
       if (on) $(id).setAttribute('aria-current', 'page'); else $(id).removeAttribute('aria-current');
     }
     $('side-more').onclick = () => setMode('settings');
+    $('recent-groups').onclick = () => { root.MultiCCAirAdmin.setConsoleView('groups'); setMode('overview'); };
     $('recent-all').onclick = () => { root.MultiCCAirAdmin.showAllTasks(); root.MultiCCAirAdmin.setConsoleView('tasks'); setMode('overview'); };
   }
   root.MultiCCAirNavigation = { write, render, back, closeLayer, go: view => context?.setMode(view),

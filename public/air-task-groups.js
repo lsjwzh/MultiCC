@@ -1,0 +1,255 @@
+'use strict';
+
+// Personal folders are a presentation preference. Machine scope namespaces
+// localStorage. A folder never changes a task's directory or its worktree.
+(function initTaskGroups(root) {
+  const KEY = 'air:task-folders';
+  const PICK = 'air:task-folder-selection';
+
+  function readFolders(raw) {
+    try {
+      const seen = new Set();
+      return JSON.parse(raw || '[]').filter(f => typeof f?.id === 'string' && f.id && typeof f.name === 'string' && Array.isArray(f.ids))
+        .map(f => ({ id: f.id, name: f.name, ids: f.ids.filter(id => typeof id === 'string' && !seen.has(id) && seen.add(id)) }));
+    } catch (_) { return []; }
+  }
+
+  function move(folders, taskId, target) {
+    if (target && !folders.some(f => f.id === target)) return folders;
+    return folders.map(f => {
+      const ids = f.ids.filter(id => id !== taskId);
+      if (f.id === target) ids.unshift(taskId);
+      return { ...f, ids };
+    });
+  }
+
+  // Air snapshots hold only recent tasks and cached pages. Fetch missing
+  // members of the selected folder in batches that fit one server page.
+  async function fetchMembers(ids, api, current) {
+    const rows = [];
+    for (let i = 0; i < ids.length && current(); i += 50) {
+      const batch = ids.slice(i, i + 50);
+      const params = new URLSearchParams({ ids: batch.join(','), status: 'all', limit: '50' });
+      const page = await api('/api/air/page?' + params);
+      rows.push(...page.tasks.filter(task => batch.includes(task.id)));
+    }
+    return rows;
+  }
+
+  function create({ make, action, t, repaint, notice }) {
+    const read = key => { try { return root.localStorage.getItem(key); } catch (_) { return null; } };
+    let folders = readFolders(read(KEY));
+    let selection = read(PICK) || '';
+    let cache = null;
+    let dragging = null;
+    let navTop = 0, navLeft = 0;
+    const selected = () => folders.find(f => f.id === selection);
+    const directory = () => selection.startsWith('dir:') ? selection.slice(4) : '';
+    const owner = id => folders.find(f => f.ids.includes(id));
+
+    function select(id) {
+      if (id !== selection) cache = null;
+      selection = id;
+      try { root.localStorage.setItem(PICK, id); } catch (_) { /* session only */ }
+      repaint();
+    }
+    function save(next, id = selection) {
+      try { root.localStorage.setItem(KEY, JSON.stringify(next)); }
+      catch (_) { notice(t('airGroupSaveFailed')); return false; }
+      folders = next;
+      select(id);
+      return true;
+    }
+    root.addEventListener('storage', event => {
+      if (event.key !== KEY && event.key !== null) return;
+      folders = readFolders(read(KEY));
+      repaint();
+    });
+
+    function members(data, api, redraw) {
+      const folder = selected();
+      if (!folder) return null;
+      const pool = new Map(data.tasks.map(task => [task.id, task]));
+      const key = JSON.stringify([folder.id, folder.ids]);
+      const cursor = data.cursor ?? data;
+      if (cache?.key !== key || cache.cursor !== cursor) {
+        const missing = folder.ids.filter(id => !pool.has(id));
+        // Retain the previous page while a live update refreshes older tasks.
+        const rows = cache?.key === key ? cache.rows : new Map();
+        const request = { key, cursor, rows, loading: !!missing.length };
+        cache = request;
+        if (missing.length) {
+          fetchMembers(missing, api, () => cache === request)
+            .then(tasks => {
+              if (cache !== request) return;
+              for (const id of missing) rows.delete(id);
+              for (const task of tasks) rows.set(task.id, task);
+            })
+            .catch(() => { request.failed = true; })
+            .finally(() => {
+              request.loading = false;
+              if (cache === request) redraw();
+            });
+        }
+      }
+      // Paging elsewhere may evict a live row without changing the cursor.
+      for (const id of folder.ids) if (pool.has(id)) cache.rows.set(id, pool.get(id));
+      return { loading: cache.loading, failed: cache.failed, tasks: folder.ids.map(id => cache.rows.get(id)).filter(Boolean) };
+    }
+
+    // Keep the dialog outside the console subtree so live repaints cannot
+    // interrupt an edit or IME composition.
+    function edit({ folder, task } = {}) {
+      const dialog = make('dialog', null, 'task-folder-dialog');
+      const form = make('form');
+      const heading = make('h3', t(task ? 'airGroupMove' : folder ? 'airGroupEdit' : 'airGroupNew'));
+      heading.id = 'task-folder-dialog-title';
+      dialog.setAttribute('aria-labelledby', heading.id);
+      form.append(heading);
+      const input = make('input');
+      input.placeholder = t('airGroupName');
+      input.setAttribute('aria-label', input.placeholder);
+      input.autocomplete = 'off';
+      input.maxLength = 60;
+      input.value = folder?.name || '';
+      const pick = make('select');
+      if (task) {
+        form.append(make('p', task.title || t('airAdminUntitledTask')));
+        pick.setAttribute('aria-label', t('airGroupMove'));
+        const option = (id, label) => {
+          const opt = make('option', label);
+          opt.value = id;
+          pick.append(opt);
+        };
+        const original = owner(task.id);
+        if (original) option('', t('airGroupRemoveTask'));
+        for (const f of folders) option(f.id, f.name);
+        option('+', t('airGroupNew'));
+        pick.value = original?.id || folders[0]?.id || '+';
+        pick.onchange = () => { input.hidden = pick.value !== '+'; if (!input.hidden) input.focus(); };
+        input.hidden = pick.value !== '+';
+        form.append(pick);
+      }
+      const error = make('small', '', 'task-folder-error');
+      error.setAttribute('role', 'alert');
+      form.append(input, make('small', t('airGroupLocal')), error);
+      const actions = make('div');
+      if (folder) actions.append(action(t('airGroupDelete'), () => {
+        if (!root.confirm(t('airGroupConfirm', { name: folder.name }))) return;
+        if (save(folders.filter(f => f.id !== folder.id), selection === folder.id ? '' : selection)) dialog.close();
+      }, 'danger'));
+      const submit = make('button', t('save'), 'primary');
+      submit.type = 'submit';
+      actions.append(action(t('cancel'), () => dialog.close()), submit);
+      form.append(actions);
+      form.onsubmit = event => {
+        event.preventDefault();
+        const name = input.value.trim();
+        let id = pick.value;
+        let next = folders;
+        if (!input.hidden) {
+          if (!name || folders.some(f => f.id !== folder?.id && f.name.toLowerCase() === name.toLowerCase())) {
+            error.textContent = t('airGroupInvalid');
+            input.focus();
+            return;
+          }
+          // LAN HTTP pages may lack randomUUID (secure contexts only).
+          id = folder?.id || 'folder:' + root.crypto.getRandomValues(new Uint32Array(3)).join('-');
+          next = folder ? folders.map(f => f.id === id ? { ...f, name } : f) : [...folders, { id, name, ids: [] }];
+        }
+        if (task) next = move(next, task.id, id);
+        if (save(next, task || folder ? selection : id)) dialog.close();
+      };
+      dialog.append(form);
+      dialog.onclose = () => dialog.remove();
+      root.document.body.append(dialog);
+      dialog.showModal();
+      (input.hidden ? pick : input).focus();
+    }
+
+    function render(nav, dirs, stats) {
+      if (!selected() && !dirs.some(d => d.id === directory())) selection = '';
+      const focus = nav.contains(root.document.activeElement);
+      nav.onscroll = () => { navTop = nav.scrollTop; navLeft = nav.scrollLeft; };
+      const choice = (id, label, count) => {
+        const button = action('', () => select(id), 'task-folder-choice');
+        button.setAttribute('aria-pressed', String(id === selection));
+        button.title = label;
+        button.append(make('span', label));
+        if (count != null) button.append(make('small', String(count)));
+        return button;
+      };
+      nav.replaceChildren(choice('', t('airAdminAllTasks'), stats?.all?.total),
+        action('＋ ' + t('airGroupNew'), () => edit(), 'task-folder-add'));
+      for (const folder of folders) {
+        const line = make('div', null, 'task-folder-line');
+        const manage = action('···', () => edit({ folder }), 'task-folder-manage');
+        manage.title = t('airGroupManage', { name: folder.name });
+        manage.setAttribute('aria-label', manage.title);
+        const target = choice(folder.id, folder.name, folder.ids.length);
+        target.ondragover = event => {
+          if (!dragging) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = 'move';
+          target.classList.add('is-drop-target');
+        };
+        target.ondragleave = () => target.classList.remove('is-drop-target');
+        target.ondrop = event => {
+          if (!dragging) return;
+          event.preventDefault();
+          target.classList.remove('is-drop-target');
+          const taskId = dragging;
+          dragging = null;
+          save(move(folders, taskId, folder.id));
+        };
+        line.append(target, manage);
+        nav.append(line);
+      }
+      if (dirs.length) nav.append(make('strong', t('airGroupByDir')));
+      for (const dir of dirs) {
+        const button = choice('dir:' + dir.id, dir.name || dir.id, stats ? stats[dir.id]?.total || 0 : null);
+        if (dir.path) button.title += ' · ' + dir.path;
+        nav.append(button);
+      }
+      nav.scrollTop = navTop;
+      nav.scrollLeft = navLeft;
+      const active = nav.querySelector('[aria-pressed="true"]');
+      if (focus) active?.focus({ preventScroll: true });
+      if (active && nav.dataset.selection !== selection) {
+        nav.dataset.selection = selection;
+        const box = active.getBoundingClientRect(), bounds = nav.getBoundingClientRect();
+        if (box.left < bounds.left || box.right > bounds.right) nav.scrollLeft += box.left - bounds.left - 8;
+        if (box.top < bounds.top || box.bottom > bounds.bottom) nav.scrollTop += box.top - bounds.top - 8;
+      }
+    }
+
+    function decorate(row, task) {
+      const folder = owner(task.id);
+      row.draggable = true;
+      row.ondragstart = event => {
+        dragging = task.id;
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('application/x-multicc-task', task.id);
+      };
+      row.ondragend = () => { dragging = null; };
+      const button = action(t('airGroupShort'), event => {
+        event.stopPropagation();
+        edit({ task });
+      }, 'task-folder-move');
+      button.onkeydown = event => event.stopPropagation();
+      button.title = t('airGroupMoveTask', { name: task.title || t('airAdminUntitledTask') });
+      button.setAttribute('aria-label', button.title);
+      row.append(button);
+      if (folder && !selected()) row.querySelector('.task-meta').prepend(make('span', folder.name, 'task-folder-tag'));
+    }
+
+    return { render, members, decorate, directory, selected,
+      retry: () => { cache = null; repaint(); },
+      remove: taskId => { if (owner(taskId)) save(move(folders, taskId, '')); },
+      add: (taskId, id) => { if (folders.some(f => f.id === id)) save(move(folders, taskId, id)); },
+    };
+  }
+
+  if (typeof module !== 'undefined') module.exports = { readFolders, move, fetchMembers };
+  if (root) root.MultiCCAirTaskGroups = { create };
+})(typeof window === 'undefined' ? null : window);

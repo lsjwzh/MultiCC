@@ -128,7 +128,16 @@
       const dialog = $('quick-task-dialog');
       if (!getData() || !getDirectoryId() || dialog.open) return;
       window.MultiCCAirQuickMachine?.syncDialog?.();
-      $('quick-task-dialog-directory').disabled = false;
+      const picker = $('quick-task-dialog-directory');
+      picker.disabled = false;
+      const admin = window.MultiCCAirAdmin;
+      if (admin?.consoleView?.() === 'groups' && !$('console-center').hidden && !window.MultiCCAirQuickMachine?.selected?.()) {
+        const dir = admin.consoleDirectory();
+        if (dir && Array.from(picker.options).some(option => option.value === dir)) {
+          picker.value = dir;
+          picker.dispatchEvent(new Event('change'));
+        }
+      }
       $('quick-task-slot').append($('quick-task-form'));
       dialog.showModal();
       window.__airQuickFold?.unfold?.();
@@ -253,12 +262,14 @@
       let created = null;
       const quickMachine = window.MultiCCAirQuickMachine?.selected?.() || null;
       const targetApi = window.MultiCCAirQuickMachine?.request || api;
+      const groupId = !quickMachine && window.MultiCCAirAdmin?.activeGroup?.();
       $('quick-task-submit').disabled = true;
       if ($('quick-task-dialog').open) $('quick-task-dialog-directory').disabled = true;
       quickStatus(t('airQuickCreating'));
       try {
         const title = typed.split(/\n/).find(Boolean).trim().slice(0, 120);
         created = await targetApi('/api/air/tasks', { dirId: targetDirectoryId, title, clientMsgId: attempt.createId, ...runtime, ...(assigneeEmployeeId ? { assigneeEmployeeId } : {}) });
+        if (groupId) window.MultiCCAirAdmin.addToGroup(created.taskId, groupId);
         quickStatus(t('airQuickWritingFirstMessage'));
         if (quickRoles.length) {
           await targetApi(`/api/air/tasks/${encodeURIComponent(created.taskId)}/roles`, {
