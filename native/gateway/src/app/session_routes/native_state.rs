@@ -2582,6 +2582,7 @@ pub(crate) async fn apply_turn_classify_verdict(
             dir_id,
             task_id,
             goal: final_goal,
+            topic: verdict.topic.clone(),
             committed_at: now,
         }))
     })

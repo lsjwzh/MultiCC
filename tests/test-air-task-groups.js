@@ -110,6 +110,20 @@ test('AI topics spanning different workspaces yield to personal moves, including
   assert.deepEqual(topicFolders(response, move(moved,'t5',''), 'Waiting'), before);
 });
 
+test('live title assignments join an existing topic or open a new one before the next batch', () => {
+  const stale = { groups: [{ name: 'Old', ids: ['t7', 't9'] }, { name: 'Orders', ids: ['t6'] }], ungrouped: ['t8'] };
+  const live = [
+    { id: 't7', title: 'Export records', aiTopic: 'Orders' },
+    { id: 't8', title: 'Track outreach', aiTopic: 'Creators' },
+    { id: 't9', status: 'archived', aiTopic: 'Old' },
+    { id: 't1', aiTopic: 'Orders' },
+  ];
+  assert.deepEqual(topicFolders(stale, folders, 'Waiting', live), [
+    { id: 'topic:orders', name: 'Orders', ids: ['t7', 't6'] },
+    { id: 'topic:creators', name: 'Creators', ids: ['t8'] },
+  ]);
+});
+
 test('automatic topic jobs are serialized, pause when hidden and resume without extra inference', async () => {
   const timers = [], calls = [];
   let active = true;

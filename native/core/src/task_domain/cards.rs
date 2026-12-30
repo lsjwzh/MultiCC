@@ -255,6 +255,9 @@ pub fn base(v: &Value) -> Value {
         }
     };
     let mut card = json!({"id":t["id"],"title":t["title"],"status":t["status"],"recordType":or(&t["recordType"],&Value::Null),"workflowStage":or(&t["workflowStage"],&Value::Null),"lastMessageAt":last,"sessionId":session});
+    if let Some(topic) = t["aiTopic"].as_str() {
+        card["aiTopic"] = json!(topic);
+    }
     if let Some(dir) = v.get("dirId") {
         card["dirId"] = dir.clone();
     }

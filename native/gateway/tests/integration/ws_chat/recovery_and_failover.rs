@@ -461,6 +461,8 @@ async fn native_turn_classify_rewrites_pending_title_assigns_module_syncs_sqlite
 
     let intent_calls = Arc::new(AtomicUsize::new(0));
     let tag_calls = Arc::new(AtomicUsize::new(0));
+    let topic_calls = Arc::new(AtomicUsize::new(0));
+    let topic_calls_h = topic_calls.clone();
     let intent_calls_h = intent_calls.clone();
     let tag_calls_h = tag_calls.clone();
     let aux_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -468,6 +470,7 @@ async fn native_turn_classify_rewrites_pending_title_assigns_module_syncs_sqlite
     let aux_app = Router::new().route(
         "/v1/messages",
         post(move |Json(payload): Json<Value>| {
+            let topic_calls = topic_calls_h.clone();
             let intent_calls = intent_calls_h.clone();
             let tag_calls = tag_calls_h.clone();
             async move {
@@ -475,13 +478,20 @@ async fn native_turn_classify_rewrites_pending_title_assigns_module_syncs_sqlite
                 let text = if system.contains("任务归档器") {
                     tag_calls.fetch_add(1, Ordering::SeqCst);
                     r#"{"tasks":[{"id":"tsk_bound","title":"重构订单导出接口","module":"服务端","areas":["native/gateway/src/app"]}]}"#
-                } else {
+                } else if system.contains("会话任务目标与达成度判定器") {
                     let n = intent_calls.fetch_add(1, Ordering::SeqCst);
                     if n == 0 {
-                        r#"{"goal":"重构订单导出接口","phase":"done","goalState":"achieved"}"#
+                        assert!(system.contains("订单管理") && system.contains("\"topic\""));
+                        r#"{"goal":"重构订单导出接口","phase":"done","goalState":"achieved","topic":"订单管理"}"#
                     } else {
-                        r#"{"goal":"试图覆盖的新目标","phase":"done","goalState":"achieved"}"#
+                        r#"{"goal":"试图覆盖的新目标","phase":"done","goalState":"achieved","topic":"意外改组"}"#
                     }
+                } else {
+                    // The same Aux endpoint also serves independent memory jobs.
+                    if system.contains("任务板主题整理助手") {
+                        topic_calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                    "{}"
                 };
                 Json(serde_json::json!({
                     "content": [{ "type": "text", "text": text }]
@@ -554,6 +564,7 @@ async fn native_turn_classify_rewrites_pending_title_assigns_module_syncs_sqlite
             "schemaVersion": 2,
             "revision": 1,
             "tasks": {
+                "prior_order": {"id":"prior_order","title":"订单查询","dirId":"other-dir","status":"active","aiTopic":"订单管理","updatedAt":1},
                 "tsk_bound": {
                     "id": "tsk_bound",
                     "dirId": "fixture-dir",
@@ -693,6 +704,7 @@ async fn native_turn_classify_rewrites_pending_title_assigns_module_syncs_sqlite
         .find(|t| t["id"] == "tsk_bound")
         .expect("tsk_bound in /api/air/sync");
     assert_eq!(air_task["title"], "重构订单导出接口");
+    assert_eq!(air_task["aiTopic"], "订单管理");
     assert_eq!(air_task["goalState"], "achieved");
 
     // Wait for best-effort task_board_classify (`task_tag`) to assign moduleId & areas.
@@ -713,6 +725,15 @@ async fn native_turn_classify_rewrites_pending_title_assigns_module_syncs_sqlite
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(board["tasks"]["tsk_bound"]["title"], "重构订单导出接口");
+    assert_eq!(board["tasks"]["tsk_bound"]["aiTopic"], "订单管理");
+    let (status, topics) =
+        native_shell_request(&gateway, "POST", "/api/air/topics", serde_json::json!({}));
+    assert_eq!(status, 200, "{topics}");
+    assert_eq!(topics["remaining"], 0);
+    assert_eq!(topics["groups"][0]["name"], "订单管理");
+    assert_eq!(topics["groups"][0]["ids"].as_array().unwrap().len(), 2);
+    assert_eq!(intent_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(topic_calls.load(Ordering::SeqCst), 0);
     let mod_id = board["tasks"]["tsk_bound"]["moduleId"]
         .as_str()
         .expect("moduleId assigned by task_board_classify");
@@ -831,6 +852,7 @@ async fn native_turn_classify_rewrites_pending_title_assigns_module_syncs_sqlite
         .find(|t| t["id"] == "tsk_bound")
         .expect("tsk_bound in /api/air/sync after manual protect");
     assert_eq!(air_task2["title"], "手工锁定标题");
+    assert_eq!(air_task2["aiTopic"], "订单管理");
 
     aux_server.abort();
 }

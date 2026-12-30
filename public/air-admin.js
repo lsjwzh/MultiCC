@@ -702,7 +702,7 @@
     let hasMore = false;
     function paintTaskList() {
       const grouped = consoleView === 'groups';
-      if (grouped) taskGroups.render(groupNav, orderedDirectories(), data.taskStats, data.cursor ?? data);
+      if (grouped) taskGroups.render(groupNav, orderedDirectories(), data);
       const members = grouped && taskGroups.members(data, context.api, () => repaintConsoleList?.());
       const { querying, filter, results, options } = listQuery();
       const signature = JSON.stringify([options, members ? taskGroups.selected().id : null]);
@@ -1038,7 +1038,7 @@
     if (layout?.ready) layout.ready().then(() => {
       if (!directoryGrid.isConnected) return;
       paintDirectories();
-      if (consoleView === 'groups') taskGroups.render(groupNav, orderedDirectories(), data.taskStats, data.cursor ?? data);
+      if (consoleView === 'groups') taskGroups.render(groupNav, orderedDirectories(), data);
     });
 
     if (homeSearchFocus) {

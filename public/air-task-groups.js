@@ -38,16 +38,27 @@
 
   // AI suggestions come from the current machine. A personal assignment
   // always wins, even if an earlier model request finishes after the move.
-  function topicFolders(result, folders, pendingLabel) {
+  function topicFolders(result, folders, pendingLabel, liveTasks = []) {
     const taken = new Set(folders.flatMap(folder => folder.ids));
-    const topics = [];
-    const add = (id, name, members) => {
-      const ids = members.filter(member => !taken.has(member) && taken.add(member));
-      if (ids.length) topics.push({ id, name, ids });
-    };
-    for (const group of result.groups || []) add('topic:' + group.name.toLowerCase(), group.name, group.ids);
-    add('topic:', pendingLabel, result.ungrouped || []);
-    return topics;
+    const topics = new Map();
+    function add(id, name, taskId) {
+      if (taken.has(taskId)) return;
+      taken.add(taskId);
+      if (!topics.has(id)) topics.set(id, { id, name, ids: [] });
+      topics.get(id).ids.push(taskId);
+    }
+    // The title and topic arrive together in the Air delta. Show both now,
+    // even if the background historical index is still on an older revision.
+    for (const task of liveTasks) {
+      if (task.status === 'archived') taken.add(task.id);
+      else if (task.aiTopic) add('topic:' + task.aiTopic.toLowerCase(), task.aiTopic, task.id);
+    }
+    for (const group of result.groups || []) {
+      const id = 'topic:' + group.name.toLowerCase();
+      for (const taskId of group.ids) add(id, group.name, taskId);
+    }
+    for (const taskId of result.ungrouped || []) add('topic:', pendingLabel, taskId);
+    return [...topics.values()];
   }
 
   // Read cached topics first. Ask Aux for one batch at a time only while the
@@ -236,11 +247,12 @@
       (input.hidden ? pick : input).focus();
     }
 
-    function render(nav, dirs, stats, revision) {
-      ai?.sync(revision);
+    function render(nav, dirs, data) {
+      const stats = data.taskStats;
+      ai?.sync(data.cursor ?? data);
       const result = ai?.result();
       if (result) {
-        topics = topicFolders(result, folders, t('airTopicUnassigned'));
+        topics = topicFolders(result, folders, t('airTopicUnassigned'), data.tasks);
         topicByTask = new Map();
         for (const topic of topics) for (const id of topic.ids) topicByTask.set(id, topic);
       }

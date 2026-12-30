@@ -6,7 +6,7 @@ mod evidence;
 mod fast_open;
 mod relocation;
 mod sources;
-mod topics;
+pub(crate) mod topics;
 pub(crate) mod workspace;
 use multicc_core::{
     chat_history_index_db::LastMessageTsCache,

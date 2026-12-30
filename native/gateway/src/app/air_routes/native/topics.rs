@@ -1,11 +1,17 @@
 //! A derived topic index, independent of board modules, titles and worktrees.
 //! GET is read-only. Each POST runs at most one bounded, noninteractive Aux job.
 use super::{air, read_list, save_list, shared, text, App, Failure, Result};
-use multicc_core::{task_domain::classification::is_placeholder_title, task_shell::redact_message};
+use multicc_core::{
+    task_domain::{
+        classification::{is_placeholder_title, topic_name},
+        num,
+    },
+    task_shell::redact_message,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     sync::Arc,
     time::Duration,
@@ -40,30 +46,83 @@ fn snippet(s: &str, limit: usize) -> String {
         .collect()
 }
 
-fn topic_name(raw: &str) -> Option<String> {
-    let name = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!name.is_empty()
-        && name != "待归类"
-        && name.chars().count() <= 32
-        && !name.chars().any(char::is_control)
-        && redact_message(&name) == name)
-        .then_some(name)
+// Use the board already loaded for related-task search. No second model
+// call or chat-history scan is needed when the goal becomes a task title.
+pub(crate) fn naming_candidates(
+    root: &Path,
+    board: &Value,
+    id: &str,
+    related: &[crate::app::task_board_classify::RelatedTaskCandidate],
+) -> Option<Vec<String>> {
+    let target = &board["tasks"][id];
+    if !target.is_object()
+        || target["status"] == "archived"
+        || target["deleting"] == true
+        || !text(&target["mergedInto"]).is_empty()
+        || topic_name(text(&target["aiTopic"])).is_some()
+    {
+        return None;
+    }
+    let saved = read_list(root, CACHE, "items").unwrap_or_default();
+    let cache: HashMap<_, _> = saved
+        .iter()
+        .map(|row| (text(&row["id"]), text(&row["topic"])))
+        .collect();
+    let mut names = BTreeMap::new();
+    for (key, task) in board["tasks"].as_object()? {
+        if task["status"] == "archived"
+            || task["deleting"] == true
+            || !text(&task["mergedInto"]).is_empty()
+            || !text(&task["mergedIntoTaskId"]).is_empty()
+        {
+            continue;
+        }
+        let Some(name) =
+            topic_name(text(&task["aiTopic"])).or_else(|| topic_name(cache.get(key.as_str())?))
+        else {
+            continue;
+        };
+        let score = names.entry(name).or_insert((false, 0usize));
+        score.0 |= related.iter().any(|r| r.task_id == *key);
+        score.1 += 1;
+    }
+    let mut names = names.into_iter().collect::<Vec<_>>();
+    names.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
+    Some(names.into_iter().take(64).map(|(name, _)| name).collect())
 }
 
-fn from_board(board: &Value, shell: &Value, saved: &[Value], configured: bool) -> Board {
+fn from_board(
+    board: &Value,
+    shell: &Value,
+    saved: &[Value],
+    configured: bool,
+    classifying: &HashSet<String>,
+) -> Board {
     let cache: HashMap<_, _> = saved.iter().map(|row| (text(&row["id"]), row)).collect();
+    let now = crate::app::now_ms() as f64;
     let mut visible = air::visible(board, shell);
     visible.retain(|task| {
-        !matches!(text(&task["status"]), "archived" | "deleting") && !text(&task["id"]).is_empty()
+        !matches!(text(&task["status"]), "archived" | "deleting")
+            && task["deleting"] != true
+            && text(&task["mergedInto"]).is_empty()
+            && !text(&task["id"]).is_empty()
     });
-    visible.sort_by(|a, b| {
-        multicc_core::task_domain::num(&b["updatedAt"])
-            .total_cmp(&multicc_core::task_domain::num(&a["updatedAt"]))
-    });
+    visible.sort_by(|a, b| num(&b["updatedAt"]).total_cmp(&num(&a["updatedAt"])));
     let items = visible
         .iter()
         .map(|task| {
             let id = text(&task["id"]).to_owned();
+            // The inline assignment is authoritative even after a later title,
+            // module or excerpt change. Only historical inferences use the cache.
+            if let Some(topic) = topic_name(text(&task["aiTopic"])) {
+                return Item {
+                    id,
+                    topic: Some(topic),
+                    input: Value::Null,
+                    hint: String::new(),
+                    fingerprint: String::new(),
+                };
+            }
             let module = &board["modules"][text(&task["moduleId"])];
             let hint = if module["source"] == "ai" && task["moduleAssignment"].is_null() {
                 topic_name(text(&module["name"])).unwrap_or_default()
@@ -80,7 +139,19 @@ fn from_board(board: &Value, shell: &Value, saved: &[Value], configured: bool) -
                 .unwrap_or_default();
             let request = snippet(excerpt, 180);
             let plan = snippet(text(&task["description"]), 120);
-            let input = if is_placeholder_title(&title) && request.is_empty() && plan.is_empty() {
+            let session = text(&task["chatSessionId"]);
+            // The initial user line is a draft, not the finished AI title.
+            // Allow the first turn and its intent_classify job to go first.
+            let naming = classifying.contains(session)
+                || (!session.is_empty()
+                    && task["moduleAssignment"].is_object()
+                    && num(&task["moduleAssignment"]["attempts"]) == 0.0
+                    && request.is_empty()
+                    && (now - num(&task["createdAt"]) < 120_000.0
+                        || matches!(text(&task["runState"]), "running" | "queued" | "starting")));
+            let input = if naming
+                || (is_placeholder_title(&title) && request.is_empty() && plan.is_empty())
+            {
                 Value::Null
             } else {
                 json!({"title":title,"request":request,"plan":plan,"module":hint})
@@ -103,7 +174,7 @@ fn from_board(board: &Value, shell: &Value, saved: &[Value], configured: bool) -
     Board { items, configured }
 }
 
-fn load(root: &Path) -> Result<Board> {
+fn load(root: &Path, classifying: &HashSet<String>) -> Result<Board> {
     let board = shared::read_board(root)?;
     let shell = shared::store_call(
         &mut shared::store(root)?,
@@ -111,7 +182,7 @@ fn load(root: &Path) -> Result<Board> {
     )?;
     let cache = read_list(root, CACHE, "items")?;
     let configured = crate::app::aux_transport::status_summary(root)["configured"] == true;
-    Ok(from_board(&board, &shell, &cache, configured))
+    Ok(from_board(&board, &shell, &cache, configured, classifying))
 }
 
 impl Board {
@@ -180,6 +251,7 @@ impl Board {
         let items = self
             .items
             .iter()
+            .filter(|item| !item.fingerprint.is_empty())
             .filter_map(|item| {
                 item.topic
                     .as_ref()
@@ -234,7 +306,8 @@ pub(super) async fn run(app: &Arc<App>, infer: bool) -> Result<Value> {
         None
     };
     let root = app.data_root.clone();
-    let mut board = tokio::task::spawn_blocking(move || load(&root))
+    let classifying = app.inflight_classify.lock().await.keys().cloned().collect();
+    let mut board = tokio::task::spawn_blocking(move || load(&root, &classifying))
         .await
         .map_err(|e| e.to_string())??;
     if !infer || !board.configured || board.pending().next().is_none() {
@@ -293,7 +366,7 @@ mod tests {
             },"deletedTaskIds":["gone"]
         });
         let shell = json!([{"id":"hidden","embedded":true}]);
-        let mut first = from_board(&board, &shell, &[], true);
+        let mut first = from_board(&board, &shell, &[], true, &HashSet::new());
         let before = first.response(false);
         assert_eq!(before["remaining"], 3);
         assert_eq!(before["groups"][0]["name"], "UI");
@@ -315,12 +388,52 @@ mod tests {
         assert!(!groups.to_string().contains("用户需求"));
         let saved = cache["items"].as_array().unwrap();
         board["tasks"]["a"]["updatedAt"] = json!(42);
-        let reused = from_board(&board, &shell, saved, false);
+        let reused = from_board(&board, &shell, saved, false, &HashSet::new());
         assert_eq!(reused.response(false), groups);
         board["tasks"]["a"]["title"] = json!("新主题");
-        let stale = from_board(&board, &shell, saved, false);
+        let stale = from_board(&board, &shell, saved, false, &HashSet::new());
         assert_eq!(stale.response(false)["remaining"], 1);
         assert_eq!(stale.response(false)["state"], "disabled");
+    }
+
+    #[test]
+    fn inline_topics_survive_module_changes_and_are_never_rebilled() {
+        let now = crate::app::now_ms();
+        let board = json!({"tasks":{
+            "t":{"id":"t","title":"技术模块二次改名","moduleId":"m","aiTopic":"订单管理"},
+            "new":{"id":"new","chatSessionId":"s","title":"生成报表","createdAt":now,"moduleAssignment":{"attempts":0}},
+            "busy":{"id":"busy","chatSessionId":"working","title":"工作中"},
+            "older":{"id":"older","title":"旧任务","aiTopic":"归档项目","status":"archived"}
+        }});
+        let snapshot = from_board(
+            &board,
+            &json!([]),
+            &[],
+            true,
+            &HashSet::from(["working".into()]),
+        );
+        assert_eq!(snapshot.response(false)["remaining"], 0);
+        assert_eq!(
+            snapshot.response(false)["groups"],
+            json!([{"name":"订单管理","ids":["t"]}])
+        );
+        assert_eq!(snapshot.saved()["items"], json!([]));
+        let temp = std::env::temp_dir().join(super::super::random_uuid_v4().unwrap());
+        std::fs::create_dir_all(&temp).unwrap();
+        save_list(
+            &temp,
+            CACHE,
+            &json!({"items":[{"id":"busy","topic":"历史主题"}]}),
+            "err",
+            "err",
+        )
+        .unwrap();
+        assert_eq!(
+            naming_candidates(&temp, &board, "new", &[]).unwrap(),
+            vec!["历史主题", "订单管理"]
+        );
+        assert_eq!(naming_candidates(&temp, &board, "t", &[]), None);
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]
@@ -329,7 +442,7 @@ mod tests {
         for n in 0..=BATCH {
             board["tasks"][n.to_string()] = json!({"id":n.to_string(),"title":format!("item {n}")});
         }
-        let mut set = from_board(&board, &json!([]), &[], true);
+        let mut set = from_board(&board, &json!([]), &[], true, &HashSet::new());
         assert!(set.apply(&json!({"topics":vec!["MultiCC";BATCH]}).to_string()));
         assert_eq!(set.response(false)["remaining"], 1);
         let prompt: Value = serde_json::from_str(text(&set.job()["prompt"])).unwrap();
