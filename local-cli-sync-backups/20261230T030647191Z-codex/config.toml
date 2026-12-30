@@ -1,0 +1,80 @@
+service_tier = "default"
+
+[projects."/Users/Zhuanz"]
+trust_level = "trusted"
+
+[projects."/Users/Zhuanz/Downloads/gapasea-all-in-one/code/gapasea-marketing"]
+trust_level = "trusted"
+
+[projects."/Users/Zhuanz/Downloads/gapasea-all-in-one/code/claudecode/multicc"]
+trust_level = "trusted"
+
+[projects."/Users/Zhuanz/Downloads/Mafit"]
+trust_level = "trusted"
+
+[projects."/Users/Zhuanz/Downloads/OutdoorShop"]
+trust_level = "trusted"
+
+[projects."/Users/Zhuanz/Downloads/WeXin"]
+trust_level = "trusted"
+
+[projects."/Users/Zhuanz/Downloads/云盘/code/AncientGods"]
+trust_level = "trusted"
+
+[projects."/Users/Zhuanz/Documents"]
+trust_level = "trusted"
+
+[projects."/private/tmp/multicc-cross-cli-live-test"]
+trust_level = "trusted"
+
+[projects."/Users/Zhuanz/.multicc/discord-gateway"]
+trust_level = "trusted"
+
+[projects."/Users/Zhuanz/Downloads/gapasea-all-in-one/code/claudecode/cli-provider-router"]
+trust_level = "trusted"
+
+[projects."/private/tmp/multicc-tui-chat-poc-workspace"]
+trust_level = "trusted"
+
+[projects."/private/tmp/multicc-tui-chat-integrated-repo-3318"]
+trust_level = "trusted"
+
+[projects."/Users/Zhuanz/.zcode/v2"]
+trust_level = "trusted"
+
+[projects."/Users/Zhuanz/uw4"]
+trust_level = "trusted"
+
+[projects."/private/tmp"]
+trust_level = "trusted"
+
+[tui]
+status_line = ["model-with-reasoning", "current-dir", "project-name", "model", "git-branch", "run-state", "context-remaining", "context-used", "five-hour-limit", "weekly-limit", "used-tokens", "task-progress"]
+screen_reader_detection_done = true
+
+[tui.model_availability_nux]
+"gpt-5.5" = 4
+"gpt-5.6-sol" = 4
+gpt-6-astra = 4
+"gpt-6.1-sol" = 4
+
+[mcp_servers.wechat_readonly]
+command = "node"
+args = ["/Users/Zhuanz/Downloads/WeXin/wechat-mcp/server.mjs"]
+startup_timeout_sec = 20
+tool_timeout_sec = 120
+
+[mcp_servers.wechat_readonly.env]
+WX_CLI_BIN = "/Users/Zhuanz/.local/bin/wx-cli"
+WX_CLI_KEY_FILE = "/Users/Zhuanz/.config/wx-mcp/wechat_db_key"
+WX_CLI_ACCOUNT = "DAMOHUNU_a91d"
+
+[mcp_servers.andromeld]
+type = "stdio"
+command = "/Applications/AndroMeld.app/Contents/MacOS/andromeld-mcp-server"
+
+[model_providers.custom]
+name = "custom"
+base_url = "http://127.0.0.1:15721/v1"
+wire_api = "responses"
+experimental_bearer_token = "PROXY_MANAGED"

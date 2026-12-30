@@ -1,0 +1,13 @@
+{
+  "codex": {
+    "providerId": "930ea018-297b-414b-a8f0-33a7a5d9d0ae",
+    "previous": {
+      "model": {
+        "present": false
+      }
+    },
+    "applied": {
+      "model": "\"gpt-6.2-sol\""
+    }
+  }
+}
