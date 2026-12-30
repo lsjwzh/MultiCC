@@ -9,6 +9,7 @@
     "test:i18n": "node scripts/generate-i18n.js && node tests/test-i18n.js",
     "test:tiers:check": "node scripts/check-test-tiers.js",
     "test:tiers:list": "node scripts/check-test-tiers.js --list",
+    "test:release:preflight": "node --test tests/test-release-version-consistency.js && node tests/test-release-upgrade.js && npm run test:tiers:check && node scripts/generate-i18n.js --check && node tests/test-i18n.js && npm run test:architecture && cargo fmt --all --manifest-path native/Cargo.toml --check",
     "test:release:core": "npm run test:tiers:check && cargo build --locked --manifest-path native/Cargo.toml -p multicc-core -p multicc-gateway --bin restart-supervisor --bin multicc-gateway && node scripts/run-test-tier.js core",
     "test:install": "npm run test:release:clean-install",
     "test": "npm run test:deterministic && npm run test:contracts && npm run test:native",

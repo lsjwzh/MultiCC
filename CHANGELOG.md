@@ -4,7 +4,7 @@ All notable changes to MultiCC are documented in this file.
 
 ## v2.27.29 - Cross-machine queue rescue, Agent build 14 permission guide, and voice settings refinements (2026-12-30)
 
-- **Organize Air tasks in personal folders**. Folders are local to each machine and leave task directories and worktrees in place.
+- **Organize Air tasks in shared folders**. Devices connected to the same MultiCC server share folders. Conflicting edits prompt a review before saving. Task directories and worktrees stay in place.
 - **Reuse custom routing rules**. Web and mobile can reuse the last saved smart routing rules when starting a task.
 - **Recover interrupted Claude Code downloads on macOS**. If the native installer loses its connection, MultiCC can fetch and verify the release directly.
 - **Warn before deleting referenced history**. Web and mobile now warn when deleting a task could break references from other tasks. Context details mark missing sources so readers can tell when the original history is unavailable.
