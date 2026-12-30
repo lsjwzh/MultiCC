@@ -467,3 +467,47 @@ async fn air_topics_use_aux_once_without_changing_the_board() {
     assert_eq!(cached, result);
     assert_eq!(fs::read_to_string(board_path).unwrap(), board.to_string());
 }
+
+#[tokio::test]
+async fn air_groups_persist_and_reject_stale_writers() {
+    let g = Gateway::start().await;
+    let path = "/api/air/groups";
+    let initial = g
+        .send(Method::GET, path)
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(initial["revision"], 0);
+    let first = json!({"revision":0,"folders":[{"id":"folder:a","name":"One","ids":["a"]}]});
+    assert_eq!(g.post_json(path, &first).await.status(), 200);
+    assert_eq!(g.post_json(path, &first).await.status(), 409);
+    let migration = json!({"revision":1,"import":true,"folders":[
+        {"id":"folder:b","name":"one","ids":["b"]},
+        {"id":"folder:c","name":"Two","ids":["a","c"]}
+    ]});
+    assert_eq!(g.post_json(path, &migration).await.status(), 200);
+    let saved = g
+        .send(Method::GET, path)
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(saved["revision"], 2);
+    assert_eq!(
+        saved["folders"],
+        json!([
+            {"id":"folder:a","name":"One","ids":["a","b"]},
+            {"id":"folder:c","name":"Two","ids":["c"]}
+        ])
+    );
+    let mut invalid = saved.clone();
+    invalid["folders"][1]["ids"] = json!(["a"]);
+    assert_eq!(g.post_json(path, &invalid).await.status(), 400);
+    let file = g.root.join("data/air-task-groups.json");
+    let disk: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(disk["folders"], saved["folders"]);
+    fs::write(&file, "bad").unwrap();
+    assert_eq!(g.post_json(path, &saved).await.status(), 500);
+    assert_eq!(fs::read_to_string(file).unwrap(), "bad");
+}

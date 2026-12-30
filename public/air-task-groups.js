@@ -1,8 +1,8 @@
 'use strict';
 
-// Personal folders are a presentation preference. Machine scope namespaces
-// localStorage. A folder never changes a task's directory or its worktree.
+// Manual folders live on the connected server. Only selection stays local.
 (function initTaskGroups(root) {
+  const endpoint = '/api/air/groups';
   const KEY = 'air:task-folders';
   const PICK = 'air:task-folder-selection';
 
@@ -112,14 +112,15 @@
 
   function create({ make, action, t, repaint, notice, api, active, configure }) {
     const read = key => { try { return root.localStorage.getItem(key); } catch (_) { return null; } };
-    let folders = readFolders(read(KEY));
+    let folders = [], revision = null, loading = null, saving = false, failed = false;
+    let lastRead = 0;
     let selection = read(PICK) || '';
     let cache = null;
     let dragging = null;
     let navTop = 0, navLeft = 0;
     const ai = api && topicSync({ api, active, repaint });
-    if (ai) root.document.addEventListener('visibilitychange', () => {
-      if (active()) repaint();
+    root.document.addEventListener('visibilitychange', () => {
+      if (active()) { refresh(); repaint(); }
     });
     let topics = [], topicByTask = new Map();
     const personal = () => folders.find(f => f.id === selection);
@@ -133,18 +134,62 @@
       try { root.localStorage.setItem(PICK, id); } catch (_) { /* session only */ }
       repaint();
     }
-    function save(next, id = selection) {
-      try { root.localStorage.setItem(KEY, JSON.stringify(next)); }
-      catch (_) { notice(t('airGroupSaveFailed')); return false; }
-      folders = next;
-      select(id);
+    function accept(data) {
+      if (!Number.isSafeInteger(data.revision) || !Array.isArray(data.folders)) throw new Error('Invalid groups');
+      if (revision !== null && data.revision <= revision) return false;
+      revision = data.revision;
+      folders = data.folders;
+      cache = null;
       return true;
     }
-    root.addEventListener('storage', event => {
-      if (event.key !== KEY && event.key !== null) return;
-      folders = readFolders(read(KEY));
-      repaint();
-    });
+
+    async function load() {
+      const wasFailed = failed;
+      try {
+        let data = await api(endpoint);
+        const raw = revision === null ? read(KEY) : null;
+        const legacy = raw && readFolders(raw);
+        if (legacy?.length) {
+          data = await api(endpoint, { revision: data.revision, import: true, folders: legacy });
+        }
+        const changed = accept(data);
+        if (legacy?.length) {
+          try { if (read(KEY) === raw) root.localStorage.removeItem(KEY); } catch (_) { /* keep the original */ }
+        }
+        failed = false;
+        if (changed || wasFailed) repaint();
+      } catch (_) {
+        failed = true;
+        if (!wasFailed) repaint();
+      }
+    }
+    function refresh() {
+      if (loading || saving) return loading;
+      lastRead = Date.now();
+      loading = load().finally(() => { loading = null; });
+      return loading;
+    }
+    root.setInterval(() => { if (active()) refresh(); }, 15000);
+
+    async function save(next, id = selection, expected = revision) {
+      if (expected !== revision) { notice(t('airGroupConflict')); return false; }
+      if (revision === null || saving) { notice(t('airGroupSaveFailed')); return false; }
+      saving = true;
+      const previous = selection;
+      try {
+        const data = await api(endpoint, { revision, folders: next });
+        accept(data);
+        failed = false;
+        select(previous === selection ? id : selection);
+        return true;
+      } catch (err) {
+        if (err.code === 'group_conflict') await load();
+        notice(t(err.code === 'group_conflict' ? 'airGroupConflict' : 'airGroupSaveFailed'));
+        return false;
+      } finally {
+        saving = false;
+      }
+    }
 
     function members(data, api, redraw) {
       const folder = selected();
@@ -180,7 +225,13 @@
     // Keep the dialog outside the console subtree so live repaints cannot
     // interrupt an edit or IME composition.
     function edit({ folder, task } = {}) {
+      // A poll may update folders while the user is editing a previous version.
+      const openedAt = revision;
       const dialog = make('dialog', null, 'task-folder-dialog');
+      const commit = async (next, id) => {
+        if (await save(next, id, openedAt) || openedAt !== revision) dialog.close();
+        else error.textContent = t('airGroupSaveFailed');
+      };
       const form = make('form');
       const heading = make('h3', t(task ? 'airGroupMove' : folder ? 'airGroupEdit' : 'airGroupNew'));
       heading.id = 'task-folder-dialog-title';
@@ -212,17 +263,17 @@
       }
       const error = make('small', '', 'task-folder-error');
       error.setAttribute('role', 'alert');
-      form.append(input, make('small', t('airGroupLocal')), error);
+      form.append(input, make('small', t('airGroupShared')), error);
       const actions = make('div');
-      if (folder) actions.append(action(t('airGroupDelete'), () => {
+      if (folder) actions.append(action(t('airGroupDelete'), async () => {
         if (!root.confirm(t('airGroupConfirm', { name: folder.name }))) return;
-        if (save(folders.filter(f => f.id !== folder.id), selection === folder.id ? '' : selection)) dialog.close();
+        await commit(folders.filter(f => f.id !== folder.id), selection === folder.id ? '' : selection);
       }, 'danger'));
       const submit = make('button', t('save'), 'primary');
       submit.type = 'submit';
       actions.append(action(t('cancel'), () => dialog.close()), submit);
       form.append(actions);
-      form.onsubmit = event => {
+      form.onsubmit = async event => {
         event.preventDefault();
         const name = input.value.trim();
         let id = pick.value;
@@ -238,7 +289,7 @@
           next = folder ? folders.map(f => f.id === id ? { ...f, name } : f) : [...folders, { id, name, ids: [] }];
         }
         if (task) next = move(next, task.id, id);
-        if (save(next, task || folder ? selection : id)) dialog.close();
+        await commit(next, task || folder ? selection : id);
       };
       dialog.append(form);
       dialog.onclose = () => dialog.remove();
@@ -248,6 +299,7 @@
     }
 
     function render(nav, dirs, data) {
+      if (active() && Date.now() - lastRead >= 15000) refresh();
       const stats = data.taskStats;
       ai?.sync(data.cursor ?? data);
       const result = ai?.result();
@@ -256,7 +308,7 @@
         topicByTask = new Map();
         for (const topic of topics) for (const id of topic.ids) topicByTask.set(id, topic);
       }
-      const restoring = selection.startsWith('topic:') && result?.state === 'loading';
+      const restoring = (revision === null && selection.startsWith('folder:')) || selection.startsWith('topic:') && result?.state === 'loading';
       if (!restoring && !selected() && !dirs.some(d => d.id === directory())) selection = '';
       const focus = nav.contains(root.document.activeElement);
       nav.onscroll = () => { navTop = nav.scrollTop; navLeft = nav.scrollLeft; };
@@ -290,7 +342,9 @@
         }
         nav.append(make('strong', t('airTopicPersonal')));
       }
-      nav.append(action('＋ ' + t('airGroupNew'), () => edit(), 'task-folder-add'));
+      if (failed) nav.append(action(t('airGroupLoadFailed'), refresh, 'task-topic-action'));
+      if (revision === null && !failed) nav.append(make('small', t('loading')));
+      if (revision !== null) nav.append(action('＋ ' + t('airGroupNew'), () => edit(), 'task-folder-add'));
       for (const folder of folders) {
         const line = make('div', null, 'task-folder-line');
         const manage = action('···', () => edit({ folder }), 'task-folder-manage');
@@ -346,6 +400,7 @@
         event.stopPropagation();
         edit({ task });
       }, 'task-folder-move');
+      button.disabled = revision === null;
       button.onkeydown = event => event.stopPropagation();
       button.title = t('airGroupMoveTask', { name: task.title || t('airAdminUntitledTask') });
       button.setAttribute('aria-label', button.title);
@@ -353,10 +408,10 @@
       if (folder && !selected()) row.querySelector('.task-meta').prepend(make('span', folder.name, 'task-folder-tag'));
     }
 
-    return { render, members, decorate, directory, selected, personal,
+    return { refresh, render, members, decorate, directory, selected, personal,
       retry: () => { cache = null; repaint(); },
-      remove: taskId => { if (owner(taskId)) save(move(folders, taskId, '')); },
-      add: (taskId, id) => { if (folders.some(f => f.id === id)) save(move(folders, taskId, id)); },
+      remove: taskId => { if (owner(taskId)) return save(move(folders, taskId, '')); },
+      add: (taskId, id) => { if (folders.some(f => f.id === id)) return save(move(folders, taskId, id)); },
     };
   }
 
