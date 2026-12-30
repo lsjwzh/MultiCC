@@ -1,6 +1,6 @@
 {
   "name": "multicc",
-  "version": "2.27.29",
+  "version": "2.27.30",
   "description": "Web interface for Claude Code CLI",
   "license": "MIT",
   "scripts": {
