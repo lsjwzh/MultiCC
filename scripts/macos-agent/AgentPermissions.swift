@@ -11,6 +11,7 @@ func requestAgentPermissions(_ req: [String: Any]) -> [String: Any] {
     return ["ok": false, "error": "unknown permission"]
   }
   DispatchQueue.main.async {
+    if let permission = permission { PermissionGuide.show(for: permission) }
     if (permission == nil || permission == "accessibility") && !AXIsProcessTrusted() {
       let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
       _ = AXIsProcessTrustedWithOptions(opts)
@@ -22,6 +23,140 @@ func requestAgentPermissions(_ req: [String: Any]) -> [String: Any] {
   }
   return ["ok": true, "status": "requested",
           "accessibility": AXIsProcessTrusted(), "screenRecording": CGPreflightScreenCaptureAccess()]
+}
+
+// The gateway opens Settings after the socket reply. Never take focus from
+// Settings, and don't require Accessibility to locate or operate its window.
+private final class PermissionGuide: NSPanel {
+  private static var current: PermissionGuide?
+  private var timer: Timer?
+
+  static func show(for permission: String) {
+    current?.close()
+    guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+    let zh = Locale.preferredLanguages.first?.hasPrefix("zh") == true
+    let recording = permission == "screenRecording"
+    let panel = PermissionGuide(contentRect: NSRect(x: 0, y: 0, width: 258, height: 158),
+                                styleMask: [.titled, .closable, .nonactivatingPanel],
+                                backing: .buffered, defer: false)
+    current = panel
+    panel.title = recording ? (zh ? "屏幕录制" : "Screen Recording")
+                            : (zh ? "辅助功能" : "Accessibility")
+    panel.isReleasedWhenClosed = false
+    panel.isFloatingPanel = true
+    panel.level = .floating
+    panel.hidesOnDeactivate = false
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    let strip = PermissionDragStrip(frame: NSRect(x: 15, y: 70, width: 228, height: 78))
+    strip.configure()
+    panel.contentView?.addSubview(strip)
+
+    func label(_ text: String, y: CGFloat, primary: Bool = false) {
+      let field = NSTextField(labelWithString: text)
+      field.font = .systemFont(ofSize: primary ? 13 : 11, weight: primary ? .semibold : .regular)
+      field.textColor = primary ? .labelColor : .secondaryLabelColor
+      field.alignment = .center
+      field.frame = NSRect(x: 4, y: y, width: 250, height: 18)
+      panel.contentView?.addSubview(field)
+    }
+    label(zh ? "将上方图标拖入系统设置的权限列表" : "Drag the icon into the permission list", y: 45, primary: true)
+    label(zh ? "已有 MultiCC Agent？直接打开开关" : "Already listed? Turn on MultiCC Agent.", y: 23)
+    label(zh ? "拖不进去？点列表下方的「+」添加" : "Can’t drop it? Use + below the list.", y: 7)
+
+    let deadline = ProcessInfo.processInfo.systemUptime + 180
+    var placed = false
+    panel.timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak panel] _ in
+      guard let panel = panel else { return }
+      if ProcessInfo.processInfo.systemUptime >= deadline {
+        panel.close()
+        return
+      }
+      guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.systempreferences" else {
+        if panel.isVisible { panel.orderOut(nil) }
+        return
+      }
+      if recording ? CGPreflightScreenCaptureAccess() : AXIsProcessTrusted() {
+        panel.close()
+        return
+      }
+      if !placed {
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        guard let area = screen?.visibleFrame else { return }
+        panel.setFrameOrigin(NSPoint(x: area.minX + 12, y: area.midY - panel.frame.height / 2))
+        placed = true
+      }
+      if !panel.isVisible { panel.orderFrontRegardless() }
+    }
+  }
+
+  override func close() {
+    timer?.invalidate()
+    timer = nil
+    if Self.current === self { Self.current = nil }
+    super.close()
+  }
+}
+
+private final class PermissionDragStrip: NSView, NSDraggingSource {
+  private let icon = NSImageView(frame: NSRect(x: 14, y: 17, width: 52, height: 52))
+  private var down: NSEvent?
+
+  func configure() {
+    wantsLayer = true
+    layer?.cornerRadius = 10
+    layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.10).cgColor
+    icon.image = NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
+    icon.imageScaling = .scaleProportionallyUpOrDown
+    addSubview(icon)
+    let name = NSTextField(labelWithString: "MultiCC Agent")
+    name.font = .systemFont(ofSize: 10, weight: .medium)
+    name.frame = NSRect(x: 0, y: 3, width: 84, height: 14)
+    name.alignment = .center
+    addSubview(name)
+    for (symbol, x, size) in [("arrow.right", 99, 26), ("list.bullet.rectangle", 161, 42)] {
+      let view = NSImageView(frame: NSRect(x: x, y: 42 - size / 2, width: size, height: size))
+      view.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+      view.imageScaling = .scaleProportionallyUpOrDown
+      view.contentTintColor = .controlAccentColor
+      addSubview(view)
+    }
+    guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+    let ghost = NSImageView(frame: NSRect(x: 25, y: 27, width: 30, height: 30))
+    ghost.image = icon.image
+    ghost.wantsLayer = true
+    addSubview(ghost)
+    let move = CAKeyframeAnimation(keyPath: "transform.translation.x")
+    move.values = [0, 0, 142, 142, 142]
+    let fade = CAKeyframeAnimation(keyPath: "opacity")
+    fade.values = [0, 1, 1, 0, 0]
+    move.keyTimes = [0, 0.12, 0.62, 0.74, 1]
+    fade.keyTimes = move.keyTimes
+    let group = CAAnimationGroup()
+    group.animations = [move, fade]
+    group.duration = 2.4
+    group.repeatCount = .infinity
+    ghost.layer?.add(group, forKey: "drag")
+  }
+
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+  override func hitTest(_ point: NSPoint) -> NSView? { frame.contains(point) ? self : nil }
+  override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
+  override func mouseDown(with event: NSEvent) { down = event }
+  override func mouseUp(with event: NSEvent) { down = nil }
+  override func mouseDragged(with event: NSEvent) {
+    guard let start = down else { return }
+    down = nil
+    // Let Settings resolve the actual signed bundle, even outside /Applications.
+    let item = NSDraggingItem(pasteboardWriter: Bundle.main.bundleURL as NSURL)
+    let point = convert(start.locationInWindow, from: nil)
+    item.setDraggingFrame(NSRect(x: point.x - 24, y: point.y - 24, width: 48, height: 48),
+                          contents: icon.image)
+    beginDraggingSession(with: [item], event: start, source: self)
+  }
+
+  func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+    [.copy, .link, .generic]
+  }
 }
 
 // MARK: - Chrome remote-debugging approval via MultiCC Agent

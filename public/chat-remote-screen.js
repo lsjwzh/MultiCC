@@ -276,7 +276,7 @@
       row('accessibility', tr('rsPermAx', '辅助功能')),
       el('span', 'rs-perm-result', s.permResult || ''),
       ...(!ready ? [el('span', 'rs-perm-hint', data.local
-        ? tr('rsPermHint', '请给 MultiCC Agent 开启权限；已开启仍未通过时，先重启 Agent，再重新检测')
+        ? tr('rsPermHint', '打开 MultiCC Agent 的开关。列表里没有时，从浮窗拖入图标或点「+」添加。已开启仍未通过时，请重启 Agent 并重新检测。')
         : tr('rsPermRemote', '授权只能在这台 Mac 上完成——请回到 Mac 前操作，或在 Air 全局设置的电源卡里点「检查授权」')),
       el('span', 'rs-perm-hint', tr('airGlobalPermissionsRecovery', '授权后可能需要重启 Agent；仍未通过时先核对 App 路径。旧签名授权失效时，需移除旧条目并重新添加当前 App。重启会短暂中断桌面操作。'))] : []),
     );
