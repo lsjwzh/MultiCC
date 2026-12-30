@@ -2,7 +2,7 @@
 //!   GET/HEAD/OPTIONS  /api/air, /api/air/sync, /api/air/page, /api/air/resolve
 //!   POST/OPTIONS      /api/air/tasks, /api/air/tasks/archive-inactive, /api/air/worktrees/reclaim
 //!   GET/HEAD/OPTIONS  /api/air/tasks/:id, /api/air/tasks/:id/open
-//!   GET/POST/OPTIONS  /api/air/pins{,/toggle}, /api/air/todos{,/toggle,/ignore}
+//!   GET/POST/OPTIONS  /api/air/topics, /api/air/pins{,/toggle}, /api/air/todos{,/toggle,/ignore}
 
 use crate::common;
 
@@ -284,6 +284,7 @@ async fn air_routes_options_and_head() {
         ("/api/air", "GET,HEAD"),
         ("/api/air/sync", "GET,HEAD"),
         ("/api/air/page", "GET,HEAD"),
+        ("/api/air/topics", "GET,HEAD,POST"),
         ("/api/air/resolve", "GET,HEAD"),
         ("/api/air/tasks", "POST"),
         ("/api/air/pins", "GET,HEAD,POST"),
@@ -395,4 +396,74 @@ async fn air_new_task_defaults_to_smart_routing_then_follows_last_runtime() {
     assert_eq!(after_snap["lastRuntime"]["provider"], "codex-official");
     assert_eq!(after_snap["lastRuntime"]["model"], "gpt-5.4");
     assert!(after_snap["lastRuntime"]["providerSelection"].is_null());
+}
+
+#[tokio::test]
+async fn air_topics_use_aux_once_without_changing_the_board() {
+    let gateway = Gateway::start().await;
+    let data = gateway.root.join("data");
+    let board_path = data.join("task_board.json");
+    let board = json!({"schemaVersion":2,"modules":{},"tasks":{
+        "left":{"id":"left","dirId":"one","title":"搜索框","status":"active","updatedAt":2,
+               "refs":[{"excerpt":"任务筛选 token=hidden_test_value"}]},
+        "right":{"id":"right","dirId":"two","title":"对话列表","status":"active","updatedAt":1}
+    }});
+    fs::write(&board_path, board.to_string()).unwrap();
+    let path = "/api/air/topics";
+    let first = gateway
+        .send(Method::GET, path)
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(first["state"], "disabled", "{first}");
+    assert_eq!(first["remaining"], 2);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let route = axum::Router::new().route(
+        "/v1/messages",
+        axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+            let input = body["messages"][0]["content"].as_str().unwrap();
+            assert!(input.contains("任务筛选") && input.contains("对话列表"));
+            assert!(!input.contains("hidden_test_value"));
+            axum::Json(
+                json!({"content":[{"type":"text","text":r#"{"topics":["产品体验","产品体验"]}"#}]}),
+            )
+        }),
+    );
+    let provider = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
+    fs::write(data.join("providers.json"), json!([{
+        "id":"local-topics","name":"Topics test","appType":"claude","settingsConfig":{"env":{
+            "ANTHROPIC_BASE_URL":origin, "ANTHROPIC_AUTH_TOKEN":"test-only","ANTHROPIC_MODEL":"test-model"
+        }}
+    }]).to_string()).unwrap();
+    fs::write(
+        data.join("aux-config.json"),
+        json!({"protocol":"anthropic","providerId":"local-topics","model":"test-model"})
+            .to_string(),
+    )
+    .unwrap();
+
+    let result = gateway
+        .post_json(path, &json!({}))
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    provider.abort();
+    assert_eq!(result["state"], "ready", "{result} {}", gateway.log());
+    assert_eq!(
+        result["groups"],
+        json!([{"name":"产品体验","ids":["left","right"]}])
+    );
+    assert!(!result.to_string().contains("任务筛选"));
+    let cached = gateway
+        .post_json(path, &json!({}))
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(cached, result);
+    assert_eq!(fs::read_to_string(board_path).unwrap(), board.to_string());
 }

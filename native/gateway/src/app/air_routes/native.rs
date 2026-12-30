@@ -6,6 +6,7 @@ mod evidence;
 mod fast_open;
 mod relocation;
 mod sources;
+mod topics;
 pub(crate) mod workspace;
 use multicc_core::{
     chat_history_index_db::LastMessageTsCache,
@@ -1437,6 +1438,7 @@ pub(super) fn supports(op: &str) -> bool {
         "snapshot"
             | "sync"
             | "page"
+            | "topics"
             | "archive-inactive"
             | "reclaim"
             | "resolve"
@@ -1491,6 +1493,9 @@ async fn create_task(app: &Arc<App>, request: Value) -> Result<Value> {
 }
 
 pub(super) async fn call(app: &Arc<App>, request: Value) -> Result<Value> {
+    if request["op"] == "topics" {
+        return topics::run(app, request["infer"] == true).await;
+    }
     if request["op"] == "reconcile" {
         return evidence::reconcile(app, request).await;
     }

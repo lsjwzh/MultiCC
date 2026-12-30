@@ -36,14 +36,83 @@
     return rows;
   }
 
-  function create({ make, action, t, repaint, notice }) {
+  // AI suggestions come from the current machine. A personal assignment
+  // always wins, even if an earlier model request finishes after the move.
+  function topicFolders(result, folders, pendingLabel) {
+    const taken = new Set(folders.flatMap(folder => folder.ids));
+    const topics = [];
+    const add = (id, name, members) => {
+      const ids = members.filter(member => !taken.has(member) && taken.add(member));
+      if (ids.length) topics.push({ id, name, ids });
+    };
+    for (const group of result.groups || []) add('topic:' + group.name.toLowerCase(), group.name, group.ids);
+    add('topic:', pendingLabel, result.ungrouped || []);
+    return topics;
+  }
+
+  // Read cached topics first. Ask Aux for one batch at a time only while the
+  // board is visible. Repaints, search and pagination do not start more jobs.
+  function topicSync({ api, active, repaint, schedule = setTimeout }) {
+    let result = { state: 'loading' };
+    let current, requested, running = false, timer = null, lastRead = 0;
+    function later(delay) {
+      timer = schedule(() => { timer = null; sync(current); }, delay);
+    }
+    async function request(infer) {
+      running = true;
+      if (!infer) { requested = current; lastRead = Date.now(); }
+      try {
+        const next = await api('/api/air/topics', infer ? {} : undefined);
+        if (next.state === 'busy') {
+          later(3000);
+          return;
+        }
+        if (!Array.isArray(next.groups) || !Array.isArray(next.ungrouped)) throw new Error('Invalid topic response');
+        result = next;
+      } catch (_) {
+        result = { ...result, state: 'failed' };
+      } finally {
+        running = false;
+      }
+      if (result.state === 'pending') later(350);
+      repaint();
+    }
+    function sync(revision) {
+      current = revision;
+      if (!active() || running || timer !== null || result.state === 'failed') return;
+      if (result.state === 'pending') return request(true);
+      if (result.state !== 'loading' && requested === current) return;
+      const wait = lastRead + 15000 - Date.now();
+      if (wait > 0) later(wait);
+      else return request(false);
+    }
+    function refresh() {
+      if (!active() || running || timer !== null) return;
+      result = { ...result, state: 'loading' };
+      void request(false);
+      repaint();
+    }
+    function invalidate() {
+      requested = undefined;
+      lastRead = 0;
+    }
+    return { sync, refresh, invalidate, result: () => result };
+  }
+
+  function create({ make, action, t, repaint, notice, api, active, configure }) {
     const read = key => { try { return root.localStorage.getItem(key); } catch (_) { return null; } };
     let folders = readFolders(read(KEY));
     let selection = read(PICK) || '';
     let cache = null;
     let dragging = null;
     let navTop = 0, navLeft = 0;
-    const selected = () => folders.find(f => f.id === selection);
+    const ai = api && topicSync({ api, active, repaint });
+    if (ai) root.document.addEventListener('visibilitychange', () => {
+      if (active()) repaint();
+    });
+    let topics = [], topicByTask = new Map();
+    const personal = () => folders.find(f => f.id === selection);
+    const selected = () => personal() || topics.find(f => f.id === selection);
     const directory = () => selection.startsWith('dir:') ? selection.slice(4) : '';
     const owner = id => folders.find(f => f.ids.includes(id));
 
@@ -167,8 +236,16 @@
       (input.hidden ? pick : input).focus();
     }
 
-    function render(nav, dirs, stats) {
-      if (!selected() && !dirs.some(d => d.id === directory())) selection = '';
+    function render(nav, dirs, stats, revision) {
+      ai?.sync(revision);
+      const result = ai?.result();
+      if (result) {
+        topics = topicFolders(result, folders, t('airTopicUnassigned'));
+        topicByTask = new Map();
+        for (const topic of topics) for (const id of topic.ids) topicByTask.set(id, topic);
+      }
+      const restoring = selection.startsWith('topic:') && result?.state === 'loading';
+      if (!restoring && !selected() && !dirs.some(d => d.id === directory())) selection = '';
       const focus = nav.contains(root.document.activeElement);
       nav.onscroll = () => { navTop = nav.scrollTop; navLeft = nav.scrollLeft; };
       const choice = (id, label, count) => {
@@ -179,8 +256,29 @@
         if (count != null) button.append(make('small', String(count)));
         return button;
       };
-      nav.replaceChildren(choice('', t('airAdminAllTasks'), stats?.all?.total),
-        action('＋ ' + t('airGroupNew'), () => edit(), 'task-folder-add'));
+      nav.replaceChildren(choice('', t('airAdminAllTasks'), stats?.all?.total));
+      if (result) {
+        const head = make('strong', t('airTopicHeading'), 'task-topic-heading');
+        head.title = t('airTopicHint');
+        nav.append(head);
+        if (result.state === 'loading' || result.state === 'pending') {
+          const status = make('small', result.state === 'loading' ? t('loading')
+            : t('airTopicProgress', { n: result.remaining }), 'task-topic-status');
+          status.setAttribute('role', 'status');
+          nav.append(status);
+        } else if (result.state === 'disabled') {
+          nav.append(action(t('airTopicConfigure'), () => { ai.invalidate(); configure(); }, 'task-topic-action'));
+        } else if (result.state === 'failed') {
+          nav.append(action(t('airTopicRetry'), ai.refresh, 'task-topic-action'));
+        }
+        for (const topic of topics) {
+          const button = choice(topic.id, topic.name, topic.ids.length);
+          button.classList.add('task-topic');
+          nav.append(button);
+        }
+        nav.append(make('strong', t('airTopicPersonal')));
+      }
+      nav.append(action('＋ ' + t('airGroupNew'), () => edit(), 'task-folder-add'));
       for (const folder of folders) {
         const line = make('div', null, 'task-folder-line');
         const manage = action('···', () => edit({ folder }), 'task-folder-manage');
@@ -224,7 +322,7 @@
     }
 
     function decorate(row, task) {
-      const folder = owner(task.id);
+      const folder = owner(task.id) || topicByTask.get(task.id);
       row.draggable = true;
       row.ondragstart = event => {
         dragging = task.id;
@@ -243,13 +341,13 @@
       if (folder && !selected()) row.querySelector('.task-meta').prepend(make('span', folder.name, 'task-folder-tag'));
     }
 
-    return { render, members, decorate, directory, selected,
+    return { render, members, decorate, directory, selected, personal,
       retry: () => { cache = null; repaint(); },
       remove: taskId => { if (owner(taskId)) save(move(folders, taskId, '')); },
       add: (taskId, id) => { if (folders.some(f => f.id === id)) save(move(folders, taskId, id)); },
     };
   }
 
-  if (typeof module !== 'undefined') module.exports = { readFolders, move, fetchMembers };
+  if (typeof module !== 'undefined') module.exports = { readFolders, move, fetchMembers, topicSync, topicFolders };
   if (root) root.MultiCCAirTaskGroups = { create };
 })(typeof window === 'undefined' ? null : window);

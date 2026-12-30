@@ -126,6 +126,9 @@
   // 分组看法复用任务清单。组的选择独立于原清单的目录筛选。
   const taskGroups = root.MultiCCAirTaskGroups?.create({
     make, action, t, notice: message => currentContext?.notice?.(message),
+    api: (path, body) => currentContext.api(path, body),
+    active: () => consoleView === 'groups' && !el('console-center')?.hidden && !document.hidden,
+    configure: () => currentContext.setMode('aux'),
     repaint: () => { if (consoleView === 'groups') repaintConsoleList?.(); },
   });
   const viewName = value => value === 'dirs' || (taskGroups && value === 'groups') ? value : 'tasks';
@@ -699,7 +702,7 @@
     let hasMore = false;
     function paintTaskList() {
       const grouped = consoleView === 'groups';
-      if (grouped) taskGroups.render(groupNav, orderedDirectories(), data.taskStats);
+      if (grouped) taskGroups.render(groupNav, orderedDirectories(), data.taskStats, data.cursor ?? data);
       const members = grouped && taskGroups.members(data, context.api, () => repaintConsoleList?.());
       const { querying, filter, results, options } = listQuery();
       const signature = JSON.stringify([options, members ? taskGroups.selected().id : null]);
@@ -1035,7 +1038,7 @@
     if (layout?.ready) layout.ready().then(() => {
       if (!directoryGrid.isConnected) return;
       paintDirectories();
-      if (consoleView === 'groups') taskGroups.render(groupNav, orderedDirectories(), data.taskStats);
+      if (consoleView === 'groups') taskGroups.render(groupNav, orderedDirectories(), data.taskStats, data.cursor ?? data);
     });
 
     if (homeSearchFocus) {
@@ -1873,7 +1876,7 @@
     },
     // 清单按某个项目在看时，新建任务默认落到那个项目（弹窗里仍可改）。
     consoleDirectory: () => consoleView === 'groups' ? taskGroups?.directory() : (consoleFilter.dir === 'all' ? null : consoleFilter.dir),
-    activeGroup: () => consoleView === 'groups' && !el('console-center')?.hidden ? taskGroups?.selected()?.id : null,
+    activeGroup: () => consoleView === 'groups' && !el('console-center')?.hidden ? taskGroups?.personal()?.id : null,
     forgetTaskGroup: taskId => taskGroups?.remove(taskId),
     addToGroup: (taskId, groupId) => taskGroups?.add(taskId, groupId),
     refresh: context => render(activeMode || 'overview', context, true),
