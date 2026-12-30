@@ -609,17 +609,21 @@
       button.type = 'button';
       const copy = node('span');
       const meta = node('small', null, 'task-meta');
-      meta.append(statusBadge(task));
+      // 行首复用状态徽标的图标和色调，文字与无障碍名称留在第二行。
+      const badge = statusBadge(task);
+      const mark = node('span', null, 'directory-task-mark ' + badge.className);
+      mark.setAttribute('aria-hidden', 'true');
+      const icon = badge.querySelector('.mc-status-ico');
+      if (icon) mark.append(icon);
+      meta.append(badge);
+      if (task.recordType === 'planned') meta.append(node('span', '◇', 'task-planned'));
       // 目录页这份列表同样给 pin 住的加标记（同侧栏 `renderSidebarTasks`）：列表
       // 里靠前显示的那几条为什么在那儿，得有说明。
       if (isPinned(task.id)) meta.append(node('span', '📌', 'task-pin'));
       const todoMark = window.MultiCCAirTaskTodo?.mark(task); if (todoMark) meta.append(todoMark);
       const worktreeBadge = window.MultiCCAirAdmin?.worktreeChangeBadge?.(task);
       if (worktreeBadge) meta.append(worktreeBadge);
-      // 阶段只有计划记录才有（`workflowStage` 是计划看板那一列，记录类型由行首那个
-      // ◇ 标着）：观察型记录这个字段恒为 null，拿 `status` 兜底写出来的「进行中」是
-      // 生命周期词，跟徽标说的不是一回事 —— 徽标「空闲」「执行成功」，旁边一行「进行
-      // 中」。同侧栏 `renderSidebarTasks`。
+      // 仅计划记录显示工作流阶段，避免把任务生命周期当作执行状态。
       const stage = task.recordType === 'planned' ? label(task.workflowStage || task.status) : '';
       const detail = holdText(task.resource);
       // A visible WT marker ties the directory-level count back to concrete
@@ -637,7 +641,7 @@
       const shownAt = taskSortAt(task);
       const time = node('time', shownAt ? new Date(shownAt).toLocaleString(locale(), { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—');
       time.title = t(directoryTaskSort === 'visit' ? 'airTaskLastVisit' : 'airTaskLastMessage');
-      button.append(node('span', task.recordType === 'planned' ? '◇' : '›', 'directory-task-mark'), copy, time);
+      button.append(mark, copy, time);
       button.onclick = () => navigate(directoryId, task.id);
       const remove = node('button', t('delete'), 'task-delete danger');
       remove.type = 'button';
