@@ -129,6 +129,7 @@
     api: (path, body) => currentContext.api(path, body),
     active: () => consoleView === 'groups' && !el('console-center')?.hidden && !document.hidden,
     configure: () => currentContext.setMode('aux'),
+    refreshTasks: () => currentContext.refresh(),
     repaint: () => { if (consoleView === 'groups') repaintConsoleList?.(); },
   });
   const viewName = value => value === 'dirs' || (taskGroups && value === 'groups') ? value : 'tasks';

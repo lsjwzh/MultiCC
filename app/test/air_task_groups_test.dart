@@ -66,6 +66,7 @@ void main() {
   late bool conflict;
   late bool unavailable;
   AirTask? opened;
+  late AirSyncService sync;
 
   Future<void> open(
     WidgetTester tester, {
@@ -80,6 +81,29 @@ void main() {
       http.Response response(Object body, [int status = 200]) =>
           http.Response.bytes(utf8.encode(jsonEncode(body)), status);
       switch (req.url.path) {
+        case '/api/air/sync':
+          return response({}, 404);
+        case '/api/air':
+          // A lagging snapshot should not resurrect the confirmed deletion.
+          return response({
+            'tasks': [task('a', topic: 'Build')],
+          });
+        case '/api/air/groups/delete':
+          if (conflict) return response({'code': 'group_conflict'}, 409);
+          final body = jsonDecode(req.body);
+          final ids = body['taskIds'] as List;
+          final skipped = ids.where((id) => id == 'busy').toList();
+          if (body['groupId'].startsWith('folder:')) {
+            board['revision']++;
+            board['folders'].removeWhere((row) => row['id'] == body['groupId']);
+          }
+          return response({
+            ...board,
+            'deleted': ids.where((id) => id != 'busy').toList(),
+            'skipped': [
+              for (final id in skipped) {'id': id, 'reason': 'task_busy'},
+            ],
+          });
         case '/api/air/groups':
           if (unavailable) return response({}, 500);
           if (req.method == 'POST') {
@@ -110,7 +134,7 @@ void main() {
       settings: await SettingsService.getInstance(),
       httpClient: client,
     );
-    final sync = AirSyncService(service)
+    sync = AirSyncService(service)
       ..snapshot = AirSnapshot.fromJson({
         if (indexed) 'cursor': 'live:1',
         'directories': [
@@ -238,34 +262,92 @@ void main() {
     expect(find.text(t('airLoadMore')), findsNothing);
   });
 
+  testWidgets('confirm twice before deleting a personal folder and its task', (
+    tester,
+  ) async {
+    await open(tester);
+    await tap(tester, find.text(t('airAdminAllTasks')));
+    await tap(tester, find.byTooltip(t('airGroupMove')));
+    await tap(tester, find.text(t('airGroupNew')));
+    await tester.enterText(find.byType(TextFormField), 'work');
+    await tap(tester, find.text(t('save')));
+    expect(find.text(t('airGroupInvalid')), findsOneWidget);
+    await tester.enterText(find.byType(TextFormField), 'Design');
+    await tap(tester, find.text(t('save')));
+    expect(board['folders'].first['ids'], ['a']);
+    await tap(tester, find.byType(BackButton));
+    await tap(tester, find.byTooltip(t('airGroupManage', {'name': 'Design'})));
+    await tester.enterText(find.byType(TextFormField), 'Research');
+    await tap(tester, find.text(t('save')));
+    await tap(
+      tester,
+      find.byTooltip(t('airGroupManage', {'name': 'Research'})),
+    );
+    await tap(tester, find.text(t('delete')));
+    final scope = {'name': 'Research', 'n': '1'};
+    expect(find.text(t('airGroupConfirm', scope)), findsOneWidget);
+    await tap(tester, find.text(t('airGroupProceed')));
+    expect(find.text(t('airGroupFinalConfirm', scope)), findsOneWidget);
+    expect(requests.where((r) => r.url.path.endsWith('/delete')), isEmpty);
+    await tap(tester, find.text(t('airGroupPermanent')));
+    final req = requests.singleWhere((r) => r.url.path.endsWith('/delete'));
+    expect(jsonDecode(req.body), {
+      'revision': 5,
+      'groupId': startsWith('folder:'),
+      'taskIds': ['a'],
+      'confirmed': true,
+    });
+    expect(board['folders'].length, 1);
+    expect(find.text('Build'), findsNothing);
+    expect(find.text('Research'), findsNothing);
+    sync.pause();
+  });
+
   testWidgets(
-    'create, rename and remove a personal folder without deleting its task',
+    'AI delete cancels, rejects stale membership, then keeps protected tasks',
     (tester) async {
+      topics['groups'] = [
+        {
+          'name': 'Build',
+          'ids': ['a', 'busy', 'manual'],
+        },
+      ];
+      topics['ungrouped'] = ['pending'];
+      board['folders'].first['ids'] = ['manual'];
       await open(tester);
-      await tap(tester, find.text(t('airAdminAllTasks')));
-      await tap(tester, find.byTooltip(t('airGroupMove')));
-      await tap(tester, find.text(t('airGroupNew')));
-      await tester.enterText(find.byType(TextFormField), 'work');
-      await tap(tester, find.text(t('save')));
-      expect(find.text(t('airGroupInvalid')), findsOneWidget);
-      await tester.enterText(find.byType(TextFormField), 'Design');
-      await tap(tester, find.text(t('save')));
-      expect(board['folders'].first['ids'], ['a']);
-      await tap(tester, find.byType(BackButton));
-      await tap(
-        tester,
-        find.byTooltip(t('airGroupManage', {'name': 'Design'})),
+      final remove = find.byTooltip(
+        t('airGroupDeleteLabel', {'name': 'Build'}),
       );
-      await tester.enterText(find.byType(TextFormField), 'Research');
-      await tap(tester, find.text(t('save')));
-      await tap(
-        tester,
-        find.byTooltip(t('airGroupManage', {'name': 'Research'})),
-      );
-      await tap(tester, find.text(t('delete')));
-      await tap(tester, find.text(t('delete')));
-      expect(board['folders'].length, 1);
-      expect(find.text('Build'), findsOneWidget);
+      expect(find.byIcon(Icons.delete_outline), findsOneWidget);
+      await tap(tester, remove);
+      await tap(tester, find.text(t('airGroupProceed')));
+      await tap(tester, find.text(t('cancel')));
+      expect(requests.where((r) => r.url.path.endsWith('/delete')), isEmpty);
+      for (final stale in [true, false]) {
+        conflict = stale;
+        await tap(tester, remove);
+        await tap(tester, find.text(t('airGroupProceed')));
+        await tap(tester, find.text(t('airGroupPermanent')));
+        final request = requests.lastWhere(
+          (r) => r.url.path.endsWith('/delete'),
+        );
+        expect(jsonDecode(request.body), {
+          'revision': 3,
+          'groupId': 'topic:build',
+          'taskIds': ['a', 'busy'],
+          'confirmed': true,
+        });
+        if (stale) {
+          expect(find.text(t('airGroupChanged')), findsOneWidget);
+          await tester.pump(const Duration(seconds: 5));
+          await tester.pumpAndSettle();
+        }
+      }
+      expect(find.textContaining(t('airErrTaskBusy')), findsOneWidget);
+      await tap(tester, find.text('Build'));
+      expect(find.byKey(const ValueKey('air-task-busy')), findsOneWidget);
+      expect(find.byKey(const ValueKey('air-task-a')), findsNothing);
+      sync.pause();
     },
   );
 
