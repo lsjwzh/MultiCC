@@ -2,7 +2,12 @@
 
 All notable changes to MultiCC are documented in this file.
 
-## Unreleased
+## v2.27.29 - Cross-machine queue rescue, Agent build 14 permission guide, and voice settings refinements (2026-12-30)
+
+- **Upgrade macOS MultiCC Agent to build 14**: add a non-activating floating permission guide window (`AgentPermissions.swift`) to help drag MultiCC Agent into System Settings, and refresh the remote-screen/global permission guidance copy across Web and i18n source catalogs.
+- **Refine cross-end voice settings and Whisper presets**: scope inherited `OPENROUTER_API_KEY` credentials strictly to the official OpenRouter endpoint in the Rust gateway, and update Flutter (`2.50.28+232`) and Web Air voice settings, dictation, and composer panels with matching tests.
+- **Simplify Air UI and update newcomer demo**: streamline `air.html`/`air.css`/`air.js` and `air-navigation.css`, and refresh `public/newcomer-demo.html`.
+- **Keep local CLI sync runtime state out of Git**: untrack `local-cli-sync-state.json` and `local-cli-sync-backups/`, add them to `.gitignore` and repository artifact checks, sync `app/assets/i18n/{zh,en}.json` with `public/i18n-catalog.js`, and ratchet the generated catalog line budget.
 
 - **Add cross-machine session-queue rescue endpoints**: paired machines can now read a session's FIFO queue state (`GET /api/cross-machine/session-queue/:sid`) and run queue control actions (`POST /api/cross-machine/session-queue/:sid/action` — `insert_queued`/`resolve`/`resume`/`skip`/…, same `confirm: true` contract as the local endpoint) with their machine grant, so a remote dispatcher can revive a session whose consumer died without opening the web UI on the target machine.
 - **Keep dispatched sessions visible in the cross-machine roster**: sessions with non-terminal dispatches parked on them now stay in `GET /api/cross-machine/targets` even when archived, are marked with `parkedDispatches`/`archived`, and are stable-sorted ahead of idle sessions so the capped page can no longer hide sessions that still have queued work.
