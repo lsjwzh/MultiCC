@@ -37,8 +37,8 @@ const REVIEWED_EXEMPTIONS = Object.freeze({
     reason: 'vendored third-party ESM build of noVNC 1.7.0 (file-level MPL-2.0, unmodified)',
   }),
   'public/i18n-catalog.js': Object.freeze({
-    maxLines: 12176,
-    maxBytes: 806762,
+    maxLines: 12234,
+    maxBytes: 808953,
     reason: 'generated bilingual dictionary (scripts/generate-i18n.js) — data, not hand-written source',
   }),
   'scripts/macos-agent/MultiCCAgent.swift': Object.freeze({
