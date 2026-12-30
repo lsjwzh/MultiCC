@@ -72,19 +72,7 @@ h1 {font-size:28px;font-weight:600;letter-spacing:-.6px;line-height:1.35}
 .quick-card:hover,.task:hover {background:var(--wash)}
 .qicon {grid-row:span 2;color:var(--accent);padding-top:1px}
 .quick-card span:last-child {font-size:12px}
-#view-body:has(.content-grid) {
-  display:grid;grid-template-columns:minmax(0,1fr) 295px;gap:28px 40px;
-  grid-template-areas:"links links" "tasks help" "news help";
-}
 .shortcuts {grid-area:links}
-.content-grid {display:contents}
-.content-grid>.panel:first-child {grid-area:tasks}
-#view-body>.news {grid-area:news}
-.help {grid-area:help;background:var(--wash);padding:20px;border-radius:10px;align-self:start}
-.welcome {margin-bottom:18px;padding-bottom:14px;border-bottom:1px solid #dce1dc;font-size:13px}
-.welcome strong {font-size:15px}
-.welcome p,.modal-head p {color:var(--muted);margin-top:5px}
-.welcome button {margin-top:5px}
 .panel-head,.modal-head {justify-content:space-between}
 .panel-head {padding-bottom:12px;border-bottom:1px solid var(--line)}
 h3 {font-size:16px}
@@ -105,13 +93,6 @@ h3 {font-size:16px}
 .task-status {font-size:12px;color:var(--muted)}
 .task-status.wait {background:#fff0da;color:#8c4d09;padding:3px 8px;border-radius:4px;font-weight:600}
 .chevron {font-size:20px;color:#89918b}
-.guide-panel .panel-head {border:0}
-.guide-progress {height:3px;background:#dce1dc;margin-bottom:20px}
-.guide-progress span {display:block;background:var(--accent);height:100%;width:33.333%}
-.guide-step {align-items:start;gap:10px}
-.guide-step+.guide-step {margin-top:18px}
-.step-num {border:1px solid #cbd1cb;border-radius:50%;text-align:center;flex:none;width:21px;font-size:12px}
-.guide-step p {margin-top:3px}
 .activity>p {margin-top:14px}
 .news .activity-row {min-height:46px;font-size:13px}
 .news .activity-row div {flex:1;display:flex;justify-content:space-between;gap:8px}
@@ -131,7 +112,6 @@ input,select {width:100%;background:white;padding:10px;border:1px solid #cdd3ce;
 @media(max-width:1250px) {
   .sidebar {width:196px}
   .quick-card {gap:3px 8px;padding-inline:10px}
-  #view-body:has(.content-grid) {column-gap:24px;grid-template-columns:minmax(0,1fr) 258px}
 }
 @media(max-width:1100px) {
   .quick-grid {grid-template-columns:repeat(2,1fr)}
@@ -139,7 +119,6 @@ input,select {width:100%;background:white;padding:10px;border:1px solid #cdd3ce;
   .news .activity-row div {display:block}
 }
 @media(max-width:940px) {
-  #view-body:has(.content-grid) {grid-template-columns:100%;grid-template-areas:"links" "tasks" "help" "news"}
   .panel .quick-grid {grid-template-columns:1fr}
   .panel .quick-card {border:0}
   .hero p {max-width:100%}
@@ -160,18 +139,95 @@ input,select {width:100%;background:white;padding:10px;border:1px solid #cdd3ce;
   .task {gap:8px;padding-inline:0}
   .modal {padding:20px}
 }
+[hidden] {display:none!important}
+.main:has(.board) .hero {padding:26px 0 20px}
+.main:has(.board) .hero-actions .secondary {display:none}
+.main:has(.board) .hero p {display:none}
+.main:has(.board) .hero-actions {flex-direction:row}
+.main:has(.board) .hero-actions .primary {white-space:nowrap}
+.topbar [data-action=guide] {color:var(--muted);font-size:13px;padding:6px}
+.topbar [data-action=guide]:hover {color:var(--accent);background:var(--wash)}
+#view-body .shortcuts {margin-bottom:20px}
+.bar {
+  position:sticky;top:0;background:white;z-index:2;padding:10px 0;
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  border-bottom:1px solid var(--line);
+}
+.filters,.tools {display:flex;gap:6px;align-items:center}
+.filters button {padding:6px 10px;color:var(--muted);white-space:nowrap;font-size:13px}
+.filters span {margin-left:5px;font-variant-numeric:tabular-nums}
+.filters button:hover,.filters button[aria-pressed=true] {background:#e5efe9;color:#165443;font-weight:600}
+.tools input,.tools select {font-size:13px;padding:7px 9px;width:auto;min-width:0}
+.tools input {width:200px}
+.group {font-size:13px;display:flex;align-items:center;gap:8px;padding:15px 8px 8px}
+.group small {font-weight:400;font-size:12px}
+.group.wait {color:#97500c}
+.group.run {color:var(--accent)}
+.board .task {
+  border-top:1px solid #edf0ed;border-radius:0;
+  display:grid;grid-template-columns:18px minmax(0,1fr) 14% 11% 76px 82px;
+  gap:12px;min-height:63px;padding:9px 8px;
+}
+.board .task:hover,.board .task[aria-expanded=true] {background:#f6f8f6}
+.board .task-copy>* {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.board .task-status {justify-self:start;margin:0}
+.board .task-status.run {color:#17634f}
+.board time {font-size:12px;color:var(--muted);text-align:right;font-variant-numeric:tabular-nums}
+.board .task-dot.green {color:#829088}
+.board .task-dot.blue {border:2px solid #c9dfd7;border-top-color:#14604c;border-right-color:#14604c}
+.board .task-dot {width:16px;height:16px}
+.board .task-dot.orange {background:#fff6e8}
+.board .task-copy small {font-size:13px}
+.board .task-copy em {display:none}
+.board .detail {padding:12px 38px 18px;background:#f6f8f6;overflow-wrap:anywhere}
+.detail p {margin-top:5px;color:var(--muted)}
+.board .empty {padding:40px;text-align:center;color:var(--muted)}
+.board .empty button {color:var(--accent);text-decoration:underline;margin-left:8px}
+.news {margin-top:28px}
+.steps {background:var(--wash);padding:20px;border-radius:10px}
+.steps ol {margin:10px 0 0;padding-left:20px;line-height:2;color:#495850}
+.board>.bar+div>.secondary {margin:14px 0}
+.task {scroll-margin-top:125px}
+@media(max-width:1150px) {
+  .bar {align-items:stretch;flex-direction:column-reverse}
+  .tools input {flex:1}
+  .board .task {grid-template-columns:16px minmax(0,1fr) 15% 76px 82px}
+  .owner {display:none}
+}
+@media(max-width:940px) {
+  .board .task {grid-template-columns:16px minmax(0,1fr) 78px;gap:2px 8px}
+  .board .task-copy {grid-row:span 2}
+  .board .task-copy em {display:inline;font-style:normal;color:var(--muted);font-size:12px}
+  .board time {grid-column:3}
+  .board .task-status {justify-self:end}
+  .project {display:none}
+  .filters {justify-content:space-between;gap:0}
+  .filters button {padding:6px 4px}
+}
+@media(max-width:540px) {
+  .main:has(.board) .hero {padding:16px 0 4px}
+  .main:has(.board) h1 {font-size:21px}
+  .topbar .crumb {font-size:0}
+  .board .task {padding:11px 0}
+  .filters button {font-size:12px;padding-inline:2px}
+  .filters span {margin-left:2px}
+  .board .task-copy small {font-size:12px}
+  .board .task-copy em {display:block}
+  .board .detail {padding:12px}
+  .bar {gap:6px}
+}
 </style>
 </head>
 <body>
 <div class="app">
 <aside class="sidebar" id="sidebar" aria-label="主导航">
   <a class="brand" href="#home"><span class="brand-mark"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M4 5l7 7-7 7M13 19h7"/></svg></span><strong>MultiCC</strong></a>
-  <div><div class="nav-title">工作空间</div><nav class="nav" id="nav"><button class="active" data-view="home"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M3 10L12 3L21 10V21H15V14H9V21H3Z"/></svg>首页</button><button data-view="tasks"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M4 6l2 2 4-5M13 6h8M4 16l2 2 4-5M13 16h8"/></svg>任务</button><button data-view="team"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M9 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8M2 21a7 6 0 0 1 14 0M16 4a4 4 0 0 1 0 8M17 15q5 1 5 6"/></svg>虚拟员工</button><button data-view="schedule"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M12 22a10 10 0 1 0 0-20 10 10 0 1 0 0 20M12 6v6l4 2"/></svg>定时计划</button></nav></div>
+  <div><div class="nav-title">工作空间</div><nav class="nav" id="nav"><button class="active" data-view="home"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M3 10L12 3L21 10V21H15V14H9V21H3Z"/></svg>工作台</button><button data-view="tasks"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M4 6l2 2 4-5M13 6h8M4 16l2 2 4-5M13 16h8"/></svg>任务</button><button data-view="team"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M9 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8M2 21a7 6 0 0 1 14 0M16 4a4 4 0 0 1 0 8M17 15q5 1 5 6"/></svg>虚拟员工</button><button data-view="schedule"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M12 22a10 10 0 1 0 0-20 10 10 0 1 0 0 20M12 6v6l4 2"/></svg>定时计划</button></nav></div>
   <div><div class="nav-title">更多</div><nav class="nav"><button data-view="materials"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M2 6Q2 4 4 4H9L12 7H20Q22 7 22 9V18Q22 20 20 20H4Q2 20 2 18ZM3 10H21"/></svg>资料库</button><button data-view="settings"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M12 2l9 5v10l-9 5-9-5V7ZM12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8"/></svg>设置</button></nav></div>
   <div class="sidebar-bottom">当前工作目录<br><strong><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M2 6Q2 4 4 4H9L12 7H20Q22 7 22 9V18Q22 20 20 20H4Q2 20 2 18ZM3 10H21"/></svg>我的第一个项目</strong><br><button data-action="directory">切换工作目录 ›</button></div>
 </aside>
 <main class="main" id="home">
-  <header class="topbar"><button class="nav-mobile" id="menu" aria-label="打开导航"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button><span class="crumb">我的工作空间 / 首页</span><div class="topbar-actions"><button class="icon-btn" data-action="search" aria-label="搜索"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M10 17a7 7 0 1 0 0-14 7 7 0 1 0 0 14M15 15l6 6"/></svg></button><button class="icon-btn" data-action="notify" aria-label="通知"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M4 17q2-3 2-8a6 6 0 0 1 12 0q0 5 2 8ZM10 20q2 3 4 0M12 2v1"/></svg></button><span class="avatar">林</span></div></header>
+  <header class="topbar"><button class="nav-mobile" id="menu" aria-label="打开导航"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button><span class="crumb">我的工作空间 / 首页</span><div class="topbar-actions"><button data-action="guide">使用指南</button><button class="icon-btn" data-action="search" aria-label="搜索"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M10 17a7 7 0 1 0 0-14 7 7 0 1 0 0 14M15 15l6 6"/></svg></button><button class="icon-btn" data-action="notify" aria-label="通知"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M4 17q2-3 2-8a6 6 0 0 1 12 0q0 5 2 8ZM10 20q2 3 4 0M12 2v1"/></svg></button><span class="avatar">林</span></div></header>
   <section class="hero"><div class="hero-copy"><svg class="landscape" aria-hidden="true" viewBox="0 0 440 152">
   <defs>
     <linearGradient id="mist"><stop stop-color="white" stop-opacity="0"/><stop offset=".32" stop-color="white"/><stop offset=".78" stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/></linearGradient>
@@ -188,12 +244,11 @@ input,select {width:100%;background:white;padding:10px;border:1px solid #cdd3ce;
     <path fill="#d18a5e" d="M244 75v38h17Z"/>
     <path stroke="#285247" stroke-width="1.6" fill="none" d="M242 61v56M117 34q6-1 10 4 2-6 9-7M143 24q5 0 7 3 3-5 7-5M108 47q4 0 6 3 2-4 6-4"/>
   </g>
-</svg><h1>今天想让 AI<br>帮你完成什么？</h1><p>试着说「帮我把这周的销售数据整理成周报」。</p></div><div class="hero-actions"><button class="primary" data-action="new-task">＋ 新建任务</button><button class="secondary" data-action="guide">看看怎么用</button></div></section>
+</svg><h1>今天想让 AI<br>帮你完成什么？</h1><p>试着说「帮我把这周的销售数据整理成周报」。</p></div><div class="hero-actions"><button class="primary" data-action="new-task">＋ 新建任务</button><button class="secondary" data-action="dismiss-welcome">进入工作台 →</button></div></section>
   <div id="view-body">
 
   <section class="shortcuts" aria-label="快捷入口"><div class="quick-grid"><button class="quick-card" data-action="new-task"><span class="qicon"><svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M5 19l4-1L21 6l-3-3L6 15ZM15 6l3 3M3 21h18"/></svg></span><strong>新建任务</strong><span>用一句话描述需求</span></button><button class="quick-card" data-view="team"><span class="qicon"><svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M9 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8M2 21a7 6 0 0 1 14 0M16 4a4 4 0 0 1 0 8M17 15q5 1 5 6"/></svg></span><strong>虚拟员工</strong><span>按工作类型选角色</span></button><button class="quick-card" data-view="schedule"><span class="qicon"><svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M12 22a10 10 0 1 0 0-20 10 10 0 1 0 0 20M12 6v6l4 2"/></svg></span><strong>定时计划</strong><span>让任务按时自动运行</span></button><button class="quick-card" data-view="materials"><span class="qicon"><svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M2 6Q2 4 4 4H9L12 7H20Q22 7 22 9V18Q22 20 20 20H4Q2 20 2 18ZM3 10H21"/></svg></span><strong>资料库</strong><span>查找文件和结果</span></button></div></section>
-  <div class="content-grid"><section class="panel"><div class="panel-head"><h3>最近任务</h3><span>共 3 个</span></div><div class="task-list" id="task-list"><button class="task" data-action="task" data-title="整理本周的销售数据"><span class="task-dot green"></span><span class="task-copy"><strong>整理本周的销售数据</strong><small>今天 09:42 · 数据分析员</small></span><span class="task-status">已完成</span><span class="chevron">›</span></button><button class="task" data-action="task" data-title="写一份产品介绍"><span class="task-dot orange"></span><span class="task-copy"><strong>写一份产品介绍</strong><small>昨天 16:20 · 内容助手</small></span><span class="task-status wait">需要确认</span><span class="chevron">›</span></button><button class="task" data-action="task" data-title="整理用户反馈"><span class="task-dot green"></span><span class="task-copy"><strong>整理用户反馈</strong><small>周一 11:08 · 研究员</small></span><span class="task-status">已完成</span><span class="chevron">›</span></button><div class="empty-note" id="empty-note">还没有任务，创建第一个任务吧</div></div></section><aside class="help">  <section class="welcome" id="welcome"><div><strong>欢迎来到 MultiCC</strong><p>第一次使用？先试一个小任务，熟悉下面三个步骤。</p></div><button data-action="dismiss-welcome">知道了</button></section><section class="panel guide-panel"><div class="panel-head"><h3>上手进度</h3><span>1 / 3</span></div><div class="guide"><div class="guide-progress"><span></span></div><div class="guide-step"><span class="step-num">1</span><div><strong>创建第一个任务</strong><p>告诉 AI 你想完成什么，越自然越好。</p></div></div><div class="guide-step"><span class="step-num">2</span><div><strong>选择一个 AI 员工</strong><p>不同角色会用不同方式帮你完成工作。</p></div></div><div class="guide-step"><span class="step-num">3</span><div><strong>查看结果并继续</strong><p>你随时可以补充要求或让它继续。</p></div></div></div></section></aside></div>
-  <section class="panel news"><div class="panel-head"><h3>刚刚发生</h3><span>实时更新</span></div><div class="activity"><div class="activity-row"><span class="activity-bullet">✓</span><div><p><strong>整理本周的销售数据</strong> 已完成</p><small>今天 09:42</small></div></div><div class="activity-row"><span class="activity-bullet">↗</span><div><p><strong>内容助手</strong> 生成了一份产品介绍</p><small>昨天 16:31</small></div></div></div></section>
+  <section class="panel news"><div class="panel-head"><h3>刚刚发生</h3><span>示例动态</span></div><div class="activity"><div class="activity-row"><span class="activity-bullet">✓</span><div><p><strong>整理本周的销售数据</strong> 已完成</p><small>今天 09:42</small></div></div><div class="activity-row"><span class="activity-bullet">↗</span><div><p><strong>内容助手</strong> 生成了一份产品介绍</p><small>昨天 16:31</small></div></div></div></section>
   </div>
 </main></div>
 <div class="toast" id="toast" aria-live="polite"></div>
@@ -202,9 +257,152 @@ input,select {width:100%;background:white;padding:10px;border:1px solid #cdd3ce;
 const $=(s,r=document)=>r.querySelector(s), $$=(s,r=document)=>[...r.querySelectorAll(s)];
 const toast=(msg)=>{const el=$('#toast');el.textContent=msg;el.classList.add('show');clearTimeout(window.__toast);window.__toast=setTimeout(()=>el.classList.remove('show'),2400)};
 const modal=$('#modal');
-const homeBody=$('#view-body').innerHTML;
+const shortcuts=$('.shortcuts').outerHTML;
+const steps=`<section class="steps">
+  <h3>第一次创建任务</h3>
+  <ol>
+    <li>点击「新建任务」，用一句话描述想要的结果。</li>
+    <li>选择合适的员工，或保留「自动推荐」。</li>
+    <li>点击「开始任务」，在工作台查看进度和待确认事项。</li>
+  </ol>
+</section>`;
+const news=$('.news').outerHTML;
+// 只有引导的展示偏好写入浏览器。示例和新建任务仅在本页内存中。
+const guideKey='multicc.newcomer.guide.v2';
+let intro=location.hash!=='#desk';
+try {
+  if(localStorage.getItem(guideKey)) intro=false;
+  localStorage.setItem(guideKey,'seen');
+} catch {}
+if(location.hash==='#guide') intro=true;
+if(['#desk','#guide'].includes(location.hash)){
+  try {history.replaceState(null,'',location.pathname+location.search)} catch {}
+}
+const groups=[
+  ['wait','待确认','orange','需要你确认'],
+  ['run','进行中','blue','正在进行'],
+  ['done','已完成','green','最近完成']
+];
+const tasks=[
+  ['核对 12 月渠道销售额','报表与后台相差 3,240 元，请选择统计口径','经营分析','数据分析员','wait','2 分钟前'],
+  ['生成新品发布页','主图已就绪，正在整理移动端文案','冬季上新','内容助手','run','5 分钟前'],
+  ['整理本周的销售数据','已生成本周销售数据.xlsx','经营分析','数据分析员','done','8 分钟前'],
+  ['写一份产品介绍','短版和详细版均已完成，等待选择发布版本','冬季上新','内容助手','wait','12 分钟前'],
+  ['归类近 30 天的售后反馈','已归类 386 / 520 条，正在提取高频问题','客户体验','研究员','run','16 分钟前'],
+  ['检查广告预算分配','两个渠道超出预算上限，等待确认调整方案','投放复盘','数据分析员','wait','43 分钟前'],
+  ['对比重点商品的价格变化','已整理 8 / 12 个商品','冬季上新','研究员','run','48 分钟前'],
+  ['整理用户反馈','已汇总 6 个主要问题','客户体验','研究员','done','1 小时前'],
+  ['汇总区域订单','正在合并 4 个区域的明细表','经营分析','数据分析员','run','2 小时前']
+];
+for(const week of ['上周','两周前','三周前','四周前']){
+  for(const [title,project,owner] of [
+    ['渠道毛利分析','经营分析','数据分析员'],['商品卖点梳理','冬季上新','内容助手'],
+    ['用户访谈摘要','客户体验','研究员'],['投放日报汇总','投放复盘','数据分析员'],
+    ['退货原因分析','客户体验','研究员'],['上新预告','冬季上新','内容助手'],
+    ['库存盘点','经营分析','数据分析员'],['素材表现复盘','投放复盘','研究员']
+  ]) tasks.push([title+' · '+week,'已整理'+week+'的'+title+'报告',project,owner,'done',week]);
+}
+let view='home',filter='',query='',sort='priority',selected=null;
+const board=`
+  <section class="board" aria-label="任务列表">
+    <div class="bar">
+      <div class="filters" aria-label="任务状态"></div>
+      <div class="tools">
+        <input type="search" aria-label="搜索任务、项目或员工" placeholder="搜任务、项目或员工">
+        <select aria-label="任务排序"><option value="priority">待确认优先</option><option value="recent">最近更新</option></select>
+      </div>
+    </div>
+    <div id="task-list"></div>
+  </section>`;
+function taskRow(task){
+  const [title,note,project,owner,status,time]=task;
+  const [,label,color]=groups.find(g=>g[0]===status);
+  const row=document.createElement('button');
+  row.className='task';
+  row.setAttribute('aria-expanded',selected===task);
+  row.innerHTML=`<span class="task-dot ${color}"></span>
+    <span class="task-copy"><strong></strong><small></small><em></em></span>
+    <small class="project"></small><small class="owner"></small>
+    <span class="task-status ${status}">${label}</span><time></time>`;
+  $('strong',row).textContent=title;
+  $('small',row).textContent=note;
+  $('em',row).textContent=project+' · '+owner;
+  $('.project',row).textContent=project;
+  $('.owner',row).textContent=owner;
+  $('time',row).textContent=time;
+  const detail=document.createElement('div');
+  detail.className='detail';
+  detail.hidden=task!==selected;
+  detail.innerHTML='<strong></strong><p></p><p></p>';
+  $('strong',detail).textContent=title;
+  $('p',detail).textContent=note;
+  $('p:last-child',detail).textContent=[project,owner,label,time].join(' · ');
+  row.onclick=()=>{
+    const open=detail.hidden;
+    $$('.board .detail:not([hidden])').forEach(el=>el.hidden=true);
+    $$('.board .task[aria-expanded=true]').forEach(el=>el.setAttribute('aria-expanded',false));
+    selected=open?task:null;
+    row.setAttribute('aria-expanded',open);
+    detail.hidden=!open;
+  };
+  return [row,detail];
+}
+function renderList(){
+  const matched=tasks.filter(task=>task.slice(0,4).join(' ').toLowerCase().includes(query.trim().toLowerCase()));
+  const list=$('#task-list');
+  list.replaceChildren();
+  for(const button of $$('.filters button')){
+    const key=button.dataset.filter;
+    button.setAttribute('aria-pressed',key===filter);
+    $('span',button).textContent=matched.filter(t=>!key||t[4]===key).length;
+  }
+  const visible=matched.filter(t=>!filter||t[4]===filter);
+  if(!visible.length){
+    list.innerHTML='<p class="empty">没有匹配的任务<button>清除筛选</button></p>';
+    $('button',list).onclick=()=>{query=filter='';$('.tools input').value='';renderList()};
+  }else if(sort==='recent'||filter){
+    for(const task of visible) list.append(...taskRow(task));
+  }else{
+    for(const [key,,,heading] of groups){
+      const rows=visible.filter(t=>t[4]===key);
+      if(!rows.length) continue;
+      const h=document.createElement('h3');
+      h.className='group '+key;
+      h.innerHTML=heading+' <small>'+rows.length+'</small>';
+      list.append(h);
+      const compact=view==='home'&&key==='done'&&!query.trim()&&rows.length>3;
+      for(const task of compact?rows.slice(0,3):rows) list.append(...taskRow(task));
+      if(compact){
+        const more=document.createElement('button');
+        more.className='secondary';
+        more.textContent='查看全部 '+rows.length+' 条已完成任务';
+        more.onclick=()=>{filter='done';setView('tasks')};
+        list.append(more);
+      }
+    }
+  }
+}
+function setupBoard(){
+  const input=$('.tools input'),order=$('.tools select');
+  input.value=query;
+  order.value=sort;
+  function update(){
+    renderList();
+    if($('.bar').getBoundingClientRect().top<=0) $('.bar').scrollIntoView();
+  }
+  input.oninput=()=>{query=input.value;update()};
+  order.onchange=()=>{sort=order.value;update()};
+  for(const [key,label] of [['','全部'],...groups]){
+    const b=document.createElement('button');
+    b.dataset.filter=key;
+    b.innerHTML=label+'<span></span>';
+    b.onclick=()=>{filter=key;update()};
+    $('.filters').append(b);
+  }
+  renderList();
+}
+
 const viewBodies={
- tasks:`<section class="panel"><div class="panel-head"><h3>全部任务</h3><button class="primary" data-action="new-task">＋ 新建任务</button></div><div class="task-list"><button class="task" data-action="task" data-title="整理本周的销售数据"><span class="task-dot green"></span><span class="task-copy"><strong>整理本周的销售数据</strong><small>今天 09:42 · 数据分析员</small></span><span class="task-status">已完成</span><span class="chevron">›</span></button><button class="task" data-action="task" data-title="写一份产品介绍"><span class="task-dot orange"></span><span class="task-copy"><strong>写一份产品介绍</strong><small>昨天 16:20 · 内容助手</small></span><span class="task-status wait">需要确认</span><span class="chevron">›</span></button></div></section><section class="panel" style="margin-top:18px"><div class="panel-head"><h3>下一步</h3></div><div class="activity"><p>点击任务可以继续补充要求，或创建一个新的任务。</p></div></section>`,
  team:`<section class="panel"><div class="panel-head"><h3>选择一个 AI 员工</h3><span>按工作类型选择</span></div><div class="quick-grid"><button class="quick-card" data-action="choose-employee" data-name="内容助手"><span class="qicon"><svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M5 19l4-1L21 6l-3-3L6 15ZM15 6l3 3M3 21h18"/></svg></span><strong>内容助手</strong><span>写作、改写和产品介绍</span></button><button class="quick-card" data-action="choose-employee" data-name="数据分析员"><span class="qicon"><svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M4 20V4M4 20h17M8 15v-4M13 15V6M18 15V9"/></svg></span><strong>数据分析员</strong><span>表格、趋势和经营数据</span></button><button class="quick-card" data-action="choose-employee" data-name="研究员"><span class="qicon"><svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M10 17a7 7 0 1 0 0-14 7 7 0 1 0 0 14M15 15l6 6"/></svg></span><strong>研究员</strong><span>查资料、做比较和总结</span></button></div></section>`,
  schedule:`<section class="panel"><div class="panel-head"><h3>定时计划</h3><button class="primary" data-action="new-schedule">＋ 新建计划</button></div><div class="activity"><div class="activity-row"><span class="activity-bullet">◷</span><div><p><strong>每周一整理销售数据</strong></p><small>下次运行：下周一 09:00 · 已开启</small></div></div><p>让重复工作自动发生。你可以随时暂停或修改计划。</p></div></section>`,
  materials:`<section class="panel"><div class="panel-head"><h3>资料库</h3><button class="secondary" data-action="upload">上传资料</button></div><div class="activity"><div class="activity-row"><span class="activity-bullet">▤</span><div><p><strong>本周销售数据.xlsx</strong></p><small>刚刚生成 · 数据分析员</small></div></div><div class="activity-row"><span class="activity-bullet">▤</span><div><p><strong>产品介绍初稿.docx</strong></p><small>昨天生成 · 内容助手</small></div></div><p>AI 生成的文件会自动出现在这里，打开即可继续处理。</p></div></section>`,
@@ -212,11 +410,44 @@ const viewBodies={
 };
 function openModal(){modal.classList.add('open');setTimeout(()=>$('#task-input').focus(),80)}
 function closeModal(){modal.classList.remove('open')}
-function setView(view){$$('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===view));const names={home:'首页',tasks:'任务',team:'虚拟员工',schedule:'定时计划',materials:'资料库',settings:'设置'};const copy={home:['今天想让 AI\n帮你完成什么？','试着说「帮我把这周的销售数据整理成周报」。'],tasks:['你的任务','这里可以查看、继续和管理所有任务。'],team:['认识你的 AI 员工','选择一个擅长当前工作的角色，开始协作。'],schedule:['让工作按计划发生','把重复的事情交给自动计划，省下时间。'],materials:['你的资料库','所有生成的文件和结果，都在这里找到。'],settings:['把 MultiCC 调整成你的样子','连接模型、管理工作目录和通知偏好。']};const title=copy[view]||copy.home;const h=$('.hero h1');h.innerHTML=title[0].replace('\n','<br>');$('.hero p').textContent=title[1];$('.crumb').textContent=`我的工作空间 / ${names[view]||'首页'}`;$('#view-body').innerHTML=view==='home'?homeBody:(viewBodies[view]||homeBody);if(view!=='home')toast(`已切换到${names[view]||'该功能'}`);$('#sidebar').classList.remove('open')}
-$('#nav').addEventListener('click',e=>{const b=e.target.closest('[data-view]');if(b)setView(b.dataset.view)});
-$$('[data-view]').forEach(b=>{if(!$('#nav').contains(b))b.addEventListener('click',()=>setView(b.dataset.view))});
-document.addEventListener('click',e=>{const a=e.target.closest('[data-action]');if(!a)return;const action=a.dataset.action;if(action==='new-task')openModal();if(action==='close-modal')closeModal();if(action==='dismiss-welcome'){$('#welcome')?.remove();toast('好的，之后也可以在设置里再次查看指南');}if(action==='guide')toast('跟着首页「上手进度」的 3 步即可上手');if(action==='task')toast(`正在打开「${a.dataset.title}」`);if(action==='choose-employee')toast(`已选择${a.dataset.name}，创建任务时会自动使用`);if(action==='new-schedule')toast('新建计划已打开');if(action==='upload')toast('上传资料入口已打开');if(action==='models')toast('模型连接设置已打开');if(action==='search')toast('搜索入口已打开');if(action==='notify')toast('暂时没有新的通知');if(action==='directory')toast('工作目录切换器已打开')});
-$('#task-form').addEventListener('submit',e=>{e.preventDefault();const value=$('#task-input').value.trim();if(!value)return;const row=document.createElement('button');row.className='task';row.dataset.action='task';row.dataset.title=value;row.innerHTML=`<span class="task-dot blue"></span><span class="task-copy"><strong>${value.replace(/[<>]/g,'')}</strong><small>刚刚 · 自动推荐</small></span><span class="task-status">准备中</span><span class="chevron">›</span>`;$('#task-list').prepend(row);$('#empty-note').style.display='none';closeModal();$('#task-input').value='';toast('任务已创建，AI 马上开始工作');});
+function setView(next){
+  view=next;
+  const showIntro=view==='home'&&intro;
+  const showBoard=view==='tasks'||(view==='home'&&!intro);
+  $('.hero-actions .secondary').hidden=!showIntro;
+  $$('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===view));const names={home:'首页',tasks:'任务',team:'虚拟员工',schedule:'定时计划',materials:'资料库',settings:'设置'};const copy={home:['今天想让 AI\n帮你完成什么？','试着说「帮我把这周的销售数据整理成周报」。'],tasks:['你的任务','这里可以查看、继续和管理所有任务。'],team:['认识你的 AI 员工','选择一个擅长当前工作的角色，开始协作。'],schedule:['让工作按计划发生','把重复的事情交给自动计划，省下时间。'],materials:['你的资料库','所有生成的文件和结果，都在这里找到。'],settings:['把 MultiCC 调整成你的样子','连接模型、管理工作目录和通知偏好。']};const title=showBoard?[view==='home'?'工作台':'全部任务','']:copy[view];
+  const h=$('.hero h1');h.innerHTML=title[0].replace('\n','<br>');$('.hero p').textContent=title[1];$('.crumb').textContent=`我的工作空间 / ${view==='home'?(intro?'使用指南':'工作台'):names[view]||'首页'}`;$('#view-body').innerHTML=showIntro?shortcuts+steps+news:showBoard?board+(view==='home'?news:''):viewBodies[view];
+  if(showBoard) setupBoard();
+  $('#sidebar').classList.remove('open');
+  window.scrollTo(0,0);
+}
+setView('home');
+document.addEventListener('click',e=>{
+  const target=e.target.closest('[data-view]');
+  if(target){
+    intro=false;
+    setView(target.dataset.view);
+  }
+});
+document.addEventListener('click',e=>{const a=e.target.closest('[data-action]');if(!a)return;const action=a.dataset.action;if(action==='new-task')openModal();if(action==='close-modal')closeModal();
+  if(action==='dismiss-welcome'||action==='guide'){
+    intro=action==='guide';
+    setView('home');
+  }
+  if(action==='search'){
+    if(!$('.board')){intro=false;setView('tasks')}
+    $('.tools input').focus();
+  }
+  if(action==='choose-employee')$('#employee-input').value=a.dataset.name;if(action==='choose-employee')toast(`已选择${a.dataset.name}，创建任务时会自动使用`);if(action==='new-schedule')toast('新建计划已打开');if(action==='upload')toast('上传资料入口已打开');if(action==='models')toast('模型连接设置已打开');if(action==='notify')toast('暂时没有新的通知');if(action==='directory')toast('工作目录切换器已打开')});
+$('#task-form').addEventListener('submit',e=>{e.preventDefault();const value=$('#task-input').value.trim();if(!value)return;tasks.unshift([value,'准备中，等待开始','我的第一个项目',$('#employee-input').value,'run','刚刚']);
+  intro=false;
+  filter=query='';
+  sort='recent';
+  closeModal();
+  e.target.reset();
+  setView(view==='tasks'?'tasks':'home');
+  toast('已添加到演示任务列表');
+});
 $('#menu').addEventListener('click',()=>$('#sidebar').classList.add('open'));modal.addEventListener('click',e=>{if(e.target===modal)closeModal()});document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal()});
 </script>
 </body>
