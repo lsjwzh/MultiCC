@@ -386,7 +386,47 @@ async fn standalone_role_workers_and_session_bundle_import_and_crud_work_without
         "null-config forked task {null_fork_task_id} missing from /api/air: {air_tasks:?}"
     );
 
-    // Imported session is unbound and directly deletable.
+    // Task deletion must distinguish a historical citation from shared ownership.
+    let created = gateway
+        .send_json(
+            Method::POST,
+            "/api/air/tasks",
+            &json!({"dirId":dir_id,"title":"Cited task","clientMsgId":"citation-1"}),
+        )
+        .await;
+    assert_eq!(created.status(), 200);
+    let cited: Value = created.json().await.unwrap();
+    let task_path = format!(
+        "/api/task-board/tasks/{}",
+        cited["taskId"].as_str().unwrap()
+    );
+
+    // A historical link protects an otherwise unbound session until explicit force.
+    let path = gateway.root.join("data/task_board.json");
+    let mut board = multicc_core::task_domain::repository::read_board_snapshot(&path).unwrap();
+    board["tasks"][&forked_task_id]["refs"] = json!([
+        {"sessionId": imported_id}, {"sessionId": cited["sessionId"]}
+    ]);
+    multicc_core::task_domain::repository::save_board(&path, &mut board, None, false).unwrap();
+    let blocked = gateway
+        .send(Method::DELETE, &format!("/api/sessions/{imported_id}"))
+        .await;
+    assert_eq!(blocked.status(), 409);
+    assert_eq!(
+        blocked.json::<Value>().await.unwrap()["code"],
+        "TASK_HISTORY_REFERENCED"
+    );
+
+    let blocked_task = gateway.send(Method::DELETE, &task_path).await;
+    assert_eq!(blocked_task.status(), 409);
+    assert_eq!(
+        blocked_task.json::<Value>().await.unwrap()["error"],
+        "TASK_HISTORY_REFERENCED"
+    );
+    let removed = gateway
+        .send_json(Method::DELETE, &task_path, &json!({"force":true}))
+        .await;
+    assert_eq!(removed.status(), 200, "{}", removed.text().await.unwrap());
     let del = gateway
         .send(
             Method::DELETE,
@@ -400,16 +440,39 @@ async fn standalone_role_workers_and_session_bundle_import_and_crud_work_without
         "DELETE /api/sessions/{imported_id}?force=1 -> {del_text}"
     );
 
-    // Deleting a session whose history is still referenced by a task (including newly adopted forks)
-    // is safely blocked with 409.
-    for sid in [session_id, forked_id, null_fork_id] {
+    // Bound sessions require explicit force. The directory cascade can also
+    // remove remaining referenced sessions without deleting the project.
+    for sid in [&session_id, &forked_id, &null_fork_id] {
         let blocked = gateway
-            .send(Method::DELETE, &format!("/api/sessions/{sid}?force=1"))
+            .send(Method::DELETE, &format!("/api/sessions/{sid}"))
             .await;
-        assert_eq!(blocked.status(), 409, "expected 409 for {sid}");
+        assert_eq!(blocked.status(), 400);
         assert_eq!(
             blocked.json::<Value>().await.unwrap()["code"],
-            "TASK_HISTORY_REFERENCED"
+            "task_bound_session"
+        );
+    }
+    let forced = gateway
+        .send(
+            Method::DELETE,
+            &format!("/api/sessions/{forked_id}?force=1"),
+        )
+        .await;
+    assert_eq!(forced.status(), 200, "{}", forced.text().await.unwrap());
+    let cascade = gateway
+        .send(
+            Method::DELETE,
+            &format!("/api/directories/{dir_id}?force=1"),
+        )
+        .await;
+    assert_eq!(cascade.status(), 200, "{}", cascade.text().await.unwrap());
+    for sid in [session_id, forked_id, null_fork_id] {
+        assert_eq!(
+            gateway
+                .send(Method::GET, &format!("/api/sessions/{sid}"))
+                .await
+                .status(),
+            404
         );
     }
 }

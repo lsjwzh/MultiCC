@@ -410,7 +410,7 @@
       ...trace.sources.map(source => {
         const full = byKey.get(source.id || `${source.mode}:${source.taskId}`) || source;
         const meta = sourceMetaOf(source);
-        const name = source.taskName || source.taskId;
+        const name = [source.taskName || source.taskId, (full.missing || source.missing) && tt('usageContextMissing', '来源已丢失')].filter(Boolean).join(' · ');
         return `<div class="usage-context-source">${meta ? `<span class="usage-context-kind">${escapeHtml(meta)}</span>` : ''}` +
           `${name || source.mode ? `<strong>${escapeHtml(name)}</strong>` : ''}<code>${escapeHtml(source.path || source.id || source.taskId)}</code>` +
           `${source.reason ? `<small>${escapeHtml(source.reason)}</small>` : ''}${sourceMessagesHtml(full)}${sourceExcerptHtml(full)}</div>`;

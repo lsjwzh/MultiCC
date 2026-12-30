@@ -1474,7 +1474,7 @@ fn worktree_disposal(
     Ok(Some((repo, path, branch)))
 }
 
-async fn check_history_deletion(app: &App, id: &str) -> Result<(), String> {
+async fn check_history_deletion(app: &App, id: &str, force: bool) -> Result<(), String> {
     use multicc_core::task_history_retention::{
         self as policy, MessageSummary, RefusalTaskInput, TaskRefSummary, TaskSummary,
     };
@@ -1503,7 +1503,7 @@ async fn check_history_deletion(app: &App, id: &str) -> Result<(), String> {
             task_id: row.get("taskId").and_then(|v| opt(&js::to_serde(v))),
         }).collect();
         let references = policy::collect_references(&id, &tasks, &messages);
-        if references.is_empty() {
+        if force || references.is_empty() {
             return Ok(());
         }
         let inputs: Vec<_> = references.iter().map(|entry| RefusalTaskInput {
@@ -1578,7 +1578,7 @@ async fn stop_terminal(app: &App, id: &str) -> Result<(), String> {
 async fn delete(app: &App, id: &str, force: bool, scope: DeleteScope) -> Result<Value, String> {
     let record = owner::read_record(app, id).await?;
     ensure_deletable_record(&record, force, &scope)?;
-    check_history_deletion(app, id).await?;
+    check_history_deletion(app, id, force).await?;
     let directory = owner::read_directory(app, text(&record["dirId"])).await?;
     let records = app.session_records()?;
     let preflight = directory.clone();
@@ -1596,7 +1596,7 @@ async fn delete(app: &App, id: &str, force: bool, scope: DeleteScope) -> Result<
     let (pause, _) =
         owner::pause_for_lifecycle(app, id, owner::PausePolicy::CancelActive, directory_cascade)
             .await?;
-    check_history_deletion(app, id).await?;
+    check_history_deletion(app, id, force).await?;
     if record["kind"] == "terminal" {
         stop_terminal(app, id).await?;
     }

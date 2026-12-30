@@ -85,6 +85,7 @@
     function taskDeleteRisks(error) {
       const reasons = new Set([error?.code, error?.message, ...(error?.reasons || [])]);
       return {
+        referenced: reasons.has('TASK_HISTORY_REFERENCED'),
         dirty: reasons.has('task_workspace_dirty'),
         unmerged: reasons.has('task_workspace_unmerged'),
       };
@@ -92,8 +93,9 @@
 
     function confirmRiskyTaskDelete(title, error) {
       const risks = taskDeleteRisks(error);
-      if (!risks.dirty && !risks.unmerged) return false;
+      if (!risks.referenced && !risks.dirty && !risks.unmerged) return false;
       const findings = [
+        ...(risks.referenced ? [t('airDeleteRiskReferenced')] : []),
         ...(risks.dirty ? [t('airDeleteRiskDirty')] : []),
         ...(risks.unmerged ? [t('airDeleteRiskUnmerged')] : []),
       ];
@@ -131,7 +133,7 @@
           await api(path, undefined, 'DELETE');
         } catch (error) {
           const risks = taskDeleteRisks(error);
-          if (!risks.dirty && !risks.unmerged) throw error;
+          if (!risks.referenced && !risks.dirty && !risks.unmerged) throw error;
           if (!confirmRiskyTaskDelete(title, error)) return;
           await api(path, { force: true }, 'DELETE');
         }

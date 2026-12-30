@@ -26,13 +26,20 @@ pub(super) fn lineage(state: &mut Value, id: &str) -> Result<Vec<Value>, String>
     ))
 }
 
-fn linked(task: &Value, record: &Value) -> bool {
+fn owns_session(task: &Value, record: &Value) -> bool {
     let sid = &record["id"];
     !sid.is_null()
         && (task["chatSessionId"] == *sid
             || task["sessionId"] == *sid
-            || task["routing"]["workerSessionId"] == *sid
-            || array(&task["refs"]).iter().any(|r| r["sessionId"] == *sid))
+            || task["routing"]["workerSessionId"] == *sid)
+}
+
+fn linked(task: &Value, record: &Value) -> bool {
+    owns_session(task, record)
+        || (!record["id"].is_null()
+            && array(&task["refs"])
+                .iter()
+                .any(|r| r["sessionId"] == record["id"]))
 }
 
 fn history_cites(
@@ -270,18 +277,30 @@ fn prepare(
     for record in &sessions {
         let sid = text(&record["id"]);
         lifecycle::check_id(sid)?;
-        let shared = !sid.is_empty()
-            && (others.iter().any(|task| linked(task, record))
-                || links.as_array().into_iter().flatten().any(|task| {
-                    !ids.contains(&task["id"])
-                        && (linked(task, record)
-                            || array(&task["historySessionIds"]).contains(&record["id"]))
-                })
-                || rows.iter().any(|row| {
-                    row["workspaceOwnerSessionId"] == record["id"]
-                        && !ids.contains(&row["taskBoundTaskId"])
-                }));
-        if shared || history_cites(root, record, &all, &ids)? {
+        if rows.iter().any(|row| {
+            row["workspaceOwnerSessionId"] == record["id"] && !ids.contains(&row["taskBoundTaskId"])
+        }) {
+            return Ok(Err(reject(409, "shell_workspace_referenced")));
+        }
+        let outside = others.iter().chain(
+            links
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|task| !ids.contains(&task["id"])),
+        );
+        for task in outside {
+            if owns_session(task, record) {
+                return Ok(Err(reject(409, "task_session_shared")));
+            }
+            if req["body"]["force"] != true
+                && (linked(task, record)
+                    || array(&task["historySessionIds"]).contains(&record["id"]))
+            {
+                return Ok(Err(reject(409, "TASK_HISTORY_REFERENCED")));
+            }
+        }
+        if req["body"]["force"] != true && history_cites(root, record, &all, &ids)? {
             return Ok(Err(reject(409, "TASK_HISTORY_REFERENCED")));
         }
         if live.contains(sid)
@@ -528,7 +547,8 @@ async fn delete_paused(app: &Arc<App>, request: Value) -> Result<Value, String> 
             let path = &latest["worktreePath"];
             if !same_session(latest, &expected)
                 || remaining.iter().any(|task| {
-                    linked(task, latest)
+                    owns_session(task, latest)
+                        || (!force && linked(task, latest))
                         || (truth(path)
                             && directory_list::same_worktree_path(&task["worktreePath"], path))
                 })
@@ -539,7 +559,7 @@ async fn delete_paused(app: &Arc<App>, request: Value) -> Result<Value, String> 
                             || (truth(path)
                                 && directory_list::same_worktree_path(&row["worktreePath"], path)))
                 })
-                || history_cites(&root, latest, &remaining, &ids)?
+                || (!force && history_cites(&root, latest, &remaining, &ids)?)
             {
                 return Err("TASK_HISTORY_REFERENCED".into());
             }

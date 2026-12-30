@@ -10,7 +10,9 @@ Set<String> _taskDeleteRisks(Object error) {
   return {error.code, ...error.reasons}
       .where(
         (code) =>
-            code == 'task_workspace_dirty' || code == 'task_workspace_unmerged',
+            code == 'TASK_HISTORY_REFERENCED' ||
+            code == 'task_workspace_dirty' ||
+            code == 'task_workspace_unmerged',
       )
       .toSet();
 }
@@ -158,6 +160,7 @@ Future<bool> deleteAirTaskWithConfirmation({
       return false;
     }
     final findings = [
+      if (risks.contains('TASK_HISTORY_REFERENCED')) t('airDeleteRiskReferenced'),
       if (risks.contains('task_workspace_dirty')) '• 有未提交的代码改动或未跟踪文件',
       if (risks.contains('task_workspace_unmerged')) '• 有尚未合入基分支（如 main）的提交',
     ];
@@ -165,7 +168,11 @@ Future<bool> deleteAirTaskWithConfirmation({
       context: context,
       builder: (dialogContext) => AlertDialog(
         key: ValueKey('$keyPrefix-delete-risk-confirm'),
-        title: const Text('工作区还有未保存的代码'),
+        title: Text(
+          risks.contains('TASK_HISTORY_REFERENCED')
+              ? '其他任务仍引用此会话，仍然删除？'
+              : '工作区还有未保存的代码',
+        ),
         content: Text(
           '${findings.join('\n')}\n\n仍然删除会直接移除 worktree 和分支。MultiCC 会在仓库的 .git/multicc-backups 中备份 Git 能识别的提交、改动和未跟踪文件；Git 忽略的文件不会被备份。',
         ),
