@@ -76,6 +76,8 @@ fn status_message(base: &str, result: &Value) -> String {
                 ""
             };
             format!("✓ 自动提交完成：已合并 {commits} 个提交回基分支{suffix}")
+        } else if let Some(message) = field(result, "message") {
+            format!("✓ 自动提交：{message}")
         } else {
             "✓ 自动提交：没有新提交需要合并".to_owned()
         }
@@ -397,6 +399,10 @@ mod tests {
             status_message("main", &merged),
             "✓ 自动提交完成：已合并 2 个提交回基分支（含本次自动提交）"
         );
+
+        let preserved = json!({"ok":true,"merged":false,"syncedBack":false,
+            "message":"基分支已包含这些改动，已保留分叉的远端提交历史"});
+        assert!(status_message("main", &preserved).contains("已保留分叉的远端提交历史"));
 
         let conflicts = json!({
             "ok": false,

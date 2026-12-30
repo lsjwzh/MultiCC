@@ -258,6 +258,13 @@ impl Checkout {
                 json!({"ok":true,"merged":false,"committed":committed,"message":"没有新提交需要合并"}),
             );
         }
+        // Publish the existing tip, including when it only advances history.
+        // A fetched upstream tip must not acquire a new local merge parent.
+        if count(&self.repo, &format!("{source}..{base_head}")).await? == 0 {
+            return self
+                .publish(&base_head, &source, &source, ahead, committed)
+                .await;
+        }
         let id = random_id::prefixed_id("merge").map_err(|e| e.to_string())?;
         let temp = std::env::temp_dir().join(id);
         fs::create_dir(&temp).await.map_err(|e| e.to_string())?;
@@ -310,9 +317,14 @@ impl Checkout {
         ahead: u64,
         committed: bool,
     ) -> Result<Value, String> {
-        let subject = read(&self.tree, &["log", "-1", "--format=%s", source]).await?;
-        let message = format!("chore(merge): {subject}");
-        if let Err(error) = read(path, &["merge", "--no-ff", "-m", &message, source]).await {
+        // Compare the actual merge result, not just the tips. The base may
+        // contain unrelated changes in addition to a replay of this patch.
+        if let Err(error) = read(
+            path,
+            &["merge", "--no-ff", "--no-commit", "--no-autostash", source],
+        )
+        .await
+        {
             let files = conflicts(path).await;
             let diff = git(
                 path,
@@ -324,29 +336,113 @@ impl Checkout {
             return Ok(json!({"ok":false,"committed":committed,"conflicts":files,
                 "conflictDiff":diff["stdout"].as_str().unwrap_or_default(),"error":error}));
         }
+        if read(path, &["write-tree"]).await? == read(path, &["rev-parse", "HEAD^{tree}"]).await? {
+            return self
+                .sync_equivalent(base_head, source, ahead, committed)
+                .await;
+        }
+        let subject = read(path, &["log", "-1", "--format=%s", source]).await?;
+        let mut title = subject.as_str();
+        while let Some(rest) = title.strip_prefix("chore(merge):") {
+            title = rest.trim_start();
+        }
+        let message = format!("chore(merge): {title}");
+        read(path, &["commit", "-m", &message]).await?;
         let head = read(path, &["rev-parse", "HEAD"]).await?;
-        if checked_branch(&self.repo).await? != self.base_ref()
-            || read(&self.repo, &["rev-parse", "HEAD"]).await? != base_head
-            || !status(&self.repo).await?.is_empty()
-            || operation(&self.repo, OPERATIONS).await?
+        self.publish(base_head, source, &head, ahead, committed)
+            .await
+    }
+
+    async fn unchanged(path: &Path, branch: &str, head: &str) -> Result<bool, String> {
+        Ok(checked_branch(path).await? == branch
+            && read(path, &["rev-parse", "HEAD"]).await? == head
+            && status(path).await?.is_empty()
+            && !operation(path, OPERATIONS).await?)
+    }
+
+    async fn sync_equivalent(
+        &self,
+        base_head: &str,
+        source: &str,
+        ahead: u64,
+        committed: bool,
+    ) -> Result<Value, String> {
+        let mut result = json!({"ok":true,"merged":false,"committed":committed,
+            "syncedBack":false,"reason":"already-integrated","message":"基分支已包含这些改动"});
+        // Never realign a branch containing commits shared with a remote.
+        let range = format!("{base_head}..{source}");
+        let local = read(
+            &self.repo,
+            &["rev-list", "--count", &range, "--not", "--remotes", "--"],
+        )
+        .await?;
+        if local != ahead.to_string() {
+            result["reason"] = json!("remote-history");
+            result["message"] = json!("基分支已包含这些改动，已保留分叉的远端提交历史");
+            return Ok(result);
+        }
+        if !Self::unchanged(&self.repo, &self.base_ref(), base_head).await?
+            || !Self::unchanged(&self.tree, &self.branch_ref(), source).await?
         {
+            return Ok(blocked(
+                "checkout-changed",
+                "checkout changed during integration",
+            ));
+        }
+        // Keep a recovery ref before aligning the clean local session. Git
+        // refuses the checkout if a new base file would overwrite ignored data.
+        result["backup"] = self.backup(source).await?;
+        read(
+            &self.tree,
+            &[
+                "checkout",
+                "--no-overwrite-ignore",
+                "-B",
+                &self.branch,
+                base_head,
+            ],
+        )
+        .await?;
+        result["syncedBack"] = json!(true);
+        Ok(result)
+    }
+
+    async fn backup(&self, source: &str) -> Result<Value, String> {
+        let reference = format!("refs/multicc/sync-backups/{}/{source}", self.branch);
+        read(
+            &self.tree,
+            &["update-ref", "--create-reflog", &reference, source],
+        )
+        .await?;
+        Ok(json!({"ref":reference,"commit":source}))
+    }
+
+    async fn publish(
+        &self,
+        base_head: &str,
+        source: &str,
+        head: &str,
+        ahead: u64,
+        committed: bool,
+    ) -> Result<Value, String> {
+        if !Self::unchanged(&self.repo, &self.base_ref(), base_head).await? {
             return Ok(blocked(
                 "base-changed",
                 "base worktree changed during integration",
             ));
         }
-        read(&self.repo, &["merge", "--ff-only", &head]).await?;
-        let synced = checked_branch(&self.tree).await.ok().as_deref()
-            == Some(self.branch_ref().as_str())
-            && read(&self.tree, &["rev-parse", "HEAD"])
-                .await
-                .ok()
-                .as_deref()
-                == Some(source)
-            && status(&self.tree).await.is_ok_and(|s| s.is_empty())
-            && read(&self.tree, &["merge", "--ff-only", &head])
-                .await
-                .is_ok();
+        let args = [
+            "merge",
+            "--ff-only",
+            "--no-autostash",
+            "--no-overwrite-ignore",
+            head,
+        ];
+        read(&self.repo, &args).await?;
+        let synced = Self::unchanged(&self.tree, &self.branch_ref(), source)
+            .await
+            .unwrap_or(false)
+            && (source == head || read(&self.tree, &args).await.is_ok());
         Ok(
             json!({"ok":true,"merged":true,"committed":committed,"commits":ahead,"syncedBack":synced}),
         )
@@ -392,13 +488,7 @@ impl Checkout {
         if ahead == 0 {
             read(&self.tree, &["merge", "--ff-only", &base]).await?;
         } else {
-            let reference = format!("refs/multicc/sync-backups/{}/{source}", self.branch);
-            read(
-                &self.tree,
-                &["update-ref", "--create-reflog", &reference, &source],
-            )
-            .await?;
-            backup = json!({"ref":reference,"commit":source});
+            backup = self.backup(&source).await?;
             if let Err(error) = read(
                 &self.tree,
                 &["merge", "--no-ff", "--no-edit", "--no-autostash", &base],
@@ -475,3 +565,7 @@ impl Checkout {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "transaction_tests.rs"]
+mod tests;
