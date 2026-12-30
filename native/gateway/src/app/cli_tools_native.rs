@@ -42,6 +42,9 @@ use super::express::{self, RequestCtx};
 use super::App;
 use crate::cli_bin;
 
+#[cfg(target_os = "macos")]
+mod claude_native_recovery;
+
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_FETCH_TIMEOUT: Duration = Duration::from_millis(8000);
 const UPSTREAM_MAX_BODY: usize = 256 * 1024;
@@ -981,6 +984,17 @@ async fn handle_install_or_upgrade(
         exec_command.clone(),
         child_env,
         timeout_ms,
+        #[cfg(target_os = "macos")]
+        (target == "claude" && native.is_string())
+            .then(|| {
+                claude_native_recovery::Recovery::new(
+                    app.clone(),
+                    &cmd_str,
+                    &real_str,
+                    effective_version?,
+                )
+            })
+            .flatten(),
     );
 
     let active = if plan["needActive"] == true {
@@ -1017,8 +1031,12 @@ fn spawn_install_job(
     command_text: String,
     env: HashMap<String, String>,
     timeout_ms: u64,
+    #[cfg(target_os = "macos")] recovery: Option<claude_native_recovery::Recovery>,
 ) {
     tokio::spawn(async move {
+        let budget = Duration::from_millis(timeout_ms);
+        #[cfg(target_os = "macos")]
+        let deadline = tokio::time::Instant::now() + budget;
         #[cfg(windows)]
         let mut cmd = {
             use std::os::windows::process::CommandExt;
@@ -1062,8 +1080,7 @@ fn spawn_install_job(
         let out_task = tokio::spawn(pump_log(state.clone(), job_id.clone(), stdout));
         let err_task = tokio::spawn(pump_log(state.clone(), job_id.clone(), stderr));
 
-        let wait_result =
-            tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await;
+        let wait_result = tokio::time::timeout(budget, child.wait()).await;
         match wait_result {
             Err(_) => {
                 let res = state.request(
@@ -1098,6 +1115,42 @@ fn spawn_install_job(
                 let _ = out_task.await;
                 let _ = err_task.await;
                 let code = status.code().map(Value::from).unwrap_or(Value::Null);
+                #[cfg(target_os = "macos")]
+                let code = if let Some(recovery) =
+                    recovery.filter(|_| status.code().is_some_and(|code| code != 0))
+                {
+                    let job = state.request("jobStatus", &json!({"id": job_id}));
+                    let log = job["response"]["body"]["job"]["logTail"]
+                        .as_str()
+                        .unwrap_or_default();
+                    if claude_native_recovery::is_download_failure(log) {
+                        state.push_log(
+                            &job_id,
+                            "\n[MultiCC] Claude 安装器连接中断，开始从官方发布源分段下载。\n",
+                        );
+                        match tokio::time::timeout_at(deadline, recovery.install(&job_id)).await {
+                            Ok(Ok(())) => {
+                                state.push_log(&job_id, "[MultiCC] 校验通过，已安装目标版本。\n");
+                                Value::from(0)
+                            }
+                            Ok(Err(err)) => {
+                                state.push_log(
+                                    &job_id,
+                                    &format!("[MultiCC] 官方包恢复失败：{err}\n"),
+                                );
+                                code
+                            }
+                            Err(_) => {
+                                state.push_log(&job_id, "[MultiCC] 官方包下载或校验超时。\n");
+                                code
+                            }
+                        }
+                    } else {
+                        code
+                    }
+                } else {
+                    code
+                };
                 #[cfg(unix)]
                 let signal = {
                     use std::os::unix::process::ExitStatusExt;

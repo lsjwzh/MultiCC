@@ -62,6 +62,7 @@ p256 = { version = "0.13", default-features = false, features = ["arithmetic"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+anyhow = "1"
 prost = "0.14"
 tonic = { version = "0.14", default-features = false, features = ["channel"] }
 tonic-prost = "0.14"
