@@ -215,7 +215,7 @@ pub(crate) async fn dispatch_remote(
     });
     let op = match store_admission(app, owner_session, id, key, spec).await {
         Ok(op) => op,
-        Err((status, code, message)) => return error(status, code, &message),
+        Err((status, code, message)) => return error(status, &code, &message),
     };
     if terminal(&op) && !op["crossMachineAdmissionError"].is_null() {
         return error(

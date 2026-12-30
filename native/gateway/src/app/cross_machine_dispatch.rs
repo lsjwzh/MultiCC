@@ -8,6 +8,8 @@
 //! - `POST /api/cross-machine/dispatches/:opId/cancel`
 //! - `POST /api/cross-machine/receipts/ack`
 //! - `GET  /api/cross-machine/receipts/stream` (native Rust SSE with catch-up replay)
+//! - `GET  /api/cross-machine/session-queue/:sid` (read one session's FIFO queue state)
+//! - `POST /api/cross-machine/session-queue/:sid/action` (`insert_queued`/`resolve`/`resume`/… queue rescue)
 //!
 //! Internal loopback push (local-only + active `auth_control` capability):
 //! - `POST /api/__gateway/cross-machine/event`
@@ -327,6 +329,51 @@ pub async fn handle(
                     "op": "cross-machine-ack",
                     "operationId": op_id,
                     "settle": settle,
+                }),
+            )
+            .await
+        }
+        Route::SessionQueueGet => {
+            let Some(sid) = core::session_id_in(&ctx.path) else {
+                return express::json(
+                    ctx,
+                    400,
+                    &json!({ "ok": false, "code": "invalid_session_id", "error": "非法的 session id" }),
+                    &[],
+                );
+            };
+            dispatch_call(
+                app,
+                ctx,
+                &grant,
+                json!({
+                    "op": "cross-machine-session-queue",
+                    "sessionId": sid,
+                }),
+            )
+            .await
+        }
+        Route::SessionQueueActionPost => {
+            let Some(sid) = core::session_id_in(&ctx.path) else {
+                return express::json(
+                    ctx,
+                    400,
+                    &json!({ "ok": false, "code": "invalid_session_id", "error": "非法的 session id" }),
+                    &[],
+                );
+            };
+            let parsed = match read_json_body(ctx, body).await {
+                Ok(v) => v,
+                Err(resp) => return *resp,
+            };
+            dispatch_call(
+                app,
+                ctx,
+                &grant,
+                json!({
+                    "op": "cross-machine-session-queue-action",
+                    "sessionId": sid,
+                    "body": parsed,
                 }),
             )
             .await

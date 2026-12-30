@@ -2,6 +2,11 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## Unreleased
+
+- **Add cross-machine session-queue rescue endpoints**: paired machines can now read a session's FIFO queue state (`GET /api/cross-machine/session-queue/:sid`) and run queue control actions (`POST /api/cross-machine/session-queue/:sid/action` — `insert_queued`/`resolve`/`resume`/`skip`/…, same `confirm: true` contract as the local endpoint) with their machine grant, so a remote dispatcher can revive a session whose consumer died without opening the web UI on the target machine.
+- **Keep dispatched sessions visible in the cross-machine roster**: sessions with non-terminal dispatches parked on them now stay in `GET /api/cross-machine/targets` even when archived, are marked with `parkedDispatches`/`archived`, and are stable-sorted ahead of idle sessions so the capped page can no longer hide sessions that still have queued work.
+
 ## v2.27.28 - Relay host-exec approvals and background jobs, API error policy, and Air employee runtime defaults (2026-12-29)
 
 - **Coordinate host-exec across relay turns**: verify one-time cwd approvals and coordinate background jobs across relay turns in Rust, with hardened approval and background-job handling from code review and ported host-exec test configs passing `data_root`.

@@ -122,6 +122,14 @@ Every action requires `{ "confirm": true }`.
 - `insert_queued` promotes one pending entry to the queue head and wakes the
   scheduler. Native chat requests cancellation of a running turn. The priority
   entry stays pending until the scheduler can safely claim it.
+- Paired machines may run the same operations through the cross-machine grant
+  front door: `GET /api/cross-machine/session-queue/:sid` returns the same
+  queue state, and
+  `POST /api/cross-machine/session-queue/:sid/action` accepts the same
+  actions body (including `confirm: true`). This is the remote rescue path
+  for a session whose consumer died: inspect the queue, `resolve`/`skip` a
+  stranded active entry, then `insert_queued` the pending dispatch so the
+  scheduler claims it again.
 - `reorder_queued` moves one pending entry to a new position
   (`{ entryId, toIndex }`, or `direction: "up" | "down"`). It is ordering only:
   no cancel, no tick, and it leaves the admission `sequence` of every entry

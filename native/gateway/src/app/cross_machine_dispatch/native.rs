@@ -16,14 +16,14 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const RECEIPT: &str = include_str!("../../../../core/src/assets/receipt.txt");
 
 type Reply = (u16, Value);
-type Failure = (u16, &'static str, String);
+type Failure = (u16, String, String);
 
 fn now() -> i64 {
     multicc_core::auth_runtime::now_ms() as i64
 }
 
-fn failure(status: u16, code: &'static str, message: impl Into<String>) -> Failure {
-    (status, code, message.into())
+fn failure(status: u16, code: impl Into<String>, message: impl Into<String>) -> Failure {
+    (status, code.into(), message.into())
 }
 
 fn storage(error: String) -> Failure {
@@ -47,11 +47,18 @@ fn peer_owner(grant: &AuthorizedGrant) -> String {
     format!("__remote_machine__:{}", grant.owner_id)
 }
 
+/// Internal slots that are never dispatch targets regardless of state.
+fn target_hidden_kind(session: &Value) -> bool {
+    matches!(text(session, "type"), "aux" | "gateway" | "commander")
+        || session["taskExecutionSlot"] == true
+        || text(session, "id").ends_with("-gw-chat")
+}
+
+/// Regular dispatch targets: not an internal slot and not archived. Archived
+/// sessions are still admitted when a dispatch is already parked on them (the
+/// roster/admit path passes `|| parked.contains(id)` explicitly).
 fn target_visible(session: &Value) -> bool {
-    !matches!(text(session, "type"), "aux" | "gateway" | "commander")
-        && session["taskExecutionSlot"] != true
-        && session["archived"] != true
-        && !text(session, "id").ends_with("-gw-chat")
+    !target_hidden_kind(session) && session["archived"] != true
 }
 
 async fn read_targets(app: &App) -> Result<(Vec<Value>, Vec<Value>), Failure> {
@@ -71,8 +78,24 @@ async fn targets(app: &App) -> Result<Value, Failure> {
         "id":dir["id"],"name":dir["name"].as_str().or(dir["path"].as_str()).or(dir["id"].as_str()),
         "path":dir["path"],
     })).collect::<Vec<_>>();
+    // Sessions with non-terminal dispatches parked on them must stay visible
+    // even when archived, and must survive the capped page below.
+    let parked = app
+        .orchestration
+        .request("activeDispatchTargets", json!({}))
+        .await
+        .map_err(storage)?;
+    let parked: std::collections::HashSet<&str> = parked["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|sid| sid.as_str())
+        .collect();
     let mut visible = Vec::new();
-    for session in sessions.iter().filter(|row| target_visible(row)).take(60) {
+    for session in sessions
+        .iter()
+        .filter(|row| target_visible(row) || parked.contains(text(row, "id")))
+    {
         let id = text(session, "id");
         let dir = directories.iter().find(|dir| dir["id"] == session["dirId"]);
         let state = app
@@ -80,17 +103,32 @@ async fn targets(app: &App) -> Result<Value, Failure> {
             .request("schedulerQueue", json!({"sessionId":id,"at":now()}))
             .await
             .map_err(storage)?;
+        let busy = matches!(text(&state, "state"), "running" | "frozen" | "waiting");
+        let has_parked = parked.contains(id);
         let mut dto = json!({
             "id":id,"label":session["label"].as_str().or(session["name"].as_str()).unwrap_or(id),
             "kind":session["kind"].as_str().unwrap_or("chat"),"cli":session["cli"],
             "dirId":session["dirId"],"dirName":dir.and_then(|dir| dir["name"].as_str().or(dir["path"].as_str())),
-            "busy": matches!(text(&state,"state"),"running" | "frozen" | "waiting"),
+            "busy": busy,
+            "archived": session["archived"] == true,
         });
         if session["taskBoundTaskId"].is_string() {
             dto["taskId"] = session["taskBoundTaskId"].clone();
         }
-        visible.push(dto);
+        if has_parked {
+            dto["parkedDispatches"] = json!(true);
+        }
+        visible.push((dto, busy || has_parked));
     }
+    // The response page is capped, so stable-sort sessions with live work
+    // (busy scheduler or parked dispatches) ahead of idle ones; they must
+    // never fall off the roster while a remote caller still has work queued.
+    visible.sort_by_key(|(_, boost)| if *boost { 0 } else { 1 });
+    let visible = visible
+        .into_iter()
+        .map(|(dto, _)| dto)
+        .take(60)
+        .collect::<Vec<_>>();
     Ok(json!({"ok":true,"directories":listed,"sessions":visible}))
 }
 
@@ -465,6 +503,47 @@ pub(super) async fn handle(app: &Arc<App>, grant: &AuthorizedGrant, payload: Val
                         Err(failure(409, "invalid_receipt_settle", "回执版本尚未产生"))
                     }
                     _ => Ok(response),
+                }
+            }
+            "cross-machine-session-queue" => {
+                let sid = text(&payload, "sessionId");
+                if sid.is_empty() {
+                    return Err(failure(400, "invalid_session_id", "缺少 sessionId"));
+                }
+                let queue = app
+                    .orchestration
+                    .request("schedulerQueue", json!({"sessionId":sid,"at":now()}))
+                    .await
+                    .map_err(storage)?;
+                Ok(json!({"ok":true,"queue":queue}))
+            }
+            "cross-machine-session-queue-action" => {
+                let sid = text(&payload, "sessionId");
+                if sid.is_empty() {
+                    return Err(failure(400, "invalid_session_id", "缺少 sessionId"));
+                }
+                let answer = crate::app::orchestration_routes::cross_machine_queue_action(
+                    app,
+                    sid,
+                    payload["body"].clone(),
+                )
+                .await
+                .map_err(storage)?;
+                let status = answer["status"].as_u64().unwrap_or(500) as u16;
+                let body = answer["body"].clone();
+                if (200..400).contains(&status) {
+                    Ok(body)
+                } else {
+                    // The local endpoint answers some rejections (e.g.
+                    // confirmation_required) with `error` but no `code`; pass
+                    // whichever field is present so callers see the real code.
+                    let code = body["code"]
+                        .as_str()
+                        .or(body["error"].as_str())
+                        .unwrap_or("session_queue_action_failed")
+                        .to_string();
+                    let error = body["error"].as_str().unwrap_or(&code).to_string();
+                    Err((status, code, error))
                 }
             }
             _ => Err(failure(404, "unknown_operation", "未知跨机操作")),

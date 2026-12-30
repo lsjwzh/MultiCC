@@ -43,6 +43,8 @@ pub enum Route {
     DispatchCancelPost,
     ReceiptsAckPost,
     ReceiptsStreamGet,
+    SessionQueueGet,
+    SessionQueueActionPost,
     InternalEventPost,
     Options,
 }
@@ -84,6 +86,16 @@ const LAYERS: &[Layer] = &[
         method: "GET",
         segments: &["api", "cross-machine", "receipts", "stream"],
         route: Route::ReceiptsStreamGet,
+    },
+    Layer {
+        method: "GET",
+        segments: &["api", "cross-machine", "session-queue", ":sid"],
+        route: Route::SessionQueueGet,
+    },
+    Layer {
+        method: "POST",
+        segments: &["api", "cross-machine", "session-queue", ":sid", "action"],
+        route: Route::SessionQueueActionPost,
     },
     Layer {
         method: "POST",
@@ -155,6 +167,31 @@ pub fn options_share(path: &str) -> Option<String> {
         }
     }
     (!methods.is_empty()).then(|| methods.join(","))
+}
+
+/// Session ids are the same shape MultiCC uses everywhere (`task-…`, lane ids).
+pub fn is_valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 160
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
+/// Extracts the `:sid` segment from `/api/cross-machine/session-queue/:sid[/action]`.
+pub fn session_id_in(path: &str) -> Option<String> {
+    let parts = split_segments(path);
+    if parts.len() >= 4
+        && parts[0].eq_ignore_ascii_case("api")
+        && parts[1].eq_ignore_ascii_case("cross-machine")
+        && parts[2].eq_ignore_ascii_case("session-queue")
+    {
+        let id = parts[3].trim();
+        if is_valid_session_id(id) {
+            return Some(id.to_string());
+        }
+    }
+    None
 }
 
 pub fn operation_id_in(path: &str) -> Option<String> {

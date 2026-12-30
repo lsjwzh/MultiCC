@@ -312,3 +312,68 @@ fn cross_machine_gateway_enforces_grant_multihop_targets_sse_and_internal_cap() 
     assert_eq!(st, 403);
     assert_eq!(body["code"], "local_only");
 }
+
+#[test]
+fn cross_machine_session_queue_rescue_endpoints() {
+    let gw = Gateway::start("queue-rescue");
+    let (grant_a, _grant_a_id) = gw.pair_grant("machine_master_q", "MacBook-Q");
+
+    // 1. The rescue endpoints require the machine grant like every other
+    //    cross-machine route (access token alone is not enough).
+    let (st, body) = gw.request(
+        "GET",
+        "/api/cross-machine/session-queue/task-sync-1",
+        &[("x-access-token", TOKEN)],
+        "",
+    );
+    assert_eq!(st, 403);
+    assert_eq!(body["code"], "machine_grant_required");
+
+    // 2. Queue state is readable with the grant, even for a session the
+    //    scheduler has never seen (initial empty schedule).
+    let (st, body) = gw.request(
+        "GET",
+        "/api/cross-machine/session-queue/task-sync-1",
+        &[("x-multicc-machine-grant", &grant_a)],
+        "",
+    );
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body["ok"], true);
+    assert!(body["queue"].is_object(), "{body}");
+
+    // 3. Actions enforce the same confirmation contract as the local
+    //    /api/sessions/:id/queue/action endpoint.
+    let (st, body) = gw.request(
+        "POST",
+        "/api/cross-machine/session-queue/task-sync-1/action",
+        &[
+            ("x-multicc-machine-grant", &grant_a),
+            ("Content-Type", "application/json"),
+        ],
+        &json!({"action":"insert_queued","entryId":"w1"}).to_string(),
+    );
+    assert_eq!(st, 409, "{body}");
+    assert_eq!(body["code"], "confirmation_required");
+
+    // 4. Unknown actions are rejected exactly like the local endpoint.
+    let (st, body) = gw.request(
+        "POST",
+        "/api/cross-machine/session-queue/task-sync-1/action",
+        &[
+            ("x-multicc-machine-grant", &grant_a),
+            ("Content-Type", "application/json"),
+        ],
+        &json!({"action":"bogus","confirm":true}).to_string(),
+    );
+    assert_eq!(st, 400, "{body}");
+
+    // 5. Malformed session ids never match the grant's route claim, so the
+    //    front door rejects them before any handler runs.
+    let (st, _body) = gw.request(
+        "GET",
+        "/api/cross-machine/session-queue/bad%20id",
+        &[("x-multicc-machine-grant", &grant_a)],
+        "",
+    );
+    assert_eq!(st, 403);
+}

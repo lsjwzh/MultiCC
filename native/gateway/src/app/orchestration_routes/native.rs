@@ -685,6 +685,18 @@ pub(super) async fn http(app: &App, route: Route, request: &Value) -> Result<Val
     Ok(result)
 }
 
+/// Cross-machine rescue entry: run a queue control action exactly like the
+/// local `POST /api/sessions/:id/queue/action` endpoint, but invoked through
+/// the cross-machine grant front door so a paired machine can revive a
+/// session whose consumer died (insert_queued / resolve / resume).
+pub(crate) async fn cross_machine_queue_action(
+    app: &App,
+    session: &str,
+    body: Value,
+) -> Result<Value, String> {
+    queue_action(app, session, &body, body["idempotencyKey"].as_str()).await
+}
+
 fn mutation(mut result: Value) -> Value {
     if result["ok"] == true {
         return answer(200, result);

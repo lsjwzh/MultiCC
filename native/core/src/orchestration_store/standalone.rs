@@ -87,6 +87,29 @@ fn failure(code: &str) -> Value {
     json!({"ok":false,"code":code})
 }
 
+/// Session ids that currently have at least one non-terminal dispatch targeted
+/// at them (`spec.chatId`), regardless of which machine originated it. The
+/// cross-machine roster uses this to keep rescued/archived sessions visible
+/// while work is still parked on them.
+fn active_dispatch_targets(db: &Connection) -> Result<Vec<String>> {
+    let mut stmt = db
+        .prepare_cached(
+            "SELECT DISTINCT json_extract(data_json,'$.spec.chatId') AS sid
+             FROM orchestration_operations
+             WHERE kind='dispatch' AND json_valid(data_json)
+               AND json_extract(data_json,'$.spec.chatId') IS NOT NULL
+               AND status NOT IN ('completed','failed','interrupted','cancelled')
+             ORDER BY sid",
+        )
+        .map_err(err)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, Option<String>>(0))
+        .map_err(err)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(err)?;
+    Ok(rows.into_iter().flatten().collect())
+}
+
 fn dispatch_status(db: &Connection, input: &Value) -> Result<Value> {
     if let Some(id) = input["operationId"].as_str() {
         let op = row(db, "operations", id)?;
@@ -1029,6 +1052,9 @@ pub(super) fn command(store: &mut Store, action: &str, input: &Value) -> Result<
     }
     match action {
         "dispatchStatus" => return dispatch_status(store.conn()?, input),
+        "activeDispatchTargets" => {
+            return Ok(json!({"sessions": active_dispatch_targets(store.conn()?)?}));
+        }
         "dispatchByKey" => return dispatch_by_key(store.conn()?, input),
         "timerDue" | "timerList" => return timers(store.conn()?, action, input),
         "dispatchRecoveryCandidates" => return recovery_candidates(store.conn()?),
@@ -1231,5 +1257,38 @@ mod tests {
             failure_tag(&json!({"status":"completed","errorCategory":"429"})),
             ""
         );
+    }
+
+    #[test]
+    fn active_dispatch_targets_lists_only_non_terminal_targets() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE orchestration_operations (id TEXT PRIMARY KEY,
+                data_json TEXT NOT NULL, kind TEXT, owner_session_id TEXT,
+                status TEXT, updated_at INTEGER) WITHOUT ROWID;",
+        )
+        .unwrap();
+        let op = |id: &str, chat: &str, status: &str| {
+            db.execute(
+                "INSERT INTO orchestration_operations
+                 (id, data_json, kind, owner_session_id, status, updated_at)
+                 VALUES (?1, ?2, 'dispatch', '__remote_machine__:m1', ?3, 0)",
+                params![id, format!(r#"{{"spec":{{"chatId":"{chat}"}}}}"#), status],
+            )
+            .unwrap();
+        };
+        op("op-live-1", "task-live", "admitted");
+        op("op-live-2", "task-live", "queued");
+        op("op-done", "task-done", "completed");
+        op("op-failed", "task-failed", "failed");
+        op("op-null-chat", "", "admitted");
+        db.execute(
+            "UPDATE orchestration_operations SET data_json='{{\"broken\"}}' WHERE id='op-null-chat'",
+            [],
+        )
+        .unwrap();
+        let mut targets = active_dispatch_targets(&db).unwrap();
+        targets.sort();
+        assert_eq!(targets, vec!["task-live".to_string()]);
     }
 }

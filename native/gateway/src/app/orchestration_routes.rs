@@ -9,6 +9,7 @@ mod native;
 mod scheduler;
 
 pub(crate) use native::admission as admit_operation;
+pub(crate) use native::cross_machine_queue_action;
 pub(crate) use native::dispatch;
 pub(crate) use scheduler::{initialize, start, Scheduler};
 
