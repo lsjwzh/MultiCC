@@ -4,6 +4,7 @@ All notable changes to MultiCC are documented in this file.
 
 ## v2.27.29 - Cross-machine queue rescue, Agent build 14 permission guide, and voice settings refinements (2026-12-30)
 
+- **Warn before deleting referenced history**. Web and mobile now warn when deleting a task could break references from other tasks. Context details mark missing sources so readers can tell when the original history is unavailable.
 - **Upgrade macOS MultiCC Agent to build 14**: add a non-activating floating permission guide window (`AgentPermissions.swift`) to help drag MultiCC Agent into System Settings, and refresh the remote-screen/global permission guidance copy across Web and i18n source catalogs.
 - **Refine cross-end voice settings and Whisper presets**: scope inherited `OPENROUTER_API_KEY` credentials strictly to the official OpenRouter endpoint in the Rust gateway, and update Flutter (`2.50.28+232`) and Web Air voice settings, dictation, and composer panels with matching tests.
 - **Simplify Air UI and update newcomer demo**: streamline `air.html`/`air.css`/`air.js` and `air-navigation.css`, and refresh `public/newcomer-demo.html`.
