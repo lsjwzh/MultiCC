@@ -33,6 +33,7 @@
   const AUTO_MODEL_VALUE = '__auto_model__';
   // auto-provider-editor.js 存预设用的 localStorage 键（那个模块没导出这个常量）。
   const PRESET_KEY = 'multicc.autoProvider.presets.v1';
+  const LAST_SMART_RULES_KEY = 'multicc.runConfig.lastSmartRules.v1';
   const DEFAULT_TIERING = 'manual';
   const PRICE_TIERING = 'price';
   const INTELLIGENCE_TIERING = 'intelligence';
@@ -631,6 +632,24 @@
     } catch (_) { return []; }
   }
 
+  function smartRulesPreference(machineId) {
+    const key = machineId ? `${LAST_SMART_RULES_KEY}:${machineId}` : LAST_SMART_RULES_KEY;
+    return {
+      initial(configuredRules, { useLast = false, preferLast = false } = {}) {
+        const configured = typeof configuredRules === 'string' ? configuredRules : null;
+        if (!useLast || (configured !== null && !preferLast)) return configured ?? '';
+        try { return scope()?.localStorage?.getItem(key) ?? configured ?? ''; }
+        catch (_) { return configured ?? ''; }
+      },
+      remember(selection) {
+        const routing = selection.routing;
+        if (routing?.provider !== 'smart' || routing.evaluator === 'local') return;
+        try { scope()?.localStorage?.setItem(key, routing.customRules ?? ''); }
+        catch (_) { /* 浏览器禁用存储时仍可保存运行配置。 */ }
+      },
+    };
+  }
+
   const officialOverride = controlApi.createOfficialOverrideStore({
     storage: () => scope() && scope().localStorage, tt,
   });
@@ -799,7 +818,7 @@
     let allowAutoEffort = true;
     let preferMaxQuota = true;
     let reevalIntervalMs = DEFAULT_REEVAL_INTERVAL_MS;
-    let customRules = '';
+    const rulesPreference = smartRulesPreference(options?.machineId);
     let smartPoolMode = POOL_MODE_EXCLUDE;
     let smartExcluded = new Set();
     let warmingOtherClis = false;
@@ -809,6 +828,9 @@
     let activePresetId = '';
     let jev = null;
     let configuredRouting = config.providerSelection?.routing;
+    let customRules = rulesPreference.initial(configuredRouting?.customRules, {
+      useLast: draft, preferLast: options?.preferLastSmartRules,
+    });
     let loading = false;
     let epoch = 0;
     let loginPolicy;
@@ -1947,7 +1969,7 @@
       evaluator = SMART_EVALUATORS.includes(preset.evaluator) ? preset.evaluator : DEFAULT_EVALUATOR;
       const presetJev = controls.routingFromPresetJev(preset);
       if (presetJev) { configuredRouting = presetJev; if (jev) { jev.element.remove(); jev = null; } }
-      customRules = typeof preset.customRules === 'string' ? preset.customRules : '';
+      customRules = rulesPreference.initial(preset.customRules, { useLast: draft && official });
       if (preset.allowAutoEffort != null) allowAutoEffort = preset.allowAutoEffort !== false;
       if (preset.preferMaxQuota != null) preferMaxQuota = preset.preferMaxQuota !== false;
       if (preset.reevalIntervalMs != null && Number.isFinite(Number(preset.reevalIntervalMs))) {
@@ -2075,6 +2097,7 @@
         await onSaved({ ...binding, cli: primary.cli, provider: primary.providerId, providerSelection: selection,
           model: primary.model || null, effort: null, ...preferences.fields(false), subagent,
           ...(subagentFollowsGlobal(subagent) ? { subagentInherited: true } : {}) });
+        rulesPreference.remember(selection);
         await finishSubagentSync();
         if (built.note) presetStatus.textContent = built.note;
         return;
@@ -2086,6 +2109,7 @@
       }
       await request(base, { ...binding, provider: primary.providerId, providerSelection: selection, model: primary.model || null, ...preferences.fields(false), subagent,
         ...(subagentFollowsGlobal(subagent) ? { subagentInherited: true } : {}) }, 'PATCH');
+      rulesPreference.remember(selection);
       await onSaved();
       await finishSubagentSync();
       if (built.note) presetStatus.textContent = built.note;
@@ -2343,7 +2367,6 @@
       tiering = initialTiering();
       const rt = configuredRouting;
       if (rt && SMART_PREFERENCES.includes(rt.preference)) smartPreference = rt.preference;
-      if (rt && typeof rt.customRules === 'string') customRules = rt.customRules;
       if (rt && SMART_EVALUATORS.includes(rt.evaluator)) evaluator = rt.evaluator;
       else if (rt?.gateway || rt?.endpoint || rt?.provider === 'jev') evaluator = 'jev';
       if (rt && rt.allowAutoEffort != null) allowAutoEffort = rt.allowAutoEffort !== false;
@@ -2422,6 +2445,7 @@
     reorder,
     rowIssue,
     sameSubagentRoute,
+    smartRulesPreference,
     subagentDefaultFor,
     subagentFamily,
     subagentFamilyLabel,

@@ -208,7 +208,7 @@
       const remote = machine?.selected?.() || null;
       window.MultiCCRunConfig.open({ task: { title: t('airNewTask') }, configuration: { ...quickRuntime, cli: quickCli() } },
         remote ? machine.clis() : getData()?.clis, runtime => { quickRuntime = runtime; quickRuntimeDirty = true; renderQuickPills(); },
-        remote ? { request: machine.request } : undefined);
+        { preferLastSmartRules: !quickRuntimeDirty, ...(remote ? { request: machine.request, machineId: remote.id } : {}) });
     }
 
     function openQuickRoles() {
