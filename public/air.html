@@ -230,6 +230,8 @@
         <!-- 这个按钮一直挂着（不随视图藏），所以它没有 hidden。 -->
         <button id="refresh" type="button" aria-label="刷新" data-i18n-aria-label="airRefresh" title="刷新" data-i18n-title="airRefresh"><span class="air-tool-icon" aria-hidden="true">↻</span><span class="air-tool-name" data-i18n="airRefresh">刷新</span></button>
       </div>
+      <!-- 手机端工具栏会折叠，关闭入口始终留在标题行。 -->
+      <button id="chat-close" type="button" title="关闭对话" data-i18n-title="airCloseConversationAria" aria-label="关闭对话" data-i18n-aria-label="airCloseConversationAria">×</button>
     </header>
 
     <p id="air-sync-issue" role="status" aria-live="polite"></p>
@@ -510,31 +512,9 @@
           </form>
         </div>
 
-        <!-- 对话浮层。打开任务不再是「换掉主区」，而是把这一层从下面升上来盖住
-             目录详情 —— 底下的 #empty 既不卸载也不 hidden，只是被盖住，关掉就滑落
-             回去，滚动位置、筛选、展开状态全都还在（对齐 App 的 _ChatSheet：首页
-             永远挂在 Stack 底下，No page swap）。
-
-             桌面默认是一整张浮卡：四周留一圈缝、带玻璃底和投影，目录面板仍能从
-             边缘隐约看见。任务打开时，air.js 把上面的同一个 #task-header 搬进这张
-             卡里；关闭后再放回原位。标题、状态、任务操作因此只有一份 DOM，不会变成
-             「外层页头 + 内层浮窗」两套。展开时只铺满侧栏右侧；手机侧栏本来就是抽屉，
-             所以铺满整个视口。展开态不写进地址、也不记忆。
-
-             帧由 air.js 的 mountFrame 挂进这一层（帧池契约：永远住在 #task-content
-             里、已经挂好的帧不能挪 —— 挪一下整个 iframe 重载，池子攒的热乎气全没）。 -->
+        <!-- 对话铺满主区。保留底下的目录和已挂载的会话帧，只移动共用的任务页头。 -->
         <div id="chat-layer" role="region" aria-label="任务对话" data-i18n-aria-label="airTaskConversation">
-          <!-- 控件挂在浮层内页头的右上角，不占一整行：两个按钮只显示图标。手机仍
-               保留中间的拖柄（往下拖 = 关掉），透明命中层不参与 iframe 的排版。 -->
-          <header id="chat-bar">
-            <span id="chat-bar-handle" aria-hidden="true"></span>
-            <button id="chat-expand" type="button" aria-pressed="false" title="展开浮层" data-i18n-title="airExpandLayer" aria-label="展开浮层" data-i18n-aria-label="airExpandLayer">
-              <span class="chat-bar-glyph" aria-hidden="true">⤢</span><span class="chat-bar-label" data-i18n="airExpand">展开</span>
-            </button>
-            <button id="chat-close" type="button" title="关闭对话，回到目录详情" data-i18n-title="airCloseConversation" aria-label="关闭对话" data-i18n-aria-label="airCloseConversationAria">
-              <span class="chat-bar-glyph" aria-hidden="true">×</span>
-            </button>
-          </header>
+          <div id="chat-bar" aria-hidden="true"><span id="chat-bar-handle"></span></div>
           <iframe id="conversation" title="任务对话" data-i18n-title="airTaskConversation" hidden></iframe>
         </div>
 

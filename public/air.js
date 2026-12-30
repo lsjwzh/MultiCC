@@ -1244,9 +1244,7 @@
     frame.hidden = true;
   }
 
-  /* 帧永远住在 #chat-layer 里（#chat-bar 下面那一格），而 #chat-layer 又只在
-     #task-content 之内活动 —— 所以帧的几何仍然由内容区决定：浮层盖住目录详情、
-     展开时盖住页头，帧跟着一起长，不需要谁再去量一次。
+  /* 帧始终挂在主区的 #chat-layer 内，由容器决定尺寸。
      这里原来在「#conversation 已经被交回池子（id 摘掉了）、池子里又没有这个任务的
      帧」时落到 document.body.append(frame)。body 是横向 flex，而 iframe 的固有宽度
      300px 作为 flex 项的 min-width:auto 压不下去 —— 那一行于是被分成 main 93px +
@@ -1322,15 +1320,8 @@
     evictFrames();
   }
 
-  /* ── 对话浮层：打开任务 = 把这一层升上来，不是换掉底页 ──
-     底页（#empty 的目录详情）一直在，所以「关掉对话」是把这一层滑落回去，
-     「换一个任务」只是把这一层里的帧换人 —— 两条路都不必重建底页，切换于是
-     只有一步的距离：侧栏点一下就是换台。桌面展开只覆盖侧栏右边的主界面；手机
-     因为侧栏已经收进抽屉，展开才是真满屏。展开态不落盘、不写地址：刷新回来
-     还是浮层，跟 App 的 sheet 不记忆展开一样。
-
-     下面这两个开关必须成对出现在每一次 render 里（render 是唯一的落点）：
-     谁都不该自己去 add('is-open')。 */
+  /* 对话覆盖主区，关闭后回到底页。切换任务只更换会话帧。
+     由 render 统一调用开关并协调帧缓存。 */
   const CHAT_SLIDE_MS = 260;      // 与 air.css 里 #chat-layer 的过渡时长一致
   let _chatParkTimer = null;
 
@@ -1349,7 +1340,6 @@
      那之前重新打开同一个任务（快路径 + cancelChatPark）它就是热的、不重载。 */
   function closeChatLayer() {
     const layer = $('chat-layer');
-    setChatExpanded(false);
     if (!layer) return;
     cancelChatPark();
     layer.style.transform = '';
@@ -1370,28 +1360,6 @@
     }, CHAT_SLIDE_MS);
   }
 
-  function setChatExpanded(expanded) {
-    const layer = $('chat-layer');
-    if (!layer) return;
-    layer.classList.toggle('is-expanded', expanded);
-    const button = $('chat-expand');
-    if (button) {
-      button.setAttribute('aria-pressed', expanded ? 'true' : 'false');
-      const action = expanded ? t('airCollapseLayer') : t('airExpandLayer');
-      button.title = action;
-      button.setAttribute('aria-label', action);
-      const text = button.querySelector('.chat-bar-label');
-      if (text) text.textContent = expanded ? t('airCollapse') : t('airExpand');
-    }
-    // 展开是要连页头一起盖掉的，详情抽屉（z-index 15）就更是底下的东西了：
-    // 先收掉，免得它从浮层边上露出一条。
-    if (expanded) closeDetails();
-  }
-
-  function isChatExpanded() { return $('chat-layer')?.classList.contains('is-expanded') ?? false; }
-
-  function toggleChatExpanded() { setChatExpanded(!isChatExpanded()); }
-
   /* 关掉对话回到目录详情。从目录详情点进来的那些（airChat 标记）直接退回去 ——
      后退键和「关闭」于是是同一条路：回到刚才那一页，而不是在历史里多留一条
      一模一样的目录详情（点十次任务就得多按十次后退，那正是「换台不是换页」
@@ -1409,16 +1377,13 @@
     history.back();
   }
 
-  /* 手机上这一层是 App 那个底部 sheet 的等价物：往下拖 = 关掉对话。拖到一半
-     放开就弹回去，超过四分之一才认。桌面按钮组也能当拖动起点，但按钮自身仍只点。 */
+  // 手机端仍可下拉拖柄返回母页面。
   function wireChatBar() {
     const bar = $('chat-bar');
     const layer = $('chat-layer');
     if (!bar || !layer) return;
     let dragging = false, fromY = 0, offset = 0;
     bar.addEventListener('pointerdown', event => {
-      // 按钮上按下的是「点」，不是「拖」。
-      if (event.target.closest('button')) return;
       dragging = true;
       fromY = event.clientY;
       offset = 0;
@@ -1946,9 +1911,6 @@
   // 帧的 load 接线都在 wireConversationFrame 里：池子里的每个帧都要接，不只是最初这一个。
   wireConversationFrame($('conversation'));
   dismissOnFrame();
-  // 浮层自己的两颗按钮与拖柄。按钮走 click 而不是 pointerup：拖柄认的是位移，
-  // 按钮认的是「点」，混在一起会让「按住展开键稍微划一下」变成拖拽。
-  $('chat-expand').onclick = toggleChatExpanded;
   $('chat-close').onclick = dismissChat;
   wireChatBar();
   // 回到桌面宽度，工具又摆回那一行（浮层的样式只在 760px 以下生效）。留着这个类
@@ -2115,12 +2077,7 @@
       if (paletteOpen) { closePalette(); return; }
       if ($('task-header').classList.contains('options-open')) { closeOptions(); return; }
       if (document.querySelector('#task-pins .pin-tab.is-open')) { closePinPanels(); return; }
-      // 对话浮层也在这条链上，而且是最后让位的那一层：展开态先收回默认（页头回来），
-      // 再 Esc 才关掉整个对话 —— 跟「一层一层地退」一个意思，只是这一层自己有两档。
-      if (isChatExpanded()) { setChatExpanded(false); return; }
-      // 任务详情是挂在页头右边、压在对话浮层上面的一格（z-index 15 > 浮层 14），
-      // 也是刚刚才点开的那一层：最后打开的最先退，所以它排在对话前面。反过来先关
-      // 掉背后的对话，这一格还留在原地 —— 看上去就像 Esc 什么都没关。
+      // 先关闭右侧详情，再退出任务。
       if (!$('task-details').hidden) { closeDetails(); return; }
       if (taskId) { dismissChat(); return; }
       closeNav(); closeDetails(); frameMoreController()?.close(); $('chat-more').setAttribute('aria-expanded', 'false');
