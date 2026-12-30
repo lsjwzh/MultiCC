@@ -451,6 +451,7 @@ class _AirTasksViewState extends State<AirTasksView>
     } on SessionDeleteBlockedException catch (blocked) {
       if (!mounted) return;
       final findings = [
+        if (blocked.referenced) t('airDeleteRiskReferenced'),
         if (blocked.dirty) t('airDeleteRiskDirty'),
         if (blocked.unmerged) t('airDeleteRiskUnmerged'),
       ].join('\n');
@@ -1249,7 +1250,7 @@ class _AirTasksViewState extends State<AirTasksView>
         backgroundColor: AppColors.panel,
         title: Text('删除工作区「${directory.name}」？'),
         content: const Text(
-          '工作区会从列表移除，它名下的会话与 worktree 也会一起删除；磁盘上的项目文件夹本身不会被删除。此操作不可撤销。',
+          '工作区会从列表移除，它名下的会话与 worktree 也会一起删除；磁盘上的项目文件夹本身不会被删除。其他任务引用的原文将无法查看，已有快照可能不完整。此操作不可撤销。',
         ),
         actions: [
           TextButton(

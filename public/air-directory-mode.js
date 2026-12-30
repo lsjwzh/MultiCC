@@ -274,6 +274,7 @@
       } catch (error) {
         const reasons = new Set([error?.code, error?.message, ...(error?.reasons || [])]);
         const findings = [
+          ...(reasons.has('TASK_HISTORY_REFERENCED') || reasons.has('task_history_referenced') ? [translate('airDeleteRiskReferenced')] : []),
           ...(reasons.has('dirty') ? [translate('airDeleteRiskDirty')] : []),
           ...(reasons.has('unmerged') ? [translate('airDeleteRiskUnmerged')] : []),
         ];

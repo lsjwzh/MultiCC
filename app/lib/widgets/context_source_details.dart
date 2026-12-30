@@ -329,8 +329,10 @@ class ContextTraceSection extends StatelessWidget {
       childrenPadding: const EdgeInsets.only(left: 8, bottom: 4),
       dense: true,
       title: Text(
-        (source['taskName'] ?? source['taskId'] ?? source['id'] ?? '')
-            .toString(),
+        [
+          source['taskName'] ?? source['taskId'] ?? source['id'] ?? '',
+          if (source['missing'] == true) t('usageContextMissing'),
+        ].join(' · '),
         style: const TextStyle(color: Color(0xFF4a6076), fontSize: 12),
       ),
       subtitle: Text(

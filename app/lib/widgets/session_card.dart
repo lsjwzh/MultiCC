@@ -1056,17 +1056,29 @@ class SessionCard extends StatelessWidget {
     }
   }
 
-  Future<void> _confirmDelete(BuildContext context) async {
+  Future<void> _confirmDelete(
+    BuildContext context, {
+    SessionDeleteBlockedException? blocked,
+  }) async {
     final confirm = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         backgroundColor: const Color(0xFFffffff),
         title: Text(
-          t('deleteSessionConfirm'),
+          t(blocked == null ? 'deleteSessionConfirm' : 'deleteTerminalRiskTitle'),
           style: const TextStyle(color: Color(0xFF20364d)),
         ),
         content: Text(
-          t('deleteSessionBody', {'id': session.id}),
+          blocked == null
+              ? t('deleteSessionBody', {'id': session.id})
+              : t('deleteTerminalRiskBody', {
+                  'id': session.id,
+                  'findings': [
+                    if (blocked.referenced) t('airDeleteRiskReferenced'),
+                    if (blocked.dirty) t('airDeleteRiskDirty'),
+                    if (blocked.unmerged) t('airDeleteRiskUnmerged'),
+                  ].join('\n'),
+                }),
           style: const TextStyle(color: Color(0xFF233249)),
         ),
         actions: [
@@ -1087,6 +1099,18 @@ class SessionCard extends StatelessWidget {
         ],
       ),
     );
-    if (confirm == true) mgr.deleteSession(session.id);
+    if (confirm != true || !context.mounted) return;
+    try {
+      await mgr.deleteSession(session.id, force: blocked != null);
+    } catch (error) {
+      if (!context.mounted) return;
+      if (blocked == null && error is SessionDeleteBlockedException) {
+        await _confirmDelete(context, blocked: error);
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('$error')),
+      );
+    }
   }
 }

@@ -53,6 +53,7 @@ class SessionDeleteBlockedException implements Exception {
   final String message;
   final List<String> reasons;
 
+  bool get referenced => reasons.contains('task_history_referenced');
   bool get dirty => reasons.contains('dirty');
   bool get unmerged => reasons.contains('unmerged');
 
@@ -270,7 +271,12 @@ class SessionService {
         .map((e) => '$e')
         .toList();
     final message = body?['error']?.toString() ?? '${res.statusCode}';
-    if (reasons.any((reason) => reason == 'dirty' || reason == 'unmerged')) {
+    if (reasons.any(
+      (reason) =>
+          reason == 'dirty' ||
+          reason == 'unmerged' ||
+          reason == 'task_history_referenced',
+    )) {
       throw SessionDeleteBlockedException(message, reasons);
     }
     throw Exception(message);

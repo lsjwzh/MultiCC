@@ -112,7 +112,7 @@ test('a verified trace adds a compact source link and an honest managed-only sco
   const trace = {
     traceId: 'sr-1',
     currentTask: { taskId: 'tsk-current', taskName: '当前任务' },
-    sources: [{ taskId: 'tsk-source', taskName: '<source>', mode: 'refilled', messageCount: 2, estimatedTokens: 300 }],
+    sources: [{ taskId: 'tsk-source', taskName: '<source>', missing: true, mode: 'refilled', messageCount: 2, estimatedTokens: 300 }],
     managedOnly: true,
   };
   const bar = fakeElement();
@@ -123,7 +123,7 @@ test('a verified trace adds a compact source link and an honest managed-only sco
   bar.fire('click');
   assert.match(panel.innerHTML, /本轮引用来源/);
   assert.match(panel.innerHTML, /按需补取/);
-  assert.match(panel.innerHTML, /&lt;source&gt;/);
+  assert.match(panel.innerHTML, /&lt;source&gt; · 来源已丢失/);
   assert.match(panel.innerHTML, /不属于逐 token 拆分/);
 });
 

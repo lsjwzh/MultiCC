@@ -81,9 +81,13 @@ pub(super) fn registry(
             tasks.shell_view(shell_id, &source)
         }
         Some("select-target") => {
-            let board = multicc_core::task_domain::repository::read_board_snapshot(&root.join("task_board.json"))?;
+            let board = multicc_core::task_domain::repository::read_board_snapshot(
+                &root.join("task_board.json"),
+            )?;
             let shell = tasks.shell_record(shell_id)?;
-            let source = shell["sourceSessionId"].as_str().and_then(|id| store::lookup(&all, id))
+            let source = shell["sourceSessionId"]
+                .as_str()
+                .and_then(|id| store::lookup(&all, id))
                 .map_or(Value::Null, js::to_serde);
             let task = request["taskId"].as_str().unwrap_or_default();
             tasks.select_chat_shell_target(&json!({"shellId":shell_id,"taskId":request["taskId"],
@@ -121,9 +125,32 @@ pub(super) fn registry(
                 "deleted": deleted,
             }))
         }
-        Some("context") => tasks.shell_context_trace(&json!({
-            "sessionId":request["sessionId"], "receiptId":request["traceId"], "includeMessages":request["includeMessages"]
-        })),
+        Some("context") => {
+            let mut trace = tasks.shell_context_trace(&json!({
+                "sessionId":request["sessionId"], "receiptId":request["traceId"], "includeMessages":request["includeMessages"]
+            }))?;
+            // Resolve availability at inspection time without rewriting stored excerpts.
+            let board = multicc_core::task_domain::repository::read_board_snapshot(
+                &root.join("task_board.json"),
+            )?;
+            for source in trace["sources"].as_array_mut().into_iter().flatten() {
+                let Some(id) = source["taskId"].as_str() else {
+                    continue;
+                };
+                let indexed = &board["tasks"][id];
+                let stored = tasks.delivery_record("task", id)?;
+                let session = indexed["chatSessionId"]
+                    .as_str()
+                    .or_else(|| stored["sessionId"].as_str());
+                if (indexed.is_null() && stored.is_null())
+                    || session
+                        .is_some_and(|sid| !sid.is_empty() && store::lookup(&all, sid).is_none())
+                {
+                    source["missing"] = json!(true);
+                }
+            }
+            Ok(trace)
+        }
         Some("links") => {
             let shell = tasks.shell_record(shell_id)?;
             let task_id = request["taskId"]
@@ -136,9 +163,7 @@ pub(super) fn registry(
             }
             let link_id = format!("{shell_id}:{task_id}");
             let body = json!({"shellId": shell_id, "taskId": task_id}).to_string();
-            tasks.run(
-                &json!({"op":"set","kind":"link","id":link_id,"body":body}).to_string(),
-            )?;
+            tasks.run(&json!({"op":"set","kind":"link","id":link_id,"body":body}).to_string())?;
             let source = shell["sourceSessionId"]
                 .as_str()
                 .and_then(|id| store::lookup(&all, id))

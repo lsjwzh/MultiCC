@@ -812,13 +812,13 @@ async fn native_scope_reports_verified_reference_and_refuses_wrong_owner_or_corr
         "receipt",
         "sr_trace",
         serde_json::json!({"id":"sr_trace",
-        "taskId":"tsk_bound","shellId":"shell-bound","contextSeedSnapshotIds":[hash]}),
+        "taskId":"tsk_bound","shellId":"shell-bound","contextSeedSnapshotIds":[hash,"missing-snapshot"]}),
     );
     let fetch = |id| {
         native_shell_request(
             &gateway,
             "GET",
-            &format!("/api/sessions/{id}/context?traceId=sr_trace&includeMessages=1"),
+            &format!("/api/sessions/{id}/context?traceId=sr_trace&include=messages"),
             Value::Null,
         )
     };
@@ -826,6 +826,13 @@ async fn native_scope_reports_verified_reference_and_refuses_wrong_owner_or_corr
     assert_eq!(status, 200, "{report}");
     assert_eq!(report["sources"][0]["taskId"], "tsk_source");
     assert_eq!(report["sources"][0]["messageCount"], 2);
+    assert_eq!(report["sources"][0]["missing"], true);
+    assert_eq!(
+        report["sources"][0]["messages"][1]["content"],
+        "verified source reply"
+    );
+    assert_eq!(report["sources"][1]["missing"], true);
+    assert_eq!(report["sources"][1]["id"], "missing-snapshot");
     assert_eq!(fetch("native").0, 404);
     snapshot["messages"][1]["content"] = serde_json::json!("tampered");
     snapshot["hash"] = serde_json::json!("bad-digest");

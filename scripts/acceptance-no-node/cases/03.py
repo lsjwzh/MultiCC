@@ -240,10 +240,9 @@ def _run_task_bound(ctx):
         guard = api(ctx,"DELETE",session,status=400)
         ctx.require(guard["code"] == "task_bound_session" and guard["taskId"] == task,
                     "bound room identifies its owner on direct delete")
-        retention = api(ctx,"DELETE",session+"?force=1",status=409)
-        ctx.require(retention["code"] == "TASK_HISTORY_REFERENCED" and task in retention["taskIds"],
-                    "task history remains protected even on force delete")
-        ctx.require(api(ctx,"DELETE",f"/api/task-board/tasks/{task}")["deleted"],"owning task disposed room")
+        ctx.require(api(ctx,"DELETE",session+"?force=1")["forced"],"explicit force removes referenced history")
+        api(ctx,"GET",session,status=404)
+        ctx.require(api(ctx,"DELETE",f"/api/task-board/tasks/{task}")["deleted"],"owning task remains deletable")
         api(ctx,"GET",session,status=404)
         ctx.restart()
         api(ctx,"GET",session,status=404)

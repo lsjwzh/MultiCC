@@ -426,6 +426,7 @@ impl TaskStore {
                     continue;
                 }
                 let Some(wire) = self.verified_reference(id)? else {
+                    sources.push(json!({"id":id,"mode":mode,"missing":true,"messageCount":0}));
                     continue;
                 };
                 let snapshot = js::to_serde(&wire);
