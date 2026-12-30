@@ -220,3 +220,47 @@ test('every bridge owns reconnect generation and cannot reconnect after stop', a
 // 那个模块随旧页删掉了，Air 侧的同名功能在 air-ops.js，由 tests/test-air-ops.js 盯着。
 // 旧页那份 APK 面板比 Air 的多一层「本地没有就去 GitHub Release 找」的回退，它跟着
 // 页面一起退场了 —— 不是搬家漏了，是一并删了。
+
+test('voice settings distinguish the active recognizer, local runtime, model files and refinement', async () => {
+  const { context } = browserContext();
+  const nodes = [];
+  context.t = (key, args) => args?.message || key;
+  context.document.createElement = tag => {
+    const node = fakeElement();
+    node.tagName = tag; node.dataset = {};
+    node.append = (...children) => children.forEach(child => {
+      child.parentElement = node;
+      node.appendChild(child);
+    });
+    node.closest = () => node.parentElement.parentElement;
+    nodes.push(node);
+    return node;
+  };
+  const el = id => nodes.find(node => node.id === id);
+  context.document.getElementById = el;
+  vm.runInContext(read('public/air-voice.js'), context);
+  const local = {
+    libraryFound: true, sherpaVersion: '1.13.4', modelsPresent: true,
+    loaded: false, model: 'sense-voice-funasr-nano', download: { state: 'ready' },
+  };
+  const config = {
+    asr: { provider: 'codex', status: { local, codex: { ready: true } } },
+    tts: { provider: 'edge', status: { edge: { ready: true } } },
+  };
+  await context.MultiCCAirVoice.render(fakeElement(), {
+    api: async url => url === '/api/settings/voice' ? config
+      : url === '/api/aux/config' ? { model: 'helper-test' } : {},
+  });
+  assert.equal(el('air-voice-error').textContent, '');
+  assert.equal(el('asr-provider').value, 'codex');
+  assert.equal(el('asr-offline').open, false);
+  const facts = () => el('voice-runtime-facts').children.map(node => node.children[1].textContent);
+  assert.deepEqual(facts(), ['sherpa-onnx · 1.13.4', 'airVoiceLocalModelSenseVoiceName', 'voiceInstalled', 'voiceNotLoaded']);
+  assert.equal(el('voice-aux-model').textContent, 'helper-test');
+  local.loaded = true;
+  await context.MultiCCAirVoice.refresh();
+  assert.equal(facts().at(-1), 'voiceLoaded');
+  delete local.libraryFound;
+  await context.MultiCCAirVoice.refresh();
+  assert.equal(facts()[0], 'sherpa-onnx · voiceUnknown');
+});
