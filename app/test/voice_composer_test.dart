@@ -265,16 +265,17 @@ void main() {
     await _drain(tester);
     expect(find.text('你好世界'), findsOneWidget);
 
+    fake!.refinedText = '你好，世界！';
     await tester.tap(find.text(t('voiceSubmit')));
     await _drain(tester);
 
-    expect(find.byType(VoiceDictationHud), findsNothing);
+    expect(find.textContaining(t('aiRefine')), findsOneWidget);
     expect(
       tester
           .widget<TextField>(find.byKey(const Key('chat-message-input')))
           .controller!
           .text,
-      '写一句：\n你好世界',
+      '写一句：\n你好，世界！',
     );
 
     await tester.pumpWidget(const SizedBox.shrink());
@@ -315,7 +316,7 @@ void main() {
     await tester.tap(find.text(t('voiceSubmit')));
     await _drain(tester);
 
-    expect(find.byType(VoiceDictationHud), findsNothing);
+    expect(find.text(t('voiceRefineFallback')), findsOneWidget);
     expect(
       tester.widget<TextField>(find.byType(TextField)).controller!.text,
       '写一句：\n你好世界',
@@ -366,9 +367,13 @@ void main() {
     await tester.tap(find.byType(VoiceMicButton));
     await _drain(tester);
 
-    // /ws/voice 起不来 → 静默回退到整段录音（与会话页同一条退路：不弹 HUD，
-    // 直接开录）。
+    // 失败后麦克风关闭，只有明确选择整段录音才重开。
     expect(find.byType(VoiceDictationHud), findsNothing);
+    expect(clip.recording, isFalse);
+    expect(find.text(t('voiceStreamStopped')), findsOneWidget);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(t('voiceRecordClip')));
+    await _drain(tester);
     expect(clip.recording, isTrue);
 
     // 再点一下收尾 → 弹出原文面板 → 用原文填进草稿（空格相接，同会话页退路）。
@@ -490,7 +495,7 @@ void main() {
     expect(clipBuilds, 0);
     expect(ctrl1.hasInitializedClip, isFalse);
 
-    // 2) 回退路径：流式听写 start() 返回 false 时才懒建 _clip 并开始录音。
+    // 2) 回退路径：只在主动选择整段录音后懒建 _clip。
     final failFake = _FakeDictation(settings: settings)..startResult = false;
     final target2 = TextEditingController();
     final ctrl2 = VoiceComposerController(
@@ -518,6 +523,11 @@ void main() {
       ),
     );
     await tester.tap(find.text('fallback-mic'));
+    await _drain(tester);
+    expect(clipBuilds, 0);
+    expect(ctrl2.isRecording, isFalse);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(t('voiceRecordClip')));
     await _drain(tester);
     expect(clipBuilds, 1);
     expect(ctrl2.hasInitializedClip, isTrue);

@@ -691,6 +691,9 @@ void main() {
         final service = VoiceDictationService(
           settings: settings,
           httpClient: MockClient((req) async {
+            if (req.url.path != '/api/auth/ws-ticket') {
+              return http.Response('{}', 200);
+            }
             ticketCalls++;
             return http.Response(
               '{"ticket":"t$ticketCalls","path":"/ws/voice"}',
@@ -767,6 +770,61 @@ void main() {
   });
 
   group('VoiceDictationService autoRefine', () {
+    for (final changed in [false, true]) {
+      test('Codex partial preview and done (changed=$changed)', () async {
+        final settings = await _setupSettings();
+        final mic = _FakeMicHarness();
+        late final _FakeChannel channel;
+        final requests = <String>[];
+        final finalText = changed ? '新全文' : '原文';
+        final service = VoiceDictationService(
+          settings: settings,
+          partialRefineDebounce: const Duration(milliseconds: 10),
+          finalGrace: const Duration(milliseconds: 5),
+          codexFinalGrace: const Duration(milliseconds: 500),
+          httpClient: MockClient((req) async {
+            if (req.url.path == '/api/auth/ws-ticket') {
+              return http.Response('{"ticket":"t1","path":"/ws/voice"}', 200);
+            }
+            final raw = jsonDecode(req.body)['raw'] as String;
+            requests.add(raw);
+            if (raw == '新全文') return http.Response('{}', 503);
+            return http.Response(
+              jsonEncode({'ok': true, 'text': '润色稿'}),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }),
+          channelFactory: (_) => channel = _FakeChannel(
+            onClientSend: (data) {
+              if (data is! String) return;
+              final type = jsonDecode(data)['type'];
+              if (type == 'start') {
+                channel.sendJson({'type': 'ready', 'provider': 'codex'});
+              } else if (type == 'stop') {
+                Timer(const Duration(milliseconds: 40), () {
+                  channel.sendJson({'type': 'done', 'text': finalText});
+                });
+              }
+            },
+          ),
+          micOpener: mic.open,
+        );
+        addTearDown(service.dispose);
+        expect(await service.start(), isTrue);
+        channel.sendJson({'type': 'partial', 'text': '原'});
+        channel.sendJson({'type': 'partial', 'text': '原文'});
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(service.refined, '润色稿');
+        channel.sendJson({'type': 'final', 'text': '原文'});
+        await Future<void>.delayed(Duration.zero);
+        final result = await service.commit();
+        expect(requests, ['原文', if (changed) '新全文']);
+        expect(result.raw, finalText);
+        expect(result.text, changed ? '新全文' : '润色稿');
+      });
+    }
+
     test('defaults to autoRefine=true, refines on final debounce, and commits refined text', () async {
       final settings = await _setupSettings();
       final mic = _FakeMicHarness();
@@ -1148,6 +1206,9 @@ void main() {
           finalGrace: const Duration(milliseconds: 300),
           pollInterval: const Duration(milliseconds: 10),
           httpClient: MockClient((req) async {
+            if (req.url.path != '/api/auth/ws-ticket') {
+              return http.Response('{}', 200);
+            }
             ticketCalls++;
             return http.Response(
               '{"ticket":"t$ticketCalls","path":"/ws/voice"}',

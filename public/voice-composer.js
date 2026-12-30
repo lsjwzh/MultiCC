@@ -10,7 +10,7 @@
   //
   // Two dictation paths, unchanged from the Chat page:
   //   • streaming (VoiceStream over /ws/voice) with the floating HUD, debounced
-  //     AI refine, and commit-replaces-input, when the server reports a local
+  //     AI refine, and commit-replaces-input, when the server reports a compatible
   //     streaming ASR; and
   //   • legacy one-shot recording (MediaRecorder or the native bridge) that
   //     uploads to /api/voice/stt and opens the refine panel.
@@ -164,6 +164,23 @@
     let hudRefineTimer = null;
     let hudRefineSeq = 0;
     let asrStreamingAvailable = false;
+    let availability;
+    let finishStop;
+    let committing = false;
+
+    function acceptFinal(text) {
+      if (!text || (text === hudRawFinal && !hudRawPartial)) return;
+      hudRawFinal = text;
+      hudRawPartial = '';
+      renderHudRaw();
+      // A previous rewrite cannot be used for a different transcript.
+      hudRefineSeq++;
+      hudRefineAbort?.abort();
+      hudRefined = '';
+      if (hudRefinedText) hudRefinedText.textContent = '';
+      hud?.classList.remove('has-refined');
+      scheduleHudRefine();
+    }
 
     function renderHudRaw() {
       if (!hudRawText || doc.activeElement === hudRawText) return;
@@ -241,6 +258,8 @@
     }
 
     function invalidateVoiceStart() {
+      finishStop?.(false);
+      committing = false;
       voiceStartGeneration++;
       voiceStartPhase = 'idle';
       voiceStartPromise = null;
@@ -302,6 +321,7 @@
     }
 
     function startStreamingVoice() {
+      if (committing) return;
       if (!hud) { startRecording(); return; }
       if (voiceStartPhase === 'starting') return voiceStartPromise;
       if (voiceStartPhase === 'active') return Promise.resolve(false);
@@ -329,12 +349,18 @@
             provider: 'auto', lang: 'zh',
             onText(full, isFinal) {
               if (!ownsVoiceStart(generation, candidate)) return;
-              if (isFinal) { hudRawFinal = full; hudRawPartial = ''; renderHudRaw(); scheduleHudRefine(); }
-              else { hudRawPartial = full.startsWith(hudRawFinal) ? full.slice(hudRawFinal.length) : full; renderHudRaw(); }
+              if (isFinal) acceptFinal(full);
+              else {
+                if (!full.startsWith(hudRawFinal)) hudRawFinal = '';
+                hudRawPartial = full.slice(hudRawFinal.length);
+                renderHudRaw();
+              }
             },
             onDone(finalText) {
               if (!ownsVoiceStart(generation, candidate)) return;
-              const text = (finalText || hudRawFinal || '').trim();
+              const text = (finalText || (hudRawFinal + hudRawPartial)).trim();
+              acceptFinal(text);
+              finishStop?.(true);
               voiceStartPhase = 'idle';
               voiceStream = null;
               hudActive = false;
@@ -347,6 +373,7 @@
               voiceStream = null;
               hudActive = false;
               micBtn?.classList.remove('recording');
+              finishStop?.(false);
               if (code === 'voice_not_ready' && offerSetup(null)) {
                 hud?.classList.remove('open');
                 return;
@@ -401,30 +428,54 @@
     }
 
     async function commitStreamingVoice() {
-      invalidateVoiceStart();
+      if (committing || voiceStartPhase === 'starting') return;
+      committing = true;
+      const generation = voiceStartGeneration;
       micBtn?.classList.remove('recording');
-      setHudStatus('识别中…');
-      const rawBefore = hudRawFinal;
-      const startedAt = Date.now();
-      while (Date.now() - startedAt < 800) {
-        await new Promise(resolve => win.setTimeout(resolve, 80));
-        if (hudRawFinal !== rawBefore) break;
+      if (voiceStream) {
+        setHudStatus('识别中…');
+        // stop flushes the worklet. Keep callbacks attached through final/done.
+        const completed = await new Promise(resolve => {
+          const timer = win.setTimeout(() => {
+            setHudStatus('识别超时，请核对转写后再提交', 'done');
+            invalidateVoiceStart();
+          }, 15000);
+          finishStop = ok => {
+            win.clearTimeout(timer);
+            finishStop = null;
+            resolve(ok);
+          };
+          voiceStream.stop();
+        });
+        if (generation !== voiceStartGeneration) return;
+        if (!completed) { committing = false; return; }
       }
       if (hudRefineTimer) {
         win.clearTimeout(hudRefineTimer);
         hudRefineTimer = null;
-        if (hudRawFinal.trim()) await runHudRefine(hudRawFinal.trim());
-      } else if (hudRefineAbort) {
-        const waitStart = Date.now();
-        while (hudRefineAbort && Date.now() - waitStart < 3000) {
-          await new Promise(resolve => win.setTimeout(resolve, 80));
-        }
+        if (hudRawFinal.trim()) void runHudRefine(hudRawFinal.trim());
+      }
+      const waitStart = Date.now();
+      while (generation === voiceStartGeneration && hudRefineAbort && Date.now() - waitStart < 3000) {
+        await new Promise(resolve => win.setTimeout(resolve, 80));
+      }
+      if (generation !== voiceStartGeneration) return;
+      committing = false;
+      if (hudRefineAbort) {
+        hudRefineSeq++;
+        hudRefineAbort.abort();
+        hudRefineAbort = null;
+        hud?.classList.remove('refining');
       }
       const refined = (hudRefinedText?.textContent || '').trim() || hudRefined;
       const raw = (hudRawText?.textContent || '').trim() || hudRawFinal;
       const text = (refined || raw).trim();
       hud?.classList.remove('open');
       if (!text || !inputEl) return;
+      if (hudRawFinal && !refined && micToast) {
+        showMicToast(typeof win.t === 'function' ? win.t('voiceRefineFallback') : '润色未完成，已保留原文');
+        win.setTimeout(hideMicToast, 3000);
+      }
       setInputValue(text);
       // Second arg marks the send as dictated so the server can tell the model
       // to expect recognition errors; raw is the unrefined ASR transcript.
@@ -445,7 +496,11 @@
     function refreshStreamingAvailability() {
       return fetchFn(withToken('/api/settings/voice')).then(response => response.json()).then(data => {
         const status = data && data.asr && data.asr.status;
-        asrStreamingAvailable = !!(status && (status.local?.ready || status.openai?.ready || status.volcano?.ready || status.funasr?.ready));
+        const provider = data?.asr?.provider;
+        const streams = ['local', 'codex', 'openai', 'volcano', 'funasr'];
+        asrStreamingAvailable = provider && provider !== 'auto'
+          ? streams.includes(provider) || (provider === 'whisper' && !!status?.whisper?.ready)
+          : streams.some(name => status?.[name]?.ready);
       }).catch(() => { asrStreamingAvailable = false; });
     }
 
@@ -496,25 +551,28 @@
 
       const canLegacyRecord = hasNativeBridge || (!!win.MediaRecorder && !!nav.mediaDevices);
       const canStream = !!(nav.mediaDevices && win.AudioWorkletNode && win.VoiceStream && !hasNativeBridge);
-      if (fetchFn) refreshStreamingAvailability();
+      if (fetchFn) availability = refreshStreamingAvailability();
       if (!micBtn) return;
       if (!canLegacyRecord && !canStream) {
         micBtn.disabled = true;
         micBtn.title = 'Recording not supported (needs HTTPS / AudioWorklet)';
       } else {
         const startDictation = () => {
-          if (canStream && asrStreamingAvailable) startStreamingVoice();
+          if (canStream && asrStreamingAvailable) return startStreamingVoice();
           else startRecording();
         };
         if (readiness) readiness.check();
         micBtn.onclick = () => {
           // Stopping / committing never waits on anything.
-          if (canStream && asrStreamingAvailable && (voiceStartPhase === 'starting')) return;
+          if (committing || voiceStartPhase === 'starting') return;
           if (canStream && asrStreamingAvailable && (voiceStartPhase === 'active' || hudActive)) { commitStreamingVoice(); return; }
           if (!(canStream && asrStreamingAvailable) && isRecording) { stopRecording(); return; }
           // Starting asks first, so nobody dictates a sentence into a recogniser
           // that cannot run. Known-ready skips the round trip.
-          if (!readiness || readiness.ready) { startDictation(); return; }
+          if (!readiness || readiness.ready) {
+            if (canStream && availability) return availability.then(startDictation);
+            startDictation(); return;
+          }
           readiness.ensureReady().then(ok => {
             if (!ok) return;
             // The model may have just finished installing: re-read which path to use.

@@ -69,9 +69,10 @@ class VoiceComposerController extends ChangeNotifier {
   // 流式听写（/ws/voice）：边说边出字 + 实时润色，对齐 web 的语音 HUD。服务端
   // ASR 或麦克风不可用时回退到下面的 m4a → /api/voice/stt 整段上传。
   VoiceDictationService? _dictation;
-  bool _legacyFallbackArmed = false;
+  String? _reviewDraft;
+  int _attempt = 0;
 
-  /// 最近一次流式听写提交的产物。提交只把原文填进输入框，这里记住它的来源：
+  /// 最近一次流式听写提交的产物。提交把润色稿或原文填进输入框，这里记住它的来源：
   /// 发送时据此给帧打 voice 标记、并在用户改过字时回传反馈。输入框被清空、
   /// 换成别的内容、或发送出去之后丢掉。
   VoiceDictationResult? _pendingVoice;
@@ -109,16 +110,19 @@ class VoiceComposerController extends ChangeNotifier {
   bool get dictationFinalizing =>
       _dictation?.state == VoiceDictationState.finalizing;
 
-  /// 实时浮层该不该出现（会话页原来那条：非 idle、非 done）。
+  /// 提交后保留紧凑的润色提示，用户可以直接编辑或发送。
   bool get showHud {
     final d = _dictation;
-    return d != null &&
-        d.state != VoiceDictationState.idle &&
-        d.state != VoiceDictationState.done;
+    return _reviewDraft != null ||
+        (d != null &&
+            d.state != VoiceDictationState.idle &&
+            d.state != VoiceDictationState.done);
   }
 
   @override
   void dispose() {
+    _attempt++;
+    _host = null;
     _target.removeListener(_onTargetChanged);
     _dictation?.removeListener(_onDictationChanged);
     _dictation?.dispose();
@@ -132,7 +136,7 @@ class VoiceComposerController extends ChangeNotifier {
     _host = context;
     final d = _dictation;
     if (d != null && d.isBusy) {
-      await commit(context);
+      if (!dictationFinalizing) await commit(context);
       return;
     }
     if (_clip?.isRecording ?? false) {
@@ -280,22 +284,21 @@ class VoiceComposerController extends ChangeNotifier {
   }
 
   Future<void> _startDictation(BuildContext context) async {
+    if (dictationBusy || isRecording || isTranscribing) return;
+    final attempt = ++_attempt;
+    _reviewDraft = null;
     if (_dictation == null) {
       _dictation = _buildDictation(_settings);
       _dictation!.addListener(_onDictationChanged);
     }
-    _legacyFallbackArmed = false;
     final ok = await _dictation!.start();
-    if (!context.mounted) return;
-    if (!ok) {
-      if (_legacyFallbackArmed) return;
-      // /ws/voice 或麦克风不可用：回退旧的整段上传流程。
-      _dictation?.removeListener(_onDictationChanged);
-      _dictation = null;
-      notifyListeners();
-      await _toggleRecording(context);
-    } else {
-      notifyListeners();
+    if (!context.mounted || attempt != _attempt) return;
+    if (!ok &&
+        _dictation != null &&
+        !_dictation!.hasText &&
+        !dictationFinalizing &&
+        _dictation!.state != VoiceDictationState.done) {
+      _offerRecording(context);
     }
   }
 
@@ -303,30 +306,38 @@ class VoiceComposerController extends ChangeNotifier {
     final host = _host;
     if (host == null || !host.mounted) return;
     final d = _dictation;
-    // 服务端说语音还没装好：退回整段录音也一样转不了，直接给安装面板。
-    if (d != null &&
-        d.state == VoiceDictationState.failed &&
-        d.errorCode == 'voice_not_ready') {
-      _legacyFallbackArmed = true;
-      _dictation?.removeListener(_onDictationChanged);
-      _dictation = null;
-      notifyListeners();
-      _offerSetup(host);
-      return;
-    }
-    // 启动失败且一个字都没识别到：回退旧的整段上传，别让用户对着空 HUD 干等。
-    if (d != null &&
-        d.state == VoiceDictationState.failed &&
-        !d.hasText &&
-        !_legacyFallbackArmed) {
-      _legacyFallbackArmed = true;
-      _dictation?.removeListener(_onDictationChanged);
-      _dictation = null;
-      notifyListeners();
-      _fallbackLegacyRecording(host);
+    if (d != null && d.state == VoiceDictationState.failed && !d.hasText) {
+      _offerRecording(host);
       return;
     }
     notifyListeners();
+  }
+
+  // 失败后不自动重开麦。旧提示不能在用户已开始另一轮听写时启动录音。
+  void _offerRecording(BuildContext context) {
+    final d = _dictation!;
+    d.removeListener(_onDictationChanged);
+    _dictation = null;
+    scheduleMicrotask(d.dispose);
+    notifyListeners();
+    if (d.errorCode == 'voice_not_ready') {
+      _offerSetup(context);
+      return;
+    }
+    final attempt = _attempt;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(t('voiceStreamStopped')),
+        action: SnackBarAction(
+          label: t('voiceRecordClip'),
+          onPressed: () {
+            if (!_live || attempt != _attempt) return;
+            _attempt++;
+            unawaited(_startRecording());
+          },
+        ),
+      ),
+    );
   }
 
   /// 提交听写结果：把润色稿（或回退原文）填进输入框（保留可编辑，误触代价大，不直接发送）。
@@ -336,9 +347,10 @@ class VoiceComposerController extends ChangeNotifier {
   Future<void> commit(BuildContext context) async {
     _host = context;
     final d = _dictation;
-    if (d == null) return;
+    if (d == null || dictationFinalizing) return;
+    final attempt = _attempt;
     final result = await d.commit();
-    if (!context.mounted) return;
+    if (!context.mounted || attempt != _attempt || _dictation != d) return;
     if (result.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -359,9 +371,22 @@ class VoiceComposerController extends ChangeNotifier {
         ? result.raw
         : '$previousRaw\n${result.raw}';
     _pendingVoiceSolo = current.isEmpty;
+    if (d.autoRefine && d.state == VoiceDictationState.done) {
+      _reviewDraft = _target.text;
+      notifyListeners();
+    }
   }
 
-  void cancel() => _dictation?.cancel();
+  void cancel() {
+    _attempt++;
+    _dictation?.cancel();
+  }
+
+  void _dismissReview() {
+    if (_reviewDraft == null) return;
+    _reviewDraft = null;
+    notifyListeners();
+  }
 
   /// 当前输入是不是听写来的；是的话返回未经润色的原始转写，否则 null。
   String? get pendingVoiceRaw =>
@@ -373,6 +398,7 @@ class VoiceComposerController extends ChangeNotifier {
     _pendingVoiceService = null;
     _pendingVoiceRaw = null;
     _pendingVoiceSolo = false;
+    _dismissReview();
   }
 
   /// 发送一条听写来的消息之后调用：把「原文 / 润色稿 / 用户最后真正发出的文本」
@@ -387,20 +413,11 @@ class VoiceComposerController extends ChangeNotifier {
 
   /// 输入框清空（用户全删）就不再算作听写来源。
   void _onTargetChanged() {
+    if (_target.text != _reviewDraft) _dismissReview();
     if (_target.text.trim().isEmpty) clearPendingVoice();
   }
 
   // ── 整段录音（流式听写起不来时的退路）──
-
-  Future<void> _fallbackLegacyRecording(BuildContext context) async {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(t('voiceStreamUnavailable')),
-        backgroundColor: const Color(0xFF8b9cae),
-      ),
-    );
-    await _toggleRecording(context);
-  }
 
   Future<void> _toggleRecording(BuildContext context) async {
     final clip = _ensureClip();
@@ -687,7 +704,9 @@ class VoiceMicButton extends StatelessWidget {
       listenable: controller,
       builder: (context, _) {
         final busy = controller.dictationBusy;
-        final VoidCallback? onTap = busy
+        final VoidCallback? onTap = controller.dictationFinalizing
+            ? null
+            : busy
             ? () => controller.commit(context)
             : (!controller.isTranscribing && enabled)
             ? () => controller.toggleMic(context)
@@ -734,6 +753,27 @@ class VoiceDictationHud extends StatelessWidget {
       builder: (ctx, _) {
         final dictation = controller.dictation;
         if (dictation == null) return const SizedBox.shrink();
+        if (controller._reviewDraft != null) {
+          final result = controller._pendingVoice!;
+          return Row(
+            children: [
+              Expanded(
+                child: Text(
+                  result.refined.isEmpty
+                      ? t('voiceRefineFallback')
+                      : "${t('aiRefine')} · ${result.refined}",
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 13, color: Color(0xFF0965cf)),
+                ),
+              ),
+              IconButton(
+                onPressed: controller._dismissReview,
+                icon: const Icon(Icons.close, size: 18),
+              ),
+            ],
+          );
+        }
         return _HudBody(
           dictation: dictation,
           onCancel: controller.cancel,
@@ -886,7 +926,7 @@ class _HudBody extends StatelessWidget {
       case VoiceDictationState.failed:
         return dictation.errorDetail.isNotEmpty
             ? '⚠ ${dictation.errorDetail}'
-            : t('voiceFailed');
+            : t('voiceStreamStopped');
       default:
         return '';
     }

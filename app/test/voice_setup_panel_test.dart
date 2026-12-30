@@ -67,6 +67,29 @@ void main() {
     VoiceComposerController.debugReadinessProbe = null;
   });
 
+  testWidgets('云端已就绪时本地设置仍显示离线模型缺失', (tester) async {
+    final settings = await _settings();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: VoiceSetupPanel(
+            manage: ManageService(settings: settings),
+            localOnly: true,
+            initial: {
+              ..._readiness('missing'),
+              'ready': true,
+              'engine': 'cloud',
+              'reason': null,
+            },
+          ),
+        ),
+      ),
+    );
+    expect(find.text(t('airVoiceLocalMissingDesc')), findsOneWidget);
+    expect(find.text(t('voiceGuideDownload')), findsOneWidget);
+    expect(find.text(t('voiceGuideReadyDesc')), findsNothing);
+  });
+
   testWidgets('面板：点「下载离线模型」→ 进度条与速度 → 装好后说可以用了', (tester) async {
     final settings = await _settings();
     var state = 'missing';
