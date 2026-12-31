@@ -168,4 +168,47 @@ void main() {
       expect(find.byKey(const ValueKey('turn-explain-pop')), findsNothing);
     },
   );
+
+  testWidgets('settled assistant bubble keeps the 说人话 summary button', (
+    tester,
+  ) async {
+    final message = ChatMessage(
+      role: MessageRole.assistant,
+      content: '已完成项目检查。',
+      isStreaming: false,
+      turnProgress: TurnProgress.fromJson({
+        'phase': 'output',
+        'stageLabel': '已完成',
+        'totalTools': 2,
+        'completedTools': 2,
+        'runningTools': 0,
+        'failedTools': 0,
+        'thought': '检查结果已汇总',
+        'entries': [
+          {
+            'id': 't1',
+            'kind': 'tool',
+            'category': 'verify',
+            'toolName': 'run_command',
+            'title': '运行检查',
+            'outcome': '通过',
+            'status': 'done',
+            'count': 1,
+          },
+        ],
+      }),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(width: 390, child: MessageBubble(message: message)),
+        ),
+      ),
+    );
+
+    expect(find.text('已完成项目检查。'), findsOneWidget);
+    expect(find.text('执行过程摘要'), findsOneWidget);
+    expect(find.text('说人话'), findsOneWidget);
+  });
 }

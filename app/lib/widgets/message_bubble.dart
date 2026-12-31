@@ -874,8 +874,7 @@ class _AssistantBubble extends StatelessWidget {
                     ),
                   if (hasTools && (message.isStreaming || !hasText))
                     _LiveStepsCard(toolCalls: message.toolCalls),
-                  if (message.turnProgress != null &&
-                      (message.isStreaming || !hasText))
+                  if (message.turnProgress != null)
                     TurnProgressCard(
                       progress: message.turnProgress!,
                       settled: !message.isStreaming,

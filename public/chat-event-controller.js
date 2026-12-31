@@ -1831,12 +1831,12 @@
         if (hasFinalText) {
           historyView.removeStepsProgress?.(msgContent);
         }
-        historyView.settleTurnProgress?.(msgContent, hasFinalText);
         try { host.renderCurrentText?.(true); }
         catch (error) {
           host.warn?.('Failed to render final assistant text');
           host.debug?.('event', 'render final failed [redacted]');
         }
+        historyView.settleTurnProgress?.(msgContent, hasFinalText);
       }
       state.hasTurnProgress = false;
       // Remember what the finalized bubble shows so a late/replayed snapshot of

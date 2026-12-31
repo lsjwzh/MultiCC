@@ -990,8 +990,10 @@
       if (message.content) renderMarkdownInto(contentEl, message.content, true);
       const tools = Array.isArray(message.tools) ? message.tools : [];
       for (const tool of tools) hydrateTool(tool, contentEl);
-      if (message.streaming && message.turnProgress) {
-        renderTurnProgress(contentEl, message.turnProgress);
+      if (message.turnProgress) {
+        renderTurnProgress(contentEl, message.turnProgress, {
+          settled: !message.streaming,
+        });
       }
       if (message.streaming || !asText(message.content).trim()) {
         const steps = extractLatestStepsFromTools(tools);

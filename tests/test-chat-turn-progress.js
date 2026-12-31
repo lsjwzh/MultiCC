@@ -148,9 +148,9 @@ test('turnProgress renders phase, thought, entries and outcomes without HTML par
     entries: [],
   }), '正在执行验证 · 运行 Rust 测试 (live_trace)');
 
-  // Settling with final text removes the temporary live panel cleanly.
+  // Settling with final text keeps the panel as the completed-turn summary.
   turnProgress.settleTurnProgress(doc, content, true);
-  assert.equal(content.querySelector('.turn-progress-live'), null);
+  assert.ok(content.querySelector('.turn-progress-live')?.classList.contains('is-settled'));
 });
 
 test('tool-stack summary stays running during streaming-dot even between tool calls, then settles on finishStreaming', () => {
@@ -237,7 +237,10 @@ test('tool-stack summary stays running during streaming-dot even between tool ca
   state.currentTextContent = '已完成紧急发版。';
   const bubble = state.currentMsgEl;
   controller.finishStreaming();
-  assert.equal(bubble.querySelector('.turn-progress-live'), null, 'live progress card collapses away once final answer renders');
+  assert.ok(
+    bubble.querySelector('.turn-progress-live')?.classList.contains('is-settled'),
+    'progress card remains as a settled summary once final answer renders',
+  );
   assert.match(
     bubble.querySelector('.tool-stack-summary').textContent,
     /^处理步骤已完成 · 技术详情/,

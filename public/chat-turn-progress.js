@@ -224,10 +224,6 @@
     if (!contentEl) return;
     const panel = directChildByClass(contentEl, 'turn-progress-live');
     if (!panel) return;
-    if (hasFinalText) {
-      panel.remove();
-      return;
-    }
     if (panel._multiccProgress) {
       renderTurnProgress(document, contentEl, panel._multiccProgress, { settled: true });
     } else {
