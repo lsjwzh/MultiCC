@@ -628,6 +628,24 @@ class SessionService {
     }
   }
 
+  Future<SmartTierNudge?> updateSmartTierNudge(
+    String id,
+    SmartTierNudge? nudge,
+  ) async {
+    final uri = Uri.parse(_url('/api/sessions/${Uri.encodeComponent(id)}'));
+    final body = jsonEncode({'smartTierNudge': nudge?.name});
+    final client = httpClient;
+    final res = await (client != null
+            ? client.patch(uri, headers: _headers, body: body)
+            : http.patch(uri, headers: _headers, body: body))
+        .timeout(const Duration(seconds: 10));
+    if (res.statusCode >= 400) {
+      throw Exception(_tryParseError(res.body) ?? '${res.statusCode}');
+    }
+    final record = jsonDecode(res.body) as Map<String, dynamic>;
+    return SmartTierNudge.fromJson(record['smartTierNudge']);
+  }
+
   /// Switch provider, model and effort/reasoning level together.
   /// Optionally also set/clear the per-session subagent override in the same
   /// atomic PATCH (subagent = null + clearSubagent = true → server stores null
@@ -870,8 +888,9 @@ class SessionService {
   }
 
   /// Fork a session at [atMessageId] (or at the latest message if null).
-  /// Returns the new session id. Mirrors the web chat's per-message fork.
-  Future<String> forkSession(
+  /// Current gateways include the new chat record, even when it is task-bound
+  /// and therefore absent from the session list.
+  Future<({String id, Session? session})> forkSession(
     String sessionId, {
     String? atMessageId,
     String? configurationSessionId,
@@ -883,23 +902,30 @@ class SessionService {
     if (configurationSessionId != null) {
       body['configurationSessionId'] = configurationSessionId;
     }
-    final res = await http
-        .post(
-          Uri.parse(_url('/api/sessions/$sessionId/fork')),
-          headers: _headers,
-          body: jsonEncode(body),
-        )
-        .timeout(const Duration(seconds: 20));
+    final uri = Uri.parse(
+      _url('/api/sessions/${Uri.encodeComponent(sessionId)}/fork'),
+    );
+    final client = httpClient;
+    final encodedBody = jsonEncode(body);
+    final res =
+        await (client != null
+                ? client.post(uri, headers: _headers, body: encodedBody)
+                : http.post(uri, headers: _headers, body: encodedBody))
+            .timeout(const Duration(seconds: 20));
     if (res.statusCode >= 400) {
       final err = _tryParseError(res.body);
       throw Exception(err ?? '${res.statusCode}');
     }
-    final d = jsonDecode(res.body) as Map<String, dynamic>;
+    final d = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
     final newId = (d['sessionId'] ?? d['id'])?.toString();
     if (newId == null || newId.isEmpty) {
       throw Exception('missing forked session id');
     }
-    return newId;
+    final record = d['session'];
+    final session = record is Map<String, dynamic> && record['kind'] == 'chat'
+        ? Session.fromJson({...record, 'id': newId})
+        : null;
+    return (id: newId, session: session);
   }
 
   Future<Map<String, dynamic>> createShare(

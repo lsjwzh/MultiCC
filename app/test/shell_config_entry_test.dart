@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -8,8 +9,11 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:multicc_app/i18n.dart';
 import 'package:multicc_app/models/message.dart';
+import 'package:multicc_app/providers/chat_provider.dart';
 import 'package:multicc_app/providers/session_manager.dart';
+import 'package:multicc_app/services/chat_service.dart';
 import 'package:multicc_app/services/settings_service.dart';
+import 'package:multicc_app/widgets/input_bar.dart';
 import 'package:multicc_app/widgets/run_config/run_config_sheet.dart';
 
 class HiddenExecutionManager extends SessionManager {
@@ -21,6 +25,31 @@ class HiddenExecutionManager extends SessionManager {
   Future<SessionCliConfig> fetchSessionCliConfig(String id) async {
     requested = id;
     return SessionCliConfig(cli: SessionCli.zcode, model: 'fixture-model');
+  }
+}
+
+class SmartTierChat extends ChatProvider {
+  SmartTierChat({required super.settings})
+    : super(sessionName: 'smart-chat', sessionCwd: '/tmp');
+
+  final sent = <String>[];
+
+  @override
+  ChatConnectionState get connectionState => ChatConnectionState.connected;
+
+  @override
+  SessionProviderSelection get providerSelection =>
+      const SessionProviderSelection(
+        protocol: 'anthropic',
+        candidates: [],
+        maxAttempts: 1,
+        routing: SessionProviderRouting(tiering: 'intelligence'),
+      );
+
+  @override
+  String? sendMessage(String text, {String? clientMsgId, String? voiceRaw}) {
+    sent.add(text);
+    return 'sent';
   }
 }
 
@@ -105,6 +134,72 @@ Future<void> _saveSheet(WidgetTester tester) async {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(() => I18n.init('zh'));
+  testWidgets('会话档位读写与发送按顺序完成', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      'multicc_host': 'http://127.0.0.1:1',
+    });
+    final settings = await SettingsService.getInstance();
+    final manager = HiddenExecutionManager(settings);
+    final chat = SmartTierChat(settings: settings);
+    final sentPatch = <Object?>[];
+    final patchResponse = Completer<http.Response>();
+    String? persisted = 'down';
+
+    await http.runWithClient(
+      () async {
+        try {
+          await chat.refreshPendingConfiguration();
+          await tester.pumpWidget(
+            MultiProvider(
+              providers: [
+                ChangeNotifierProvider<SessionManager>.value(value: manager),
+                ChangeNotifierProvider<ChatProvider>.value(value: chat),
+              ],
+              child: const MaterialApp(home: Scaffold(body: InputBar())),
+            ),
+          );
+          final up = find.widgetWithText(ChoiceChip, t('airTierNudgeUp'));
+          final down = find.widgetWithText(ChoiceChip, t('airTierNudgeDown'));
+          expect(tester.widget<ChoiceChip>(down).selected, isTrue);
+          await tester.enterText(
+            find.byKey(const Key('chat-message-input')),
+            '升档后发送',
+          );
+          await tester.tap(up);
+          await tester.pump();
+          expect(sentPatch, [
+            <String, dynamic>{'smartTierNudge': 'up'},
+          ]);
+          await tester.tap(find.byIcon(Icons.send_rounded));
+          expect(chat.sent, isEmpty);
+          persisted = 'up';
+          patchResponse.complete(http.Response('{"smartTierNudge":"up"}', 200));
+          await tester.pump();
+          expect(chat.sent, ['升档后发送']);
+          expect(tester.widget<ChoiceChip>(up).selected, isTrue);
+          persisted = null;
+          await chat.refreshPendingConfiguration();
+          await tester.pump();
+          expect(tester.widget<ChoiceChip>(up).selected, isFalse);
+        } finally {
+          await tester.pumpWidget(const SizedBox.shrink());
+          chat.dispose();
+          manager.dispose();
+        }
+      },
+      () => MockClient((request) async {
+        if (request.url.path == '/api/sessions/smart-chat') {
+          if (request.method == 'PATCH') {
+            sentPatch.add(jsonDecode(request.body));
+            return patchResponse.future;
+          }
+          return http.Response(jsonEncode({'smartTierNudge': persisted}), 200);
+        }
+        return http.Response('{}', 200);
+      }),
+    );
+  });
+
   testWidgets(
     'hidden task execution can open the run-config sheet without a Fleet record',
     (tester) async {
@@ -204,9 +299,7 @@ void main() {
     },
   );
 
-  testWidgets('调用方给了车道：Provider 池与会话运行时并行取，不等运行时回来', (
-    tester,
-  ) async {
+  testWidgets('调用方给了车道：Provider 池与会话运行时并行取，不等运行时回来', (tester) async {
     SharedPreferences.setMockInitialValues({
       'multicc_host': 'http://127.0.0.1:1',
     });

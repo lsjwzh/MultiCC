@@ -395,6 +395,35 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
   Map<String, dynamic>? _activeProviderLimit;
   SessionProviderSelection? _providerSelection;
   SessionProviderSelection? get providerSelection => _providerSelection;
+  SmartTierNudge? _smartTierNudge;
+  String? _smartTierNudgeSession;
+  int _smartTierNudgeRevision = 0;
+  Future<void>? _smartTierNudgeWrite;
+  SmartTierNudge? get smartTierNudge =>
+      _smartTierNudgeSession == executionSessionName ? _smartTierNudge : null;
+  Future<void>? get pendingSmartTierNudgeUpdate => _smartTierNudgeWrite;
+
+  Future<void> updateSmartTierNudge(SmartTierNudge? next) {
+    final pending = _smartTierNudgeWrite;
+    if (pending != null) return pending;
+    final target = executionSessionName;
+    _smartTierNudgeRevision++;
+    final write = SessionService(settings: settings)
+        .updateSmartTierNudge(target, next)
+        .then((saved) {
+          if (!_disposed && target == executionSessionName) {
+            _smartTierNudgeSession = target;
+            _smartTierNudge = saved;
+          }
+        })
+        .whenComplete(() {
+          _smartTierNudgeWrite = null;
+          if (!_disposed) notifyListeners();
+        });
+    _smartTierNudgeWrite = write;
+    notifyListeners();
+    return write;
+  }
   String? _activeProviderId;
   String? get activeProviderId => _activeProviderId;
   String? _activeProviderName;
@@ -1225,6 +1254,9 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
       case 'stream_end':
         _finishStreaming();
         unawaited(refreshAgyQuota());
+        if (smartTierNudge != null || pendingSmartTierNudgeUpdate != null) {
+          unawaited(refreshPendingConfiguration());
+        }
         notifyListeners();
         break;
 
@@ -2515,9 +2547,24 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
   Future<void> refreshPendingConfiguration() async {
     final target = executionSessionName;
     if (target.isEmpty) return;
+    final nudgeRevision = _smartTierNudgeRevision;
+    final nudgeWrite = _smartTierNudgeWrite;
+    if (nudgeWrite != null) {
+      try {
+        await nudgeWrite;
+      } catch (_) {} // Read the persisted state even if the write timed out.
+    }
     final config = await fetchPendingConfiguration(settings, target);
-    if (config == null || target != executionSessionName) return;
-    applyPendingConfiguration(config.pending);
+    if (_disposed || config == null || target != executionSessionName) return;
+    final pendingChanged = pendingConfiguration.update(config.pending);
+    final nudgeChanged =
+        nudgeRevision == _smartTierNudgeRevision &&
+        smartTierNudge != config.smartTierNudge;
+    if (nudgeChanged) {
+      _smartTierNudgeSession = target;
+      _smartTierNudge = config.smartTierNudge;
+    }
+    if (pendingChanged || nudgeChanged) notifyListeners();
   }
 
   // ── Dispatch activity (polled projection; no WS push in the contract) ─────
