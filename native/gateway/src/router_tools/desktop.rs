@@ -8,13 +8,18 @@
 //!   builds (auto-refreshing single-use snapshots, Rust-side adaptive UI settle
 //!   fingerprinting, and post-capture `sips` logical/JPEG conversion).
 
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
+#[cfg(unix)]
 use multicc_core::desktop_fast::{format_compact_see, ui_fingerprint};
-use serde_json::{json, Value};
+#[cfg(unix)]
+use serde_json::json;
+use serde_json::Value;
 
 use super::{Error, Turn};
 use crate::app::App;
@@ -694,6 +699,7 @@ async fn wait_stable_fallback(
     })
 }
 
+#[cfg(unix)]
 fn step_is_mutation(op: &str) -> bool {
     matches!(
         op,
