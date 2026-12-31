@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multicc_app/i18n.dart';
 import 'package:multicc_app/services/air_service.dart';
@@ -105,6 +106,55 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('390px：排序键和计数都不被压成省略号，筛选行一行摆完', (tester) async {
+    // 用户截图（390 宽）：抬头右边是一颗空白胶囊 +「293 / 112…」。原因是左右
+    // 两块平分宽度，右半只剩 160 来 px，排序键各被压到 34px，字被省略号吃光。
+    tester.view.physicalSize = const Size(390, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      _host(
+        rows: [_task(1)],
+        filteredCount: 293,
+        totalCount: 1123,
+        page: 1,
+        pageCount: 2,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    bool truncated(String text) =>
+        tester.renderObject<RenderParagraph>(find.text(text)).didExceedMaxLines;
+    expect(truncated('消息'), isFalse);
+    expect(truncated('访问'), isFalse);
+    expect(truncated('293 / 1123 个任务'), isFalse);
+    // 抬头一行：标题和计数同一条线上。
+    final title = tester.getCenter(find.text('全部任务')).dy;
+    expect(
+      (tester.getCenter(find.text('293 / 1123 个任务')).dy - title).abs(),
+      lessThan(8),
+    );
+    // 筛选三件（范围 / 搜索 / 状态）同一行、同高。
+    final scope = tester.getRect(
+      find.byKey(const ValueKey('air-directory-search-scope')),
+    );
+    final search = tester.getRect(
+      find.byKey(const ValueKey('air-directory-task-search')),
+    );
+    final status = tester.getRect(
+      find.byKey(const ValueKey('air-directory-task-status')),
+    );
+    expect(scope.top, search.top);
+    expect(search.top, status.top);
+    expect(scope.bottom, search.bottom);
+    expect(search.bottom, status.bottom);
+    // 整块表头钉在顶上时一直占着滚动口：封顶 100px（从前 178px）。
+    final head = find.byKey(const ValueKey('air-directory-task-panel-head'));
+    expect(tester.getSize(head).height, lessThan(100));
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('改筛选/搜索都会往宿主报一次（值由宿主端着）', (tester) async {
     final searched = <String>[];
     final statuses = <AirDirectoryTaskFilter>[];
@@ -133,9 +183,12 @@ void main() {
     await tester.pumpAndSettle();
     // 汇总叫「等我处理」，手动标记才叫「待办」，两项并排；「已忽略」已从
     // 筛选项里移除。选一个菜单里看得见的档位，证明筛选仍会往宿主报一次。
-    expect(find.text('等我处理'), findsOneWidget);
+    // 筛选行并成一行之后这颗下拉离屏顶只有 50px：Material 下拉会把菜单压回
+    // 屏内、再滚到「选中项正对按钮」，首项落在可视区外 —— 数菜单里有什么
+    // 要连滚出去的一起数（目录页上它离屏顶 190px 开外，菜单是从头摆的）。
+    expect(find.text('等我处理', skipOffstage: false), findsWidgets);
     expect(find.text('待办'), findsOneWidget);
-    expect(find.text('已忽略'), findsNothing);
+    expect(find.text('已忽略', skipOffstage: false), findsNothing);
     await tester.tap(find.text('异常').last);
     await tester.pumpAndSettle();
     expect(statuses, [AirDirectoryTaskFilter.error]);

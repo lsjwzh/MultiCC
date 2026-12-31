@@ -503,7 +503,9 @@ class AirTaskTile extends StatelessWidget {
               color: selected ? AppColors.accent : AppColors.line,
             ),
           ),
-          padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+          // 上下各留 4px：标题那一行本来就被行尾 42px 的操作键撑到 42px，
+          // 从前再给 10px 内边距，一行任务就是 90px（两行标题 110px）。
+          padding: const EdgeInsets.fromLTRB(12, 4, 8, 4),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
@@ -533,10 +535,11 @@ class AirTaskTile extends StatelessWidget {
                   ],
                 ],
               ),
-              const SizedBox(height: 5),
+              const SizedBox(height: 2),
               Row(
                 children: [
-                  AirTaskStatusBadge(task: task, fontSize: 10.5),
+                  // 徽标用紧凑档（上下内边距 1px）：副行矮 2px，每行都省。
+                  AirTaskStatusBadge(task: task, fontSize: 10.5, dense: true),
                   // 被忽略的任务仍留在「异常 / 等待回复」清单里：那颗小标说明
                   // 「它只是不再进『等我处理』」，不是故障已经被处理掉了。
                   if (task.todoIgnored) ...[
@@ -666,12 +669,19 @@ class AirDirectoryStats extends StatelessWidget {
     this.counts,
     this.worktreeCount = 0,
     this.onFilter,
+    this.footer,
   });
 
   final List<AirTask> tasks;
   final Map<String, int>? counts;
   final int worktreeCount;
   final ValueChanged<AirDirectoryTaskFilter>? onFilter;
+
+  /// 说明那一行的尾巴：目录首页用它接目录路径（手机上省掉自己的一行）。
+  final String? footer;
+
+  /// 窄于这个宽度（手机）走横条：五格并排一行，而不是「2 + 2 + 1」三行卡。
+  static const _stripBelow = 600.0;
 
   @override
   Widget build(BuildContext context) {
@@ -685,7 +695,14 @@ class AirDirectoryStats extends StatelessWidget {
       AirDirectoryTaskFilter.today,
       AirDirectoryTaskFilter.all,
     ];
-    final tiles = [
+    String detailOf(AirDirectoryTaskFilter filter) => switch (filter) {
+      AirDirectoryTaskFilter.today => '今天跑完的任务',
+      AirDirectoryTaskFilter.all => '$archived 个已归档 · $worktreeCount 个 WT',
+      _ => '',
+    };
+    // [compact]：横条里的格子只剩「色点 + 名字 / 数字」，两句说明（今天跑完的
+    // 任务、N 个已归档 · M 个 WT）不在格里，由横条下面那一行小字代说。
+    List<_StatTile> tiles({required bool compact}) => [
       for (final filter in filters)
         _StatTile(
           key: ValueKey('air-stat-${filter.name}'),
@@ -701,12 +718,8 @@ class AirDirectoryStats extends StatelessWidget {
           },
           value:
               '${counts?[filter.countKey] ?? tasks.where(filter.matches).length}',
-          detail: switch (filter) {
-            AirDirectoryTaskFilter.today => '今天跑完的任务',
-            AirDirectoryTaskFilter.all =>
-              '$archived 个已归档 · $worktreeCount 个 WT',
-            _ => '',
-          },
+          detail: compact ? '' : detailOf(filter),
+          compact: compact,
           tone: switch (filter) {
             AirDirectoryTaskFilter.running => _StatTone.green,
             AirDirectoryTaskFilter.needsMe => _StatTone.amber,
@@ -720,17 +733,102 @@ class AirDirectoryStats extends StatelessWidget {
     ];
     return LayoutBuilder(
       builder: (context, constraints) {
-        final columns = constraints.maxWidth > 1040 ? 5 : 2;
-        return Wrap(
-          spacing: 10,
-          runSpacing: 10,
+        final width = constraints.maxWidth;
+        // 手机：一条横条。三行卡在 390px 的屏上占 294px —— 比任务表头还高，
+        // 进目录页第一屏一条任务都露不出来；五格并排只要 43px。
+        if (width < _stripBelow) {
+          final cells = tiles(compact: true);
+          final notes = [
+            for (final filter in filters)
+              if (detailOf(filter).isNotEmpty) detailOf(filter),
+          ];
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                clipBehavior: Clip.antiAlias,
+                decoration: BoxDecoration(
+                  color: AppColors.panel,
+                  borderRadius: BorderRadius.circular(AppColors.radiusCard),
+                  border: Border.all(color: AppColors.line),
+                ),
+                child: Row(
+                  children: [
+                    for (var i = 0; i < cells.length; i++) ...[
+                      if (i > 0)
+                        const VerticalDivider(
+                          width: 1,
+                          thickness: 1,
+                          color: AppColors.line,
+                        ),
+                      Expanded(child: cells[i]),
+                    ],
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.only(top: 4, left: 2),
+                child: Wrap(
+                  spacing: 10,
+                  children: [
+                    for (final note in notes)
+                      Text(
+                        note,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Color(0xFF8A9AAB),
+                          fontSize: 10.5,
+                        ),
+                      ),
+                    if (footer?.isNotEmpty == true)
+                      Text(
+                        footer!,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Color(0xFF8A9AAB),
+                          fontSize: 10.5,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          );
+        }
+        final cells = tiles(compact: false);
+        final columns = width > 1040 ? 5 : 2;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
           children: [
-            for (var i = 0; i < tiles.length; i++)
-              SizedBox(
-                width: columns == 2 && i == tiles.length - 1
-                    ? constraints.maxWidth
-                    : (constraints.maxWidth - (columns - 1) * 10) / columns,
-                child: tiles[i],
+            Wrap(
+              spacing: 10,
+              runSpacing: 10,
+              children: [
+                for (var i = 0; i < cells.length; i++)
+                  SizedBox(
+                    width: columns == 2 && i == cells.length - 1
+                        ? width
+                        : (width - (columns - 1) * 10) / columns,
+                    child: cells[i],
+                  ),
+              ],
+            ),
+            if (footer?.isNotEmpty == true)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  footer!,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: AppColors.faint,
+                    fontSize: 11.5,
+                  ),
+                ),
               ),
           ],
         );
@@ -741,6 +839,17 @@ class AirDirectoryStats extends StatelessWidget {
 
 enum _StatTone { plain, blue, green, amber, red, purple }
 
+extension on _StatTone {
+  Color get color => switch (this) {
+    _StatTone.blue => const Color(0xFF4D9BEA),
+    _StatTone.green => const Color(0xFF43B88A),
+    _StatTone.plain => const Color(0xFFAEBFD0),
+    _StatTone.amber => const Color(0xFFE3B341),
+    _StatTone.red => const Color(0xFFDA3633),
+    _StatTone.purple => const Color(0xFF8F82DF),
+  };
+}
+
 class _StatTile extends StatelessWidget {
   const _StatTile({
     super.key,
@@ -749,6 +858,7 @@ class _StatTile extends StatelessWidget {
     required this.value,
     required this.detail,
     this.tone = _StatTone.plain,
+    this.compact = false,
   });
 
   final String label;
@@ -757,66 +867,109 @@ class _StatTile extends StatelessWidget {
   final _StatTone tone;
   final VoidCallback? onTap;
 
+  /// 横条里的格子：没有自己的边框和底色（整条横条才是一个盒子），色条换成
+  /// 名字前的一个小圆点，上下内边距 10 → 6。
+  final bool compact;
+
+  static const _labelStyle = TextStyle(color: Color(0xFF6D8094), fontSize: 10);
+  static const _valueStyle = TextStyle(
+    color: Color(0xFF2D4D68),
+    fontSize: 19,
+    height: 1.1,
+    fontWeight: FontWeight.w700,
+  );
+
   @override
-  Widget build(BuildContext context) => InkWell(
-    onTap: onTap,
-    borderRadius: BorderRadius.circular(AppColors.radiusCard),
-    child: Container(
-      padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
-      decoration: BoxDecoration(
-        color: AppColors.panel,
-        borderRadius: BorderRadius.circular(AppColors.radiusCard),
-        border: Border.all(color: AppColors.line),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Container(
-            width: 18,
-            height: 3,
-            margin: const EdgeInsets.only(bottom: 6),
-            decoration: BoxDecoration(
-              color: switch (tone) {
-                _StatTone.blue => const Color(0xFF4D9BEA),
-                _StatTone.green => const Color(0xFF43B88A),
-                _StatTone.plain => const Color(0xFFAEBFD0),
-                _StatTone.amber => const Color(0xFFE3B341),
-                _StatTone.red => const Color(0xFFDA3633),
-                _StatTone.purple => const Color(0xFF8F82DF),
-              },
-              borderRadius: BorderRadius.circular(4),
-            ),
+  Widget build(BuildContext context) {
+    if (compact) {
+      return InkWell(
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 5,
+                    height: 5,
+                    margin: const EdgeInsets.only(right: 3),
+                    decoration: BoxDecoration(
+                      color: tone.color,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  Flexible(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: _labelStyle,
+                    ),
+                  ),
+                ],
+              ),
+              Text(
+                value,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: _valueStyle.copyWith(fontSize: 15, height: 1.15),
+              ),
+            ],
           ),
-          Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(color: Color(0xFF6D8094), fontSize: 10),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 2),
-            child: Text(
-              value,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: Color(0xFF2D4D68),
-                fontSize: 19,
-                height: 1.1,
-                fontWeight: FontWeight.w700,
+        ),
+      );
+    }
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(AppColors.radiusCard),
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
+        decoration: BoxDecoration(
+          color: AppColors.panel,
+          borderRadius: BorderRadius.circular(AppColors.radiusCard),
+          border: Border.all(color: AppColors.line),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              width: 18,
+              height: 3,
+              margin: const EdgeInsets.only(bottom: 6),
+              decoration: BoxDecoration(
+                color: tone.color,
+                borderRadius: BorderRadius.circular(4),
               ),
             ),
-          ),
-          Text(
-            detail,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(color: Color(0xFF8A9AAB), fontSize: 10.5),
-          ),
-        ],
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: _labelStyle,
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: Text(
+                value,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: _valueStyle,
+              ),
+            ),
+            Text(
+              detail,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Color(0xFF8A9AAB), fontSize: 10.5),
+            ),
+          ],
+        ),
       ),
-    ),
-  );
+    );
+  }
 }
 
 /// 统一输入框模块的提交回调。目录首页那一片和承载它的弹层
@@ -1331,7 +1484,7 @@ class _AirQuickComposerState extends State<AirQuickComposer> {
         borderRadius: BorderRadius.circular(AppColors.radiusPanel),
         border: Border.all(color: AppColors.line),
       ),
-      padding: const EdgeInsets.all(6),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
       child: Row(
         children: [
           IconButton(
@@ -1339,7 +1492,7 @@ class _AirQuickComposerState extends State<AirQuickComposer> {
             onPressed: widget.busy || _uploading ? null : _pickAttach,
             iconSize: 19,
             padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
             visualDensity: VisualDensity.compact,
             tooltip: '上传图片或文件',
             icon: Icon(
@@ -1360,7 +1513,7 @@ class _AirQuickComposerState extends State<AirQuickComposer> {
               child: Padding(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 10,
-                  vertical: 9,
+                  vertical: 6,
                 ),
                 child: Text(
                   _controller.text.isEmpty ? '描述要完成的任务…' : _controller.text,

@@ -8,7 +8,7 @@ part of '../air_tasks_view.dart';
 /// 也不存在「现在该谁滚」这份状态。
 ///
 /// 表头高度必须是个确定值（[SliverPersistentHeaderDelegate] 的要求），而抬头 +
-/// 筛选是两行会随字体缩放长高的真实控件，估一个数迟早在大字号下溢出。所以这里
+/// 筛选是会随字体缩放长高的真实控件，估一个数迟早在大字号下溢出。所以这里
 /// **量**：先按未钉住的普通 sliver 摆一帧（同一棵树里的探针把那帧的高度读出来），
 /// 拿到确切高度之后再换成钉住的 [SliverPersistentHeader]。换字体大小（
 /// didChangeDependencies 里的 textScaler）和换宽度都会让量测作废重来。
@@ -106,13 +106,10 @@ class _PinnedTaskPanelSliverState extends State<_PinnedTaskPanelSliver> {
                   ),
                 ),
               ),
+            // 主体不再套卡：行自己就是卡片，直接摆在页面上。
             SliverToBoxAdapter(
-              child: _PinnedCardBottom(
-                child: widget.bodyBuilder(
-                  extent == null || viewport <= extent
-                      ? null
-                      : viewport - extent,
-                ),
+              child: widget.bodyBuilder(
+                extent == null || viewport <= extent ? null : viewport - extent,
               ),
             ),
           ],
@@ -122,9 +119,8 @@ class _PinnedTaskPanelSliverState extends State<_PinnedTaskPanelSliver> {
   }
 }
 
-/// 钉住那段滚动时卡片被拆成两半：表头那半领上边框 + 上圆角，主体那半领下边框 +
-/// 下圆角。表头那半必须自带**不透明**底色 —— 行会从它下面穿过去，而它已经不在
-/// 卡片的裁剪范围里了。
+/// 表头那一块：上边框 + 上圆角（不分页时同一块）。必须自带**不透明**底色 ——
+/// 钉住后行会从它下面穿过去。
 class _PinnedCardTop extends StatelessWidget {
   const _PinnedCardTop({required this.child});
 
@@ -140,31 +136,6 @@ class _PinnedCardTop extends StatelessWidget {
         borderRadius: AirDirectoryTaskPanel.topRadius,
         border: Border(
           top: BorderSide(color: AppColors.line),
-          left: BorderSide(color: AppColors.line),
-          right: BorderSide(color: AppColors.line),
-        ),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: child,
-    );
-  }
-}
-
-/// 主体那半：下边框 + 下圆角（同 Web 给 `#directory-task-list` / 分页条补的那两个
-/// 圆角）。
-class _PinnedCardBottom extends StatelessWidget {
-  const _PinnedCardBottom({required this.child});
-
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      decoration: const BoxDecoration(
-        color: AppColors.panel,
-        borderRadius: AirDirectoryTaskPanel.bottomRadius,
-        border: Border(
-          bottom: BorderSide(color: AppColors.line),
           left: BorderSide(color: AppColors.line),
           right: BorderSide(color: AppColors.line),
         ),

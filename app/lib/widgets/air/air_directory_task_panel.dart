@@ -91,11 +91,6 @@ class AirDirectoryTaskPanel extends StatelessWidget {
     top: Radius.circular(AppColors.radiusCard),
   );
 
-  /// 卡片下半两个圆角，分页时归 [AirDirectoryTaskPanelBody]。
-  static const BorderRadius bottomRadius = BorderRadius.vertical(
-    bottom: Radius.circular(AppColors.radiusCard),
-  );
-
   /// 宿主用这两个锚点做与表头相关的定位（换页时把表头带回视野）。
   final GlobalKey? headingKey;
   final GlobalKey? listKey;
@@ -202,75 +197,61 @@ class AirDirectoryTaskPanelHead extends StatelessWidget {
 
   Widget _buildHeading(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 12, 12, 8),
-      // 左右都用 Flexible（不是 Expanded + 固定宽）：大字号下右边的排序键 + 计数会
-      // 比剩下的宽度还宽，钉住的表头是「一个高度确定的盒子」，横向被撑破会把黄色
-      // 溢出条一起钉在顶上。改为两边都可收：正常字号各占本来的宽度（spaceBetween
-      // 把控制组贴到右缘），字大到放不下时各自省略号收窄，绝不溢出。
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        crossAxisAlignment: CrossAxisAlignment.end,
+      padding: const EdgeInsets.fromLTRB(14, 4, 12, 2),
+      // 一行两块：左「全部任务」，右「排序键 + 计数」，中间自动撑开。右边这一组
+      // 按自然宽度摆 —— Wrap 交给它的是整行宽，不是「左边剩下的那一半」。从前
+      // 两边各包一层 Flexible 平分宽度：390px 的屏上右半只剩 160 来 px，两颗排序
+      // 键各被压到 34px，字被省略号吃光（截图里那颗空白胶囊就是它），计数也
+      // 跟着截成「293 / 112…」。真放不下（窄屏 + 大字号）时整组换到第二行，
+      // 不压字、也不横向溢出。
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 8,
+        runSpacing: 2,
         children: [
-          Flexible(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: const [
-                Text(
-                  '当前目录',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: AppColors.faint, fontSize: 11.5),
-                ),
-                SizedBox(height: 2),
-                Text(
-                  '全部任务',
-                  key: ValueKey('air-tasks-heading'),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: AppColors.text,
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ],
+          Text(
+            '全部任务',
+            key: const ValueKey('air-tasks-heading'),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: AppColors.text,
+              fontSize: 16,
+              fontWeight: FontWeight.w600,
             ),
           ),
-          const SizedBox(width: 8),
-          Flexible(
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                Flexible(
-                  child: AirTaskSortSwitch(sort: sort, onSort: onSort),
-                ),
-                const SizedBox(width: 8),
-                Flexible(
-                  child: Text(
-                    '$filteredCount / $totalCount 个任务',
-                    key: const ValueKey('air-tasks-count'),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: AppColors.faint,
-                      fontSize: 11.5,
-                    ),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              AirTaskSortSwitch(sort: sort, onSort: onSort),
+              const SizedBox(width: 10),
+              Flexible(
+                child: Text(
+                  '$filteredCount / $totalCount 个任务',
+                  key: const ValueKey('air-tasks-count'),
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: AppColors.faint,
+                    fontSize: 11.5,
                   ),
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
         ],
       ),
     );
   }
 
-  /// 筛选行：搜索范围 + 搜索框 + 状态。**默认就摆着**（同 Web 改版后的
-  /// `#directory-task-controls`）。
+  /// 筛选行：搜索范围 + 搜索框 + 状态，**一行摆完**、默认就摆着（同 Web 改版后的
+  /// `#directory-task-controls`）。搜索范围从前是一颗独占一行、48px 高的下拉，
+  /// 而它只作用于搜索 —— 改成贴在搜索框左边的矮键，三件筛选同一行。
   Widget _buildFilters(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
+      padding: const EdgeInsets.fromLTRB(14, 6, 14, 6),
       decoration: const BoxDecoration(
         color: AppColors.bgSoft,
         border: Border(bottom: BorderSide(color: AppColors.line)),
@@ -278,48 +259,44 @@ class AirDirectoryTaskPanelHead extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          DropdownButton<bool>(
-            key: const ValueKey('air-directory-search-scope'),
-            value: fullText,
-            isExpanded: true,
-            items: const [
-              DropdownMenuItem(value: true, child: Text('全部记录（含对话）')),
-              DropdownMenuItem(value: false, child: Text('仅任务标题与摘要')),
-            ],
-            onChanged: (value) {
-              if (value != null) onScope(value);
-            },
-          ),
-          if (searching)
-            const Text(
-              '搜索中…',
-              style: TextStyle(color: AppColors.muted, fontSize: 11.5),
-            ),
-          if (searchFailed)
-            const Text(
-              '全文搜索暂不可用，当前仅按标题匹配',
-              style: TextStyle(color: AppColors.danger, fontSize: 11.5),
-            ),
-          const SizedBox(height: 6),
           Row(
             children: [
+              _SearchScopeChip(value: fullText, onChanged: onScope),
+              const SizedBox(width: 6),
               Expanded(
                 child: TextField(
                   key: const ValueKey('air-directory-task-search'),
                   controller: searchController,
                   onChanged: onSearch,
                   style: const TextStyle(color: AppColors.text, fontSize: 13),
-                  decoration: sheetInputDecoration(hint: '搜索当前目录任务'),
+                  decoration: sheetInputDecoration(
+                    hint: '搜索任务',
+                  ).copyWith(contentPadding: _fieldPadding),
                 ),
               ),
               const SizedBox(width: 8),
               SizedBox(
-                width: 145,
+                width: _statusWidth,
                 child: DropdownButtonFormField<AirDirectoryTaskFilter>(
                   key: const ValueKey('air-directory-task-status'),
                   value: status,
                   isExpanded: true,
-                  decoration: sheetInputDecoration(hint: ''),
+                  isDense: true,
+                  // 字号收到和搜索框一样（默认跟主题标题级一样大，搜索框 13px、
+                  // 它 16px）。下拉菜单不跟外层 DefaultTextStyle 合并，所以字体
+                  // 要从主题里带过来，不然会掉回系统默认字体。
+                  style: Theme.of(context).textTheme.bodyMedium!.copyWith(
+                    color: AppColors.text,
+                    fontSize: 13,
+                  ),
+                  icon: const Icon(
+                    Icons.expand_more_rounded,
+                    size: 18,
+                    color: AppColors.faint,
+                  ),
+                  decoration: sheetInputDecoration(
+                    hint: '',
+                  ).copyWith(contentPadding: _dropdownPadding),
                   dropdownColor: AppColors.panel,
                   items: [
                     for (final filter in AirDirectoryTaskFilter.values)
@@ -341,7 +318,115 @@ class AirDirectoryTaskPanelHead extends StatelessWidget {
               ),
             ],
           ),
+          if (searching)
+            const Text(
+              '搜索中…',
+              style: TextStyle(color: AppColors.muted, fontSize: 11.5),
+            ),
+          if (searchFailed)
+            const Text(
+              '全文搜索暂不可用，当前仅按标题匹配',
+              style: TextStyle(color: AppColors.danger, fontSize: 11.5),
+            ),
         ],
+      ),
+    );
+  }
+}
+
+/// 筛选行三件控件统一 36px 高（默认内边距是 40px）：钉住的表头每省 1px 都归
+/// 任务行。下拉键自带 24px 的定高，所以上下内边距比搜索框少 3px。
+const _fieldPadding = EdgeInsets.symmetric(horizontal: 10, vertical: 8);
+const _dropdownPadding = EdgeInsets.symmetric(horizontal: 10, vertical: 6);
+const _fieldHeight = 36.0;
+
+/// 状态下拉的宽度：放得下最长的那档「进行中与待处理」（13px × 7 字）+ 箭头。
+const _statusWidth = 136.0;
+
+/// 搜索范围（Web `#directory-task-scope`）：「全部记录（含对话）」还是「仅任务
+/// 标题与摘要」。键上只写短名，菜单里是全称 —— 它贴在搜索框旁边，自己占得
+/// 越少，留给搜索框的越多。用 MenuAnchor 而不是 DropdownButton：后者的键身
+/// 宽度取两档里较宽的那个，键上的字没法跟着当前档位收窄。
+class _SearchScopeChip extends StatelessWidget {
+  const _SearchScopeChip({required this.value, required this.onChanged});
+
+  final bool value;
+  final ValueChanged<bool> onChanged;
+
+  /// (范围, 键上的短名, 菜单里的全称)
+  static const options = [
+    (true, '全文', '全部记录（含对话）'),
+    (false, '仅标题', '仅任务标题与摘要'),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final (_, short, _) = options.firstWhere((o) => o.$1 == value);
+    return MenuAnchor(
+      key: const ValueKey('air-directory-search-scope'),
+      style: const MenuStyle(
+        visualDensity: VisualDensity.compact,
+        backgroundColor: WidgetStatePropertyAll(AppColors.panel),
+        surfaceTintColor: WidgetStatePropertyAll(Colors.transparent),
+        shape: WidgetStatePropertyAll(
+          RoundedRectangleBorder(
+            borderRadius: BorderRadius.all(
+              Radius.circular(AppColors.radiusChip),
+            ),
+          ),
+        ),
+      ),
+      menuChildren: [
+        for (final (full, _, long) in options)
+          MenuItemButton(
+            onPressed: () => onChanged(full),
+            leadingIcon: SizedBox(
+              width: 16,
+              child: full == value
+                  ? const Icon(
+                      Icons.check_rounded,
+                      size: 16,
+                      color: AppColors.accent,
+                    )
+                  : null,
+            ),
+            child: Text(
+              long,
+              style: const TextStyle(color: AppColors.text, fontSize: 13.5),
+            ),
+          ),
+      ],
+      builder: (context, controller, _) => InkWell(
+        borderRadius: BorderRadius.circular(AppColors.radiusChip),
+        onTap: () => controller.isOpen ? controller.close() : controller.open(),
+        child: Container(
+          height: _fieldHeight,
+          padding: const EdgeInsets.only(left: 10, right: 6),
+          decoration: BoxDecoration(
+            color: AppColors.well,
+            border: Border.all(color: AppColors.line),
+            borderRadius: BorderRadius.circular(AppColors.radiusChip),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                short,
+                style: const TextStyle(
+                  color: AppColors.muted,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(width: 2),
+              const Icon(
+                Icons.expand_more_rounded,
+                size: 16,
+                color: AppColors.faint,
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -406,7 +491,7 @@ class AirDirectoryTaskPanelBody extends StatelessWidget {
     return rows.isEmpty
         ? const Center(
             child: Padding(
-              padding: EdgeInsets.symmetric(horizontal: 18, vertical: 28),
+              padding: EdgeInsets.symmetric(horizontal: 18, vertical: 18),
               child: Text(
                 '没有匹配的任务。可切换筛选条件，或在底部创建新任务。',
                 textAlign: TextAlign.center,
@@ -420,12 +505,14 @@ class AirDirectoryTaskPanelBody extends StatelessWidget {
           )
         : Padding(
             key: const ValueKey('air-directory-task-scroll'),
-            padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+            // 行自己就是卡片：外面不再套一层带内边距的卡（从前是「卡里套卡」，
+            // 左右各吃掉 34px，390px 的屏上一行只剩 322px）。
+            padding: const EdgeInsets.only(top: 8, bottom: 8),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 for (var index = 0; index < rows.length; index++) ...[
-                  if (index > 0) const SizedBox(height: 10),
+                  if (index > 0) const SizedBox(height: 6),
                   rowBuilder(rows[index]),
                 ],
               ],
@@ -458,24 +545,22 @@ class AirTaskSortSwitch extends StatelessWidget {
       borderRadius: BorderRadius.circular(9),
       border: Border.all(color: AppColors.line),
     ),
+    // 两颗键**不包 Flexible**：各自按「两个字 + 内边距」的自然宽度摆。包了
+    // Flexible，外面一挤就把字省略成空胶囊（见抬头那段的说明）。
     child: Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Flexible(
-          child: _TaskSortButton(
-            value: AirDirectoryTaskSort.message,
-            label: '消息',
-            selected: sort == AirDirectoryTaskSort.message,
-            onTap: onSort,
-          ),
+        _TaskSortButton(
+          value: AirDirectoryTaskSort.message,
+          label: '消息',
+          selected: sort == AirDirectoryTaskSort.message,
+          onTap: onSort,
         ),
-        Flexible(
-          child: _TaskSortButton(
-            value: AirDirectoryTaskSort.visit,
-            label: '访问',
-            selected: sort == AirDirectoryTaskSort.visit,
-            onTap: onSort,
-          ),
+        _TaskSortButton(
+          value: AirDirectoryTaskSort.visit,
+          label: '访问',
+          selected: sort == AirDirectoryTaskSort.visit,
+          onTap: onSort,
         ),
       ],
     ),
@@ -575,7 +660,7 @@ class _TaskSortButton extends StatelessWidget {
         },
         borderRadius: BorderRadius.circular(7),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
           decoration: BoxDecoration(
             color: selected ? AppColors.panel : Colors.transparent,
             borderRadius: BorderRadius.circular(7),
