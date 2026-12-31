@@ -296,6 +296,24 @@ impl Board {
     }
 }
 
+async fn snapshot(app: &App) -> Result<Board> {
+    let root = app.data_root.clone();
+    let classifying = app.inflight_classify.lock().await.keys().cloned().collect();
+    tokio::task::spawn_blocking(move || load(&root, &classifying))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+pub(in crate::app::air_routes) async fn members(app: &App, name: &str) -> Result<Vec<String>> {
+    Ok(snapshot(app)
+        .await?
+        .items
+        .into_iter()
+        .filter(|item| item.topic.as_ref().unwrap_or(&item.hint).to_lowercase() == name)
+        .map(|item| item.id)
+        .collect())
+}
+
 pub(super) async fn run(app: &Arc<App>, infer: bool) -> Result<Value> {
     let _guard = if infer {
         let Ok(guard) = app.air_topic_batch.try_lock() else {
@@ -305,11 +323,7 @@ pub(super) async fn run(app: &Arc<App>, infer: bool) -> Result<Value> {
     } else {
         None
     };
-    let root = app.data_root.clone();
-    let classifying = app.inflight_classify.lock().await.keys().cloned().collect();
-    let mut board = tokio::task::spawn_blocking(move || load(&root, &classifying))
-        .await
-        .map_err(|e| e.to_string())??;
+    let mut board = snapshot(app).await?;
     if !infer || !board.configured || board.pending().next().is_none() {
         return Ok(board.response(false));
     }
@@ -331,6 +345,9 @@ pub(super) async fn run(app: &Arc<App>, infer: bool) -> Result<Value> {
     if !board.apply(text(&answer["result"])) {
         return Ok(board.response(true));
     }
+    // Publish the new membership between board mutations, never in the
+    // middle of a confirmed group deletion. The model call holds no lock.
+    let _write = app.task_routes_write.lock().await;
     let root = app.data_root.clone();
     tokio::task::spawn_blocking(move || {
         save_list(

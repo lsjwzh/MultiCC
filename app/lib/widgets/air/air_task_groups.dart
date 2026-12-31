@@ -47,6 +47,7 @@ class _GroupBoardState extends State<_GroupBoard> with WidgetsBindingObserver {
   AirService get _service => widget.sync.service;
   List<AirTaskGroup> _folders = [];
   int? _revision;
+  final _deleted = <String>{};
   bool _loading = false, _loadFailed = false, _saving = false;
   Map<String, dynamic> _topics = const {'state': 'loading'};
   bool _readingTopics = false;
@@ -178,6 +179,93 @@ class _GroupBoardState extends State<_GroupBoard> with WidgetsBindingObserver {
     if (conflict && mounted) await _readFolders();
   }
 
+  Future<void> _deleteGroup(AirTaskGroup group, int revision) async {
+    if (_saving) return;
+    final scope = {'name': group.name, 'n': '${group.ids.length}'};
+    for (final last in [false, true]) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text(t('airGroupDelete')),
+          scrollable: true,
+          content: Text(
+            t(last ? 'airGroupFinalConfirm' : 'airGroupConfirm', scope),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: Text(t('cancel')),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: AppColors.danger),
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(t(last ? 'airGroupPermanent' : 'airGroupProceed')),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || confirmed != true) return;
+    }
+    if (_saving) return;
+    setState(() => _saving = true);
+    final sync = widget.sync;
+    String message;
+    try {
+      if (revision != _revision) {
+        throw const AirTaskActionException('group_conflict');
+      }
+      final result = await _service.deleteTaskGroup(
+        revision,
+        group.id,
+        group.ids,
+      );
+      final deleted = List<String>.from(result['deleted'] as List);
+      final skipped = result['skipped'] as List;
+      if (!mounted) return;
+      _deleted.addAll(deleted);
+      _accept(result);
+      if (skipped.isEmpty) {
+        message = t('airGroupDeleted', scope);
+      } else {
+        final reason = switch (skipped.first['reason']) {
+          'task_busy' => 'airErrTaskBusy',
+          'task_workspace_dirty' => 'airErrWorkspaceDirty',
+          'task_workspace_unmerged' => 'airErrWorkspaceUnmerged',
+          'task_session_shared' => 'airErrSessionShared',
+          'shell_workspace_referenced' => 'airErrShellWorkspaceReferenced',
+          'task_workspace_unverifiable' => 'airErrWorkspaceUnverifiable',
+          'TASK_HISTORY_REFERENCED' => 'airDeleteRiskReferenced',
+          'task_group_lineage' => 'airGroupLineage',
+          _ => 'airGroupProtected',
+        };
+        message = t('airGroupSkipped', {
+          'n': '${deleted.length}',
+          'left': '${skipped.length}',
+          'reason': t(reason),
+        });
+      }
+    } catch (error) {
+      message = t(
+        error is AirTaskActionException && error.code == 'group_conflict'
+            ? 'airGroupChanged'
+            : 'airGroupDeleteFailed',
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _saving = false);
+        _refresh();
+      }
+      unawaited(
+        sync.refresh(fresh: true).then<void>((_) {}, onError: (Object _) {}),
+      );
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
+
   Future<void> _edit({AirTaskGroup? folder, String? taskId}) async {
     final revision = _revision!;
     final form = GlobalKey<FormState>();
@@ -230,31 +318,15 @@ class _GroupBoardState extends State<_GroupBoard> with WidgetsBindingObserver {
     );
     if (result == null || !mounted) return;
     if (result == 'delete') {
-      final confirm = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: Text(t('airGroupDelete')),
-          content: Text(t('airGroupConfirm', {'name': folder!.name})),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: Text(t('cancel')),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: Text(t('delete')),
-            ),
-          ],
-        ),
-      );
-      if (!mounted || confirm != true) return;
+      await _deleteGroup(folder!, revision);
+      return;
     }
     final id = folder?.id ?? 'folder:${DateTime.now().microsecondsSinceEpoch}';
     final updated = AirTaskGroup(id, name, folder?.ids ?? []);
     final next = [
       if (folder == null) updated,
       for (final f in _folders)
-        if (f.id != id) f else if (result == 'save') updated,
+        if (f.id != id) f else updated,
     ];
     await _save(
       revision,
@@ -340,6 +412,14 @@ class _GroupBoardState extends State<_GroupBoard> with WidgetsBindingObserver {
             tooltip: t('airGroupManage', {'name': group.name}),
             icon: const Icon(Icons.more_horiz),
             onPressed: _saving ? null : () => _edit(folder: group),
+          )
+        else if (group.id.startsWith('topic:') && group.id != 'topic:')
+          IconButton(
+            tooltip: t('airGroupDeleteLabel', {'name': group.name}),
+            icon: const Icon(Icons.delete_outline),
+            onPressed: _saving || _revision == null || _loadFailed
+                ? null
+                : () => _deleteGroup(group, _revision!),
           )
         else
           const Icon(Icons.chevron_right),
@@ -428,6 +508,7 @@ class _GroupBoardState extends State<_GroupBoard> with WidgetsBindingObserver {
         live: data?.tasks ?? const [],
         cached: _topics,
         unassigned: t('airTopicUnassigned'),
+        deleted: _deleted,
       );
       final all = AirTaskGroup('all', t('airAdminAllTasks'), const []);
       final dirs = [

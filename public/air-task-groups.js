@@ -38,8 +38,9 @@
 
   // AI suggestions come from the current machine. A personal assignment
   // always wins, even if an earlier model request finishes after the move.
-  function topicFolders(result, folders, pendingLabel, liveTasks = []) {
+  function topicFolders(result, folders, pendingLabel, liveTasks = [], deleted = []) {
     const taken = new Set(folders.flatMap(folder => folder.ids));
+    for (const id of deleted) taken.add(id);
     const topics = new Map();
     function add(id, name, taskId) {
       if (taken.has(taskId)) return;
@@ -110,7 +111,7 @@
     return { sync, refresh, invalidate, result: () => result };
   }
 
-  function create({ make, action, t, repaint, notice, api, active, configure }) {
+  function create({ make, action, t, repaint, notice, api, active, configure, refreshTasks }) {
     const read = key => { try { return root.localStorage.getItem(key); } catch (_) { return null; } };
     let folders = [], revision = null, loading = null, saving = false, failed = false;
     let lastRead = 0;
@@ -123,6 +124,7 @@
       if (active()) { refresh(); repaint(); }
     });
     let topics = [], topicByTask = new Map();
+    const deleted = new Set();
     const personal = () => folders.find(f => f.id === selection);
     const selected = () => personal() || topics.find(f => f.id === selection);
     const directory = () => selection.startsWith('dir:') ? selection.slice(4) : '';
@@ -222,6 +224,47 @@
       return { loading: cache.loading, failed: cache.failed, tasks: folder.ids.map(id => cache.rows.get(id)).filter(Boolean) };
     }
 
+    async function deleteGroup(group, expected, dialog) {
+      if (saving || expected === null) return;
+      if (expected !== revision) { notice(t('airGroupChanged')); dialog?.close(); return; }
+      const scope = { name: group.name, n: group.ids.length };
+      if (!root.confirm(t('airGroupConfirm', scope)) || !root.confirm(t('airGroupFinalConfirm', scope))) return;
+      dialog?.close();
+      saving = true;
+      repaint();
+      let message;
+      try {
+        const result = await api(endpoint + '/delete', {
+          groupId: group.id, revision: expected, taskIds: group.ids, confirmed: true,
+        });
+        accept(result);
+        for (const id of result.deleted) deleted.add(id);
+        cache = null;
+        if (result.skipped.length) {
+          const reasons = {
+            task_busy: 'airErrTaskBusy', task_workspace_dirty: 'airErrWorkspaceDirty',
+            task_workspace_unmerged: 'airErrWorkspaceUnmerged', task_session_shared: 'airErrSessionShared',
+            shell_workspace_referenced: 'airErrShellWorkspaceReferenced', task_group_lineage: 'airGroupLineage',
+            task_workspace_unverifiable: 'airErrWorkspaceUnverifiable', TASK_HISTORY_REFERENCED: 'airDeleteRiskReferenced',
+          };
+          message = t('airGroupSkipped', { n: result.deleted.length, left: result.skipped.length,
+            reason: t(reasons[result.skipped[0].reason] || 'airGroupProtected') });
+        } else {
+          if (selection === group.id) select('');
+          message = t('airGroupDeleted', scope);
+        }
+      } catch (err) {
+        message = t(err.code === 'group_conflict' ? 'airGroupChanged' : 'airGroupDeleteFailed');
+        await load();
+      } finally {
+        saving = false;
+        ai?.invalidate();
+        repaint();
+        notice(message);
+        void refreshTasks?.();
+      }
+    }
+
     // Keep the dialog outside the console subtree so live repaints cannot
     // interrupt an edit or IME composition.
     function edit({ folder, task } = {}) {
@@ -265,10 +308,7 @@
       error.setAttribute('role', 'alert');
       form.append(input, make('small', t('airGroupShared')), error);
       const actions = make('div');
-      if (folder) actions.append(action(t('airGroupDelete'), async () => {
-        if (!root.confirm(t('airGroupConfirm', { name: folder.name }))) return;
-        await commit(folders.filter(f => f.id !== folder.id), selection === folder.id ? '' : selection);
-      }, 'danger'));
+      if (folder) actions.append(action(t('airGroupDelete'), () => deleteGroup(folder, openedAt, dialog), 'danger'));
       const submit = make('button', t('save'), 'primary');
       submit.type = 'submit';
       actions.append(action(t('cancel'), () => dialog.close()), submit);
@@ -304,7 +344,7 @@
       ai?.sync(data.cursor ?? data);
       const result = ai?.result();
       if (result) {
-        topics = topicFolders(result, folders, t('airTopicUnassigned'), data.tasks);
+        topics = topicFolders(result, folders, t('airTopicUnassigned'), data.tasks, deleted);
         topicByTask = new Map();
         for (const topic of topics) for (const id of topic.ids) topicByTask.set(id, topic);
       }
@@ -338,16 +378,25 @@
         for (const topic of topics) {
           const button = choice(topic.id, topic.name, topic.ids.length);
           button.classList.add('task-topic');
-          nav.append(button);
+          if (topic.id === 'topic:') { nav.append(button); continue; }
+          const line = make('div', null, 'task-folder-line');
+          const remove = action(t('delete'), () => deleteGroup(topic, revision), 'task-folder-manage danger');
+          remove.title = t('airGroupDeleteLabel', { name: topic.name });
+          remove.setAttribute('aria-label', remove.title);
+          remove.disabled = saving || revision === null || failed;
+          line.append(button, remove);
+          nav.append(line);
         }
         nav.append(make('strong', t('airTopicPersonal')));
       }
       if (failed) nav.append(action(t('airGroupLoadFailed'), refresh, 'task-topic-action'));
       if (revision === null && !failed) nav.append(make('small', t('loading')));
-      if (revision !== null) nav.append(action('＋ ' + t('airGroupNew'), () => edit(), 'task-folder-add'));
+      if (saving) nav.append(make('small', t('loading'), 'task-topic-status'));
+      else if (revision !== null) nav.append(action('＋ ' + t('airGroupNew'), () => edit(), 'task-folder-add'));
       for (const folder of folders) {
         const line = make('div', null, 'task-folder-line');
         const manage = action('···', () => edit({ folder }), 'task-folder-manage');
+        manage.disabled = saving;
         manage.title = t('airGroupManage', { name: folder.name });
         manage.setAttribute('aria-label', manage.title);
         const target = choice(folder.id, folder.name, folder.ids.length);
