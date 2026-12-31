@@ -419,4 +419,132 @@ void main() {
     expect(rig.directChanges, [true, false]);
     expect(rig.frames, isEmpty);
   });
+
+  test('多通道 P2P：按钮边沿走 input(0x45+epoch)、纯移动走 motion(epoch+seq)、控制消息走 input', () async {
+    final peers = <_FakeMultiChannelPeer>[];
+    final wsInput = <Uint8List>[];
+    final signals = <Map<String, dynamic>>[];
+    final directChanges = <bool>[];
+    final frames = <Uint8List>[];
+
+    final mux = RemoteScreenP2pMux(
+      peerFactory: (_) async {
+        final p = _FakeMultiChannelPeer();
+        peers.add(p);
+        return p;
+      },
+      sendWs: wsInput.add,
+      sendSignal: signals.add,
+      onDirectChanged: directChanges.add,
+    );
+    addTearDown(mux.dispose);
+    mux.frames.listen(frames.add);
+
+    expect(mux.maxRetries, 3);
+
+    // 未直连时 sendPointer 走 WS 6 字节 RFB，sendControl 也走 WS。
+    mux.sendPointer(1, 10, 20);
+    mux.sendControl(Uint8List.fromList([0x4b]));
+    expect(wsInput, [
+      [5, 1, 0, 10, 0, 20],
+      [0x4b],
+    ]);
+
+    mux.onWsText(jsonEncode({'t': 'rtc-hello', 'iceServers': []}));
+    await _pumpUntil(() => peers.isNotEmpty);
+    final peer = peers.single;
+    peer.openAll();
+
+    // controlIncoming 在 rtc-active 之前也能直接拼帧透传（如 T_PONG / T_CONFIG）。
+    final earlyPong = _frame(4, const [0, 0, 0, 1, 0, 0, 5, 0xdc]);
+    peer.emitControl(Uint8List.fromList(earlyPong.sublist(0, 3)));
+    peer.emitControl(Uint8List.fromList(earlyPong.sublist(3)));
+    await _pumpUntil(() => frames.length == 1);
+    expect(_frameBytes(frames.single), _frameBytes(earlyPong));
+
+    mux.onWsText(jsonEncode({'t': 'rtc-active', 'on': true}));
+    await _pumpUntil(() => directChanges.length == 1);
+
+    // sendControl 优先走 input 通道。
+    mux.sendControl(Uint8List.fromList([0x50, 0, 0, 0, 1]));
+    expect(peer.inputSent.single, [0x50, 0, 0, 0, 1]);
+    expect(peer.sent, isEmpty);
+
+    peer.inputSent.clear();
+
+    // 首次指针事件建立 epoch=1（mask=0 != -1）→ 9 字节 0x45 走 input。
+    mux.sendPointer(0, 100, 200);
+    expect(peer.inputSent.last, [0x45, 0, 1, 5, 0, 0, 100, 0, 200]);
+    expect(peer.motionSent, isEmpty);
+
+    // 同 mask 纯移动 → 10 字节 [epoch=1][seq=1,2][RFB] 走 motion。
+    mux.sendPointer(0, 105, 205);
+    mux.sendPointer(0, 110, 210);
+    expect(peer.motionSent, [
+      [0, 1, 0, 1, 5, 0, 0, 105, 0, 205],
+      [0, 1, 0, 2, 5, 0, 0, 110, 0, 210],
+    ]);
+
+    // 按下左键（mask=1 边沿）→ epoch=2, seq 重置 0，走 input。
+    mux.sendPointer(1, 110, 210);
+    expect(peer.inputSent.last, [0x45, 0, 2, 5, 1, 0, 110, 0, 210]);
+
+    // 拖拽移动（mask=1 同值）→ epoch=2, seq=1 走 motion。
+    mux.sendPointer(1, 120, 220);
+    expect(peer.motionSent.last, [0, 2, 0, 1, 5, 1, 0, 120, 0, 220]);
+
+    // motion 通道关闭后，移动回落到 input（保持 epoch=2）。
+    peer.motionOpen = false;
+    mux.sendPointer(1, 130, 230);
+    expect(peer.inputSent.last, [0x45, 0, 2, 5, 1, 0, 130, 0, 230]);
+
+    // 坐标夹紧到 0..0xFFFF。
+    mux.sendPointer(0, -5, 70000);
+    expect(peer.inputSent.last, [0x45, 0, 3, 5, 0, 0, 0, 0xff, 0xff]);
+
+    // 直连期间 controlIncoming 持续绕开视频帧直接吐出。
+    final liveConfig = _frame(1, const [0x7b, 0x7d]);
+    peer.emitControl(liveConfig);
+    await _pumpUntil(() => frames.length == 2);
+    expect(_frameBytes(frames.last), _frameBytes(liveConfig));
+  });
+}
+
+class _FakeMultiChannelPeer extends _FakePeer implements MultiChannelRtcPeer {
+  final _controlIncoming = StreamController<Uint8List>.broadcast();
+  bool inputOpen = false;
+  bool motionOpen = false;
+  final List<Uint8List> inputSent = <Uint8List>[];
+  final List<Uint8List> motionSent = <Uint8List>[];
+
+  @override
+  bool get isInputOpen => inputOpen;
+
+  @override
+  bool get isMotionOpen => motionOpen;
+
+  @override
+  Stream<Uint8List> get controlIncoming => _controlIncoming.stream;
+
+  @override
+  void sendInput(Uint8List bytes) => inputSent.add(bytes);
+
+  @override
+  void sendMotion(Uint8List bytes) => motionSent.add(bytes);
+
+  void openAll() {
+    inputOpen = true;
+    motionOpen = true;
+    openChannel();
+  }
+
+  void emitControl(Uint8List bytes) => _controlIncoming.add(bytes);
+
+  @override
+  Future<void> close() async {
+    inputOpen = false;
+    motionOpen = false;
+    await _controlIncoming.close();
+    await super.close();
+  }
 }

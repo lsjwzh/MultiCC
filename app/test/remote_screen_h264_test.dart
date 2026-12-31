@@ -427,4 +427,71 @@ void main() {
 
     session.dispose();
   });
+
+  test('配置 sendPointer/sendControl 时指针与控制消息分别走专用回调，切路径重置码率基线', () {
+    fakeAsync((clock) {
+      final incoming = StreamController<Uint8List>();
+      final decoder = _RecordingDecoder();
+      final sent = <Uint8List>[];
+      final controlSent = <Uint8List>[];
+      final pointers = <(int, int, int)>[];
+
+      final session = RemoteScreenH264(
+        incoming: incoming.stream,
+        send: sent.add,
+        sendPointer: (mask, x, y) => pointers.add((mask, x, y)),
+        sendControl: controlSent.add,
+        decoder: decoder,
+        now: () => DateTime(2026).add(clock.elapsed),
+      );
+      unawaited(session.run());
+      clock.flushMicrotasks();
+
+      // 启动时的 'K' 走 sendControl 而不是 send。
+      expect(sent, isEmpty);
+      expect(controlSent, [
+        [h264ReqKey],
+      ]);
+
+      incoming.add(
+        _frame(
+          h264Config,
+          utf8.encode(
+            jsonEncode({
+              'width': 1102,
+              'height': 716,
+              'inputWidth': 1470,
+              'inputHeight': 956,
+            }),
+          ),
+        ),
+      );
+      decoder.emit(Uint8List(1102 * 716 * 4), 1102, 716);
+      clock.flushMicrotasks();
+
+      // pointerEvent 坐标映射后交给 sendPointer。
+      session.pointerEvent(1, 100, 200);
+      expect(pointers, [(1, 133, 267)]);
+      expect(sent, isEmpty);
+
+      // keyEvent / ping / cap 全部走 sendControl。
+      session.keyEvent(true, 0x41);
+      clock.elapse(const Duration(seconds: 1));
+      expect(sent, isEmpty);
+      expect(controlSent.any((m) => m[0] == 4), isTrue);
+      expect(controlSent.any((m) => m[0] == h264Ping), isTrue);
+      expect(controlSent.any((m) => m[0] == h264Cap), isTrue);
+
+      // 收到 pong 记录 RTT，随后 onTransportChanged 清除旧 RTT。
+      incoming.add(_frame(h264Pong, const [0, 0, 0, 0, 0, 0, 5, 0xdc]));
+      clock.flushMicrotasks();
+      expect(session.rateStats.value.rttMs, isNotNull);
+      session.onTransportChanged();
+      expect(session.rateStats.value.rttMs, isNull);
+
+      session.dispose();
+      unawaited(incoming.close());
+      clock.flushMicrotasks();
+    });
+  });
 }

@@ -40,6 +40,21 @@ abstract class RtcPeer {
   Future<void> close();
 }
 
+/// 多通道 WebRTC 对端：在 `screen` 之外增加 `input`（有序可靠）和 `motion`
+/// （无序不重传）两条 DataChannel，使控制/点击/移动绕开视频帧队头阻塞。
+abstract class MultiChannelRtcPeer implements RtcPeer {
+  bool get isInputOpen;
+
+  bool get isMotionOpen;
+
+  /// 服务端经 `input` 通道回传的控制帧字节流（如 T_PONG / T_CONFIG）。
+  Stream<Uint8List> get controlIncoming;
+
+  void sendInput(Uint8List bytes);
+
+  void sendMotion(Uint8List bytes);
+}
+
 typedef RtcPeerFactory =
     Future<RtcPeer> Function(List<Map<String, dynamic>> iceServers);
 
@@ -71,7 +86,7 @@ class RemoteScreenP2pMux {
     required void Function(bool direct) onDirectChanged,
     this.openTimeout = const Duration(seconds: 10),
     this.retryDelay = const Duration(seconds: 30),
-    this.maxRetries = 1,
+    this.maxRetries = 3,
   }) : _peerFactory = peerFactory,
        _sendWs = sendWs,
        _sendSignal = sendSignal,
@@ -98,12 +113,16 @@ class RemoteScreenP2pMux {
   bool _helloSeen = false;
   bool _starting = false;
   int _retries = 0;
+  int _lastReliableMask = -1;
+  int _motionEpoch = 0;
+  int _motionSeq = 0;
   List<Map<String, dynamic>> _iceServers = const [];
   RtcPeer? _peer;
   Timer? _openTimer;
   Timer? _retryTimer;
   final List<StreamSubscription<dynamic>> _peerSubs = [];
   final _accumulator = _FrameAccumulator();
+  final _ctrlAccumulator = _FrameAccumulator();
   final List<Uint8List> _earlyFrames = [];
   int _earlyBytes = 0;
 
@@ -198,6 +217,83 @@ class RemoteScreenP2pMux {
     _sendWs(bytes);
   }
 
+  /// 控制与按键消息：直连且 `input` 通道已打开时走 `input`，否则回落到 [send]。
+  void sendControl(Uint8List bytes) {
+    if (_disposed || bytes.isEmpty) return;
+    final peer = _peer;
+    if (_direct && peer is MultiChannelRtcPeer && peer.isInputOpen) {
+      try {
+        peer.sendInput(bytes);
+        return;
+      } catch (_) {
+        // input 通道刚好关了：回落到 screen / WS。
+      }
+    }
+    send(bytes);
+  }
+
+  /// 指针事件：按钮边沿走 `input`（9 字节 `0x45` 带 epoch），纯移动走 `motion`
+  /// （10 字节 `[epoch][seq][RFB]`），未就绪时回落到标准 6 字节 RFB。
+  void sendPointer(int mask, int x, int y) {
+    if (_disposed) return;
+    final m = mask & 0xFF;
+    final cx = x.clamp(0, 0xFFFF);
+    final cy = y.clamp(0, 0xFFFF);
+    final xHi = (cx >> 8) & 0xFF;
+    final xLo = cx & 0xFF;
+    final yHi = (cy >> 8) & 0xFF;
+    final yLo = cy & 0xFF;
+    final peer = _peer;
+    if (_direct && peer is MultiChannelRtcPeer && peer.isInputOpen) {
+      final isEdge = m != _lastReliableMask;
+      if (isEdge || !peer.isMotionOpen) {
+        if (isEdge) {
+          _lastReliableMask = m;
+          _motionEpoch = (_motionEpoch + 1) & 0xFFFF;
+          _motionSeq = 0;
+        }
+        final packet = Uint8List.fromList([
+          0x45,
+          (_motionEpoch >> 8) & 0xFF,
+          _motionEpoch & 0xFF,
+          5,
+          m,
+          xHi,
+          xLo,
+          yHi,
+          yLo,
+        ]);
+        try {
+          peer.sendInput(packet);
+          return;
+        } catch (_) {
+          // 回落到标准 6 字节 RFB。
+        }
+      } else {
+        _motionSeq = (_motionSeq + 1) & 0xFFFF;
+        final packet = Uint8List.fromList([
+          (_motionEpoch >> 8) & 0xFF,
+          _motionEpoch & 0xFF,
+          (_motionSeq >> 8) & 0xFF,
+          _motionSeq & 0xFF,
+          5,
+          m,
+          xHi,
+          xLo,
+          yHi,
+          yLo,
+        ]);
+        try {
+          peer.sendMotion(packet);
+          return;
+        } catch (_) {
+          // 回落到标准 6 字节 RFB。
+        }
+      }
+    }
+    send(Uint8List.fromList([5, m, xHi, xLo, yHi, yLo]));
+  }
+
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
@@ -207,6 +303,7 @@ class RemoteScreenP2pMux {
     _retryTimer = null;
     await _detachPeer();
     _accumulator.clear();
+    _ctrlAccumulator.clear();
     _earlyFrames.clear();
     _earlyBytes = 0;
     if (!_frames.isClosed) await _frames.close();
@@ -234,6 +331,9 @@ class RemoteScreenP2pMux {
         }),
       );
       _peerSubs.add(created.incoming.listen(_onDataChannelBytes));
+      if (created is MultiChannelRtcPeer) {
+        _peerSubs.add(created.controlIncoming.listen(_onControlChannelBytes));
+      }
       _peerSubs.add(
         created.candidates.listen((candidate) {
           if (_peer != created) return;
@@ -291,6 +391,23 @@ class RemoteScreenP2pMux {
     }
   }
 
+  void _onControlChannelBytes(Uint8List chunk) {
+    if (_disposed || chunk.isEmpty) return;
+    _ctrlAccumulator.add(chunk);
+    while (!_disposed) {
+      final length = _ctrlAccumulator.nextLength;
+      if (length == null) return;
+      if (length > _maxFrameBytes) {
+        _ctrlAccumulator.clear();
+        return;
+      }
+      if (_ctrlAccumulator.length < 5 + length) return;
+      final frame = _ctrlAccumulator.take(5 + length);
+      // T_PONG / T_CONFIG 等控制帧不排队、不等 rtc-active，直接透传。
+      _emit(frame);
+    }
+  }
+
   void _flushEarlyFrames() {
     if (_earlyFrames.isEmpty) return;
     for (final frame in _earlyFrames) {
@@ -308,16 +425,27 @@ class RemoteScreenP2pMux {
   void _setDirect(bool next) {
     if (_direct == next) return;
     _direct = next;
+    _lastReliableMask = -1;
+    _motionSeq = 0;
     if (!_disposed) _onDirectChanged(next);
   }
 
   /// 服务端说直连没了（rtc-active{on:false}）：残余半帧作废，回中继。
   void _leaveDirect() {
     _accumulator.clear();
+    _ctrlAccumulator.clear();
     _earlyFrames.clear();
     _earlyBytes = 0;
     _setDirect(false);
     if (_peer != null) _failAttempt();
+  }
+
+  Duration _retryDelayFor(int attempt) {
+    final shift = (attempt - 1).clamp(0, 3);
+    final scaled = retryDelay * (1 << shift);
+    const cap = Duration(seconds: 60);
+    if (retryDelay <= cap && scaled > cap) return cap;
+    return scaled;
   }
 
   void _failAttempt() {
@@ -329,13 +457,14 @@ class RemoteScreenP2pMux {
     final hadPeer = _peer != null;
     unawaited(_detachPeer());
     _accumulator.clear();
+    _ctrlAccumulator.clear();
     _earlyFrames.clear();
     _earlyBytes = 0;
     _setDirect(false);
     if (hadPeer) _sendSignal({'t': 'rtc-close'});
     if (!_helloSeen || _retries >= maxRetries || _disposed) return;
     _retries += 1;
-    _retryTimer = Timer(retryDelay, () {
+    _retryTimer = Timer(_retryDelayFor(_retries), () {
       _retryTimer = null;
       if (_disposed) return;
       unawaited(_startAttempt());
@@ -345,6 +474,8 @@ class RemoteScreenP2pMux {
   Future<void> _detachPeer() async {
     final peer = _peer;
     _peer = null;
+    _lastReliableMask = -1;
+    _motionSeq = 0;
     for (final sub in _peerSubs) {
       unawaited(sub.cancel());
     }

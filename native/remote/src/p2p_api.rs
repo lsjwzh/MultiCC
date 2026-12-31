@@ -19,10 +19,14 @@ pub enum P2pEvent {
     Open(Arc<dyn P2pSink>), // DataChannel 已可用
     Closed,                 // 当前直连断开（只在 Open 过之后才发）
     Input(Bytes),           // 客户端经 DataChannel 发来的二进制
+    Motion(Bytes),          // 客户端经 unordered "motion" DataChannel 发来的指针移动
 }
 
 pub trait P2pSink: Send + Sync {
     fn send(&self, frame: &[u8]) -> bool;
+    fn send_control(&self, frame: &[u8]) -> bool {
+        self.send(frame)
+    }
     fn buffered(&self) -> usize;
 }
 

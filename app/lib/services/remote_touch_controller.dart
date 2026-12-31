@@ -17,12 +17,12 @@ class RemoteTouchController {
     this.onRightUsed,
     this.onPan,
     this.onPinch,
-    this.holdDelay = const Duration(milliseconds: 400),
-    this.longPressDelay = const Duration(milliseconds: 400),
+    this.holdDelay = const Duration(milliseconds: 260),
+    this.longPressDelay = const Duration(milliseconds: 260),
     this.heartbeatInterval = const Duration(seconds: 3),
     this.moveInterval = const Duration(milliseconds: 8),
     this.tapMax = const Duration(milliseconds: 300),
-    this.slop = 8.0,
+    this.slop = 14.0,
     this.scrollStep = 24.0,
   });
 
@@ -47,8 +47,13 @@ class RemoteTouchController {
   double viewScale = 1;
   Rect? visible;
   double motionGain = 0;
+  double _sensitivity = 1.0;
+  double get sensitivity => _sensitivity;
+  set sensitivity(double value) =>
+      _sensitivity = value.clamp(0.4, 2.5).toDouble();
   Offset cursor = Offset.zero;
   bool _cursorInitialized = false;
+  double _emaSpeed = 0;
   bool get scrolling => _scrolling;
   bool get dragging => _pressed || _externalHeld;
   bool get active => _pts.isNotEmpty || dragging;
@@ -96,6 +101,7 @@ class RemoteTouchController {
   void down(int id, Offset local, Offset global, Duration t) {
     if (!_ready) return;
     _fadeTimer?.cancel();
+    _emaSpeed = 0;
     final inside = (Offset.zero & display).contains(local);
     _pts[id] = _Pt(local, global, inside);
     if (_state == _Gesture.blocked) return;
@@ -205,12 +211,18 @@ class RemoteTouchController {
       onCursor?.call(_lastSrc, true);
     } else if (_eligible) {
       final delta = global - _lastGlobal;
-      final dt = math.max(1, (t - _lastT).inMicroseconds) / 1e6;
+      final rawDt = (t - _lastT).inMicroseconds / 1e6;
+      final dt = rawDt.clamp(0.006, 0.050).toDouble();
+      final instSpeed = delta.distance / dt;
+      _emaSpeed = _emaSpeed == 0
+          ? instSpeed
+          : _emaSpeed * 0.65 + instSpeed * 0.35;
       final base = motionGain > 0
-          ? motionGain
-          : source.width / display.width / math.max(0.1, viewScale);
-      final gain =
-          base * (1 + math.min(_accelMax, delta.distance / dt / _accelSpeed));
+          ? motionGain * _sensitivity
+          : math.min(source.width / display.width, 2.2) *
+                _sensitivity /
+                math.max(0.5, viewScale);
+      final gain = base * _pointerCurve(_emaSpeed);
       cursor = _clampSource(cursor + delta * gain);
       _lastSrc = cursor;
       _queue(dragging ? 1 : 0, cursor, t);
@@ -279,16 +291,25 @@ class RemoteTouchController {
     final c = (pair[0].global + pair[1].global) / 2;
     if (!_scrolling && !_pinching) {
       final dd = (d - _d0).abs(), dc = (c - _c0).distance;
-      if (math.max(dd, dc) < 10) return;
-      _tapCandidate = false;
-      if (!_eligible || dd > dc * 1.4) {
+      if (math.max(dd, dc) < 12.0) return;
+      if (!_eligible) {
+        _tapCandidate = false;
+        _pinching = true;
+      } else if (dd > dc * 1.4) {
+        if (dd < 14.0) return;
+        _tapCandidate = false;
         _pinching = true;
       } else {
+        _tapCandidate = false;
         _scrolling = true;
       }
     }
     if (_pinching) {
-      onPinch?.call(_lastD > 0 ? d / _lastD : 1, _lastC, c);
+      const minPinchSpan = 72.0;
+      final baseSpan = math.max(_lastD, minPinchSpan);
+      final rawRatio = (baseSpan + (d - _lastD)) / baseSpan;
+      final ratio = rawRatio.clamp(0.85, 1.22).toDouble();
+      onPinch?.call(ratio, _lastC, c);
     } else {
       _scrollAcc += c.dy - _lastC.dy;
       _emitScroll(_scrollAt);
@@ -392,6 +413,7 @@ class RemoteTouchController {
     _multiEnding = false;
     _scrolling = _pinching = false;
     _scrollAcc = 0;
+    _emaSpeed = 0;
   }
 
   void _ensureHeartbeat() {
@@ -461,9 +483,14 @@ class RemoteTouchController {
   static double _within(double v, double lo, double hi) =>
       v < lo ? lo : (v > hi ? hi : v);
 
-  // 加速度：每秒 1200 逻辑像素时增益翻倍，封顶 2.5 倍。
-  static const double _accelSpeed = 1200;
-  static const double _accelMax = 1.5;
+  /// 类 MacBook 触控板 S 曲线：慢速精调阻尼、中速线性 1:1、快甩温和提速。
+  static double _pointerCurve(double speed) {
+    if (speed < 120) {
+      return 0.72 + 0.28 * (speed / 120);
+    }
+    if (speed <= 500) return 1.0;
+    return 1.0 + math.min(0.45, (speed - 500) / 1800);
+  }
 }
 
 class _Pt {

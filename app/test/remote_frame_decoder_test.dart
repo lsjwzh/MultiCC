@@ -106,4 +106,32 @@ void main() {
     decoder.dispose();
     img.dispose();
   });
+
+  test('copy: false forwards the pixel buffer directly without cloning', () async {
+    final received = <Uint8List>[];
+    final done = Completer<void>();
+    final painted = <ui.Image>[];
+    final decoder = RemoteFrameDecoder(
+      decode: (pixels, w, h) async {
+        received.add(pixels);
+        return image();
+      },
+      onImage: (frame) {
+        painted.add(frame);
+        if (painted.length == 2) done.complete();
+      },
+    );
+    final copied = Uint8List.fromList([1, 2, 3, 255]);
+    final zeroCopy = Uint8List.fromList([4, 5, 6, 255]);
+    decoder.add(copied, 1, 1);
+    await Future<void>.delayed(Duration.zero);
+    decoder.add(zeroCopy, 1, 1, copy: false);
+    await done.future.timeout(const Duration(seconds: 2));
+    expect(identical(received[0], copied), isFalse);
+    expect(identical(received[1], zeroCopy), isTrue);
+    decoder.dispose();
+    for (final frame in painted) {
+      frame.dispose();
+    }
+  });
 }

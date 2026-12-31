@@ -40,12 +40,13 @@ class _CursorMark {
   int get hashCode => Object.hash(pos, pressed, arrow);
 }
 
-/// 触摸模式画一个落点圈；操作台画箭头光标。
+/// 触摸模式画一个落点圈；操作台或鼠标模式画箭头光标。
 class _CursorPainter extends CustomPainter {
-  _CursorPainter(this.mark, this.srcW, this.srcH);
+  _CursorPainter(this.mark, this.srcW, this.srcH, {this.viewScale = 1.0});
   final _CursorMark? mark;
   final double srcW;
   final double srcH;
+  final double viewScale;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -56,15 +57,19 @@ class _CursorPainter extends CustomPainter {
       m.pos.dy / srcH * size.height,
     );
     const accent = Color(0xFF4da3ff);
+    final inv = 1.0 / viewScale.clamp(1.0, 6.0);
+    canvas.save();
+    canvas.translate(p.dx, p.dy);
+    canvas.scale(inv);
     if (m.arrow) {
       final path = Path()
-        ..moveTo(p.dx, p.dy)
-        ..lineTo(p.dx, p.dy + 18)
-        ..lineTo(p.dx + 4.5, p.dy + 14)
-        ..lineTo(p.dx + 8, p.dy + 21)
-        ..lineTo(p.dx + 10.5, p.dy + 20)
-        ..lineTo(p.dx + 7, p.dy + 13)
-        ..lineTo(p.dx + 12.5, p.dy + 13)
+        ..moveTo(0, 0)
+        ..lineTo(0, 18)
+        ..lineTo(4.5, 14)
+        ..lineTo(8, 21)
+        ..lineTo(10.5, 20)
+        ..lineTo(7, 13)
+        ..lineTo(12.5, 13)
         ..close();
       canvas.drawPath(
         path,
@@ -77,23 +82,30 @@ class _CursorPainter extends CustomPainter {
           ..strokeWidth = 1.2
           ..color = const Color(0xFF10141c),
       );
+      canvas.restore();
       return;
     }
     if (m.pressed) {
-      canvas.drawCircle(p, 16, Paint()..color = accent.withValues(alpha: 0.28));
+      canvas.drawCircle(
+        Offset.zero,
+        11,
+        Paint()..color = accent.withValues(alpha: 0.22),
+      );
     }
     canvas.drawCircle(
-      p,
-      16,
+      Offset.zero,
+      11,
       Paint()
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 2
+        ..strokeWidth = 1.8
         ..color = accent,
     );
+    canvas.restore();
   }
 
   @override
-  bool shouldRepaint(_CursorPainter old) => old.mark != mark;
+  bool shouldRepaint(_CursorPainter old) =>
+      old.mark != mark || old.viewScale != viewScale;
 }
 
 /// 放大取景器：把指针附近的源画面按 2.4× 画进一个圆里。

@@ -37,10 +37,17 @@ pub const T_PONG: u8 = 4;
 pub const REQ_KEY: u8 = 0x4b;
 pub const CAP_KBPS: u8 = 0x42; // 'B' + kbps u32 BE
 pub const PING: u8 = 0x50; // 'P' + token u32 BE
+pub const EPOCH_POINTER: u8 = 0x45; // 'E' + epoch u16 BE + RFB PointerEvent (6 bytes)
 
-/// 客户端 → Agent 的定长消息表（RFB KeyEvent 8 字节、PointerEvent 6 字节）。
-pub const CLIENT_LENGTHS: &[(u8, usize)] =
-    &[(REQ_KEY, 1), (4, 8), (5, 6), (CAP_KBPS, 5), (PING, 5)];
+/// 客户端 → Agent 的定长消息表（RFB KeyEvent 8 字节、PointerEvent 6 字节、EpochPointer 9 字节）。
+pub const CLIENT_LENGTHS: &[(u8, usize)] = &[
+    (REQ_KEY, 1),
+    (4, 8),
+    (5, 6),
+    (CAP_KBPS, 5),
+    (PING, 5),
+    (EPOCH_POINTER, 9),
+];
 
 pub fn client_length(first: u8) -> Option<usize> {
     CLIENT_LENGTHS
@@ -72,8 +79,8 @@ impl Default for H264Options {
         let start = std::time::Instant::now();
         Self {
             socket_path: None,
-            high_water: 1024 * 1024,
-            low_water: 256 * 1024,
+            high_water: 256 * 1024,
+            low_water: 64 * 1024,
             max_frame_bytes: 8 * 1024 * 1024,
             first_frame_timeout: Duration::from_millis(10000),
             key_request_interval: Duration::from_millis(500),
@@ -110,6 +117,13 @@ pub struct H264Bridge {
     /// 解码器从关键帧起步。
     need_key: bool,
     last_key_request: Option<u64>,
+    /// 无序 motion 通道防陈旧指针状态：按 epoch + seq + 按键掩码过滤。
+    motion_epoch: u16,
+    last_motion_seq: u16,
+    motion_seq_valid: bool,
+    active_mask: u8,
+    /// 客户端最近上报的码率上限（kbps）；用于把积压水位收紧到 ≤250 ms。
+    client_cap_kbps: u32,
 }
 
 impl H264Bridge {
@@ -133,6 +147,11 @@ impl H264Bridge {
             saw_frame: false,
             need_key: true,
             last_key_request: None,
+            motion_epoch: 0,
+            last_motion_seq: 0,
+            motion_seq_valid: false,
+            active_mask: 0,
+            client_cap_kbps: 0,
         };
         if let Some((factory, events)) = p2p {
             let control = factory(
@@ -181,6 +200,28 @@ impl H264Bridge {
             Active::Relay => self.ws.buffered(),
             Active::P2p(sink) => sink.buffered(),
         }
+    }
+
+    /// 根据客户端当前码率上限把积压高水位收紧到 ≤250 ms（夹在 [64 KiB, opts.high_water]）。
+    /// 未上报 CAP_KBPS（client_cap_kbps == 0）时原样返回 opts.high_water。
+    fn effective_high_water(&self) -> usize {
+        if self.client_cap_kbps == 0 {
+            return self.opts.high_water;
+        }
+        let target = (self.client_cap_kbps as usize).saturating_mul(1000) / 8 / 4;
+        let floor = (64 * 1024).min(self.opts.high_water);
+        target.clamp(floor, self.opts.high_water)
+    }
+
+    /// 对应的低水位：effective_high_water / 4，夹在 [16 KiB, opts.low_water]。
+    fn effective_low_water(&self) -> usize {
+        if self.client_cap_kbps == 0 {
+            return self.opts.low_water;
+        }
+        let eff_high = self.effective_high_water();
+        let target = eff_high / 4;
+        let floor = (16 * 1024).min(self.opts.low_water);
+        target.clamp(floor, self.opts.low_water)
     }
 
     /// 切通道：先在 WS 上发 rtc-active（排在 WS 已发帧之后），再换出口并要关键帧。
@@ -266,7 +307,7 @@ impl H264Bridge {
         if self.closed {
             return;
         }
-        if self.need_key && self.saw_frame && self.buffered() < self.opts.low_water {
+        if self.need_key && self.saw_frame && self.buffered() < self.effective_low_water() {
             self.request_key(false);
         }
     }
@@ -306,7 +347,26 @@ impl H264Bridge {
             }
             P2pEvent::Closed => self.use_sink(Active::Relay),
             P2pEvent::Input(bytes) => self.handle_browser_input(&bytes),
+            P2pEvent::Motion(bytes) => self.handle_motion(&bytes),
         }
+    }
+
+    fn handle_motion(&mut self, bytes: &[u8]) {
+        if bytes.len() != 10 || bytes[4] != 5 {
+            return;
+        }
+        let epoch = u16::from_be_bytes([bytes[0], bytes[1]]);
+        let seq = u16::from_be_bytes([bytes[2], bytes[3]]);
+        let mask = bytes[5];
+        if epoch != self.motion_epoch || mask != self.active_mask {
+            return;
+        }
+        if self.motion_seq_valid && (seq.wrapping_sub(self.last_motion_seq) as i16) <= 0 {
+            return;
+        }
+        self.last_motion_seq = seq;
+        self.motion_seq_valid = true;
+        self.to_agent(Bytes::copy_from_slice(&bytes[4..10]));
     }
 
     fn handle_browser_input(&mut self, data: &[u8]) {
@@ -318,6 +378,23 @@ impl H264Bridge {
             self.need_key = true;
             self.request_key(true);
             return;
+        }
+        if first == EPOCH_POINTER {
+            if data[3] != 5 {
+                return;
+            }
+            let epoch = u16::from_be_bytes([data[1], data[2]]);
+            let mask = data[4];
+            self.motion_epoch = epoch;
+            self.motion_seq_valid = false;
+            self.active_mask = mask;
+            self.to_agent(Bytes::copy_from_slice(&data[3..9]));
+            return;
+        }
+        if first == 5 {
+            self.active_mask = data[1];
+        } else if first == CAP_KBPS {
+            self.client_cap_kbps = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
         }
         self.to_agent(Bytes::copy_from_slice(data));
     }
@@ -354,9 +431,9 @@ impl H264Bridge {
     }
 
     fn forward(&mut self, ty: u8, message: Bytes) {
-        // config 与 pong 是控制消息：永远直通，不参与丢帧/关键帧状态，也不算「出过帧」。
+        // config 与 pong 是控制消息：永远高优直通，不参与丢帧/关键帧状态，也不算「出过帧」。
         if ty == T_CONFIG || ty == T_PONG {
-            self.send(message);
+            self.send_control(message);
             return;
         }
         if ty != T_KEY && ty != T_DELTA {
@@ -365,15 +442,17 @@ impl H264Bridge {
         }
         self.saw_frame = true;
         let backlog = self.buffered();
-        if ty == T_DELTA && (self.need_key || backlog > self.opts.high_water) {
+        let high_water = self.effective_high_water();
+        let low_water = self.effective_low_water();
+        if ty == T_DELTA && (self.need_key || backlog > high_water) {
             self.stats.dropped.fetch_add(1, Ordering::Relaxed);
             self.need_key = true;
-            if backlog < self.opts.low_water {
+            if backlog < low_water {
                 self.request_key(false);
             }
             return;
         }
-        if ty == T_KEY && backlog > self.opts.high_water * 2 {
+        if ty == T_KEY && backlog > high_water.saturating_mul(2) {
             // 关键帧也塞不进去：链路是真的窄。丢掉，等积压回落再要。
             self.stats.dropped.fetch_add(1, Ordering::Relaxed);
             self.need_key = true;
@@ -389,6 +468,22 @@ impl H264Bridge {
         let delivered = match &self.active {
             Active::Relay => self.ws.try_send(message),
             Active::P2p(sink) => sink.send(&message),
+        };
+        if delivered {
+            self.stats.forwarded.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if self.active.is_relay() {
+            self.die("h264-unavailable", true);
+        } else {
+            self.use_sink(Active::Relay);
+        }
+    }
+
+    fn send_control(&mut self, message: Bytes) {
+        let delivered = match &self.active {
+            Active::Relay => self.ws.try_send_priority(message),
+            Active::P2p(sink) => sink.send_control(&message),
         };
         if delivered {
             self.stats.forwarded.fetch_add(1, Ordering::Relaxed);
@@ -446,7 +541,11 @@ pub async fn run(
     tokio::pin!(first_frame);
     // Sleep 到期一次后就永远 ready；不摘掉的话每轮 select 都会被它立刻唤醒。
     let mut first_frame_pending = true;
-    let mut tick = tokio::time::interval(bridge.key_request_interval());
+    let drain_interval = bridge
+        .key_request_interval()
+        .min(Duration::from_millis(100))
+        .max(Duration::from_millis(1));
+    let mut tick = tokio::time::interval(drain_interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut chunk = vec![0u8; 64 * 1024];
     while !bridge.is_closed() {

@@ -350,6 +350,7 @@ class RemoteScreenService {
         if (!_disposed && attempt.isCurrent) _failLive();
       }
 
+      RemoteScreenH264? session;
       final activeMux = RemoteScreenP2pMux(
         peerFactory: _rtcPeerFactory,
         sendWs: (Uint8List bytes) {
@@ -361,6 +362,7 @@ class RemoteScreenService {
         onDirectChanged: (bool direct) {
           if (_disposed || !attempt.isCurrent) return;
           _p2pActive = direct;
+          session?.onTransportChanged();
           _publishLinkPath();
         },
       );
@@ -380,9 +382,11 @@ class RemoteScreenService {
         onError: (Object _) => handleClosed(),
         onDone: handleClosed,
       );
-      final session = RemoteScreenH264(
+      session = RemoteScreenH264(
         incoming: activeMux.frames,
         send: activeMux.send,
+        sendPointer: activeMux.sendPointer,
+        sendControl: activeMux.sendControl,
         decoder: decoder,
         onClosed: handleClosed,
         onFrame: _onLiveFrame,

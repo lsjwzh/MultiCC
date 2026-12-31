@@ -172,6 +172,21 @@ class RemoteRateController {
     _emit();
   }
 
+  /// 链路切换（relay ↔ p2p）时重置历史排队/RTT 基线，避免旧路径的延迟污染新路径。
+  /// 保留当前目标码率与编码尺寸；若此前被压得很低（<1200 kbps），恢复到一个健康起步值。
+  void resetPath() {
+    _queue.clear();
+    _rtt.clear();
+    _rttMs = null;
+    _lowSinceMs = null;
+    _lastDownMs = null;
+    final floor = math.min(maxKbps.toDouble(), 1200.0);
+    if (_target < floor) {
+      _target = floor;
+    }
+    _emit();
+  }
+
   // onPong 的可选时钟缺省时用最近一帧/心跳的时间戳当窗口锚点；RTT 窗口只用来
   // 取最小值，锚点误差几秒不改变结论。
   int _nowHint = 0;
@@ -188,18 +203,37 @@ class RemoteRateController {
     if (overloaded) {
       _lowSinceMs = null;
       if (_lastDownMs == null || nowMs - _lastDownMs! >= downIntervalMs) {
-        final next = math.min(_target * 0.85, _recvKbps * 0.9);
+        final floorNext = _target * 0.72;
+        final byRecv = _recvKbps >= minKbps * 0.5
+            ? math.max(floorNext, _recvKbps * 0.9)
+            : _target * 0.85;
+        final next = math.min(_target * 0.85, byRecv);
         _target = math.max(minKbps.toDouble(), math.min(_target, next));
         _lastDownMs = nowMs;
       }
     } else if (queueMean < queueClearMs) {
       final since = _lowSinceMs ?? nowMs;
       _lowSinceMs = since;
-      // 应用受限（画面静止时几乎没流量）不算链路有余量，保持不动。
-      final appLimited = _recvKbps < 0.5 * _target;
-      if (!appLimited && nowMs - since >= recoverHoldMs) {
-        _target = math.min(maxKbps.toDouble(), _target * 1.1);
-        _lowSinceMs = nowMs;
+      final deepFast =
+          _target < 1000 &&
+          queueMean < 50 &&
+          (_rttMs == null || _rttMs! < 120);
+      if (deepFast) {
+        final appLimited = _recvKbps < 0.25 * _target;
+        if (!appLimited && nowMs - since >= 2000) {
+          _target = math.min(
+            maxKbps.toDouble(),
+            math.max(_target * 1.15, _target + 150),
+          );
+          _lowSinceMs = nowMs;
+        }
+      } else {
+        // 应用受限（画面静止时几乎没流量）不算链路有余量，保持不动。
+        final appLimited = _recvKbps < 0.5 * _target;
+        if (!appLimited && nowMs - since >= recoverHoldMs) {
+          _target = math.min(maxKbps.toDouble(), _target * 1.1);
+          _lowSinceMs = nowMs;
+        }
       }
     } else {
       _lowSinceMs = null;
