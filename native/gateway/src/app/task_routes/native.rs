@@ -2,7 +2,7 @@ use super::super::App;
 
 pub(super) mod deletion;
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
-pub(crate) use deletion::{ensure_task_slot, inactive_capacity_ids};
+pub(crate) use deletion::{delete_group_member, ensure_task_slot, inactive_capacity_ids};
 use multicc_core::{
     js::{self, string::js_trim},
     orchestration_store,

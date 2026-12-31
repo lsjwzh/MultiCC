@@ -57,6 +57,7 @@ pub enum Route {
     PageGet,
     GroupsGet,
     GroupsPost,
+    GroupsDeletePost,
     TopicsGet,
     TopicsPost,
     SnapshotGet,
@@ -118,6 +119,11 @@ static LAYERS: &[Layer] = &[
         segs: &[Lit("air"), Lit("groups")],
         method: "POST",
         kind: Route::GroupsPost,
+    },
+    Layer {
+        segs: &[Lit("air"), Lit("groups"), Lit("delete")],
+        method: "POST",
+        kind: Route::GroupsDeletePost,
     },
     Layer {
         segs: &[Lit("air"), Lit("topics")],
@@ -420,13 +426,11 @@ pub async fn handle(
     ctx: &RequestCtx,
     body: &Value,
 ) -> Response<Body> {
-    // Manual folders are independent of the task board and its revision.
-    if matches!(route, Route::GroupsGet | Route::GroupsPost) {
-        let path = app.data_root.join("air-task-groups.json");
-        let update = (route == Route::GroupsPost).then(|| body.clone());
-        let (status, result) = tokio::task::spawn_blocking(move || groups::request(&path, update))
-            .await
-            .unwrap_or_else(|_| (500, json!({"error":"group_storage_failed"})));
+    if matches!(
+        route,
+        Route::GroupsGet | Route::GroupsPost | Route::GroupsDeletePost
+    ) {
+        let (status, result) = groups::handle(app.clone(), route, body.clone()).await;
         return express::json(ctx, status, &result, &[]);
     }
     // Topic inference only writes its own derived cache. Never hold either
@@ -477,7 +481,9 @@ async fn answer(app: &Arc<App>, ctx: &RequestCtx, route: Route, body: &Value) ->
                 call(app, ctx, payload("sync", fields), AIR, false).await,
             )
         }
-        Route::GroupsGet | Route::GroupsPost => unreachable!("handled before board dispatch"),
+        Route::GroupsGet | Route::GroupsPost | Route::GroupsDeletePost => {
+            unreachable!("handled before board dispatch")
+        }
         Route::TopicsGet | Route::TopicsPost => finish(
             ctx,
             call(

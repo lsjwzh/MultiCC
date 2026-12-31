@@ -222,6 +222,9 @@ fn prepare(
     let mut state = read_board(root)?;
     let input = text(&req["taskId"]);
     let task = board::resolve(&state, input);
+    if req["groupMember"] == true && !state["tasks"][input].is_null() && task["id"] != input {
+        return Ok(Err(reject(409, "task_group_lineage")));
+    }
     if task.is_null() {
         if array(&state["deletedTaskIds"]).iter().any(|id| id == input) {
             return Ok(Err(json!({"ok":true,"deleted":true})));
@@ -240,6 +243,11 @@ fn prepare(
         return Ok(Err(reject(409, "revision_conflict")));
     }
     let ids = lineage(&mut state, text(&task["id"]))?;
+    // Single-task deletion follows merges. A group confirmation does not
+    // authorize deleting hidden merged tasks from another group.
+    if req["groupMember"] == true && ids.iter().any(|id| id != input) {
+        return Ok(Err(reject(409, "task_group_lineage")));
+    }
     let (rows, dirs) = records(app)?;
     let all = objects(&state["tasks"]).cloned().collect::<Vec<_>>();
     let members = all
@@ -436,6 +444,10 @@ fn purge_registry(db: &mut TaskStore, ids: &[Value]) -> Result<(), String> {
         store_call(db, json!({"op":"rollback","frame":frame}))?;
     }
     changed
+}
+
+pub(crate) async fn delete_group_member(app: &Arc<App>, id: &str) -> Result<Value, String> {
+    delete_paused(app, json!({"taskId":id, "groupMember":true})).await
 }
 
 pub(in crate::app::task_routes) async fn delete(
