@@ -28,11 +28,8 @@ fn agent_socket_path(app: &App) -> PathBuf {
 }
 
 #[cfg(unix)]
-async fn agent_rpc(sock: &Path, req: &Value) -> Result<Value, Error> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::UnixStream;
-
-    let mut stream = UnixStream::connect(sock).await.map_err(|err| {
+async fn connect_agent(sock: &Path) -> Result<tokio::net::UnixStream, Error> {
+    tokio::net::UnixStream::connect(sock).await.map_err(|err| {
         Error::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "desktop_agent_unavailable",
@@ -41,7 +38,16 @@ async fn agent_rpc(sock: &Path, req: &Value) -> Result<Value, Error> {
                 sock.display()
             ),
         )
-    })?;
+    })
+}
+
+#[cfg(unix)]
+async fn agent_rpc_on_stream(
+    mut stream: tokio::net::UnixStream,
+    req: &Value,
+) -> Result<Value, Error> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
     let line = format!("{req}\n");
     stream.write_all(line.as_bytes()).await.map_err(|err| {
         Error::new(
@@ -67,6 +73,12 @@ async fn agent_rpc(sock: &Path, req: &Value) -> Result<Value, Error> {
             format!("invalid JSON from MultiCC Agent: {err}"),
         )
     })
+}
+
+#[cfg(unix)]
+async fn agent_rpc(sock: &Path, req: &Value) -> Result<Value, Error> {
+    let stream = connect_agent(sock).await?;
+    agent_rpc_on_stream(stream, req).await
 }
 
 pub async fn inspect(app: &App, turn: &Arc<Turn>, mut payload: Value) -> Result<Value, Error> {
@@ -286,17 +298,13 @@ pub async fn snap(app: &App, turn: &Arc<Turn>, mut payload: Value) -> Result<Val
 
         let io_fut = async {
             // Connect to MultiCC Agent FIRST so an offline Agent causes zero
-            // local directory or filesystem side effects.
-            drop(tokio::net::UnixStream::connect(&sock).await.map_err(|err| {
-                Error::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "desktop_agent_unavailable",
-                    format!(
-                        "MultiCC Agent is not reachable at {}: {err}. Do not fall back to screencapture/osascript.",
-                        sock.display()
-                    ),
-                )
-            })?);
+            // local directory or filesystem side effects, without dropping an
+            // empty probe socket (which would otherwise write an error on EOF).
+            let preconnected = if window_app.is_none() {
+                Some(connect_agent(&sock).await?)
+            } else {
+                None
+            };
 
             let mut auto_window_meta: Option<Value> = None;
             if let Some(ref target_app) = window_app {
@@ -454,7 +462,11 @@ pub async fn snap(app: &App, turn: &Arc<Turn>, mut payload: Value) -> Result<Val
                 payload["quality"] = json!((quality as f64) / 100.0);
             }
 
-            let mut parsed = agent_rpc(&sock, &payload).await?;
+            let mut parsed = if let Some(stream) = preconnected {
+                agent_rpc_on_stream(stream, &payload).await?
+            } else {
+                agent_rpc(&sock, &payload).await?
+            };
 
             // Backward-compatibility shim for Build 14 Agent (which requires `.png`
             // suffix and always writes native 2x Retina pixels).

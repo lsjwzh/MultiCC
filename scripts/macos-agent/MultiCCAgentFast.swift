@@ -138,7 +138,7 @@ func writeImage(
   exclusive: Bool = false
 ) -> (ok: Bool, width: Int, height: Int) {
   let parent = (path as NSString).deletingLastPathComponent
-  if isSymlinkPath(parent) || isSymlinkPath(path) {
+  if isUnsafeParentSymlink(parent) || isSymlinkPath(path) {
     return (false, 0, 0)
   }
   let fmt = format.lowercased()

@@ -1574,6 +1574,12 @@ func isSymlinkPath(_ path: String) -> Bool {
   return lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK
 }
 
+/// Rejects symlink parent directories except macOS root system symlinks (`/tmp` -> `private/tmp`, `/var` -> `private/var`).
+func isUnsafeParentSymlink(_ parent: String) -> Bool {
+  if parent == "/tmp" || parent == "/var" { return false }
+  return isSymlinkPath(parent)
+}
+
 func writePNG(_ image: CGImage, to path: String, exclusive: Bool = false) -> Bool {
   writeImage(image, to: path, format: "png", quality: 1.0, exclusive: exclusive).ok
 }
@@ -1620,7 +1626,7 @@ func captureWithTool(
   }
 
   func captureViaCli(_ extraArgs: [String], did: CGDirectDisplayID) -> (error: String?, width: Int, height: Int) {
-    if isSymlinkPath((path as NSString).deletingLastPathComponent) || isSymlinkPath(path) {
+    if isUnsafeParentSymlink((path as NSString).deletingLastPathComponent) || isSymlinkPath(path) {
       return ("refusing symlink target \(path)", 0, 0)
     }
     if exclusive && FileManager.default.fileExists(atPath: path) {
@@ -2558,6 +2564,8 @@ func readLine(_ fd: Int32) -> Data {
 }
 
 func writeJSON(_ fd: Int32, _ obj: [String: Any]) {
+  var noSigPipe: Int32 = 1
+  _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
   var data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{\"ok\":false}".utf8)
   data.append(10)
   _ = data.withUnsafeBytes { write(fd, $0.baseAddress, data.count) }
@@ -3416,6 +3424,7 @@ func serveRfb() {
 #endif
 
 func serve() -> Never {
+  signal(SIGPIPE, SIG_IGN)
   // AppKit is initialized only in the daemon, never in the CLI client.
   _ = NSApplication.shared
   NSApp.setActivationPolicy(.accessory)
@@ -3450,6 +3459,7 @@ func serve() -> Never {
           writeJSON(c, ["ok": false, "error": "peer uid mismatch"]); return
         }
         let line = readLine(c)
+        if line.isEmpty { return }
         guard let req = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
           writeJSON(c, ["ok": false, "error": "request must be one JSON object per line"]); return
         }
