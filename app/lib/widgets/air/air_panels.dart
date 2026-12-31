@@ -16,6 +16,7 @@ import '../attachment_image_editor_screen.dart';
 import '../attachment_preview.dart';
 import '../marquee_text.dart';
 import '../run_config/run_config_presets.dart';
+import '../run_config/smart_tier_nudge_control.dart';
 import '../voice_composer.dart';
 import 'air_role_editor.dart';
 import 'air_employee_picker.dart';
@@ -1449,6 +1450,20 @@ class _AirQuickComposerState extends State<AirQuickComposer> {
                   onTap: widget.busy ? null : _editRuntime,
                 ),
               ),
+              if (_runtime.providerSelection?.isSmart == true)
+                SmartTierNudgeControl(
+                  value: _runtime.smartTierNudge,
+                  onChanged: widget.busy
+                      ? null
+                      : (next) => setState(() {
+                          _runtime = _runtime.copyWith(
+                            smartTierNudge: next,
+                            clearSmartTierNudge: next == null,
+                            syncSubagentDefaults: _runtime.syncSubagentDefaults,
+                          );
+                          _runtimeDirty = true;
+                        }),
+                ),
               AirEmployeePicker(settings: widget.settings, httpClient: widget.httpClient,
                 value: _employee, enabled: !widget.busy,
                 onChanged: (employee) => setState(() => _employee = employee)),

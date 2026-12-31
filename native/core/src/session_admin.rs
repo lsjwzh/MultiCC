@@ -1110,6 +1110,9 @@ pub fn legacy_session_detail(record: &Value, runtime: &Value, facts: &Value) -> 
         "providerBaseUrl".into(),
         clone_field(facts, "providerBaseUrl"),
     );
+    if let Some(nudge @ ("up" | "down")) = record.get("smartTierNudge").and_then(Value::as_str) {
+        out.insert("smartTierNudge".into(), nudge.into());
+    }
     out.insert("cliAccounts".into(), or_null(record.get("cliAccounts")));
     out.insert(
         "experimentalMode".into(),
@@ -1742,6 +1745,17 @@ mod tests {
         assert_eq!(detail["streaming"], json!(false));
         assert_eq!(detail["autoCommit"], json!(false));
         assert_eq!(detail["providerBaseUrl"], json!("http://x"));
+    }
+
+    #[test]
+    fn session_detail_exposes_an_unconsumed_smart_tier_nudge() {
+        for direction in ["up", "down"] {
+            let record = json!({"smartTierNudge": direction});
+            let detail = legacy_session_detail(&record, &Value::Null, &Value::Null);
+            assert_eq!(detail["smartTierNudge"], direction);
+        }
+        let detail = legacy_session_detail(&json!({}), &Value::Null, &Value::Null);
+        assert!(detail.get("smartTierNudge").is_none());
     }
 
     #[test]

@@ -728,7 +728,7 @@ class _AirTasksViewState extends State<AirTasksView>
     // 指纹要把线路也包进来：同一次重试（内容一模一样）沿用旧的幂等键，换了
     // 线路或角色再点就是另一次创建（同 Web Air 的 fingerprint）。
     _attempt = AirCreateAttempt.forFingerprint(
-      '$dirId|$text|$cli|${runtime.summary}|'
+      '$dirId|$text|$cli|${runtime.summary}|${runtime.smartTierNudge?.name ?? ''}|'
       '${roles.map((r) => '${r.name}:${r.prompt}').join(',')}|'
       '${jsonEncode(unattended ?? const <String, dynamic>{})}|${assigneeEmployeeId ?? ''}',
       _attempt,

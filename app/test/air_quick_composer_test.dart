@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:multicc_app/i18n.dart';
+import 'package:multicc_app/models/message.dart';
 import 'package:multicc_app/services/air_service.dart';
 import 'package:multicc_app/services/settings_service.dart';
 import 'package:multicc_app/widgets/air/air_panels.dart';
@@ -28,6 +29,8 @@ Future<void> _pump(
   WidgetTester tester, {
   required Future<bool> Function() onSubmit,
   bool busy = false,
+  AirTaskRuntime? initialRuntime,
+  ValueChanged<AirTaskRuntime>? onRuntime,
 }) async {
   final settings = await _settings();
   await tester.pumpWidget(
@@ -42,6 +45,7 @@ Future<void> _pump(
               clis: const ['claude-exp'],
               busy: busy,
               docked: true,
+              initialRuntime: initialRuntime,
               onSubmit:
                   ({
                     required String text,
@@ -50,7 +54,10 @@ Future<void> _pump(
                     required List<AirRoleBinding> roles,
                     String? assigneeEmployeeId,
                     Map<String, dynamic>? unattended,
-                  }) => onSubmit(),
+                  }) {
+                    onRuntime?.call(runtime);
+                    return onSubmit();
+                  },
             ),
           ),
         ),
@@ -65,6 +72,44 @@ Finder get _realInput => find.byType(TextField);
 
 void main() {
   setUpAll(() => I18n.init('zh'));
+
+  testWidgets('智能池可切换一次性档位并随新任务发出', (tester) async {
+    const runtime = AirTaskRuntime(
+      cli: 'claude',
+      providerSelection: SessionProviderSelection(
+        protocol: 'anthropic',
+        candidates: [],
+        maxAttempts: 1,
+        routing: SessionProviderRouting(provider: 'smart'),
+      ),
+    );
+    Map<String, dynamic>? submitted;
+    await _pump(
+      tester,
+      onSubmit: () async => true,
+      initialRuntime: runtime,
+      onRuntime: (runtime) => submitted = runtime.toCreateBody(),
+    );
+    await tester.tap(find.byKey(const ValueKey('air-quick-input')));
+    await tester.pump(const Duration(milliseconds: 300));
+    final up = find.widgetWithText(ChoiceChip, t('airTierNudgeUp'));
+    final down = find.widgetWithText(ChoiceChip, t('airTierNudgeDown'));
+    await tester.tap(up);
+    await tester.pump();
+    expect(tester.widget<ChoiceChip>(up).selected, isTrue);
+    await tester.tap(up);
+    await tester.pump();
+    expect(tester.widget<ChoiceChip>(up).selected, isFalse);
+    await tester.tap(down);
+    await tester.pump();
+    expect(tester.widget<ChoiceChip>(down).selected, isTrue);
+    await tester.enterText(_realInput, '选择档位');
+    await tester.pump();
+    await tester.tap(find.text('创建并执行 ↑'));
+    await tester.pumpAndSettle();
+    expect(submitted?['smartTierNudge'], 'down');
+    expect(runtime.toCreateBody(), isNot(contains('smartTierNudge')));
+  });
 
   testWidgets('默认就是一条：只剩占位那行字，整块面板不铺开', (tester) async {
     await _pump(tester, onSubmit: () async => true);
@@ -94,6 +139,7 @@ void main() {
     expect(find.byKey(const ValueKey('air-quick-cli')), findsNothing);
     expect(find.byKey(const ValueKey('air-quick-ai')), findsOneWidget);
     expect(find.byKey(const ValueKey('air-quick-role')), findsOneWidget);
+    expect(find.text(t('airTierNudgeUp')), findsNothing);
     expect(tester.takeException(), isNull);
   });
 

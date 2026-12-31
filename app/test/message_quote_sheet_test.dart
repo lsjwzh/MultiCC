@@ -11,7 +11,7 @@ import 'package:multicc_app/services/quota_service.dart';
 import 'package:multicc_app/services/settings_service.dart';
 import 'package:multicc_app/widgets/message_bubble.dart';
 
-// 引用功能的**入口**：长按气泡后菜单里的「引用这条消息」。
+// 消息更多菜单和选中文字后的工具条共享同一组动作。
 //
 // 这一条最值得单独测，因为它没有会自己报错的形态：输入框通道（provider 的
 // quoteInserter）没人登记，菜单里就少一行 —— 不抛错、不留痕，功能静悄悄地没
@@ -31,17 +31,10 @@ class _Quota extends QuotaService {
   Future<Map<String, dynamic>?> fetchIdleBars() async => null;
 }
 
-/// 一个连不通任何地方的 provider：这里关心的是菜单怎么决定，不是网络。主机指向
-/// 一个几乎不可能在监听的端口，失败只会走重连退避 —— 测试里 pump 的量级够不到
-/// 第一次退避。
-///
-/// 用完必须 [ChatProvider.dispose] 掉，且要在**测试体内**：它带着待决的退避/
-/// 重试定时器，留给 teardown 的话，flutter_test 的「树已销毁但还有定时器在跑」
-/// 不变量会先炸。
+/// 未配置服务地址的 provider，测试结束时在测试体内 dispose。
 Future<ChatProvider> idleProvider() async {
   SharedPreferences.setMockInitialValues({});
   final settings = await SettingsService.getInstance();
-  await settings.save(host: 'http://127.0.0.1:9', token: '');
   return ChatProvider(
     settings: settings,
     sessionName: 'source',
@@ -126,6 +119,32 @@ void main() {
       provider.dispose();
     }
   });
+
+  for (final platform in [TargetPlatform.iOS, TargetPlatform.android]) {
+    testWidgets(
+      '在 ${platform.name} 点更多操作就能引用和分叉',
+      (tester) async {
+        final provider = await idleProvider();
+        final inserted = <String>[];
+        provider.quoteInserter = inserted.add;
+        try {
+          await host(tester, provider, row(content: '登录接口已经走网关。'));
+
+          await tester.tap(find.byTooltip('更多操作'));
+          await tester.pumpAndSettle();
+          expect(find.text(I18n.of('msgForkAction')), findsOneWidget);
+          await tester.tap(find.text('引用这条消息'));
+          await tester.pumpAndSettle();
+
+          expect(inserted.single, contains('source:m_1'));
+          expect(inserted.single, contains('> 登录接口已经走网关。'));
+        } finally {
+          provider.dispose();
+        }
+      },
+      variant: TargetPlatformVariant({platform}),
+    );
+  }
 
   testWidgets('没有输入框的宿主压根不摆这个入口', (tester) async {
     final provider = await idleProvider();
