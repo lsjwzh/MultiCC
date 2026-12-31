@@ -118,9 +118,13 @@ Adding a new CLI requires registering one row in `cli_capability.rs`; launch ass
 - Authenticated `GET /api/session-policy/audit?limit=50` exposes aggregate counts (`total`,
   `rewrites`, `denies`, `byRule`, `byChannel`, `bySession`, `byCli`), `available` health state,
   and recent entries.
-- `desktop_snap` is confined server-side to `<home>/.multicc/assist/<session>/` (optional safe
-  `filename` only, `O_CREAT | O_EXCL | O_NOFOLLOW`, `0600`) and gated by a per-turn
-  `desktop_access` capability (disabled by default for remote relay / remote Agy sessions).
+- `desktop_snap`, `desktop_inspect`, and `desktop_act` are confined server-side on the
+  Client user's local Gateway (`desktop_snap` writes exclusively to
+  `<client_home>/.multicc/assist/<session>/`, `O_CREAT | O_EXCL | O_NOFOLLOW`, `0600`) and gated
+  by per-turn `desktop_access`. Borrowed/remote CLI relay sessions (e.g. borrowed Agy/Claude/Codex)
+  strictly forbid touching the **borrowed relay donor host's** desktop (donor host built-in tools
+  are disabled and `HostRelayBridge` strips donor router env), while tunneling `multicc_router`
+  calls back to the **Client user's own local Gateway** so Agy can operate the user's own desktop.
 
 ---
 

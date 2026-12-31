@@ -110,18 +110,9 @@ async fn forward(
             .body(Body::empty())
             .unwrap();
     }
-    if matches!(
-        tool.as_str(),
-        "desktop_inspect" | "desktop_snap" | "desktop_act"
-    ) {
-        return Response::builder()
-            .status(StatusCode::FORBIDDEN)
-            .header(CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                r#"{"ok":false,"code":"desktop_access_denied","error":"desktop tools are disabled for remote sessions"}"#,
-            ))
-            .unwrap();
-    }
+    // `RouterProxy` runs on the Client user's local loopback (`127.0.0.1`) and
+    // forwards reverse-tunneled `multicc_router` calls to the Client's own
+    // Gateway (`state.upstream`), never to the remote/donor host's desktop.
     let result = state
         .client
         .post(format!("{}{TOOL_PATH}{tool}", state.upstream))
@@ -343,6 +334,16 @@ mod tests {
             .unwrap()
             .iter()
             .any(|v| v["name"] == "get_task_context"));
+        for desktop_tool in ["desktop_inspect", "desktop_snap", "desktop_act"] {
+            assert!(
+                listing["result"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["name"] == desktop_tool),
+                "Client-tunneled Agy sessions must see {desktop_tool} to control Client's own desktop"
+            );
+        }
         stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"get_task_context\",\"arguments\":{\"id\":42},\"_meta\":{\"progressToken\":\"p\"}}}\n").await.unwrap();
         let progress: serde_json::Value =
             serde_json::from_str(&stdout.next_line().await.unwrap().unwrap()).unwrap();

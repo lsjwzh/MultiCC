@@ -555,6 +555,43 @@ fn resolve_writable_path(requested: &str, state: &ServerState) -> Result<PathBuf
     Ok(resolved)
 }
 
+/// 判断已规范化路径是否位于当前会话专属的 Client 本机截图目录
+/// `<client_home>/.multicc/assist/<safe_session_id>/` 下（供借道/远端 AGY 调完
+/// `desktop_snap` 后通过 `host_view_image` 只读查看自己本机截图，绝不允许跨会话读取）。
+fn is_in_own_session_assist_dir(canonical: &Path, state: &ServerState) -> bool {
+    let Some(raw_sid) = state
+        .local_router
+        .as_ref()
+        .map(|cfg| cfg.session_id.as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let sanitized: String = raw_sid
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe_sid = if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        "session"
+    } else {
+        sanitized.as_str()
+    };
+    let Some(home) = client_home_dir() else {
+        return false;
+    };
+    let session_assist = home.join(".multicc").join("assist").join(safe_sid);
+    let Ok(canon_session_assist) = std::fs::canonicalize(session_assist) else {
+        return false;
+    };
+    canonical.starts_with(&canon_session_assist)
+}
+
 /// 解析只读访问路径（供 `host_read_file`、`host_list_dir`、`host_view_image` 共用）：
 /// 1. 当前工作区 `local_root` 及全部 MultiCC 纳管目录（含主仓库与已登记项目）；
 /// 2. 只读白名单根目录（如 `~/.agents/skills`、`~/.claude/skills` 等）内的已存在路径；
@@ -605,6 +642,11 @@ fn resolve_readonly_path(
                     {
                         return Ok(resolved);
                     }
+                }
+                if is_in_own_session_assist_dir(&resolved, state)
+                    && temp_entry_owned_by_current_user(&resolved)
+                {
+                    return Ok(resolved);
                 }
             }
         }
