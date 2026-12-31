@@ -1878,3 +1878,155 @@ fn broken_project_directory_surfaces_actionable_workspace_errors_instead_of_air_
         "expected friendly relocation error message: {relocate_err}"
     );
 }
+
+fn join_chat(gateway: &Gateway, dir_id: &str, label: &str) -> String {
+    gateway
+        .post(
+            &format!("/api/directories/{dir_id}/sessions"),
+            json!({"kind":"terminal","cli":"claude","label":label}),
+        )
+        .json(200)["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn listed(gateway: &Gateway, name: &str, dir_id: &str) -> usize {
+    gateway
+        .state(name)
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["id"] == dir_id || row["dirId"] == dir_id)
+        .count()
+}
+
+#[test]
+fn project_folder_deleted_on_disk_can_still_be_removed_from_multicc() {
+    let gateway = Gateway::start("folder-deleted-on-disk");
+    let repo = gateway.repo("cockpit");
+    let dir = gateway.register(&repo, "驾驶舱项目");
+    let dir_id = dir["id"].as_str().unwrap().to_owned();
+    let url = format!("/api/directories/{dir_id}");
+    let task = gateway
+        .post(
+            "/api/air/tasks",
+            json!({"dirId":dir_id,"title":"目录被删后的清理","clientMsgId":"folder-deleted-create-1"}),
+        )
+        .json(200);
+    let task_id = task["taskId"].as_str().unwrap().to_owned();
+    let task_session = task["sessionId"].as_str().unwrap().to_owned();
+    gateway.checkout(&repo, &task_session);
+    let chat = join_chat(&gateway, &dir_id, "本地会话");
+    let untracked = repo.join(WORKTREES).join(&chat).join("untracked.txt");
+    fs::write(&untracked, "lost with the folder\n").unwrap();
+
+    // The user deletes the project folder in Finder.
+    fs::remove_dir_all(&repo).unwrap();
+
+    let removed = gateway
+        .request("DELETE", &format!("{url}?force=1"), None)
+        .json(200);
+    assert_eq!(
+        removed,
+        json!({"ok":true,"removedSessions":2}),
+        "{}",
+        gateway.log()
+    );
+    assert!(
+        !repo.exists(),
+        "removing the record must not touch the disk"
+    );
+    assert_eq!(listed(&gateway, "directories", &dir_id), 0);
+    assert_eq!(listed(&gateway, "sessions", &dir_id), 0);
+    assert!(gateway
+        .get("/api/directories")
+        .json(200)
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["id"] != dir_id));
+    gateway.get(&format!("/api/sessions/{chat}")).json(404);
+    gateway
+        .get(&format!("/api/sessions/{task_session}"))
+        .json(404);
+    eprintln!(
+        "TASK-BOARD-AFTER-CASCADE {}",
+        gateway.state("task_board")["tasks"][&task_id]
+    );
+}
+
+#[test]
+fn session_in_a_project_folder_deleted_on_disk_can_still_be_deleted() {
+    let gateway = Gateway::start("folder-deleted-session");
+    let repo = gateway.repo("cockpit");
+    let dir = gateway.register(&repo, "驾驶舱项目");
+    let dir_id = dir["id"].as_str().unwrap().to_owned();
+    let chat = join_chat(&gateway, &dir_id, "休眠会话");
+    let untracked = repo.join(WORKTREES).join(&chat).join("untracked.txt");
+    fs::write(&untracked, "lost with the folder\n").unwrap();
+
+    // Before the folder goes, the uncommitted file keeps the session (no force).
+    let dirty = gateway
+        .request("DELETE", &format!("/api/sessions/{chat}"), None)
+        .json(409);
+    assert_eq!(dirty["reasons"], json!(["dirty"]));
+    fs::remove_dir_all(&repo).unwrap();
+
+    // The file went with the folder, so there is nothing left to protect.
+    let deleted = gateway
+        .request("DELETE", &format!("/api/sessions/{chat}"), None)
+        .json(200);
+    assert_eq!(deleted, json!({"ok":true,"forced":false,"backup":null}));
+    gateway.get(&format!("/api/sessions/{chat}")).json(404);
+    // The project itself stays until the user removes it.
+    assert_eq!(gateway.directory(&dir_id)["name"], "驾驶舱项目");
+}
+
+#[test]
+fn task_in_a_project_folder_deleted_on_disk_can_still_be_deleted() {
+    let (gateway, repo, task, session) = task_checkout("task-folder-deleted");
+    let url = format!("/api/task-board/tasks/{task}");
+    let wt = repo.join(WORKTREES).join(&session);
+    fs::write(wt.join("untracked.txt"), "lost with the folder\n").unwrap();
+    let dirty = gateway.request("DELETE", &url, None).json(409);
+    assert_eq!(dirty["error"], "task_workspace_dirty");
+
+    fs::remove_dir_all(&repo).unwrap();
+    let deleted = gateway.request("DELETE", &url, None).json(200);
+    assert_eq!(deleted["deleted"], true, "{deleted}");
+    assert_eq!(deleted["taskIds"], json!([task]));
+    gateway.get(&format!("/api/sessions/{session}")).json(404);
+    assert!(gateway.state("task_board")["tasks"][&task].is_null());
+}
+
+#[test]
+fn pending_cleanup_of_a_folder_deleted_on_disk_no_longer_wedges_the_project() {
+    let gateway = Gateway::start("pending-cleanup-folder-deleted");
+    let repo = gateway.repo("cockpit");
+    let dir = gateway.register(&repo, "驾驶舱项目");
+    let dir_id = dir["id"].as_str().unwrap().to_owned();
+    let url = format!("/api/directories/{dir_id}");
+    let chat = join_chat(&gateway, &dir_id, "cleanup fails first");
+    fs::write(
+        repo.join(WORKTREES).join(&chat).join("untracked.txt"),
+        "keep this after retry\n",
+    )
+    .unwrap();
+    // A file at the backup parent makes directory creation fail regardless of
+    // the test user's permissions, so the Git cleanup stays pending.
+    fs::write(repo.join(".git/multicc-backups"), "block backups").unwrap();
+    let pending = gateway
+        .request("DELETE", &format!("{url}?force=1"), None)
+        .json(400);
+    assert_eq!(pending["code"], "session_cleanup_pending");
+    assert_eq!(pending["sessionRemoved"], true);
+
+    // The user then deletes the folder, so the pending Git cleanup can never run.
+    fs::remove_dir_all(&repo).unwrap();
+    let removed = gateway
+        .request("DELETE", &format!("{url}?force=1"), None)
+        .json(200);
+    assert_eq!(removed, json!({"ok":true,"removedSessions":0}));
+    assert_eq!(listed(&gateway, "directories", &dir_id), 0);
+}

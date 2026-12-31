@@ -96,6 +96,16 @@ impl Tree {
         }))
     }
 
+    fn repo_missing(&self) -> bool {
+        matches!(
+            std::fs::symlink_metadata(&self.repo),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        ) && matches!(
+            std::fs::symlink_metadata(&self.path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        )
+    }
+
     fn inspect(&self, force: bool) -> Result<(), &'static str> {
         let err = "task_workspace_unverifiable";
         let id = self
@@ -109,7 +119,19 @@ impl Tree {
                     && !id.starts_with('.')
             })
             .ok_or(err)?;
-        let repo = self.repo.canonicalize().map_err(|_| err)?;
+        let repo = match self.repo.canonicalize() {
+            Ok(repo) => repo,
+            Err(io_err) if io_err.kind() == std::io::ErrorKind::NotFound && self.repo_missing() => {
+                let parent = self.path.parent().ok_or(err)?;
+                if self.path.file_name() == Some(std::ffi::OsStr::new(id))
+                    && parent.file_name() == Some(std::ffi::OsStr::new(".multicc-worktrees"))
+                {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+            Err(_) => return Err(err),
+        };
         let expected = repo.join(".multicc-worktrees").join(id);
         let parent = self.path.parent().ok_or(err)?;
         if self.path.file_name() != expected.file_name()
@@ -184,6 +206,9 @@ impl Tree {
     }
 
     async fn remove(self, force: bool) -> Result<(), WorktreeRemovalError> {
+        if self.repo_missing() {
+            return Ok(());
+        }
         directory_list::remove_worktree(&self.repo, &self.path, &self.branch, &self.base, force)
             .await
             .map(|_| ())

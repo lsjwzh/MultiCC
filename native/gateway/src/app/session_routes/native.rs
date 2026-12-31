@@ -1394,6 +1394,14 @@ fn remove_checkout(repo: &Path, path: &Path, branch: &str, force: bool) -> Resul
     Ok(())
 }
 
+fn path_missing(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && matches!(
+            std::fs::symlink_metadata(path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        )
+}
+
 fn worktree_disposal(
     dir: &Value,
     record: &Value,
@@ -1429,7 +1437,23 @@ fn worktree_disposal(
     if record["worktreePath"].is_null() || js::serde::truthy(&record["workspaceOwnerSessionId"]) {
         return Ok(None);
     }
-    let (repo, path, branch, base) = checkout(dir, text(&record["id"]))?;
+    let id = text(&record["id"]);
+    let raw_dir = Path::new(text(&dir["path"]));
+    let stored_path = Path::new(text(&record["worktreePath"]));
+    if path_missing(raw_dir) && path_missing(stored_path) {
+        let expected_branch = format!("multicc/{id}");
+        let expected_dir = raw_dir.join(WORKTREE_SUBDIR).join(id);
+        let matches_dir = stored_path == expected_dir
+            || (stored_path.file_name() == Some(std::ffi::OsStr::new(id))
+                && stored_path.parent().and_then(Path::file_name)
+                    == Some(std::ffi::OsStr::new(WORKTREE_SUBDIR))
+                && stored_path.parent().and_then(Path::parent) == Some(raw_dir));
+        if !matches_dir || record["branch"] != expected_branch {
+            return Err(fail(409, "workspace_identity_conflict"));
+        }
+        return Ok(None);
+    }
+    let (repo, path, branch, base) = checkout(dir, id)?;
     let stored_path = Path::new(text(&record["worktreePath"]));
     if (stored_path != path
         && stored_path
@@ -1774,18 +1798,24 @@ async fn finish_directory_cleanup(
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| cleanup_pending(id, "invalid saved worktree cleanup plan", None))
         };
-        directory_list::remove_worktree_report(
-            Path::new(input("repo")?),
-            Path::new(input("path")?),
-            input("branch")?,
-            input("baseBranch")?,
-            force,
-        )
-        .await
-        .map_err(|error| cleanup_pending(id, &error, None))?
-        .get("backup")
-        .filter(|backup| !backup.is_null())
-        .cloned()
+        let repo = Path::new(input("repo")?);
+        let path = Path::new(input("path")?);
+        if path_missing(repo) && path_missing(path) {
+            None
+        } else {
+            directory_list::remove_worktree_report(
+                repo,
+                path,
+                input("branch")?,
+                input("baseBranch")?,
+                force,
+            )
+            .await
+            .map_err(|error| cleanup_pending(id, &error, None))?
+            .get("backup")
+            .filter(|backup| !backup.is_null())
+            .cloned()
+        }
     };
     let (records, root, session) = (records.clone(), root.to_owned(), id.to_owned());
     blocking(move || {
