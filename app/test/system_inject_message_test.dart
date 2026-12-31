@@ -1,9 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:multicc_app/i18n.dart';
 import 'package:multicc_app/models/message.dart';
+import 'package:multicc_app/providers/chat_provider.dart';
 import 'package:multicc_app/services/message_quote.dart';
+import 'package:multicc_app/services/settings_service.dart';
 import 'package:multicc_app/widgets/message_bubble.dart';
 
 /// 🔇 系统注入消息（服务端 `src/session/delivery.js` 的 SYSTEM_PREFIX）：后台任务
@@ -107,34 +111,40 @@ void main() {
       expect(find.byIcon(Icons.expand_more), findsNothing);
     });
 
-    testWidgets('长按注入卡能删除（落库后），只读转录只给复制', (tester) async {
-      // 菜单挂在系统的选择工具条上（长按选中 → 系统条），所以这里走真实长按，
-      // 顺带证明注入卡的标题确实落在选择域里。
-      Future<void> openMenu() async {
+    testWidgets('注入卡可从更多菜单隐藏，只读转录可长按复制', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final provider = ChatProvider(
+        settings: await SettingsService.getInstance(),
+        sessionName: 'source',
+        sessionCwd: '/fixture',
+      );
+      final message = injected('🔇 【后台任务完成】\n任务已结束');
+      try {
+        await tester.pumpWidget(host(
+          ChangeNotifierProvider.value(
+            value: provider,
+            child: MessageBubble(message: message),
+          ),
+        ));
+        await tester.tap(find.byTooltip(t('moreActions')));
+        await tester.pumpAndSettle();
+        expect(find.text(t('msgCopyAction')), findsOneWidget);
+        expect(find.text(t('msgDeleteAction')), findsOneWidget);
+
+        Navigator.of(tester.element(find.byType(MessageBubble))).pop();
+        await tester.pumpAndSettle();
+
+        await tester.pumpWidget(host(
+          MessageBubble(message: message, enableServerActions: false),
+        ));
+        expect(find.byTooltip(t('moreActions')), findsNothing);
         await tester.longPress(find.text('后台任务完成'));
         await tester.pumpAndSettle();
+        expect(find.text(t('msgCopyAction')), findsOneWidget);
+        expect(find.text(t('msgDeleteAction')), findsNothing);
+      } finally {
+        provider.dispose();
       }
-
-      await tester.pumpWidget(host(
-        MessageBubble(message: injected('🔇 【后台任务完成】\n任务已结束')),
-      ));
-      await openMenu();
-      expect(find.text(t('msgCopyAction')), findsOneWidget);
-      expect(find.text(t('msgDeleteAction')), findsOneWidget);
-
-      // 工具条不是路由，不能 pop：整棵树换掉，免得它跟着进下一轮断言。
-      await tester.pumpWidget(host(const SizedBox()));
-      await tester.pumpAndSettle();
-
-      await tester.pumpWidget(host(
-        MessageBubble(
-          message: injected('🔇 【后台任务完成】\n任务已结束'),
-          enableServerActions: false,
-        ),
-      ));
-      await openMenu();
-      expect(find.text(t('msgCopyAction')), findsOneWidget);
-      expect(find.text(t('msgDeleteAction')), findsNothing);
     });
   });
 

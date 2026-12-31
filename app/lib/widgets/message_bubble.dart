@@ -13,6 +13,7 @@ import '../models/message.dart';
 import '../models/role_tokens.dart';
 import '../models/tool_input_view.dart';
 import '../providers/chat_provider.dart';
+import '../providers/session_manager.dart';
 import '../services/annotation_inbox.dart';
 import '../services/attachment_picker.dart' show isImageAttachmentPath;
 import '../services/download_ticket_service.dart';
@@ -288,26 +289,31 @@ List<MessageAction> availableMessageActions(
   bool serverActions = true,
   bool allowQuote = true,
 }) {
-  // 删除/分叉是会话历史操作，绑 ChatProvider + 会话 REST 接口；只读转录宿主
-  // （任务详情）只给复制。
   final provider = context.read<ChatProvider?>();
-  final canDelete =
+  final hasSessionMessage =
       serverActions &&
-      (provider?.historyArchive != true) &&
+      provider != null &&
+      !provider.sessionGone &&
       (message.id ?? '').isNotEmpty;
+  final canDelete = hasSessionMessage && provider?.historyArchive != true;
+  // 完整聊天可以从归档历史分叉，包括任务绑定的聊天；只读任务记录由宿主禁用。
+  final canFork =
+      hasSessionMessage &&
+      message.role != MessageRole.system &&
+      !message.isStreaming;
   // 引用要落进输入框，所以能不能引用问的是「本宿主有没有输入框」，不是
   // 「能不能动服务端历史」—— 引用不改任何东西，只是把已有的话搬进输入框。
   // 没有输入框、或者这条消息本来就摘不出引用块（空白消息），都别摆这个入口：
   // 摆了也点不出结果。
-  final quote = allowQuote && provider?.quoteInserter != null
-      ? buildMessageQuote(message)
-      : '';
-  final canQuote = quote.isNotEmpty;
+  final canQuote =
+      allowQuote &&
+      provider?.quoteInserter != null &&
+      message.content.trim().isNotEmpty;
   return [
     MessageAction.copy,
     if (canQuote) MessageAction.quote,
     if (canDelete) MessageAction.delete,
-    if (canDelete) MessageAction.fork,
+    if (canFork) MessageAction.fork,
   ];
 }
 
@@ -341,17 +347,8 @@ Future<void> runMessageAction(
   }
 }
 
-/// 把一条消息的文字交给**系统**的选择机制。
-///
-/// 长按选中之后弹的是系统自己的工具条（iOS 上的拷贝 / 查询 / 共享…），和用户在
-/// 系统里选任何一段文字走的是同一条路 —— 选择、拖动句柄、全选、放大镜全都是原生的。
-/// App 的动作（复制内容 / 引用 / 隐藏 / 分叉）追加在系统条目之后，所以菜单换了宿主
-/// 但没有丢。
-///
-/// 一条气泡只有一个选择域，正文、代码块、工具输出因此可以连着一起选。代价是长按
-/// 手势从此归选择用，不再有第二个长按入口。`_MarkdownContent` 也相应关掉了自己的
-/// `selectable`：`SelectableText` 会另起一个选择域，把正文从这条链上摘出去，正文
-/// 就成了唯一弹不出 App 动作的地方。
+/// 系统选择工具条和气泡旁的更多菜单共用一组消息动作。
+/// 每个气泡的正文、代码块和工具输出位于同一个选择域，可以连着一起选。
 class _MessageSelection extends StatelessWidget {
   const _MessageSelection({
     required this.message,
@@ -367,18 +364,21 @@ class _MessageSelection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return SelectionArea(
+    List<MessageAction> actionsFor(BuildContext context) =>
+        availableMessageActions(
+          context,
+          message,
+          serverActions: serverActions,
+          allowQuote: allowQuote,
+        );
+
+    final selection = SelectionArea(
       contextMenuBuilder: (ctx, state) =>
           AdaptiveTextSelectionToolbar.buttonItems(
             anchors: state.contextMenuAnchors,
             buttonItems: [
               ...state.contextMenuButtonItems,
-              for (final action in availableMessageActions(
-                ctx,
-                message,
-                serverActions: serverActions,
-                allowQuote: allowQuote,
-              ))
+              for (final action in actionsFor(ctx))
                 ContextMenuButtonItem(
                   label: messageActionLabel(action),
                   onPressed: () {
@@ -389,6 +389,32 @@ class _MessageSelection extends StatelessWidget {
             ],
           ),
       child: child,
+    );
+    if (actionsFor(context).length == 1) return selection;
+
+    final menu = PopupMenuButton<MessageAction>(
+      tooltip: I18n.of('moreActions'),
+      icon: const Icon(Icons.more_horiz, color: AppColors.muted),
+      constraints: const BoxConstraints(minWidth: 160),
+      position: PopupMenuPosition.under,
+      onSelected: (action) => runMessageAction(context, message, action),
+      itemBuilder: (_) => [
+        for (final action in actionsFor(context))
+          PopupMenuItem(
+            value: action,
+            child: Text(messageActionLabel(action)),
+          ),
+      ],
+    );
+    final isUser = message.role == MessageRole.user;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (isUser) menu,
+        Flexible(child: selection),
+        if (!isUser) menu,
+      ],
     );
   }
 }
@@ -520,63 +546,100 @@ void _copyMessage(BuildContext context, String text) {
   );
 }
 
-/// Fork the current session at [message] — creates a new session replaying the
-/// transcript up to (and including) this message, inheriting provider/model
-/// and copying the source's distilled memory. Mirrors the web chat's per-message
-/// fork button. The new session appears in the session list (pushed via the
-/// session_created WS event); the user opens it from there.
+/// Create and open a chat with the persisted history through [message].
 Future<void> _forkFromMessage(BuildContext context, ChatMessage message) async {
   final msgId = message.id;
   if (msgId == null || msgId.isEmpty) return;
-  final ok = await showDialog<bool>(
+  final provider = context.read<ChatProvider>();
+  if (provider.sessionGone) return;
+  final manager = context.read<SessionManager>();
+  final activeSessionId = manager.activeSessionId;
+  final configSessionId = provider.executionSessionName;
+  final owner = shellMessageOwner(configSessionId, msgId);
+  var submitting = false;
+  String? error;
+  final result = await showDialog<({String id, Session? session})>(
     context: context,
-    builder: (ctx) => AlertDialog(
-      title: Text(I18n.of('msgForkTitle')),
-      content: Text(I18n.of('msgForkConfirm')),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(ctx, false),
-          child: Text(I18n.of('cancel')),
+    barrierDismissible: false,
+    builder: (dialogContext) => StatefulBuilder(
+      builder: (ctx, update) => PopScope(
+        canPop: !submitting,
+        child: AlertDialog(
+          title: Text(I18n.of('msgForkTitle')),
+          content: Text(error ?? I18n.of('msgForkConfirm')),
+          actions: [
+            TextButton(
+              onPressed: submitting ? null : () => Navigator.pop(ctx),
+              child: Text(I18n.of('cancel')),
+            ),
+            FilledButton(
+              onPressed: submitting
+                  ? null
+                  : () async {
+                      if (submitting) return;
+                      update(() {
+                        submitting = true;
+                        error = null;
+                      });
+                      try {
+                        final fork = await manager.service.forkSession(
+                          owner.sessionId,
+                          configurationSessionId: configSessionId,
+                          atMessageId: owner.messageId,
+                        );
+                        if (ctx.mounted) Navigator.pop(ctx, fork);
+                      } catch (e) {
+                        if (!ctx.mounted) return;
+                        update(() {
+                          submitting = false;
+                          error = I18n.of('msgForkFailed', {'error': '$e'});
+                        });
+                      }
+                    },
+              child: submitting
+                  ? const SizedBox.square(
+                      dimension: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : Text(I18n.of('msgForkTitle')),
+            ),
+          ],
         ),
-        TextButton(
-          onPressed: () => Navigator.pop(ctx, true),
-          child: Text(
-            I18n.of('msgForkAction'),
-            style: const TextStyle(color: Color(0xFF137780)),
-          ),
-        ),
-      ],
+      ),
     ),
   );
-  if (ok != true || !context.mounted) return;
-  final messenger = ScaffoldMessenger.of(context);
-  final provider = context.read<ChatProvider>();
-  final settings = provider.settings;
-  try {
-    final newId = await SessionService(settings: settings).forkSession(
-      shellMessageOwner(provider.executionSessionName, msgId).sessionId,
-      configurationSessionId: provider.executionSessionName,
-      atMessageId: shellMessageOwner(
-        provider.executionSessionName,
-        msgId,
-      ).messageId,
-    );
-    messenger.showSnackBar(
-      SnackBar(
-        content: Text(I18n.of('msgForked', {'id': newId})),
-        duration: const Duration(milliseconds: 2400),
-        behavior: SnackBarBehavior.floating,
-      ),
-    );
-  } catch (e) {
-    messenger.showSnackBar(
-      SnackBar(
-        content: Text(I18n.of('msgForkFailed', {'error': '$e'})),
-        duration: const Duration(milliseconds: 2200),
-        behavior: SnackBarBehavior.floating,
-      ),
-    );
+  if (result == null || !context.mounted) return;
+
+  var session = result.session;
+  if (session == null) {
+    // Older gateways may only return an id. Try the hidden-session lookup
+    // first, then the fleet list for an ordinary chat.
+    session = await manager.service.fetchTaskBoundSession(result.id);
+    if (!context.mounted) return;
+    if (session == null) {
+      await manager.loadDashboard();
+      if (!context.mounted) return;
+      for (final candidate in manager.sessions) {
+        if (candidate.id != result.id || !candidate.isChat) continue;
+        session = candidate;
+        break;
+      }
+    }
   }
+  if (manager.activeSessionId != activeSessionId) return;
+  if (session != null) {
+    manager.openSessionWithFocus(
+      session,
+      historyArchive: session.taskBoundTaskId?.isNotEmpty == true,
+    );
+    return;
+  }
+  ScaffoldMessenger.of(context).showSnackBar(
+    SnackBar(
+      content: Text(I18n.of('msgForked', {'id': result.id})),
+      behavior: SnackBarBehavior.floating,
+    ),
+  );
 }
 
 class MessageBubble extends StatelessWidget {

@@ -208,7 +208,7 @@
   "msgForkAction": "Fork session here",
   "msgForkTitle": "Fork session",
   "msgForkConfirm": "A new session will inherit the conversation context up to this point (and the session memory), continuing from here. The original session is unaffected.",
-  "msgForked": "Forked as new session {id} (visible in the session list)",
+  "msgForked": "Created forked session {id}",
   "msgForkFailed": "Fork failed: {error}",
   "msgQuoteAction": "Quote this message",
   "msgQuoteUnavailable": "This message is not stored yet, so it cannot be quoted",

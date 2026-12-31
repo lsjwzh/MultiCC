@@ -27,6 +27,7 @@ class AirTaskRuntime {
     this.claudeWorkflow = false,
     this.preferSubtasks = false,
     this.providerSelection,
+    this.smartTierNudge,
     this.subagent,
     this.syncSubagentDefaults = false,
     this.subagentExplicitNone = false,
@@ -47,6 +48,7 @@ class AirTaskRuntime {
   /// Auto 线路（同协议多个 Provider 按优先级轮换）。选了它就由它决定真正的
   /// provider 和 model，和 Web 一样。
   final SessionProviderSelection? providerSelection;
+  final SmartTierNudge? smartTierNudge;
 
   /// 子任务（子 agent）线路 —— Provider 配置后面那条尾巴。模型为空就是没设，
   /// 和主线路一起写进任务 runtime，第一条消息执行时就带上。
@@ -101,6 +103,9 @@ class AirTaskRuntime {
     String? effort,
     SessionProviderSelection? providerSelection,
     bool clearProviderSelection = false,
+    SmartTierNudge? smartTierNudge,
+    bool clearSmartTierNudge = false,
+    bool syncSubagentDefaults = false,
   }) => AirTaskRuntime(
     cli: cli,
     provider: provider ?? this.provider,
@@ -114,9 +119,12 @@ class AirTaskRuntime {
     providerSelection: clearProviderSelection
         ? null
         : (providerSelection ?? this.providerSelection),
+    smartTierNudge: clearSmartTierNudge
+        ? null
+        : (smartTierNudge ?? this.smartTierNudge),
     subagent: subagent,
-    // 改主线路不该把「同步」和「显式随主」这两个决定悄悄带丢；但 copyWith 是
-    // 主线路字段的微调，同步是一次性动作，不在这里续命。
+    // 保留「同步」需要调用方明确传入，避免主线路微调时续用一次性动作。
+    syncSubagentDefaults: syncSubagentDefaults,
     subagentExplicitNone: subagentExplicitNone,
   );
 
@@ -174,6 +182,8 @@ class AirTaskRuntime {
       if (provider.isNotEmpty) 'provider': provider,
       if (providerSelection != null)
         'providerSelection': providerSelection!.toJson(),
+      if (providerSelection?.isSmart == true && smartTierNudge != null)
+        'smartTierNudge': smartTierNudge!.name,
       if (model.isNotEmpty) 'model': model,
       if (effort.isNotEmpty) 'effort': effort,
       if (claudeWorkflow) 'claudeWorkflow': true,
@@ -273,6 +283,9 @@ Future<AirTaskRuntime?> showAirTaskRuntimeEditor(
     // 面板上换了 CLI（固定一条换了车道，或池子第一条在别的车道上）就按它建任务。
     cli: nextCli,
     providerSelection: picked.providerSelection,
+    smartTierNudge: picked.providerSelection?.isSmart == true
+        ? initial.smartTierNudge
+        : null,
     provider: picked.provider,
     providerName: picked.provider.isEmpty
         ? ''
