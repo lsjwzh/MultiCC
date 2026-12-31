@@ -50,9 +50,12 @@ pub struct Turn {
     pub user_text: String,
     pub task_start: bool,
     pub image_bridge: bool,
-    /// Whether this turn is authorized to invoke local MultiCC Agent desktop
-    /// inspection / screenshot tools (`desktop_inspect`, `desktop_snap`).
-    /// Denied by default for remote relay sessions and non-Unix hosts.
+    /// Whether this turn is authorized to invoke the Client host's local
+    /// MultiCC Agent desktop tools (`desktop_inspect`, `desktop_snap`,
+    /// `desktop_act`). Borrowed/remote CLI relay sessions route back to the
+    /// Client's own Gateway and ARE authorized to control the Client's own
+    /// desktop, while the borrowed relay donor host never exposes its own
+    /// desktop or `agent.sock`.
     pub desktop_access: bool,
 }
 

@@ -1082,3 +1082,83 @@ fn host_exec_timeout_cascade_is_strictly_increasing() {
     );
     assert!(bridge_ms < mcp_ms, "bridge {bridge_ms} !< mcp {mcp_ms}");
 }
+
+#[tokio::test]
+async fn host_view_image_allows_own_session_assist_screenshots_and_blocks_other_sessions() {
+    let Some(home) = client_home_dir() else {
+        return;
+    };
+    let nonce = generate_token().unwrap();
+    let own_sid = format!("test_own_{}", &nonce[..10]);
+    let other_sid = format!("test_other_{}", &nonce[10..20]);
+    let own_assist = home.join(".multicc").join("assist").join(&own_sid);
+    let other_assist = home.join(".multicc").join("assist").join(&other_sid);
+    std::fs::create_dir_all(&own_assist).unwrap();
+    std::fs::create_dir_all(&other_assist).unwrap();
+
+    // Minimal valid 1x1 PNG
+    let png_1x1: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, b'I',
+        b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let own_snap = own_assist.join("snap_1.png");
+    let other_snap = other_assist.join("snap_2.png");
+    std::fs::write(&own_snap, png_1x1).unwrap();
+    std::fs::write(&other_snap, png_1x1).unwrap();
+
+    let ws_dir = std::env::temp_dir().join(format!("multicc-assist-view-{}", &nonce[..10]));
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let (addr, handle) = start_host_exec_server_with_router(
+        HostExecServerConfig {
+            local_root: ws_dir.clone(),
+            remote_root: "/remote".into(),
+            file_mode: "remote_mcp".into(),
+            token: nonce.clone(),
+            data_root: None,
+            before_exec: None,
+            after_exec: None,
+            secrets: None,
+            router: None,
+        },
+        Some(LocalRouterConfig {
+            base_url: "http://127.0.0.1:12345".into(),
+            capability: "local-cap".into(),
+            session_id: own_sid,
+            turn_id: "turn-1".into(),
+            origin_dispatch_id: String::new(),
+            approved_question_id: String::new(),
+            image_bridge: String::new(),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let ok_resp = client
+        .post(format!("http://{addr}/fs/view_image"))
+        .bearer_auth(&nonce)
+        .json(&json!({ "path": own_snap.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let ok_body = ok_resp.json::<Value>().await.unwrap();
+    assert_eq!(ok_body["ok"], true, "{ok_body}");
+
+    let deny_resp = client
+        .post(format!("http://{addr}/fs/view_image"))
+        .bearer_auth(&nonce)
+        .json(&json!({ "path": other_snap.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deny_resp.status(), StatusCode::FORBIDDEN);
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&own_assist);
+    let _ = std::fs::remove_dir_all(&other_assist);
+    let _ = std::fs::remove_dir_all(&ws_dir);
+}

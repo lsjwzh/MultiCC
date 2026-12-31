@@ -385,7 +385,11 @@ pub(super) async fn prepare_turn(
         user_text: prompt.to_owned(),
         task_start: delivery.is_some_and(|delivery| delivery.task_start),
         image_bridge: false,
-        desktop_access: cfg!(unix) && relay.is_none(),
+        // `turn_prepare` always executes on the session owner's local Client
+        // Gateway (never on a borrowed relay donor host); `router_tool_req` from
+        // borrowed/remote Agy/Claude/Codex relays back here to control the
+        // Client user's own desktop via local MultiCC Agent (`agent.sock`).
+        desktop_access: cfg!(unix),
     };
     let user = persist_user_message(
         app, state, prompt, client_id, delivery, answer, previous, &turn_id, message_id,

@@ -3,8 +3,9 @@ const http = require('http');
 const readline = require('readline');
 const catalog = JSON.parse(Buffer.from('__MULTICC_ROUTER_CATALOG__', 'base64').toString('utf8'));
 if (process.env.MULTICC_IMAGE_BRIDGE !== '1') catalog.tools = catalog.tools.filter(t => t.name !== 'generate_image');
-// Remote sessions never receive host desktop inspection/capture/action tools by default.
-if (process.env.MULTICC_REMOTE_DESKTOP_TOOLS !== '1') catalog.tools = catalog.tools.filter(t => t.name !== 'desktop_inspect' && t.name !== 'desktop_snap' && t.name !== 'desktop_act');
+// `multicc_router` tunnels back to the Client user's local Gateway (never the remote/donor host),
+// so desktop tools operate the Client's own desktop unless explicitly disabled via =0.
+if (process.env.MULTICC_REMOTE_DESKTOP_TOOLS === '0') catalog.tools = catalog.tools.filter(t => t.name !== 'desktop_inspect' && t.name !== 'desktop_snap' && t.name !== 'desktop_act');
 const known = new Set([...catalog.tools, ...catalog.hidden].map(t => t.name));
 const pending = new Map();
 const send = value => process.stdout.write(JSON.stringify(value) + '\n');
