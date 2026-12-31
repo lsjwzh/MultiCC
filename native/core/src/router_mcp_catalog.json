@@ -768,7 +768,7 @@
     {
       "name": "desktop_inspect",
       "title": "Inspect desktop via MultiCC Agent",
-      "description": "Query desktop agent status, online displays, or application windows directly through MultiCC Agent (agent.sock) without triggering macOS TCC prompts. Never run osascript or screencapture in Bash when this tool can answer.",
+      "description": "Query desktop agent status, online displays, application windows, or compact Accessibility UI elements ('see') directly through MultiCC Agent (agent.sock) without triggering macOS TCC prompts. Prefer action='see' (~150-350 text tokens, zero vision tokens) over full-screen screenshots when interacting with native/AX GUI apps.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -781,14 +781,15 @@
             "enum": [
               "status",
               "displays",
-              "windows"
+              "windows",
+              "see"
             ],
-            "description": "Which read-only desktop query to run via MultiCC Agent."
+            "description": "Which read-only desktop query to run via MultiCC Agent ('see' returns actionable UI elements with IDs for desktop_act)."
           },
           "app": {
             "type": "string",
             "maxLength": 256,
-            "description": "Optional case-insensitive app name substring filter (used when action=windows)."
+            "description": "Optional app name, bundle ID, or 'pid:N' filter (used when action='windows' or action='see'; omit with action='see' to inspect the currently focused app)."
           },
           "on_screen_only": {
             "type": "boolean",
@@ -800,7 +801,12 @@
             "minimum": 1,
             "maximum": 300,
             "default": 80,
-            "description": "Maximum number of windows to return (used when action=windows)."
+            "description": "Maximum number of windows or UI elements to return (used when action='windows' or action='see')."
+          },
+          "compact": {
+            "type": "boolean",
+            "default": true,
+            "description": "When true (default) with action='see', return a token-efficient 1-line-per-element summary table instead of verbose JSON objects."
           }
         }
       },
@@ -814,7 +820,7 @@
     {
       "name": "desktop_snap",
       "title": "Capture screenshot via MultiCC Agent",
-      "description": "Capture a PNG screenshot through MultiCC Agent (agent.sock) into the session's confined capture directory (~/.multicc/assist/<session>/) so macOS Screen Recording stays consolidated in MultiCC Agent instead of prompting for multicc-gateway. Returns the saved file path plus display origin & dimensions for accurate global click coordinates.",
+      "description": "Capture a screenshot through MultiCC Agent (agent.sock) into the session's confined capture directory (~/.multicc/assist/<session>/). Defaults to 1:1 logical point resolution ('scale': 'logical') so image pixel coordinates map directly to click coordinates while saving ~75% Retina vision tokens; pass 'app' to auto-crop to a specific window or 'format': 'jpeg' for smaller payloads.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -822,7 +828,36 @@
           "filename": {
             "type": "string",
             "maxLength": 120,
-            "description": "Optional safe .png filename (basename only, no path separators or '..'). Always saved inside the session's confined capture directory; omit for an auto-generated unique name."
+            "description": "Optional safe .png, .jpg, or .jpeg filename (basename only, no path separators or '..'). Always saved inside the session's confined capture directory; omit for an auto-generated unique name."
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "png",
+              "jpeg"
+            ],
+            "description": "Optional image format ('jpeg' shrinks screenshot bytes ~5-10x; 'png' preserves lossless edges). Inferred from filename when omitted, defaulting to 'png'."
+          },
+          "quality": {
+            "type": "integer",
+            "minimum": 30,
+            "maximum": 95,
+            "default": 78,
+            "description": "JPEG compression quality (30..=95) when format is 'jpeg'."
+          },
+          "scale": {
+            "type": "string",
+            "enum": [
+              "logical",
+              "native"
+            ],
+            "default": "logical",
+            "description": "Resolution scale: 'logical' (default, 1:1 with click coordinates, ~75% fewer pixels than Retina) or 'native' (full physical Retina pixels for tiny text inspection)."
+          },
+          "app": {
+            "type": "string",
+            "maxLength": 256,
+            "description": "Optional app name to auto-crop to that app's front on-screen window in one call (mutually exclusive with rect)."
           },
           "display_id": {
             "type": "integer",
@@ -843,7 +878,89 @@
             "items": {
               "type": "integer"
             },
-            "description": "Optional logical-point crop rectangle [x, y, width, height] (width/height 1..=16384)."
+            "description": "Optional logical-point crop rectangle [x, y, width, height] (width/height 1..=16384). Mutually exclusive with app."
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "desktop_act",
+      "title": "Execute batched desktop actions via MultiCC Agent",
+      "description": "Execute one or multiple desktop GUI actions in a single low-token round-trip through MultiCC Agent (agent.sock), with automatic Esc/mouse-takeover safety, adaptive UI settle waiting (replacing blind sleep), and an optional piggybacked post-action 'see' summary. Supports instant bilingual intents ('向下滚动', '切换下一个标签页'), compact multi-line action scripts ('activate \"Feishu\"\\nclick-text \"搜索\"\\ntype \"周报\"\\npress return'), or structured batch steps.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "intent": {
+            "type": "string",
+            "maxLength": 120,
+            "description": "Optional single instant bilingual intent (e.g. '向下滚动', '放大页面', '下一个标签页', '切换到 Feishu')."
+          },
+          "script": {
+            "type": "string",
+            "maxLength": 16384,
+            "description": "Optional multi-line (or ';'-separated) compact command script: activate \"App\" | see [App] | click X Y | dclick X Y | rclick X Y | move X Y | click-el elem_N | click-text \"Label\" | set elem_N \"Value\" | type-el elem_N \"Text\" | type \"Text\" | press cmd+k [repeat] | scroll down [N] | scroll X Y AMOUNT | drag X1 Y1 X2 Y2 [ms] | wait ms | wait-stable [timeout_ms] [settle_ms] | verify front-app=\"...\" title=\"...\" element=\"...\" timeout=1200."
+          },
+          "steps": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 200,
+            "items": {
+              "type": "object"
+            },
+            "description": "Optional array of structured MultiCC Agent step objects (can be used instead of or after intent/script)."
+          },
+          "app": {
+            "type": "string",
+            "maxLength": 256,
+            "description": "Optional target app name context (scopes piggybacked observe_after='see' and relative directional scroll)."
+          },
+          "settle_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2000,
+            "default": 120,
+            "description": "Adaptive UI quiet window in ms before post-action observation (0 skips adaptive settle wait)."
+          },
+          "settle_timeout_ms": {
+            "type": "integer",
+            "minimum": 50,
+            "maximum": 10000,
+            "default": 1200,
+            "description": "Maximum ms to wait for UI changes to settle after actions."
+          },
+          "observe_after": {
+            "type": "string",
+            "enum": [
+              "see",
+              "windows",
+              "none"
+            ],
+            "default": "see",
+            "description": "Piggyback a compact post-action observation ('see' element table, 'windows' list, or 'none') in the same tool response to save an extra turn."
+          },
+          "observe_limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 60,
+            "description": "Maximum UI elements or windows returned in the piggybacked observation."
+          },
+          "stop_on_error": {
+            "type": "boolean",
+            "default": true,
+            "description": "Stop executing remaining steps if a step fails or is refused."
+          },
+          "yield_on_mouse_move": {
+            "type": "boolean",
+            "default": true,
+            "description": "Immediately yield control with reason='user-takeover' if the user physically moves the mouse >24pt during execution."
           }
         }
       },

@@ -622,98 +622,131 @@ func handleVerify(_ req: [String: Any]) -> [String: Any] {
   let titleExpect = (req["windowTitleContains"] as? String)
   let elemQuery = (req["elementQuery"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
   let filePath = (req["fileExists"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+  let timeoutMs = max(0, min(15_000, intExact(req["timeoutMs"]) ?? Int(num(req["timeoutMs"]) ?? 0)))
+  let pollMs = max(25, min(500, intExact(req["pollMs"]) ?? 60))
 
-  var checks: [[String: Any]] = []
-  var allPassed = true
+  func evaluateOnce() -> (allPassed: Bool, checks: [[String: Any]]) {
+    var checks: [[String: Any]] = []
+    var allPassed = true
 
-  let front = NSWorkspace.shared.frontmostApplication
-  let frontName = front?.localizedName ?? ""
-  let frontBundle = front?.bundleIdentifier ?? ""
+    let front = NSWorkspace.shared.frontmostApplication
+    let frontName = front?.localizedName ?? ""
+    let frontBundle = front?.bundleIdentifier ?? ""
 
-  if let expected = frontAppExpect, !expected.isEmpty {
-    let needle = expected.lowercased()
-    let bLast = frontBundle.lowercased().split(separator: ".").last.map(String.init) ?? ""
-    let matched = frontBundle.lowercased() == needle ||
-                  frontName.lowercased() == needle ||
-                  bLast == needle ||
-                  frontName.lowercased().contains(needle)
-    if !matched { allPassed = false }
-    checks.append([
-      "check": "frontApp",
-      "expected": expected,
-      "actualApp": frontName,
-      "actualBundle": frontBundle,
-      "passed": matched,
-    ])
-  }
-
-  let targetPid: pid_t? = (frontAppExpect != nil && !frontAppExpect!.isEmpty)
-    ? (resolveApp(frontAppExpect) ?? front?.processIdentifier)
-    : focusedAppPid()
-
-  if let expectedTitle = titleExpect, !expectedTitle.isEmpty {
-    var actualTitle = ""
-    if AXIsProcessTrusted(), let pid = targetPid {
-      let app = AXUIElementCreateApplication(pid)
-      axPrepare(app, 1)
-      if let win = appWindow(app) {
-        axPrepare(win)
-        actualTitle = axStr(axCopy(win, kAXTitleAttribute)) ?? ""
+    if let expected = frontAppExpect, !expected.isEmpty {
+      let needle = expected.lowercased()
+      let bLast = frontBundle.lowercased().split(separator: ".").last.map(String.init) ?? ""
+      var matched = frontBundle.lowercased() == needle ||
+                    frontName.lowercased() == needle ||
+                    bLast == needle ||
+                    frontName.lowercased().contains(needle)
+      if !matched, let fPid = front?.processIdentifier {
+        for cand in expandAppCandidates(expected) {
+          if let rPid = resolveApp(cand), rPid == fPid {
+            matched = true
+            break
+          }
+        }
       }
+      if !matched { allPassed = false }
+      checks.append([
+        "check": "frontApp",
+        "expected": expected,
+        "actualApp": frontName,
+        "actualBundle": frontBundle,
+        "passed": matched,
+      ])
     }
-    let matched = actualTitle.lowercased().contains(expectedTitle.lowercased())
-    if !matched { allPassed = false }
-    checks.append([
-      "check": "windowTitleContains",
-      "expected": expectedTitle,
-      "actualTitle": actualTitle,
-      "passed": matched,
-    ])
-  }
 
-  if let q = elemQuery, !q.isEmpty {
-    var matched = false
-    var matchedLabel = ""
-    var matchedId = ""
-    if AXIsProcessTrusted(), let pid = targetPid {
-      let app = AXUIElementCreateApplication(pid)
-      axPrepare(app, 1)
-      let win = appWindow(app)
-      if let win = win { axPrepare(win) }
-      let (elems, _) = walk(win ?? app, Limits(), includeText: true)
-      if let found = matchQuery(q, elems) {
-        matched = true
-        matchedId = found.id
-        matchedLabel = found.desc ?? found.title ?? found.value ?? ""
+    let targetPid: pid_t? = (frontAppExpect != nil && !frontAppExpect!.isEmpty)
+      ? (expandAppCandidates(frontAppExpect!).lazy.compactMap { resolveApp($0) }.first ?? front?.processIdentifier)
+      : focusedAppPid()
+
+    if let expectedTitle = titleExpect, !expectedTitle.isEmpty {
+      var actualTitle = ""
+      if AXIsProcessTrusted(), let pid = targetPid {
+        let app = AXUIElementCreateApplication(pid)
+        axPrepare(app, 1)
+        if let win = appWindow(app) {
+          axPrepare(win)
+          actualTitle = axStr(axCopy(win, kAXTitleAttribute)) ?? ""
+        }
       }
+      let matched = actualTitle.lowercased().contains(expectedTitle.lowercased())
+      if !matched { allPassed = false }
+      checks.append([
+        "check": "windowTitleContains",
+        "expected": expectedTitle,
+        "actualTitle": actualTitle,
+        "passed": matched,
+      ])
     }
-    if !matched { allPassed = false }
-    var entry: [String: Any] = [
-      "check": "elementQuery",
-      "query": q,
-      "passed": matched,
-    ]
-    if matched {
-      entry["element"] = matchedId
-      entry["label"] = matchedLabel
+
+    if let q = elemQuery, !q.isEmpty {
+      var matched = false
+      var matchedLabel = ""
+      var matchedId = ""
+      if AXIsProcessTrusted(), let pid = targetPid {
+        let app = AXUIElementCreateApplication(pid)
+        axPrepare(app, 1)
+        let win = appWindow(app)
+        if let win = win { axPrepare(win) }
+        let (elems, _) = walk(win ?? app, Limits(), includeText: true)
+        if let found = matchQuery(q, elems) {
+          matched = true
+          matchedId = found.id
+          matchedLabel = found.desc ?? found.title ?? found.value ?? ""
+        }
+      }
+      if !matched { allPassed = false }
+      var entry: [String: Any] = [
+        "check": "elementQuery",
+        "query": q,
+        "passed": matched,
+      ]
+      if matched {
+        entry["element"] = matchedId
+        entry["label"] = matchedLabel
+      }
+      checks.append(entry)
     }
-    checks.append(entry)
+
+    if let path = filePath, !path.isEmpty {
+      let exists = FileManager.default.fileExists(atPath: path)
+      if !exists { allPassed = false }
+      checks.append([
+        "check": "fileExists",
+        "path": path,
+        "passed": exists,
+      ])
+    }
+
+    return (allPassed, checks)
   }
 
-  if let path = filePath, !path.isEmpty {
-    let exists = FileManager.default.fileExists(atPath: path)
-    if !exists { allPassed = false }
-    checks.append([
-      "check": "fileExists",
-      "path": path,
-      "passed": exists,
-    ])
-  }
-
+  let start = Date()
+  var (allPassed, checks) = evaluateOnce()
   if checks.isEmpty {
     return refused("bad-arguments", "verify requires at least one of: frontApp, windowTitleContains, elementQuery, fileExists")
   }
-  return ["ok": true, "passed": allPassed, "checks": checks]
+
+  if !allPassed && timeoutMs > 0 {
+    let deadline = start.addingTimeInterval(Double(timeoutMs) / 1000.0)
+    while !allPassed && Date() < deadline {
+      if control.isHalted { break }
+      let remainingMs = Int((deadline.timeIntervalSinceNow * 1000.0).rounded())
+      if remainingMs <= 0 { break }
+      usleep(UInt32(min(pollMs, max(1, remainingMs)) * 1000))
+      if control.isHalted { break }
+      (allPassed, checks) = evaluateOnce()
+    }
+  }
+
+  var reply: [String: Any] = ["ok": true, "passed": allPassed, "checks": checks]
+  if timeoutMs > 0 {
+    reply["elapsedMs"] = Int((Date().timeIntervalSince(start) * 1000.0).rounded())
+  }
+  return reply
 }
 
 // MARK: - Virtual Display Ops (P1-4a)

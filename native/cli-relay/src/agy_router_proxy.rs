@@ -110,7 +110,10 @@ async fn forward(
             .body(Body::empty())
             .unwrap();
     }
-    if matches!(tool.as_str(), "desktop_inspect" | "desktop_snap") {
+    if matches!(
+        tool.as_str(),
+        "desktop_inspect" | "desktop_snap" | "desktop_act"
+    ) {
         return Response::builder()
             .status(StatusCode::FORBIDDEN)
             .header(CONTENT_TYPE, "application/json")

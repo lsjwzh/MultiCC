@@ -216,8 +216,9 @@ let KEY_ALIASES: [String: String] = [
   "function": "fn", "enter": "return", "esc": "escape", "backspace": "delete", "del": "delete",
   "spacebar": "space", "page_up": "pageup", "page_down": "pagedown", "forward_delete": "forwarddelete",
   "arrow_left": "left", "arrow_right": "right", "arrow_down": "down", "arrow_up": "up",
-  "[": "leftbracket", "]": "rightbracket", "=": "equal", "-": "minus", "'": "quote", ";": "semicolon",
-  "\\": "backslash", ",": "comma", "/": "slash", ".": "period", "`": "grave", "caps_lock": "capslock",
+  "[": "leftbracket", "]": "rightbracket", "=": "equal", "+": "equal", "plus": "equal", "-": "minus",
+  "'": "quote", ";": "semicolon", "\\": "backslash", ",": "comma", "/": "slash", ".": "period",
+  "`": "grave", "caps_lock": "capslock",
 ]
 let MODIFIERS: [String: CGEventFlags] = [
   "cmd": .maskCommand, "shift": .maskShift, "alt": .maskAlternate, "ctrl": .maskControl, "fn": .maskSecondaryFn,
@@ -241,7 +242,7 @@ enum ChordError: Error { case bad(String) }
 // "cmd+shift+g", "return", "cmd+," — exactly one non-modifier key.
 func parseChord(_ s: String) throws -> (CGKeyCode, CGEventFlags, String) {
   var parts = s.split(whereSeparator: { $0 == "+" || $0 == " " }).map(String.init)
-  if s.hasSuffix("++") { parts.append("+") }
+  if s.hasSuffix("++") || s.trimmingCharacters(in: .whitespaces) == "+" { parts.append("+") }
   var flags: CGEventFlags = []
   var key: (CGKeyCode, String)?
   for raw in parts {
@@ -793,7 +794,14 @@ final class Snapshot {
   let windowFrame: CGRect?
   let elements: [Elem]
   let created = Date()
-  var consumed = false
+  var actionCount = 0
+  var consumed: Bool {
+    get { actionCount > 0 }
+    set {
+      if !newValue { actionCount = 0 }
+      else if actionCount == 0 { actionCount = 1 }
+    }
+  }
   init(id: String, pid: pid_t, app: String, bundle: String?, session: String, window: AXUIElement?,
        windowTitle: String?, windowFrame: CGRect?, elements: [Elem]) {
     self.id = id; self.pid = pid; self.app = app; self.bundle = bundle; self.session = session
@@ -961,12 +969,11 @@ func frameScore(_ a: CGRect, _ b: CGRect) -> Int {
 
 enum Resolved { case ok(AXUIElement, CGRect); case stale(String) }
 
-// Staleness rules from Peekaboo: expired, already used, process gone, window
-// gone or resized. A moved window shifts the expected frame. The kept AX
-// reference is tried first; otherwise the window is re-walked and scored.
+// Staleness rules: expired, process gone, window gone or resized (<= 4pt).
+// Multi-action reuse: live el.ref role + frame drift (<= 12pt) succeeds immediately;
+// otherwise re-walk and score (requiring >= 220 when s.actionCount > 0).
 func resolveLive(_ s: Snapshot, _ el: Elem) -> Resolved {
   if Date().timeIntervalSince(s.created) > SnapshotStore.ttl { return .stale("snapshot expired") }
-  if s.consumed { return .stale("snapshot already drove an action") }
   if kill(s.pid, 0) != 0 { return .stale("target process is gone") }
   var dx: CGFloat = 0, dy: CGFloat = 0
   if let w = s.window, let old = s.windowFrame {
@@ -981,7 +988,9 @@ func resolveLive(_ s: Snapshot, _ el: Elem) -> Resolved {
      hypot(f.midX - expected.midX, f.midY - expected.midY) <= 12 {
     return .ok(el.ref, f)
   }
-  guard let root = s.window else { return .stale("element moved") }
+  guard let root = s.window else {
+    return .stale(s.actionCount > 0 ? "interface changed after previous action; run see again" : "element moved")
+  }
   var best: (AXUIElement, CGRect, Int)?
   var stack: [(AXUIElement, Int)] = [(root, 0)]
   var visited = 0
@@ -1004,7 +1013,11 @@ func resolveLive(_ s: Snapshot, _ el: Elem) -> Resolved {
     }
     if depth < 30 { for k in axChildren(e).prefix(250).reversed() { stack.append((k, depth + 1)) } }
   }
-  if let best = best, best.2 >= 180 { return .ok(best.0, best.1) }
+  let threshold = s.actionCount > 0 ? 220 : 180
+  if let best = best, best.2 >= threshold { return .ok(best.0, best.1) }
+  if s.actionCount > 0 {
+    return .stale("interface changed after previous action; run see again")
+  }
   return .stale("element no longer matches")
 }
 
@@ -1423,10 +1436,26 @@ func withMutation(_ req: [String: Any], session: String, target: pid_t?, kind: M
 
 // MARK: - Operations (the whole attack surface; keep it small)
 
+func formatStaleMessage(_ why: String) -> String {
+  why.hasSuffix("run see again") ? why : "\(why); run see again"
+}
+
 func elementFromRequest(_ req: [String: Any], session: String) -> (Snapshot, Elem)? {
-  guard let snap = snapshots.get((req["snapshot"] as? String) ?? "latest", session: session) else { return nil }
-  if let on = req["on"] as? String { return snap.elements.first { $0.id == on }.map { (snap, $0) } }
-  if let q = req["query"] as? String, !q.isEmpty { return matchQuery(q, snap.elements).map { (snap, $0) } }
+  let snapId = (req["snapshot"] as? String) ?? "latest"
+  let query = (req["query"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  let forceLive = (req["live"] as? Bool) == true
+  var snap = snapshots.get(snapId, session: session)
+  if !query.isEmpty && (snap == nil || forceLive) {
+    var seeReq: [String: Any] = [:]
+    if let app = req["app"] { seeReq["app"] = app }
+    let res = see(seeReq, session: session)
+    if (res["ok"] as? Bool) == true {
+      snap = snapshots.get("latest", session: session)
+    }
+  }
+  guard let activeSnap = snap else { return nil }
+  if let on = req["on"] as? String { return activeSnap.elements.first { $0.id == on }.map { (activeSnap, $0) } }
+  if !query.isEmpty { return matchQuery(query, activeSnap.elements).map { (activeSnap, $0) } }
   return nil
 }
 
@@ -1437,20 +1466,21 @@ func elementClick(_ req: [String: Any], session: String) -> [String: Any] {
   let right = (req["button"] as? String) == "right"
   let count = Int(num(req["count"]) ?? 1)
   let strategy = (req["strategy"] as? String) ?? "auto"
+  let grace = (num(req["axGraceMs"]).map { max(0.05, min(3.0, $0 / 1000.0)) }) ?? (right ? 0.35 : 0.35)
   let info: [String: Any] = ["element": el.id, "label": el.desc ?? el.title ?? el.value ?? ""]
   return withMutation(req, session: session, target: snap.pid, kind: .pointer) {
     switch resolveLive(snap, el) {
     case .stale(let why):
-      return refused("stale", "\(why); run see again")
+      return refused("stale", formatStaleMessage(why))
     case .ok(let e, let f):
-      snap.consumed = true
+      snap.actionCount += 1
       let lbl = (el.desc ?? el.title ?? el.value ?? el.id)
       maybeShowOverlay(req, x: Double(f.minX), y: Double(f.minY), w: Double(f.width), h: Double(f.height),
                        defaultLabel: right ? "Right-click \(lbl)" : "Click \(lbl)")
       if strategy != "synth" && count == 1 {
         let action = right ? "AXShowMenu" : kAXPressAction
         if axActions(e).contains(action) {
-          switch performDetached(e, action, grace: right ? 0.5 : 2.0) {
+          switch performDetached(e, action, grace: grace) {
           case .some(.success): return dispatched("ax_press", info)
           case .none: return dispatched("ax_press", info.merging(["note": "action still running (a menu or dialog probably opened)"]) { a, _ in a })
           case .some(let err): return indeterminate("ax_press", "AX action returned \(err.rawValue); look before retrying")
@@ -1463,7 +1493,7 @@ func elementClick(_ req: [String: Any], session: String) -> [String: Any] {
           }
         }
         if strategy == "action" {
-          snap.consumed = false
+          snap.actionCount = max(0, snap.actionCount - 1)
           return refused("unsupported", "element has no \(action); use strategy synth")
         }
       }
@@ -1482,13 +1512,13 @@ func setValue(_ req: [String: Any], session: String) -> [String: Any] {
   return withMutation(req, session: session, target: snap.pid, kind: .keyboard) {
     switch resolveLive(snap, el) {
     case .stale(let why):
-      return refused("stale", "\(why); run see again")
+      return refused("stale", formatStaleMessage(why))
     case .ok(let e, _):
       var settable: DarwinBoolean = false
       guard AXUIElementIsAttributeSettable(e, kAXValueAttribute as CFString, &settable) == .success, settable.boolValue else {
         return refused("unsupported", "value is not settable here; click it and use type instead")
       }
-      snap.consumed = true
+      snap.actionCount += 1
       let err = AXUIElementSetAttributeValue(e, kAXValueAttribute as CFString, value as CFString)
       if err != .success { return indeterminate("ax_value", "AX set returned \(err.rawValue)") }
       if el.role == "AXSecureTextField" { return dispatched("ax_value", ["element": el.id]) }
@@ -1545,36 +1575,70 @@ func isSymlinkPath(_ path: String) -> Bool {
 }
 
 func writePNG(_ image: CGImage, to path: String, exclusive: Bool = false) -> Bool {
-  let parent = (path as NSString).deletingLastPathComponent
-  if isSymlinkPath(parent) || isSymlinkPath(path) { return false }
-  let data = NSMutableData()
-  guard let dest = CGImageDestinationCreateWithData(data as CFMutableData,
-                                                    "public.png" as CFString, 1, nil) else { return false }
-  CGImageDestinationAddImage(dest, image, nil)
-  guard CGImageDestinationFinalize(dest) else { return false }
-  let flags = exclusive
-    ? (O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW)
-    : (O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW)
-  let fd = open(path, flags, mode_t(0o600))
-  guard fd >= 0 else { return false }
-  defer { close(fd) }
-  var remaining = data.length
-  var offset = 0
-  let bytes = data.bytes
-  while remaining > 0 {
-    let written = write(fd, bytes.advanced(by: offset), remaining)
-    if written <= 0 { return false }
-    offset += written
-    remaining -= written
-  }
-  _ = fchmod(fd, mode_t(0o600))
-  return true
+  writeImage(image, to: path, format: "png", quality: 1.0, exclusive: exclusive).ok
 }
 
 /// Legacy tier (macOS 11+): the system screencapture tool (or CGDisplayCreateImage
 /// when a specific displayId is targeted). Runs in our process/child so it is
 /// covered by OUR Screen Recording grant.
-func captureWithTool(_ path: String, rect: [Int]?, displayId: CGDirectDisplayID? = nil, exclusive: Bool = false) -> String? {
+func captureWithTool(
+  _ path: String,
+  rect: [Int]?,
+  displayId: CGDirectDisplayID? = nil,
+  format: String = "png",
+  quality: Double = 0.78,
+  scaleMode: String = "native",
+  maxDimension: Int? = nil,
+  exclusive: Bool = false
+) -> (error: String?, width: Int, height: Int) {
+  func logicalSizeForDisplay(_ did: CGDirectDisplayID) -> (Int, Int)? {
+    if let r = rect, r.count == 4 { return (r[2], r[3]) }
+    let b = CGDisplayBounds(did)
+    guard b.width >= 1, b.height >= 1 else { return nil }
+    return (Int(b.width.rounded()), Int(b.height.rounded()))
+  }
+
+  func finalizeImage(_ rawImg: CGImage, logicalSize: (Int, Int)?) -> (error: String?, width: Int, height: Int) {
+    var targetW = rawImg.width
+    var targetH = rawImg.height
+    if scaleMode == "logical", let (lw, lh) = logicalSize, lw >= 1, lh >= 1 {
+      targetW = lw
+      targetH = lh
+    }
+    let capped = capImageDimensions(width: targetW, height: targetH, maxDimension: maxDimension)
+    targetW = capped.width
+    targetH = capped.height
+    var finalImg = rawImg
+    if targetW != rawImg.width || targetH != rawImg.height {
+      guard let downscaled = scaleCGImage(rawImg, targetWidth: targetW, targetHeight: targetH) else {
+        return ("could not scale image to \(targetW)x\(targetH)", 0, 0)
+      }
+      finalImg = downscaled
+    }
+    let written = writeImage(finalImg, to: path, format: format, quality: quality, exclusive: exclusive)
+    return written.ok ? (nil, written.width, written.height) : ("could not write \(path)", 0, 0)
+  }
+
+  func captureViaCli(_ extraArgs: [String], did: CGDirectDisplayID) -> (error: String?, width: Int, height: Int) {
+    if isSymlinkPath((path as NSString).deletingLastPathComponent) || isSymlinkPath(path) {
+      return ("refusing symlink target \(path)", 0, 0)
+    }
+    if exclusive && FileManager.default.fileExists(atPath: path) {
+      return ("destination already exists: \(path)", 0, 0)
+    }
+    let tmpPath = "\(NSTemporaryDirectory())multicc-snap-\(UUID().uuidString).png"
+    defer { unlink(tmpPath) }
+    var args = ["-x", "-t", "png"] + extraArgs
+    if let r = rect { args += ["-R", r.map(String.init).joined(separator: ",")] }
+    let (code, out) = runTool("/usr/sbin/screencapture", args + [tmpPath])
+    guard code == 0 else { return ("screencapture failed: \(out)", 0, 0) }
+    guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: tmpPath) as CFURL, nil),
+          let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+      return ("could not decode temporary capture", 0, 0)
+    }
+    return finalizeImage(cgImg, logicalSize: logicalSizeForDisplay(did))
+  }
+
   if let targetId = displayId {
     let img: CGImage?
     if let r = rect, r.count == 4 {
@@ -1583,114 +1647,167 @@ func captureWithTool(_ path: String, rect: [Int]?, displayId: CGDirectDisplayID?
       img = CGDisplayCreateImage(targetId)
     }
     if let img = img {
-      return writePNG(img, to: path, exclusive: exclusive) ? nil : "could not write \(path)"
+      return finalizeImage(img, logicalSize: logicalSizeForDisplay(targetId))
     }
     // Fallback to screencapture -D <1-based display index> if CGDisplayCreateImage returned nil.
     var activeIds = [CGDirectDisplayID](repeating: 0, count: 32)
     var activeCount: UInt32 = 0
     if CGGetActiveDisplayList(32, &activeIds, &activeCount) == .success,
        let idx = activeIds[0..<Int(activeCount)].firstIndex(of: targetId) {
-      if isSymlinkPath((path as NSString).deletingLastPathComponent) || isSymlinkPath(path) {
-        return "refusing symlink target \(path)"
-      }
-      if exclusive && FileManager.default.fileExists(atPath: path) {
-        return "destination already exists: \(path)"
-      }
-      var args = ["-x", "-D", String(idx + 1)]
-      if let r = rect { args += ["-R", r.map(String.init).joined(separator: ",")] }
-      let (code, out) = runTool("/usr/sbin/screencapture", args + [path])
-      if code == 0 { _ = chmod(path, 0o600); return nil }
-      return "screencapture failed: \(out)"
+      return captureViaCli(["-D", String(idx + 1)], did: targetId)
     }
-    return "display \(targetId) not found"
+    return ("display \(targetId) not found", 0, 0)
   }
-  if isSymlinkPath((path as NSString).deletingLastPathComponent) || isSymlinkPath(path) {
-    return "refusing symlink target \(path)"
-  }
-  if exclusive && FileManager.default.fileExists(atPath: path) {
-    return "destination already exists: \(path)"
-  }
-  var args = ["-x"]
-  if let r = rect { args += ["-R", r.map(String.init).joined(separator: ",")] }
-  let (code, out) = runTool("/usr/sbin/screencapture", args + [path])
-  if code == 0 { _ = chmod(path, 0o600); return nil }
-  return "screencapture failed: \(out)"
+  return captureViaCli([], did: CGMainDisplayID())
 }
 
 #if canImport(ScreenCaptureKit) && compiler(>=5.9)
 /// macOS 14+ tier: in-process ScreenCaptureKit screenshot of the target/main display
-/// at native pixel resolution — no subprocess. Completion handlers rather than
-/// async/await, so no Swift concurrency runtime is needed on older systems.
+/// using 5.0s cached SCDisplay and direct GPU logical/native scaling — no subprocess.
 @available(macOS 14.0, *)
-func captureWithScreenCaptureKit(_ path: String, rect: [Int]?, displayId: CGDirectDisplayID? = nil, exclusive: Bool = false) -> String? {
-  let sem = DispatchSemaphore(value: 0)
-  var content: SCShareableContent?
-  var failure: String?
-  SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { c, e in
-    content = c; failure = e.map { "shareable content: \($0.localizedDescription)" }; sem.signal()
-  }
-  if sem.wait(timeout: .now() + 5) == .timedOut { return "shareable content timed out" }
-  guard let displays = content?.displays else { return failure ?? "no displays" }
-  let targetId = displayId ?? CGMainDisplayID()
-  guard let display = displays.first(where: { $0.displayID == targetId }) ?? (displayId == nil ? displays.first : nil) else {
-    return displayId != nil ? "display \(targetId) not found" : "main display not found"
-  }
-  // Native pixels, same as screencapture (CGDisplayPixelsWide reports points on Retina).
-  let mode = CGDisplayCopyDisplayMode(display.displayID)
-  let scale = CGFloat(mode?.pixelWidth ?? display.width) / max(CGFloat(mode?.width ?? display.width), 1)
-  let config = SCStreamConfiguration()
-  config.showsCursor = false
-  var size = CGSize(width: display.width, height: display.height)
-  if let r = rect, r.count == 4 {
-    let crop = CGRect(x: r[0], y: r[1], width: r[2], height: r[3])
-    let dispRect = CGRect(x: 0, y: 0, width: display.width, height: display.height)
-    guard crop.width > 0, crop.height > 0, crop.intersects(dispRect) else {
-      return "rect \(r) does not intersect display bounds (\(display.width)x\(display.height))"
+func captureWithScreenCaptureKit(
+  _ path: String,
+  rect: [Int]?,
+  displayId: CGDirectDisplayID? = nil,
+  format: String = "png",
+  quality: Double = 0.78,
+  scaleMode: String = "native",
+  maxDimension: Int? = nil,
+  exclusive: Bool = false
+) -> (error: String?, width: Int, height: Int) {
+  func attempt(forceRefresh: Bool) -> (error: String?, width: Int, height: Int, retryableFromCache: Bool) {
+    let resolved = getCachedSCDisplay(displayId: displayId, forceRefresh: forceRefresh)
+    guard let display = resolved.display else {
+      return (resolved.error ?? "no displays", 0, 0, false)
     }
-    config.sourceRect = crop
-    size = CGSize(width: r[2], height: r[3])
+    let mode = CGDisplayCopyDisplayMode(display.displayID)
+    let scale = CGFloat(mode?.pixelWidth ?? display.width) / max(CGFloat(mode?.width ?? display.width), 1)
+    let config = SCStreamConfiguration()
+    config.showsCursor = false
+    var size = CGSize(width: display.width, height: display.height)
+    if let r = rect, r.count == 4 {
+      let crop = CGRect(x: r[0], y: r[1], width: r[2], height: r[3])
+      let dispRect = CGRect(x: 0, y: 0, width: display.width, height: display.height)
+      guard crop.width > 0, crop.height > 0, crop.intersects(dispRect) else {
+        return ("rect \(r) does not intersect display bounds (\(display.width)x\(display.height))", 0, 0, resolved.fromCache)
+      }
+      config.sourceRect = crop
+      size = CGSize(width: r[2], height: r[3])
+    }
+    let scaleFactor = (scaleMode == "logical") ? 1.0 : Double(scale)
+    var scaledW = (Double(size.width) * scaleFactor).rounded()
+    var scaledH = (Double(size.height) * scaleFactor).rounded()
+    if let maxDim = maxDimension, maxDim >= 1, max(scaledW, scaledH) > Double(maxDim) {
+      let ratio = Double(maxDim) / max(scaledW, scaledH)
+      scaledW = max(1.0, (scaledW * ratio).rounded())
+      scaledH = max(1.0, (scaledH * ratio).rounded())
+    }
+    guard scaledW.isFinite, scaledH.isFinite,
+          scaledW >= 1, scaledH >= 1,
+          scaledW <= 16384, scaledH <= 16384 else {
+      return ("capture pixel dimensions out of safe bounds (\(scaledW)x\(scaledH))", 0, 0, false)
+    }
+    config.width = Int(scaledW)
+    config.height = Int(scaledH)
+    let filter = SCContentFilter(display: display, excludingWindows: [])
+    let sem = DispatchSemaphore(value: 0)
+    var image: CGImage?
+    var failure: String?
+    SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { img, e in
+      image = img
+      failure = e.map { "screenshot: \($0.localizedDescription)" }
+      sem.signal()
+    }
+    if sem.wait(timeout: .now() + 10) == .timedOut {
+      return ("screenshot timed out", 0, 0, true)
+    }
+    guard var img = image else {
+      return (failure ?? "no image", 0, 0, true)
+    }
+    if let maxDim = maxDimension, maxDim >= 1, max(img.width, img.height) > maxDim {
+      let capped = capImageDimensions(width: img.width, height: img.height, maxDimension: maxDim)
+      if let downscaled = scaleCGImage(img, targetWidth: capped.width, targetHeight: capped.height) {
+        img = downscaled
+      }
+    }
+    let written = writeImage(img, to: path, format: format, quality: quality, exclusive: exclusive)
+    guard written.ok else {
+      return ("could not write \(path)", 0, 0, false)
+    }
+    return (nil, written.width, written.height, false)
   }
-  let scaledW = (Double(size.width) * Double(scale)).rounded()
-  let scaledH = (Double(size.height) * Double(scale)).rounded()
-  guard scaledW.isFinite, scaledH.isFinite,
-        scaledW >= 1, scaledH >= 1,
-        scaledW <= 16384, scaledH <= 16384 else {
-    return "capture pixel dimensions out of safe bounds (\(scaledW)x\(scaledH))"
+
+  let first = attempt(forceRefresh: false)
+  if first.error == nil {
+    return (nil, first.width, first.height)
   }
-  config.width = Int(scaledW)
-  config.height = Int(scaledH)
-  let filter = SCContentFilter(display: display, excludingWindows: [])
-  var image: CGImage?
-  SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { img, e in
-    image = img; failure = e.map { "screenshot: \($0.localizedDescription)" }; sem.signal()
+  invalidateSCDisplayCache()
+  if first.retryableFromCache {
+    let second = attempt(forceRefresh: true)
+    if second.error != nil {
+      invalidateSCDisplayCache()
+    }
+    return (second.error, second.width, second.height)
   }
-  if sem.wait(timeout: .now() + 10) == .timedOut { return "screenshot timed out" }
-  guard let img = image else { return failure ?? "no image" }
-  return writePNG(img, to: path, exclusive: exclusive) ? nil : "could not write \(path)"
+  return (first.error, 0, 0)
 }
 #endif
 
 /// Tries the backends best-first (or only the one the caller forced) and
 /// reports which one produced the file.
-func capture(_ path: String, rect: [Int]?, forced: String?, displayId: CGDirectDisplayID? = nil, exclusive: Bool = false) -> [String: Any] {
+func capture(
+  _ path: String,
+  rect: [Int]?,
+  forced: String?,
+  displayId: CGDirectDisplayID? = nil,
+  format: String = "png",
+  quality: Double = 0.78,
+  scaleMode: String = "native",
+  maxDimension: Int? = nil,
+  exclusive: Bool = false
+) -> [String: Any] {
   var tried: [String] = []
   for backend in Platform.captureBackends where forced == nil || forced == backend {
-    var err: String?
+    var out: (error: String?, width: Int, height: Int) = ("backend unavailable", 0, 0)
     switch backend {
     case "screencapturekit":
       #if canImport(ScreenCaptureKit) && compiler(>=5.9)
-      if #available(macOS 14.0, *) { err = captureWithScreenCaptureKit(path, rect: rect, displayId: displayId, exclusive: exclusive) }
+      if #available(macOS 14.0, *) {
+        out = captureWithScreenCaptureKit(
+          path,
+          rect: rect,
+          displayId: displayId,
+          format: format,
+          quality: quality,
+          scaleMode: scaleMode,
+          maxDimension: maxDimension,
+          exclusive: exclusive
+        )
+      }
       #endif
     default:
-      err = captureWithTool(path, rect: rect, displayId: displayId, exclusive: exclusive)
+      out = captureWithTool(
+        path,
+        rect: rect,
+        displayId: displayId,
+        format: format,
+        quality: quality,
+        scaleMode: scaleMode,
+        maxDimension: maxDimension,
+        exclusive: exclusive
+      )
     }
-    if let e = err { tried.append("\(backend): \(e)"); continue }
+    if let e = out.error { tried.append("\(backend): \(e)"); continue }
     let did = displayId ?? CGMainDisplayID()
     let bounds = CGDisplayBounds(did)
     var r: [String: Any] = [
       "ok": true,
       "path": path,
       "backend": backend,
+      "format": format,
+      "scaled": scaleMode == "logical",
+      "pixelWidth": out.width,
+      "pixelHeight": out.height,
       "displayId": Int(did),
       "displayOriginX": Int(bounds.origin.x.rounded()),
       "displayOriginY": Int(bounds.origin.y.rounded()),
@@ -1748,8 +1865,10 @@ func handleBatch(_ req: [String: Any], session: String) -> [String: Any] {
   let yieldOnMouseMove = (req["yieldOnMouseMove"] as? Bool) ?? true
   let batchOverlay = (req["overlay"] as? Bool) ?? false
   let allowedStepOps: Set<String> = [
-    "move", "click", "click-el", "scroll", "drag", "type", "press",
-    "set", "type-secret", "set-secret", "wait", "overlay", "snap", "verify",
+    "move", "click", "click-el", "click-text", "dclick-el", "rclick-el",
+    "scroll", "drag", "type", "type-el", "press", "set",
+    "type-secret", "set-secret", "wait", "wait-stable",
+    "activate", "see", "overlay", "snap", "verify",
   ]
 
   var results: [[String: Any]] = []
@@ -1807,8 +1926,24 @@ func handleBatch(_ req: [String: Any], session: String) -> [String: Any] {
     }
 
     var stepReq = rawStep
-    if rawOp == "click-el" {
+    switch rawOp {
+    case "click-el":
       stepReq["op"] = "click"
+    case "click-text":
+      stepReq["op"] = "click"
+      if stepReq["query"] == nil, let t = stepReq["text"] as? String {
+        stepReq["query"] = t
+      }
+    case "dclick-el":
+      stepReq["op"] = "click"
+      stepReq["count"] = 2
+    case "rclick-el":
+      stepReq["op"] = "click"
+      stepReq["button"] = "right"
+    case "type-el":
+      stepReq["op"] = "type"
+    default:
+      break
     }
     stepReq["session"] = session
     if stepReq["allowSystem"] == nil, let v = req["allowSystem"] { stepReq["allowSystem"] = v }
@@ -1867,6 +2002,12 @@ func handle(_ req: [String: Any]) -> [String: Any] {
               "windows": true,
               "snapDisplayIndex": true,
               "snapExclusive": true,
+              "activate": true,
+              "waitStable": true,
+              "multiActionSnapshot": true,
+              "snapLogical": true,
+              "snapJpeg": true,
+              "verifyTimeout": true,
             ],
             "escMonitor": escMonitorInstalled,
             "listenAccess": CGPreflightListenEventAccess(),
@@ -1978,9 +2119,9 @@ func handle(_ req: [String: Any]) -> [String: Any] {
     return withMutation(req, session: session, target: target, kind: .keyboard) {
       if let (snap, el) = pair {
         switch resolveLive(snap, el) {
-        case .stale(let why): return refused("stale", "\(why); run see again")
+        case .stale(let why): return refused("stale", formatStaleMessage(why))
         case .ok(let e, _):
-          snap.consumed = true
+          snap.actionCount += 1
           AXUIElementSetAttributeValue(e, kAXFocusedAttribute as CFString, kCFBooleanTrue)
           usleep(80_000)
         }
@@ -2123,14 +2264,50 @@ func handle(_ req: [String: Any]) -> [String: Any] {
       "windows": windows,
     ]
   case "snap":
-    // Caller supplies output file (absolute, .png, no ".." or NUL) and optional
-    // backend / displayId / displayIndex / rect / exclusive flag.
+    // Caller supplies output file (absolute, .png/.jpg/.jpeg, no ".." or NUL) and optional
+    // backend / displayId / displayIndex / rect / format / quality / scale / maxDimension / exclusive.
     guard let path = req["path"] as? String,
           path.hasPrefix("/"),
-          path.lowercased().hasSuffix(".png"),
           !path.contains("\0"),
           !URL(fileURLWithPath: path).pathComponents.contains("..") else {
-      return ["ok": false, "error": "path must be an absolute .png path without '..'"]
+      return ["ok": false, "error": "path must be an absolute .png, .jpg, or .jpeg path without '..'"]
+    }
+    let lowerPath = path.lowercased()
+    let extFormat: String
+    if lowerPath.hasSuffix(".png") {
+      extFormat = "png"
+    } else if lowerPath.hasSuffix(".jpg") || lowerPath.hasSuffix(".jpeg") {
+      extFormat = "jpeg"
+    } else {
+      return ["ok": false, "error": "path must end with .png, .jpg, or .jpeg"]
+    }
+    let format: String
+    if let rawFmt = (req["format"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+       !rawFmt.isEmpty {
+      let normalized = (rawFmt == "jpg" || rawFmt == "jpeg") ? "jpeg" : (rawFmt == "png" ? "png" : "")
+      guard !normalized.isEmpty else {
+        return ["ok": false, "error": "format must be 'png' or 'jpeg'"]
+      }
+      guard normalized == extFormat else {
+        return ["ok": false, "error": "format '\(normalized)' does not match file extension of \(path)"]
+      }
+      format = normalized
+    } else {
+      format = extFormat
+    }
+    let rawQuality = num(req["quality"]) ?? 0.78
+    let quality = max(0.1, min(1.0, rawQuality > 1.0 ? (rawQuality / 100.0) : rawQuality))
+    let scaleMode = ((req["scale"] as? String) ?? "native").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard scaleMode == "native" || scaleMode == "logical" else {
+      return ["ok": false, "error": "scale must be 'native' or 'logical'"]
+    }
+    var maxDimension: Int?
+    if let rawMax = req["maxDimension"], !(rawMax is NSNull) {
+      guard let m = intExact(rawMax) ?? num(rawMax).map({ Int($0.rounded()) }),
+            m >= 1 && m <= 16384 else {
+        return ["ok": false, "error": "maxDimension must be an integer between 1 and 16384"]
+      }
+      maxDimension = m
     }
     if !CGPreflightScreenCaptureAccess() {
       return ["ok": false, "error": "screen-recording-not-granted",
@@ -2191,7 +2368,21 @@ func handle(_ req: [String: Any]) -> [String: Any] {
       }
       displayId = ids[idx - 1]
     }
-    return capture(path, rect: rect, forced: req["backend"] as? String, displayId: displayId, exclusive: exclusive)
+    return capture(
+      path,
+      rect: rect,
+      forced: req["backend"] as? String,
+      displayId: displayId,
+      format: format,
+      quality: quality,
+      scaleMode: scaleMode,
+      maxDimension: maxDimension,
+      exclusive: exclusive
+    )
+  case "activate":
+    return handleActivate(req, session: session)
+  case "wait-stable":
+    return handleWaitStable(req, session: session)
   case "batch":
     return handleBatch(req, session: session)
   case "overlay":
@@ -3373,15 +3564,72 @@ func client(_ args: [String]) -> Never {
       } else if rest[i] == "--display-index", i + 1 < rest.count, let n = Int(rest[i + 1]) {
         req["displayIndex"] = n
         i += 1
+      } else if rest[i] == "--logical" {
+        req["scale"] = "logical"
+      } else if rest[i] == "--native" {
+        req["scale"] = "native"
+      } else if rest[i] == "--jpeg" {
+        req["format"] = "jpeg"
+      } else if rest[i] == "--png" {
+        req["format"] = "png"
+      } else if rest[i] == "--quality", i + 1 < rest.count, let q = Double(rest[i + 1]) {
+        req["quality"] = q > 1.0 ? (q / 100.0) : q
+        i += 1
+      } else if rest[i] == "--max-dimension", i + 1 < rest.count, let m = Int(rest[i + 1]) {
+        req["maxDimension"] = m
+        i += 1
       } else {
         pos.append(rest[i])
       }
       i += 1
     }
-    guard let path = pos.first else { usage("snap /abs/out.png [x y w h] [--display ID | --display-index N]") }
+    guard let path = pos.first else {
+      usage("snap /abs/out.{png,jpg,jpeg} [x y w h] [--display ID | --display-index N] [--logical|--native] [--jpeg] [--quality Q]")
+    }
     req["path"] = path
     if pos.count >= 5 { req["rect"] = pos[1...4].compactMap { Int($0) } }
     if let b = ProcessInfo.processInfo.environment["MULTICC_AGENT_CAPTURE"], !b.isEmpty { req["backend"] = b }
+  case "activate":
+    var appParts: [String] = []
+    var i = 0
+    while i < rest.count {
+      if rest[i] == "--launch" {
+        req["launch"] = true
+      } else if rest[i] == "--allow-system" {
+        req["allowSystem"] = true
+      } else if rest[i] == "--timeout-ms", i + 1 < rest.count, let ms = Int(rest[i + 1]) {
+        req["timeoutMs"] = ms
+        i += 1
+      } else {
+        appParts.append(rest[i])
+      }
+      i += 1
+    }
+    let appName = appParts.joined(separator: " ").trimmingCharacters(in: .whitespaces)
+    guard !appName.isEmpty else { usage("activate APP [--launch]") }
+    req["app"] = appName
+  case "wait-stable":
+    var pos: [Int] = []
+    var i = 0
+    while i < rest.count {
+      if rest[i] == "--timeout-ms", i + 1 < rest.count, let ms = Int(rest[i + 1]) {
+        req["timeoutMs"] = ms
+        i += 1
+      } else if rest[i] == "--settle-ms", i + 1 < rest.count, let ms = Int(rest[i + 1]) {
+        req["settleMs"] = ms
+        i += 1
+      } else if rest[i] == "--min-wait-ms", i + 1 < rest.count, let ms = Int(rest[i + 1]) {
+        req["minWaitMs"] = ms
+        i += 1
+      } else if let n = Int(rest[i]) {
+        pos.append(n)
+      } else {
+        usage("wait-stable [TIMEOUT_MS] [SETTLE_MS]")
+      }
+      i += 1
+    }
+    if pos.count >= 1 && req["timeoutMs"] == nil { req["timeoutMs"] = pos[0] }
+    if pos.count >= 2 && req["settleMs"] == nil { req["settleMs"] = pos[1] }
   case "batch":
     let rawJson: String
     if rest.first == "--file", rest.count >= 2 {
@@ -3445,14 +3693,20 @@ func client(_ args: [String]) -> Never {
     var i = 0
     while i < rest.count {
       let flag = rest[i]
-      guard i + 1 < rest.count else { usage("verify [--front-app APP] [--title TEXT] [--element QUERY] [--file PATH]") }
+      guard i + 1 < rest.count else { usage("verify [--front-app APP] [--title TEXT] [--element QUERY] [--file PATH] [--timeout-ms MS]") }
       let val = rest[i + 1]
       switch flag {
       case "--front-app": req["frontApp"] = val
       case "--title": req["windowTitleContains"] = val
       case "--element": req["elementQuery"] = val
       case "--file": req["fileExists"] = val
-      default: usage("verify [--front-app APP] [--title TEXT] [--element QUERY] [--file PATH]")
+      case "--timeout-ms":
+        guard let ms = Int(val) else { usage("verify [--timeout-ms MS]") }
+        req["timeoutMs"] = ms
+      case "--poll-ms":
+        guard let ms = Int(val) else { usage("verify [--poll-ms MS]") }
+        req["pollMs"] = ms
+      default: usage("verify [--front-app APP] [--title TEXT] [--element QUERY] [--file PATH] [--timeout-ms MS]")
       }
       i += 2
     }
@@ -3508,6 +3762,14 @@ if argv.first == "--selftest-totp" {
   }
   exit((res["ok"] as? Bool ?? false) ? 0 : 1)
 }
+if argv.first == "--selftest-build15" {
+  let res = runBuild15SelfTests()
+  if let data = try? JSONSerialization.data(withJSONObject: res, options: [.sortedKeys]),
+     let text = String(data: data, encoding: .utf8) {
+    print(text)
+  }
+  exit((res["ok"] as? Bool ?? false) ? 0 : 1)
+}
 if argv.first == "--probe-vdisplay" {
   let res = probeVirtualDisplay()
   if let data = try? JSONSerialization.data(withJSONObject: res, options: [.sortedKeys]),
@@ -3519,18 +3781,21 @@ if argv.first == "--probe-vdisplay" {
 if argv.isEmpty || argv.first == "help" {
   print("""
   usage: MultiCCAgent serve | ping | status | request-permissions | resume | release
+         activate APP [--launch]             bring APP forward via NSWorkspace + AXRaise
+         wait-stable [TIMEOUT_MS] [SETTLE_MS]  wait for front app/window AX tree to settle
          see [APP|pid:N] [--json]            list elements of APP's front window (default: focused app)
          click-el|rclick-el|dclick-el ID     act on an element from the latest see (AXPress first)
-         click-text TEXT                     best text match from the latest see
+         click-text TEXT                     best text match from the latest see (auto-see if empty)
          set ID VALUE | type-el ID TEXT      write/type into an element
-         press CHORD [N]                     e.g. cmd+shift+g, return, escape
+         press CHORD [N]                     e.g. cmd+shift+g, cmd++, return, escape
          unlock                              auto-unlock the locked screen from the keychain password
          probe-unlock [SECONDS] [--allow-ui]  check keychain access; prompts require --allow-ui
-         move|click|rclick|dclick X Y | scroll X Y N | type TEXT | snap /abs.png [x y w h] | call JSON
+         move|click|rclick|dclick X Y | scroll X Y N | type TEXT | call JSON
+         snap /abs.{png,jpg,jpeg} [x y w h] [--logical|--native] [--jpeg] [--quality Q]
          batch JSON | --file PATH            execute a sequence of steps with lease & takeover checks
          overlay X Y [W H] [LABEL] [MS]      show non-activating click-through intent overlay
          type-secret NAME [--totp] | set-secret ID NAME [--totp]  inject secret or TOTP without echoing
-         verify [--front-app APP] [--title T] [--element Q] [--file P]  verify desktop finish state
+         verify [--front-app APP] [--title T] [--element Q] [--file P] [--timeout-ms MS]
          virtual-display-create [W H NAME] | virtual-display-list | virtual-display-destroy [ID]
          --selftest-totp | --probe-vdisplay  run offline TOTP self-tests or non-destructive display probe
   """)

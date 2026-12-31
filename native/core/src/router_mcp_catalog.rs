@@ -26,7 +26,7 @@ pub fn catalog_for(image_bridge: bool, desktop_tools: bool) -> Value {
             .retain(|tool| {
                 !matches!(
                     tool["name"].as_str(),
-                    Some("desktop_inspect" | "desktop_snap")
+                    Some("desktop_inspect" | "desktop_snap" | "desktop_act")
                 )
             });
     }
@@ -51,6 +51,9 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .any(|t| matches!(t["name"].as_str(), Some("desktop_inspect" | "desktop_snap"))));
+            .any(|t| matches!(
+                t["name"].as_str(),
+                Some("desktop_inspect" | "desktop_snap" | "desktop_act")
+            )));
     }
 }

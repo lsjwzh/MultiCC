@@ -242,6 +242,7 @@ pub enum Call {
     Question(Value),
     DesktopInspect(Value),
     DesktopSnap(Value),
+    DesktopAct(Value),
     SecretInput(Value),
     ListSecrets,
     RunWithSecrets(Value),
@@ -664,8 +665,8 @@ pub(super) fn map(turn: &Turn, tool: &str, schema: &Value, args: Value) -> Resul
         "list_secrets" => Call::ListSecrets,
         "desktop_inspect" => {
             let action = clean(&args["action"], "action", 32)?;
-            if !matches!(action.as_str(), "status" | "displays" | "windows") {
-                return Err(invalid("action must be status, displays, or windows"));
+            if !matches!(action.as_str(), "status" | "displays" | "windows" | "see") {
+                return Err(invalid("action must be status, displays, windows, or see"));
             }
             let mut req = json!({ "op": action });
             if let Some(raw_app) = args.get("app").filter(|v| !v.is_null()) {
@@ -693,6 +694,12 @@ pub(super) fn map(turn: &Turn, tool: &str, schema: &Value, args: Value) -> Resul
                     .ok_or_else(|| invalid("limit must be an integer between 1 and 300"))?;
                 req["limit"] = json!(limit);
             }
+            if let Some(raw_compact) = args.get("compact").filter(|v| !v.is_null()) {
+                let compact = raw_compact
+                    .as_bool()
+                    .ok_or_else(|| invalid("compact must be a boolean"))?;
+                req["_compact"] = json!(compact);
+            }
             Call::DesktopInspect(req)
         }
         "desktop_snap" => {
@@ -702,6 +709,19 @@ pub(super) fn map(turn: &Turn, tool: &str, schema: &Value, args: Value) -> Resul
                     "arbitrary path is not allowed; omit or pass a safe basename via filename",
                 ));
             }
+            let explicit_format = match args.get("format").filter(|v| !v.is_null()) {
+                Some(raw_fmt) => {
+                    let fmt = raw_fmt
+                        .as_str()
+                        .ok_or_else(|| invalid("format must be 'png' or 'jpeg'"))?;
+                    if !matches!(fmt, "png" | "jpeg") {
+                        return Err(invalid("format must be 'png' or 'jpeg'"));
+                    }
+                    Some(fmt)
+                }
+                None => None,
+            };
+            let mut inferred_format: Option<&str> = None;
             if let Some(raw_name) = args.get("filename").filter(|v| !v.is_null()) {
                 let name = raw_name
                     .as_str()
@@ -711,18 +731,64 @@ pub(super) fn map(turn: &Turn, tool: &str, schema: &Value, args: Value) -> Resul
                     let valid_chars = name
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+                    let lower_name = name.to_ascii_lowercase();
+                    let ext_fmt = if lower_name.ends_with(".png") {
+                        Some("png")
+                    } else if lower_name.ends_with(".jpg") || lower_name.ends_with(".jpeg") {
+                        Some("jpeg")
+                    } else {
+                        None
+                    };
                     if name.len() > 120
                         || !valid_chars
                         || name.starts_with('.')
                         || name.contains("..")
-                        || !name.to_ascii_lowercase().ends_with(".png")
+                        || ext_fmt.is_none()
                     {
                         return Err(invalid(
-                            "filename must be a safe .png basename ([A-Za-z0-9._-], no '..' or slashes)",
+                            "filename must be a safe .png, .jpg, or .jpeg basename ([A-Za-z0-9._-], no '..' or slashes)",
                         ));
                     }
+                    if let (Some(exp), Some(inf)) = (explicit_format, ext_fmt) {
+                        if exp != inf {
+                            return Err(invalid("filename extension does not match format"));
+                        }
+                    }
+                    inferred_format = ext_fmt;
                     req["filename"] = json!(name);
                 }
+            }
+            req["format"] = json!(explicit_format.or(inferred_format).unwrap_or("png"));
+            if let Some(raw_q) = args.get("quality").filter(|v| !v.is_null()) {
+                let q = raw_q
+                    .as_u64()
+                    .filter(|&n| (30..=95).contains(&n))
+                    .ok_or_else(|| invalid("quality must be an integer between 30 and 95"))?;
+                req["quality"] = json!(q);
+            }
+            if let Some(raw_scale) = args.get("scale").filter(|v| !v.is_null()) {
+                let sc = raw_scale
+                    .as_str()
+                    .filter(|&s| matches!(s, "logical" | "native"))
+                    .ok_or_else(|| invalid("scale must be 'logical' or 'native'"))?;
+                req["scale"] = json!(sc);
+            } else {
+                req["scale"] = json!("logical");
+            }
+            let has_app = args.get("app").is_some_and(|v| !v.is_null());
+            let has_rect = args.get("rect").is_some_and(|v| !v.is_null());
+            if has_app && has_rect {
+                return Err(invalid("app and rect are mutually exclusive"));
+            }
+            if let Some(raw_app) = args.get("app").filter(|v| !v.is_null()) {
+                let app = raw_app
+                    .as_str()
+                    .ok_or_else(|| invalid("app must be a string"))?
+                    .trim();
+                if app.is_empty() || app.chars().count() > 256 {
+                    return Err(invalid("app must be a non-empty string <= 256 characters"));
+                }
+                req["app"] = json!(app);
             }
             let has_did = args.get("display_id").is_some_and(|v| !v.is_null());
             let has_idx = args.get("display_index").is_some_and(|v| !v.is_null());
@@ -766,6 +832,132 @@ pub(super) fn map(turn: &Turn, tool: &str, schema: &Value, args: Value) -> Resul
                 req["rect"] = Value::Array(arr.clone());
             }
             Call::DesktopSnap(req)
+        }
+        "desktop_act" => {
+            let mut compiled_steps: Vec<Value> = Vec::new();
+            if let Some(raw_intent) = args.get("intent").filter(|v| !v.is_null()) {
+                let intent = raw_intent
+                    .as_str()
+                    .ok_or_else(|| invalid("intent must be a string"))?
+                    .trim();
+                if intent.chars().count() > 120 {
+                    return Err(invalid("intent must be <= 120 characters"));
+                }
+                if !intent.is_empty() {
+                    let parsed = multicc_core::desktop_fast::parse_instant_intent(intent)
+                        .ok_or_else(|| {
+                            invalid(
+                                "intent is not a recognized instant desktop command; pass script or steps instead",
+                            )
+                        })?;
+                    compiled_steps.extend(parsed);
+                }
+            }
+            if let Some(raw_script) = args.get("script").filter(|v| !v.is_null()) {
+                let script = raw_script
+                    .as_str()
+                    .ok_or_else(|| invalid("script must be a string"))?;
+                if script.len() > 16_384 {
+                    return Err(invalid("script must be <= 16384 bytes"));
+                }
+                if !script.trim().is_empty() {
+                    let parsed = multicc_core::desktop_fast::compile_action_script(script)
+                        .map_err(invalid)?;
+                    compiled_steps.extend(parsed);
+                }
+            }
+            if let Some(raw_steps) = args.get("steps").filter(|v| !v.is_null()) {
+                let arr = raw_steps
+                    .as_array()
+                    .filter(|a| !a.is_empty() && a.len() <= 200)
+                    .ok_or_else(|| invalid("steps must be a non-empty array of 1..=200 objects"))?;
+                for item in arr {
+                    let obj = item
+                        .as_object()
+                        .ok_or_else(|| invalid("each step in steps must be a JSON object"))?;
+                    let op = obj
+                        .get("op")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && s.len() <= 32)
+                        .ok_or_else(|| invalid("each step in steps requires a non-empty 'op'"))?;
+                    if op == "batch" {
+                        return Err(invalid("nested batch step is not allowed"));
+                    }
+                    compiled_steps.push(item.clone());
+                }
+            }
+            if compiled_steps.is_empty()
+                || compiled_steps.len() > multicc_core::desktop_fast::MAX_SCRIPT_STEPS
+            {
+                return Err(invalid(
+                    "desktop_act requires 1..=200 actionable steps via intent, script, or steps",
+                ));
+            }
+            let mut spec = json!({
+                "steps": compiled_steps,
+                "settleMs": 120,
+                "settleTimeoutMs": 1200,
+                "observeAfter": "see",
+                "observeLimit": 60,
+                "stopOnError": true,
+                "yieldOnMouseMove": true,
+            });
+            if let Some(raw_app) = args.get("app").filter(|v| !v.is_null()) {
+                let app = raw_app
+                    .as_str()
+                    .ok_or_else(|| invalid("app must be a string"))?
+                    .trim();
+                if app.chars().count() > 256 {
+                    return Err(invalid("app must be <= 256 characters"));
+                }
+                if !app.is_empty() {
+                    spec["app"] = json!(multicc_core::desktop_fast::normalize_app_alias(app));
+                }
+            }
+            if let Some(raw_settle) = args.get("settle_ms").filter(|v| !v.is_null()) {
+                let n = raw_settle
+                    .as_u64()
+                    .filter(|&v| v <= 2_000)
+                    .ok_or_else(|| invalid("settle_ms must be an integer between 0 and 2000"))?;
+                spec["settleMs"] = json!(n);
+            }
+            if let Some(raw_timeout) = args.get("settle_timeout_ms").filter(|v| !v.is_null()) {
+                let n = raw_timeout
+                    .as_u64()
+                    .filter(|&v| (50..=10_000).contains(&v))
+                    .ok_or_else(|| {
+                        invalid("settle_timeout_ms must be an integer between 50 and 10000")
+                    })?;
+                spec["settleTimeoutMs"] = json!(n);
+            }
+            if let Some(raw_obs) = args.get("observe_after").filter(|v| !v.is_null()) {
+                let obs = raw_obs
+                    .as_str()
+                    .filter(|&s| matches!(s, "see" | "windows" | "none"))
+                    .ok_or_else(|| invalid("observe_after must be 'see', 'windows', or 'none'"))?;
+                spec["observeAfter"] = json!(obs);
+            }
+            if let Some(raw_lim) = args.get("observe_limit").filter(|v| !v.is_null()) {
+                let lim = raw_lim
+                    .as_u64()
+                    .filter(|&v| (1..=200).contains(&v))
+                    .ok_or_else(|| invalid("observe_limit must be an integer between 1 and 200"))?;
+                spec["observeLimit"] = json!(lim);
+            }
+            if let Some(raw_stop) = args.get("stop_on_error").filter(|v| !v.is_null()) {
+                let b = raw_stop
+                    .as_bool()
+                    .ok_or_else(|| invalid("stop_on_error must be a boolean"))?;
+                spec["stopOnError"] = json!(b);
+            }
+            if let Some(raw_yield) = args.get("yield_on_mouse_move").filter(|v| !v.is_null()) {
+                let b = raw_yield
+                    .as_bool()
+                    .ok_or_else(|| invalid("yield_on_mouse_move must be a boolean"))?;
+                spec["yieldOnMouseMove"] = json!(b);
+            }
+            Call::DesktopAct(spec)
         }
         "run_with_secrets" => Call::RunWithSecrets(args),
         "http_request_with_secret" => Call::HttpWithSecret(args),
@@ -959,6 +1151,23 @@ mod tests {
             Err(e) => panic!("unexpected error: {}", e.message),
         }
 
+        // Valid desktop_inspect see query (compact low-token mode).
+        match map(
+            &turn,
+            "desktop_inspect",
+            &inspect_schema,
+            json!({"action": "see", "app": "Feishu", "limit": 50, "compact": true}),
+        ) {
+            Ok(Call::DesktopInspect(req)) => {
+                assert_eq!(req["op"], "see");
+                assert_eq!(req["app"], "Feishu");
+                assert_eq!(req["limit"], 50);
+                assert_eq!(req["_compact"], true);
+            }
+            Ok(_) => panic!("expected Call::DesktopInspect"),
+            Err(e) => panic!("unexpected error: {}", e.message),
+        }
+
         // Invalid action rejected.
         let err = map(
             &turn,
@@ -980,6 +1189,8 @@ mod tests {
             Ok(Call::DesktopSnap(req)) => {
                 assert_eq!(req["op"], "snap");
                 assert_eq!(req["filename"], "shot_1.png");
+                assert_eq!(req["format"], "png");
+                assert_eq!(req["scale"], "logical");
                 assert_eq!(req["displayIndex"], 2);
                 assert_eq!(req["rect"], json!([10, 20, 400, 300]));
             }
@@ -987,20 +1198,39 @@ mod tests {
             Err(e) => panic!("unexpected error: {}", e.message),
         }
 
-        // Default desktop_snap (empty args) accepted.
+        // Valid low-token JPEG window-cropped desktop_snap.
+        match map(
+            &turn,
+            "desktop_snap",
+            &snap_schema,
+            json!({"filename": "shot_2.jpg", "format": "jpeg", "quality": 75, "app": "Feishu"}),
+        ) {
+            Ok(Call::DesktopSnap(req)) => {
+                assert_eq!(req["format"], "jpeg");
+                assert_eq!(req["quality"], 75);
+                assert_eq!(req["scale"], "logical");
+                assert_eq!(req["app"], "Feishu");
+            }
+            Ok(_) => panic!("expected Call::DesktopSnap"),
+            Err(e) => panic!("unexpected error: {}", e.message),
+        }
+
+        // Default desktop_snap (empty args) accepted with logical scale.
         assert!(matches!(
             map(&turn, "desktop_snap", &snap_schema, json!({})),
             Ok(Call::DesktopSnap(_))
         ));
 
-        // Arbitrary path, traversal, non-png, mutually exclusive display args,
-        // u32 overflow, and out-of-bounds rect all rejected.
+        // Arbitrary path, traversal, unsupported/mismatched extension, mutually
+        // exclusive args, u32 overflow, and out-of-bounds rect all rejected.
         for bad in [
             json!({"path": "/tmp/shot.png"}),
             json!({"filename": "../etc/a.png"}),
             json!({"filename": "/tmp/a.png"}),
             json!({"filename": ".hidden.png"}),
-            json!({"filename": "shot.jpg"}),
+            json!({"filename": "shot.bmp"}),
+            json!({"filename": "shot.jpg", "format": "png"}),
+            json!({"app": "Feishu", "rect": [0, 0, 100, 100]}),
             json!({"display_id": 1, "display_index": 1}),
             json!({"display_id": 5_000_000_000u64}),
             json!({"display_id": 0}),
@@ -1011,6 +1241,72 @@ mod tests {
             let err = map(&turn, "desktop_snap", &snap_schema, bad.clone())
                 .err()
                 .unwrap_or_else(|| panic!("expected rejection for {bad}"));
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        }
+
+        // desktop_act validates & compiles instant intents, multiline scripts, and steps.
+        let act_schema = schema_of("desktop_act");
+        let act_tool = catalog["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "desktop_act")
+            .unwrap();
+        assert_eq!(act_tool["annotations"]["readOnlyHint"], false);
+
+        match map(
+            &turn,
+            "desktop_act",
+            &act_schema,
+            json!({
+                "script": "activate \"飞书\"\nclick-text \"搜索\"\ntype \"周报\"\npress return",
+                "settle_ms": 150,
+                "observe_after": "see",
+                "observe_limit": 40
+            }),
+        ) {
+            Ok(Call::DesktopAct(spec)) => {
+                let steps = spec["steps"].as_array().unwrap();
+                assert_eq!(steps.len(), 4);
+                assert_eq!(steps[0]["op"], "activate");
+                assert_eq!(steps[0]["app"], "Feishu");
+                assert_eq!(steps[1]["query"], "搜索");
+                assert_eq!(steps[2]["text"], "周报");
+                assert_eq!(steps[3]["keys"], "return");
+                assert_eq!(spec["settleMs"], 150);
+                assert_eq!(spec["observeAfter"], "see");
+                assert_eq!(spec["observeLimit"], 40);
+            }
+            Ok(_) => panic!("expected Call::DesktopAct"),
+            Err(e) => panic!("unexpected error: {}", e.message),
+        }
+
+        match map(
+            &turn,
+            "desktop_act",
+            &act_schema,
+            json!({"intent": "向下滚动", "observe_after": "none"}),
+        ) {
+            Ok(Call::DesktopAct(spec)) => {
+                let steps = spec["steps"].as_array().unwrap();
+                assert_eq!(steps.len(), 1);
+                assert_eq!(steps[0]["op"], "scroll");
+                assert_eq!(steps[0]["amount"], -6);
+                assert_eq!(spec["observeAfter"], "none");
+            }
+            Ok(_) => panic!("expected Call::DesktopAct"),
+            Err(e) => panic!("unexpected error: {}", e.message),
+        }
+
+        for bad_act in [
+            json!({}),
+            json!({"intent": "帮我分析一下财报并生成PPT"}),
+            json!({"script": "click 10"}),
+            json!({"steps": [{"op": "batch"}]}),
+        ] {
+            let err = map(&turn, "desktop_act", &act_schema, bad_act.clone())
+                .err()
+                .unwrap_or_else(|| panic!("expected rejection for {bad_act}"));
             assert_eq!(err.status, StatusCode::BAD_REQUEST);
         }
     }

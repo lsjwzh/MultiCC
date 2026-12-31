@@ -3,6 +3,8 @@
 
 #[path = "router_tools/arguments.rs"]
 mod arguments;
+#[path = "router_tools/desktop.rs"]
+mod desktop;
 #[path = "router_tools/native_missing.rs"]
 mod native_missing;
 
@@ -54,6 +56,7 @@ pub struct Turn {
     pub desktop_access: bool,
 }
 
+#[derive(Debug)]
 pub struct Error {
     pub status: StatusCode,
     pub code: String,
@@ -132,10 +135,13 @@ impl Owner for AppOwner {
                 return list_secret_metadata(&app, &turn).await;
             }
             if let Call::DesktopInspect(payload) = call {
-                return call_desktop_agent(&app, &turn, payload, false).await;
+                return desktop::inspect(&app, &turn, payload).await;
             }
             if let Call::DesktopSnap(payload) = call {
-                return call_desktop_agent(&app, &turn, payload, true).await;
+                return desktop::snap(&app, &turn, payload).await;
+            }
+            if let Call::DesktopAct(spec) = call {
+                return desktop::act(&app, &turn, spec).await;
             }
             if orchestration_routes::background_delivery::handles_call(&call) {
                 return orchestration_routes::background_delivery::router(
@@ -198,197 +204,6 @@ async fn list_secret_metadata(app: &App, turn: &Arc<Turn>) -> Result<Value, Erro
         json!({"name":entry["name"],"description":entry["description"],"updatedAt":entry["updatedAt"]})
     }).collect();
     Ok(json!({"secrets":secrets}))
-}
-
-// `payload` is only mutated on unix; the non-unix shim returns early.
-#[allow(unused_mut)]
-async fn call_desktop_agent(
-    app: &App,
-    turn: &Arc<Turn>,
-    mut payload: Value,
-    is_snap: bool,
-) -> Result<Value, Error> {
-    #[cfg(not(unix))]
-    {
-        let _ = (app, turn, payload, is_snap);
-        Err(Error::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "desktop_agent_unsupported",
-            "router-mcp desktop tools currently require a Unix MultiCC Agent socket",
-        ))
-    }
-    #[cfg(unix)]
-    {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::UnixStream;
-
-        let sock = std::env::var_os("MULTICC_AGENT_SOCK")
-            .filter(|v| !v.is_empty())
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| app.home_dir.join(".multicc/agent/agent.sock"));
-
-        // Connect to MultiCC Agent FIRST so an offline Agent causes zero
-        // local directory or filesystem side effects.
-        let requested_display_index = payload.get("displayIndex").is_some();
-        let requested_filename = payload
-            .as_object_mut()
-            .and_then(|obj| obj.remove("filename"))
-            .and_then(|v| v.as_str().map(str::to_owned));
-
-        let io_fut = async {
-            let mut stream = UnixStream::connect(&sock).await.map_err(|err| {
-                Error::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "desktop_agent_unavailable",
-                    format!(
-                        "MultiCC Agent is not reachable at {}: {err}. Do not fall back to screencapture/osascript.",
-                        sock.display()
-                    ),
-                )
-            })?;
-
-            if is_snap {
-                let raw_sid: String = turn
-                    .session_id
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                            c
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect();
-                let safe_sid = if raw_sid.is_empty() || raw_sid == "." || raw_sid == ".." {
-                    "session".to_string()
-                } else {
-                    raw_sid
-                };
-                let assist_root = app.home_dir.join(".multicc/assist");
-                if let Ok(meta) = std::fs::symlink_metadata(&assist_root) {
-                    if meta.file_type().is_symlink() {
-                        return Err(Error::new(
-                            StatusCode::FORBIDDEN,
-                            "desktop_capture_dir_symlink",
-                            "refusing to write capture under symlinked assist directory",
-                        ));
-                    }
-                }
-                let dir = assist_root.join(&safe_sid);
-                if let Ok(meta) = std::fs::symlink_metadata(&dir) {
-                    if meta.file_type().is_symlink() {
-                        return Err(Error::new(
-                            StatusCode::FORBIDDEN,
-                            "desktop_capture_dir_symlink",
-                            "refusing to write capture under symlinked session directory",
-                        ));
-                    }
-                }
-                std::fs::create_dir_all(&dir).map_err(|err| {
-                    Error::new(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "desktop_capture_dir_failed",
-                        format!("failed to prepare session capture directory: {err}"),
-                    )
-                })?;
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-                }
-                let file_name = match requested_filename {
-                    Some(name) => name,
-                    None => {
-                        let ts = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis())
-                            .unwrap_or(0);
-                        let nonce = multicc_core::random_id::random_uuid_v4()
-                            .map(|u| u.chars().take(8).collect::<String>())
-                            .unwrap_or_else(|_| std::process::id().to_string());
-                        format!("snap_{ts}_{nonce}.png")
-                    }
-                };
-                let out_path = dir.join(file_name);
-                if out_path.exists() {
-                    return Err(Error::new(
-                        StatusCode::CONFLICT,
-                        "desktop_capture_exists",
-                        format!(
-                            "capture destination already exists ({}); omit filename or choose a fresh name",
-                            out_path.display()
-                        ),
-                    ));
-                }
-                payload["path"] = json!(out_path.to_string_lossy());
-                payload["exclusive"] = json!(true);
-            }
-            payload["session"] = json!(turn.session_id);
-
-            let line = format!("{}\n", payload);
-            stream.write_all(line.as_bytes()).await.map_err(|err| {
-                Error::new(
-                    StatusCode::BAD_GATEWAY,
-                    "desktop_agent_io",
-                    format!("failed to write to MultiCC Agent: {err}"),
-                )
-            })?;
-            let _ = stream.flush().await;
-            let mut reader = BufReader::new(stream);
-            let mut reply = String::new();
-            reader.read_line(&mut reply).await.map_err(|err| {
-                Error::new(
-                    StatusCode::BAD_GATEWAY,
-                    "desktop_agent_io",
-                    format!("failed to read MultiCC Agent reply: {err}"),
-                )
-            })?;
-            let mut parsed: Value = serde_json::from_str(reply.trim()).map_err(|err| {
-                Error::new(
-                    StatusCode::BAD_GATEWAY,
-                    "desktop_agent_invalid_reply",
-                    format!("invalid JSON from MultiCC Agent: {err}"),
-                )
-            })?;
-            if parsed.get("ok") == Some(&Value::Bool(false))
-                && parsed
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .is_some_and(|e| e.contains("unknown op"))
-            {
-                parsed["hint"] = json!(
-                    "Running MultiCC Agent predates displays/windows op; rebuild or restart MultiCC Agent to enable it."
-                );
-            }
-            if is_snap
-                && requested_display_index
-                && parsed.get("ok") == Some(&Value::Bool(true))
-                && parsed.get("displayId").is_none()
-            {
-                return Err(Error::new(
-                    StatusCode::CONFLICT,
-                    "desktop_agent_outdated",
-                    "Running MultiCC Agent did not confirm displayIndex selection (predates multi-display snap); rebuild/restart MultiCC Agent before targeting secondary displays.",
-                ));
-            }
-            if is_snap
-                && parsed.get("ok") == Some(&Value::Bool(true))
-                && parsed.get("path").is_none()
-            {
-                parsed["path"] = payload["path"].clone();
-            }
-            Ok(parsed)
-        };
-
-        tokio::time::timeout(Duration::from_secs(18), io_fut)
-            .await
-            .map_err(|_| {
-                Error::new(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "desktop_agent_timeout",
-                    "MultiCC Agent did not respond within 18s",
-                )
-            })?
-    }
 }
 
 fn secret_allowed(allowed: &Option<Vec<String>>, name: &str) -> bool {
@@ -659,7 +474,9 @@ impl RouterTools {
             )
             .response(id);
         }
-        if matches!(tool, "desktop_inspect" | "desktop_snap") && !turn.desktop_access {
+        if matches!(tool, "desktop_inspect" | "desktop_snap" | "desktop_act")
+            && !turn.desktop_access
+        {
             return Error::new(
                 StatusCode::FORBIDDEN,
                 "desktop_access_denied",
