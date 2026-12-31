@@ -13,6 +13,7 @@ abstract final class MulticcWsPath {
   static const meta = '/ws/meta';
   static const aux = '/ws/aux';
   static const remoteScreen = '/ws/remote-screen';
+  static const skydive = '/ws/skydive';
 }
 
 // Flutter currently consumes Aux through REST + /ws/workspace events, so it

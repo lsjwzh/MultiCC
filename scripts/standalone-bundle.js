@@ -332,7 +332,7 @@ function prebuildMacosAgent({ serverDir, logger = console, hostPlatform = proces
   if (identity && !/^[A-F0-9]{40}$/.test(identity)) throw new Error('invalid Agent signing identity fingerprint');
   const binary = path.join(outDir, 'MultiCCAgent');
   const hash = crypto.createHash('sha256');
-  for (const file of ['MultiCCAgent.swift', 'LidBrightnessBridge.h', 'LidBrightnessBridge.m', 'MultiCCAgentH264.swift', 'AgentPermissions.swift', 'MultiCCAgentRemoteInput.swift'])
+  for (const file of ['MultiCCAgent.swift', 'LidBrightnessBridge.h', 'LidBrightnessBridge.m', 'MultiCCAgentH264.swift', 'AgentPermissions.swift', 'MultiCCAgentRemoteInput.swift', 'MultiCCAgentVision.swift'])
     hash.update(fs.readFileSync(path.join(agentDir, file)));
   const sum = hash.digest('hex');
   const requirement = 'identifier "com.multicc.agent" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "ZLU7927WFP"';

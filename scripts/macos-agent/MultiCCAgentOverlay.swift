@@ -111,6 +111,16 @@ final class IntentOverlayController {
   private var overlayView: IntentOverlayView?
   private var serial: UInt64 = 0
 
+  var overlayWindowNumber: Int? { window?.windowNumber }
+
+  func hide() {
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.serial &+= 1
+      self.window?.orderOut(nil)
+    }
+  }
+
   func show(x: Double, y: Double, w: Double? = nil, h: Double? = nil, label: String? = nil, durationMs: Int = 900) {
     let clampedMs = max(150, min(5000, durationMs))
     let cleanLabel = label.map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80)) }

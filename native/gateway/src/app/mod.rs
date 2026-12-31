@@ -92,6 +92,7 @@ pub mod session_routes;
 pub mod share_entry;
 mod share_machine_routes;
 pub mod skill_sync_native;
+pub mod skydive_routes;
 pub mod turn_explain;
 pub(crate) use share_machine_routes::{
     claim_proxy as claims_machine_proxy, handle_proxy as handle_machine_proxy,
@@ -189,6 +190,7 @@ pub struct App {
     pub remote_screen: std::sync::OnceLock<Arc<remote_screen::RemoteScreen>>,
     pub remote_ws: std::sync::OnceLock<Arc<crate::ws_remote_screen::RemoteScreenWs>>,
     pub remote_annotation: std::sync::OnceLock<Arc<remote_annotation::RemoteAnnotation>>,
+    pub skydive: Arc<crate::skydive::State>,
     pub auth: Arc<crate::auth_control::Bridge>,
     pub source_workspaces: tokio::sync::OnceCell<Arc<source_workspaces::Runtime>>,
     pub(crate) native_chat: Arc<crate::ws_chat_native::Host>,
@@ -410,7 +412,7 @@ impl App {
         ));
         Self {
             public_dir: package_root.join("public"),
-            data_root,
+            data_root: data_root.clone(),
             session_records: OnceLock::new(),
             services: std::sync::OnceLock::new(),
             external_workspaces: std::sync::OnceLock::new(),
@@ -418,6 +420,7 @@ impl App {
             remote_screen: std::sync::OnceLock::new(),
             remote_ws: std::sync::OnceLock::new(),
             remote_annotation: std::sync::OnceLock::new(),
+            skydive: crate::skydive::new_state(&data_root),
             auth: Arc::new(crate::auth_control::Bridge::default()),
             source_workspaces: tokio::sync::OnceCell::new(),
             native_chat: Arc::new(crate::ws_chat_native::Host::default()),

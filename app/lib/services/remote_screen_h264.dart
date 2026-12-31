@@ -162,6 +162,9 @@ class RemoteScreenH264 with ScreenInputMixin implements ScreenSource {
   /// 已解出的帧数（页面显示 fps 时也用它）。
   int frameVersion = 0;
 
+  /// PTS of the newest H.264 access unit handed to the platform decoder.
+  int? lastRenderedPtsUs;
+
   Future<void> run() async {
     if (_closed) return;
     _frameSub = _decoder.frames.listen(_onDecoded, onError: (Object _) {});
@@ -299,7 +302,11 @@ class RemoteScreenH264 with ScreenInputMixin implements ScreenSource {
     }
     if (type == h264Pong) {
       if (payload.length < 8) return;
-      final token = ByteData.sublistView(payload, 0, 4).getUint32(0, Endian.big);
+      final token = ByteData.sublistView(
+        payload,
+        0,
+        4,
+      ).getUint32(0, Endian.big);
       final applied = ByteData.sublistView(
         payload,
         4,
@@ -325,6 +332,7 @@ class RemoteScreenH264 with ScreenInputMixin implements ScreenSource {
       return;
     }
     final pts = ByteData.sublistView(payload, 0, 8).getUint64(0, Endian.big);
+    lastRenderedPtsUs = pts;
     // 编码字节数与本帧到达时刻：排队延迟和实收速率的原始输入。
     _rate.onFrame(_clockMs(), pts, payload.length);
     final annexB = Uint8List.sublistView(payload, 8);

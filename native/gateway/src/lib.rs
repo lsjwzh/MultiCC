@@ -23,6 +23,7 @@ pub mod intelligence_catalog_update;
 pub mod lan_discovery;
 pub mod remote_child;
 pub mod router_tools;
+pub mod skydive;
 #[doc(hidden)]
 pub mod standalone_update;
 pub mod task_eval_rules_update;
@@ -35,6 +36,7 @@ pub mod ws_codex_relay;
 pub mod ws_machines;
 pub mod ws_probe;
 pub mod ws_remote_screen;
+pub mod ws_skydive;
 pub mod ws_terminal;
 pub mod ws_tts;
 pub mod ws_voice;

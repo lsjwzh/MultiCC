@@ -131,6 +131,15 @@ func uint32Exact(_ v: Any?) -> UInt32? {
         d >= 0, d <= Double(UInt32.max) else { return nil }
   return UInt32(d)
 }
+func uint64Exact(_ v: Any?) -> UInt64? {
+  if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+     ["c", "C", "s", "S", "i", "I", "l", "L", "q", "Q"].contains(String(cString: n.objCType)) {
+    return n.uint64Value
+  }
+  guard let d = num(v), d.rounded(.towardZero) == d,
+        d >= 0, d <= 9_007_199_254_740_991.0 else { return nil }
+  return UInt64(d)
+}
 let automationEventSource = CGEventSource(stateID: .privateState)
 
 func deliverAutomationEvent(_ e: CGEvent, pid: pid_t?) {
@@ -1190,12 +1199,39 @@ final class Control {
   private var leaseUntil = Date.distantPast
   private var lastInjectedCursorPoint: CGPoint?
   private var lastInjectedCursorAt: Date?
+  private var cancelledGenUpTo: UInt64 = 0
+  private var remotePreempted = false
   static let leaseSeconds: TimeInterval = 120
   static let stopNoticeSeconds: TimeInterval = 4
   static let mouseTakeoverThreshold: CGFloat = 24.0
 
   var isHalted: Bool { lock.lock(); defer { lock.unlock() }; return halted }
   var currentHaltReason: String? { lock.lock(); defer { lock.unlock() }; return haltReason }
+
+  func cancelPlan(_ gen: UInt64) -> UInt64 {
+    lock.lock(); cancelledGenUpTo = max(cancelledGenUpTo, gen); let value = cancelledGenUpTo; lock.unlock()
+    return value
+  }
+  func isPlanCancelled(_ gen: UInt64) -> Bool {
+    lock.lock(); defer { lock.unlock() }
+    return gen <= cancelledGenUpTo
+  }
+  var remoteTakeoverActive: Bool {
+    lock.lock(); defer { lock.unlock() }
+    return remotePreempted && leaseHolder == "remote-screen" && leaseUntil > Date()
+  }
+  @discardableResult
+  func preemptByRemoteUser() -> Bool {
+    lock.lock(); defer { lock.unlock() }
+    guard let holder = leaseHolder, holder != "remote-screen", leaseUntil > Date() else { return false }
+    leaseHolder = "remote-screen"
+    leaseUntil = Date().addingTimeInterval(Control.leaseSeconds)
+    remotePreempted = true
+    lastInjectedCursorPoint = nil
+    lastInjectedCursorAt = nil
+    log("remote user took over input from \(holder)")
+    return true
+  }
 
   // Esc only counts while we are driving the machine (or just were), so a user
   // pressing Esc in their own work an hour later is not a stop signal.
@@ -1289,7 +1325,9 @@ final class Control {
     return nil
   }
   func begin(_ session: String) {
-    lock.lock(); active += 1; leaseHolder = session; leaseUntil = Date().addingTimeInterval(Control.leaseSeconds); lock.unlock()
+    lock.lock(); active += 1; leaseHolder = session; leaseUntil = Date().addingTimeInterval(Control.leaseSeconds)
+    if session != "remote-screen" { remotePreempted = false }
+    lock.unlock()
   }
   func end() {
     lock.lock(); active -= 1; lastMutationAt = Date()
@@ -1317,6 +1355,7 @@ final class Control {
     if let h = leaseHolder, h != session, leaseUntil > Date() { return h }
     leaseHolder = session
     leaseUntil = Date().addingTimeInterval(seconds)
+    if session != "remote-screen" { remotePreempted = false }
     return nil
   }
   func snapshot() -> [String: Any] {
@@ -1328,6 +1367,8 @@ final class Control {
     if let h = leaseHolder, leaseUntil > Date() { r["leaseHolder"] = h; r["leaseSecondsLeft"] = Int(leaseUntil.timeIntervalSinceNow) }
     if let t = haltedAt, halted { r["haltedAt"] = ISO8601DateFormatter().string(from: t) }
     if let reason = haltReason, halted { r["haltReason"] = reason }
+    r["cancelledGenUpTo"] = Int(cancelledGenUpTo)
+    r["remotePreempted"] = remotePreempted
     return r
   }
 }
@@ -1359,6 +1400,9 @@ func maybeShowOverlay(_ req: [String: Any], x: Double, y: Double, w: Double? = n
 
 func withMutation(_ req: [String: Any], session: String, target: pid_t?, kind: MutKind,
                   _ body: () -> [String: Any]) -> [String: Any] {
+  if let planGenId = uint64Exact(req["planGenId"]), control.isPlanCancelled(planGenId) {
+    return ["ok": false, "stoppedReason": "voice-barge-in", "completed": 0]
+  }
   if !AXIsProcessTrusted() { return refused("accessibility-not-granted", "grant Accessibility to MultiCC Agent") }
   if screenLocked() { return refused("screen-locked", "the screen is locked; input would go to the login window. Wait for the user") }
   let policy = loadDesktopPolicy()
@@ -1375,6 +1419,9 @@ func withMutation(_ req: [String: Any], session: String, target: pid_t?, kind: M
   }
   if let h = control.holderConflict(session) {
     return refused("busy", "another session (\(h)) is using the computer; wait or ask the user")
+  }
+  if session != "remote-screen" && control.remoteTakeoverActive {
+    return ["ok": false, "stoppedReason": "remote-user-takeover", "completed": 0]
   }
   if let pid = target, let b = bundleOf(pid) {
     if PROTECTED_APPS.contains(b) { return refused("protected-app", "\(b) is for the user to operate (passwords, permissions, System Settings)", retrySafe: false) }
@@ -1404,6 +1451,9 @@ func withMutation(_ req: [String: Any], session: String, target: pid_t?, kind: M
   let yieldEnabled = (req["yieldOnMouseMove"] as? Bool) ?? policy.yieldOnMouseMove
   if kind == .pointer, let takeover = control.checkMouseTakeover(session: session, enabled: yieldEnabled) {
     return takeover
+  }
+  if let planGenId = uint64Exact(req["planGenId"]), control.isPlanCancelled(planGenId) {
+    return ["ok": false, "stoppedReason": "voice-barge-in", "completed": 0]
   }
   control.begin(session)
   let automation = session != "remote-screen"
@@ -1870,6 +1920,7 @@ func handleBatch(_ req: [String: Any], session: String) -> [String: Any] {
   let stopOnError = (req["stopOnError"] as? Bool) ?? true
   let yieldOnMouseMove = (req["yieldOnMouseMove"] as? Bool) ?? true
   let batchOverlay = (req["overlay"] as? Bool) ?? false
+  let planGenId = uint64Exact(req["planGenId"])
   let allowedStepOps: Set<String> = [
     "move", "click", "click-el", "click-text", "dclick-el", "rclick-el",
     "scroll", "drag", "type", "type-el", "press", "set",
@@ -1882,6 +1933,14 @@ func handleBatch(_ req: [String: Any], session: String) -> [String: Any] {
   var stoppedReason: String?
 
   for rawStep in steps {
+    if let planGenId, control.isPlanCancelled(planGenId) {
+      stoppedReason = "voice-barge-in"
+      break
+    }
+    if control.remoteTakeoverActive {
+      stoppedReason = "remote-user-takeover"
+      break
+    }
     if control.isHalted {
       stoppedReason = control.currentHaltReason ?? "user-stopped"
       break
@@ -1911,8 +1970,16 @@ func handleBatch(_ req: [String: Any], session: String) -> [String: Any] {
       let endTime = Date().addingTimeInterval(Double(ms) / 1000.0)
       var abortedReason: String?
       while Date() < endTime {
+        if let planGenId, control.isPlanCancelled(planGenId) {
+          abortedReason = "voice-barge-in"
+          break
+        }
         if control.isHalted {
           abortedReason = control.currentHaltReason ?? "user-stopped"
+          break
+        }
+        if control.remoteTakeoverActive {
+          abortedReason = "remote-user-takeover"
           break
         }
         if let takeover = control.checkMouseTakeover(session: session, enabled: yieldOnMouseMove) {
@@ -1952,6 +2019,7 @@ func handleBatch(_ req: [String: Any], session: String) -> [String: Any] {
       break
     }
     stepReq["session"] = session
+    if let planGenId { stepReq["planGenId"] = planGenId }
     if stepReq["allowSystem"] == nil, let v = req["allowSystem"] { stepReq["allowSystem"] = v }
     if stepReq["allowTerminal"] == nil, let v = req["allowTerminal"] { stepReq["allowTerminal"] = v }
     if stepReq["overlay"] == nil && batchOverlay { stepReq["overlay"] = true }
@@ -1963,6 +2031,7 @@ func handleBatch(_ req: [String: Any], session: String) -> [String: Any] {
       completed += 1
     } else if stopOnError {
       stoppedReason = (res["reason"] as? String) ?? (res["error"] as? String) ?? "step-failed"
+      if let reason = res["stoppedReason"] as? String { stoppedReason = reason }
       break
     }
   }
@@ -1976,6 +2045,7 @@ func handleBatch(_ req: [String: Any], session: String) -> [String: Any] {
   ]
   if let reason = stoppedReason {
     reply["stoppedReason"] = reason
+    if reason == "voice-barge-in" || reason == "remote-user-takeover" { reply["ok"] = false }
     if reason == "user-takeover" {
       reply["error"] = "user-takeover"
       reply["message"] = "Physical mouse moved by user; yielded control. Call resume when user confirms."
@@ -2014,6 +2084,11 @@ func handle(_ req: [String: Any]) -> [String: Any] {
               "snapLogical": true,
               "snapJpeg": true,
               "verifyTimeout": true,
+              "ocr": true,
+              "frameTap": true,
+              "cancelPlan": true,
+              "remotePreempt": true,
+              "overlayHide": true,
             ],
             "escMonitor": escMonitorInstalled,
             "listenAccess": CGPreflightListenEventAccess(),
@@ -2039,6 +2114,16 @@ func handle(_ req: [String: Any]) -> [String: Any] {
     if session == "remote-screen", #available(macOS 14.0, *) { rfbReleaseAllInput() }
     #endif
     return ["ok": control.release(session)]
+  case "cancel-plan":
+    guard let planGenId = uint64Exact(req["planGenId"]) else {
+      return ["ok": false, "error": "planGenId must be an unsigned integer"]
+    }
+    return ["ok": true, "cancelledGenUpTo": Int(control.cancelPlan(planGenId))]
+  case "tap-acquire", "tap-release", "frame-tap", "ocr":
+    return handleVision(req)
+  case "overlay-hide":
+    intentOverlay.hide()
+    return ["ok": true]
   case "lease":
     // Hold the input lease with no input (renew by calling again, end with
     // release). Same gates as an operation minus the target checks: a stop
@@ -3686,6 +3771,15 @@ func client(_ args: [String]) -> Never {
     } else if tail.count > 1 {
       req["label"] = tail.joined(separator: " ")
     }
+  case "tap-acquire", "tap-release", "frame-tap", "ocr", "cancel-plan":
+    guard let raw = rest.first, let data = raw.data(using: .utf8),
+          var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      usage("\(args[0]) '{\"session\":\"skydive\"}'")
+    }
+    object["op"] = args[0]
+    req = object
+  case "overlay-hide":
+    req = ["op": "overlay-hide"]
   case "type-secret":
     let totp = rest.contains("--totp")
     let positional = rest.filter { $0 != "--totp" }
@@ -3780,6 +3874,19 @@ if argv.first == "--selftest-build15" {
   }
   exit((res["ok"] as? Bool ?? false) ? 0 : 1)
 }
+if argv.first == "--selftest-skydive" {
+  let res: [String: Any]
+  if #available(macOS 14.0, *) {
+    res = runSkydiveSelfTests()
+  } else {
+    res = ["ok": false, "error": "Skydive self-test requires macOS 14 or newer"]
+  }
+  if let data = try? JSONSerialization.data(withJSONObject: res, options: [.sortedKeys]),
+     let text = String(data: data, encoding: .utf8) {
+    print(text)
+  }
+  exit((res["ok"] as? Bool ?? false) ? 0 : 1)
+}
 if argv.first == "--probe-vdisplay" {
   let res = probeVirtualDisplay()
   if let data = try? JSONSerialization.data(withJSONObject: res, options: [.sortedKeys]),
@@ -3804,6 +3911,8 @@ if argv.isEmpty || argv.first == "help" {
          snap /abs.{png,jpg,jpeg} [x y w h] [--logical|--native] [--jpeg] [--quality Q]
          batch JSON | --file PATH            execute a sequence of steps with lease & takeover checks
          overlay X Y [W H] [LABEL] [MS]      show non-activating click-through intent overlay
+         overlay-hide                         hide the intent overlay immediately
+         tap-acquire|tap-release|frame-tap|ocr JSON  use Skydive visual capture and OCR
          type-secret NAME [--totp] | set-secret ID NAME [--totp]  inject secret or TOTP without echoing
          verify [--front-app APP] [--title T] [--element Q] [--file P] [--timeout-ms MS]
          virtual-display-create [W H NAME] | virtual-display-list | virtual-display-destroy [ID]

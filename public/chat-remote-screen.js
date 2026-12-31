@@ -1094,7 +1094,8 @@
     document.addEventListener('fullscreenchange', s.onFullscreen);
     s.peek = btn(tr('rsShowToolbar', '展开工具栏'), '', () => { setToolbarHidden(false); s.toolsBtn.focus(); }, 'rs-toolbar-peek');
     s.peek.hidden = true;
-    head.append(title, statusEl, s.modeBtn, s.viewBtn, s.keyboardBtn, s.toolsBtn,
+    s.skydiveBtn = btn('🎙️ ' + tr('rsSkydive', '共驾'), tr('rsSkydiveTitle', '开启 Skydive 实时语音共驾'), () => { global.MultiCCSkydive?.open(); }, 'rs-skydive');
+    head.append(title, statusEl, s.modeBtn, s.viewBtn, s.keyboardBtn, s.toolsBtn, s.skydiveBtn,
       s.fullscreenBtn, s.unhalt,
       btn('⌃', tr('rsHideToolbar', '收起工具栏'), () => { setToolbarHidden(true); s.peek.focus(); }, 'rs-toolbar-hide'),
       btn('✕', tr('rsClose', '关闭'), close, 'rs-close'), view, tools);

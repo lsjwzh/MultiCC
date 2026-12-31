@@ -22,6 +22,7 @@ SRC_PERMISSIONS="$HERE/AgentPermissions.swift"
 SRC_OVERLAY="$HERE/MultiCCAgentOverlay.swift"
 SRC_POLICY="$HERE/MultiCCAgentPolicy.swift"
 SRC_FAST="$HERE/MultiCCAgentFast.swift"
+SRC_VISION="$HERE/MultiCCAgentVision.swift"
 BRIDGE="$HERE/LidBrightnessBridge.m"
 VDisplay_BRIDGE="$HERE/VirtualDisplayBridge.m"
 HEADER="$HERE/LidBrightnessBridge.h"
@@ -51,7 +52,7 @@ build_slice() {
   xcrun clang -O2 -fobjc-arc -target "$slice_arch-apple-macos11.0" -c "$VDisplay_BRIDGE" -o "$WORK/$slice_arch-vdisplay.o"
   # shellcheck disable=SC2086
   xcrun swiftc -O -target "$slice_arch-apple-macos11.0" -import-objc-header "$HEADER" $WEAK \
-    -o "$WORK/$slice_arch" "$WORK/main.swift" "$SRC_H264" "$SRC_REMOTE" "$SRC_PERMISSIONS" "$SRC_OVERLAY" "$SRC_POLICY" "$SRC_FAST" \
+    -o "$WORK/$slice_arch" "$WORK/main.swift" "$SRC_H264" "$SRC_REMOTE" "$SRC_PERMISSIONS" "$SRC_OVERLAY" "$SRC_POLICY" "$SRC_FAST" "$SRC_VISION" \
     "$WORK/$slice_arch-bridge.o" "$WORK/$slice_arch-vdisplay.o"
 }
 PIDS=""

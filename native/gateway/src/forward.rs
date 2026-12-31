@@ -151,6 +151,13 @@ async fn dispatch(
         return crate::ws_voice::handle_ws(app, peer, request).await;
     }
     if app.auth.has_local()
+        && crate::ws_skydive::claims(request.uri().path())
+        && is_websocket_upgrade(request.headers())
+    {
+        let (peer, _) = upstream.addresses();
+        return crate::ws_skydive::handle(app, peer, request).await;
+    }
+    if app.auth.has_local()
         && crate::ws_tts::claims_ws(request.uri().path())
         && is_websocket_upgrade(request.headers())
     {

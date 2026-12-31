@@ -611,6 +611,9 @@ func handleWaitStable(_ req: [String: Any], session: String) -> [String: Any] {
   var settled = false
 
   while true {
+    if let planGenId = uint64Exact(req["planGenId"]), control.isPlanCancelled(planGenId) {
+      return ["ok": false, "stoppedReason": "voice-barge-in", "op": "wait-stable"]
+    }
     if control.isHalted {
       if control.currentHaltReason == "user-takeover" {
         return ["ok": false, "outcome": "refused", "dispatched": "none", "retrySafe": false,
@@ -634,6 +637,9 @@ func handleWaitStable(_ req: [String: Any], session: String) -> [String: Any] {
     let sleepMs = min(pollIntervalMs, remainingMs)
     usleep(UInt32(sleepMs * 1000))
 
+    if let planGenId = uint64Exact(req["planGenId"]), control.isPlanCancelled(planGenId) {
+      return ["ok": false, "stoppedReason": "voice-barge-in", "op": "wait-stable"]
+    }
     if control.isHalted {
       if control.currentHaltReason == "user-takeover" {
         return ["ok": false, "outcome": "refused", "dispatched": "none", "retrySafe": false,

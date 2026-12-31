@@ -141,6 +141,11 @@ final class H264Screen: NSObject, SCStreamOutput, SCStreamDelegate {
   private var upscaleSince: Date?
   private var rateCheckScheduled = false
 
+  var isRunning: Bool {
+    lock.lock(); defer { lock.unlock() }
+    return stream != nil && session != nil
+  }
+
   /// Default rate when nobody caps: ~3 bits/pixel/s at logical resolution keeps
   /// text legible while scrolling; still frames are sharpened by refine passes.
   /// Caller must not hold `lock`.
@@ -421,6 +426,9 @@ final class H264Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[AnyHashable: Any]]
     let status = (attachments?.first?[SCStreamFrameInfo.status] as? NSNumber)?.intValue ?? SCFrameStatus.complete.rawValue
     guard status == SCFrameStatus.complete.rawValue, let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+    lock.lock(); let logicalW = inputW, logicalH = inputH; lock.unlock()
+    let ptsUs = UInt64(max(0, CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())) * 1_000_000))
+    ScreenTapHub.shared.onLiveFrame(pb, ptsUs: ptsUs, logicalW: logicalW, logicalH: logicalH)
     last = pb
     encode(pb)
     // Refine passes: the same image again once the screen settles, so the

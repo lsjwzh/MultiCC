@@ -329,6 +329,7 @@
     }
 
     _draw(frame) {
+      globalThis.__multiccLastRenderedPtsUs = Number(frame.timestamp || 0);
       try {
         if (!this._closed) this._ctx.drawImage(frame, 0, 0, this._canvas.width, this._canvas.height);
       } finally { frame.close(); }

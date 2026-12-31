@@ -352,6 +352,7 @@ pub async fn handle(
         Route::SecretsRename => return secrets_vault::rename(&app, &ctx, &body).await,
         Route::SecretsDelete => return secrets_vault::remove(&app, &ctx).await,
         Route::SecretsReveal => return secrets_vault::reveal(&app, &ctx).await,
+        Route::Skydive(route) => return skydive_routes::handle(&app, route, &ctx, &body).await,
         Route::GitAuth(route) => return git_auth::handle(&app, route, &ctx, &body).await,
         Route::PresetsOptions | Route::SmartRulesOptions | Route::QuotaGuardOptions => {
             return options(&ctx, "GET,HEAD,PUT");

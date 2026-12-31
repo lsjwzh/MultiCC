@@ -166,6 +166,7 @@ pub enum Route {
     Voice(voice_routes::Route),
     VoiceRuntime(voice_runtime::Route),
     CliTools(cli_tools_native::Route),
+    Skydive(skydive_routes::Route),
 }
 
 /// Every cluster whose routes can share one path with another cluster, in the
@@ -467,6 +468,9 @@ pub fn claim(method: &Method, path: &str) -> Option<Route> {
     }
     if let Some(route) = voice_runtime::claim(method, path) {
         return Some(Route::VoiceRuntime(route));
+    }
+    if let Some(route) = skydive_routes::claim(method, path) {
+        return Some(Route::Skydive(route));
     }
     if let Some(claim) = file_transfer::claim(method, path) {
         return Some(match claim {

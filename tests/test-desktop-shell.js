@@ -1225,7 +1225,7 @@ test('macOS Agent staging reuses cached prebuilt binary only when source hash ma
   const cacheDir = path.join(dir, 'agent-cache');
   fs.mkdirSync(agentDir, { recursive: true });
   fs.mkdirSync(path.join(cacheDir, 'MultiCC Agent.app'), { recursive: true });
-  const files = ['MultiCCAgent.swift', 'LidBrightnessBridge.h', 'LidBrightnessBridge.m', 'MultiCCAgentH264.swift', 'AgentPermissions.swift', 'MultiCCAgentRemoteInput.swift'];
+  const files = ['MultiCCAgent.swift', 'LidBrightnessBridge.h', 'LidBrightnessBridge.m', 'MultiCCAgentH264.swift', 'AgentPermissions.swift', 'MultiCCAgentRemoteInput.swift', 'MultiCCAgentVision.swift'];
   const hash = crypto.createHash('sha256');
   for (const file of files) {
     const content = `// fixture ${file}\n`;

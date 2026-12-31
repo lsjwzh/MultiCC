@@ -23,11 +23,13 @@ import '../services/remote_screen_service.dart';
 import '../services/remote_screen_source.dart';
 import '../services/remote_touch_controller.dart';
 import '../services/settings_service.dart';
+import '../services/skydive_service.dart';
 import '../services/sticky_modifiers.dart';
 import '../widgets/remote_control_pod.dart';
 import '../widgets/remote_key_sheet.dart';
 import '../widgets/remote_rail.dart';
 import '../widgets/remote_mouse_buttons.dart';
+import '../widgets/skydive_floating_pill.dart';
 
 part 'remote_screen_painters.dart';
 
@@ -156,6 +158,7 @@ class RemoteScreenScreen extends StatefulWidget {
 class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   late final RemoteScreenService _svc;
+  late final SkydiveService _skydive;
   StreamSubscription<void>? _frameSub;
   StreamSubscription<void>? _modeSub;
 
@@ -418,6 +421,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     _edgeTicker = createTicker(_edgeTick);
     WidgetsBinding.instance.addObserver(this);
     _svc = widget.service ?? RemoteScreenService(settings: widget.settings);
+    _skydive = SkydiveService(settings: widget.settings);
     _modeSub = _svc.onModeChange.listen((_) {
       _cancelKeyboardInput();
       _cancelGestures();
@@ -625,6 +629,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     _modeSub?.cancel();
     _ime.enabled = false;
     _ime.dispose();
+    _skydive.dispose();
     _image?.dispose();
     _image = null;
     // 曾经拿过操作租约就先交还再拆传输（inputOp 自带超时，dispose 终会落地）。
@@ -1776,6 +1781,13 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
             top: 0,
             bottom: keyTaken,
             child: _stage(),
+          ),
+          SkydiveFloatingPill(
+            settings: widget.settings,
+            service: _skydive,
+            viewedPtsUs: (_svc.source is RemoteScreenH264)
+                ? (_svc.source! as RemoteScreenH264).lastRenderedPtsUs
+                : null,
           ),
           // 安全信息（权限 / 急停）永远整宽置顶，HUD 排在它下面。
           Positioned(

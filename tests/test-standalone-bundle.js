@@ -111,7 +111,7 @@ test('macOS Agent installs verified release bundles without resigning and rolls 
         '<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.multicc.agent</string></dict></plist>');
       fs.writeFileSync(path.join(binaryDir, 'MultiCCAgent'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
       const hash = crypto.createHash('sha256');
-      for (const file of ['MultiCCAgent.swift', 'LidBrightnessBridge.h', 'LidBrightnessBridge.m', 'MultiCCAgentH264.swift', 'AgentPermissions.swift', 'MultiCCAgentRemoteInput.swift']) {
+      for (const file of ['MultiCCAgent.swift', 'LidBrightnessBridge.h', 'LidBrightnessBridge.m', 'MultiCCAgentH264.swift', 'AgentPermissions.swift', 'MultiCCAgentRemoteInput.swift', 'MultiCCAgentVision.swift']) {
         hash.update(fs.readFileSync(path.join(ROOT, 'scripts', 'macos-agent', file)));
       }
       const sum = hash.digest('hex');

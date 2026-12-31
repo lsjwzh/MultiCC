@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import '../i18n.dart';
 import '../services/settings_service.dart';
+import 'skydive_settings_screen.dart';
 import '../theme.dart';
 import '../widgets/air/air_ops.dart';
 import '../widgets/air/air_ops_store.dart';
@@ -168,6 +169,12 @@ class AirSettingsScreen extends StatelessWidget {
             '语音输入、朗读与通话配置',
             Icons.mic_none,
             VoiceSettingsScreen(settings: settings),
+          ),
+          detail(
+            'Skydive 实时共驾',
+            '远程桌面悬浮语音、视觉定位与安全护栏',
+            Icons.record_voice_over_outlined,
+            SkydiveSettingsScreen(settings: settings),
           ),
           if (onVoiceCall != null)
             _row('语音通话', '与助手直接说话', Icons.call_outlined, onVoiceCall!),

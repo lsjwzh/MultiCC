@@ -3,13 +3,14 @@ use crate::js::raw_record::record;
 use sha2::{Digest, Sha256};
 use std::{fs, io, path::Path};
 
-const SOURCES: [&str; 6] = [
+const SOURCES: [&str; 7] = [
     "MultiCCAgent.swift",
     "LidBrightnessBridge.h",
     "LidBrightnessBridge.m",
     "MultiCCAgentH264.swift",
     "AgentPermissions.swift",
     "MultiCCAgentRemoteInput.swift",
+    "MultiCCAgentVision.swift",
 ];
 
 pub fn build_number(metadata: &str) -> f64 {

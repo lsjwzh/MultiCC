@@ -208,6 +208,7 @@ func rfbClickCount(_ c: RfbClient, bit: Int, at p: CGPoint, now: Date) -> Int {
 @available(macOS 14.0, *)
 func rfbPressButton(_ c: RfbClient, down: CGEventType, button: CGMouseButton,
                     at p: CGPoint, count: Int) -> Bool {
+  _ = control.preemptByRemoteUser()
   let r = withMutation(["op": "pointer", "x": Int(p.x), "y": Int(p.y), "allowSystem": true],
                        session: "remote-screen", target: pidAt(p), kind: .pointer) {
     if c.transientMods {
@@ -349,6 +350,7 @@ func rfbPointer(_ c: RfbClient, mask: Int, x rfbX: Int, y rfbY: Int) {
   let wheelLeft = (mask & 0x20) != 0 && (prev & 0x20) == 0
   let wheelRight = (mask & 0x40) != 0 && (prev & 0x40) == 0
   if wheelUp || wheelDown || wheelLeft || wheelRight {
+    _ = control.preemptByRemoteUser()
     let v = Int32(wheelUp ? 3 : (wheelDown ? -3 : 0))
     let h = Int32(wheelLeft ? 3 : (wheelRight ? -3 : 0))   // 0x20 scrolls left
     _ = withMutation(["op": "scroll", "x": x, "y": y, "allowSystem": true],
@@ -362,6 +364,7 @@ func rfbPointer(_ c: RfbClient, mask: Int, x rfbX: Int, y rfbY: Int) {
 
   let buttons = mask & 0x07, was = prev & 0x07
   let pressed = buttons & ~was, released = was & ~buttons
+  if pressed != 0 { _ = control.preemptByRemoteUser() }
   for spec in RFB_BUTTONS where pressed & spec.bit != 0 {
     let count = rfbClickCount(c, bit: spec.bit, at: p, now: now)
     if rfbPressButton(c, down: spec.down, button: spec.button, at: p, count: count) {
@@ -456,6 +459,7 @@ func rfbHover(_ c: RfbClient, _ p: CGPoint) {
 
 @available(macOS 14.0, *)
 func rfbKey(_ c: RfbClient, down: Bool, keysym: UInt32) {
+  if down { _ = control.preemptByRemoteUser() }
   if let mod = RFB_MOD_KEYS[keysym] {
     rfbModifier(c, down: down, keysym: keysym, mod)
     return
