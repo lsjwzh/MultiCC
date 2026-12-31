@@ -994,6 +994,28 @@ class AirService {
     return _checked(response);
   }
 
+  Future<Map<String, dynamic>> deleteTaskGroup(
+    int revision,
+    String groupId,
+    List<String> taskIds,
+  ) async {
+    final response = await _request(
+      'POST',
+      '/api/air/groups/delete',
+      body: {
+        'revision': revision,
+        'groupId': groupId,
+        'taskIds': taskIds,
+        'confirmed': true,
+      },
+      taskDeletion: true,
+    );
+    if (response.statusCode == 409) {
+      throw const AirTaskActionException('group_conflict');
+    }
+    return _checked(response);
+  }
+
   Future<Map<String, dynamic>> readTaskTopics() => _get('/api/air/topics');
 
   // The gateway allows the auxiliary model up to two minutes per batch.

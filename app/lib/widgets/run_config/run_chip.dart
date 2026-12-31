@@ -33,6 +33,7 @@ import '../run_config/run_config_models.dart';
 import '../run_config/run_config_presets.dart';
 import '../run_config/run_config_sheet.dart';
 import '../marquee_text.dart';
+import 'smart_tier_nudge_control.dart';
 
 /// 一行说的是哪条线路、哪个模型。
 class RunChip extends StatefulWidget {
@@ -255,12 +256,26 @@ class _RunChipState extends State<RunChip> {
     final label = selection != null
         ? _autoLabel(cli, selection, live)
         : _fixedLabel(cli, _withActualRoute(runtime, live, pending));
-    return _chip(
+    final chip = _chip(
       context: context,
-      mgr: mgr,
       cli: cli,
       label: label,
       pending: pending,
+    );
+    if (selection?.isSmart != true) return chip;
+    return Wrap(
+      spacing: 6,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        chip,
+        SmartTierNudgeControl(
+          value: live.smartTierNudge,
+          onChanged:
+              live.sessionGone || live.pendingSmartTierNudgeUpdate != null
+              ? null
+              : (next) => _updateNudge(live, next),
+        ),
+      ],
     );
   }
 
@@ -348,8 +363,7 @@ class _RunChipState extends State<RunChip> {
   ) {
     final count = selection.candidates.where((c) => c.enabled).length;
     final routing = selection.routing;
-    final isSmart = routing != null &&
-        (routing.provider == 'smart' || routing.tiering == 'intelligence');
+    final isSmart = selection.isSmart;
     final how = routing == null ? '按顺序' : (isSmart ? '智能切换' : '按难度');
     // 同 Web 的线路药丸：池子认得出是哪份预设就把预设名摆在「自动」后面。
     final preset = runConfigPresetNameFor(selection);
@@ -366,7 +380,6 @@ class _RunChipState extends State<RunChip> {
 
   Widget _chip({
     required BuildContext context,
-    required SessionManager mgr,
     required SessionCli cli,
     required String label,
     required bool pending,
@@ -430,5 +443,16 @@ class _RunChipState extends State<RunChip> {
       cli: _runtime?.cli ?? widget.cli,
     );
     if (mounted) await _load();
+  }
+
+  Future<void> _updateNudge(ChatProvider live, SmartTierNudge? next) async {
+    try {
+      await live.updateSmartTierNudge(next);
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(t('saveFailed', {'error': '$error'}))),
+      );
+    }
   }
 }

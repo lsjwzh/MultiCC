@@ -1313,6 +1313,10 @@ class SessionProviderSelection {
   bool get isCrossCli =>
       candidates.any((candidate) => (candidate.cli ?? '').isNotEmpty);
 
+  bool get isSmart =>
+      mode == 'auto' &&
+      (routing?.provider == 'smart' || routing?.tiering == 'intelligence');
+
   Map<String, dynamic> toJson() => {
     'version': version,
     'mode': mode,
@@ -1525,6 +1529,17 @@ class SessionPendingConfiguration {
   }
 }
 
+enum SmartTierNudge {
+  up,
+  down;
+
+  static SmartTierNudge? fromJson(Object? value) => switch (value) {
+    'up' => up,
+    'down' => down,
+    _ => null,
+  };
+}
+
 /// Runtime settings returned by GET /api/sessions/:id and switch-cli.
 class SessionCliConfig {
   final SessionCli cli;
@@ -1533,6 +1548,7 @@ class SessionCliConfig {
   final CliHandoff? pendingCliHandoff;
   final String? provider;
   final SessionProviderSelection? providerSelection;
+  final SmartTierNudge? smartTierNudge;
   final String? providerName;
   final String? providerBaseUrl;
   final String? model;
@@ -1557,6 +1573,7 @@ class SessionCliConfig {
     this.pendingCliHandoff,
     this.provider,
     this.providerSelection,
+    this.smartTierNudge,
     this.providerName,
     this.providerBaseUrl,
     this.model,
@@ -1586,6 +1603,7 @@ class SessionCliConfig {
       pendingCliHandoff: handoff is Map ? CliHandoff.fromJson(handoff) : null,
       provider: json['provider']?.toString(),
       providerSelection: parseProviderSelection(json['providerSelection']),
+      smartTierNudge: SmartTierNudge.fromJson(json['smartTierNudge']),
       providerName: json['providerName']?.toString(),
       providerBaseUrl: json['providerBaseUrl']?.toString(),
       model: json['model']?.toString(),

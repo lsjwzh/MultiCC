@@ -34,8 +34,9 @@ class AirTaskGroup {
     required Iterable<AirTask> live,
     required Map<String, dynamic> cached,
     required String unassigned,
+    Set<String> deleted = const {},
   }) {
-    final seen = folders.expand((f) => f.ids).toSet();
+    final seen = folders.expand((f) => f.ids).toSet()..addAll(deleted);
     final topics = <String, AirTaskGroup>{};
     void add(String name, String taskId) {
       if (!seen.add(taskId)) return;

@@ -66,19 +66,25 @@ function board() {
     },
     ...options,
   });
-  return { create, storage, notices, block: value => { blocked = value; } };
+  return { create, storage, notices, window, block: value => { blocked = value; } };
 }
 
-test('opening the group board renders navigation before and after folders and topics load', async () => {
-  const { create, storage } = board();
-  storage.delete('air:task-folder-selection');
-  const element = () => ({
+function element(text, handler) {
+  return {
+    text, onclick: handler,
     children: [], dataset: {}, classList: { add() {} },
     append(...nodes) { this.children.push(...nodes); },
     replaceChildren(...nodes) { this.children = nodes; },
     setAttribute(key, value) { this[key] = value; },
     getBoundingClientRect() { return {}; },
-  });
+    contains() { return false; }, querySelector() { return null; },
+    showModal() {}, close() { this.closed = true; }, focus() {}, select() {},
+  };
+}
+
+test('opening the group board renders navigation before and after folders and topics load', async () => {
+  const { create, storage } = board();
+  storage.delete('air:task-folder-selection');
   const nav = element();
   nav.contains = () => false;
   nav.querySelector = () => nav.children.find(node => node['aria-pressed'] === 'true');
@@ -88,8 +94,86 @@ test('opening the group board renders navigation before and after folders and to
   assert.equal(nav.querySelector().title, 'airAdminAllTasks');
   await new Promise(setImmediate);
   groups.render(nav, [], data);
-  assert.ok(nav.children.some(node => node.title === 'Build'));
+  assert.ok(nav.children.some(node => node.children.some(button => button.title === 'Build')));
   assert.ok(nav.children.some(node => node.children.some(button => button.title === 'Design')));
+});
+
+test('personal and AI deletes require two confirmations and use all confirmed members', async () => {
+  for (const personal of [true, false]) {
+    const { create, storage, notices, window } = board();
+    storage.clear();
+    const dialogs = window.document.body = element();
+    const nav = element();
+    const requests = [], prompts = [];
+    const ids = Array.from({ length: 101 }, (_, i) => 'old' + i);
+    const data = { cursor: 'g:1', tasks: [{ id: 't1', aiTopic: 'Build' }] };
+    const groups = create({
+      make: element, action: element, active: () => true,
+      api: async (path, body) => {
+        if (path === '/api/air/groups') return { revision: 3, folders };
+        if (path === '/api/air/topics') return { state: 'ready', groups: [{ name: 'Build', ids: ['t1', ...ids] }], ungrouped: ['u'] };
+        requests.push([path, JSON.parse(JSON.stringify(body))]);
+        return { revision: personal ? 4 : 3, folders: personal ? [folders[1]] : folders,
+          deleted: body.taskIds, skipped: [] };
+      },
+    });
+    groups.render(nav, [{ id: 'project' }], data);
+    await new Promise(setImmediate);
+    groups.render(nav, [{ id: 'project' }], data);
+    const buttons = nav.children.flatMap(n => n.children);
+    assert.equal(buttons.filter(b => b.title === 'airGroupDeleteLabel').length, 1);
+    let remove = buttons.find(b => b.title === 'airGroupDeleteLabel');
+    if (personal) {
+      buttons.find(b => b.title === 'airGroupManage').onclick();
+      const form = dialogs.children[0].children[0];
+      remove = form.children.flatMap(n => n.children).find(b => b.text === 'airGroupDelete');
+    }
+    window.confirm = key => { prompts.push(key); return key !== 'airGroupFinalConfirm'; };
+    await remove.onclick();
+    assert.deepEqual(prompts, ['airGroupConfirm', 'airGroupFinalConfirm']);
+    assert.equal(requests.length, 0);
+    window.confirm = () => true;
+    await remove.onclick();
+    assert.deepEqual(requests, [['/api/air/groups/delete', {
+      groupId: personal ? 'folder:1' : 'topic:build', taskIds: personal ? ['t1', 't2'] : ids,
+      revision: 3, confirmed: true,
+    }]]);
+    assert.deepEqual(notices, ['airGroupDeleted']);
+    groups.render(nav, [], data);
+    assert.ok(!nav.children.flatMap(n => n.children).some(b => b.title === (personal ? 'Design' : 'Build')));
+  }
+});
+
+test('a stale topic requires fresh confirmation and protected members remain visible', async () => {
+  const { create, storage, window, notices } = board();
+  storage.clear();
+  const nav = element();
+  const data = { cursor: 'g:1', tasks: [] };
+  const snapshot = { revision: 2, folders: [] };
+  let calls = 0;
+  const groups = create({
+    make: element, action: element, active: () => true,
+    t: (key, args) => key === 'airGroupSkipped' ? [args.n, args.left, args.reason].join('/') : key,
+    api: async path => {
+      if (path === '/api/air/groups') return snapshot;
+      if (path === '/api/air/topics') return { state: 'ready', groups: [{ name: 'Docs', ids: ['a', 'b'] }], ungrouped: [] };
+      if (++calls === 1) throw Object.assign(new Error(), { code: 'group_conflict' });
+      return { ...snapshot, deleted: ['a'], skipped: [{ id: 'b', reason: 'task_busy' }] };
+    },
+  });
+  window.confirm = () => true;
+  groups.render(nav, [], data);
+  await new Promise(setImmediate);
+  const buttons = () => nav.children.flatMap(n => n.children);
+  for (let i = 0; i < 2; i++) {
+    groups.render(nav, [], data);
+    await buttons().find(b => b.title === 'airGroupDeleteLabel').onclick();
+    assert.equal(calls, i + 1);
+  }
+  groups.render(nav, [], data);
+  buttons().find(b => b.title === 'Docs').onclick();
+  assert.deepEqual([...groups.selected().ids], ['b']);
+  assert.deepEqual(notices, ['airGroupChanged', '1/1/airErrTaskBusy']);
 });
 
 test('legacy folders migrate once, stale clients refresh and failed saves preserve membership', async () => {

@@ -337,7 +337,21 @@ class _InputBarState extends State<InputBar> {
     }
   }
 
-  void _send(ChatProvider provider, {required bool commander}) {
+  Future<void> _send(ChatProvider provider, {required bool commander}) async {
+    final tierUpdate = provider.pendingSmartTierNudgeUpdate;
+    if (tierUpdate != null) {
+      final target = provider.executionSessionName;
+      try {
+        await tierUpdate;
+      } catch (_) {
+        return; // 档位保存失败时保留草稿，错误由档位入口提示。
+      }
+      if (!mounted ||
+          provider != context.read<ChatProvider>() ||
+          target != provider.executionSessionName) {
+        return;
+      }
+    }
     // 无人值守 active 也不拦发送：消息进调度器 FIFO，本轮正常结束后由无人值守
     // 优先提交（浏览器端同一语义）。
     var text = _ctrl.text.trim();

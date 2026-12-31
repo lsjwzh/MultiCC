@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -5,10 +6,13 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 
 import 'package:multicc_app/i18n.dart';
 import 'package:multicc_app/models/message.dart';
 import 'package:multicc_app/providers/chat_provider.dart';
+import 'package:multicc_app/providers/session_manager.dart';
 import 'package:multicc_app/services/settings_service.dart';
 import 'package:multicc_app/utils/chat_relative_files.dart';
 import 'package:multicc_app/widgets/message_bubble.dart';
@@ -120,6 +124,17 @@ void main() {
     // 用户气泡（纯 Text）而不是 AI 正文：正文走 markdown，落成 `Text.rich`
     // （data 为空），测试里不好定位，而这条契约与角色无关。平台钉成 iOS，工具条
     // 的形态才是 App 里那一个。
+    SharedPreferences.setMockInitialValues({'multicc_host': '127.0.0.1:3000'});
+    final settings = (await SettingsService.getInstance()).forMachine(
+      'machine_selection',
+      '消息选择测试电脑',
+    );
+    settings.enterDemo(host: settings.host, token: '');
+    final chat = ChatProvider(
+      settings: settings,
+      sessionName: 'source',
+      sessionCwd: '/fixture',
+    );
     ChatMessage row({required bool withId}) => ChatMessage(
       role: MessageRole.user,
       content: '内容',
@@ -161,8 +176,11 @@ void main() {
 
       // Session host (default): id-addressable message keeps delete + fork.
       await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(body: MessageBubble(message: row(withId: true))),
+        ChangeNotifierProvider<ChatProvider>.value(
+          value: chat,
+          child: MaterialApp(
+            home: Scaffold(body: MessageBubble(message: row(withId: true))),
+          ),
         ),
       );
       await openMenu();
@@ -170,6 +188,7 @@ void main() {
       expect(find.text('隐藏'), findsOneWidget);
       expect(find.text('从此处分叉会话'), findsOneWidget);
     } finally {
+      chat.dispose();
       // 必须写在测试体内：addTearDown 晚于 flutter_test 的 debug 变量不变量检查。
       debugDefaultTargetPlatformOverride = null;
     }
@@ -187,6 +206,112 @@ void main() {
         item['path'],
         reason: item.toString(),
       );
+    }
+  });
+
+  testWidgets('fork opens the task-bound chat returned by the gateway', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({'multicc_host': '127.0.0.1:3000'});
+    final settings = (await SettingsService.getInstance()).forMachine(
+      'machine_fork',
+      '分叉测试电脑',
+    );
+    settings.enterDemo(host: settings.host, token: '');
+    final response = Completer<http.Response>();
+    final requests = <http.Request>[];
+    final manager = SessionManager(
+      settings: settings,
+      httpClient: MockClient((request) async {
+        if (request.method != 'POST') return http.Response('[]', 200);
+        requests.add(request);
+        return response.future;
+      }),
+    );
+    const forkLabel = '从此处分叉会话';
+    try {
+      final chat = manager.openSession(
+        Session(
+          id: 'current-execution',
+          kind: SessionKind.chat,
+          createdAt: DateTime(2026),
+          taskBoundTaskId: 'task-source',
+        ),
+        historyArchive: true,
+      );
+      manager.switchToSession(chat.sessionName);
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<SessionManager>.value(value: manager),
+            ChangeNotifierProvider<ChatProvider>.value(value: chat),
+          ],
+          child: MaterialApp(
+            home: Scaffold(
+              body: MessageBubble(
+                message: ChatMessage(
+                  role: MessageRole.user,
+                  content: '从归档历史分叉',
+                  id: 'earlier-execution:message-1',
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      Future<void> openForkDialog() async {
+        await tester.tap(find.byTooltip('更多操作'));
+        await tester.pumpAndSettle();
+        expect(find.text('隐藏'), findsNothing);
+        await tester.tap(find.text(forkLabel));
+        await tester.pumpAndSettle();
+      }
+
+      await openForkDialog();
+      await tester.tap(find.text(I18n.of('cancel')));
+      await tester.pumpAndSettle();
+      expect(requests, isEmpty);
+
+      await openForkDialog();
+      await tester.tap(
+        find.widgetWithText(FilledButton, I18n.of('msgForkTitle')),
+      );
+      await tester.pump();
+      expect(
+        tester.widget<FilledButton>(find.byType(FilledButton)).onPressed,
+        isNull,
+      );
+      expect(requests, hasLength(1));
+      expect(
+        requests.single.url.path,
+        '/api/machines/machine_fork/proxy/api/sessions/earlier-execution/fork',
+      );
+      expect(jsonDecode(requests.single.body), {
+        'atMessageId': 'message-1',
+        'configurationSessionId': 'current-execution',
+      });
+
+      response.complete(
+        http.Response.bytes(
+          utf8.encode(jsonEncode({
+            'sessionId': 'forked-chat',
+            'session': {
+              'kind': 'chat',
+              'label': '分叉后的对话',
+              'taskBoundTaskId': 'task-fork',
+            },
+          })),
+          200,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(manager.activeSessionId, 'forked-chat');
+      expect(manager.activeProvider?.historyArchive, isTrue);
+      expect(manager.activeProvider?.displayName, '分叉后的对话');
+    } finally {
+      manager.dispose();
     }
   });
 
