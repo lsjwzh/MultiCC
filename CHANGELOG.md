@@ -2,6 +2,12 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.31 - AutoCommit deduplication and Air workspace improvements (2026-12-30)
+
+- Prevent AutoCommit from creating empty merge commits or repeatedly wrapping merge titles when branches already contain the same content. Fast-forward synchronization now avoids redundant history while preserving conflict and local-file protection.
+- Improve Air task-group navigation, task configuration, mobile workspace behavior, and smart-tier routing controls across the web and Flutter clients.
+- Expand employee defaults, session administration, task deletion handling, and localized UI coverage with regression tests for the updated routes and task flows.
+
 ## v2.27.30 - Air task group navigation and longer question lists (2026-12-30)
 
 - Fix an error that prevented the Air task group board from showing navigation when opened. Folder and topic buttons now appear as their data loads.
