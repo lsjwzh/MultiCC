@@ -18,7 +18,9 @@ pub const MAX_SCRIPT_STEPS: usize = 200;
 /// Map common localized Chinese/short app names to canonical macOS app names
 /// while keeping unknown app strings intact for `MultiCCAgent` fuzzy matching.
 pub fn normalize_app_alias(raw: &str) -> String {
-    let trimmed = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '“' | '”'));
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '“' | '”'));
     match trimmed.to_ascii_lowercase().as_str() {
         "飞书" | "lark" => "Feishu".to_string(),
         "微信" | "weixin" => "WeChat".to_string(),
@@ -56,19 +58,23 @@ pub fn parse_instant_intent(raw: &str) -> Option<Vec<Value>> {
 
     let single = match lower.as_str() {
         // Vertical & horizontal scrolling (autoPoint centers on active window / display)
-        "向下滚动" | "往下滚动" | "向下滑" | "往下滑" | "下滑" | "滚下去" | "scroll down" => {
+        "向下滚动" | "往下滚动" | "向下滑" | "往下滑" | "下滑" | "滚下去" | "scroll down" =>
+        {
             json!({"op": "scroll", "autoPoint": true, "amount": -6})
         }
-        "再往下滑" | "再往下滑一点" | "再向下滑一点" | "往下滑一点" | "向下滑一点" | "scroll down a bit" => {
+        "再往下滑" | "再往下滑一点" | "再向下滑一点" | "往下滑一点" | "向下滑一点"
+        | "scroll down a bit" => {
             json!({"op": "scroll", "autoPoint": true, "amount": -4})
         }
         "大幅向下滑" | "快点往下滑" | "快速下滑" | "scroll down fast" => {
             json!({"op": "scroll", "autoPoint": true, "amount": -14})
         }
-        "向上滚动" | "往上滚动" | "向上滑" | "往上滑" | "上滑" | "滚上去" | "scroll up" => {
+        "向上滚动" | "往上滚动" | "向上滑" | "往上滑" | "上滑" | "滚上去" | "scroll up" =>
+        {
             json!({"op": "scroll", "autoPoint": true, "amount": 6})
         }
-        "再往上滑" | "再往上滑一点" | "往上滑一点" | "向上滑一点" | "scroll up a bit" => {
+        "再往上滑" | "再往上滑一点" | "往上滑一点" | "向上滑一点" | "scroll up a bit" =>
+        {
             json!({"op": "scroll", "autoPoint": true, "amount": 4})
         }
         "向左滚动" | "向左滑" | "往左滑" | "scroll left" => {
@@ -91,10 +97,21 @@ pub fn parse_instant_intent(raw: &str) -> Option<Vec<Value>> {
         }
 
         // Tabs, navigation & zoom
-        "下一个标签页" | "切换下一个标签页" | "切换下一个标签" | "切到下一个标签" | "下一个tab" | "next tab" => {
+        "下一个标签页"
+        | "切换下一个标签页"
+        | "切换下一个标签"
+        | "切到下一个标签"
+        | "下一个tab"
+        | "next tab" => {
             json!({"op": "press", "keys": "cmd+shift+]"})
         }
-        "上一个标签页" | "切换上一个标签页" | "切换上一个标签" | "切到上一个标签" | "上一个tab" | "previous tab" | "prev tab" => {
+        "上一个标签页"
+        | "切换上一个标签页"
+        | "切换上一个标签"
+        | "切到上一个标签"
+        | "上一个tab"
+        | "previous tab"
+        | "prev tab" => {
             json!({"op": "press", "keys": "cmd+shift+["})
         }
         "新建标签页" | "新开标签页" | "打开新标签页" | "new tab" => {
@@ -103,7 +120,11 @@ pub fn parse_instant_intent(raw: &str) -> Option<Vec<Value>> {
         "关闭标签页" | "关闭当前标签页" | "关闭当前页" | "close tab" => {
             json!({"op": "press", "keys": "cmd+w"})
         }
-        "恢复标签页" | "恢复关闭的标签页" | "重新打开关闭的标签页" | "reopen tab" | "reopen closed tab" => {
+        "恢复标签页"
+        | "恢复关闭的标签页"
+        | "重新打开关闭的标签页"
+        | "reopen tab"
+        | "reopen closed tab" => {
             json!({"op": "press", "keys": "cmd+shift+t"})
         }
         "刷新" | "刷新页面" | "重新加载" | "refresh" | "reload" => {
@@ -471,8 +492,12 @@ pub fn compile_action_script(script: &str) -> Result<Vec<Value>, String> {
                     match dir.as_str() {
                         "down" => json!({"op": "scroll", "autoPoint": true, "amount": -mag}),
                         "up" => json!({"op": "scroll", "autoPoint": true, "amount": mag}),
-                        "left" => json!({"op": "scroll", "autoPoint": true, "amount": 0, "amountX": mag}),
-                        _ => json!({"op": "scroll", "autoPoint": true, "amount": 0, "amountX": -mag}),
+                        "left" => {
+                            json!({"op": "scroll", "autoPoint": true, "amount": 0, "amountX": mag})
+                        }
+                        _ => {
+                            json!({"op": "scroll", "autoPoint": true, "amount": 0, "amountX": -mag})
+                        }
                     }
                 } else {
                     if args.len() < 3 {
@@ -624,12 +649,19 @@ pub fn format_compact_see(reply: &Value, max_elements: usize) -> Value {
     for el in elements.iter().take(shown) {
         let id = el.get("id").and_then(Value::as_str).unwrap_or("?");
         let raw_role = el.get("role").and_then(Value::as_str).unwrap_or("element");
-        let role = raw_role.strip_prefix("AX").unwrap_or(raw_role).to_ascii_lowercase();
+        let role = raw_role
+            .strip_prefix("AX")
+            .unwrap_or(raw_role)
+            .to_ascii_lowercase();
         let label = el
             .get("description")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .or_else(|| el.get("title").and_then(Value::as_str).filter(|s| !s.is_empty()))
+            .or_else(|| {
+                el.get("title")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or("");
         let val = el
             .get("value")

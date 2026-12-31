@@ -93,7 +93,7 @@ Windows 首版已具备构建与验证入口；真实桌面验收仍须按下文
 
 | op | 参数 | 语义 |
 |---|---|---|
-| `snap` | `path`, `crop?`, `jpeg?`, `quality?` | 把主屏（或 `crop` 指定的区域）截到 `path`。默认 PNG，**原生物理像素**，不要缩放 |
+| `snap` | `path`, `crop?`/`rect?`, `scale?`, `format?`/`jpeg?`, `quality?`, `displayId?`/`displayIndex?` | 把主屏（或指定显示器/裁剪区域）截到 `path`。默认 PNG、**原生物理像素**（`scale:"native"`）；显式传 `scale:"logical"` 时在源头直接缩到逻辑分辨率 |
 | `status` | — | 返回 `{ ok, screenLocked, accessibility, screenRecording, control: { leaseHolder, halted } }` |
 | `click` | `x, y, button?('right'\|'middle'), count?(1-3), mods?` | 在逻辑点上点击；`middle` 走 otherMouse |
 | `move` | `x, y, mods?` | 移动指针 |
@@ -121,35 +121,35 @@ Windows 首版已具备构建与验证入口；真实桌面验收仍须按下文
 
 #### `snap` 的可选字段
 
-`crop` / `jpeg` / `quality` 都是**后加的**，macOS 那份实现不认识它们 —— 这不重要，
-因为服务端只在 `host.captureDirect` 存在时才发（也就是 Linux / Windows）。多出来的字段
-是纯增量：新 agent 对老服务端、老 agent 对新服务端都仍然只走 `path`。
+`crop`（或 `rect`）/ `scale` / `format`（或 `jpeg`）/ `quality` / `displayId` / `displayIndex` / `exclusive` 均为向后兼容的可选增量字段：老服务端只发 `path` 时默认输出**原生物理像素 PNG**（`scale: "native"`, `format: "png"`），保证「🖥 屏幕」远控抓帧坐标换算零行为变化；而 `router-mcp` `desktop_snap` 与 `mcu.sh snap` 则显式传 `scale: "logical"`（按需配 `format: "jpeg"`），由 Agent 在捕获源头（如 macOS `ScreenCaptureKit`）一步完成裁剪、逻辑分辨率缩放与编码，省去外部二次 `sips` 进程与约 75% 的 Retina 视觉像素开销。
 
 | 字段 | 语义 |
 |---|---|
-| `crop: {x, y, width, height}` | 只截这个矩形（逻辑点）。**顺序是先裁后编码**，不要先整屏编码再裁 |
-| `jpeg: true` | 输出 JPEG 而不是 PNG。也可以只把 `path` 以 `.jpg`/`.jpeg` 结尾来表示 |
-| `quality: 1..100` | JPEG 质量，缺省 60 |
+| `crop: {x, y, width, height}` / `rect: [x, y, width, height]` | 只截这个矩形（显示器内逻辑点）。**顺序是先在捕获源头裁切，再缩放/编码**，不要先整屏编码再裁 |
+| `scale: "native" \| "logical"` | `"native"`（缺省）保留物理像素；`"logical"` 在源头直接缩放到 1:1 逻辑点尺寸（图像像素坐标可直接作为 `click` 逻辑坐标） |
+| `format: "png" \| "jpeg"`（或 `jpeg: true`） | 输出图像格式；也可由 `path` 的 `.jpg`/`.jpeg` 后缀指定，缺省 `"png"` |
+| `quality` | JPEG 质量，支持 `0.0..1.0` 浮点或 `1..100` 整数（远控通道缺省 `60`，桌面快照工具缺省 `0.78` / `78`） |
+| `displayId` / `displayIndex` | 指定目标在线显示器（或离屏虚拟显示器，`displayId` 与 1-based `displayIndex` 二选一） |
+| `exclusive: true` | 拒绝覆盖已存在文件，防止并发会话写串 |
 
-响应相应扩展为 `{ ok, path, width, height, crop \| null, ms }`：`width`/`height` 是
-**整屏**尺寸（裁剪前），`crop` 是实际生效的裁剪框 —— 前端要靠整屏尺寸把图上的点
-映射回逻辑点，报成裁剪后的尺寸会让坐标整体偏移。
+响应扩展字段：
+- 远控兼容字段：`{ ok, path, width, height, crop \| null, ms }`，其中 `width`/`height`（以及 macOS 的 `logicalWidth`/`logicalHeight`）为**整屏逻辑尺寸**（裁剪前），实际裁剪框通过 `crop` 或 `cropX`/`cropY`/`cropWidth`/`cropHeight` 返回，多屏原点通过 `displayId`/`displayOriginX`/`displayOriginY` 返回。
+- 源头缩放与编码元数据：`pixelWidth`、`pixelHeight`（实际落盘图像的像素宽高）、`scaled: true \| false`（是否已由 Agent 按 `scale: "logical"` 完成源头逻辑分辨率缩放）、`format`（`"png"` \| `"jpeg"`）。调用方看到 `"scaled": true` 时即可跳过任何本地 `sips` 读取或二次缩放。
 
-为什么把这个能力做成 op 的可选字段，而不是让服务端自己去裁：macOS 有 `sips`，Linux 没有
-任何一个「一定在」的命令行图像工具，让服务端裁就等于要求用户装 ImageMagick。而 agent
-手里本来就攥着帧缓冲，顺手裁切 + 编码还能少两次全屏拷贝。**能力跟着平台走**：
-`native/remote/` 的画像只在非 macOS 上挂 `captureDirect`，抓帧路径按它的有无来选。
+为什么把这个能力做成 op 的可选字段，而不是总让服务端/脚本在外部去裁：Linux 没有「一定在」的命令行图像工具，macOS 虽有 `sips` 但每次整屏落盘再起多次 `sips` 读取/缩放/裁剪会额外多出数百毫秒进程与磁盘开销。Agent 手里直接握着 `ScreenCaptureKit` / 帧缓冲，源头一步裁切 + 逻辑缩放 + JPEG 编码最快也最省内存。`native/remote/` 的远控画像仍按平台能力选择抓帧路径，桌面 MCP 工具（`desktop_snap`）与 `mcu.sh` 则检测 `scaled` 字段无缝兼容新旧 Agent。
 
 ### 4.2 可选（`features` 里声明）
 
 | op | 对应 feature | 语义 |
 |---|---|---|
-| `see` | `elementTree` | 返回可操作元素树（macOS 用 AX；Windows 对应 UIA；Linux 对应 AT-SPI2） |
-| `set` / `click-el` / `press`（元素版） | `elementTree` | 按元素 id 操作 |
-| `batch` | `batch` | 单次往返顺序执行多步动作（每步前复核租约、`halted`、外部策略与物理鼠标让权） |
+| `see` | `elementTree` | 返回可操作元素树（macOS 用 AX；Windows 对应 UIA；Linux 对应 AT-SPI2），供 `router-mcp` `desktop_inspect(action="see")` 与 `mcu.sh see` 调用 |
+| `set` / `type-el` / `click-el` / `dclick-el` / `rclick-el` / `click-text` | `elementTree`, `multiActionSnapshot` | 按元素 id 或文本匹配操作。支持**同界面多步快照复用与实时漂移校验**（见下） |
+| `activate` | `activate` | 原生聚焦或按需拉起目标应用（`app`: 应用名/中英别名/bundleId/`pid:N`，可选 `launch: bool`、`timeoutMs`），轮询确认前台就绪并返回 `{ ok, app, bundleId, pid, launched, frontmost, elapsedMs }`，彻底替代裸调 `osascript` + 固定 `sleep` |
+| `wait-stable` | `waitStable` | 自适应 UI 稳定等待（可选 `app`、`timeoutMs` 缺省 `1200`、`settleMs` 缺省 `120`、`pollMs`）：对前台应用/窗口与 AX 元素树指纹做高频采样，连续 `settleMs` 无变化（或界面本就静默）即提前返回 `{ ok, changed, settled, elapsedMs }`；等待期间照常响应 Esc 急停与物理鼠标接管 |
+| `batch` | `batch` | 单次往返顺序执行多步动作（每步前复核租约、`halted`、外部策略与物理鼠标让权）。步骤 `op` 支持：`activate`、`see`、`move`、`click`、`click-el`（及 `dclick-el`/`rclick-el`/`click-text`）、`scroll`、`drag`、`type`、`type-el`、`press`、`set`、`type-secret`、`set-secret`、`wait`、`wait-stable`、`overlay`、`snap`、`verify` |
 | `overlay` | `overlay` | 非激活、点击穿透的屏幕高亮框/十字脉冲与意图标签（macOS AppKit `NSWindow`） |
-| `type-secret` / `set-secret` | `secrets`, `totp` | 从本地 `secrets.json`（拒符号链接）直写目标输入框，支持 `totp: true` 或 `otpauth://totp/...` 自动生成 RFC 6238 动态码，种子/明文/验证码均不经 LLM 且零回显 |
-| `verify` | `verify` | 确定性环境态验收 Gate（前台 App/窗口标题/AX 元素/文件存在） |
+| `type-secret` / `set-secret` | `zeroContextSecrets`（或 `secrets`）, `totp` | 从本地 `secrets.json`（拒符号链接）直写目标输入框，支持 `totp: true` 或 `otpauth://totp/...` 自动生成 RFC 6238 动态码，种子/明文/验证码均不经 LLM 且零回显 |
+| `verify` | `verify` | 确定性环境态验收 Gate（`frontApp`、`windowTitleContains`、`elementQuery`、`fileExists`），支持可选 `timeoutMs`（`0..30000`，CLI `--timeout-ms MS`）与 `pollMs`（`25..1000`，缺省 `100`）有界轮询直到全部断言满足或超时 |
 | `virtual-display-create` / `list` / `destroy` | `virtualDisplay` | macOS 运行时反射 `CGVirtualDisplay` 离屏虚拟屏管理；`snap` 支持 `displayId` / `displayIndex` 定向截屏（ADR/Go-No-Go 见 `docs/design/background-desktop-isolation-adr.md`） |
 | `displays` | `displays` | 枚举全部在线显示器（`displayId`、1-based `index`、`main`、`builtIn`、逻辑/像素尺寸与坐标），供 `router-mcp` `desktop_inspect` 与 `mcu.sh displays` 调用 |
 | `windows` | `windows` | 枚举桌面窗口（支持 `app` 模糊过滤、`onScreenOnly`、`limit`，返回 `windowId`/`pid`/`app`/`title`/`layer`/`onScreen`/`bounds`），替代会话里裸调 `osascript` |
@@ -157,13 +157,19 @@ Windows 首版已具备构建与验证入口；真实桌面验收仍须按下文
 | `request-permissions` | — | 弹系统授权引导（macOS 专属语义） |
 | `approve-cdp-dialog` | — | 经 MultiCC Agent 的 AX 权限查找并点击目标浏览器（默认 `Google Chrome`）的「允许远程调试」授权框，供 `multicc-cdpd` 委托调用，避免 `multicc-gateway` 触发额外 TCC 权限（macOS 专属语义） |
 
+- **多步快照复用与实时漂移校验（`multiActionSnapshot`）**：旧版快照为一次性消费（任意一次 `set` / `click-el` 后立即失效，导致连续填表每步都要重新 `see`）。开启 `multiActionSnapshot: true` 后，同一次 `batch` / `desktop_act`（或同一窗口内连续元素操作）可复用最新 `see` 快照：Agent 在每步执行前实时复核目标窗口仍然存活且未发生尺寸缩放（纯窗口平移自动按新原点补偿坐标），并核对目标 `AXUIElement` 的角色与几何漂移仍在安全阈值内；一旦上一步点击触发了页面跳转、弹窗切换、窗口缩放或元素消失，立即拒绝该步并返回 `reason: "stale"`（`outcome: "refused", dispatched: "none"`），要求调用方重新 `see`。
+- **`status.features` 能力布尔位汇总（macOS Build 15+）**：
+  - 基础与窗口/多屏：`displays`、`windows`、`snapDisplayIndex`、`snapExclusive`、`snapLogical`、`snapJpeg`、`virtualDisplay`
+  - 极速闭环与编排：`activate`、`waitStable`、`multiActionSnapshot`、`batch`、`verify`
+  - 安全与人机共驾：`overlay`、`zeroContextSecrets`、`totp`、`mouseTakeoverYield`
+  - 调用方（如 `router-mcp` `desktop_act` / `desktop_snap`）通过 `status.features` 动态探测 `activate && waitStable && multiActionSnapshot` 是否就绪：就绪时直接下发单次原生 `batch` 闭环，遇到旧版 Agent 时无缝退回服务端侧分步快照刷新、`ui_fingerprint` 稳定轮询与 `sips` 后处理。
 - **物理鼠标接管让权（`user-takeover`）**：无需输入监控权限，Agent 记录上次注入指针坐标，后续步进检测到真实指针偏离 >24pt（macOS）/ >24px（Windows）即自动停手并返回 `user-takeover`（`status.control.haltReason = "user-takeover"`），待用户确认后 `resume`。
 - **外部策略文件（`desktop-policy.json`）**：可选配置于 `MULTICC_DESKTOP_POLICY_PATH` 或 `~/.multicc/desktop-policy.json`，支持 `allowedApps`、`blockedApps`、`blockedOps`、`yieldOnMouseMove`、`autoOverlay`，命中返回 `policy-blocked`。
 - **Windows Agent Workspace / MXC**：Windows 端 `status` 新增 `workspace` 字段（`sessionId`、`desktopName`、`isolatedDesktop`、`mxcManaged`、`principal`），CLI 支持 `--print-mxc-policy` 导出 MXC 声明式隔离策略清单（详见 `docs/design/background-desktop-isolation-adr.md`）。
 - **`multicc-cdpd` 扩展桥与多通道探测**：新增 `op:"discover"` / `multicc-cdpd discover`（扫描 Chrome/Beta/Canary/Chromium/Edge `DevToolsActivePort` 并输出 Chrome 136+ 诊断），以及同端口本机 `/bridge/<token>` WebSocket 路由，接受 `extensions/multicc-cdp-bridge` MV3 扩展反向连接并注册为 `activePort=extension`（`activePort=auto` 在无原生端口时自动回退到扩展桥；完整兼容矩阵见 `docs/design/cdp-connectivity-matrix.md`）。
 
-> 注：`see` / `click-el` / `set` 目前只被 `multicc-computer-use` 技能经 **CLI** 调用，
-> 不参与「🖥 屏幕」。新平台可以先不做，`features.elementTree = false` 即可。
+> 注：`see` / `click-el` / `set` / `activate` / `wait-stable` 由 `router-mcp`（`desktop_inspect` / `desktop_act`）与 `multicc-computer-use` 技能调用，
+> 不参与「🖥 屏幕」远控流。新平台可以先不做，对应 `features` 布尔位置 `false` 即可。
 
 ### 4.3 CLI 镜像（第二接口，非本契约核心）
 
