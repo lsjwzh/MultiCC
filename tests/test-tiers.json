@@ -910,6 +910,11 @@
       "lane": "flutter"
     },
     {
+      "path": "app/test/skydive_test.dart",
+      "tier": "flow",
+      "lane": "flutter"
+    },
+    {
       "path": "app/test/staged_user_send_test.dart",
       "tier": "core",
       "lane": "flutter"
