@@ -59,6 +59,7 @@ const MAX_SDP: usize = 64 * 1024;
 const MAX_CANDIDATE: usize = 1024;
 const DEFAULT_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_CHUNK_BYTES: usize = 16 * 1024;
+const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// 环境变量 MULTICC_REMOTE_P2P=0 时关掉直连（只走中继）。
 pub fn factory() -> Option<P2pFactory> {
@@ -82,6 +83,8 @@ struct Shared {
     /// 最近一次观察到的 DataChannel outstanding bytes（SCTP 未释放）。
     outstanding: AtomicUsize,
     out_tx: UnboundedSender<OutFrame>,
+    /// 高优先级控制帧出口（T_PONG / T_CONFIG）：优先走 "input" 通道，回退到 "screen"。
+    out_ctrl_tx: UnboundedSender<OutFrame>,
     cmd_tx: UnboundedSender<Cmd>,
 }
 
@@ -117,6 +120,36 @@ impl P2pSink for Sink {
                 .is_err()
             {
                 self.shared.queued.fetch_sub(end - off, Ordering::SeqCst);
+                self.alive.store(false, Ordering::SeqCst);
+                return false;
+            }
+            off = end;
+        }
+        true
+    }
+
+    fn send_control(&self, frame: &[u8]) -> bool {
+        if !self.alive.load(Ordering::SeqCst) || self.shared.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        if frame.is_empty() {
+            return true;
+        }
+        let bytes = Bytes::copy_from_slice(frame);
+        let chunk = self.chunk_bytes.max(1);
+        let mut off = 0usize;
+        while off < bytes.len() {
+            let end = (off + chunk).min(bytes.len());
+            let piece = bytes.slice(off..end);
+            if self
+                .shared
+                .out_ctrl_tx
+                .send(OutFrame {
+                    gen: self.gen,
+                    data: piece,
+                })
+                .is_err()
+            {
                 self.alive.store(false, Ordering::SeqCst);
                 return false;
             }
@@ -198,12 +231,14 @@ impl Session {
     fn start(opts: P2pOptions, ev_tx: UnboundedSender<P2pEvent>) -> Session {
         let (cmd_tx, cmd_rx) = unbounded_channel();
         let (out_tx, out_rx) = unbounded_channel();
+        let (out_ctrl_tx, out_ctrl_rx) = unbounded_channel();
         let shared = Arc::new(Shared {
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             queued: AtomicUsize::new(0),
             outstanding: AtomicUsize::new(0),
             out_tx,
+            out_ctrl_tx,
             cmd_tx,
         });
         let session = Session {
@@ -212,7 +247,7 @@ impl Session {
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
-                    drive(opts, shared, ev_tx, cmd_rx, out_rx).await;
+                    drive(opts, shared, ev_tx, cmd_rx, out_rx, out_ctrl_rx).await;
                 });
             }
             Err(_) => {
@@ -229,6 +264,13 @@ impl Session {
 struct OutFrame {
     gen: u64,
     data: Bytes,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DcKind {
+    Screen,
+    Input,
+    Motion,
 }
 
 enum Cmd {
@@ -252,15 +294,18 @@ enum Ev {
         gen: u64,
         dc: Arc<dyn DataChannel>,
     },
-    DcOpen(u64),
-    DcMsg(u64, Bytes),
-    DcClosed(u64),
+    DcOpen(u64, DcKind),
+    DcMsg(u64, DcKind, Bytes),
+    DcClosed(u64, DcKind),
 }
 
 struct PeerState {
     gen: u64,
     pc: Arc<dyn PeerConnection>,
     dc: Option<Arc<dyn DataChannel>>,
+    input_dc: Option<Arc<dyn DataChannel>>,
+    input_open: bool,
+    motion_dc: Option<Arc<dyn DataChannel>>,
     sink: Option<Arc<Sink>>,
     deadline: Option<tokio::time::Instant>,
     /// offer 里数据 m-line 的 mid，用来给本地候选填 sdpMid（浏览器/App 都认）。
@@ -308,6 +353,7 @@ async fn drive(
     ev_tx: UnboundedSender<P2pEvent>,
     mut cmd_rx: UnboundedReceiver<Cmd>,
     mut out_rx: UnboundedReceiver<OutFrame>,
+    mut out_ctrl_rx: UnboundedReceiver<OutFrame>,
 ) {
     let open_timeout = if opts.open_timeout.is_zero() {
         DEFAULT_OPEN_TIMEOUT
@@ -328,8 +374,11 @@ async fn drive(
     // JS 版直接丢掉；这里先存最多 16 个，下一个 peer 建好后套用，避免信令乱序丢连通。
     let mut pending_ice: std::collections::VecDeque<RTCIceCandidateInit> =
         std::collections::VecDeque::new();
-    // 让 out_rx 永远不会因为「发送端都 drop 了」返回 None；退出只由命令通道决定。
+    // 让 out_rx / out_ctrl_rx 永远不会因为「发送端都 drop 了」返回 None；退出只由命令通道决定。
     let _out_keepalive = shared.out_tx.clone();
+    let _out_ctrl_keepalive = shared.out_ctrl_tx.clone();
+    // 当 SCTP outstanding > 0 且没有新视频帧写入时，每 50ms 刷新一次 outstanding，避免积压卡死。
+    let mut next_drain_poll: Option<tokio::time::Instant> = None;
 
     let emit = |ev: P2pEvent| {
         if !shared.closed.load(Ordering::SeqCst) {
@@ -346,7 +395,24 @@ async fn drive(
             }
         };
 
+        let should_poll_drain = peer.as_ref().is_some_and(|p| p.dc.is_some())
+            && shared.outstanding.load(Ordering::SeqCst) > 0;
+        if should_poll_drain {
+            next_drain_poll
+                .get_or_insert_with(|| tokio::time::Instant::now() + DRAIN_POLL_INTERVAL);
+        } else {
+            next_drain_poll = None;
+        }
+        let drain_poll_deadline = next_drain_poll;
+        let drain_poll_fut = async move {
+            match drain_poll_deadline {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
         tokio::select! {
+            biased;
             cmd = cmd_rx.recv() => {
                 match cmd {
                     None | Some(Cmd::Shutdown) => {
@@ -430,26 +496,62 @@ async fn drive(
                     Ev::DataChannel { gen, dc } => {
                         let matches = peer.as_ref().is_some_and(|p| p.gen == gen);
                         if !matches { continue; }
-                        // 已经 Open 过的 DataChannel 不再换。
-                        let already = peer.as_ref().is_some_and(|p| p.dc.is_some());
-                        if already { continue; }
-                        if let Some(p) = peer.as_mut() { p.dc = Some(dc.clone()); }
-                        let opened = matches!(dc.ready_state().await, Ok(webrtc::data_channel::RTCDataChannelState::Open));
-                        if opened {
-                            let _ = int_tx.send(Ev::DcOpen(gen));
+                        let label = dc.label().await.unwrap_or_default();
+                        let kind = match label.as_str() {
+                            "input" => DcKind::Input,
+                            "motion" => DcKind::Motion,
+                            // "screen" 以及任何旧客户端的未知 label 均视为主视频通道。
+                            _ => DcKind::Screen,
+                        };
+                        let slot_taken = peer.as_ref().is_some_and(|p| match kind {
+                            DcKind::Screen => p.dc.is_some(),
+                            DcKind::Input => p.input_dc.is_some(),
+                            DcKind::Motion => p.motion_dc.is_some(),
+                        });
+                        if slot_taken { continue; }
+                        let opened = matches!(
+                            dc.ready_state().await,
+                            Ok(webrtc::data_channel::RTCDataChannelState::Open)
+                        );
+                        if let Some(p) = peer.as_mut() {
+                            if p.gen != gen { continue; }
+                            match kind {
+                                DcKind::Screen => {
+                                    p.dc = Some(dc.clone());
+                                    if opened {
+                                        let _ = int_tx.send(Ev::DcOpen(gen, DcKind::Screen));
+                                    }
+                                }
+                                DcKind::Input => {
+                                    p.input_dc = Some(dc.clone());
+                                    p.input_open = opened;
+                                }
+                                DcKind::Motion => {
+                                    p.motion_dc = Some(dc.clone());
+                                }
+                            }
                         }
                         let ev_tx2 = int_tx.clone();
                         tokio::spawn(async move {
                             let mut sent_close = false;
                             while let Some(event) = dc.poll().await {
                                 let mapped = match event {
-                                    DataChannelEvent::OnOpen => Some(Ev::DcOpen(gen)),
+                                    DataChannelEvent::OnOpen => match kind {
+                                        DcKind::Screen | DcKind::Input => {
+                                            Some(Ev::DcOpen(gen, kind))
+                                        }
+                                        DcKind::Motion => None,
+                                    },
                                     DataChannelEvent::OnMessage(m) => {
-                                        if m.is_string { None } else { Some(Ev::DcMsg(gen, m.data.freeze())) }
+                                        if m.is_string {
+                                            None
+                                        } else {
+                                            Some(Ev::DcMsg(gen, kind, m.data.freeze()))
+                                        }
                                     }
                                     DataChannelEvent::OnClose | DataChannelEvent::OnClosing => {
                                         sent_close = true;
-                                        Some(Ev::DcClosed(gen))
+                                        Some(Ev::DcClosed(gen, kind))
                                     }
                                     _ => None,
                                 };
@@ -458,36 +560,124 @@ async fn drive(
                                 }
                             }
                             if !sent_close {
-                                let _ = ev_tx2.send(Ev::DcClosed(gen));
+                                let _ = ev_tx2.send(Ev::DcClosed(gen, kind));
                             }
                         });
                     }
-                    Ev::DcOpen(gen) => {
+                    Ev::DcOpen(gen, kind) => {
                         let Some(p) = peer.as_mut() else { continue };
-                        if p.gen != gen || p.sink.is_some() { continue; }
-                        let sink = Arc::new(Sink {
-                            shared: shared.clone(),
-                            gen,
-                            alive: AtomicBool::new(true),
-                            chunk_bytes,
-                        });
-                        p.sink = Some(sink.clone());
-                        p.deadline = None;
-                        shared.active.store(true, Ordering::SeqCst);
-                        emit(P2pEvent::Open(sink as Arc<dyn P2pSink>));
-                    }
-                    Ev::DcMsg(gen, data) => {
-                        let matches = peer.as_ref().is_some_and(|p| p.gen == gen && p.sink.is_some());
-                        if matches {
-                            emit(P2pEvent::Input(data));
+                        if p.gen != gen { continue; }
+                        match kind {
+                            DcKind::Screen => {
+                                if p.sink.is_some() { continue; }
+                                let sink = Arc::new(Sink {
+                                    shared: shared.clone(),
+                                    gen,
+                                    alive: AtomicBool::new(true),
+                                    chunk_bytes,
+                                });
+                                p.sink = Some(sink.clone());
+                                p.deadline = None;
+                                shared.active.store(true, Ordering::SeqCst);
+                                emit(P2pEvent::Open(sink as Arc<dyn P2pSink>));
+                            }
+                            DcKind::Input => {
+                                if p.input_dc.is_some() {
+                                    p.input_open = true;
+                                }
+                            }
+                            DcKind::Motion => {}
                         }
                     }
-                    Ev::DcClosed(gen) => {
-                        let matches = peer.as_ref().is_some_and(|p| p.gen == gen);
-                        if matches {
-                            drop_peer(&mut peer, &shared, &ev_tx, shared.closed.load(Ordering::SeqCst)).await;
+                    Ev::DcMsg(gen, kind, data) => {
+                        match kind {
+                            DcKind::Screen => {
+                                if peer.as_ref().is_some_and(|p| p.gen == gen && p.sink.is_some()) {
+                                    emit(P2pEvent::Input(data));
+                                }
+                            }
+                            DcKind::Input => {
+                                if peer.as_ref().is_some_and(|p| p.gen == gen) {
+                                    emit(P2pEvent::Input(data));
+                                }
+                            }
+                            DcKind::Motion => {
+                                if peer.as_ref().is_some_and(|p| p.gen == gen) {
+                                    emit(P2pEvent::Motion(data));
+                                }
+                            }
                         }
                     }
+                    Ev::DcClosed(gen, kind) => {
+                        match kind {
+                            DcKind::Screen => {
+                                let matches = peer.as_ref().is_some_and(|p| p.gen == gen);
+                                if matches {
+                                    drop_peer(&mut peer, &shared, &ev_tx, shared.closed.load(Ordering::SeqCst)).await;
+                                }
+                            }
+                            DcKind::Input => {
+                                if let Some(p) = peer.as_mut() {
+                                    if p.gen == gen {
+                                        p.input_dc = None;
+                                        p.input_open = false;
+                                    }
+                                }
+                            }
+                            DcKind::Motion => {
+                                if let Some(p) = peer.as_mut() {
+                                    if p.gen == gen {
+                                        p.motion_dc = None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            frame = out_ctrl_rx.recv() => {
+                let Some(frame) = frame else { continue };
+                if peer.as_ref().map(|p| p.gen) != Some(frame.gen) {
+                    continue;
+                }
+                if !shared.active.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let input_dc = peer.as_ref().and_then(|p| {
+                    if p.input_open {
+                        p.input_dc.clone()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(dc) = input_dc {
+                    if dc.try_send(BytesMut::from(&frame.data[..])).await.is_ok() {
+                        continue;
+                    }
+                    // input 通道发送失败只清掉它自己，回退主通道发这条控制帧，不拆整条 peer。
+                    if let Some(p) = peer.as_mut() {
+                        p.input_dc = None;
+                        p.input_open = false;
+                    }
+                }
+                if let Some(dc) = peer.as_ref().and_then(|p| p.dc.clone()) {
+                    if dc.try_send(BytesMut::from(&frame.data[..])).await.is_err() {
+                        drop_peer(&mut peer, &shared, &ev_tx, shared.closed.load(Ordering::SeqCst)).await;
+                    } else if let Ok(out) = dc.outstanding_bytes().await {
+                        shared.outstanding.store(out, Ordering::SeqCst);
+                        next_drain_poll = None;
+                    }
+                }
+            }
+            _ = drain_poll_fut => {
+                next_drain_poll = None;
+                if let Some(dc) = peer.as_ref().and_then(|p| p.dc.clone()) {
+                    match dc.outstanding_bytes().await {
+                        Ok(out) => shared.outstanding.store(out, Ordering::SeqCst),
+                        Err(_) => shared.outstanding.store(0, Ordering::SeqCst),
+                    }
+                } else {
+                    shared.outstanding.store(0, Ordering::SeqCst);
                 }
             }
             frame = out_rx.recv() => {
@@ -507,9 +697,11 @@ async fn drive(
                         // 先更新 outstanding 再减 queued 的顺序在 Sink::send 里保证
                         // buffered() 只会高估、不会低估。
                         shared.outstanding.store(out, Ordering::SeqCst);
+                        next_drain_poll = None;
                     }
                 } else {
                     shared.outstanding.store(0, Ordering::SeqCst);
+                    next_drain_poll = None;
                 }
             }
             _ = timeout_fut => {
@@ -539,7 +731,7 @@ async fn drop_peer(
         let _ = ev_tx.send(P2pEvent::Closed);
     }
     let _ = p.pc.close().await;
-    // p.dc / p.sink 在这里 drop，SCTP / poll 任务随之结束。
+    // p.dc / p.input_dc / p.motion_dc / p.sink 在这里 drop，SCTP / poll 任务随之结束。
 }
 
 async fn build_answer(
@@ -602,6 +794,9 @@ async fn build_answer(
         gen,
         pc,
         dc: None,
+        input_dc: None,
+        input_open: false,
+        motion_dc: None,
         sink: None,
         deadline: Some(tokio::time::Instant::now() + open_timeout),
         sdp_mid: data_channel_mid(sdp),

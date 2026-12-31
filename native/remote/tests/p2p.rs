@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::time::{sleep, Instant};
-use webrtc::data_channel::{DataChannel, DataChannelEvent};
+use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
     RTCIceCandidateInit, RTCPeerConnectionIceEvent, RTCPeerConnectionState, RTCSessionDescription,
@@ -558,4 +558,292 @@ async fn no_events_after_close() {
         "no events after close(), got {}",
         events.len()
     );
+}
+
+fn spawn_dc_reader(dc: Arc<dyn DataChannel>) -> UnboundedReceiver<DcEv> {
+    let (dc_tx, dc_rx) = unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(e) = dc.poll().await {
+            let mapped = match e {
+                DataChannelEvent::OnOpen => Some(DcEv::Open),
+                DataChannelEvent::OnMessage(m) => {
+                    if m.is_string {
+                        None
+                    } else {
+                        Some(DcEv::Msg(m.data.to_vec()))
+                    }
+                }
+                DataChannelEvent::OnClose | DataChannelEvent::OnClosing => Some(DcEv::Closed),
+                _ => None,
+            };
+            if let Some(ev) = mapped {
+                if dc_tx.send(ev).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    dc_rx
+}
+
+async fn wait_dc_open(rx: &mut UnboundedReceiver<DcEv>, name: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            Ok(Some(DcEv::Open)) => return,
+            Ok(Some(_)) => {}
+            _ if Instant::now() > deadline => panic!("{name} dc never opened"),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multichannel_screen_input_motion_routes_and_survives_aux_close() {
+    let (ctl, mut rx) = setup(10_000).await;
+    let (sig_tx, sig_rx) = unbounded_channel();
+    let pc: Arc<dyn PeerConnection> = Arc::new(
+        PeerConnectionBuilder::new()
+            .with_configuration(RTCConfigurationBuilder::new().build())
+            .with_handler(Arc::new(TestHandler { tx: sig_tx }))
+            .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
+            .build()
+            .await
+            .expect("build multi offerer pc"),
+    );
+    let screen_dc = pc
+        .create_data_channel("screen", None)
+        .await
+        .expect("screen");
+    let input_dc = pc.create_data_channel("input", None).await.expect("input");
+    let motion_dc = pc
+        .create_data_channel(
+            "motion",
+            Some(RTCDataChannelInit {
+                ordered: false,
+                max_retransmits: Some(0),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("motion");
+    let screen_rx = spawn_dc_reader(screen_dc.clone());
+    let mut input_rx = spawn_dc_reader(input_dc.clone());
+    let mut motion_rx = spawn_dc_reader(motion_dc.clone());
+
+    let offer = pc.create_offer(None).await.expect("create_offer");
+    pc.set_local_description(offer).await.expect("set_local");
+    let offer_sdp = pc.local_description().await.expect("local description").sdp;
+    let mut off = Offerer {
+        pc,
+        dc: screen_dc.clone(),
+        sig_rx,
+        dc_rx: screen_rx,
+        offer_sdp,
+    };
+
+    ctl.handle_signal(&json!({"t":"rtc-offer","sdp": off.offer_sdp}));
+    let mut events = pump(
+        ctl.as_ref(),
+        &mut rx,
+        &mut off,
+        Duration::from_secs(8),
+        true,
+        true,
+    )
+    .await;
+    let sink = take_sink(&mut events).expect("screen should open");
+
+    wait_dc_open(&mut off.dc_rx, "screen").await;
+    wait_dc_open(&mut input_rx, "input").await;
+    wait_dc_open(&mut motion_rx, "motion").await;
+    // 给服务端一点时间把三个通道的 OnOpen 都处理完。
+    sleep(Duration::from_millis(100)).await;
+
+    // 1. 客户端在 "input" 发输入 -> 服务端收到 P2pEvent::Input
+    input_dc
+        .send(BytesMut::from(&[5u8, 1, 0, 10, 0, 20][..]))
+        .await
+        .expect("send input");
+    let mut got_input = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            Ok(Some(P2pEvent::Input(b))) => {
+                assert_eq!(&b[..], &[5, 1, 0, 10, 0, 20]);
+                got_input = true;
+                break;
+            }
+            Ok(Some(_)) => {}
+            _ => {}
+        }
+    }
+    assert!(
+        got_input,
+        "input channel message should emit P2pEvent::Input"
+    );
+
+    // 2. 客户端在 "motion" 发移动 -> 服务端收到 P2pEvent::Motion
+    let motion_bytes = [0u8, 1, 0, 2, 5, 0, 0, 30, 0, 40];
+    motion_dc
+        .send(BytesMut::from(&motion_bytes[..]))
+        .await
+        .expect("send motion");
+    let mut got_motion = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            Ok(Some(P2pEvent::Motion(b))) => {
+                assert_eq!(&b[..], &motion_bytes);
+                got_motion = true;
+                break;
+            }
+            Ok(Some(_)) => {}
+            _ => {}
+        }
+    }
+    assert!(
+        got_motion,
+        "motion channel message should emit P2pEvent::Motion"
+    );
+
+    // 3. 服务端 send_control 应走 "input" 通道，普通 send 走 "screen" 通道。
+    let ctrl_frame = [4u8, 0, 0, 0, 8, 0, 0, 0, 7, 0, 0, 5, 0xdc];
+    let video_frame = [2u8, 0, 0, 0, 4, b'K', b'E', b'Y', b'!'];
+    assert!(sink.send(&video_frame));
+    assert!(sink.send_control(&ctrl_frame));
+
+    let mut got_ctrl_on_input = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), input_rx.recv()).await {
+            Ok(Some(DcEv::Msg(m))) => {
+                assert_eq!(m, ctrl_frame);
+                got_ctrl_on_input = true;
+                break;
+            }
+            Ok(Some(_)) => {}
+            _ => {}
+        }
+    }
+    assert!(
+        got_ctrl_on_input,
+        "send_control should deliver over the input channel when open"
+    );
+
+    let mut got_video_on_screen = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), off.dc_rx.recv()).await {
+            Ok(Some(DcEv::Msg(m))) => {
+                assert_eq!(m, video_frame);
+                got_video_on_screen = true;
+                break;
+            }
+            Ok(Some(_)) => {}
+            _ => {}
+        }
+    }
+    assert!(
+        got_video_on_screen,
+        "send should deliver over the screen channel"
+    );
+
+    // 4. 关闭 "motion" 和 "input" 绝不能把整个 peer / "screen" 拆掉。
+    motion_dc.close().await.expect("close motion");
+    input_dc.close().await.expect("close input");
+    sleep(Duration::from_millis(300)).await;
+    while let Ok(ev) = rx.try_recv() {
+        assert!(
+            !matches!(ev, P2pEvent::Closed),
+            "closing aux channels must not emit P2pEvent::Closed"
+        );
+    }
+    assert!(
+        ctl.active(),
+        "peer must stay active after aux channels close"
+    );
+
+    // 5. "input" 关闭后，send_control 自动回退到 "screen" 通道。
+    let fallback_ctrl = [4u8, 0, 0, 0, 4, 1, 2, 3, 4];
+    assert!(sink.send_control(&fallback_ctrl));
+    let mut got_fallback_on_screen = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), off.dc_rx.recv()).await {
+            Ok(Some(DcEv::Msg(m))) => {
+                assert_eq!(m, fallback_ctrl);
+                got_fallback_on_screen = true;
+                break;
+            }
+            Ok(Some(_)) => {}
+            _ => {}
+        }
+    }
+    assert!(
+        got_fallback_on_screen,
+        "send_control should fall back to screen after input closes"
+    );
+
+    // 6. 最后关闭 "screen" -> 应正常触发 P2pEvent::Closed。
+    screen_dc.close().await.expect("close screen");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut closed = false;
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            Ok(Some(P2pEvent::Closed)) => {
+                closed = true;
+                break;
+            }
+            Ok(Some(_)) => {}
+            _ => {}
+        }
+    }
+    assert!(closed, "closing screen must emit P2pEvent::Closed");
+    assert!(!ctl.active());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outstanding_drain_poll_recovers_to_zero_without_further_sends() {
+    let (ctl, mut rx) = setup(10_000).await;
+    let mut off = new_offerer().await;
+    ctl.handle_signal(&json!({"t":"rtc-offer","sdp": off.offer_sdp}));
+    let mut events = pump(
+        ctl.as_ref(),
+        &mut rx,
+        &mut off,
+        Duration::from_secs(8),
+        true,
+        true,
+    )
+    .await;
+    let sink = take_sink(&mut events).expect("open");
+
+    // 一次性塞入 256 KB 帧，随后不再调用 sink.send；
+    // 依赖 drive() 里 50ms drain poll 把 shared.outstanding 刷新回 0。
+    let frame = vec![0x5au8; 256 * 1024];
+    assert!(sink.send(&frame));
+
+    let mut received = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while received < frame.len() && Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), off.dc_rx.recv()).await {
+            Ok(Some(DcEv::Msg(m))) => received += m.len(),
+            Ok(Some(_)) => {}
+            _ => {}
+        }
+    }
+    assert_eq!(received, frame.len());
+
+    // 不再发送任何帧，buffered() 必须在 drain poll 推动下回落到 0。
+    let drain_deadline = Instant::now() + Duration::from_secs(3);
+    while sink.buffered() > 0 && Instant::now() < drain_deadline {
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        sink.buffered(),
+        0,
+        "buffered() must drain back to 0 without further sends"
+    );
+    ctl.close();
 }

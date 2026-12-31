@@ -158,7 +158,15 @@ Future<void> closeKeys(WidgetTester tester) async {
 
 void main() {
   // The status bar strings come from the dictionary; without it only keys show.
-  setUpAll(() => I18n.init('zh'));
+  setUpAll(() {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    I18n.init('zh');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel('com.llfbandit.record/messages'),
+          (call) async => null,
+        );
+  });
 
   testWidgets(
     'JPEG crop drag sends logical input continuously before finger lift',

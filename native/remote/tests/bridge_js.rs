@@ -6,7 +6,8 @@ mod support;
 
 use bytes::Bytes;
 use multicc_remote::h264::{
-    H264Bridge, H264Options, CAP_KBPS, PING, REQ_KEY, T_CONFIG, T_DELTA, T_KEY, T_PONG,
+    H264Bridge, H264Options, CAP_KBPS, EPOCH_POINTER, PING, REQ_KEY, T_CONFIG, T_DELTA, T_KEY,
+    T_PONG,
 };
 use multicc_remote::p2p_api::{P2pControl, P2pEvent, P2pFactory, P2pSink};
 use multicc_remote::rfb::{self, RfbConnector, RfbOptions};
@@ -444,6 +445,277 @@ fn p2p_backlog_drops_deltas_and_closing_the_ws_closes_the_session() {
     assert_eq!(env.sink_sent.lock().unwrap().len(), 1);
     env.env.bridge.on_ws_closed();
     assert!(env.session_closed.load(Ordering::SeqCst));
+}
+
+#[test]
+fn epoch_pointer_and_motion_filter_stale_epoch_mask_and_seq_wraparound() {
+    let mut env = p2p_harness(h264_opts());
+    let direct = sink(&env);
+    deliver(&mut env, P2pEvent::Open(direct));
+    // 清掉 Open 触发的 REQ_KEY
+    agent_writes(&mut env.env);
+
+    let motion_pkt = |epoch: u16, seq: u16, mask: u8, x: u16, y: u16| -> Bytes {
+        let mut v = Vec::with_capacity(10);
+        v.extend_from_slice(&epoch.to_be_bytes());
+        v.extend_from_slice(&seq.to_be_bytes());
+        v.push(5);
+        v.push(mask);
+        v.extend_from_slice(&x.to_be_bytes());
+        v.extend_from_slice(&y.to_be_bytes());
+        Bytes::from(v)
+    };
+    let epoch_ptr = |epoch: u16, mask: u8, x: u16, y: u16| -> Vec<u8> {
+        let mut v = Vec::with_capacity(9);
+        v.push(EPOCH_POINTER);
+        v.extend_from_slice(&epoch.to_be_bytes());
+        v.push(5);
+        v.push(mask);
+        v.extend_from_slice(&x.to_be_bytes());
+        v.extend_from_slice(&y.to_be_bytes());
+        v
+    };
+
+    // EPOCH_POINTER (0x45) 剥掉 3 字节头后转发纯 6 字节 RFB PointerEvent，并更新 epoch/mask。
+    env.env.bridge.on_binary(&epoch_ptr(5, 1, 10, 20));
+    // 非法负载（第 4 字节不是 5，或长度不对）丢弃。
+    env.env
+        .bridge
+        .on_binary(&[EPOCH_POINTER, 0, 5, 4, 1, 0, 10, 0, 20]);
+    env.env
+        .bridge
+        .on_binary(&[EPOCH_POINTER, 0, 5, 5, 1, 0, 10, 0]);
+    assert_eq!(agent_writes(&mut env.env), vec![vec![5, 1, 0, 10, 0, 20]]);
+
+    // 陈旧 epoch、按键掩码不匹配、畸形 motion 包均丢弃。
+    deliver(&mut env, P2pEvent::Motion(motion_pkt(4, 1, 1, 11, 21)));
+    deliver(&mut env, P2pEvent::Motion(motion_pkt(5, 1, 0, 12, 22)));
+    deliver(
+        &mut env,
+        P2pEvent::Motion(Bytes::from_static(&[0, 5, 0, 1, 4, 1, 0, 1, 0, 2])),
+    );
+    deliver(
+        &mut env,
+        P2pEvent::Motion(Bytes::from_static(&[0, 5, 0, 1, 5, 1, 0, 1, 0])),
+    );
+    assert!(agent_writes(&mut env.env).is_empty());
+
+    // epoch 5 首条合法 motion（接近 u16 回绕边界）。
+    deliver(&mut env, P2pEvent::Motion(motion_pkt(5, 0xfffe, 1, 30, 40)));
+    // 重复或更旧的 seq 丢弃。
+    deliver(&mut env, P2pEvent::Motion(motion_pkt(5, 0xfffe, 1, 31, 41)));
+    deliver(&mut env, P2pEvent::Motion(motion_pkt(5, 0xfffd, 1, 32, 42)));
+    // 递增并跨过 0xffff -> 0x0000 回绕应放行；回绕后再收到 0xffff 应判定陈旧丢弃。
+    deliver(&mut env, P2pEvent::Motion(motion_pkt(5, 0xffff, 1, 33, 43)));
+    deliver(&mut env, P2pEvent::Motion(motion_pkt(5, 0x0000, 1, 34, 44)));
+    deliver(&mut env, P2pEvent::Motion(motion_pkt(5, 0xffff, 1, 35, 45)));
+    assert_eq!(
+        agent_writes(&mut env.env),
+        vec![
+            vec![5, 1, 0, 30, 0, 40],
+            vec![5, 1, 0, 33, 0, 43],
+            vec![5, 1, 0, 34, 0, 44],
+        ]
+    );
+
+    // 标准 6 字节 RFB PointerEvent 更新 active_mask -> 0。
+    deliver(
+        &mut env,
+        P2pEvent::Input(Bytes::from_static(&[5, 0, 0, 50, 0, 60])),
+    );
+    deliver(&mut env, P2pEvent::Motion(motion_pkt(5, 1, 1, 51, 61))); // mask 不匹配
+    deliver(&mut env, P2pEvent::Motion(motion_pkt(5, 1, 0, 70, 80))); // 匹配
+    assert_eq!(
+        agent_writes(&mut env.env),
+        vec![vec![5, 0, 0, 50, 0, 60], vec![5, 0, 0, 70, 0, 80]]
+    );
+
+    // 新 epoch 重置 motion_seq_valid，seq=0 可以再次通过。
+    deliver(
+        &mut env,
+        P2pEvent::Input(Bytes::from(epoch_ptr(6, 0, 1, 2))),
+    );
+    deliver(&mut env, P2pEvent::Motion(motion_pkt(6, 0, 0, 3, 4)));
+    assert_eq!(
+        agent_writes(&mut env.env),
+        vec![vec![5, 0, 0, 1, 0, 2], vec![5, 0, 0, 3, 0, 4]]
+    );
+}
+
+#[test]
+fn control_frames_route_via_priority_on_relay_and_send_control_on_p2p() {
+    struct PriorityWs {
+        normal: Mutex<Vec<Vec<u8>>>,
+        priority: Mutex<Vec<Vec<u8>>>,
+        open: AtomicBool,
+    }
+    impl WsOut for PriorityWs {
+        fn buffered(&self) -> usize {
+            0
+        }
+        fn try_send(&self, data: Bytes) -> bool {
+            self.normal.lock().unwrap().push(data.to_vec());
+            true
+        }
+        fn try_send_priority(&self, data: Bytes) -> bool {
+            self.priority.lock().unwrap().push(data.to_vec());
+            true
+        }
+        fn send(&self, data: Bytes) -> futures_util::future::BoxFuture<'static, bool> {
+            self.normal.lock().unwrap().push(data.to_vec());
+            Box::pin(async { true })
+        }
+        fn send_text(&self, _text: String) -> bool {
+            true
+        }
+        fn close(&self, _code: u16, _reason: &str) {
+            self.open.store(false, Ordering::SeqCst);
+        }
+        fn is_open(&self) -> bool {
+            self.open.load(Ordering::SeqCst)
+        }
+    }
+
+    struct ControlSink {
+        normal: Mutex<Vec<Vec<u8>>>,
+        control: Mutex<Vec<Vec<u8>>>,
+    }
+    impl P2pSink for ControlSink {
+        fn send(&self, frame: &[u8]) -> bool {
+            self.normal.lock().unwrap().push(frame.to_vec());
+            true
+        }
+        fn send_control(&self, frame: &[u8]) -> bool {
+            self.control.lock().unwrap().push(frame.to_vec());
+            true
+        }
+        fn buffered(&self) -> usize {
+            0
+        }
+    }
+
+    let ws = Arc::new(PriorityWs {
+        normal: Mutex::new(Vec::new()),
+        priority: Mutex::new(Vec::new()),
+        open: AtomicBool::new(true),
+    });
+    let (agent_tx, _agent_rx) = mpsc::unbounded_channel();
+    let mut bridge = H264Bridge::new(
+        ws.clone(),
+        agent_tx,
+        h264_opts(),
+        Arc::new(Counters::new()),
+        None,
+    );
+
+    let cfg = frame(T_CONFIG, b"{}");
+    let key = frame(T_KEY, b"k");
+    let delta = frame(T_DELTA, b"d");
+    let pong = frame(T_PONG, &[0, 0, 0, 1, 0, 0, 0, 2]);
+    for f in [&cfg, &key, &delta, &pong] {
+        bridge.feed(f);
+    }
+    assert_eq!(
+        ws.priority
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|f| f[0])
+            .collect::<Vec<_>>(),
+        vec![T_CONFIG, T_PONG],
+        "Relay 下 T_CONFIG / T_PONG 必须走 try_send_priority"
+    );
+    assert_eq!(
+        ws.normal
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|f| f[0])
+            .collect::<Vec<_>>(),
+        vec![T_KEY, T_DELTA],
+        "Relay 下视频帧走普通 try_send"
+    );
+
+    let sink = Arc::new(ControlSink {
+        normal: Mutex::new(Vec::new()),
+        control: Mutex::new(Vec::new()),
+    });
+    bridge.on_p2p_event(P2pEvent::Open(sink.clone()));
+    for f in [&cfg, &key, &delta, &pong] {
+        bridge.feed(f);
+    }
+    assert_eq!(
+        sink.control
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|f| f[0])
+            .collect::<Vec<_>>(),
+        vec![T_CONFIG, T_PONG],
+        "P2P 下 T_CONFIG / T_PONG 必须走 send_control"
+    );
+    assert_eq!(
+        sink.normal
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|f| f[0])
+            .collect::<Vec<_>>(),
+        vec![T_KEY, T_DELTA],
+        "P2P 下视频帧走普通 send"
+    );
+}
+
+#[test]
+fn dynamic_latency_watermark_tightens_with_cap_kbps_and_respects_floor() {
+    let defaults = H264Options::default();
+    assert_eq!(defaults.high_water, 256 * 1024);
+    assert_eq!(defaults.low_water, 64 * 1024);
+
+    let mut env = h264_harness(H264Options {
+        stun_urls: Vec::new(),
+        ..Default::default()
+    });
+    env.bridge.feed(&frame(T_KEY, b"k1"));
+    // 未上报 CAP_KBPS：使用默认 256 KiB 高水位，150 KB 积压不丢帧。
+    env.ws.set_buffered(150_000);
+    env.bridge.feed(&frame(T_DELTA, b"d-before-cap"));
+    assert_eq!(env.ws.frames().len(), 2);
+
+    // 上报 4000 kbps → 有效高水位 = 4000*1000/8/4 = 125_000，低水位 = 31_250。
+    let mut cap = vec![CAP_KBPS];
+    cap.extend_from_slice(&4000u32.to_be_bytes());
+    env.bridge.on_binary(&cap);
+    agent_writes(&mut env);
+
+    // 同一 150 KB 积压现在超过 125_000 → 丢帧并欠关键帧。
+    env.bridge.feed(&frame(T_DELTA, b"d-dropped"));
+    assert_eq!(env.ws.frames().len(), 2);
+    assert_eq!(env.bridge.stats().dropped.load(Ordering::SeqCst), 1);
+
+    // 积压降到 40_000（低于默认 64 KiB 但仍高于动态低水位 31_250）→ 不补要关键帧。
+    env.ws.set_buffered(40_000);
+    env.clock.store(1000, Ordering::SeqCst);
+    env.bridge.on_drain_tick();
+    assert!(agent_writes(&mut env).is_empty());
+
+    // 积压降到 20_000（低于 31_250）→ 触发补要关键帧。
+    env.ws.set_buffered(20_000);
+    env.bridge.on_drain_tick();
+    assert_eq!(agent_writes(&mut env), vec![vec![REQ_KEY]]);
+
+    // 极低码率（500 kbps，原始 15_625 < 64 KiB）应夹在 64 KiB 下限，不低于 64 KiB。
+    let mut low_cap = vec![CAP_KBPS];
+    low_cap.extend_from_slice(&500u32.to_be_bytes());
+    env.bridge.on_binary(&low_cap);
+    env.ws.set_buffered(0);
+    env.bridge.feed(&frame(T_KEY, b"k2"));
+    env.ws.set_buffered(60_000);
+    env.bridge.feed(&frame(T_DELTA, b"d-under-floor"));
+    assert_eq!(env.ws.frames().len(), 4, "60 KB < 64 KiB 下限，不应丢帧");
+    env.ws.set_buffered(70_000);
+    env.bridge.feed(&frame(T_DELTA, b"d-over-floor"));
+    assert_eq!(env.ws.frames().len(), 4, "70 KB > 64 KiB 下限，应丢帧");
 }
 
 // ── 线协议金样 ─────────────────────────────────────────────────────────

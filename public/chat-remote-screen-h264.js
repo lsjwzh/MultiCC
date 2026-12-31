@@ -52,10 +52,16 @@
       this.transport = 'relay';
       this._pc = null;
       this._dc = null;
+      this._inputDc = null;
+      this._motionDc = null;
       this._p2pIce = null;
       this._p2pTries = 0;
       this._p2pTimer = null;
       this._dcBuf = new Uint8Array(0);
+      this._ctrlBuf = new Uint8Array(0);
+      this._lastReliableMask = -1;
+      this._motionEpoch = 0;
+      this._motionSeq = 0;
 
       const canvas = document.createElement('canvas');
       canvas.tabIndex = -1;
@@ -113,8 +119,43 @@
     // RFB 字节格式：[5][mask][x hi][x lo][y hi][y lo]；mask 位见 CONTRACT §2。
     sendPointer(mask, x, y) {
       if (this._closed) return;
-      this._lastXY = [x, y];
-      this._send([5, mask & 0xff, (x >> 8) & 255, x & 255, (y >> 8) & 255, y & 255]);
+      const m = mask & 0xff;
+      const cx = Math.max(0, Math.min(0xffff, Math.round(x)));
+      const cy = Math.max(0, Math.min(0xffff, Math.round(y)));
+      this._lastXY = [cx, cy];
+      const xHi = (cx >> 8) & 0xff, xLo = cx & 0xff;
+      const yHi = (cy >> 8) & 0xff, yLo = cy & 0xff;
+      const inputDc = this._inputDc;
+      const motionDc = this._motionDc;
+      if (this.transport === 'p2p' && inputDc && inputDc.readyState === 'open') {
+        const isEdge = m !== this._lastReliableMask;
+        const motionOpen = !!(motionDc && motionDc.readyState === 'open');
+        if (isEdge || !motionOpen) {
+          if (isEdge) {
+            this._lastReliableMask = m;
+            this._motionEpoch = (this._motionEpoch + 1) & 0xffff;
+            this._motionSeq = 0;
+          }
+          const pkt = new Uint8Array([
+            0x45,
+            (this._motionEpoch >> 8) & 0xff,
+            this._motionEpoch & 0xff,
+            5, m, xHi, xLo, yHi, yLo,
+          ]);
+          try { inputDc.send(pkt); return; } catch {}
+        } else {
+          this._motionSeq = (this._motionSeq + 1) & 0xffff;
+          const pkt = new Uint8Array([
+            (this._motionEpoch >> 8) & 0xff,
+            this._motionEpoch & 0xff,
+            (this._motionSeq >> 8) & 0xff,
+            this._motionSeq & 0xff,
+            5, m, xHi, xLo, yHi, yLo,
+          ]);
+          try { motionDc.send(pkt); return; } catch {}
+        }
+      }
+      this._send([5, m, xHi, xLo, yHi, yLo]);
     }
 
     // [4][down][pad][pad][keysym u32 BE]
@@ -127,8 +168,7 @@
     // 只看 / 断开 / 切模式时把可能残留的按钮放掉（键由输入层自己逐个发 up）。
     releaseAll() {
       if (this._closed) return;
-      this._send([5, 0, (this._lastXY[0] >> 8) & 255, this._lastXY[0] & 255,
-        (this._lastXY[1] >> 8) & 255, this._lastXY[1] & 255]);
+      this.sendPointer(0, this._lastXY[0], this._lastXY[1]);
     }
 
     // 页面坐标 → 输入域逻辑点。落在 canvas 之外（放大后四周黑边）时返回 null，
@@ -147,8 +187,14 @@
     // ── 传输 ────────────────────────────────────────────────────────────────
     _send(bytes) {
       if (this._closed) return;
+      const inputDc = this._inputDc;
+      if (this.transport === 'p2p' && inputDc && inputDc.readyState === 'open') {
+        try { inputDc.send(new Uint8Array(bytes)); return; } catch {}
+      }
       const dc = this._dc;
-      if (this.transport === 'p2p' && dc && dc.readyState === 'open') { dc.send(new Uint8Array(bytes)); return; }
+      if (this.transport === 'p2p' && dc && dc.readyState === 'open') {
+        try { dc.send(new Uint8Array(bytes)); return; } catch {}
+      }
       if (this._ws.readyState === 1) this._ws.send(new Uint8Array(bytes));
     }
 
@@ -177,6 +223,9 @@
       if (kind === this.transport) return;
       this.transport = kind;
       this._dcBuf = new Uint8Array(0);
+      this._ctrlBuf = new Uint8Array(0);
+      this._lastReliableMask = -1;
+      this._motionSeq = 0;
       this._waitKey = true;   // 服务端切换后先发关键帧
       this.dispatchEvent(new Event('transport'));
     }
@@ -194,6 +243,13 @@
       dc.onmessage = ev => { if (this._dc === dc && this.transport === 'p2p') this._onStream(ev.data); };
       dc.onopen = () => { if (this._dc === dc) this._p2pTries = 0; };
       dc.onclose = () => { if (this._dc === dc) this._p2pFail(); };
+      const inputDc = pc.createDataChannel('input', { ordered: true });
+      inputDc.binaryType = 'arraybuffer';
+      this._inputDc = inputDc;
+      inputDc.onmessage = ev => { if (this._inputDc === inputDc) this._onCtrlStream(ev.data); };
+      const motionDc = pc.createDataChannel('motion', { ordered: false, maxRetransmits: 0 });
+      motionDc.binaryType = 'arraybuffer';
+      this._motionDc = motionDc;
       pc.onicecandidate = ev => { if (this._pc === pc && ev.candidate) this._signal({ t: 'rtc-ice', candidate: ev.candidate.toJSON() }); };
       pc.onconnectionstatechange = () => {
         if (this._pc === pc && (pc.connectionState === 'failed' || pc.connectionState === 'closed')) this._p2pFail();
@@ -220,8 +276,14 @@
     _p2pStop() {
       clearTimeout(this._p2pTimer);
       this._p2pTimer = null;
-      const pc = this._pc, dc = this._dc;
-      this._pc = null; this._dc = null;
+      const pc = this._pc, dc = this._dc, inputDc = this._inputDc, motionDc = this._motionDc;
+      this._pc = null; this._dc = null; this._inputDc = null; this._motionDc = null;
+      this._dcBuf = new Uint8Array(0);
+      this._ctrlBuf = new Uint8Array(0);
+      this._lastReliableMask = -1;
+      this._motionSeq = 0;
+      try { motionDc?.close(); } catch {}
+      try { inputDc?.close(); } catch {}
       try { dc?.close(); } catch {}
       try { pc?.close(); } catch {}
     }
@@ -244,6 +306,26 @@
         off += 5 + len;
       }
       this._dcBuf = off ? buf.slice(off) : buf;
+    }
+
+    // 控制通道（input）回传的 5 字节头帧（T_CONFIG / T_PONG）独立拼帧，绕开视频队头阻塞。
+    _onCtrlStream(data) {
+      const chunk = new Uint8Array(data);
+      let buf = this._ctrlBuf;
+      if (buf.length) {
+        const merged = new Uint8Array(buf.length + chunk.length);
+        merged.set(buf); merged.set(chunk, buf.length);
+        buf = merged;
+      } else buf = chunk;
+      let off = 0;
+      while (buf.length - off >= 5) {
+        const len = ((buf[off + 1] << 24) >>> 0) + (buf[off + 2] << 16) + (buf[off + 3] << 8) + buf[off + 4];
+        if (len > 8 * 1024 * 1024) { this._ctrlBuf = new Uint8Array(0); return; }
+        if (buf.length - off < 5 + len) break;
+        this._onMessage(buf.slice(off, off + 5 + len).buffer);
+        off += 5 + len;
+      }
+      this._ctrlBuf = off ? buf.slice(off) : buf;
     }
 
     _requestKey(force) {

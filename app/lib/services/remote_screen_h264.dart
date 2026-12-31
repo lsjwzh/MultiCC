@@ -88,6 +88,8 @@ class RemoteScreenH264 with ScreenInputMixin implements ScreenSource {
     required Stream<Uint8List> incoming,
     required void Function(Uint8List bytes) send,
     required H264Decoder decoder,
+    void Function(int mask, int x, int y)? sendPointer,
+    void Function(Uint8List bytes)? sendControl,
     void Function()? onClosed,
     void Function()? onFrame,
     Duration firstFrameTimeout = const Duration(seconds: 10),
@@ -98,7 +100,8 @@ class RemoteScreenH264 with ScreenInputMixin implements ScreenSource {
     RemoteRateController? rateController,
     DateTime Function()? now,
   }) : _incoming = incoming,
-       _send = send,
+       _sendPointer = sendPointer,
+       _sendControl = sendControl ?? send,
        _decoder = decoder,
        _onClosed = onClosed,
        _onFrame = onFrame,
@@ -113,7 +116,8 @@ class RemoteScreenH264 with ScreenInputMixin implements ScreenSource {
   }
 
   final Stream<Uint8List> _incoming;
-  final void Function(Uint8List bytes) _send;
+  final void Function(int mask, int x, int y)? _sendPointer;
+  final void Function(Uint8List bytes) _sendControl;
   final H264Decoder _decoder;
   final void Function()? _onClosed;
   final void Function()? _onFrame;
@@ -207,7 +211,13 @@ class RemoteScreenH264 with ScreenInputMixin implements ScreenSource {
 
   @override
   void sendInput(Uint8List bytes) {
-    if (!_closed) _send(bytes);
+    if (!_closed) _sendControl(bytes);
+  }
+
+  /// 传输路径切换（relay ↔ p2p）：立即重置过时的 RTT 与排队基线。
+  void onTransportChanged() {
+    if (_closed) return;
+    _rate.resetPath();
   }
 
   /// 页面按 [width]×[height]（解码后的帧缓冲）归一化出 x/y；Agent 对 H.264
@@ -226,6 +236,11 @@ class RemoteScreenH264 with ScreenInputMixin implements ScreenSource {
       x = (x * tw / width).round().clamp(0, tw - 1);
       y = (y * th / height).round().clamp(0, th - 1);
     }
+    final customPointer = _sendPointer;
+    if (customPointer != null) {
+      if (!_closed) customPointer(mask, x, y);
+      return;
+    }
     super.pointerEvent(mask, x, y);
   }
 
@@ -240,7 +255,7 @@ class RemoteScreenH264 with ScreenInputMixin implements ScreenSource {
     final m = Uint8List(5);
     m[0] = h264Ping;
     _be32(m, 1, token);
-    _send(m);
+    _sendControl(m);
   }
 
   /// 'B' + kbps：本客户端的码率上限（0 = 撤销）。Agent 在共享编码器上取最小值。
@@ -249,7 +264,7 @@ class RemoteScreenH264 with ScreenInputMixin implements ScreenSource {
     final m = Uint8List(5);
     m[0] = h264Cap;
     _be32(m, 1, kbps < 0 ? 0 : kbps);
-    _send(m);
+    _sendControl(m);
   }
 
   /// 主动发一次当前目标码率（测试与「Agent 重启后恢复」用）。
@@ -263,7 +278,7 @@ class RemoteScreenH264 with ScreenInputMixin implements ScreenSource {
       return;
     }
     _lastKeyRequest = now;
-    _send(Uint8List.fromList(const [h264ReqKey]));
+    _sendControl(Uint8List.fromList(const [h264ReqKey]));
   }
 
   void _onChunk(Uint8List chunk) {

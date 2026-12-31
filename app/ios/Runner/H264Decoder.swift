@@ -71,10 +71,14 @@ final class IosH264Decoder {
 
   private var session: VTDecompressionSession?
   private var format: CMVideoFormatDescription?
-  private var paramKey = ""
+  private var lastSps: Data?
+  private var lastPps: Data?
   private var pending = 0
   private var seq = 0
   private var closed = false
+  private var pendingMainFrame: [String: Any]?
+  private var mainDispatchScheduled = false
+  private var lastNeedKeyNs: UInt64 = 0
 
   init(channel: FlutterMethodChannel) {
     self.channel = channel
@@ -86,8 +90,8 @@ final class IosH264Decoder {
       lock.unlock()
       return
     }
-    // 积压超过 2 帧就丢普通帧、让前端重关键帧——和 Web/Android 端同一策略。
-    if !key && pending > 2 {
+    // 积压超过 3 帧就丢普通帧、让前端重关键帧——避免弱网或短抖动时频繁触发关键帧风暴。
+    if !key && pending > 3 {
       lock.unlock()
       notifyError("decode-need-key")
       return
@@ -109,6 +113,7 @@ final class IosH264Decoder {
       return
     }
     closed = true
+    pendingMainFrame = nil
     lock.unlock()
     queue.async { [weak self] in
       self?.invalidateSession()
@@ -141,10 +146,12 @@ final class IosH264Decoder {
         if nal.type == 8 && pps == nil { pps = nal.payload }
       }
       if let s = sps, let p = pps {
-        let fp = "\(s.count):\(p.count):\(s.first ?? 0):\(p.first ?? 0)"
-        if fp != paramKey {
+        let sData = Data(s)
+        let pData = Data(p)
+        if sData != lastSps || pData != lastPps {
           invalidateSession()
-          paramKey = fp
+          lastSps = sData
+          lastPps = pData
         }
         if format == nil {
           guard let f = IosH264Decoder.makeFormat(sps: s, pps: p) else {
@@ -223,7 +230,8 @@ final class IosH264Decoder {
     }
     session = nil
     format = nil
-    paramKey = ""
+    lastSps = nil
+    lastPps = nil
   }
 
   private static let outputCallback: VTDecompressionOutputCallback = {
@@ -277,7 +285,7 @@ final class IosH264Decoder {
         rowBytes: dw * 4)
       // BGRA 与 ARGB8888 逐通道缩放等价（vImage 只按字节平面处理）。
       let err = vImageScale_ARGB8888(
-        &src, &dst, nil, vImage_Flags(kvImageHighQualityResampling))
+        &src, &dst, nil, vImage_Flags(kvImageNoFlags))
       return err == kvImageNoError
     }
     if !ok { return }
@@ -290,18 +298,46 @@ final class IosH264Decoder {
       "height": dh,
       "seq": index,
     ]
-    DispatchQueue.main.async { [weak self] in
-      guard let self = self else { return }
-      self.lock.lock()
-      let isClosed = self.closed
-      self.lock.unlock()
-      if !isClosed {
-        self.channel.invokeMethod("frame", arguments: args)
+    var shouldDispatch = false
+    lock.lock()
+    if !closed {
+      pendingMainFrame = args
+      if !mainDispatchScheduled {
+        mainDispatchScheduled = true
+        shouldDispatch = true
+      }
+    }
+    lock.unlock()
+    if shouldDispatch {
+      DispatchQueue.main.async { [weak self] in
+        self?.drainMainFrame()
       }
     }
   }
 
+  private func drainMainFrame() {
+    lock.lock()
+    let isClosed = closed
+    let frame = pendingMainFrame
+    pendingMainFrame = nil
+    mainDispatchScheduled = false
+    lock.unlock()
+    if !isClosed, let args = frame {
+      channel.invokeMethod("frame", arguments: args)
+    }
+  }
+
   private func notifyError(_ message: String) {
+    if message == "decode-need-key" {
+      let nowNs = DispatchTime.now().uptimeNanoseconds
+      lock.lock()
+      if closed || (lastNeedKeyNs != 0 && nowNs >= lastNeedKeyNs && nowNs - lastNeedKeyNs < 400_000_000) {
+        lock.unlock()
+        return
+      }
+      lastNeedKeyNs = nowNs
+      lock.unlock()
+    }
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
       self.lock.lock()

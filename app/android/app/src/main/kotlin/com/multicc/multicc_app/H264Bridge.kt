@@ -13,6 +13,7 @@ import io.flutter.plugin.common.MethodChannel
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 「🖥 屏幕」高清流畅模式的 Android 解码器：MediaCodec 解 H.264，YUV420 → BGRA，
@@ -37,6 +38,8 @@ class H264Bridge(messenger: BinaryMessenger) : MethodChannel.MethodCallHandler {
     private val worker = Handler(thread.looper)
     private val pending = AtomicInteger(0)
     private val closed = AtomicBoolean(false)
+    private val latestFrame = AtomicReference<HashMap<String, Any>?>(null)
+    private val frameScheduled = AtomicBoolean(false)
 
     // 通道是 App 级单例，而 Dart 每开一次「🖥 屏幕」都会 create/dispose 一次解码器。
     // epoch 用来作废旧会话还排在 worker 队列里的任务；create 时重新放行。
@@ -63,8 +66,9 @@ class H264Bridge(messenger: BinaryMessenger) : MethodChannel.MethodCallHandler {
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "create" -> {
-                // 新会话：放行 + 换 epoch，并清掉上一轮可能残留的 codec。
+                // 新会话：放行 + 换 epoch，并清掉上一轮可能残留的 codec 与待派发帧。
                 closed.set(false)
+                latestFrame.set(null)
                 val e = epoch.incrementAndGet()
                 worker.post {
                     if (epoch.get() == e) releaseCodec()
@@ -109,6 +113,7 @@ class H264Bridge(messenger: BinaryMessenger) : MethodChannel.MethodCallHandler {
             }
             "dispose" -> {
                 closed.set(true)
+                latestFrame.set(null)
                 epoch.incrementAndGet()
                 worker.post { releaseCodec() }
                 result.success(null)
@@ -295,8 +300,15 @@ class H264Bridge(messenger: BinaryMessenger) : MethodChannel.MethodCallHandler {
         args["width"] = dw
         args["height"] = dh
         args["seq"] = seq
-        main.post {
-            if (!closed.get()) channel.invokeMethod("frame", args)
+        latestFrame.set(args)
+        if (frameScheduled.compareAndSet(false, true)) {
+            main.post {
+                frameScheduled.set(false)
+                val frame = latestFrame.getAndSet(null)
+                if (!closed.get() && frame != null) {
+                    channel.invokeMethod("frame", frame)
+                }
+            }
         }
     }
 

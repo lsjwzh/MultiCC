@@ -25,10 +25,10 @@ class RemoteFrameDecoder {
   int _epoch = 0;
   bool _disposed = false;
 
-  void add(Uint8List pixels, int width, int height) {
+  void add(Uint8List pixels, int width, int height, {bool copy = true}) {
     if (_disposed || width <= 0 || height <= 0) return;
     _pending = (
-      pixels: Uint8List.fromList(pixels),
+      pixels: copy ? Uint8List.fromList(pixels) : pixels,
       width: width,
       height: height,
     );

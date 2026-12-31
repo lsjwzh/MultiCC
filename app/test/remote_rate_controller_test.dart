@@ -151,4 +151,62 @@ void main() {
     expect(seen, isNotEmpty);
     c.dispose();
   });
+
+  test('静止/瞬断导致实收为 0 时过载不会一拍塌陷到 300 kbps', () {
+    var now = 1;
+    final c = RemoteRateController(clock: () => now);
+    c.onPong(50, 2000);
+    now = 999;
+    c.onPong(550, 2000); // RTT 过载，但最近 1 秒没有视频帧（recvKbps == 0）
+    now = 1000;
+    expect(c.tick(1000), 1700);
+    expect(c.targetKbps, 1700);
+
+    // 实收极低但非 0（如 400 kbps）时，单拍最多降 28%（0.72×target）。
+    now = 2000;
+    c.onPong(550, 1700);
+    for (var i = 1; i <= 10; i++) {
+      _frame(c, 1000 + i * 100, 0, 5000); // 400 kbps
+    }
+    expect(c.tick(2000), 1224); // 1700 * 0.72 = 1224
+    c.dispose();
+  });
+
+  test('resetPath 清除旧路径延迟基线并托起过低目标码率，保留编码尺寸', () {
+    var now = 1;
+    final c = RemoteRateController(clock: () => now, initialTargetKbps: 400);
+    c.onConfig(1102, 716);
+    c.onPong(80, 400);
+    now = 500;
+    c.onPong(700, 400); // 旧路径严重高 RTT
+
+    c.resetPath();
+    expect(c.targetKbps, 1200, reason: '低于 1200 时换路托起到健康起步值');
+    expect(c.rttMs, isNull);
+    expect(c.stats.value.encodedWidth, 1102);
+    expect(c.stats.value.encodedHeight, 716);
+
+    // 新路径第一次 tick 不应被旧 RTT 判定为过载。
+    now = 1500;
+    expect(c.tick(1500), 1200);
+    expect(c.targetKbps, 1200);
+    c.dispose();
+  });
+
+  test('深度拥塞（<1000 kbps）在链路清空 2 秒后快速爬出', () {
+    var now = 0;
+    final c = RemoteRateController(clock: () => now, initialTargetKbps: 400);
+    c.onPong(40, 400);
+    // 实收 160 kbps（>= 0.25 * 400），排队 0ms，RTT 40ms (<120)。
+    for (var i = 0; i <= 25; i++) {
+      _frame(c, i * 100, 0, 2000);
+    }
+    expect(c.tick(0), 400);
+    now = 1000;
+    expect(c.tick(1000), isNull, reason: '还不满 2 秒');
+    now = 2000;
+    expect(c.tick(2000), 550, reason: 'max(400*1.15, 400+150) = 550');
+    expect(c.targetKbps, 550);
+    c.dispose();
+  });
 }

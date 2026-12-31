@@ -159,7 +159,15 @@ Future<void> _close(WidgetTester tester) async {
 }
 
 void main() {
-  setUpAll(() => I18n.init('zh'));
+  setUpAll(() {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    I18n.init('zh');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel('com.llfbandit.record/messages'),
+          (call) async => null,
+        );
+  });
 
   testWidgets('the picture is the page: no app bar, chrome only as overlays', (
     tester,
@@ -293,6 +301,28 @@ void main() {
     await tester.tap(find.text('适应'));
     await tester.pump();
     expect(transform.value.getMaxScaleOnAxis(), closeTo(1.0, 1e-9));
+    await _close(tester);
+  });
+
+  testWidgets('放大后显示快捷复位按钮与 5 档灵敏度芯片', (tester) async {
+    await _open(tester);
+    final transform = tester
+        .widget<InteractiveViewer>(find.byType(InteractiveViewer))
+        .transformationController!;
+    expect(find.byKey(const ValueKey('rs-zoom-reset-quick')), findsNothing);
+    await _rail(tester, 'more');
+    for (final chip in const ['0.5×', '0.75×', '1.0×', '1.35×', '1.75×']) {
+      expect(find.text(chip), findsOneWidget);
+    }
+    await tester.tap(find.text('2×'));
+    await tester.pump();
+    expect(transform.value.getMaxScaleOnAxis(), closeTo(2.0, 0.01));
+    expect(find.text('200% · 复位'), findsOneWidget);
+    expect(find.byKey(const ValueKey('rs-zoom-reset-quick')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('rs-zoom-reset-quick')));
+    await tester.pump();
+    expect(transform.value.getMaxScaleOnAxis(), closeTo(1.0, 1e-9));
+    expect(find.byKey(const ValueKey('rs-zoom-reset-quick')), findsNothing);
     await _close(tester);
   });
 

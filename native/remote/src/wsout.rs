@@ -17,6 +17,10 @@ pub trait WsOut: Send + Sync {
     fn buffered(&self) -> usize;
     /// 入队就返回（H.264 的帧走这条：Dropping 由 buffered() 决定）。
     fn try_send(&self, data: Bytes) -> bool;
+    /// 高优先级二进制帧（T_PONG / T_CONFIG）：优先于普通视频帧队列写出。
+    fn try_send_priority(&self, data: Bytes) -> bool {
+        self.try_send(data)
+    }
     /// 入队并等写进 socket（RFB 是字节流，读端要跟着写完成暂停）。
     fn send(&self, data: Bytes) -> BoxFuture<'static, bool>;
     fn send_text(&self, text: String) -> bool;
@@ -44,6 +48,7 @@ struct CloseState {
 }
 
 pub struct WsChannel {
+    prio_tx: mpsc::UnboundedSender<OutMsg>,
     tx: mpsc::UnboundedSender<OutMsg>,
     queued: Arc<AtomicUsize>,
     open: Arc<AtomicBool>,
@@ -55,6 +60,7 @@ pub fn spawn(socket: WebSocket) -> (Arc<WsChannel>, mpsc::UnboundedReceiver<Inco
     let (sink, stream) = socket.split();
     let (in_tx, in_rx) = mpsc::unbounded_channel::<Incoming>();
     spawn_reader(stream, in_tx);
+    let (prio_tx, prio_rx) = mpsc::unbounded_channel::<OutMsg>();
     let (tx, rx) = mpsc::unbounded_channel::<OutMsg>();
     let queued = Arc::new(AtomicUsize::new(0));
     let open = Arc::new(AtomicBool::new(true));
@@ -62,9 +68,17 @@ pub fn spawn(socket: WebSocket) -> (Arc<WsChannel>, mpsc::UnboundedReceiver<Inco
     let task_queued = queued.clone();
     let task_open = open.clone();
     let task_close = close.clone();
-    tokio::spawn(write_loop(sink, rx, task_queued, task_open, task_close));
+    tokio::spawn(write_loop(
+        sink,
+        prio_rx,
+        rx,
+        task_queued,
+        task_open,
+        task_close,
+    ));
     (
         Arc::new(WsChannel {
+            prio_tx,
             tx,
             queued,
             open,
@@ -74,10 +88,39 @@ pub fn spawn(socket: WebSocket) -> (Arc<WsChannel>, mpsc::UnboundedReceiver<Inco
     )
 }
 
+async fn write_out_msg<S>(sink: &mut S, message: OutMsg, task_queued: &AtomicUsize) -> bool
+where
+    S: Sink<Message> + Unpin,
+{
+    match message {
+        OutMsg::Bin(data) => {
+            let len = data.len();
+            let sent = sink.send(Message::Binary(data)).await.is_ok();
+            sub_queued(task_queued, len);
+            sent
+        }
+        OutMsg::Text(text) => {
+            let len = text.len();
+            let sent = sink.send(Message::Text(text.into())).await.is_ok();
+            sub_queued(task_queued, len);
+            sent
+        }
+        OutMsg::Ack(data, ack) => {
+            let len = data.len();
+            let sent = sink.send(Message::Binary(data)).await;
+            sub_queued(task_queued, len);
+            let ok = sent.is_ok();
+            let _ = ack.send(ok);
+            ok
+        }
+    }
+}
+
 /// 写任务主体。抽成泛型是为了单测能塞假 sink 真跑并发 —— 真的 `WebSocket` 在
 /// 测试里造不出来，而「先 send 后记账」的回绕只在高并发下才暴露。
 async fn write_loop<S>(
     mut sink: S,
+    mut prio_rx: mpsc::UnboundedReceiver<OutMsg>,
     mut rx: mpsc::UnboundedReceiver<OutMsg>,
     task_queued: Arc<AtomicUsize>,
     task_open: Arc<AtomicBool>,
@@ -85,6 +128,7 @@ async fn write_loop<S>(
 ) where
     S: Sink<Message> + Unpin,
 {
+    let mut prio_open = true;
     loop {
         tokio::select! {
             biased;
@@ -97,31 +141,19 @@ async fn write_loop<S>(
                 }
                 break;
             }
+            message = prio_rx.recv(), if prio_open => {
+                let Some(message) = message else {
+                    prio_open = false;
+                    continue;
+                };
+                if !write_out_msg(&mut sink, message, &task_queued).await {
+                    task_open.store(false, Ordering::SeqCst);
+                    break;
+                }
+            }
             message = rx.recv() => {
                 let Some(message) = message else { break };
-                let result = match message {
-                    OutMsg::Bin(data) => {
-                        let len = data.len();
-                        let sent = sink.send(Message::Binary(data)).await.is_ok();
-                        sub_queued(&task_queued, len);
-                        sent
-                    }
-                    OutMsg::Text(text) => {
-                        let len = text.len();
-                        let sent = sink.send(Message::Text(text.into())).await.is_ok();
-                        sub_queued(&task_queued, len);
-                        sent
-                    }
-                    OutMsg::Ack(data, ack) => {
-                        let len = data.len();
-                        let sent = sink.send(Message::Binary(data)).await;
-                        sub_queued(&task_queued, len);
-                        let ok = sent.is_ok();
-                        let _ = ack.send(ok);
-                        ok
-                    }
-                };
-                if !result {
+                if !write_out_msg(&mut sink, message, &task_queued).await {
                     task_open.store(false, Ordering::SeqCst);
                     break;
                 }
@@ -205,6 +237,14 @@ impl WsOut for WsChannel {
         enqueue(&self.queued, &self.tx, OutMsg::Bin(data), len)
     }
 
+    fn try_send_priority(&self, data: Bytes) -> bool {
+        if !self.is_open() {
+            return false;
+        }
+        let len = data.len();
+        enqueue(&self.queued, &self.prio_tx, OutMsg::Bin(data), len)
+    }
+
     fn send(&self, data: Bytes) -> BoxFuture<'static, bool> {
         if !self.is_open() {
             return Box::pin(async { false });
@@ -222,7 +262,7 @@ impl WsOut for WsChannel {
             return false;
         }
         let len = text.len();
-        enqueue(&self.queued, &self.tx, OutMsg::Text(text), len)
+        enqueue(&self.queued, &self.prio_tx, OutMsg::Text(text), len)
     }
 
     fn close(&self, code: u16, reason: &str) {
@@ -282,6 +322,45 @@ mod tests {
         }
     }
 
+    /// 带闸门的假 sink：先挡住写任务，把普通帧和高优帧都塞进队列后再放行，检验出队优先级。
+    struct GatedSink {
+        gate: Arc<AtomicBool>,
+        waker: Arc<Mutex<Option<std::task::Waker>>>,
+        items: Arc<Mutex<Vec<Message>>>,
+    }
+
+    impl Sink<Message> for GatedSink {
+        type Error = std::io::Error;
+
+        fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            if self.gate.load(Ordering::SeqCst) {
+                Poll::Ready(Ok(()))
+            } else {
+                *self.waker.lock().unwrap() = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+
+        fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            self.items.lock().unwrap().push(item);
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
     #[test]
     fn queued_subtraction_saturates_instead_of_wrapping() {
         let queued = AtomicUsize::new(0);
@@ -321,11 +400,13 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
+            let (prio_tx, prio_rx) = mpsc::unbounded_channel();
             let (tx, rx) = mpsc::unbounded_channel();
             let queued = Arc::new(AtomicUsize::new(0));
             let open = Arc::new(AtomicBool::new(true));
             let close = Arc::new(CloseState::default());
             let ws = Arc::new(WsChannel {
+                prio_tx,
                 tx,
                 queued: queued.clone(),
                 open: open.clone(),
@@ -334,6 +415,7 @@ mod tests {
             let sent = Arc::new(AtomicUsize::new(0));
             tokio::spawn(write_loop(
                 CountingSink { sent: sent.clone() },
+                prio_rx,
                 rx,
                 queued.clone(),
                 open,
@@ -365,5 +447,79 @@ mod tests {
             assert_eq!(queued.load(Ordering::SeqCst), 0);
             assert_eq!(sent.load(Ordering::SeqCst), THREADS * PER);
         });
+    }
+
+    #[tokio::test]
+    async fn priority_frames_and_text_bypass_queued_video_frames() {
+        let (prio_tx, prio_rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let open = Arc::new(AtomicBool::new(true));
+        let close = Arc::new(CloseState::default());
+        let ws = Arc::new(WsChannel {
+            prio_tx,
+            tx,
+            queued: queued.clone(),
+            open: open.clone(),
+            close: close.clone(),
+        });
+
+        let gate = Arc::new(AtomicBool::new(false));
+        let waker = Arc::new(Mutex::new(None));
+        let items = Arc::new(Mutex::new(Vec::new()));
+        tokio::spawn(write_loop(
+            GatedSink {
+                gate: gate.clone(),
+                waker: waker.clone(),
+                items: items.clone(),
+            },
+            prio_rx,
+            rx,
+            queued.clone(),
+            open,
+            close,
+        ));
+
+        // 第一条普通帧会被 write_loop 立刻取出并卡在 GatedSink::poll_ready 上；
+        // 后续普通帧和高优帧全部排在各自 channel 里。
+        assert!(ws.try_send(Bytes::from_static(b"v0")));
+        tokio::task::yield_now().await;
+        assert!(ws.try_send(Bytes::from_static(b"v1")));
+        assert!(ws.try_send(Bytes::from_static(b"v2")));
+        assert!(ws.try_send_priority(Bytes::from_static(b"pong")));
+        assert!(ws.send_text("{\"t\":\"rtc-ice\"}".to_string()));
+        assert_eq!(ws.buffered(), 2 + 2 + 2 + 4 + 15);
+
+        gate.store(true, Ordering::SeqCst);
+        if let Some(w) = waker.lock().unwrap().take() {
+            w.wake();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while items.lock().unwrap().len() < 5 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(ws.buffered(), 0);
+        let labels: Vec<String> = items
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|m| match m {
+                Message::Binary(b) => format!("bin:{}", String::from_utf8_lossy(b)),
+                Message::Text(t) => format!("txt:{t}"),
+                _ => "other".to_string(),
+            })
+            .collect();
+        // v0 已在 poll_ready 中占坑，随后 pong 与 rtc-ice 必须插队到 v1/v2 之前。
+        assert_eq!(
+            labels,
+            vec![
+                "bin:v0",
+                "bin:pong",
+                "txt:{\"t\":\"rtc-ice\"}",
+                "bin:v1",
+                "bin:v2",
+            ]
+        );
     }
 }

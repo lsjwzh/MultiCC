@@ -304,7 +304,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     onPinch: _pinchView,
     onCursor: (s, pressed) => _cursorMark.value = s == null
         ? null
-        : _CursorMark(s, pressed, arrow: true),
+        : _CursorMark(s, pressed, arrow: _mouseMode),
     onHold: () => HapticFeedback.selectionClick(),
     onRightUsed: () {
       if (mounted) setState(() => _rightOnce = false);
@@ -358,8 +358,9 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   /// 虚拟鼠标独立识别自身触摸；页面负责与舞台协调按键所有权。
   late final RemoteTouchController _pad = RemoteTouchController(
     onPointer: _emitPointer,
-    onCursor: (s, pressed) =>
-        _cursorMark.value = s == null ? null : _CursorMark(s, pressed),
+    onCursor: (s, pressed) => _cursorMark.value = s == null
+        ? null
+        : _CursorMark(s, pressed, arrow: true),
     onHold: () => HapticFeedback.selectionClick(),
     onRightUsed: () {
       if (mounted) setState(() => _rightOnce = false);
@@ -474,7 +475,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
           setState(() {
             _podVisible = pod;
             _mouseMode = prefs.getBool(_mouseModePref) ?? false;
-            _padGain = gain.clamp(0.5, 2.0);
+            _padGain = gain.clamp(0.4, 2.0);
             _podCorner = switch (corner) {
               'topLeft' => RemotePodCorner.topLeft,
               'topRight' => RemotePodCorner.topRight,
@@ -662,7 +663,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
       }
     }
     _lastFrameAt = now;
-    _decoder.add(fb, source.width, source.height);
+    _decoder.add(fb, source.width, source.height, copy: !_svc.h264Active);
   }
 
   DateTime? _lastFrameAt;
@@ -763,6 +764,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
       ..source = geo.src
       ..visible = _visibleSource(geo.src)
       ..viewScale = _xform.value.getMaxScaleOnAxis()
+      ..sensitivity = _padGain
       // 只看时只平移视野，避免抬指后画出一个不能移动的本地鼠标。
       ..mode = _canInput && _mouseMode
           ? RemoteTouchMode.trackpad
@@ -786,7 +788,8 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
       ..viewScale = _xform.value.getMaxScaleOnAxis()
       ..mode = RemoteTouchMode.trackpad
       ..inputEnabled = _canInput
-      ..motionGain = _padGain / _xform.value.getMaxScaleOnAxis()
+      ..motionGain = 1.0 / _xform.value.getMaxScaleOnAxis()
+      ..sensitivity = _padGain
       ..rightOnce = _rightOnce;
   }
 
@@ -1164,7 +1167,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     _hudTimer?.cancel();
     final wasOff = !_hudOn;
     if (wasOff) setState(() => _hudOn = true);
-    _hudTimer = Timer(const Duration(seconds: 4), () {
+    _hudTimer = Timer(const Duration(milliseconds: 2500), () {
       if (!mounted) return;
       setState(() => _hudOn = false);
     });
@@ -1718,6 +1721,14 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
         onPressed: _readRemoteClipboard,
         icon: const Icon(Icons.download_rounded, size: 20),
       ),
+      if (_zoomed || _svc.region != null)
+        IconButton(
+          key: const ValueKey('rs-zoom-reset-quick'),
+          color: const Color(0xff92caff),
+          tooltip: t('rsZoomReset'),
+          onPressed: _resetZoom,
+          icon: const Icon(Icons.fit_screen_rounded, size: 20),
+        ),
     ],
   );
 
@@ -2264,19 +2275,18 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
       _switchLine(t('rsRailLeft'), _railLeft, _toggleRailSide),
       const SizedBox(height: 6),
       _panelLine(t('rsPodGain')),
-      Row(
+      Wrap(
+        spacing: 6,
+        runSpacing: 6,
         children: [
-          for (final gain in const [0.7, 1.0, 1.4]) ...[
-            _gainChip(
-              gain == 0.7
-                  ? t('rsGainSlow')
-                  : gain == 1.0
-                  ? t('rsGainNormal')
-                  : t('rsGainFast'),
-              gain,
-            ),
-            const SizedBox(width: 6),
-          ],
+          for (final entry in const [
+            ('0.5×', 0.5),
+            ('0.75×', 0.75),
+            ('1.0×', 1.0),
+            ('1.35×', 1.35),
+            ('1.75×', 1.75),
+          ])
+            _gainChip(entry.$1, entry.$2),
         ],
       ),
       const SizedBox(height: 4),
@@ -2310,7 +2320,11 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     final active = (_padGain - gain).abs() < 0.01;
     return OutlinedButton(
       onPressed: () {
-        setState(() => _padGain = gain);
+        setState(() {
+          _padGain = gain;
+          _touch.sensitivity = gain;
+          _pad.sensitivity = gain;
+        });
         SharedPreferences.getInstance()
             .then((prefs) => prefs.setDouble(_podGainPref, gain))
             .catchError((Object _) => false);
@@ -2558,13 +2572,14 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
                 CustomPaint(painter: _ScreenPainter(img), size: Size.infinite),
                 // 本地光标 / 落点：不等往返就跟手（IgnorePointer，不抢手势）
                 IgnorePointer(
-                  child: ValueListenableBuilder<_CursorMark?>(
-                    valueListenable: _cursorMark,
-                    builder: (context, mark, _) => CustomPaint(
+                  child: AnimatedBuilder(
+                    animation: Listenable.merge([_cursorMark, _xform]),
+                    builder: (context, _) => CustomPaint(
                       painter: _CursorPainter(
-                        mark,
+                        _cursorMark.value,
                         source.width.toDouble(),
                         source.height.toDouble(),
+                        viewScale: _xform.value.getMaxScaleOnAxis(),
                       ),
                       size: Size.infinite,
                     ),
@@ -2631,7 +2646,9 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
       _clampingView = false;
     }
     _stageGeo = (vp: vp, offX: offX, offY: offY, dw: dw, dh: dh);
-    _keepViewInBounds();
+    if (!_clampingView) {
+      _onZoomUpdate(vp, offX, offY, dw, dh, inBuild: true);
+    }
     return Stack(
       children: [
         Positioned.fill(
@@ -2739,7 +2756,16 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     if (mounted) setState(() {});
   }
 
-  void _onZoomUpdate(Size vp, double offX, double offY, double dw, double dh) {
+  bool _zoomSyncScheduled = false;
+
+  void _onZoomUpdate(
+    Size vp,
+    double offX,
+    double offY,
+    double dw,
+    double dh, {
+    bool inBuild = false,
+  }) {
     final m = _xform.value;
     final s = m.getMaxScaleOnAxis();
     double clampAxis(double t, double off, double len, double vlen) {
@@ -2752,21 +2778,43 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
 
     final tx = clampAxis(m.entry(0, 3), offX, dw, vp.width);
     final ty = clampAxis(m.entry(1, 3), offY, dh, vp.height);
-    _clampingView = true;
-    try {
-      _xform.value = Matrix4.identity()
-        ..translate(tx, ty)
-        ..scale(s);
-    } finally {
-      _clampingView = false;
+    final next = Matrix4.identity()
+      ..translate(tx, ty)
+      ..scale(s);
+    if (next != m) {
+      _clampingView = true;
+      try {
+        _xform.value = next;
+      } finally {
+        _clampingView = false;
+      }
     }
     final zoomed = s > 1.01;
     final pct = (s * 100).round();
     if (mounted && (zoomed != _zoomed || _zoomPct != pct)) {
-      setState(() {
-        _zoomed = zoomed;
-        _zoomPct = pct;
-      });
+      if (inBuild) {
+        if (!_zoomSyncScheduled) {
+          _zoomSyncScheduled = true;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            _zoomSyncScheduled = false;
+            if (!mounted) return;
+            final curS = _xform.value.getMaxScaleOnAxis();
+            final curZoomed = curS > 1.01;
+            final curPct = (curS * 100).round();
+            if (curZoomed != _zoomed || _zoomPct != curPct) {
+              setState(() {
+                _zoomed = curZoomed;
+                _zoomPct = curPct;
+              });
+            }
+          });
+        }
+      } else {
+        setState(() {
+          _zoomed = zoomed;
+          _zoomPct = pct;
+        });
+      }
     }
   }
 
@@ -2779,9 +2827,10 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   }
 
   Widget _zoomBadge(Size vp, double offX, double offY, double dw, double dh) {
+    final pad = MediaQuery.paddingOf(context);
     return Positioned(
-      top: 10,
-      right: 10,
+      top: pad.top + 8,
+      right: pad.right + 10,
       child: Semantics(
         label: t('rsZoomReset'),
         button: true,
@@ -2793,17 +2842,31 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
             _onZoomUpdate(vp, offX, offY, dw, dh);
           },
           child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
             decoration: BoxDecoration(
-              color: const Color(0xCC161b26),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: const Color(0xFF2a3242)),
+              color: const Color(0xD9161b26),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: const Color(0xFF3a465c)),
             ),
-            child: Text(
-              _svc.region != null
-                  ? t('rsZoomFull', {'pct': '$_zoomPct'})
-                  : '$_zoomPct%',
-              style: const TextStyle(fontSize: 11.5, color: Color(0xFFdce6f1)),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(
+                  Icons.fit_screen_rounded,
+                  size: 14,
+                  color: Color(0xFF92caff),
+                ),
+                const SizedBox(width: 5),
+                Text(
+                  _svc.region != null
+                      ? t('rsZoomFull', {'pct': '$_zoomPct'})
+                      : '$_zoomPct% · 复位',
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    color: Color(0xFFdce6f1),
+                  ),
+                ),
+              ],
             ),
           ),
         ),

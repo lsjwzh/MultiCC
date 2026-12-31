@@ -126,7 +126,7 @@ void main() {
       fakeAsync((clock) {
         final r = _Rig(mode: mode);
         r.down(1, 100, 50);
-        clock.elapse(const Duration(milliseconds: 399));
+        clock.elapse(const Duration(milliseconds: 259));
         expect(r.holds, 0);
         clock.elapse(const Duration(milliseconds: 1));
         expect(r.holds, 1);
@@ -372,5 +372,89 @@ void main() {
       expect(events.last, (0, 300, 100));
       c.reset();
     });
+  });
+
+  test('12px 拇指轻微抖动仍识别为点击，不误判成滑动', () {
+    final r = _Rig();
+    r.down(1, 100, 50);
+    r.move(1, 112, 50);
+    r.up(1, 112, 50);
+    expect(r.pans, isEmpty);
+    expect(r.events, [(1, 200, 100), (0, 200, 100)]);
+    r.c.reset();
+  });
+
+  test('双指间距很小时捏合缩放被平滑钳制，不会单帧跳变 2 倍', () {
+    final r = _Rig();
+    r.down(1, 100, 80);
+    r.down(2, 124, 80);
+    r.move(1, 88, 80);
+    r.move(2, 136, 80);
+    expect(r.pinches, isNotEmpty);
+    expect(r.pinches.first, greaterThan(1.0));
+    expect(r.pinches.first, lessThanOrEqualTo(1.22));
+    r.up(1, 88, 80);
+    r.up(2, 136, 80);
+    r.c.reset();
+  });
+
+  test('鼠标模式时间戳扎堆不引起光标跳变，sensitivity 按比例缩放位移', () {
+    final r = _Rig(mode: RemoteTouchMode.trackpad);
+    r.c.seedCursor(const Offset(200, 100));
+    r.c.down(1, const Offset(100, 50), const Offset(100, 50), Duration.zero);
+    r.c.move(
+      1,
+      const Offset(116, 50),
+      const Offset(116, 50),
+      const Duration(milliseconds: 50),
+    );
+    final beforeBunch = r.c.cursor.dx;
+    // 0.5ms 扎堆事件不应触发极限加速
+    r.c.move(
+      1,
+      const Offset(118, 50),
+      const Offset(118, 50),
+      const Duration(microseconds: 50500),
+    );
+    expect(r.c.cursor.dx - beforeBunch, closeTo(4.0, 0.2));
+    r.c.up(
+      1,
+      const Offset(118, 50),
+      const Offset(118, 50),
+      const Duration(milliseconds: 60),
+    );
+
+    double measureStep(double sens) {
+      r.c.sensitivity = sens;
+      r.c.seedCursor(const Offset(200, 100));
+      r.c.down(2, const Offset(100, 50), const Offset(100, 50), Duration.zero);
+      r.c.move(
+        2,
+        const Offset(116, 50),
+        const Offset(116, 50),
+        const Duration(milliseconds: 50),
+      );
+      final start = r.c.cursor.dx;
+      r.c.move(
+        2,
+        const Offset(126, 50),
+        const Offset(126, 50),
+        const Duration(milliseconds: 100),
+      );
+      final moved = r.c.cursor.dx - start;
+      r.c.up(
+        2,
+        const Offset(126, 50),
+        const Offset(126, 50),
+        const Duration(milliseconds: 110),
+      );
+      return moved;
+    }
+
+    final slow = measureStep(0.5);
+    final fast = measureStep(1.5);
+    expect(slow, closeTo(10.0, 0.2));
+    expect(fast, closeTo(30.0, 0.2));
+    r.c.reset();
   });
 }
