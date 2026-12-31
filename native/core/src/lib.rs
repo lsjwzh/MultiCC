@@ -218,6 +218,7 @@ pub mod background_hold;
 pub mod bridge_gateway;
 pub mod code_revision;
 pub mod cross_machine_dispatch;
+pub mod desktop_fast;
 pub mod desktop_guard;
 pub mod desktop_release;
 pub mod egress_plugin;
