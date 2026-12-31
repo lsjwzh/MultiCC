@@ -2195,7 +2195,7 @@ class _AirTasksViewState extends State<AirTasksView>
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 10, 12, 0),
+          padding: const EdgeInsets.fromLTRB(12, 6, 8, 4),
           child: Row(
             children: [
               Expanded(
@@ -2206,6 +2206,7 @@ class _AirTasksViewState extends State<AirTasksView>
               ),
               if (directory != null && !directory.external) ...[
                 IconButton(
+                  style: _directoryToolStyle,
                   key: const ValueKey('air-directory-memo'),
                   tooltip: '备忘',
                   icon: const Icon(Icons.edit_note_rounded),
@@ -2226,6 +2227,7 @@ class _AirTasksViewState extends State<AirTasksView>
                   },
                 ),
                 IconButton(
+                  style: _directoryToolStyle,
                   key: const ValueKey('air-directory-artifacts'),
                   tooltip: '本目录产物',
                   icon: const Icon(Icons.inventory_2_outlined),
@@ -2242,6 +2244,7 @@ class _AirTasksViewState extends State<AirTasksView>
                   ),
                 ),
                 IconButton(
+                  style: _directoryToolStyle,
                   key: const ValueKey('air-directory-schedules'),
                   tooltip: '定时任务',
                   icon: const Icon(Icons.alarm_rounded),
@@ -2491,7 +2494,7 @@ class _AirTasksViewState extends State<AirTasksView>
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         slivers: [
           SliverPadding(
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 0),
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
             sliver: SliverToBoxAdapter(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2500,6 +2503,8 @@ class _AirTasksViewState extends State<AirTasksView>
                     tasks: all,
                     counts: data?.taskStats[_directoryId],
                     worktreeCount: directory?.worktreeCount ?? 0,
+                    // 路径接在横条下面那行小字后面；有工作区卡时写在卡的抬头行上。
+                    footer: worktrees == null ? directory?.path : null,
                     // 统计卡就是一颗快速筛选键：点它 = 按这个状态筛清单。点完回到
                     // 第 1 页 —— 换了筛选条件还停在旧页码，看到的往往是空的。
                     onFilter: (filter) => setState(() {
@@ -2510,9 +2515,10 @@ class _AirTasksViewState extends State<AirTasksView>
                       _taskSearch.clear();
                     }),
                   ),
-                  const SizedBox(height: 18),
+                  const SizedBox(height: 8),
                   if (worktrees != null)
                     AirWorkspaceCard(
+                      path: directory?.path ?? '',
                       lifecycle: worktrees,
                       pushState: _directoryPushState,
                       idleMs: data?.worktreePolicy.idleMs ?? 0,
@@ -2524,26 +2530,13 @@ class _AirTasksViewState extends State<AirTasksView>
                       onCommit: () => _commitMainCheckout(directory!),
                       onShowDirty: () => _showDirtyFiles(directory!),
                     ),
-                  if (directory != null)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 12),
-                      child: Text(
-                        directory.path,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: AppColors.faint,
-                          fontSize: 11.5,
-                        ),
-                      ),
-                    ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 8),
                 ],
               ),
             ),
           ),
           SliverPadding(
-            padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
             sliver: _buildTaskPanelSliver(
               tasks: tasks,
               all: all,
@@ -2594,37 +2587,29 @@ class _AirTasksViewState extends State<AirTasksView>
       },
     );
 
-    // 一页装得下：整张卡按内容自然高度，表头不钉（同 Web，`.is-paged` 不生效）。
+    // 一页装得下：表头不钉（同 Web，`.is-paged` 不生效），按内容自然高度。
+    // 表头自己是一块、行直接摆在页面上（同钉住时的形状）—— 不再是一张卡里
+    // 装着表头和行：卡里套卡只是在每一行外头再包一层边框和内边距。
     if (pageCount <= 1) {
       return SliverToBoxAdapter(
-        child: Container(
-          key: const ValueKey('air-directory-task-card'),
-          decoration: BoxDecoration(
-            color: AppColors.panel,
-            borderRadius: BorderRadius.circular(AppColors.radiusCard),
-            border: Border.all(color: AppColors.line),
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              head,
-              AirDirectoryTaskPanelBody(
-                loading: _data?.indexed == true && _directoryPage == null,
-                rows: _pageRows(tasks),
-                page: page,
-                pageCount: pageCount,
-                onPage: _changeTaskPage,
-                rowBuilder: _directoryTaskTile,
-              ),
-            ],
-          ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _PinnedCardTop(child: head),
+            AirDirectoryTaskPanelBody(
+              loading: _data?.indexed == true && _directoryPage == null,
+              rows: _pageRows(tasks),
+              page: page,
+              pageCount: pageCount,
+              onPage: _changeTaskPage,
+              rowBuilder: _directoryTaskTile,
+            ),
+          ],
         ),
       );
     }
 
-    // 分页：表头钉住，主体至少铺满一屏（一个滚动口高 − 表头高），圆角跟着拆到
-    // 头/尾两块上（卡片不再整体裁剪 —— 钉住时表头已经跑出卡片的裁剪范围）。
+    // 分页：表头钉住，主体至少铺满一屏（一个滚动口高 − 表头高）。
     return _PinnedTaskPanelSliver(
       head: head,
       headKey: _taskHeadKey,
@@ -2765,6 +2750,16 @@ class _AirToolButton extends StatelessWidget {
   }
 }
 
+/// 目录页顶部那三颗工具键（备忘 / 产物 / 定时任务）。默认的 IconButton 一步
+/// 48px，连带把 Chat / Terminal 那一行也撑到 48px；收到 36px，和切换条同高。
+final _directoryToolStyle = IconButton.styleFrom(
+  padding: EdgeInsets.zero,
+  minimumSize: const Size(36, 36),
+  maximumSize: const Size(36, 36),
+  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+  iconSize: 20,
+);
+
 /// 目录首页顶部那道 Chat / Terminal 切换（Web `public/air.html` 的 `#directory-mode`）。
 ///
 /// 排在整个目录页的最前面 —— 切哪一类都不用先去侧栏里找一遍。默认 Chat：模式由
@@ -2780,7 +2775,7 @@ class _DirectoryModeSwitch extends StatelessWidget {
     return Container(
       key: const ValueKey('air-directory-mode'),
       child: Container(
-        padding: const EdgeInsets.all(3),
+        padding: const EdgeInsets.all(2),
         decoration: BoxDecoration(
           color: AppColors.bg,
           border: Border.all(color: AppColors.line),
@@ -2834,7 +2829,7 @@ class _DirectoryModeButton extends StatelessWidget {
         onTap: onTap,
         borderRadius: BorderRadius.circular(8),
         child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 8),
+          padding: const EdgeInsets.symmetric(vertical: 6),
           decoration: BoxDecoration(
             color: selected ? AppColors.panel : null,
             borderRadius: BorderRadius.circular(8),

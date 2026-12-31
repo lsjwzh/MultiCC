@@ -158,6 +158,42 @@ void main() {
     });
   }
 
+  testWidgets('手机宽度：五格并成一条横条，不再占三行', (tester) async {
+    // 390px 的屏上「2 + 2 + 1」三行卡要 294px，比任务表头还高，进目录页第一屏
+    // 一条任务都露不出来。五格并排，整块（连下面那行说明）不到 70px。
+    tester.view.physicalSize = const Size(390, 932);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: AirDirectoryStats(tasks: tasks, worktreeCount: 2)),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final names = ['running', 'needsMe', 'error', 'today', 'all'];
+    final rects = {
+      for (final name in names)
+        name: tester.getRect(find.byKey(ValueKey('air-stat-$name'))),
+    };
+    // 同一行：顶边、底边都对齐。
+    expect(rects.values.map((r) => r.top).toSet(), hasLength(1));
+    expect(rects.values.map((r) => r.bottom).toSet(), hasLength(1));
+    // 横着排满：格与格之间只隔 1px 竖线，不重叠、不留缝。
+    for (var i = 1; i < names.length; i++) {
+      expect(rects[names[i]]!.left, rects[names[i - 1]]!.right + 1);
+    }
+    // 两端只让出横条自己的 1px 边框。
+    expect(rects['running']!.left, 1);
+    expect(rects['all']!.right, 389);
+    // 整块（横条 + 下面那行说明）不到 70px。
+    expect(tester.getSize(find.byType(AirDirectoryStats)).height, lessThan(70));
+    // 两句说明挪到横条下面那一行小字，字没丢。
+    expect(find.text('今天跑完的任务'), findsOneWidget);
+    expect(find.text('1 个已归档 · 2 个 WT'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('目录统计格：等我处理数字 = airTaskNeedsMe；被忽略的异常只退出汇总', (tester) async {
     final waiting = task('waiting', runState: 'waiting');
     final ignoredError = AirTask(

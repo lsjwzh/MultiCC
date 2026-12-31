@@ -17,6 +17,7 @@ class AirWorkspaceCard extends StatefulWidget {
   const AirWorkspaceCard({
     super.key,
     required this.lifecycle,
+    this.path = '',
     this.pushState,
     this.idleMs = 0,
     this.busy = false,
@@ -29,6 +30,9 @@ class AirWorkspaceCard extends StatefulWidget {
   });
 
   final AirWorktreeLifecycle lifecycle;
+
+  /// 目录路径：收起时写在抬头行的右侧（目录首页从前在卡下面另起一行写它）。
+  final String path;
 
   /// 「推送」：主检出有未推送提交且有远端时出现。null = 不提供（测试/只读）。
   final VoidCallback? onPush;
@@ -75,7 +79,7 @@ class _AirWorkspaceCardState extends State<AirWorkspaceCard> {
     final git = w.pushState;
     return Container(
       key: const ValueKey('air-directory-workspace'),
-      margin: const EdgeInsets.only(bottom: 14),
+      margin: const EdgeInsets.only(bottom: 6),
       decoration: BoxDecoration(
         color: AppColors.panel,
         borderRadius: BorderRadius.circular(AppColors.radiusCard),
@@ -88,35 +92,42 @@ class _AirWorkspaceCardState extends State<AirWorkspaceCard> {
             key: const ValueKey('air-workspace-toggle'),
             onTap: () => setState(() => _collapsed = !_collapsed),
             borderRadius: BorderRadius.circular(AppColors.radiusCard),
+            // 收起时就是一行 36px 的矮条：左边标题、右边目录路径。从前抬头是
+            // 「WORKSPACE / 工作区」两行字，路径另起一行摆在这张卡下面，两处
+            // 加起来一百来 px，只为说「工作区 + 一条路径」。
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(14, 11, 8, 4),
+              padding: EdgeInsets.fromLTRB(
+                14,
+                _collapsed ? 6 : 10,
+                8,
+                _collapsed ? 6 : 4,
+              ),
               child: Row(
                 children: [
-                  const Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'WORKSPACE',
-                          style: TextStyle(
-                            color: AppColors.faint,
-                            fontSize: 10.5,
-                            letterSpacing: 0.6,
-                          ),
-                        ),
-                        SizedBox(height: 2),
-                        Text(
-                          '工作区',
-                          key: ValueKey('air-workspace-heading'),
-                          style: TextStyle(
-                            color: AppColors.text,
-                            fontSize: 14,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ],
+                  Text(
+                    '工作区',
+                    key: ValueKey('air-workspace-heading'),
+                    style: TextStyle(
+                      color: AppColors.text,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
+                  const SizedBox(width: 10),
+                  if (_collapsed && w.path.isNotEmpty)
+                    Expanded(
+                      child: Text(
+                        w.path,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: AppColors.faint,
+                          fontSize: 11,
+                        ),
+                      ),
+                    )
+                  else
+                    const Spacer(),
                   Icon(
                     _collapsed
                         ? Icons.keyboard_arrow_down_rounded
@@ -127,9 +138,7 @@ class _AirWorkspaceCardState extends State<AirWorkspaceCard> {
               ),
             ),
           ),
-          if (_collapsed)
-            const SizedBox(height: 8)
-          else ...[
+          if (!_collapsed) ...[
             // 上半格：代码状态。GitStatusRow 自己知道哪些字段有得说（分支 / 未推送 /
             // 未提交），这里只决定「这一格摆不摆」。
             if (git != null && git.available)

@@ -679,6 +679,47 @@ void main() {
     client.close();
   });
 
+  testWidgets('目录首页 390px：滚动口留给任务行，不被容器和留白吃掉', (tester) async {
+    // 用户截图（390 宽、一页装不下的目录）：钉住的表头 178px、一行任务 90px，
+    // 滚动口里只放得下 3 条。表头、行高、进页首条任务的位置各自封顶，涨回去
+    // 就是在把任务挤出屏幕。
+    final settings = await _settings();
+    final client = _manyTasksClient(count: 25);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AirTasksView(settings: settings, httpClient: client),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await openDirectory(tester, 'd1');
+    // 25 条按消息时间倒序，一页 20 条：第 1 页的头一行是 t25。
+    final viewportTop = tester
+        .getTopLeft(find.byKey(const ValueKey('air-directory-page-scroll')))
+        .dy;
+    // 刚进页面（没滚）：统计横条 + 表头加起来，第一条任务离滚动口顶不到
+    // 300px（从前 539px —— 第一屏一条任务都看不见）。
+    final firstTile = find.byKey(const ValueKey('air-directory-task-t25'));
+    expect(tester.getTopLeft(firstTile).dy - viewportTop, lessThan(300));
+    // 钉住后一直占着滚动口的表头：不到 100px（从前 178px）。
+    expect(
+      tester
+          .getSize(find.byKey(const ValueKey('air-directory-task-panel-head')))
+          .height,
+      lessThan(100),
+    );
+    // 一行任务：不到 80px（从前一行 90px、两行 110px）。
+    expect(tester.getSize(firstTile).height, lessThan(80));
+    // 行宽用满页面：左右各只留 12px（从前卡里套卡，一行 322px）。
+    expect(tester.getSize(firstTile).width, greaterThan(360));
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    client.close();
+  });
+
   testWidgets('清单不再按屏宽截断：八条都在，抬头说 8 / 8，翻页条不出现', (tester) async {
     final settings = await _settings();
     final client = _manyTasksClient();
