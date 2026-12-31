@@ -218,15 +218,18 @@ extension _AirMobileShell on _AirTasksViewState {
       backgroundColor: AppColors.bg,
       appBar: AppBar(
         automaticallyImplyLeading: false,
+        toolbarHeight: 46,
         titleSpacing: 12,
         // 控制台里这个按钮是本页任务清单的项目筛选（原「最近任务」页那一个，
         // 两页合并后搬到这里）；其余页面照旧是切换当前项目。
         title: InkWell(
           key: const ValueKey('air-mobile-project-picker'),
-          onLongPress: SpacesScope.maybeOf(context) == null ? null : () {
-            HapticFeedback.mediumImpact();
-            SpacesScope.maybeOf(context)?.enterOverview();
-          },
+          onLongPress: SpacesScope.maybeOf(context) == null
+              ? null
+              : () {
+                  HapticFeedback.mediumImpact();
+                  SpacesScope.maybeOf(context)?.enterOverview();
+                },
           onTap: () =>
               unawaited(_mobileProjects(listFilter: _mode == _AirMode.console)),
           child: Row(
@@ -251,8 +254,9 @@ extension _AirMobileShell on _AirTasksViewState {
                     ),
                     Text(
                       widget.settings.isMachineScoped
-                        ? '● ${widget.settings.machineName}'
-                        : SpacesScope.maybeOf(context)?.activeMachine.name ?? widget.settings.host,
+                          ? '● ${widget.settings.machineName}'
+                          : SpacesScope.maybeOf(context)?.activeMachine.name ??
+                                widget.settings.host,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
@@ -314,7 +318,10 @@ extension _AirMobileShell on _AirTasksViewState {
               }
             },
             itemBuilder: (_) => [
-              PopupMenuItem(value: 'archive-inactive', child: Text(t('airArchiveInactive'))),
+              PopupMenuItem(
+                value: 'archive-inactive',
+                child: Text(t('airArchiveInactive')),
+              ),
               const PopupMenuItem(value: 'search', child: Text('搜索目录与任务')),
               const PopupMenuItem(value: 'library', child: Text('工作目录库')),
               const PopupMenuItem(
@@ -424,7 +431,7 @@ extension _AirMobileShell on _AirTasksViewState {
                 ),
               ),
             NavigationBar(
-              height: 68,
+              height: 54,
               // 三项：控制台 / 定时任务 / 工作目录。原来的「最近任务」已并进控制台
               // 下段的整份清单（三个入口功能重叠，用户拍板合并）。「工作目录」
               // 10-17 改版收进 ⋯ 菜单后摸不到入口，用户以为功能被删了，所以留在

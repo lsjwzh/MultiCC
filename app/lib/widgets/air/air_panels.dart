@@ -768,9 +768,9 @@ class AirDirectoryStats extends StatelessWidget {
                 ),
               ),
               Padding(
-                padding: const EdgeInsets.only(top: 4, left: 2),
+                padding: const EdgeInsets.only(top: 2, left: 2),
                 child: Wrap(
-                  spacing: 10,
+                  spacing: 8,
                   children: [
                     for (final note in notes)
                       Text(
@@ -885,7 +885,7 @@ class _StatTile extends StatelessWidget {
       return InkWell(
         onTap: onTap,
         child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
+          padding: const EdgeInsets.symmetric(vertical: 3, horizontal: 4),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -915,7 +915,7 @@ class _StatTile extends StatelessWidget {
                 value,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: _valueStyle.copyWith(fontSize: 15, height: 1.15),
+                style: _valueStyle.copyWith(fontSize: 14, height: 1.1),
               ),
             ],
           ),
@@ -1135,10 +1135,12 @@ class _AirQuickComposerState extends State<AirQuickComposer> {
     // 新任务默认从「最近用过的那套」起步，那套常常是某份预设的池子：药丸要
     // 说出预设名，所以先把跨端共享的预设表取回来，取到/变了就重画。
     runConfigPresetCatalog.addListener(_onPresetCatalog);
-    unawaited(refreshRunConfigPresetCatalog(
-      settings: widget.settings,
-      httpClient: widget.httpClient,
-    ));
+    unawaited(
+      refreshRunConfigPresetCatalog(
+        settings: widget.settings,
+        httpClient: widget.httpClient,
+      ),
+    );
     _voice = VoiceComposerController(
       settings: widget.settings,
       target: _controller,
@@ -1481,10 +1483,10 @@ class _AirQuickComposerState extends State<AirQuickComposer> {
     return Container(
       decoration: BoxDecoration(
         color: AppColors.panel,
-        borderRadius: BorderRadius.circular(AppColors.radiusPanel),
+        borderRadius: BorderRadius.circular(AppColors.radiusPill),
         border: Border.all(color: AppColors.line),
       ),
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       child: Row(
         children: [
           IconButton(
@@ -1617,9 +1619,13 @@ class _AirQuickComposerState extends State<AirQuickComposer> {
                           _runtimeDirty = true;
                         }),
                 ),
-              AirEmployeePicker(settings: widget.settings, httpClient: widget.httpClient,
-                value: _employee, enabled: !widget.busy,
-                onChanged: (employee) => setState(() => _employee = employee)),
+              AirEmployeePicker(
+                settings: widget.settings,
+                httpClient: widget.httpClient,
+                value: _employee,
+                enabled: !widget.busy,
+                onChanged: (employee) => setState(() => _employee = employee),
+              ),
               Tooltip(
                 message: '新任务的角色上下文（写入第一条消息）',
                 child: _Pill(
@@ -1632,9 +1638,14 @@ class _AirQuickComposerState extends State<AirQuickComposer> {
               ),
             ],
           ),
-          if (_employee != null) Padding(padding: const EdgeInsets.only(top: 6),
-            child: Text('🔒 ${_employee!['name']} · ${t('airEmpPrompt')}',
-              style: const TextStyle(fontSize: 11.5, color: AppColors.muted))),
+          if (_employee != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                '🔒 ${_employee!['name']} · ${t('airEmpPrompt')}',
+                style: const TextStyle(fontSize: 11.5, color: AppColors.muted),
+              ),
+            ),
           if (_attachments.isNotEmpty || _uploading || _attachError.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 8),
@@ -1769,10 +1780,7 @@ class _AirQuickComposerState extends State<AirQuickComposer> {
                     maxLines: 2,
                     minLines: 1,
                     maxLength: UnattendedState.maxGoalLength,
-                    style: const TextStyle(
-                      color: AppColors.text,
-                      fontSize: 13,
-                    ),
+                    style: const TextStyle(color: AppColors.text, fontSize: 13),
                     decoration: const InputDecoration(
                       hintText: '目标（留空 = 用上面这段任务正文）',
                       hintStyle: TextStyle(
@@ -1794,10 +1802,7 @@ class _AirQuickComposerState extends State<AirQuickComposer> {
                     enabled: !widget.busy,
                     maxLines: 4,
                     minLines: 2,
-                    style: const TextStyle(
-                      color: AppColors.text,
-                      fontSize: 13,
-                    ),
+                    style: const TextStyle(color: AppColors.text, fontSize: 13),
                     decoration: const InputDecoration(
                       hintText: '判断标准，一行一条（可选，最多 12 条）',
                       hintStyle: TextStyle(

@@ -205,7 +205,9 @@ class _AirTasksViewState extends State<AirTasksView>
 
   /// 打开 Air 就落在控制台（Web 那边裸 `/air` 也落这一页）。第一眼要看到的是
   /// 「有什么在跑、有什么在等我」，而不是某一个目录里的对话。
-  late _AirMode _mode = widget.settings.machineDirectoryId == null ? _AirMode.console : _AirMode.tasks;
+  late _AirMode _mode = widget.settings.machineDirectoryId == null
+      ? _AirMode.console
+      : _AirMode.tasks;
   // 手机控制台下段清单按哪个目录看（null = 全部项目）。这只是那一页的筛选，不改
   // [_directoryId]（原「最近任务」页的目录筛选，两页合并后归控制台）。
   String? _mobileConsoleDir;
@@ -866,9 +868,7 @@ class _AirTasksViewState extends State<AirTasksView>
             unawaited(_refresh());
             if (!firstMessageSent && firstMessageError != null) {
               messenger?.showSnackBar(
-                SnackBar(
-                  content: Text('任务已创建，但第一条消息未确认送达：$firstMessageError'),
-                ),
+                SnackBar(content: Text('任务已创建，但第一条消息未确认送达：$firstMessageError')),
               );
             }
             return PendingChatResolution(
@@ -1533,9 +1533,13 @@ class _AirTasksViewState extends State<AirTasksView>
     final uri = Uri.parse(widget.settings.buildHttpUrl('/air')).replace(
       queryParameters: {
         'view': 'overview',
-        if (widget.settings.isMachineScoped) 'machine': widget.settings.machineId!,
-        if (widget.settings.isMachineScoped) 'machineName': widget.settings.machineName!,
-        if (widget.settings.isMachineScoped && widget.settings.machineOrigin.isNotEmpty) 'machineOrigin': widget.settings.machineOrigin,
+        if (widget.settings.isMachineScoped)
+          'machine': widget.settings.machineId!,
+        if (widget.settings.isMachineScoped)
+          'machineName': widget.settings.machineName!,
+        if (widget.settings.isMachineScoped &&
+            widget.settings.machineOrigin.isNotEmpty)
+          'machineOrigin': widget.settings.machineOrigin,
         if (widget.settings.token.isNotEmpty) 'token': widget.settings.token,
       },
     );
@@ -1635,7 +1639,9 @@ class _AirTasksViewState extends State<AirTasksView>
       _openSchedules();
       return;
     }
-    if (destination == WorkspaceDestination.goal && openMachineGoalPage(context, widget.settings)) return;
+    if (destination == WorkspaceDestination.goal &&
+        openMachineGoalPage(context, widget.settings))
+      return;
     final handler = widget.onOpenDestination;
     _closeDrawer();
     if (handler != null) {
@@ -1646,7 +1652,10 @@ class _AirTasksViewState extends State<AirTasksView>
       Navigator.of(context).push(
         MaterialPageRoute<void>(
           builder: (_) => switch (destination) {
-            WorkspaceDestination.employees => AirEmployeesScreen(settings: widget.settings, httpClient: widget.httpClient),
+            WorkspaceDestination.employees => AirEmployeesScreen(
+              settings: widget.settings,
+              httpClient: widget.httpClient,
+            ),
             WorkspaceDestination.docs => DocsRegistryScreen(
               settings: widget.settings,
             ),
@@ -1675,13 +1684,15 @@ class _AirTasksViewState extends State<AirTasksView>
     // 「最近」会掉出列表，pin 不会 —— 这两件事必须分开。
     for (final id in data.taskPins) {
       final task = data.taskOf(id);
-      if (task != null && task.status != 'archived' && seen.add(task.id)) rows.add(task);
+      if (task != null && task.status != 'archived' && seen.add(task.id))
+        rows.add(task);
     }
-    final recent = data.tasks.where((task) => task.status != 'archived').toList()
-      ..sort((a, b) {
-        final primary = b.lastMessageAt.compareTo(a.lastMessageAt);
-        return primary != 0 ? primary : a.id.compareTo(b.id);
-      });
+    final recent =
+        data.tasks.where((task) => task.status != 'archived').toList()
+          ..sort((a, b) {
+            final primary = b.lastMessageAt.compareTo(a.lastMessageAt);
+            return primary != 0 ? primary : a.id.compareTo(b.id);
+          });
     for (final task in recent) {
       if (rows.length >= 30) break;
       if (seen.add(task.id)) rows.add(task);
@@ -1898,29 +1909,35 @@ class _AirTasksViewState extends State<AirTasksView>
         ),
         onOpenPush: () =>
             _push((_) => PushSettingsScreen(settings: widget.settings)),
-        onLogout: widget.settings.isMachineScoped ? null : () => unawaited(
-          confirmAirLogout(
-            context,
-            onLogout: () async {
-              _closeDrawer();
-              // 宿主先拿到手：等令牌清完再去找 Navigator 就太晚了，那中间隔着一个
-              // 异步口。
-              final navigator = Navigator.of(context, rootNavigator: true);
-              await _ops.logout();
-              if (!mounted) return;
-              // 整个壳都换掉：连接设置那一页接上之后，这一棵树上所有的会话、
-              // socket 和轮询都该跟着结束。
-              unawaited(
-                navigator.pushAndRemoveUntil(
-                  MaterialPageRoute<void>(
-                    builder: (_) => SetupScreen(settings: widget.settings),
-                  ),
-                  (route) => false,
+        onLogout: widget.settings.isMachineScoped
+            ? null
+            : () => unawaited(
+                confirmAirLogout(
+                  context,
+                  onLogout: () async {
+                    _closeDrawer();
+                    // 宿主先拿到手：等令牌清完再去找 Navigator 就太晚了，那中间隔着一个
+                    // 异步口。
+                    final navigator = Navigator.of(
+                      context,
+                      rootNavigator: true,
+                    );
+                    await _ops.logout();
+                    if (!mounted) return;
+                    // 整个壳都换掉：连接设置那一页接上之后，这一棵树上所有的会话、
+                    // socket 和轮询都该跟着结束。
+                    unawaited(
+                      navigator.pushAndRemoveUntil(
+                        MaterialPageRoute<void>(
+                          builder: (_) =>
+                              SetupScreen(settings: widget.settings),
+                        ),
+                        (route) => false,
+                      ),
+                    );
+                  },
                 ),
-              );
-            },
-          ),
-        ),
+              ),
         onOpenVoiceCall: widget.onOpenVoiceCall,
         onAdvancedModeChanged: widget.settings.setAdvancedMode,
       ),
@@ -2057,7 +2074,10 @@ class _AirTasksViewState extends State<AirTasksView>
               }
             },
             itemBuilder: (context) => [
-              PopupMenuItem(value: 'archive-inactive', child: Text(t('airArchiveInactive'))),
+              PopupMenuItem(
+                value: 'archive-inactive',
+                child: Text(t('airArchiveInactive')),
+              ),
               const PopupMenuItem(value: 'search', child: Text('搜索目录与任务')),
               const PopupMenuItem(value: 'library', child: Text('工作目录库')),
               const PopupMenuItem(
@@ -2195,7 +2215,7 @@ class _AirTasksViewState extends State<AirTasksView>
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(12, 6, 8, 4),
+          padding: const EdgeInsets.fromLTRB(12, 2, 8, 2),
           child: Row(
             children: [
               Expanded(
@@ -2265,7 +2285,7 @@ class _AirTasksViewState extends State<AirTasksView>
           SafeArea(
             top: false,
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
               child: KeyedSubtree(
                 key: _tourComposerKey,
                 child: AirQuickComposer(
@@ -2427,7 +2447,9 @@ class _AirTasksViewState extends State<AirTasksView>
       cli: result.cli,
       dirId: dirId,
       cwd: dirPath,
-      label: result.label?.isNotEmpty == true ? result.label : t('terminalCreating'),
+      label: result.label?.isNotEmpty == true
+          ? result.label
+          : t('terminalCreating'),
       createdAt: DateTime.now(),
     );
     await Navigator.of(context).push(
@@ -2494,7 +2516,7 @@ class _AirTasksViewState extends State<AirTasksView>
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         slivers: [
           SliverPadding(
-            padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+            padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
             sliver: SliverToBoxAdapter(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2515,7 +2537,7 @@ class _AirTasksViewState extends State<AirTasksView>
                       _taskSearch.clear();
                     }),
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 4),
                   if (worktrees != null)
                     AirWorkspaceCard(
                       path: directory?.path ?? '',
@@ -2530,7 +2552,7 @@ class _AirTasksViewState extends State<AirTasksView>
                       onCommit: () => _commitMainCheckout(directory!),
                       onShowDirty: () => _showDirtyFiles(directory!),
                     ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 4),
                 ],
               ),
             ),
@@ -2754,10 +2776,10 @@ class _AirToolButton extends StatelessWidget {
 /// 48px，连带把 Chat / Terminal 那一行也撑到 48px；收到 36px，和切换条同高。
 final _directoryToolStyle = IconButton.styleFrom(
   padding: EdgeInsets.zero,
-  minimumSize: const Size(36, 36),
-  maximumSize: const Size(36, 36),
+  minimumSize: const Size(32, 32),
+  maximumSize: const Size(32, 32),
   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-  iconSize: 20,
+  iconSize: 19,
 );
 
 /// 目录首页顶部那道 Chat / Terminal 切换（Web `public/air.html` 的 `#directory-mode`）。
@@ -2829,7 +2851,7 @@ class _DirectoryModeButton extends StatelessWidget {
         onTap: onTap,
         borderRadius: BorderRadius.circular(8),
         child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 6),
+          padding: const EdgeInsets.symmetric(vertical: 4),
           decoration: BoxDecoration(
             color: selected ? AppColors.panel : null,
             borderRadius: BorderRadius.circular(8),

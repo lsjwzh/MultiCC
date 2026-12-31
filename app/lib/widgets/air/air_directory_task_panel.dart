@@ -197,7 +197,7 @@ class AirDirectoryTaskPanelHead extends StatelessWidget {
 
   Widget _buildHeading(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 4, 12, 2),
+      padding: const EdgeInsets.fromLTRB(12, 3, 10, 2),
       // 一行两块：左「全部任务」，右「排序键 + 计数」，中间自动撑开。右边这一组
       // 按自然宽度摆 —— Wrap 交给它的是整行宽，不是「左边剩下的那一半」。从前
       // 两边各包一层 Flexible 平分宽度：390px 的屏上右半只剩 160 来 px，两颗排序
@@ -251,7 +251,7 @@ class AirDirectoryTaskPanelHead extends StatelessWidget {
   /// 而它只作用于搜索 —— 改成贴在搜索框左边的矮键，三件筛选同一行。
   Widget _buildFilters(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.fromLTRB(14, 6, 14, 6),
+      padding: const EdgeInsets.fromLTRB(10, 4, 10, 4),
       decoration: const BoxDecoration(
         color: AppColors.bgSoft,
         border: Border(bottom: BorderSide(color: AppColors.line)),
@@ -336,9 +336,9 @@ class AirDirectoryTaskPanelHead extends StatelessWidget {
 
 /// 筛选行三件控件统一 36px 高（默认内边距是 40px）：钉住的表头每省 1px 都归
 /// 任务行。下拉键自带 24px 的定高，所以上下内边距比搜索框少 3px。
-const _fieldPadding = EdgeInsets.symmetric(horizontal: 10, vertical: 8);
-const _dropdownPadding = EdgeInsets.symmetric(horizontal: 10, vertical: 6);
-const _fieldHeight = 36.0;
+const _fieldPadding = EdgeInsets.symmetric(horizontal: 8, vertical: 6);
+const _dropdownPadding = EdgeInsets.symmetric(horizontal: 8, vertical: 4);
+const _fieldHeight = 32.0;
 
 /// 状态下拉的宽度：放得下最长的那档「进行中与待处理」（13px × 7 字）+ 箭头。
 const _statusWidth = 136.0;
@@ -507,12 +507,12 @@ class AirDirectoryTaskPanelBody extends StatelessWidget {
             key: const ValueKey('air-directory-task-scroll'),
             // 行自己就是卡片：外面不再套一层带内边距的卡（从前是「卡里套卡」，
             // 左右各吃掉 34px，390px 的屏上一行只剩 322px）。
-            padding: const EdgeInsets.only(top: 8, bottom: 8),
+            padding: const EdgeInsets.only(top: 6, bottom: 6),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 for (var index = 0; index < rows.length; index++) ...[
-                  if (index > 0) const SizedBox(height: 6),
+                  if (index > 0) const SizedBox(height: 5),
                   rowBuilder(rows[index]),
                 ],
               ],

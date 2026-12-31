@@ -79,7 +79,7 @@ class _AirWorkspaceCardState extends State<AirWorkspaceCard> {
     final git = w.pushState;
     return Container(
       key: const ValueKey('air-directory-workspace'),
-      margin: const EdgeInsets.only(bottom: 6),
+      margin: const EdgeInsets.only(bottom: 2),
       decoration: BoxDecoration(
         color: AppColors.panel,
         borderRadius: BorderRadius.circular(AppColors.radiusCard),
