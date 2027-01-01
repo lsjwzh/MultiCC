@@ -250,6 +250,8 @@ services/openrouter-usage/
 
 # Scratch directory: throwaway files (screenshots, dumps) must never be committed
 /tmp/
+/.tmp_*
+.tmp_*
 
 # local release build cache
 .release-target/
