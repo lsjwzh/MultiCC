@@ -489,7 +489,7 @@ async fn answer(app: &Arc<App>, ctx: &RequestCtx, route: Route, body: &Value) ->
             call(
                 app,
                 ctx,
-                json!({"op":"topics","infer":route == Route::TopicsPost}),
+                json!({"op":"topics","infer":route == Route::TopicsPost,"body":body}),
                 AIR,
                 false,
             )

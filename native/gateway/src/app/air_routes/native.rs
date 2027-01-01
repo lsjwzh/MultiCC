@@ -1494,7 +1494,7 @@ async fn create_task(app: &Arc<App>, request: Value) -> Result<Value> {
 
 pub(super) async fn call(app: &Arc<App>, request: Value) -> Result<Value> {
     if request["op"] == "topics" {
-        return topics::run(app, request["infer"] == true).await;
+        return topics::run(app, request["infer"] == true, &request["body"]).await;
     }
     if request["op"] == "reconcile" {
         return evidence::reconcile(app, request).await;

@@ -49,10 +49,11 @@
       topics.get(id).ids.push(taskId);
     }
     // The title and topic arrive together in the Air delta. Show both now,
-    // even if the background historical index is still on an older revision.
+    // unless custom clustering overrides inline topics.
+    const overrideInline = result.overrideInline === true;
     for (const task of liveTasks) {
       if (task.status === 'archived') taken.add(task.id);
-      else if (task.aiTopic) add('topic:' + task.aiTopic.toLowerCase(), task.aiTopic, task.id);
+      else if (!overrideInline && task.aiTopic) add('topic:' + task.aiTopic.toLowerCase(), task.aiTopic, task.id);
     }
     for (const group of result.groups || []) {
       const id = 'topic:' + group.name.toLowerCase();
@@ -70,11 +71,11 @@
     function later(delay) {
       timer = schedule(() => { timer = null; sync(current); }, delay);
     }
-    async function request(infer) {
+    async function request(infer, body) {
       running = true;
       if (!infer) { requested = current; lastRead = Date.now(); }
       try {
-        const next = await api('/api/air/topics', infer ? {} : undefined);
+        const next = await api('/api/air/topics', infer ? (body || {}) : undefined);
         if (next.state === 'busy') {
           later(3000);
           return;
@@ -108,7 +109,15 @@
       requested = undefined;
       lastRead = 0;
     }
-    return { sync, refresh, invalidate, result: () => result };
+    async function recluster(payload = {}) {
+      if (running) return false;
+      if (timer !== null) { clearTimeout(timer); timer = null; }
+      result = { ...result, state: 'loading' };
+      repaint();
+      await request(true, { ...payload, recluster: true, infer: false });
+      return result.state !== 'failed';
+    }
+    return { sync, refresh, invalidate, recluster, result: () => result };
   }
 
   function create({ make, action, t, repaint, notice, api, active, configure, refreshTasks }) {
@@ -361,10 +370,101 @@
         return button;
       };
       nav.replaceChildren(choice('', t('airAdminAllTasks'), stats?.all?.total));
+      function openPromptDialog(currentResult) {
+        const presets = Array.isArray(currentResult.presets) && currentResult.presets.length
+          ? currentResult.presets
+          : [
+            { id: 'goal', name: t('airTopicPresetGoal'), prompt: '' },
+            { id: 'stage', name: t('airTopicPresetStage'), prompt: '' },
+            { id: 'priority', name: t('airTopicPresetPriority'), prompt: '' },
+            { id: 'architecture', name: t('airTopicPresetArchitecture'), prompt: '' },
+            { id: 'custom', name: t('airTopicPresetCustom'), prompt: '' },
+          ];
+        const labelFor = preset => {
+          const map = {
+            goal: 'airTopicPresetGoal',
+            stage: 'airTopicPresetStage',
+            priority: 'airTopicPresetPriority',
+            architecture: 'airTopicPresetArchitecture',
+            custom: 'airTopicPresetCustom',
+          };
+          return map[preset.id] ? t(map[preset.id]) : (preset.name || preset.id);
+        };
+        const promptFor = id => (presets.find(p => p.id === id)?.prompt || '');
+        const cfg = currentResult.config || {};
+        let selectedPreset = presets.some(p => p.id === cfg.presetId) ? cfg.presetId : presets[0].id;
+        const dialog = make('dialog', null, 'task-folder-dialog task-topic-dialog');
+        const form = make('form');
+        const title = make('h3', t('airTopicPromptTitle'));
+        title.id = 'task-topic-dialog-title';
+        dialog.setAttribute('aria-labelledby', title.id);
+        form.append(title, make('p', t('airTopicPromptHint')));
+        const presetRow = make('div', null, 'task-topic-presets');
+        const textarea = make('textarea', null, 'task-topic-textarea');
+        textarea.rows = 5;
+        textarea.maxLength = 1200;
+        textarea.placeholder = t('airTopicPromptPlaceholder');
+        textarea.setAttribute('aria-label', t('airTopicPromptLabel'));
+        textarea.value = cfg.customPrompt || promptFor(selectedPreset);
+        const presetButtons = [];
+        function paintPresets() {
+          for (const btn of presetButtons) {
+            btn.setAttribute('aria-pressed', String(btn.dataset.preset === selectedPreset));
+          }
+        }
+        for (const preset of presets) {
+          const btn = action(labelFor(preset), () => {
+            selectedPreset = preset.id;
+            textarea.value = promptFor(preset.id);
+            paintPresets();
+            if (preset.id === 'custom') textarea.focus();
+          }, 'task-topic-preset');
+          btn.dataset.preset = preset.id;
+          presetButtons.push(btn);
+          presetRow.append(btn);
+        }
+        paintPresets();
+        const error = make('small', '', 'task-folder-error');
+        error.setAttribute('role', 'alert');
+        form.append(make('small', t('airTopicPromptTemplates')), presetRow, textarea, error);
+        const actions = make('div');
+        const submit = make('button', t('airTopicPromptSave'), 'primary');
+        submit.type = 'submit';
+        actions.append(action(t('cancel'), () => dialog.close()), submit);
+        form.append(actions);
+        form.onsubmit = async event => {
+          event.preventDefault();
+          const textValue = textarea.value.trim();
+          const templatePrompt = promptFor(selectedPreset).trim();
+          const usePreset = selectedPreset !== 'custom' && textValue === templatePrompt;
+          submit.disabled = true;
+          const ok = await ai.recluster({
+            presetId: usePreset ? selectedPreset : 'custom',
+            customPrompt: usePreset ? '' : textValue,
+          });
+          submit.disabled = false;
+          if (ok) dialog.close();
+          else error.textContent = t('airTopicPromptSaveFailed');
+        };
+        dialog.append(form);
+        dialog.onclose = () => dialog.remove();
+        root.document.body.append(dialog);
+        dialog.showModal();
+      }
       if (result) {
+        const header = make('div', null, 'task-topic-header');
         const head = make('strong', t('airTopicHeading'), 'task-topic-heading');
         head.title = t('airTopicHint');
-        nav.append(head);
+        const tools = make('div', null, 'task-topic-tools');
+        const promptBtn = action(t('airTopicPromptBtn'), () => openPromptDialog(result), 'task-topic-tool');
+        promptBtn.title = t('airTopicPromptTitle');
+        const reclusterBtn = action('↻', () => void ai.recluster(), 'task-topic-tool task-topic-recluster');
+        reclusterBtn.title = t('airTopicRecluster');
+        reclusterBtn.setAttribute('aria-label', t('airTopicRecluster'));
+        reclusterBtn.disabled = result.state === 'loading' || result.state === 'disabled';
+        tools.append(promptBtn, reclusterBtn);
+        header.append(head, tools);
+        nav.append(header);
         if (result.state === 'loading' || result.state === 'pending') {
           const status = make('small', result.state === 'loading' ? t('loading')
             : t('airTopicProgress', { n: result.remaining }), 'task-topic-status');

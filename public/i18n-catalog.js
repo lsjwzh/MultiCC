@@ -6151,7 +6151,21 @@ window.MULTICC_I18N_CATALOG = {
     "chatErrWorkspaceBaseBranchMissing": "项目缺少配置的 Git 基准分支（可能项目目录被清空/重新初始化，或分支已被删除/重命名）。请恢复原仓库或重建基准分支，或在 MultiCC 中切换到新的项目目录。",
     "chatErrWorkspaceBranchMissing": "项目中找不到该会话的工作分支（可能仓库已被重新初始化或分支被清理）。请从备份恢复原仓库，或在新的会话中继续。",
     "chatErrWorkspaceWorktreeMissing": "该会话的工作区目录已不存在（可能被手动删除）。请新建会话，或在恢复目录后重试。",
-    "chatErrSessionWorkspaceUnavailable": "该会话的工作区暂时不可用（可能项目目录或 Git 仓库异常）。请检查项目目录是否存在，或稍后重试。"
+    "chatErrSessionWorkspaceUnavailable": "该会话的工作区暂时不可用（可能项目目录或 Git 仓库异常）。请检查项目目录是否存在，或稍后重试。",
+    "airTopicRecluster": "重新聚类",
+    "airTopicPromptBtn": "聚类提示词",
+    "airTopicPromptTitle": "自定义聚类思路",
+    "airTopicPromptHint": "选择模板或按自己的思路描述聚类方式，系统会尽量避免单任务孤立成组。保存后自动重新聚类。",
+    "airTopicPromptTemplates": "提示词模板",
+    "airTopicPromptLabel": "聚类提示词",
+    "airTopicPromptPlaceholder": "例如：按客户项目归类；或者按前端/后端/运维聚类，把零散小任务归入「日常零散」…",
+    "airTopicPromptSave": "保存并重新聚类",
+    "airTopicPromptSaveFailed": "聚类设置保存失败，请稍后重试",
+    "airTopicPresetGoal": "核心目标",
+    "airTopicPresetStage": "行动阶段",
+    "airTopicPresetPriority": "主次优先级",
+    "airTopicPresetArchitecture": "系统边界",
+    "airTopicPresetCustom": "自定义"
   },
   "en": {
     "newDirectory": "New Workspace",
@@ -12304,6 +12318,20 @@ window.MULTICC_I18N_CATALOG = {
     "chatErrWorkspaceBaseBranchMissing": "The configured Git base branch is missing in this project (the repo may have been re-initialized or the branch deleted/renamed). Restore the repo, recreate the base branch, or switch to a new project directory in MultiCC.",
     "chatErrWorkspaceBranchMissing": "This session's worktree branch is missing in the project repository (the repo may have been reset or the branch pruned). Restore from backup or start a new session.",
     "chatErrWorkspaceWorktreeMissing": "This session's worktree folder no longer exists (it may have been manually deleted). Start a new session or restore the directory and retry.",
-    "chatErrSessionWorkspaceUnavailable": "This session's workspace is currently unavailable (the project directory or Git repository may be missing or damaged). Check the project folder or try again."
+    "chatErrSessionWorkspaceUnavailable": "This session's workspace is currently unavailable (the project directory or Git repository may be missing or damaged). Check the project folder or try again.",
+    "airTopicRecluster": "Recluster",
+    "airTopicPromptBtn": "Cluster prompt",
+    "airTopicPromptTitle": "Customize clustering prompt",
+    "airTopicPromptHint": "Pick a template or describe how tasks should be clustered. Single-task orphans are minimized. Saving reclusters tasks automatically.",
+    "airTopicPromptTemplates": "Prompt templates",
+    "airTopicPromptLabel": "Clustering prompt",
+    "airTopicPromptPlaceholder": "e.g. Group by client deliverable, or by Frontend/Backend/Ops, folding misc tasks into Daily Misc…",
+    "airTopicPromptSave": "Save & recluster",
+    "airTopicPromptSaveFailed": "Could not save clustering settings. Try again.",
+    "airTopicPresetGoal": "Core goals",
+    "airTopicPresetStage": "Action stage",
+    "airTopicPresetPriority": "Priority",
+    "airTopicPresetArchitecture": "System boundary",
+    "airTopicPresetCustom": "Custom"
   }
 };

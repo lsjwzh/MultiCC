@@ -136,7 +136,8 @@ class AirTaskActionException implements Exception {
 class AirTaskCapacityException implements Exception {
   const AirTaskCapacityException();
   @override
-  String toString() => '此目录已达到 4096 个活跃任务，且没有可自动淘汰的安全任务。请手动删除或归档旧任务，或查看安全清理清单；草稿已保留。';
+  String toString() =>
+      '此目录已达到 4096 个活跃任务，且没有可自动淘汰的安全任务。请手动删除或归档旧任务，或查看安全清理清单；草稿已保留。';
 }
 
 /// 这行卡在哪：先说容量/租约这类会自己好转的原因，没有才说目录是计划态还是已经
@@ -860,7 +861,12 @@ class AirSession {
 /// 任务的一个角色绑定：名字 + 说明。一个任务最多 8 个，上限由服务端把关
 /// （src/task-shell/role-bindings.js），这里不重复实现一遍。
 class AirRoleBinding {
-  const AirRoleBinding({required this.name, required this.prompt, this.locked = false, this.employeeId});
+  const AirRoleBinding({
+    required this.name,
+    required this.prompt,
+    this.locked = false,
+    this.employeeId,
+  });
 
   final String name;
   final String prompt;
@@ -874,8 +880,12 @@ class AirRoleBinding {
     employeeId: json['employeeId'] as String?,
   );
 
-  Map<String, dynamic> toJson() => {'name': name, 'prompt': prompt,
-    if (locked) 'locked': true, if (employeeId != null) 'employeeId': employeeId};
+  Map<String, dynamic> toJson() => {
+    'name': name,
+    'prompt': prompt,
+    if (locked) 'locked': true,
+    if (employeeId != null) 'employeeId': employeeId,
+  };
 }
 
 /// 任务当前的角色绑定，连同它的版本号。写回时必须带上这个版本 —— 没有它就
@@ -1019,10 +1029,13 @@ class AirService {
   Future<Map<String, dynamic>> readTaskTopics() => _get('/api/air/topics');
 
   // The gateway allows the auxiliary model up to two minutes per batch.
-  Future<Map<String, dynamic>> groupTaskTopics() async => _checked(
+  Future<Map<String, dynamic>> groupTaskTopics({
+    Map<String, dynamic>? body,
+  }) async => _checked(
     await _request(
       'POST',
       '/api/air/topics',
+      body: body,
       timeout: const Duration(seconds: 130),
     ),
   );
@@ -1079,7 +1092,11 @@ class AirService {
     };
     final request = switch (method) {
       'GET' => _http.get(uri, headers: headers),
-      'PATCH' => _http.patch(uri, headers: headers, body: jsonEncode(body ?? {})),
+      'PATCH' => _http.patch(
+        uri,
+        headers: headers,
+        body: jsonEncode(body ?? {}),
+      ),
       'DELETE' =>
         body == null
             ? _http.delete(uri, headers: headers)
@@ -1339,8 +1356,10 @@ class AirService {
   /// 线路目录（员工默认线路下拉用），返回 [{id, appType, name}]。
   Future<List<Map<String, dynamic>>> providerRoutes() async {
     final value = await _get('/api/providers');
-    return (value['providers'] as List? ?? const []).whereType<Map>()
-        .map((e) => Map<String, dynamic>.from(e)).toList();
+    return (value['providers'] as List? ?? const [])
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
   }
 
   Future<Map<String, dynamic>> previewTaskRetention(String dirId) => _get(
@@ -1457,10 +1476,7 @@ class AirService {
     final res = await _get(path);
     final raw = res['employees'];
     if (raw is! List) return const [];
-    return raw
-        .whereType<Map>()
-        .map((e) => e.cast<String, dynamic>())
-        .toList();
+    return raw.whereType<Map>().map((e) => e.cast<String, dynamic>()).toList();
   }
 
   /// 在第一条消息发送前为新任务对应的会话写入 `cliAccounts`（对齐 Web `air.js`：
@@ -1623,16 +1639,19 @@ class AirLocalStore {
   static Future<AirLocalStore> load({String scope = ''}) async =>
       AirLocalStore._(await SharedPreferences.getInstance(), scope);
 
-  List<String> get favorites => _prefs.getStringList(_key(_favoritesKey)) ?? const [];
+  List<String> get favorites =>
+      _prefs.getStringList(_key(_favoritesKey)) ?? const [];
 
-  List<String> get recentTasks => _prefs.getStringList(_key(_recentKey)) ?? const [];
+  List<String> get recentTasks =>
+      _prefs.getStringList(_key(_recentKey)) ?? const [];
 
   String get taskSort =>
       _prefs.getString(_key(_taskSortKey)) == 'visit' ? 'visit' : 'message';
 
   Map<String, int> get taskVisitedAt {
     try {
-      final raw = jsonDecode(_prefs.getString(_key(_visitedKey)) ?? '{}') as Map;
+      final raw =
+          jsonDecode(_prefs.getString(_key(_visitedKey)) ?? '{}') as Map;
       return raw.map(
         (key, value) => MapEntry('$key', (value as num?)?.toInt() ?? 0),
       );
@@ -1643,8 +1662,10 @@ class AirLocalStore {
 
   int visitedAt(String taskId) => taskVisitedAt[taskId] ?? 0;
 
-  Future<void> setTaskSort(String value) =>
-      _prefs.setString(_key(_taskSortKey), value == 'visit' ? 'visit' : 'message');
+  Future<void> setTaskSort(String value) => _prefs.setString(
+    _key(_taskSortKey),
+    value == 'visit' ? 'visit' : 'message',
+  );
 
   /// 收藏最多 5 个；再多就不是「手边」而是另一个目录列表了（同 Web Air 的
   /// `favorites.length < 5`）。

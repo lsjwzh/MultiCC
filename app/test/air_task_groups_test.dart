@@ -376,4 +376,38 @@ void main() {
     await tester.pump(const Duration(seconds: 20));
     expect(requests.length, count);
   });
+
+  testWidgets('prompt template dialog and recluster button post strategy', (
+    tester,
+  ) async {
+    topics['presets'] = [
+      {'id': 'goal', 'name': '核心目标', 'prompt': '按目标聚类'},
+      {'id': 'stage', 'name': '行动阶段', 'prompt': '按阶段聚类'},
+      {'id': 'custom', 'name': '自定义', 'prompt': ''},
+    ];
+    topics['config'] = {'presetId': 'goal', 'customPrompt': ''};
+    await open(tester);
+    expect(find.byKey(const ValueKey('air-topic-prompt-btn')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('air-topic-recluster-btn')),
+      findsOneWidget,
+    );
+    await tap(tester, find.byKey(const ValueKey('air-topic-prompt-btn')));
+    await tap(tester, find.text(t('airTopicPresetStage')));
+    await tap(tester, find.text(t('airTopicPromptSave')));
+    final post = requests.lastWhere(
+      (r) => r.method == 'POST' && r.url.path == '/api/air/topics',
+    );
+    expect(jsonDecode(post.body), {
+      'presetId': 'stage',
+      'customPrompt': '',
+      'recluster': true,
+      'infer': false,
+    });
+    await tap(tester, find.byKey(const ValueKey('air-topic-recluster-btn')));
+    final recluster = requests.lastWhere(
+      (r) => r.method == 'POST' && r.url.path == '/api/air/topics',
+    );
+    expect(jsonDecode(recluster.body), {'recluster': true, 'infer': false});
+  });
 }

@@ -114,12 +114,159 @@ class _GroupBoardState extends State<_GroupBoard> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _readTopics({bool infer = false}) async {
+  List<Map<String, dynamic>> get _topicPresets {
+    final raw = _topics['presets'];
+    if (raw is List && raw.isNotEmpty) {
+      return raw.whereType<Map<String, dynamic>>().toList();
+    }
+    return const [
+      {'id': 'goal', 'name': '核心目标', 'prompt': ''},
+      {'id': 'stage', 'name': '行动阶段', 'prompt': ''},
+      {'id': 'priority', 'name': '主次优先级', 'prompt': ''},
+      {'id': 'architecture', 'name': '系统边界', 'prompt': ''},
+      {'id': 'custom', 'name': '自定义', 'prompt': ''},
+    ];
+  }
+
+  String _presetLabel(String id, [String? fallback]) => switch (id) {
+    'goal' => t('airTopicPresetGoal'),
+    'stage' => t('airTopicPresetStage'),
+    'priority' => t('airTopicPresetPriority'),
+    'architecture' => t('airTopicPresetArchitecture'),
+    'custom' => t('airTopicPresetCustom'),
+    _ => fallback ?? id,
+  };
+
+  Future<void> _reclusterTopics({
+    String? presetId,
+    String? customPrompt,
+  }) async {
+    _batch?.cancel();
+    _batch = null;
+    await _readTopics(
+      infer: true,
+      body: {
+        if (presetId != null) 'presetId': presetId,
+        if (customPrompt != null) 'customPrompt': customPrompt,
+        'recluster': true,
+        'infer': false,
+      },
+    );
+  }
+
+  Future<void> _editTopicPrompt() async {
+    final presets = _topicPresets;
+    final config = _topics['config'] is Map<String, dynamic>
+        ? _topics['config'] as Map<String, dynamic>
+        : const <String, dynamic>{};
+    var selectedPreset = (config['presetId'] as String?) ?? 'goal';
+    if (!presets.any((p) => p['id'] == selectedPreset)) {
+      selectedPreset = presets.first['id'] as String? ?? 'goal';
+    }
+    String promptFor(String id) {
+      final preset = presets.firstWhere(
+        (p) => p['id'] == id,
+        orElse: () => const <String, dynamic>{},
+      );
+      return (preset['prompt'] as String?) ?? '';
+    }
+
+    final savedCustom = (config['customPrompt'] as String?) ?? '';
+    final controller = TextEditingController(
+      text: savedCustom.isNotEmpty ? savedCustom : promptFor(selectedPreset),
+    );
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: Text(t('airTopicPromptTitle')),
+          scrollable: true,
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                t('airTopicPromptHint'),
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 12),
+              Text(
+                t('airTopicPromptTemplates'),
+                style: Theme.of(context).textTheme.labelMedium,
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final preset in presets)
+                    ChoiceChip(
+                      label: Text(
+                        _presetLabel(
+                          preset['id'] as String? ?? '',
+                          preset['name'] as String?,
+                        ),
+                      ),
+                      selected: selectedPreset == preset['id'],
+                      onSelected: (_) {
+                        final id = preset['id'] as String? ?? 'goal';
+                        setDialogState(() {
+                          selectedPreset = id;
+                          controller.text = promptFor(id);
+                        });
+                      },
+                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                key: const ValueKey('air-topic-prompt-input'),
+                controller: controller,
+                minLines: 4,
+                maxLines: 7,
+                maxLength: 1200,
+                decoration: InputDecoration(
+                  labelText: t('airTopicPromptLabel'),
+                  hintText: t('airTopicPromptPlaceholder'),
+                  border: const OutlineInputBorder(),
+                  alignLabelWithHint: true,
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: Text(t('cancel')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(t('airTopicPromptSave')),
+            ),
+          ],
+        ),
+      ),
+    );
+    final textValue = controller.text.trim();
+    controller.dispose();
+    if (confirmed != true || !mounted) return;
+    final templatePrompt = promptFor(selectedPreset).trim();
+    final usePreset = selectedPreset != 'custom' && textValue == templatePrompt;
+    await _reclusterTopics(
+      presetId: usePreset ? selectedPreset : 'custom',
+      customPrompt: usePreset ? '' : textValue,
+    );
+  }
+
+  Future<void> _readTopics({
+    bool infer = false,
+    Map<String, dynamic>? body,
+  }) async {
     if (_readingTopics) return;
     _readingTopics = true;
     try {
       final result = await (infer
-          ? _service.groupTaskTopics()
+          ? _service.groupTaskTopics(body: body)
           : _service.readTaskTopics());
       if (!mounted) return;
       final busy = result['state'] == 'busy';
@@ -467,7 +614,33 @@ class _GroupBoardState extends State<_GroupBoard> with WidgetsBindingObserver {
           style: Theme.of(context).textTheme.bodySmall,
         ),
       ),
-      _heading(t('airTopicHeading')),
+      _heading(
+        t('airTopicHeading'),
+        action: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextButton.icon(
+              key: const ValueKey('air-topic-prompt-btn'),
+              icon: const Icon(Icons.tune_outlined, size: 16),
+              label: Text(t('airTopicPromptBtn')),
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+              ),
+              onPressed: _readingTopics ? null : _editTopicPrompt,
+            ),
+            IconButton(
+              key: const ValueKey('air-topic-recluster-btn'),
+              tooltip: t('airTopicRecluster'),
+              icon: const Icon(Icons.refresh, size: 18),
+              visualDensity: VisualDensity.compact,
+              onPressed: _readingTopics || _topics['state'] == 'disabled'
+                  ? null
+                  : () => _reclusterTopics(),
+            ),
+          ],
+        ),
+      ),
       if (_topics['state'] == 'loading') const LinearProgressIndicator(),
       if (_topics['state'] == 'pending')
         Text(t('airTopicProgress', {'n': '${_topics['remaining']}'})),
