@@ -3,15 +3,14 @@
 //! - **建连 single-flight**：actor 一创建就登记，等待审批期间后来的调用方都排进同
 //!   一次建连。（先连后登记会让并发调用方各连一次 —— 关掉多余的那条也晚了，
 //!   弹窗在建连时就已经弹出来了。）
-//! - **弹窗风暴防护**：审批被拒或超时后，同一个 URL 在冷却期内直接拒绝，不再建连；
-//!   冷却按次数加倍。调用方循环重试正是「刚点了拒绝又弹出来」的来源。调用方可以用
-//!   `force` 绕过（用户刚说「我去点允许」时）。
+//! - **授权失败可立即重试**：本机 Chrome 的授权状态可能在下一次调用前已经改变，
+//!   因此拒绝或超时后不缓存冷却状态，下一次调用直接重新握手。
 //! - 只转发到本机 Chrome：网关替同一用户的任何本地程序建连，没有理由让它去连外网。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 
@@ -21,7 +20,7 @@ use crate::upstream::{self, BrowserSink, BrowserStream, Cmd};
 pub enum Outcome {
     /// Chrome 没在听 / 地址不对：没有弹窗，随时可以重试。
     Unreachable,
-    /// 握手被拒或审批超时：冷却。
+    /// 握手被拒或审批超时。
     Denied,
     /// 曾经就绪，后来断了（Chrome 退出或重启）。
     Closed,
@@ -55,8 +54,6 @@ impl Refusal {
 
 pub struct Settings {
     pub connect_timeout: Duration,
-    pub cooldown_base: Duration,
-    pub cooldown_max: Duration,
     pub allow_remote: bool,
     /// macOS：等建连时委托 MultiCC Agent（`approve-cdp-dialog`）用辅助功能自动点掉「允许远程调试」弹窗；
     /// 点不掉仍走原来的「用户亲手点 / 超时退避」。MULTICC_CDP_AUTO_APPROVE=0 关掉。
@@ -75,8 +72,6 @@ impl Settings {
             connect_timeout: Duration::from_secs(
                 secs("MULTICC_CDP_APPROVAL_TIMEOUT_SECS", 180).max(1),
             ),
-            cooldown_base: Duration::from_secs(secs("MULTICC_CDP_COOLDOWN_SECS", 30)),
-            cooldown_max: Duration::from_secs(600),
             allow_remote: std::env::var("MULTICC_CDP_ALLOW_REMOTE")
                 .map(|v| v.trim() == "1")
                 .unwrap_or(false),
@@ -122,15 +117,9 @@ struct BridgeState {
     info: BridgeClientInfo,
 }
 
-struct Cooldown {
-    until: Instant,
-    strikes: u32,
-}
-
 #[derive(Default)]
 struct Inner {
     actors: HashMap<String, Entry>,
-    cooldowns: HashMap<String, Cooldown>,
     bridge: Option<BridgeState>,
     next_generation: u64,
 }
@@ -185,7 +174,6 @@ impl Pool {
             },
         );
         inner.bridge = Some(BridgeState { generation, info });
-        inner.cooldowns.remove(&key);
         tx
     }
 
@@ -212,7 +200,7 @@ impl Pool {
     }
 
     /// 取（或建）这个 URL 的 actor。
-    pub fn handle(self: &Arc<Self>, url: &str, force: bool) -> Result<mpsc::Sender<Cmd>, Refusal> {
+    pub fn handle(self: &Arc<Self>, url: &str, _force: bool) -> Result<mpsc::Sender<Cmd>, Refusal> {
         validate(url, self.settings.allow_remote)?;
         let key = normalize(url);
         let mut inner = self.lock();
@@ -230,18 +218,6 @@ impl Pool {
                     .into(),
                 retry_after_ms: None,
             });
-        }
-        if let Some(cooldown) = inner.cooldowns.get(&key) {
-            let now = Instant::now();
-            if cooldown.until > now && !force {
-                return Err(Refusal {
-                    code: "chrome_cooldown",
-                    detail: "Chrome refused or ignored the last approval request for this browser. Not asking again yet, \
-                             so the user is not flooded with dialogs; retry later, or pass force when the user is ready to click Allow."
-                        .into(),
-                    retry_after_ms: Some((cooldown.until - now).as_millis() as u64),
-                });
-            }
         }
         inner.next_generation += 1;
         let generation = inner.next_generation;
@@ -300,30 +276,10 @@ impl Pool {
         {
             inner.bridge = None;
         }
-        match outcome {
-            Outcome::Denied => {
-                let strikes = inner.cooldowns.get(key).map(|c| c.strikes + 1).unwrap_or(1);
-                let wait = self
-                    .settings
-                    .cooldown_base
-                    .saturating_mul(1u32 << (strikes - 1).min(10))
-                    .min(self.settings.cooldown_max);
-                crate::log!(
-                    "[{key}] cooling down for {}s (strike {strikes})",
-                    wait.as_secs()
-                );
-                inner.cooldowns.insert(
-                    key.to_string(),
-                    Cooldown {
-                        until: Instant::now() + wait,
-                        strikes,
-                    },
-                );
-            }
-            Outcome::Closed => {
-                inner.cooldowns.remove(key);
-            }
-            Outcome::Unreachable => {}
+        if matches!(outcome, Outcome::Denied) {
+            crate::log!(
+                "[{key}] Chrome authorization failed; the next request may retry immediately"
+            );
         }
     }
 }

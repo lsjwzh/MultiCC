@@ -390,7 +390,7 @@ fn fail_all(waiting: HashMap<ConnId, ConnTx>, code: &str, detail: &str) {
 }
 
 /// 握手失败分两类：Chrome 根本没在听（没弹窗，可以随时重试），和 Chrome 收到了
-/// 但没放行（拒绝、或握手中途被关 —— 用户点了「拒绝」就是这样），后者要冷却。
+/// 但没放行（拒绝、或握手中途被关 —— 用户点了「拒绝」就是这样）。两类都允许立即重试。
 fn classify(error: &tungstenite::Error) -> (&'static str, Outcome) {
     use tungstenite::Error;
     match error {

@@ -149,7 +149,7 @@ page: Sign in — https://example.com/login
 - **`multicc_unavailable`**：连不上 MultiCC 服务端，无法查隔离环境；检查服务或 `MULTICC_BASE_URL`。
 - **`main_not_debuggable`**：主浏览器在运行，但远程调试没开。请用户打开 `chrome://inspect/#remote-debugging` 勾选“Allow remote debugging for this browser instance”（一次即可，重启后仍记得）。不要重启/强杀用户的浏览器。
 - **Chrome 弹“允许远程调试？”**：网关第一次连这台 Chrome 时出现，请用户点一次「允许」。之后不会再弹；如果每条命令都弹，说明有东西绕过了网关直连 Chrome（检查是否有脚本自己连调试端口）。
-- **`chrome_rejected` / `chrome_approval_timeout` / `chrome_cooldown`**：用户拒绝/没应答，网关进入冷却（30s 起按次数加倍）。别循环重试，先问用户。
+- **`chrome_rejected` / `chrome_approval_timeout`**：用户拒绝/没应答时提示处理授权，然后立即重试。本机网关不设置冷却。
 - **`cdp_upstream_closed`**：主浏览器退出或重启了；下一条命令会重新连接（必要时在后台启动它，可能再弹一次授权）。
 - **`gateway_unavailable`**：网关没在运行且找不到二进制。在 MultiCC 会话里运行 mbrowser，或设 `MULTICC_CDP_BIN`。
 - **`main_launch_failed` / `main_missing`**：主浏览器没运行，后台启动失败或找不到 Google Chrome；设 `MBROWSER_MAIN_CHROME` 或请用户自己打开 Chrome。
