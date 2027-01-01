@@ -1,11 +1,12 @@
 //! Session-scoped PTY ownership for interactive and OAuth terminals.
 //! Callers resolve and persist session metadata through the App's shared records.
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
@@ -22,7 +23,15 @@ mod tmux;
 const BACKLOG_BYTES: usize = 512 * 1024;
 const OUTPUT_FRAME: usize = 8192;
 const OUTPUT_DRAIN: Duration = Duration::from_millis(500);
+const TMUX_PROBE_CACHE_TTL: Duration = Duration::from_secs(2);
 pub const TMUX_DETACH_MESSAGE: &str = "tmux client disconnected while its session is still running";
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 
 pub fn is_tmux_detach_exit(exit: &TerminalExit) -> bool {
     exit.error.as_deref() == Some(TMUX_DETACH_MESSAGE)
@@ -131,6 +140,7 @@ pub struct TerminalHandle {
     stop: watch::Sender<Stop>,
     control: mpsc::Sender<Control>,
     output: Arc<Mutex<Output>>,
+    last_activity_ms: Arc<AtomicU64>,
     target: Option<tmux::Target>,
 }
 
@@ -154,6 +164,10 @@ impl TerminalHandle {
 
     pub fn status(&self) -> TerminalStatus {
         self.status.borrow().clone()
+    }
+
+    pub fn last_activity_ms(&self) -> u64 {
+        self.last_activity_ms.load(Ordering::Relaxed)
     }
 
     pub async fn wait(&self) -> TerminalExit {
@@ -212,6 +226,7 @@ struct ManagerState {
     closed: bool,
     sessions: HashMap<String, TerminalHandle>,
     launches: VecDeque<String>,
+    tmux_probe_cache: Option<(Instant, BTreeMap<String, Option<u64>>)>,
 }
 
 #[derive(Clone, Default)]
@@ -275,11 +290,13 @@ impl TerminalManager {
         let (stop, stop_rx) = watch::channel(Stop::Running);
         let (control, control_rx) = mpsc::channel(16);
         let output = Arc::new(Mutex::new(Output::new()));
+        let last_activity_ms = Arc::new(AtomicU64::new(now_ms()));
         let handle = TerminalHandle {
             status,
             stop,
             control,
             output: Arc::clone(&output),
+            last_activity_ms: Arc::clone(&last_activity_ms),
             target: target.clone(),
         };
         {
@@ -287,6 +304,7 @@ impl TerminalManager {
             state.sessions.insert(id.clone(), handle.clone());
             state.launches.retain(|previous| previous != &id);
             state.launches.push_back(id);
+            state.tmux_probe_cache = None;
             // Retain the last 128 completed sessions for late exit listeners.
             let completed = state
                 .launches
@@ -307,7 +325,13 @@ impl TerminalManager {
         }
 
         tokio::spawn(supervise(
-            process, target, stop_rx, control_rx, output, status_tx,
+            process,
+            target,
+            stop_rx,
+            control_rx,
+            output,
+            last_activity_ms,
+            status_tx,
         ));
         Ok(handle)
     }
@@ -376,11 +400,13 @@ impl TerminalManager {
         let (stop, stop_rx) = watch::channel(Stop::Running);
         let (control, control_rx) = mpsc::channel(16);
         let output = Arc::new(Mutex::new(Output::new()));
+        let last_activity_ms = Arc::new(AtomicU64::new(now_ms()));
         let handle = TerminalHandle {
             status,
             stop,
             control,
             output: Arc::clone(&output),
+            last_activity_ms: Arc::clone(&last_activity_ms),
             target: Some(target.clone()),
         };
         {
@@ -388,6 +414,7 @@ impl TerminalManager {
             state.sessions.insert(id.clone(), handle.clone());
             state.launches.retain(|previous| previous != &id);
             state.launches.push_back(id);
+            state.tmux_probe_cache = None;
         }
         tokio::spawn(supervise(
             process,
@@ -395,6 +422,7 @@ impl TerminalManager {
             stop_rx,
             control_rx,
             output,
+            last_activity_ms,
             status_tx,
         ));
         Ok(handle)
@@ -408,8 +436,48 @@ impl TerminalManager {
         self.get(session_id).map(|handle| handle.status())
     }
 
+    /// Return currently live terminal sessions mapped to their last activity timestamp (ms).
+    /// When `include_detached_tmux` is true, also includes surviving detached `multicc-*` tmux
+    /// sessions (via a short TTL cache so high-frequency snapshot polls avoid spawning `tmux`).
+    pub fn live_sessions_sync(&self, include_detached_tmux: bool) -> BTreeMap<String, Option<u64>> {
+        let mut live = BTreeMap::new();
+        let cached_tmux = {
+            let state = self.state.lock().unwrap();
+            for (id, handle) in &state.sessions {
+                if matches!(handle.status(), TerminalStatus::Running { .. }) {
+                    live.insert(id.clone(), Some(handle.last_activity_ms()));
+                }
+            }
+            if include_detached_tmux {
+                state
+                    .tmux_probe_cache
+                    .as_ref()
+                    .filter(|(at, _)| at.elapsed() < TMUX_PROBE_CACHE_TTL)
+                    .map(|(_, sessions)| sessions.clone())
+            } else {
+                None
+            }
+        };
+        if include_detached_tmux {
+            let tmux_sessions = match cached_tmux {
+                Some(cached) => cached,
+                None => {
+                    let probed = tmux::list_live_sessions_sync();
+                    let mut state = self.state.lock().unwrap();
+                    state.tmux_probe_cache = Some((Instant::now(), probed.clone()));
+                    probed
+                }
+            };
+            for (id, activity_ms) in tmux_sessions {
+                live.entry(id).or_insert(activity_ms);
+            }
+        }
+        live
+    }
+
     pub async fn stop(&self, session_id: &str) -> io::Result<Option<TerminalExit>> {
         let _launch = self.launch.lock().await;
+        self.state.lock().unwrap().tmux_probe_cache = None;
         let Some(handle) = self.get(session_id) else {
             return Ok(None);
         };
@@ -431,6 +499,7 @@ impl TerminalManager {
         let running: Vec<_> = {
             let mut state = self.state.lock().unwrap();
             state.closed = true;
+            state.tmux_probe_cache = None;
             state
                 .sessions
                 .values()
@@ -486,6 +555,7 @@ async fn supervise(
     mut stop: watch::Receiver<Stop>,
     mut controls: mpsc::Receiver<Control>,
     output: Arc<Mutex<Output>>,
+    last_activity_ms: Arc<AtomicU64>,
     status: watch::Sender<TerminalStatus>,
 ) {
     let platform::Process {
@@ -495,6 +565,7 @@ async fn supervise(
         ..
     } = process;
     let stream = Arc::clone(&output);
+    let read_activity = Arc::clone(&last_activity_ms);
     let mut reader_task = tokio::spawn(async move {
         let mut bytes = [0; OUTPUT_FRAME];
         loop {
@@ -502,14 +573,17 @@ async fn supervise(
             if count == 0 {
                 return Ok::<_, io::Error>(());
             }
+            read_activity.store(now_ms(), Ordering::Relaxed);
             stream.lock().unwrap().push(&bytes[..count]);
         }
     });
     let resize_target = target.clone();
+    let write_activity = Arc::clone(&last_activity_ms);
     let writer_task = tokio::spawn(async move {
         while let Some(control) = controls.recv().await {
             match control {
                 Control::Write(bytes, reply) => {
+                    write_activity.store(now_ms(), Ordering::Relaxed);
                     let _ = reply.send(writer.write(&bytes).await);
                 }
                 Control::Resize(size, reply) => {

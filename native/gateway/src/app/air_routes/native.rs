@@ -523,6 +523,7 @@ fn project(
     schedules: &std::collections::HashMap<String, crate::app::cron_list::TaskScheduleMeta>,
     merge_cache: Option<&Arc<crate::app::session_merge::Cache>>,
     default_runtime: Option<Value>,
+    live_terminals: &std::collections::BTreeMap<String, Option<u64>>,
     at: f64,
 ) -> Result<(Value, Option<f64>)> {
     let dir_by_id: std::collections::HashMap<&str, &Value> = inputs
@@ -647,14 +648,29 @@ fn project(
     }
     ts_cache.retain_sessions(&seen_sessions);
     cards::sort(&mut tasks);
-    let terminals = inputs.records.values()
+    let terminals = inputs
+        .records
+        .values()
         .filter(|r| r["kind"] == "terminal" && !matches!(text(&r["type"]), "aux" | "gateway"))
-        .map(|r| json!({
-            "id":r["id"],"dirId":r["dirId"],"label":first(&r["label"],&r["id"]),
-            "kind":"terminal","cli":r["cli"],
-            "state":if truth(&r["provider"]) && !truth(&r["proxyRouteToken"]) { "route_dead" } else { "stopped" },
-            "lastActivityAt":null,"createdAt":millis(&r["createdAt"]),
-        })).collect::<Vec<_>>();
+        .map(|r| {
+            let id = text(&r["id"]);
+            let (state, last_activity_at) = match live_terminals.get(id) {
+                Some(Some(ts)) => ("running", json!(ts)),
+                Some(None) => ("running", Value::Null),
+                None => ("stopped", Value::Null),
+            };
+            json!({
+                "id": r["id"],
+                "dirId": r["dirId"],
+                "label": first(&r["label"], &r["id"]),
+                "kind": "terminal",
+                "cli": r["cli"],
+                "state": state,
+                "lastActivityAt": last_activity_at,
+                "createdAt": millis(&r["createdAt"]),
+            })
+        })
+        .collect::<Vec<_>>();
     let last = inputs
         .records
         .values()
@@ -784,6 +800,14 @@ impl Index {
             let history_root = app.data_root.join("chat_history");
             let schedules =
                 crate::app::cron_list::bound_task_schedules(&app.data_root, &app.package_root);
+            let has_terminals = inputs.records.values().any(|r| {
+                r["kind"] == "terminal" && !matches!(text(&r["type"]), "aux" | "gateway")
+            });
+            let live_terminals = if has_terminals {
+                app.terminals.live_sessions_sync(true)
+            } else {
+                std::collections::BTreeMap::new()
+            };
             let (snapshot, deadline) = project(
                 &history_root,
                 &mut self.transcript_ts_cache,
@@ -793,6 +817,7 @@ impl Index {
                 &schedules,
                 Some(&app.session_merge),
                 default_runtime,
+                &live_terminals,
                 now as f64,
             )?;
             let stable = sources::CheapStamp::capture(app, store)?.as_ref() == Some(&cheap)
@@ -1885,6 +1910,7 @@ mod tests {
         };
         let mut ts_cache = LastMessageTsCache::default();
         let no_schedules = std::collections::HashMap::new();
+        let no_terminals = std::collections::BTreeMap::new();
         let (snap1, _) = project(
             &history_root,
             &mut ts_cache,
@@ -1894,6 +1920,7 @@ mod tests {
             &no_schedules,
             None,
             None,
+            &no_terminals,
             4000.0,
         )
         .unwrap();
@@ -1928,6 +1955,7 @@ mod tests {
             &no_schedules,
             None,
             None,
+            &no_terminals,
             5000.0,
         )
         .unwrap();
@@ -2004,6 +2032,7 @@ mod tests {
         };
         let schedules = crate::app::cron_list::bound_task_schedules(&dir, &dir);
         let mut ts_cache = LastMessageTsCache::default();
+        let no_terminals = std::collections::BTreeMap::new();
         let (snap, _) = project(
             &history_root,
             &mut ts_cache,
@@ -2013,6 +2042,7 @@ mod tests {
             &schedules,
             None,
             None,
+            &no_terminals,
             5000.0,
         )
         .unwrap();
@@ -2072,6 +2102,7 @@ mod tests {
             crate::ws_chat_native::provider::provider_names_with_home(&dir, &home);
         let default_rt = default_smart_runtime(&dir, &home, &empty_inputs)
             .expect("default_smart_runtime with two official providers");
+        let no_terminals = std::collections::BTreeMap::new();
         let (empty_snap, _) = project(
             &history_root,
             &mut ts_cache,
@@ -2081,6 +2112,7 @@ mod tests {
             &schedules,
             None,
             Some(default_rt.clone()),
+            &no_terminals,
             5000.0,
         )
         .unwrap();
@@ -2121,6 +2153,7 @@ mod tests {
             &schedules,
             None,
             Some(default_rt),
+            &no_terminals,
             6000.0,
         )
         .unwrap();
@@ -2237,6 +2270,7 @@ mod tests {
             &json!({"mergeReady": true, "dirty": false, "ahead": 3, "behind": 0}),
         );
 
+        let no_terminals = std::collections::BTreeMap::new();
         let (snap, _) = project(
             &history_root,
             &mut ts_cache,
@@ -2246,6 +2280,7 @@ mod tests {
             &schedules,
             Some(&merge_cache),
             None,
+            &no_terminals,
             7000.0,
         )
         .unwrap();
@@ -2263,6 +2298,83 @@ mod tests {
             json!({"dirty": true, "ahead": 2.0})
         );
         assert_eq!(archived["worktreeChanges"], Value::Null);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn air_projection_reports_running_and_stopped_terminals_without_false_route_dead() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-air-terminal-state-{}-{}",
+            std::process::id(),
+            shared::now()
+        ));
+        let history_root = dir.join("chat_history");
+        std::fs::create_dir_all(&history_root).unwrap();
+        let mut store = shared::store(&dir).unwrap();
+        let board = json!({
+            "version": 2,
+            "tasks": [],
+            "events": [],
+            "taskWorkspaces": [],
+            "writerLeases": []
+        });
+        let directories = vec![json!({
+            "id": "dir_1",
+            "name": "multicc",
+            "path": dir.to_string_lossy()
+        })];
+        let sessions = vec![
+            json!({
+                "id": "term_running",
+                "dirId": "dir_1",
+                "kind": "terminal",
+                "cli": "claude",
+                "provider": "2e7e5d6b-9ed4-472b-9d5f-76c0d30de380",
+                "createdAt": "2027-01-01T16:35:46.781Z"
+            }),
+            json!({
+                "id": "term_stopped",
+                "dirId": "dir_1",
+                "kind": "terminal",
+                "cli": "claude",
+                "provider": "2e7e5d6b-9ed4-472b-9d5f-76c0d30de380",
+                "createdAt": "2027-01-01T16:35:46.781Z"
+            }),
+        ];
+        let inputs =
+            Inputs::from_snapshot(&dir, board, sessions, directories, &mut store).unwrap();
+        let lists = sources::AirLists {
+            pins: vec![],
+            todos: vec![],
+            ignores: vec![],
+        };
+        let schedules = std::collections::HashMap::new();
+        let mut ts_cache = LastMessageTsCache::default();
+        let mut live_terminals = std::collections::BTreeMap::new();
+        live_terminals.insert("term_running".to_owned(), Some(1798821433000));
+
+        let (snap, _) = project(
+            &history_root,
+            &mut ts_cache,
+            &mut store,
+            &inputs,
+            &lists,
+            &schedules,
+            None,
+            None,
+            &live_terminals,
+            1798821500000.0,
+        )
+        .unwrap();
+        let terms = snap["sessions"].as_array().unwrap();
+        let running = terms.iter().find(|t| t["id"] == "term_running").unwrap();
+        let stopped = terms.iter().find(|t| t["id"] == "term_stopped").unwrap();
+
+        assert_eq!(running["state"], json!("running"));
+        assert_eq!(running["lastActivityAt"], json!(1798821433000u64));
+        assert_eq!(stopped["state"], json!("stopped"));
+        assert!(stopped["lastActivityAt"].is_null());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

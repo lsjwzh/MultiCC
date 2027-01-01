@@ -303,6 +303,59 @@ pub(super) async fn session_exists(_: &str) -> bool {
 }
 
 #[cfg(unix)]
+pub(super) fn list_live_sessions_sync() -> std::collections::BTreeMap<String, Option<u64>> {
+    let mut live = std::collections::BTreeMap::new();
+    let Ok(output) = std::process::Command::new("tmux")
+        .args([
+            "list-panes",
+            "-a",
+            "-F",
+            "#{session_name}|#{pane_dead}|#{session_activity}",
+        ])
+        .env_remove("TMUX")
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return live;
+    };
+    if !output.status.success() {
+        return live;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        let mut parts = line.splitn(3, '|');
+        let Some(name) = parts.next() else { continue };
+        let Some(dead) = parts.next() else { continue };
+        let activity = parts.next().unwrap_or("");
+        if dead.trim() != "0" {
+            continue;
+        }
+        let Some(id) = name.strip_prefix("multicc-").filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let activity_ms = activity
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|secs| *secs > 0)
+            .map(|secs| secs.saturating_mul(1000));
+        live.entry(id.to_owned())
+            .and_modify(|existing: &mut Option<u64>| {
+                if activity_ms > *existing {
+                    *existing = activity_ms;
+                }
+            })
+            .or_insert(activity_ms);
+    }
+    live
+}
+
+#[cfg(windows)]
+pub(super) fn list_live_sessions_sync() -> std::collections::BTreeMap<String, Option<u64>> {
+    std::collections::BTreeMap::new()
+}
+
+#[cfg(unix)]
 pub(super) async fn attach_existing(
     id: &str,
     size: TerminalSize,

@@ -143,6 +143,7 @@ pub(super) struct CheapStamp {
     orchestration_revision: u64,
     sessions_rev: multicc_core::session_records::RecordRevision,
     dirs_rev: multicc_core::session_records::RecordRevision,
+    running_terminals: Vec<String>,
     history_gen: u64,
     history_dir: Option<(u64, i64)>,
     history_index: Option<(u64, i64)>,
@@ -175,9 +176,39 @@ impl CheapStamp {
             &app.data_root.join("orchestration.sqlite"),
         )
         .unwrap_or(0);
-        let (sessions_rev, dirs_rev) = app
-            .session_records()?
-            .read(|tables| (tables.sessions.revision(), tables.directories.revision()))?;
+        let (sessions_rev, dirs_rev, terminal_ids) = app.session_records()?.read(|tables| {
+            let str_field = |record: &multicc_core::js::JsValue, key: &str| {
+                match record.get(key) {
+                    Some(multicc_core::js::JsValue::String(s)) => Some(s.to_string_lossy()),
+                    _ => None,
+                }
+            };
+            let terminal_ids: Vec<String> = tables
+                .sessions
+                .values()
+                .filter(|record| {
+                    str_field(record, "kind").as_deref() == Some("terminal")
+                        && !matches!(str_field(record, "type").as_deref(), Some("aux" | "gateway"))
+                })
+                .filter_map(|record| str_field(record, "id"))
+                .collect();
+            (
+                tables.sessions.revision(),
+                tables.directories.revision(),
+                terminal_ids,
+            )
+        })?;
+        let running_terminals = if terminal_ids.is_empty() {
+            Vec::new()
+        } else {
+            let live = app.terminals.live_sessions_sync(true);
+            let mut active: Vec<String> = terminal_ids
+                .into_iter()
+                .filter(|id| live.contains_key(id))
+                .collect();
+            active.sort();
+            active
+        };
         let history_root = app.data_root.join("chat_history");
         let history_gen = chat_history_index_db::mutation_generation();
         let history_dir = chat_history_index_db::path_stamp(&history_root);
@@ -218,6 +249,7 @@ impl CheapStamp {
             orchestration_revision,
             sessions_rev,
             dirs_rev,
+            running_terminals,
             history_gen,
             history_dir,
             history_index,

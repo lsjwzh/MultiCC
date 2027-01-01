@@ -476,6 +476,21 @@ fn resolve_executable_path(program: &OsStr) -> Result<PathBuf, String> {
     ))
 }
 
+const CLAUDE_TERMINAL_BLANK_WHEN_ABSENT_KEYS: [&str; 12] = [
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "CLAUDE_CODE_SIMPLE",
+];
+
 fn read_claude_base_settings(app: &App) -> (PathBuf, Option<Value>) {
     let home = std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|v| !v.is_empty())
@@ -488,6 +503,68 @@ fn read_claude_base_settings(app: &App) -> (PathBuf, Option<Value>) {
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .filter(|v| v.is_object());
     (home, base)
+}
+
+fn apply_claude_terminal_provider_settings(
+    base: Option<Value>,
+    providers_path: &Path,
+    record: &Value,
+) -> Option<Value> {
+    let provider_id = record["provider"]
+        .as_str()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && *p != "_default_")?;
+    let matched = multicc_core::provider_store::read(providers_path)
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_array().cloned())
+        .and_then(|list| {
+            list.into_iter().find(|p| {
+                p["id"].as_str() == Some(provider_id) && p["appType"].as_str() == Some("claude")
+            })
+        });
+    let provider_env = matched
+        .as_ref()
+        .and_then(|p| p["settingsConfig"]["env"].as_object());
+    let is_official = matches!(provider_id, "claude-official" | "default")
+        || provider_id.starts_with("claude-official-")
+        || matched
+            .as_ref()
+            .is_some_and(|_| provider_env.is_none_or(|env| env.is_empty()));
+    if !is_official && provider_env.is_none() {
+        return base;
+    }
+    let mut settings = base
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| json!({}));
+    let env_obj = settings
+        .as_object_mut()?
+        .entry("env")
+        .or_insert_with(|| json!({}));
+    if !env_obj.is_object() {
+        *env_obj = json!({});
+    }
+    let env_map = env_obj.as_object_mut()?;
+    env_map.retain(|key, _| !key.starts_with("ANTHROPIC_"));
+    if let Some(custom_env) = provider_env.filter(|_| !is_official) {
+        for (key, value) in custom_env {
+            if let Some(text) = value.as_str() {
+                env_map.insert(key.clone(), json!(text));
+            }
+        }
+    }
+    for key in CLAUDE_TERMINAL_BLANK_WHEN_ABSENT_KEYS {
+        env_map.entry(key).or_insert_with(|| json!(""));
+    }
+    Some(settings)
+}
+
+fn prepare_claude_terminal_settings(app: &App, record: &Value) -> (PathBuf, Option<Value>) {
+    let (home, base) = read_claude_base_settings(app);
+    let providers_path = app.data_root.join("providers.json");
+    let merged = apply_claude_terminal_provider_settings(base.clone(), &providers_path, record)
+        .or(base);
+    (home, merged)
 }
 
 fn prepare_codex_terminal_home(
@@ -613,7 +690,7 @@ async fn launch_managed_terminal(
                     prepare_codex_terminal_home(&app_clone, &sid, &record_clone, now_ms)?;
                 (Some(home), mroot, None)
             } else {
-                let (home, base) = read_claude_base_settings(&app_clone);
+                let (home, base) = prepare_claude_terminal_settings(&app_clone, &record_clone);
                 (Some(home), None, base)
             };
             let ultracode = record_clone["effort"].as_str() == Some("ultracode")
@@ -869,5 +946,93 @@ mod tests {
         );
         assert!(login_terminal_spec("unknown").is_err());
         assert_eq!(login_terminal_flow("claude").unwrap(), "claude-auth-login");
+    }
+
+    #[test]
+    fn claude_terminal_provider_settings_overlays_custom_and_blanks_stale_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-claude-term-provider-{}-{}",
+            std::process::id(),
+            multicc_core::auth_runtime::now_ms() as u64
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let providers_path = dir.join("providers.json");
+        std::fs::write(
+            &providers_path,
+            serde_json::to_string_pretty(&json!([
+                {
+                    "id": "zhipu-glm",
+                    "appType": "claude",
+                    "name": "Zhipu GLM",
+                    "settingsConfig": {
+                        "env": {
+                            "ANTHROPIC_BASE_URL": "https://open.bigmodel.cn/api/anthropic",
+                            "ANTHROPIC_AUTH_TOKEN": "sk-glm-new",
+                            "ANTHROPIC_MODEL": "glm-5.4",
+                            "ANTHROPIC_DEFAULT_OPUS_MODEL": "glm-5.4"
+                        }
+                    }
+                },
+                {
+                    "id": "claude-official",
+                    "appType": "claude",
+                    "name": "Claude Official",
+                    "settingsConfig": { "env": {} }
+                }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let base = Some(json!({
+            "permissions": { "allow": ["Read"] },
+            "env": {
+                "ANTHROPIC_BASE_URL": "https://stale.example/anthropic",
+                "ANTHROPIC_AUTH_TOKEN": "sk-stale",
+                "ANTHROPIC_DEFAULT_FABLE_MODEL": "stale-fable",
+                "CUSTOM_KEEP": "yes"
+            }
+        }));
+
+        // 1. Custom provider replaces stale ANTHROPIC_* keys, keeps non-ANTHROPIC env & permissions,
+        //    and blanks absent routing keys so ~/.claude/settings.json cannot bleed through.
+        let custom = apply_claude_terminal_provider_settings(
+            base.clone(),
+            &providers_path,
+            &json!({"cli": "claude", "provider": "zhipu-glm"}),
+        )
+        .unwrap();
+        assert_eq!(custom["permissions"]["allow"], json!(["Read"]));
+        assert_eq!(custom["env"]["CUSTOM_KEEP"], json!("yes"));
+        assert_eq!(
+            custom["env"]["ANTHROPIC_BASE_URL"],
+            json!("https://open.bigmodel.cn/api/anthropic")
+        );
+        assert_eq!(custom["env"]["ANTHROPIC_AUTH_TOKEN"], json!("sk-glm-new"));
+        assert_eq!(custom["env"]["ANTHROPIC_MODEL"], json!("glm-5.4"));
+        assert_eq!(custom["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"], json!(""));
+        assert_eq!(custom["env"]["ANTHROPIC_API_KEY"], json!(""));
+
+        // 2. Official provider clears third-party ANTHROPIC_* overrides and blanks routing keys.
+        let official = apply_claude_terminal_provider_settings(
+            base.clone(),
+            &providers_path,
+            &json!({"cli": "claude", "provider": "claude-official"}),
+        )
+        .unwrap();
+        assert_eq!(official["env"]["CUSTOM_KEEP"], json!("yes"));
+        assert_eq!(official["env"]["ANTHROPIC_BASE_URL"], json!(""));
+        assert_eq!(official["env"]["ANTHROPIC_AUTH_TOKEN"], json!(""));
+        assert_eq!(official["env"]["ANTHROPIC_MODEL"], json!(""));
+
+        // 3. Default / absent provider leaves base settings untouched.
+        assert!(apply_claude_terminal_provider_settings(
+            base,
+            &providers_path,
+            &json!({"cli": "claude", "provider": "_default_"}),
+        )
+        .is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
