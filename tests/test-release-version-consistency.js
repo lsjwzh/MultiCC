@@ -108,9 +108,9 @@ test('core runner covers every selected path and expands declared variants', () 
     && entry.tier === 'flow' && entry.lane === 'flutter'));
   // Pure-Rust core tier after retiring server.js, native/addon, frozen
   // node-surface-ledger, and legacy Node-backend differential/unit tests:
-  // 55 entries (23 deterministic, 0 isolated, 32 Flutter), 24 planned commands.
-  assert.equal(core.length, 55, 'the reviewed core set changed; re-audit the release tier');
-  assert.equal(plan.entries.length, 55);
+  // 56 entries (23 deterministic, 0 isolated, 33 Flutter), 24 planned commands.
+  assert.equal(core.length, 56, 'the reviewed core set changed; re-audit the release tier');
+  assert.equal(plan.entries.length, 56);
   // The employee picker and chat memory are hermetic core regressions.
   for (const path of ['tests/test-air-employee-picker.js', 'tests/test-chat-employee-memory.js']) {
     assert.ok(core.some(entry => entry.path === path && entry.lane === 'deterministic'), `${path} must stay core`);
@@ -118,7 +118,7 @@ test('core runner covers every selected path and expands declared variants', () 
   assert.ok(plan.entries.every(entry => RELEASE_CORE_LANES.includes(entry.lane)));
   assert.equal(core.filter(entry => entry.lane === 'deterministic').length, 23);
   assert.equal(core.filter(entry => entry.lane === 'isolated').length, 0);
-  assert.equal(core.filter(entry => entry.lane === 'flutter').length, 32,
+  assert.equal(core.filter(entry => entry.lane === 'flutter').length, 33,
     'the reviewed non-UI Flutter core set changed; re-audit it before release');
 
   const expectedPaths = core.flatMap(entry => Array.from(
