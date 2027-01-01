@@ -35,7 +35,7 @@ pub use self::aux_eval::{
     build_aux_eval_prompt, failover_inherited_verdict, inherited_verdict, parse_aux_eval_response,
     should_break_cache_lock, AuxGate, LinePolicy,
 };
-pub use self::billing::{billing_of, Balance, Billing};
+pub use self::billing::{billing_of, provider_billing_hint, Balance, Billing};
 pub use self::demand::evaluate_task;
 pub use self::quota_health::{
     agy_all_buckets_exhausted, agy_bucket_for_model, evaluate_quota_health, QuotaHealth,

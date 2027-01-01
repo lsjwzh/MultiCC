@@ -1313,6 +1313,7 @@ pub(super) async fn run_turn(
                     &mut provider_prompt,
                     &mut active_record,
                     &mut launched.record,
+                    turn_id_ref,
                     mid_turn_ctx.as_ref(),
                 )
                 .await
@@ -1679,7 +1680,7 @@ fn render_agy_recovery_checkpoint_from_path(
     Ok(rendered.as_str_lossy().into_owned())
 }
 
-async fn build_agy_recovery_checkpoint_prefix(
+pub(super) async fn build_agy_recovery_checkpoint_prefix(
     history_path: std::path::PathBuf,
     record: V,
     turn_id: String,
@@ -1709,8 +1710,6 @@ struct PreparedCrossCliSwitch {
 struct PreparedFailover {
     provider: Option<provider::Provider>,
     cross_cli_switch: Option<PreparedCrossCliSwitch>,
-    /// The agy account the planned line names, when it is not the session's.
-    agy_account: Option<String>,
 }
 
 /// In-memory preview of what `cli_handoff::apply_auto_switch` would persist
@@ -1777,7 +1776,6 @@ async fn prepare_failover_candidate(
                                 model: plan.model,
                                 effort: plan.effort,
                             }),
-                            agy_account: None,
                         });
                     }
                 } else if let Ok(provider) =
@@ -1786,8 +1784,6 @@ async fn prepare_failover_candidate(
                     return Some(PreparedFailover {
                         provider,
                         cross_cli_switch: None,
-                        agy_account: multicc_core::agy_accounts::line_account(&plan.provider_id)
-                            .map(ToOwned::to_owned),
                     });
                 }
             }
@@ -1804,7 +1800,6 @@ async fn prepare_failover_candidate(
         Ok(provider) => Some(PreparedFailover {
             provider,
             cross_cli_switch: None,
-            agy_account: None,
         }),
         Err(_) => {
             if !attempted_clis.iter().any(|c| c == active_cli_canonical) {
@@ -1841,7 +1836,6 @@ async fn prepare_failover_candidate(
                                 model: target_model,
                                 effort: None,
                             }),
-                            agy_account: None,
                         });
                     }
                     Err(_) => {
@@ -1867,8 +1861,13 @@ async fn commit_prepared_failover<'a>(
     provider_prompt: &mut Cow<'a, str>,
     active_record: &mut V,
     launched_record: &mut V,
+    turn_id: &str,
     mid_turn: Option<&MidTurnContinuationContext<'_>>,
 ) -> Option<Option<provider::Provider>> {
+    let account = prepared
+        .provider
+        .as_ref()
+        .and_then(|provider| multicc_core::agy_accounts::line_account(&provider.id));
     if let Some(sw) = prepared.cross_cli_switch {
         let updated_record = apply_auto_cross_cli_switch_record(
             app,
@@ -1876,6 +1875,7 @@ async fn commit_prepared_failover<'a>(
             &sw.target_cli,
             sw.model.as_deref(),
             sw.effort.as_deref(),
+            account,
         )
         .await
         .ok()??;
@@ -1897,19 +1897,42 @@ async fn commit_prepared_failover<'a>(
         }
         *active_record = updated_record.clone();
         *launched_record = updated_record;
-    } else if let Some(ctx) = mid_turn {
-        *provider_prompt = Cow::Owned(build_mid_turn_continuation_prompt(true, ctx));
-    }
-    if let Some(account) = prepared.agy_account.as_deref() {
-        if let Some(updated_record) =
-            move_session_to_agy_account(app, id, active_record, account).await
-        {
+    } else {
+        let mut switched_account = false;
+        let mut prefix = String::new();
+        if let Some(account) = account {
+            if let Some(updated_record) =
+                move_session_to_agy_account(app, id, active_record, account)
+                    .await
+                    .ok()?
             {
-                let mut state = session.lock().await;
-                lifecycle::refresh_live(&mut state, updated_record.clone(), None).await;
+                let history_path = {
+                    let mut state = session.lock().await;
+                    lifecycle::refresh_live(&mut state, updated_record.clone(), None).await;
+                    state.stored.history_path.clone()
+                };
+                // A new account has no native transcript of this turn. Carry
+                // earlier turns and the partial output across as for a new CLI.
+                switched_account = true;
+                if !has_multicc_handoff_prefix(base_provider_prompt) || mid_turn.is_some() {
+                    prefix = build_agy_recovery_checkpoint_prefix(
+                        history_path,
+                        updated_record.clone(),
+                        turn_id.to_owned(),
+                    )
+                    .await;
+                }
+                *active_record = updated_record.clone();
+                *launched_record = updated_record;
             }
-            *active_record = updated_record.clone();
-            *launched_record = updated_record;
+        }
+        if let Some(ctx) = mid_turn {
+            *provider_prompt = Cow::Owned(format!(
+                "{prefix}{}",
+                build_mid_turn_continuation_prompt(!switched_account, ctx)
+            ));
+        } else if !prefix.is_empty() {
+            *provider_prompt = Cow::Owned(format!("{prefix}{base_provider_prompt}"));
         }
     }
     Some(prepared.provider)

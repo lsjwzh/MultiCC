@@ -312,6 +312,24 @@ fn is_active_availability_block(entry: &Value, now: f64) -> bool {
     status.as_deref() == Some("rejected") && blocked_until.is_some_and(|until| until > now)
 }
 
+/// Only known direct balance sources are polled. A model name or an
+/// inferred pay-as-you-go label on another lane is not a balance endpoint.
+pub(super) fn needs_balance_refresh(
+    candidate: &multicc_core::smart_routing::SmartCandidateInput,
+    now: f64,
+) -> bool {
+    if candidate.billing_hint != Some(multicc_core::smart_routing::Billing::PayAsYouGo) {
+        return false;
+    }
+    let Some(entry) = &candidate.limit_entry else {
+        return true;
+    };
+    !is_active_availability_block(entry, now)
+        && entry["fetchedAt"]
+            .as_f64()
+            .is_none_or(|at| now - at >= 5.0 * 60_000.0)
+}
+
 pub(super) fn limit_entry_for_candidate(
     entries: &Value,
     home: &Path,
@@ -323,7 +341,16 @@ pub(super) fn limit_entry_for_candidate(
     let key = format!("{lane}:{provider_id}");
     let db_entry = entries
         .get("entries")
-        .and_then(|map| map.get(&key))
+        .and_then(|map| {
+            // Go used both spellings. Keep an exact failure/limit entry if
+            // present, and never share the plan reading with prepaid Zen.
+            map.get(&key).or_else(|| match (lane, provider_id) {
+                ("opencode", "opencode-native:opencodego") => {
+                    map.get("opencode:opencode-native:opencode-go")
+                }
+                _ => None,
+            })
+        })
         .cloned();
     if lane != "agy" {
         return db_entry;
@@ -1490,10 +1517,11 @@ pub(super) fn build_smart_candidates_for_pool(
     let notes = multicc_core::route_health::active_context_notes(Some(root), now);
     let mut smart_cands = Vec::new();
     let list = stored_catalog(root).ok().flatten().unwrap_or_default();
-    let record_v = js::from_serde(record_json);
     let Some(rows) = selection["candidates"].as_array() else {
         return (notes, smart_cands);
     };
+    let mut next_extra_index = rows.len();
+    let mut agy_accounts = None;
     for (idx, row) in rows.iter().enumerate() {
         if row["enabled"] == false {
             continue;
@@ -1592,20 +1620,24 @@ pub(super) fn build_smart_candidates_for_pool(
                 vec![(id.to_owned(), name, model, models, official)]
             }
             "agy" => {
-                if agy_unavailable(logins, home, &record_v) {
-                    continue;
-                }
-                let accounts = agy_pool_accounts(home, record_json);
+                let accounts =
+                    agy_accounts.get_or_insert_with(|| agy_pool_accounts(home, record_json));
                 if accounts.is_empty() {
+                    // The local-login toggle applies only to the machine's
+                    // default login. Never resurrect a signed-out pin as it.
+                    if logins.agy_disabled || effective_agy_account_id(home, record_json).is_some()
+                    {
+                        continue;
+                    }
                     let (name, models, official) = collect_agy_provider_info(home, record_json);
                     vec![(id.to_owned(), name, row_model, models, official)]
                 } else {
                     accounts
-                        .into_iter()
+                        .iter()
                         .map(|account| {
-                            let (name, models, official) = agy_provider_info(home, Some(&account));
+                            let (name, models, official) = agy_provider_info(home, Some(account));
                             (
-                                multicc_core::agy_accounts::account_line_id(&account),
+                                multicc_core::agy_accounts::account_line_id(account),
                                 name,
                                 row_model.clone(),
                                 models,
@@ -1643,7 +1675,16 @@ pub(super) fn build_smart_candidates_for_pool(
             // The row's own index for its first line. Any further line of the
             // row gets one past the selection: every candidate has an index of
             // its own for the candidate table and the verdict that names it.
-            let index = if at == 0 { idx } else { rows.len() + at - 1 };
+            let index = if at == 0 {
+                idx
+            } else {
+                let i = next_extra_index;
+                next_extra_index += 1;
+                i
+            };
+            if attempted_providers.contains(&line_id) {
+                continue;
+            }
             let entry =
                 limit_entry_for_candidate(&snap_json, home, record_json, &lane, &line_id, now);
             let guard_blocked_reason = quota_guard_blocked_reason(
@@ -1684,6 +1725,10 @@ pub(super) fn build_smart_candidates_for_pool(
                 &pool_models,
                 now,
             );
+            let billing_hint = list
+                .iter()
+                .find(|p| p["id"] == line_id && p["appType"] == lane)
+                .and_then(multicc_core::smart_routing::provider_billing_hint);
             smart_cands.push(multicc_core::smart_routing::SmartCandidateInput {
                 index,
                 cli: lane.clone(),
@@ -1694,8 +1739,9 @@ pub(super) fn build_smart_candidates_for_pool(
                 model_options,
                 auto_model: row["autoModel"] == true,
                 effort: row["effort"].as_str().map(ToOwned::to_owned),
-                priority: row["priority"].as_i64().unwrap_or(index as i64 + 1),
+                priority: row["priority"].as_i64().unwrap_or(idx as i64 + 1),
                 is_official,
+                billing_hint,
                 cli_available: true,
                 limit_entry: entry,
                 guard_blocked_reason,
@@ -2225,6 +2271,9 @@ pub(super) fn choose(
                     effort: c["effort"].as_str().map(ToOwned::to_owned),
                     priority: c["priority"].as_i64().unwrap_or(idx as i64 + 1),
                     is_official: provider_official_flags.get(idx).copied().unwrap_or(false),
+                    billing_hint: providers.get(idx).and_then(Option::as_ref).and_then(|p| {
+                        multicc_core::smart_routing::provider_billing_hint(&p.provider)
+                    }),
                     cli_available: true,
                     limit_entry: entry,
                     guard_blocked_reason: (c["limitState"] == "exhausted")

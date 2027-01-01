@@ -622,11 +622,11 @@ fn quota_health_of(
         c.in_flight_turns,
         c.guard_blocked_reason.as_deref(),
     );
-    health.billing = billing_of(
-        &c.cli,
-        &c.provider_id,
-        c.is_official,
-        c.limit_entry.as_ref(),
-    );
+    health.billing = billing::candidate_billing(c);
+    health.is_subscription = match health.billing {
+        Billing::Subscription => true,
+        Billing::PayAsYouGo => false,
+        Billing::Unknown => health.is_subscription,
+    };
     health
 }

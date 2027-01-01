@@ -116,6 +116,24 @@ fn other_lanes_offer_real_models_billing_and_stored_quota() {
         &[],
         &[],
     );
+    let mut direct = cands
+        .iter()
+        .find(|c| c.provider_id == "deepseek-key")
+        .unwrap()
+        .clone();
+    let now = auth_runtime::now_ms();
+    assert_eq!(
+        direct.billing_hint,
+        Some(multicc_core::smart_routing::Billing::PayAsYouGo)
+    );
+    assert!(!needs_balance_refresh(&direct, now));
+    assert!(needs_balance_refresh(&direct, now + 360_000.0));
+    direct.limit_entry = Some(json!({"summary":{"kind":"availability","revoked":true}}));
+    assert!(!needs_balance_refresh(&direct, now));
+    direct.limit_entry = None;
+    assert!(needs_balance_refresh(&direct, now));
+    direct.billing_hint = None;
+    assert!(!needs_balance_refresh(&direct, now));
     let models_of = |pid: &str| -> Vec<String> {
         cands
             .iter()
@@ -236,4 +254,101 @@ fn selection_enables_the_locked_line() {
         "agy-native:agy:008c8b7ced2cdeb9",
         "agy"
     ));
+}
+
+#[test]
+fn legacy_go_spelling_reads_only_the_go_plan_and_keeps_its_own_blocks() {
+    let mut entries = json!({"entries": {
+        "opencode:opencode-native:opencode-go": {"summary":{"kind":"window"}}
+    }});
+    let lookup = |entries: &Value, pid: &str| {
+        limit_entry_for_candidate(entries, Path::new("."), &Value::Null, "opencode", pid, 100.)
+    };
+    let alias = "opencode-native:opencodego";
+    assert_eq!(
+        lookup(&entries, alias).unwrap()["summary"]["kind"],
+        "window"
+    );
+    assert!(lookup(&entries, "opencode-native:opencode").is_none());
+    entries["entries"]["opencode:opencode-native:opencodego"] =
+        json!({"summary":{"kind":"availability"}});
+    assert_eq!(
+        lookup(&entries, alias).unwrap()["summary"]["kind"],
+        "availability"
+    );
+}
+
+#[test]
+fn agy_machine_login_disabled_keeps_remote_accounts_and_expires_signed_out_locks() {
+    use multicc_core::agy_accounts::{account_line_id, account_root};
+    let root = std::env::temp_dir().join(random_id::prefixed_id("agy-remote-pool").unwrap());
+    let home = root.join("home");
+    let dir = account_root(&home);
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = "008c8b7ced2cdeb9";
+    let b = "119d9c8dfe3defa0";
+    let write_account = |id: &str, logged_in: bool| {
+        std::fs::write(
+            dir.join(format!("{id}.json")),
+            json!({
+                "id": id, "kind": "remote", "label": id, "remoteLoggedIn": logged_in,
+                "remote": { "transport": "ssh", "sshTarget": "mock@example.com", "sshPort": 22 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write_account(a, true);
+    write_account(b, true);
+    let logins = LocalLogins {
+        agy_disabled: true,
+        ..Default::default()
+    };
+    let record = json!({"cli":"codex"});
+    let selection = json!({"candidates":[
+        {"cli":"agy","providerId":"agy-native:agy","model":"gemini-4-neon-high"},
+        {"cli":"agy","providerId":"agy-native:agy","model":"claude-opus-5-5-high"}
+    ]});
+    let pool = |attempted: &[String]| {
+        build_smart_candidates_for_pool(
+            &root,
+            &home,
+            &record,
+            &selection,
+            &logins,
+            "codex",
+            true,
+            attempted,
+            &[],
+        )
+        .1
+    };
+    let candidates = pool(&[]);
+    assert_eq!(candidates.len(), 4);
+    let indices: std::collections::HashSet<_> = candidates.iter().map(|c| c.index).collect();
+    assert_eq!(indices.len(), 4);
+    let remaining = pool(&[account_line_id(a)]);
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining
+        .iter()
+        .all(|c| c.provider_id == account_line_id(b)));
+    let reusable = |pid: &str| {
+        agy_lock_available(
+            &home,
+            &record,
+            pid,
+            &agy_pool_accounts(&home, &record),
+            &logins,
+        )
+    };
+    assert!(!reusable("agy-native:agy"));
+    assert!(reusable(&account_line_id(a)));
+    write_account(a, false);
+    assert!(!reusable(&account_line_id(a)));
+    assert!(reusable(&account_line_id(b)));
+    assert_eq!(pool(&[]).len(), 2);
+    std::fs::remove_file(dir.join(format!("{b}.json"))).unwrap();
+    assert!(!reusable(&account_line_id(b)));
+    assert!(pool(&[]).is_empty());
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -26,8 +26,9 @@ fn push_unique(models: &mut Vec<String>, model: &str) {
 /// Whether a model is billed per call on top of what the line's plan already
 /// covers (`hy4.1-flash-paid`): it is a picker choice, not something routing
 /// should land on.
-fn billed_separately(model: &str) -> bool {
-    model.ends_with("-paid")
+pub(crate) fn billed_separately(lane: &str, model: &str) -> bool {
+    (matches!(lane, "commandcode" | "codebuddy" | "grok") && model.ends_with("-paid"))
+        || (lane == "commandcode" && model == crate::vendor_model_catalog::COMMAND_CODE_BYOK_MODEL)
 }
 
 /// The ids of one of the relay's per-plan catalogs, each keyed by API style.
@@ -113,7 +114,7 @@ fn commandcode_models(home: &Path) -> Vec<String> {
             };
             if id.is_empty()
                 || row["minimumPlan"].as_str() != Some(COMMAND_CODE_BASE_PLAN)
-                || billed_separately(id)
+                || billed_separately("commandcode", id)
                 || id.contains(":free")
             {
                 continue;
@@ -222,7 +223,7 @@ pub fn native_line_models(
                 .map(|models| {
                     models
                         .into_iter()
-                        .filter(|model| !billed_separately(model))
+                        .filter(|model| !billed_separately(lane, model))
                         .collect()
                 })
                 .unwrap_or_default()
@@ -332,6 +333,7 @@ mod tests {
                 {"id":"gpt-6.3-astra","minimumPlan":"individual-provider"},
                 {"id":"zai-org/GLM-5.3","minimumPlan":"individual-go"},
                 {"id":"tencent/hy3-paid","minimumPlan":"individual-go"},
+                {"id":"deepseek/deepseek-flash","minimumPlan":"individual-go"},
                 {"id":"minimax/minimax-m3.1-flash:free","minimumPlan":"individual-go"},
                 {"id":"deepseek/deepseek-v4.1-flash","minimumPlan":"individual-go"},
                 {"id":" ","minimumPlan":"individual-go"}

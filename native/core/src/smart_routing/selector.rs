@@ -23,6 +23,9 @@ pub struct SmartCandidateInput {
     pub priority: i64,
     #[serde(default)]
     pub is_official: bool,
+    /// Known upstream billing when there is no quota or balance reading yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_hint: Option<Billing>,
     #[serde(default = "default_true")]
     pub cli_available: bool,
     #[serde(default)]
@@ -1139,16 +1142,7 @@ pub fn build_routing_trace(
         .candidates
         .iter()
         .map(|c| {
-            let health = evaluate_quota_health(
-                c.limit_entry.as_ref(),
-                req.now_ms,
-                req.stale_after_ms,
-                c.model.as_deref(),
-                &c.cli,
-                c.is_official,
-                c.in_flight_turns,
-                c.guard_blocked_reason.as_deref(),
-            );
+            let health = line_quota_health(c, req.now_ms, req.stale_after_ms);
             let rh = c.route_health.as_ref();
             json!({
                 "index": c.index,
@@ -1164,6 +1158,8 @@ pub fn build_routing_trace(
                 "isOfficial": c.is_official,
                 "remainingPercent": health.effective_remaining_pct.map(|v| v.round()),
                 "billing": health.billing,
+                "billingHint": c.billing_hint,
+                "fetchedAt": health.fetched_at_ms,
                 "quotaState": health.state,
                 "quotaStale": health.stale,
                 "quotaWindows": health.windows,

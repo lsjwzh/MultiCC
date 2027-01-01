@@ -320,12 +320,90 @@ fn the_trace_records_billing_next_to_each_candidate() {
     let payg_row = &rows[0];
     assert_eq!(payg_row["billing"], json!("pay_as_you_go"));
     assert_eq!(payg_row["balance"]["amount"], json!(12.21));
+    assert_eq!(payg_row["fetchedAt"], json!(READ_NOW - 60_000.0));
     assert_eq!(payg_row["quotaState"], json!("available"));
     assert!(
         result.reason_summary.contains("余额¥12.21"),
         "{}",
         result.reason_summary
     );
+}
+
+#[test]
+fn a_direct_api_without_a_reading_has_billing_but_no_invented_balance() {
+    let upstream = |base: &str| {
+        json!({
+            "appType": "claude", "name": "DeepSeek",
+            "settingsConfig": { "env": { "ANTHROPIC_BASE_URL": base, "ANTHROPIC_MODEL": "deepseek-flash" } }
+        })
+    };
+    let mut candidate = mk_candidate(0, "claude", "api", "deepseek-flash", None, None);
+    candidate.is_official = false;
+    assert_eq!(
+        provider_billing_hint(&upstream("https://relay.example.com")),
+        None
+    );
+    candidate.billing_hint = provider_billing_hint(&upstream("https://api.deepseek.com/anthropic"));
+    let health = line_quota_health(&candidate, READ_NOW, 300_000.0);
+    assert_eq!(health.billing, Billing::PayAsYouGo);
+    assert!(!health.measured && health.balance.is_none() && health.fetched_at_ms.is_none());
+    candidate.limit_entry = Some(json!({
+        "fetchedAt": READ_NOW, "summary": {"billing": "subscription"}
+    }));
+    let measured = line_quota_health(&candidate, READ_NOW, 300_000.0);
+    assert_eq!(measured.billing, Billing::Subscription);
+}
+
+#[test]
+fn native_fixed_models_report_the_same_billing_in_the_table_and_trace() {
+    let cases = [
+        (
+            "opencode",
+            "opencode-native:opencode",
+            "opencode/deepseek-flash",
+            Billing::PayAsYouGo,
+        ),
+        (
+            "opencode",
+            "opencode-native:opencode-go",
+            "opencode-go/deepseek-flash",
+            Billing::Subscription,
+        ),
+        (
+            "commandcode",
+            "commandcode-native:commandcode",
+            "deepseek/deepseek-flash",
+            Billing::PayAsYouGo,
+        ),
+        (
+            "commandcode",
+            "commandcode-native:commandcode",
+            "deepseek/deepseek-v4.1-flash",
+            Billing::Subscription,
+        ),
+        (
+            "codebuddy",
+            "codebuddy-native:codebuddy",
+            "hy4.1-flash-paid",
+            Billing::PayAsYouGo,
+        ),
+    ];
+    for (cli, id, model, expected) in cases {
+        let candidate = mk_candidate(0, cli, id, model, None, None);
+        let req = base_req("写个函数", vec![candidate]);
+        let specs = build_aux_candidate_specs(
+            &req.candidates,
+            &LinePolicy::open(),
+            READ_NOW,
+            300_000.0,
+            true,
+        );
+        let trace = build_routing_trace(&req, &select_best(&req), None);
+        let row = &trace["request"]["candidates"][0];
+        assert_eq!(specs[0].billing, expected, "{model}");
+        assert_eq!(row["billing"], expected.as_str(), "{model}");
+        assert!(row["fetchedAt"].is_null());
+    }
 }
 
 #[test]

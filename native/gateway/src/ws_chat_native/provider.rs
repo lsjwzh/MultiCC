@@ -108,6 +108,23 @@ fn selection_enables_line(selection: &Value, pid: &str, home_cli: &str) -> bool 
     })
 }
 
+/// A saved route may outlive its account. A legacy bare lock refers to the
+/// session's current account, or to the machine login if there is no pin.
+fn agy_lock_available(
+    home: &Path,
+    record: &Value,
+    pid: &str,
+    accounts: &[String],
+    logins: &LocalLogins,
+) -> bool {
+    if let Some(account) = multicc_core::agy_accounts::line_account(pid) {
+        return accounts.iter().any(|id| id == account);
+    }
+    pid == "agy-native:agy"
+        && effective_agy_account_id(home, record)
+            .map_or(!logins.agy_disabled, |id| accounts.contains(&id))
+}
+
 #[derive(Clone)]
 pub(super) struct Provider {
     pub id: String,
@@ -353,39 +370,6 @@ impl Provider {
             .filter(|n| n.is_finite() && *n >= 0.0)
             .unwrap_or(multicc_core::auto_provider_config::DEFAULT_SMART_REEVAL_INTERVAL_MS as f64);
         let logins = local_logins(root).await?;
-        let pool_has_agy = home_cli == "agy"
-            || sel["candidates"].as_array().is_some_and(|rows| {
-                rows.iter().any(|row| {
-                    row["enabled"] != false
-                        && row["cli"]
-                            .as_str()
-                            .map(multicc_core::cli_capability::name_of)
-                            .as_deref()
-                            == Some("agy")
-                })
-            });
-        if pool_has_agy {
-            // Every account the pool can route to needs a current reading, not
-            // only the one the session is on.
-            let accounts = agy_pool_accounts(home, &record_json);
-            if accounts.is_empty() {
-                let agy_acct = effective_agy_account_id(home, &record_json);
-                multicc_cli_relay::agy_quota::maybe_refresh_in_background(
-                    home,
-                    agy_acct.as_deref(),
-                    now,
-                );
-            } else {
-                for account in accounts {
-                    multicc_cli_relay::agy_quota::maybe_refresh_in_background(
-                        home,
-                        Some(&account),
-                        now,
-                    );
-                    ensure_agy_model_cache(home, &account).await;
-                }
-            }
-        }
         // The pool only reads stored data; have what is on disk refreshed when
         // it is old. Nothing here blocks the decision.
         let pool_has_lane = |lane: &str| {
@@ -400,6 +384,28 @@ impl Provider {
                                 == Some(lane)
                     })
                 })
+        };
+        let agy_accounts = if pool_has_lane("agy") {
+            let account_home = home.to_owned();
+            let account_record = record_json.clone();
+            let accounts = tokio::task::spawn_blocking(move || {
+                agy_pool_accounts(&account_home, &account_record)
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            if accounts.is_empty()
+                && !logins.agy_disabled
+                && effective_agy_account_id(home, &record_json).is_none()
+            {
+                multicc_cli_relay::agy_quota::maybe_refresh_in_background(home, None, now);
+            }
+            for account in &accounts {
+                multicc_cli_relay::agy_quota::maybe_refresh_in_background(home, Some(account), now);
+                ensure_agy_model_cache(home, account).await;
+            }
+            accounts
+        } else {
+            Vec::new()
         };
         if pool_has_lane("opencode") {
             crate::app::quota_routes::ensure_opencode_quota_for_routing(app).await;
@@ -437,7 +443,9 @@ impl Provider {
                         .or_else(|| record_json["autoProviderLastRoute"]["decidedAt"].as_f64())
                         .filter(|n| n.is_finite() && *n > 0.0),
                 ) {
-                    let locked_enabled = selection_enables_line(&sel, pid, &home_cli);
+                    let locked_enabled = selection_enables_line(&sel, pid, &home_cli)
+                        && (home_cli != "agy"
+                            || agy_lock_available(home, &record_json, pid, &agy_accounts, &logins));
                     let idle = now - ts;
                     if locked_enabled
                         && !logins.terminal_disabled(pid)
@@ -572,6 +580,15 @@ impl Provider {
 
         if smart_candidates.is_empty() {
             return Ok(SmartCrossCliDecision::Exhausted);
+        }
+        for candidate in &smart_candidates {
+            if needs_balance_refresh(candidate, now) {
+                crate::app::provider_balance::refresh_for_routing(
+                    app,
+                    &candidate.cli,
+                    &candidate.provider_id,
+                );
+            }
         }
 
         let allow_auto_effort = routing["allowAutoEffort"] != false;

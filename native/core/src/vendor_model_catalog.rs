@@ -8,6 +8,8 @@ use crate::js::{
 use regex::Regex;
 use std::{collections::HashSet, sync::LazyLock};
 
+pub(crate) const COMMAND_CODE_BYOK_MODEL: &str = "deepseek/deepseek-flash";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Vendor {
     Commandcode,
@@ -69,7 +71,7 @@ impl Vendor {
                         ("zai-org/glm-5.3", "Open Source"),
                         ("claude-sonnet-5-5", "Anthropic"),
                         ("claude-opus-5-5", "Anthropic"),
-                        ("deepseek/deepseek-flash", "DeepSeek Flash (byok)"),
+                        (COMMAND_CODE_BYOK_MODEL, "DeepSeek Flash (byok)"),
                     ]
                     .into_iter()
                     .map(|(model, group)| {

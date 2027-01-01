@@ -394,6 +394,21 @@ pub fn prepare_vendor_provider_for_candidate(
     }))
 }
 
+// Match agy_catalog's model-cache key to the resolved launch target. Reading
+// active.json again here could pick another account after a routing decision.
+fn agy_model_key(account: Option<&ResolvedAgyAccount>) -> Result<String, &'static str> {
+    match account {
+        Some(ResolvedAgyAccount::Remote { id, .. }) => Ok(id.clone()),
+        Some(ResolvedAgyAccount::Local { home, .. }) => home
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".home"))
+            .map(str::to_owned)
+            .ok_or("无法识别反重力账号目录"),
+        None => Ok("__default__".into()),
+    }
+}
+
 pub async fn prepare_cli_account(
     home: &Path,
     cli: &str,
@@ -411,6 +426,7 @@ pub async fn prepare_cli_account(
             })
             .await
             .map_err(|err| err.to_string())??;
+            out.agy_account_key = Some(agy_model_key(resolved.as_ref())?);
             out.unset.push("MULTICC_AGY_REMOTE_ACCOUNT_JSON".into());
             out.unset.push("MULTICC_AGY_EGRESS_JSON".into());
             match resolved {
@@ -427,9 +443,6 @@ pub async fn prepare_cli_account(
                             binding.to_value().to_string(),
                         ));
                     }
-                    let acct_home_str = acct_home.to_string_lossy().into_owned();
-                    out.agy_account_key =
-                        Some(multicc_core::agy_models::account_key(Some(&acct_home_str)));
                     out.agy_local_home = Some(acct_home);
                 }
                 Some(ResolvedAgyAccount::Remote { remote, .. }) => {
@@ -445,7 +458,6 @@ pub async fn prepare_cli_account(
                         .push(("MULTICC_AGY_REMOTE_ACCOUNT_JSON".into(), serialized));
                 }
                 None => {
-                    out.agy_account_key = Some(multicc_core::agy_models::account_key(None));
                     out.agy_local_home = Some(home.to_path_buf());
                 }
             }
@@ -726,6 +738,42 @@ mod tests {
         assert!(zc_cfg.contains("byok.example.invalid"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn agy_model_key_follows_the_resolved_account() {
+        let home = std::env::temp_dir().join(format!(
+            "multicc-agy-env-{}",
+            multicc_core::random_id::random_uuid_v4().unwrap()
+        ));
+        let root = agy_accounts::account_root(&home);
+        fs::create_dir_all(&root).unwrap();
+        let first = "008c8b7ced2cdeb9";
+        let second = "119d9c8dfe3defa0";
+        for id in [first, second] {
+            let row = json!({
+                "id": id, "kind": "remote",
+                "remote": {"transport": "ssh", "sshTarget": "test@example.invalid", "sshPort": 22}
+            });
+            fs::write(agy_accounts::meta_file(&home, id).unwrap(), row.to_string()).unwrap();
+        }
+        let default = prepare_cli_account(&home, "agy", None, &[]).await.unwrap();
+        assert_eq!(default.agy_account_key.as_deref(), Some("__default__"));
+        fs::write(root.join("active.json"), json!({"id": first}).to_string()).unwrap();
+        let active = prepare_cli_account(&home, "agy", None, &[]).await.unwrap();
+        let pinned = prepare_cli_account(&home, "agy", Some(second), &[])
+            .await
+            .unwrap();
+        assert_eq!(active.agy_account_key.as_deref(), Some(first));
+        assert_eq!(pinned.agy_account_key.as_deref(), Some(second));
+
+        // Avoid initializing the OS credential store for this isolated home.
+        let local = ResolvedAgyAccount::Local {
+            home: agy_accounts::account_home(&home, second).unwrap(),
+            egress_binding: None,
+        };
+        assert_eq!(agy_model_key(Some(&local)).unwrap(), second);
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[tokio::test]

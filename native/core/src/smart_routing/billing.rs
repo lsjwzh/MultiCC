@@ -159,6 +159,35 @@ fn line_billing(provider_id: &str) -> Option<Billing> {
     }
 }
 
+/// A direct API endpoint identifies the billing source even before the
+/// balance adapter returns. A relay offering the same model may charge differently.
+pub fn provider_billing_hint(provider: &Value) -> Option<Billing> {
+    let base = crate::provider_catalog_snapshot::provider_base_url(provider);
+    match crate::provider_balance_target::strategy_for_base_url(&base) {
+        Some("deepseek-balance") => Some(Billing::PayAsYouGo),
+        _ => None,
+    }
+}
+
+pub(super) fn candidate_billing(c: &SmartCandidateInput) -> Billing {
+    if let Some(billing) = reading_billing(c.limit_entry.as_ref()) {
+        return billing;
+    }
+    // The native picker also exposes models charged outside the plan.
+    if !c.auto_model {
+        if let (Some(crate::provider_registry::NativeProviderLine::Vendor(lane)), Some(model)) = (
+            crate::provider_registry::NativeProviderLine::parse(&c.provider_id),
+            c.model.as_deref(),
+        ) {
+            if lane == c.cli && crate::lane_models::billed_separately(lane, model.trim()) {
+                return Billing::PayAsYouGo;
+            }
+        }
+    }
+    c.billing_hint
+        .unwrap_or_else(|| billing_of(&c.cli, &c.provider_id, c.is_official, None))
+}
+
 /// How a line is charged, most reliable source first: what its quota reading
 /// says, then what its id names (a Zen line is pay-as-you-go even though the
 /// pool flags every native line as official), then the official flag.
