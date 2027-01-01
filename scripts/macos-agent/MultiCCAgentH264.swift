@@ -219,7 +219,7 @@ final class H264Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
     cfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
     cfg.minimumFrameInterval = CMTime(value: 1, timescale: 30)
-    cfg.queueDepth = 4
+    cfg.queueDepth = 6
     return cfg
   }
 
@@ -391,7 +391,9 @@ final class H264Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     scale = next
     lastScaleAt = Date()
     upscaleSince = nil
-    stream.updateConfiguration(streamConfiguration(w, h)) { _ in }
+    stream.updateConfiguration(streamConfiguration(w, h)) { err in
+      if let err { log("h264: updateConfiguration failed: \(err.localizedDescription)") }
+    }
     // Drop the old-size image: it cannot be fed to the new session, and letting
     // clients keep the previous resolution until the next frame beats tearing.
     last = nil
@@ -451,7 +453,11 @@ final class H264Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     let pts = CMClockGetTime(CMClockGetHostTimeClock())
     VTCompressionSessionEncodeFrame(vt, imageBuffer: pb, presentationTimeStamp: pts, duration: .invalid,
                                     frameProperties: props, infoFlagsOut: nil) { [weak self] status, _, sb in
-      guard status == noErr, let sb, let self else { return }
+      if status != noErr {
+        log("h264: encode callback status=\(status)")
+        return
+      }
+      guard let sb, let self else { return }
       self.emit(sb)
     }
   }

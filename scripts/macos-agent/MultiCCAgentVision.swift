@@ -27,6 +27,7 @@ final class ScreenTapHub: NSObject, SCStreamOutput, SCStreamDelegate {
   private var frames: [Frame] = []
   private var frameSeq: UInt64 = 0
   private var lastGrid: [Double]?
+  private var lastLiveCapturePtsUs: UInt64 = 0
   private var leases: [String: Date] = [:]
   private var lastReadSeq: [String: UInt64] = [:]
   private var dedicatedStream: SCStream?
@@ -41,8 +42,44 @@ final class ScreenTapHub: NSObject, SCStreamOutput, SCStreamDelegate {
     cleanupTimer = timer
   }
 
-  func onLiveFrame(_ pixelBuffer: CVPixelBuffer, ptsUs: UInt64, logicalW: Int, logicalH: Int) {
+  func onLiveFrame(_ pixelBuffer: CVPixelBuffer, ptsUs: UInt64, logicalW: Int, logicalH: Int,
+                   requireLease: Bool = true) {
+    if requireLease {
+      lock.lock()
+      let now = Date()
+      leases = leases.filter { $0.value > now }
+      if leases.isEmpty {
+        lock.unlock()
+        return
+      }
+      if lastLiveCapturePtsUs != 0 && ptsUs >= lastLiveCapturePtsUs && ptsUs - lastLiveCapturePtsUs < 250_000 {
+        lock.unlock()
+        return
+      }
+      lastLiveCapturePtsUs = ptsUs
+      lock.unlock()
+    }
     append(pixelBuffer, ptsUs: ptsUs, logicalW: logicalW, logicalH: logicalH)
+  }
+
+  var bufferedFrameCount: Int {
+    lock.lock(); defer { lock.unlock() }
+    return frames.count
+  }
+
+  func retainedBufferIdentity(ptsUs: UInt64) -> ObjectIdentifier? {
+    lock.lock(); defer { lock.unlock() }
+    guard let frame = frames.first(where: { $0.ptsUs == ptsUs }) else { return nil }
+    return ObjectIdentifier(frame.pixelBuffer)
+  }
+
+  func clearRingForSelfTest() {
+    lock.lock()
+    frames.removeAll()
+    lastGrid = nil
+    lastLiveCapturePtsUs = 0
+    lastReadSeq.removeAll()
+    lock.unlock()
   }
 
   func handle(_ req: [String: Any]) -> [String: Any] {
@@ -78,7 +115,15 @@ final class ScreenTapHub: NSObject, SCStreamOutput, SCStreamDelegate {
     guard let session = cleanSession(req["session"]) else {
       return ["ok": false, "error": "session is required"]
     }
-    lock.lock(); leases.removeValue(forKey: session); let empty = leases.isEmpty; lock.unlock()
+    lock.lock()
+    leases.removeValue(forKey: session)
+    let empty = leases.isEmpty
+    if empty {
+      frames.removeAll()
+      lastGrid = nil
+      lastLiveCapturePtsUs = 0
+    }
+    lock.unlock()
     if empty { stopDedicated() }
     return ["ok": true]
   }
@@ -88,6 +133,11 @@ final class ScreenTapHub: NSObject, SCStreamOutput, SCStreamDelegate {
     let now = Date()
     leases = leases.filter { $0.value > now }
     let empty = leases.isEmpty
+    if empty {
+      frames.removeAll()
+      lastGrid = nil
+      lastLiveCapturePtsUs = 0
+    }
     lock.unlock()
     if empty { stopDedicated() }
   }
@@ -128,7 +178,7 @@ final class ScreenTapHub: NSObject, SCStreamOutput, SCStreamDelegate {
       config.width = width
       config.height = height
       config.minimumFrameInterval = CMTime(value: 1, timescale: 4)
-      config.queueDepth = 3
+      config.queueDepth = 4
       config.pixelFormat = kCVPixelFormatType_32BGRA
       let stream = SCStream(filter: SCContentFilter(display: display, excludingWindows: excluded),
                             configuration: config, delegate: self)
@@ -173,8 +223,49 @@ final class ScreenTapHub: NSObject, SCStreamOutput, SCStreamDelegate {
     append(pixelBuffer, ptsUs: ptsUs, logicalW: CVPixelBufferGetWidth(pixelBuffer), logicalH: CVPixelBufferGetHeight(pixelBuffer))
   }
 
+  private func clonePixelBuffer(_ source: CVPixelBuffer) -> CVPixelBuffer? {
+    CVPixelBufferLockBaseAddress(source, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(source, .readOnly) }
+    let width = CVPixelBufferGetWidth(source)
+    let height = CVPixelBufferGetHeight(source)
+    let format = CVPixelBufferGetPixelFormatType(source)
+    guard width > 0, height > 0 else { return nil }
+    var copy: CVPixelBuffer?
+    guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, format, nil, &copy) == kCVReturnSuccess,
+          let copy else { return nil }
+    CVPixelBufferLockBaseAddress(copy, [])
+    defer { CVPixelBufferUnlockBaseAddress(copy, []) }
+    if CVPixelBufferIsPlanar(source) {
+      let planes = CVPixelBufferGetPlaneCount(source)
+      for plane in 0..<planes {
+        guard let srcBase = CVPixelBufferGetBaseAddressOfPlane(source, plane),
+              let dstBase = CVPixelBufferGetBaseAddressOfPlane(copy, plane) else { return nil }
+        let srcRowBytes = CVPixelBufferGetBytesPerRowOfPlane(source, plane)
+        let dstRowBytes = CVPixelBufferGetBytesPerRowOfPlane(copy, plane)
+        let copyBytes = min(srcRowBytes, dstRowBytes)
+        let planeHeight = CVPixelBufferGetHeightOfPlane(source, plane)
+        guard copyBytes > 0, planeHeight > 0 else { continue }
+        for y in 0..<planeHeight {
+          memcpy(dstBase.advanced(by: y * dstRowBytes), srcBase.advanced(by: y * srcRowBytes), copyBytes)
+        }
+      }
+    } else {
+      guard let srcBase = CVPixelBufferGetBaseAddress(source),
+            let dstBase = CVPixelBufferGetBaseAddress(copy) else { return nil }
+      let srcRowBytes = CVPixelBufferGetBytesPerRow(source)
+      let dstRowBytes = CVPixelBufferGetBytesPerRow(copy)
+      let copyBytes = min(srcRowBytes, dstRowBytes)
+      guard copyBytes > 0 else { return nil }
+      for y in 0..<height {
+        memcpy(dstBase.advanced(by: y * dstRowBytes), srcBase.advanced(by: y * srcRowBytes), copyBytes)
+      }
+    }
+    return copy
+  }
+
   private func append(_ pixelBuffer: CVPixelBuffer, ptsUs: UInt64, logicalW: Int, logicalH: Int) {
     let grid = luminanceGrid(pixelBuffer)
+    guard let copied = clonePixelBuffer(pixelBuffer) else { return }
     lock.lock()
     let dirty: Double
     if let previous = lastGrid, previous.count == grid.count {
@@ -184,7 +275,7 @@ final class ScreenTapHub: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     lastGrid = grid
     frameSeq &+= 1
-    frames.append(Frame(pixelBuffer: pixelBuffer, ptsUs: ptsUs, frameSeq: frameSeq,
+    frames.append(Frame(pixelBuffer: copied, ptsUs: ptsUs, frameSeq: frameSeq,
                         logicalW: max(1, logicalW), logicalH: max(1, logicalH), dirtyRatio: dirty))
     if frames.count > 8 { frames.removeFirst(frames.count - 8) }
     lock.unlock()
@@ -501,13 +592,22 @@ func runSkydiveSelfTests() -> [String: Any] {
     return pixelBuffer
   }
   if let first = buffer(0), let second = buffer(255) {
+    ScreenTapHub.shared.clearRingForSelfTest()
     ScreenTapHub.shared.onLiveFrame(first, ptsUs: 100, logicalW: 64, logicalH: 64)
-    ScreenTapHub.shared.onLiveFrame(second, ptsUs: 200, logicalW: 64, logicalH: 64)
+    record("idle_live_frame_not_retained", ScreenTapHub.shared.bufferedFrameCount == 0)
+
+    ScreenTapHub.shared.onLiveFrame(first, ptsUs: 100, logicalW: 64, logicalH: 64, requireLease: false)
+    ScreenTapHub.shared.onLiveFrame(second, ptsUs: 200, logicalW: 64, logicalH: 64, requireLease: false)
     let matched = handleVision(["op": "frame-tap", "session": "skydive-selftest", "targetPtsUs": 100,
                                 "maxDimension": 64])
     record("ring_target_pts_match", matched["ok"] as? Bool == true && (matched["ptsUs"] as? Int) == 100)
+    let retainedId = ScreenTapHub.shared.retainedBufferIdentity(ptsUs: 100)
+    record("ring_clones_pixel_buffer", retainedId != nil && retainedId != ObjectIdentifier(first))
+    ScreenTapHub.shared.clearRingForSelfTest()
   } else {
+    record("idle_live_frame_not_retained", false)
     record("ring_target_pts_match", false)
+    record("ring_clones_pixel_buffer", false)
   }
   let passed = checks.filter { ($0["ok"] as? Bool) == true }.count
   return ["ok": passed == checks.count, "passed": passed, "total": checks.count, "checks": checks]
@@ -517,7 +617,8 @@ func runSkydiveSelfTests() -> [String: Any] {
 
 final class ScreenTapHub {
   static let shared = ScreenTapHub()
-  func onLiveFrame(_ pixelBuffer: CVPixelBuffer, ptsUs: UInt64, logicalW: Int, logicalH: Int) {}
+  func onLiveFrame(_ pixelBuffer: CVPixelBuffer, ptsUs: UInt64, logicalW: Int, logicalH: Int,
+                   requireLease: Bool = true) {}
 }
 
 func handleVision(_ req: [String: Any]) -> [String: Any] {
