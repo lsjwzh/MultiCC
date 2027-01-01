@@ -2,7 +2,7 @@
 
 在本机原生运行 gemini-web2api 的 MultiCC 常驻插件：插件拉起包内附带的原生二进制处理全部业务请求，并负责启停、探活、状态汇总和告警。
 
-服务本体是上游 [gemini-web2api-go](https://github.com/zexadev/gemini-web2api-go) 的官方原生二进制（MIT 许可证，版本与校验值见 `bundled-binaries.json`，由 `scripts/build.sh` 从上游 Release 拉取并校验后放入 `bin/<os>-<arch>/`，与插件二进制并排）。插件进程作为父进程拉起它、监督存活、把它的输出落到 `server.log`；业务请求（`/v1/*`、`/admin/api/*`）全部由它在本机处理，本插件不做模型处理。
+服务本体是 [lsjwzh/gemini-web2api-go](https://github.com/lsjwzh/gemini-web2api-go)（fork 自 [zexadev/gemini-web2api-go](https://github.com/zexadev/gemini-web2api-go)）的原生二进制（MIT 许可证，版本与校验值见 `bundled-binaries.json`，由 `scripts/build.sh` 从 Release 拉取并校验后放入 `bin/<os>-<arch>/`，与插件二进制并排）。插件进程作为父进程拉起它、监督存活、把它的输出落到 `server.log`；业务请求（`/v1/*`、`/admin/api/*`）全部由它在本机处理，本插件不做模型处理。
 
 数据落在插件数据目录的 `gemini.db`（与二进制同进程本地打开，不再经过 Docker 卷）。
 
