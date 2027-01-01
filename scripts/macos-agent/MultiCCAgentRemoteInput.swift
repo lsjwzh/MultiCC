@@ -216,24 +216,44 @@ func rfbPressButton(_ c: RfbClient, down: CGEventType, button: CGMouseButton,
       rfbSyncTransientMods(c, wanted: wanted)
     }
     let flags = rfbFlags(c)
+    post(CGEvent(mouseEventSource: automationEventSource, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: button), flags: flags)
+    usleep(4_000)
     let e = CGEvent(mouseEventSource: automationEventSource, mouseType: down, mouseCursorPosition: p, mouseButton: button)
     e?.setIntegerValueField(.mouseEventClickState, value: Int64(max(1, min(3, count))))
     post(e, flags: flags)
+    control.recordInjectedCursor(p)
     return dispatched("hid_events")
   }
-  return (r["ok"] as? Bool) == true
+  let ok = (r["ok"] as? Bool) == true
+  if !ok {
+    log("rfb pointer press refused: \(r["reason"] ?? r["error"] ?? "?")")
+  }
+  c.inputLock.lock()
+  let first = !c.loggedFirstPress
+  if first { c.loggedFirstPress = true }
+  c.inputLock.unlock()
+  if first { log("rfb pointer: first press at (\(Int(p.x)),\(Int(p.y))) ok=\(ok)") }
+  return ok
 }
 
 // Release the given buttons (all by default) at the release point, or at the
 // last known position when a watchdog gives them back.
 @available(macOS 14.0, *)
 func rfbReleaseButtons(_ c: RfbClient, at point: CGPoint?, only: Int = 0x07) {
+  let now = Date()
+  var holdWait: TimeInterval = 0
   c.inputLock.lock()
   let held = c.heldButtons & only & 0x07
   let p = point ?? c.lastPointerPos
   let clicks = c.buttonClick
   c.heldButtons &= ~held
   for spec in RFB_BUTTONS where held & spec.bit != 0 {
+    if let downAt = c.buttonDownAt.removeValue(forKey: spec.bit) {
+      let elapsed = now.timeIntervalSince(downAt)
+      if elapsed < 0.025 {
+        holdWait = max(holdWait, 0.025 - elapsed)
+      }
+    }
     c.buttonClick.removeValue(forKey: spec.bit)
     // A button that travelled more than 6 pt from its press point was a drag,
     // not a click: drop the click history so the next press starts at 1.
@@ -247,11 +267,13 @@ func rfbReleaseButtons(_ c: RfbClient, at point: CGPoint?, only: Int = 0x07) {
   let flags = rfbFlagsLocked(c)
   c.inputLock.unlock()
   guard held != 0 else { return }
+  if holdWait > 0 { usleep(useconds_t(min(holdWait, 0.025) * 1_000_000)) }
   for spec in RFB_BUTTONS where held & spec.bit != 0 {
     let e = CGEvent(mouseEventSource: automationEventSource, mouseType: spec.up, mouseCursorPosition: p, mouseButton: spec.button)
     e?.setIntegerValueField(.mouseEventClickState, value: Int64(max(1, clicks[spec.bit] ?? 1)))
     post(e, flags: flags)
   }
+  control.recordInjectedCursor(p)
 }
 
 @available(macOS 14.0, *)
@@ -372,6 +394,7 @@ func rfbPointer(_ c: RfbClient, mask: Int, x rfbX: Int, y rfbY: Int) {
       c.heldButtons |= spec.bit
       c.buttonClick[spec.bit] = count
       c.buttonDownPos[spec.bit] = p
+      c.buttonDownAt[spec.bit] = Date()
       c.inputLock.unlock()
       rfbStartWatchdog(c)
     } else {

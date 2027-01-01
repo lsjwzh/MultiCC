@@ -530,7 +530,10 @@ func h264Session(_ fd: Int32) {
   let client = H264Client(fd)
   guard H264Screen.shared.attach(client) else { return }
   rfbRegisterClient(client.input)
+  var pointerEvents = 0
+  var keyEvents = 0
   defer {
+    log("h264: client closed (pointers=\(pointerEvents), keys=\(keyEvents))")
     rfbReleaseAll(client.input)   // a held button/modifier must never outlive its connection
     rfbRemoveClient(client.input)
     client.shutdown()
@@ -551,10 +554,12 @@ func h264Session(_ fd: Int32) {
       H264Screen.shared.ping(client, token: UInt32(b[0]) << 24 | UInt32(b[1]) << 16 | UInt32(b[2]) << 8 | UInt32(b[3]))
     case 4:
       guard let b = readFully(fd, 7) else { break reader }
+      keyEvents += 1
       rfbKey(client.input, down: b[0] == 1,
              keysym: UInt32(b[3]) << 24 | UInt32(b[4]) << 16 | UInt32(b[5]) << 8 | UInt32(b[6]))
     case 5:
       guard let b = readFully(fd, 5) else { break reader }
+      pointerEvents += 1
       rfbPointer(client.input, mask: Int(b[0]), x: Int(b[1]) << 8 | Int(b[2]), y: Int(b[3]) << 8 | Int(b[4]))
     default: break reader
     }

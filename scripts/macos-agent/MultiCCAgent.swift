@@ -2772,6 +2772,8 @@ final class RfbClient: NSObject {
   var buttonCount: [Int: Int] = [:]
   var buttonClick: [Int: Int] = [:]   // click count decided at press, echoed on the up
   var buttonDownPos: [Int: CGPoint] = [:]   // press point, to tell a drag from a click
+  var buttonDownAt: [Int: Date] = [:]       // press timestamp, to guarantee minimum click hold duration
+  var loggedFirstPress = false
   var heldModKeysyms: [UInt32: CGKeyCode] = [:]   // modifier keysym → virtual key down
   var transientDown: Set<String> = []             // HTTP pointer mods pressed with the button
   var wantedTransientMods: Set<String> = []       // HTTP pointer mods requested for the next press

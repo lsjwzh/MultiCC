@@ -37,29 +37,38 @@ class FlutterRtcPeer implements MultiChannelRtcPeer {
     final dc = await pc.createDataChannel(
       _screenLabel,
       rtc.RTCDataChannelInit()
+        ..id = -1
         ..ordered = true
         ..binaryType = 'binary',
     );
-    final inputDc = await pc.createDataChannel(
-      _inputLabel,
-      rtc.RTCDataChannelInit()
-        ..ordered = true
-        ..binaryType = 'binary',
-    );
-    final motionDc = await pc.createDataChannel(
-      _motionLabel,
-      rtc.RTCDataChannelInit()
-        ..ordered = false
-        ..maxRetransmits = 0
-        ..binaryType = 'binary',
-    );
+    rtc.RTCDataChannel? inputDc;
+    try {
+      inputDc = await pc.createDataChannel(
+        _inputLabel,
+        rtc.RTCDataChannelInit()
+          ..id = -1
+          ..ordered = true
+          ..binaryType = 'binary',
+      );
+    } catch (_) {}
+    rtc.RTCDataChannel? motionDc;
+    try {
+      motionDc = await pc.createDataChannel(
+        _motionLabel,
+        rtc.RTCDataChannelInit()
+          ..id = -1
+          ..ordered = false
+          ..maxRetransmits = 0
+          ..binaryType = 'binary',
+      );
+    } catch (_) {}
     return FlutterRtcPeer._(pc, dc, inputDc, motionDc);
   }
 
   final rtc.RTCPeerConnection _pc;
   final rtc.RTCDataChannel _dc;
-  final rtc.RTCDataChannel _inputDc;
-  final rtc.RTCDataChannel _motionDc;
+  final rtc.RTCDataChannel? _inputDc;
+  final rtc.RTCDataChannel? _motionDc;
 
   final StreamController<void> _opened = StreamController<void>.broadcast();
   final StreamController<void> _closed = StreamController<void>.broadcast();
@@ -73,6 +82,8 @@ class FlutterRtcPeer implements MultiChannelRtcPeer {
   bool _open = false;
   bool _inputOpen = false;
   bool _motionOpen = false;
+  bool _inputFailed = false;
+  bool _motionFailed = false;
   bool _finished = false;
 
   /// 惰性接线：只有真的被 mux 用上时才装回调（单测里不会走到这里）。
@@ -96,28 +107,34 @@ class FlutterRtcPeer implements MultiChannelRtcPeer {
         _finish();
       }
     };
-    _inputDc.onMessage = (message) {
-      if (!message.isBinary) return;
-      final bytes = message.binary;
-      if (bytes.isEmpty || _controlIncoming.isClosed) return;
-      _controlIncoming.add(bytes);
-    };
-    _inputDc.onDataChannelState = (state) {
-      if (state == rtc.RTCDataChannelState.RTCDataChannelOpen) {
-        _inputOpen = true;
-      } else if (state == rtc.RTCDataChannelState.RTCDataChannelClosed ||
-          state == rtc.RTCDataChannelState.RTCDataChannelClosing) {
-        _inputOpen = false;
-      }
-    };
-    _motionDc.onDataChannelState = (state) {
-      if (state == rtc.RTCDataChannelState.RTCDataChannelOpen) {
-        _motionOpen = true;
-      } else if (state == rtc.RTCDataChannelState.RTCDataChannelClosed ||
-          state == rtc.RTCDataChannelState.RTCDataChannelClosing) {
-        _motionOpen = false;
-      }
-    };
+    final inputDc = _inputDc;
+    if (inputDc != null) {
+      inputDc.onMessage = (message) {
+        if (!message.isBinary) return;
+        final bytes = message.binary;
+        if (bytes.isEmpty || _controlIncoming.isClosed) return;
+        _controlIncoming.add(bytes);
+      };
+      inputDc.onDataChannelState = (state) {
+        if (state == rtc.RTCDataChannelState.RTCDataChannelOpen) {
+          if (!_inputFailed) _inputOpen = true;
+        } else if (state == rtc.RTCDataChannelState.RTCDataChannelClosed ||
+            state == rtc.RTCDataChannelState.RTCDataChannelClosing) {
+          _inputOpen = false;
+        }
+      };
+    }
+    final motionDc = _motionDc;
+    if (motionDc != null) {
+      motionDc.onDataChannelState = (state) {
+        if (state == rtc.RTCDataChannelState.RTCDataChannelOpen) {
+          if (!_motionFailed) _motionOpen = true;
+        } else if (state == rtc.RTCDataChannelState.RTCDataChannelClosed ||
+            state == rtc.RTCDataChannelState.RTCDataChannelClosing) {
+          _motionOpen = false;
+        }
+      };
+    }
     _pc.onConnectionState = (state) {
       if (state == rtc.RTCPeerConnectionState.RTCPeerConnectionStateFailed ||
           state == rtc.RTCPeerConnectionState.RTCPeerConnectionStateClosed) {
@@ -171,16 +188,23 @@ class FlutterRtcPeer implements MultiChannelRtcPeer {
       (_open || _dc.state == rtc.RTCDataChannelState.RTCDataChannelOpen);
 
   @override
-  bool get isInputOpen =>
-      !_finished &&
-      (_inputOpen ||
-          _inputDc.state == rtc.RTCDataChannelState.RTCDataChannelOpen);
+  bool get isInputOpen {
+    final dc = _inputDc;
+    return !_finished &&
+        !_inputFailed &&
+        dc != null &&
+        (_inputOpen || dc.state == rtc.RTCDataChannelState.RTCDataChannelOpen);
+  }
 
   @override
-  bool get isMotionOpen =>
-      !_finished &&
-      (_motionOpen ||
-          _motionDc.state == rtc.RTCDataChannelState.RTCDataChannelOpen);
+  bool get isMotionOpen {
+    final dc = _motionDc;
+    return !_finished &&
+        !_motionFailed &&
+        dc != null &&
+        (_motionOpen ||
+            dc.state == rtc.RTCDataChannelState.RTCDataChannelOpen);
+  }
 
   @override
   Future<String> createOffer() async {
@@ -210,19 +234,50 @@ class FlutterRtcPeer implements MultiChannelRtcPeer {
   @override
   void send(Uint8List bytes) {
     if (!isOpen) throw StateError('datachannel-closed');
-    unawaited(_dc.send(rtc.RTCDataChannelMessage.fromBinary(bytes)));
+    unawaited(
+      _dc
+          .send(rtc.RTCDataChannelMessage.fromBinary(bytes))
+          .catchError((Object _) => _finish()),
+    );
   }
 
   @override
   void sendInput(Uint8List bytes) {
-    if (!isInputOpen) throw StateError('input-datachannel-closed');
-    unawaited(_inputDc.send(rtc.RTCDataChannelMessage.fromBinary(bytes)));
+    final dc = _inputDc;
+    if (!isInputOpen || dc == null) {
+      throw StateError('input-datachannel-closed');
+    }
+    unawaited(
+      dc
+          .send(rtc.RTCDataChannelMessage.fromBinary(bytes))
+          .catchError((Object _) {
+        _inputFailed = true;
+        _inputOpen = false;
+        if (isOpen) {
+          unawaited(
+            _dc
+                .send(rtc.RTCDataChannelMessage.fromBinary(bytes))
+                .catchError((Object _) => _finish()),
+          );
+        }
+      }),
+    );
   }
 
   @override
   void sendMotion(Uint8List bytes) {
-    if (!isMotionOpen) throw StateError('motion-datachannel-closed');
-    unawaited(_motionDc.send(rtc.RTCDataChannelMessage.fromBinary(bytes)));
+    final dc = _motionDc;
+    if (!isMotionOpen || dc == null) {
+      throw StateError('motion-datachannel-closed');
+    }
+    unawaited(
+      dc
+          .send(rtc.RTCDataChannelMessage.fromBinary(bytes))
+          .catchError((Object _) {
+        _motionFailed = true;
+        _motionOpen = false;
+      }),
+    );
   }
 
   @override
@@ -231,12 +286,20 @@ class FlutterRtcPeer implements MultiChannelRtcPeer {
     _open = false;
     _inputOpen = false;
     _motionOpen = false;
-    try {
-      await _motionDc.close();
-    } catch (_) {}
-    try {
-      await _inputDc.close();
-    } catch (_) {}
+    _inputFailed = true;
+    _motionFailed = true;
+    final motionDc = _motionDc;
+    if (motionDc != null) {
+      try {
+        await motionDc.close();
+      } catch (_) {}
+    }
+    final inputDc = _inputDc;
+    if (inputDc != null) {
+      try {
+        await inputDc.close();
+      } catch (_) {}
+    }
     try {
       await _dc.close();
     } catch (_) {}
@@ -259,6 +322,8 @@ class FlutterRtcPeer implements MultiChannelRtcPeer {
     _open = false;
     _inputOpen = false;
     _motionOpen = false;
+    _inputFailed = true;
+    _motionFailed = true;
     if (!_closed.isClosed) _closed.add(null);
   }
 
