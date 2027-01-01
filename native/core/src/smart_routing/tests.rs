@@ -1,6 +1,6 @@
 use super::*;
 
-fn base_req(text: &str, candidates: Vec<SmartCandidateInput>) -> SmartSelectRequest {
+pub(super) fn base_req(text: &str, candidates: Vec<SmartCandidateInput>) -> SmartSelectRequest {
     SmartSelectRequest {
         home_cli: "claude".to_string(),
         now_ms: 1_700_000_000_000.0,
@@ -24,7 +24,7 @@ fn base_req(text: &str, candidates: Vec<SmartCandidateInput>) -> SmartSelectRequ
     }
 }
 
-fn mk_candidate(
+pub(super) fn mk_candidate(
     index: usize,
     cli: &str,
     id: &str,

@@ -333,49 +333,27 @@ pub fn build_aux_candidate_specs(
         if policy.exclusion(c).is_some() {
             continue;
         }
-        let base_health = if c.cli == "agy" && c.auto_model {
-            evaluate_quota_health(
-                c.limit_entry.as_ref(),
-                now_ms,
-                stale_after_ms,
-                None,
-                "agy_account_only",
-                c.is_official,
-                c.in_flight_turns,
-                c.guard_blocked_reason.as_deref(),
-            )
-        } else {
-            evaluate_quota_health(
-                c.limit_entry.as_ref(),
-                now_ms,
-                stale_after_ms,
-                c.model.as_deref(),
-                &c.cli,
-                c.is_official,
-                c.in_flight_turns,
-                c.guard_blocked_reason.as_deref(),
-            )
-        };
+        let base_health = line_quota_health(c, now_ms, stale_after_ms);
         if !base_health.usable {
             continue;
         }
         let mut model_specs = Vec::new();
         for model_opt in candidate_models(c) {
-            if c.cli == "agy" && model_opt.is_some() {
-                let mh = evaluate_quota_health(
-                    c.limit_entry.as_ref(),
+            // agy 的各模型分属不同配额桶：按模型自己的桶读余量与可用性
+            let model_health = if c.cli == "agy" && model_opt.is_some() {
+                let mh = model_quota_health(
+                    c,
+                    model_opt.as_deref().unwrap_or(""),
                     now_ms,
                     stale_after_ms,
-                    model_opt.as_deref(),
-                    &c.cli,
-                    c.is_official,
-                    c.in_flight_turns,
-                    c.guard_blocked_reason.as_deref(),
                 );
                 if !mh.usable {
                     continue;
                 }
-            }
+                Some(mh)
+            } else {
+                None
+            };
             let model_str = model_opt.as_deref().unwrap_or("");
             if model_is_hard_blocked(c, model_str) {
                 continue;
@@ -397,6 +375,9 @@ pub fn build_aux_candidate_specs(
                 base_score: (base_score * 10.0).round() / 10.0,
                 relative_cost: resolved.profile.relative_cost,
                 efforts,
+                remaining_percent: model_health
+                    .as_ref()
+                    .and_then(|h| h.effective_remaining_pct.map(|v| v.round())),
             });
         }
         if model_specs.is_empty() {
@@ -417,9 +398,75 @@ pub fn build_aux_candidate_specs(
             usable: true,
             health_note: c.route_health.as_ref().and_then(|h| h.context_note.clone()),
             models: model_specs,
+            billing: base_health.billing,
+            quota_windows: base_health.windows,
+            balance: base_health.balance,
+            quota_stale: base_health.stale,
+            read_age_ms: base_health
+                .fetched_at_ms
+                .map(|fetched| (now_ms - fetched).max(0.0)),
         });
     }
     specs
+}
+
+/// How old a reading is, for the candidate table: `12分钟`, `5小时`, `3天`.
+pub(super) fn read_age_label(age_ms: f64) -> String {
+    let minutes = (age_ms / 60_000.0).round().max(1.0) as u64;
+    if minutes < 60 {
+        format!("{minutes}分钟")
+    } else if minutes < 60 * 48 {
+        format!("{}小时", minutes / 60)
+    } else {
+        format!("{}天", minutes / (60 * 24))
+    }
+}
+
+/// The quota column of the candidate table. A plan reads as its tightest window
+/// (`余量31%`), with every window spelled out when there are several; a
+/// pay-as-you-go line reads as money (`余额¥12.21`). Usage has had time to grow
+/// since an old reading, so what it says is an upper bound and it says so
+/// (`余量≤22%（10小时前读数）`).
+pub(super) fn quota_label(c: &AuxCandidateSpec) -> String {
+    let age = || -> Option<String> {
+        c.quota_stale.then(|| {
+            c.read_age_ms
+                .map(|age| format!("{}前读数", read_age_label(age)))
+                .unwrap_or_else(|| "旧读数".to_string())
+        })
+    };
+    if let Some(balance) = &c.balance {
+        return match age() {
+            Some(note) => format!("余额{}（{note}）", balance.display()),
+            None => format!("余额{}", balance.display()),
+        };
+    }
+    let Some(remaining) = c.remaining_percent else {
+        return "余量未知".to_string();
+    };
+    let bound = if c.quota_stale { "≤" } else { "" };
+    if c.quota_windows.len() > 1 {
+        let each = c
+            .quota_windows
+            .iter()
+            .map(|w| {
+                format!(
+                    "{} {bound}{}%",
+                    w.label,
+                    (100.0 - w.used_percent).max(0.0).round() as u64
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        return match age() {
+            Some(note) => format!("余量{bound}{remaining:.0}%（{each}，{note}）"),
+            None => format!("余量{bound}{remaining:.0}%（{each}）"),
+        };
+    }
+    match age() {
+        Some(note) => format!("余量{bound}{remaining:.0}%（{note}）"),
+        None => format!("余量{remaining:.0}%"),
+    }
 }
 
 /// 生成候选线路与模型/强度表的稳定指纹，供 Aux 缓存隔离不同候选池与偏好。
@@ -437,19 +484,39 @@ pub fn aux_catalog_fingerprint(
         parts.push(format!("rules={:x}", hasher.finish()));
     }
     for s in specs {
+        let bucket = |v: f64| (v / 10.0).round() as i64 * 10;
         let models = s
             .models
             .iter()
-            .map(|m| format!("{}:{}", m.model, m.efforts.join("/")))
+            .map(|m| {
+                // A model's own bucket (agy) is part of what the answer depends on.
+                let own = m
+                    .remaining_percent
+                    .map(|v| format!("={}", bucket(v)))
+                    .unwrap_or_default();
+                format!("{}{}:{}", m.model, own, m.efforts.join("/"))
+            })
             .collect::<Vec<_>>()
             .join(",");
         let rem = s
             .remaining_percent
-            .map(|v| format!("{}", (v / 10.0).round() as i64 * 10))
+            .map(|v| format!("{}", bucket(v)))
             .unwrap_or_else(|| "u".to_string());
+        // Money moves with every call: whole units are change enough to re-judge.
+        let money = s
+            .balance
+            .as_ref()
+            .map(|b| format!("|{:?}", b.amount.round()))
+            .unwrap_or_default();
         parts.push(format!(
-            "{}|{}|{}|{}|{}",
-            s.index, s.cli, s.provider_id, rem, models
+            "{}|{}|{}|{}|{}{}|{}",
+            s.index,
+            s.cli,
+            s.provider_id,
+            s.billing.as_str(),
+            rem,
+            money,
+            models
         ));
     }
     parts.join(";")
@@ -524,7 +591,8 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
     );
     if has_catalog {
         system_prompt.push_str(
-            "\n选型字段约束：selectedCandidateIndex 必须是下方表中的 #编号整数；selectedModel 必须精确来自该线路的 models（仅(默认)时填 null）；selectedEffort 必须精确来自该模型支持的 efforts（无 efforts 时填 null）。",
+            "\n选型字段约束：selectedCandidateIndex 必须是下方表中的 #编号整数；selectedModel 必须精确来自该线路的 models（仅(默认)时填 null）；selectedEffort 必须精确来自该模型支持的 efforts（无 efforts 时填 null）。\n\
+            表内记号：type 为线路来源；计费=套餐 指按周期订阅的定额（余量取最紧的窗口，括号内为各窗口余量），计费=按量 指按 token 扣减余额（余额为剩余金额），计费=未知 表示暂无依据；余量/余额后的「≤」与「N前读数」表示读数已旧、实际只会更少；模型名后的「余N%」是该模型自己那一份额度。",
         );
         if let Some(rules) = active_custom_rules.as_deref() {
             system_prompt.push_str(&format!(
@@ -673,9 +741,14 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
         let mut lines = Vec::with_capacity(ordered.len() + 1);
         lines.push("可用线路与模型/强度表：".to_string());
         for c in ordered {
-            let quota_str = match c.remaining_percent {
-                Some(rem) => format!("余量{rem:.0}%"),
-                None => "余量未知".to_string(),
+            // A line whose models draw on different buckets states no quota of
+            // its own; each model then carries its own.
+            let quota_str = if c.remaining_percent.is_none()
+                && c.models.iter().all(|m| m.remaining_percent.is_some())
+            {
+                String::new()
+            } else {
+                quota_label(c)
             };
             let health_str = c
                 .health_note
@@ -717,7 +790,14 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
                     } else {
                         format!(",efforts:[{}]", m.efforts.join("/"))
                     };
-                    format!("{name}(分{:.0}{cost}{superseded_tag}{eff})", m.base_score)
+                    let own = m
+                        .remaining_percent
+                        .map(|rem| format!(",余{rem:.0}%"))
+                        .unwrap_or_default();
+                    format!(
+                        "{name}(分{:.0}{cost}{superseded_tag}{eff}{own})",
+                        m.base_score
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -726,12 +806,17 @@ pub fn build_aux_eval_prompt(input: &TaskEvalInput) -> (String, String) {
                 .unwrap_or_default();
             let kind = aux_route_kind_label(c);
             lines.push(format!(
-                "[#{}] cli={} name={} type={} {}{} models=[{}]{}",
+                "[#{}] cli={} name={} type={} 计费={}{}{} models=[{}]{}",
                 c.index,
                 c.cli,
                 c.provider_name,
                 kind,
-                quota_str,
+                c.billing.zh_label(),
+                if quota_str.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {quota_str}")
+                },
                 health_str,
                 models_str,
                 shared_eff_str

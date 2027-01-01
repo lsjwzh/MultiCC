@@ -58,16 +58,16 @@
   // /api/codebuddy/models parses `codebuddy --help` (1-hour cache) because the
   // CLI auto-updates faster than any static table; a stale id hard-400s the
   // turn ("model [x] service info not found"). Snapshot below is the offline
-  // fallback only (codebuddy 2.156.0).
+  // fallback only (codebuddy 2.192.0).
   const CODEBUDDY_TIER_OPTIONS = Object.freeze([
     'default-model', 'fast-model', 'balanced-model', 'primary-model', 'deep-model',
   ]);
   const CODEBUDDY_FALLBACK_MODELS = Object.freeze([
-    'hy4-preview-f', 'hy3', 'hy3-x', 'deepseek-v4.1-flash',
-    'glm-5.3', 'glm-5.3-flash', 'glm-5.2', 'glm-5.1', 'glm-5v-turbo',
-    'minimax-m3', 'minimax-m2.7',
-    'kimi-k3-1', 'kimi-k2.8-preview', 'kimi-k2.7', 'kimi-k2.6',
-    'deepseek-v4-pro',
+    'hy4std', 'hy4.1-flash', 'hy4.1-flash-paid', 'minimax-m4', 'qwen4-max',
+    'minimax-m4-highspeed', 'deepseek-v4.1-flash', 'kimi-k3.2-flash',
+    'glm-5.4', 'glm-5.3', 'glm-5.3-flash', 'glm-5.2', 'space-bunny',
+    'minimax-m3.1-flash', 'kimi-k3.1-pro', 'kimi-k3-1', 'kimi-k2.8-preview',
+    'deepseek-v4-pro', 'step-5', 'mimo-v2.6-pro',
   ]);
   const CODEBUDDY_MODEL_OPTIONS = Object.freeze(['', ...CODEBUDDY_TIER_OPTIONS, ...CODEBUDDY_FALLBACK_MODELS]);
   const DSH_MODEL_OPTIONS = Object.freeze(['', 'deepseek-v4-flash', 'deepseek-v4-pro']);

@@ -175,7 +175,11 @@ fn dto_prepare(input: &JsValue) -> JsValue {
                 ("previous", "strict".into()),
             ]);
         }
-        if (eq(prop(dto, "provider"), "claude") || eq(prop(dto, "provider"), "gemini-web2api"))
+        // A whole-snapshot reading names several windows at once. OpenCode Go
+        // (rolling / weekly / monthly caps) joins the two that already did.
+        if (eq(prop(dto, "provider"), "claude")
+            || eq(prop(dto, "provider"), "gemini-web2api")
+            || eq(prop(dto, "provider"), "opencode-go"))
             && matches!(prop(dto, "windows"), JsValue::Array(_))
         {
             let rows = rows(prop(dto, "windows"));
@@ -247,7 +251,7 @@ fn dto_finish(input: &JsValue) -> JsValue {
             );
             record("window".into(), summary, &bar, at.clone(), true)
         }
-        "claude" | "gemini-web2api" => {
+        "claude" | "gemini-web2api" | "opencode-go" => {
             let rows = prop(stage, "rows");
             let main = arr(rows)
                 .iter()
@@ -264,11 +268,11 @@ fn dto_finish(input: &JsValue) -> JsValue {
                 ("observedAtMs", fetched.clone()),
                 (
                     "windows",
-                    // Web2API 每次返回当前账号的完整快照，切换账号后不能沿用旧窗口。
-                    if eq(prop(stage, "mode"), "gemini-web2api") {
-                        rows.clone()
-                    } else {
+                    // Web2API / OpenCode Go 每次返回账号的完整快照，不能沿用旧窗口。
+                    if eq(prop(stage, "mode"), "claude") {
                         merge_windows(rows, previous_windows(input), js_to_number(at))
+                    } else {
+                        rows.clone()
                     },
                 ),
             ]);
@@ -992,6 +996,74 @@ mod tests {
             ),
             JsValue::Array(vec![next, live])
         );
+    }
+
+    #[test]
+    fn an_opencode_go_snapshot_lands_as_windows_and_replaces_the_last_reading() {
+        let now = 1_800_000_000_000.0;
+        let dto = serde_json::json!({
+            "kind": "window", "provider": "opencode-go", "status": "allowed", "fetchedAt": now,
+            "windows": [
+                { "window": "5h", "label": "5h", "usedPercent": 100.0, "resetMs": now + 1_800_000.0 },
+                { "window": "1wk", "label": "周", "usedPercent": 40.0, "resetMs": now + 604_800_000.0 },
+                { "window": "1m", "label": "月", "usedPercent": 24.0, "resetMs": now + 2_592_000_000.0 }
+            ]
+        });
+        let input = crate::js::from_serde(&serde_json::json!({ "now": now, "dto": dto }));
+        let stage = request("dtoPrepare", &input);
+        assert_eq!(prop(&stage, "mode"), &JsValue::from("opencode-go"));
+        let mut args = crate::js::to_serde(&input);
+        args["stage"] = crate::js::to_serde(&stage);
+        // An earlier reading's windows must not be merged into a full snapshot.
+        args["previous"] = serde_json::json!({ "summary": { "windows": [
+            { "window": "5h", "usedPercent": 12.0, "resetMs": now + 3_600_000.0 },
+            { "window": "1m", "usedPercent": 5.0, "resetMs": now + 2_592_000_000.0 }
+        ] } });
+        let entry: serde_json::Value =
+            crate::js::to_serde(&request("dtoFinish", &crate::js::from_serde(&args)));
+        let summary = &entry["summary"];
+        let windows = summary["windows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("windows in {entry}"));
+        assert_eq!(windows.len(), 3, "{entry}");
+        assert_eq!(windows[0]["usedPercent"].as_f64(), Some(100.0));
+        assert_eq!(summary["usedPercentage"].as_f64(), Some(100.0));
+        assert_eq!(summary["window"], serde_json::json!("5h"));
+        assert_eq!(summary["provider"], serde_json::json!("opencode-go"));
+        assert_eq!(entry["kind"], serde_json::json!("window"));
+        assert_eq!(entry["fetchedAt"].as_f64(), Some(now));
+        assert!(
+            entry["barText"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
+            "the entry carries a readable bar: {entry}"
+        );
+
+        let health = crate::smart_routing::evaluate_quota_health(
+            Some(&entry),
+            now,
+            300_000.0,
+            None,
+            "opencode",
+            false,
+            0,
+            None,
+        );
+        assert!(!health.usable, "the 5h window is full: {health:?}");
+        assert_eq!(health.billing, crate::smart_routing::Billing::Subscription);
+        let after_reset = now + 1_800_000.0 + 1_000.0;
+        let health = crate::smart_routing::evaluate_quota_health(
+            Some(&entry),
+            after_reset,
+            3_600_000_000.0,
+            None,
+            "opencode",
+            false,
+            0,
+            None,
+        );
+        assert!(health.usable, "{health:?}");
+        assert_eq!(health.effective_remaining_pct, Some(60.0));
     }
 
     #[test]

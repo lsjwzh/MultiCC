@@ -355,6 +355,29 @@ impl Provider {
                 now,
             );
         }
+        // The pool only reads stored data; have what is on disk refreshed when
+        // it is old. Nothing here blocks the decision.
+        let pool_has_lane = |lane: &str| {
+            home_cli == lane
+                || sel["candidates"].as_array().is_some_and(|rows| {
+                    rows.iter().any(|row| {
+                        row["enabled"] != false
+                            && row["cli"]
+                                .as_str()
+                                .map(multicc_core::cli_capability::name_of)
+                                .as_deref()
+                                == Some(lane)
+                    })
+                })
+        };
+        if pool_has_lane("opencode") {
+            crate::app::quota_routes::ensure_opencode_quota_for_routing(app).await;
+        }
+        for lane in ["codebuddy", "grok"] {
+            if pool_has_lane(lane) {
+                crate::app::model_catalogs::ensure_lane_listing(app, lane, 30.0 * 60_000.0).await;
+            }
+        }
 
         // 首轮在 24h 缓存保护窗口内且原 CLI 线路仍启用且健康时，显式返回 `Reuse(plan)`
         // 恢复锁定的 `(cli, providerId, model, effort)`，避免 Codex/官方线回退到静态顺序加载。

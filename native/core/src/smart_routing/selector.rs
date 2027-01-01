@@ -103,6 +103,12 @@ pub struct SmartPick {
     pub utility: f64,
     pub quota_pressure: f64,
     pub remaining_percent: Option<f64>,
+    /// How the line is charged.
+    #[serde(default)]
+    pub billing: Billing,
+    /// Money left, on a line charged per token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<Balance>,
     pub matched_model_key: Option<String>,
     pub match_kind: String,
     #[serde(default)]
@@ -213,12 +219,43 @@ pub(super) fn candidate_models(c: &SmartCandidateInput) -> Vec<Option<String>> {
     if unique.len() <= MAX_EXPANDED_MODELS_PER_PROVIDER {
         return unique.into_iter().map(Some).collect();
     }
+    // Room goes to the models that can be judged, in this order: a known model
+    // of the newest generation, a known older generation this line also offers,
+    // then a model the intelligence table does not know. An unknown scores the
+    // same as every other unknown, in the middle of the scale, so an even
+    // sample across a long vendor list would spend most of its room on them and
+    // drop the strong models the table does know.
+    let rank = |m: &String| {
+        if intelligence_catalog::resolve_model(m).match_kind == "unknown" {
+            2
+        } else if intelligence_catalog::tier_standing(m).is_some_and(|(_, newest)| !newest) {
+            1
+        } else {
+            0
+        }
+    };
+    let mut ranked: Vec<(u8, String)> = unique.iter().map(|m| (rank(m), m.clone())).collect();
+    ranked.sort_by_key(|(rank, _)| *rank);
+    let current = ranked.iter().take_while(|(rank, _)| *rank == 0).count();
+    if current < MAX_EXPANDED_MODELS_PER_PROVIDER {
+        return ranked
+            .into_iter()
+            .take(MAX_EXPANDED_MODELS_PER_PROVIDER)
+            .map(|(_, model)| Some(model))
+            .collect();
+    }
+    unique = ranked
+        .into_iter()
+        .take(current)
+        .map(|(_, model)| model)
+        .collect();
     // 按基准智能分排序后均匀抽样，保证弱/中/强全谱系都被覆盖
     unique.sort_by(|a, b| {
         let sa = intelligence_catalog::effective_score(a, None, None);
         let sb = intelligence_catalog::effective_score(b, None, None);
         sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
     });
+    let population = unique.clone();
     let mut picked = Vec::with_capacity(MAX_EXPANDED_MODELS_PER_PROVIDER);
     let last = unique.len() - 1;
     for slot in 0..MAX_EXPANDED_MODELS_PER_PROVIDER {
@@ -228,7 +265,58 @@ pub(super) fn candidate_models(c: &SmartCandidateInput) -> Vec<Option<String>> {
             picked.push(model);
         }
     }
+    if c.cli == "agy" {
+        keep_strongest_rungs(&mut picked, &population);
+    }
     picked.into_iter().map(Some).collect()
+}
+
+/// agy lists one concrete id per rung (`gemini-4-neon-low` … `-xhigh`). An even
+/// sample across rungs can drop a model's strongest rung and keep its weaker
+/// ones, and a verdict that names that rung then lands a lower one. So every
+/// model's strongest rung stays: it takes the place of that model's weakest
+/// rung in the sample, or of the weakest model in it.
+fn keep_strongest_rungs(picked: &mut [String], population: &[String]) {
+    let base = |m: &str| intelligence_catalog::normalize_model_id(m);
+    let strength = |m: &str| {
+        intelligence_catalog::effective_score(m, intelligence_catalog::embedded_effort(m), None)
+    };
+    let mut bases: Vec<String> = Vec::new();
+    for model in population {
+        let name = base(model);
+        if !bases.contains(&name) {
+            bases.push(name);
+        }
+    }
+    for name in bases {
+        let of_base = |m: &&String| base(m) == name;
+        let Some(top) = population
+            .iter()
+            .filter(of_base)
+            .max_by(|a, b| strength(a).total_cmp(&strength(b)))
+        else {
+            continue;
+        };
+        if picked.iter().any(|m| m == top) {
+            continue;
+        }
+        let weakest = |rows: Vec<usize>| {
+            rows.into_iter()
+                .min_by(|x, y| strength(&picked[*x]).total_cmp(&strength(&picked[*y])))
+        };
+        let victim = weakest(
+            picked
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| base(m) == name)
+                .map(|(i, _)| i)
+                .collect(),
+        )
+        .or_else(|| weakest((0..picked.len()).collect()));
+        if let Some(at) = victim {
+            picked[at] = top.clone();
+        }
+    }
 }
 
 pub(super) fn candidate_efforts(
@@ -314,31 +402,10 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
             continue;
         }
 
-        let health = if c.cli == "agy" && c.auto_model {
-            // Agy 多模型自动展开时，不同模型分属 Gemini / Claude-GPT 不同配额桶，
-            // 线路级先跳过单桶耗尽判定，留到按模型展开时逐桶精确过滤。
-            evaluate_quota_health(
-                c.limit_entry.as_ref(),
-                req.now_ms,
-                req.stale_after_ms,
-                None,
-                "agy_account_only",
-                c.is_official,
-                c.in_flight_turns,
-                c.guard_blocked_reason.as_deref(),
-            )
-        } else {
-            evaluate_quota_health(
-                c.limit_entry.as_ref(),
-                req.now_ms,
-                req.stale_after_ms,
-                c.model.as_deref(),
-                &c.cli,
-                c.is_official,
-                c.in_flight_turns,
-                c.guard_blocked_reason.as_deref(),
-            )
-        };
+        // An agy line on automatic model selection draws on several quota
+        // buckets: none of them is held against the line here, each model is
+        // judged by its own bucket when the slots are expanded.
+        let health = line_quota_health(c, req.now_ms, req.stale_after_ms);
         if !health.usable {
             skipped.push(SkippedCandidate {
                 candidate_index: c.index,
@@ -381,20 +448,10 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
             if model_is_hard_blocked(c, model_str) {
                 continue;
             }
-            if c.cli == "agy" {
-                let h = evaluate_quota_health(
-                    c.limit_entry.as_ref(),
-                    req.now_ms,
-                    req.stale_after_ms,
-                    Some(model_str),
-                    &c.cli,
-                    c.is_official,
-                    c.in_flight_turns,
-                    c.guard_blocked_reason.as_deref(),
-                );
-                if !h.usable {
-                    continue;
-                }
+            if c.cli == "agy"
+                && !model_quota_health(c, model_str, req.now_ms, req.stale_after_ms).usable
+            {
+                continue;
             }
             if let Some((group, true)) = intelligence_catalog::tier_standing(model_str) {
                 pool_tiers_with_newest.insert(group);
@@ -426,15 +483,11 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
 
             // Agy 不同模型可能属于不同配额桶（Gemini vs Claude/GPT），按模型重算额度健康度
             let health = if c.cli == "agy" && model_opt.is_some() {
-                let h = evaluate_quota_health(
-                    c.limit_entry.as_ref(),
+                let h = model_quota_health(
+                    c,
+                    model_opt.as_deref().unwrap_or(""),
                     req.now_ms,
                     req.stale_after_ms,
-                    model_opt.as_deref(),
-                    &c.cli,
-                    c.is_official,
-                    c.in_flight_turns,
-                    c.guard_blocked_reason.as_deref(),
                 );
                 if !h.usable {
                     continue;
@@ -560,6 +613,8 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
             utility: (utility * 100.0).round() / 100.0,
             quota_pressure: (slot.health.pressure * 100.0).round() / 100.0,
             remaining_percent: slot.health.effective_remaining_pct.map(|v| v.round()),
+            billing: slot.health.billing,
+            balance: slot.health.balance.clone(),
             matched_model_key: slot.resolved.matched_key.clone(),
             match_kind: slot.resolved.match_kind.to_string(),
             health_state: slot.rhealth.state.clone(),
@@ -913,8 +968,9 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
 
             // 2) 额度健康度分：高压线路 + 高强度倍率产生最大惩罚，自然引导“先降强度再换线路再降模型”
             utility -= slot.health.pressure * quota_weight * (0.55 + slot.cost_mult * 0.45);
-            // 按量/无读数线路在有健康订阅线路时轻微让位，避免订阅额度闲置
-            if !slot.health.is_subscription && !slot.health.measured && any_healthy_subscription {
+            // 不是套餐的线路（按量、计费未知或无读数）在有健康订阅线路时轻微让位，避免订阅额度闲置。
+            // 读出余额的按量线路同样让位：读到了余额不等于该先花它。
+            if slot.health.billing != Billing::Subscription && any_healthy_subscription {
                 utility -= sub_bonus;
             }
             // 快过期订阅窗口鼓励消耗
@@ -995,9 +1051,10 @@ pub fn select_best(req: &SmartSelectRequest) -> SmartSelectResult {
                 .as_deref()
                 .map(|e| format!("（强度 {e}）"))
                 .unwrap_or_default();
-            let quota_part = match pick.remaining_percent {
-                Some(rem) => format!(" · 额度余量 {rem:.0}%"),
-                None => String::new(),
+            let quota_part = match (&pick.remaining_percent, &pick.balance) {
+                (Some(rem), _) => format!(" · 额度余量 {rem:.0}%"),
+                (None, Some(balance)) => format!(" · 余额{}", balance.display()),
+                (None, None) => String::new(),
             };
             let health_part = if !health_notes.is_empty() {
                 format!(
@@ -1106,6 +1163,11 @@ pub fn build_routing_trace(
                 "priority": c.priority,
                 "isOfficial": c.is_official,
                 "remainingPercent": health.effective_remaining_pct.map(|v| v.round()),
+                "billing": health.billing,
+                "quotaState": health.state,
+                "quotaStale": health.stale,
+                "quotaWindows": health.windows,
+                "balance": health.balance,
                 "guardBlockedReason": c.guard_blocked_reason,
                 "healthState": rh.map(|h| h.state.as_str()).unwrap_or("healthy"),
                 "hardBlocked": rh.map(|h| h.hard_blocked).unwrap_or(false),

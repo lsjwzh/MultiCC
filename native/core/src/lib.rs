@@ -10,6 +10,7 @@ pub mod durable_state;
 pub mod exact_secret;
 pub mod js;
 pub mod json_lenient;
+pub mod lane_models;
 pub mod log_housekeeping;
 pub mod node_fs_error;
 pub mod random_id;

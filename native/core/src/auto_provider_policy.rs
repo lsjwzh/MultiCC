@@ -408,6 +408,11 @@ fn windows_of(summary: Option<&Map<String, Value>>) -> impl Iterator<Item = &Map
 /// A window the last quota reading saw full stays full until the reset time it
 /// published, however old that reading is: a weekly cap does not come back
 /// just because nobody re-polled it in the last ten minutes.
+/// Whether a window's stated reset time has already passed.
+fn expired_reset(reset: f64, now: f64) -> bool {
+    reset.is_finite() && reset > 0.0 && reset <= now
+}
+
 fn full_until_reset(summary: Option<&Map<String, Value>>, now: f64) -> bool {
     let full = |used: Js<'_>, reset: Js<'_>| {
         let reset = reset.number();
@@ -586,7 +591,8 @@ fn limit_state_of(request: &Value) -> Value {
     let exhausted = available.strict_eq(Js::Bool(false))
         || balance.is_some_and(|n| n <= 0.0)
         || summary_status == "rejected"
-        || field(summary, "usedPercentage").number() >= 100.0
+        || (field(summary, "usedPercentage").number() >= 100.0
+            && !expired_reset(field(summary, "resetsAtMs").number(), now))
         || used.is_some_and(|n| n >= 100.0)
         || exhausted_text(&text);
     if exhausted {

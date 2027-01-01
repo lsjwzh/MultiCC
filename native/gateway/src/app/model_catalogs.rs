@@ -180,7 +180,11 @@ fn query_absent(ctx: &RequestCtx, name: &str) -> bool {
 }
 
 /// `GET|HEAD /api/{opencode,qoder,grok,commandcode,codebuddy,agy}/models`.
-pub async fn catalog(catalog: Catalog, ctx: &RequestCtx) -> Response<Body> {
+pub async fn catalog(
+    app: &std::sync::Arc<super::App>,
+    catalog: Catalog,
+    ctx: &RequestCtx,
+) -> Response<Body> {
     if catalog == Catalog::Agy {
         let refresh = flag(&query_text(ctx, "refresh"));
         let raw_account = query_text(ctx, "accountId");
@@ -225,7 +229,7 @@ pub async fn catalog(catalog: Catalog, ctx: &RequestCtx) -> Response<Body> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(std::path::PathBuf::from)
         .unwrap_or_default();
-    match cli_catalog::query(&home, catalog, refresh).await {
+    match cli_catalog::query(&home, &app.data_root, catalog, refresh).await {
         Ok(answer) => express::json(ctx, 200, &answer, &[]),
         Err(error) => express::json(ctx, 503, &json!({"error":error,"models":[]}), &[]),
     }
@@ -264,6 +268,44 @@ pub async fn codex_native(
         .await
         .unwrap_or_else(|_| (500, json!({"error":"codex catalog refresh failed"})));
     express::json(ctx, status, &body, &[("Cache-Control", "no-store")])
+}
+
+/// Keep the model listings of lanes smart routing can land on fresh enough to
+/// read on the request path. Asked only when the lane's saved listing is older
+/// than `max_age_ms`; one fetch per lane runs at a time, in the background.
+pub async fn ensure_lane_listing(app: &std::sync::Arc<super::App>, lane: &str, max_age_ms: f64) {
+    let catalog = match lane {
+        "codebuddy" => Catalog::Codebuddy,
+        "grok" => Catalog::Grok,
+        _ => return,
+    };
+    if multicc_core::lane_models::has_fresh_listing(
+        &app.data_root,
+        lane,
+        super::now_ms() as f64,
+        max_age_ms,
+    ) {
+        return;
+    }
+    static IN_FLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let in_flight =
+        IN_FLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    {
+        let mut set = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if !set.insert(lane.to_string()) {
+            return;
+        }
+    }
+    let app = app.clone();
+    let lane_owned = lane.to_string();
+    tokio::spawn(async move {
+        let root = app.data_root.clone();
+        let _ = cli_catalog::query(&app.home_dir, &root, catalog, false).await;
+        if let Ok(mut set) = in_flight.lock() {
+            set.remove(&lane_owned);
+        }
+    });
 }
 
 #[cfg(test)]

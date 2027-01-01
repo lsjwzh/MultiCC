@@ -315,7 +315,9 @@ pub async fn handle(
         | Route::ProviderModelsOptions
         | Route::CodexModelsOptions => return options(&ctx, "GET,HEAD"),
         Route::CodexModelsSyncOptions => return options(&ctx, "POST"),
-        Route::ModelCatalogGet(catalog) => return model_catalogs::catalog(catalog, &ctx).await,
+        Route::ModelCatalogGet(catalog) => {
+            return model_catalogs::catalog(&app, catalog, &ctx).await;
+        }
         Route::ProviderModelsGet => return model_catalogs::provider_native(&app, &ctx).await,
         Route::CodexModelsGet | Route::CodexModelsSync => {
             let sync = matches!(route, Route::CodexModelsSync);

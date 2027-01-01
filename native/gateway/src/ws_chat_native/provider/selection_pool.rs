@@ -1519,7 +1519,12 @@ pub(super) fn build_smart_candidates_for_pool(
                 let official = multicc_core::provider_registry::NativeProviderLine::parse(id)
                     .is_some()
                     || provider_catalog::is_official_provider_id(other_lane, Some(&json!(id)));
-                (name, row_model, Vec::new(), official)
+                // A lane the pool otherwise draws as "(默认)" has real models the
+                // router can name; reading them from disk costs nothing per call.
+                let model_options = multicc_core::lane_models::native_line_models(
+                    root, home, other_lane, id, now as f64,
+                );
+                (name, row_model, model_options, official)
             }
         };
         let entry = limit_entry_for_candidate(&snap_json, home, record_json, &lane, id, now);
