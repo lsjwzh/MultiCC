@@ -420,6 +420,23 @@ void main() {
     expect(rig.frames, isEmpty);
   });
 
+  test('fallbackToRelay 在直连态退回中继并发送 rtc-close', () async {
+    final rig = _Rig();
+    addTearDown(rig.dispose);
+    rig.hello();
+    await _pumpUntil(() => rig.peers.isNotEmpty);
+    rig.peer.openChannel();
+    rig.active(true);
+    await _pumpUntil(() => rig.directChanges.isNotEmpty);
+    expect(rig.mux.direct, isTrue);
+
+    rig.mux.fallbackToRelay();
+    await _pumpUntil(() => rig.directChanges.length == 2);
+    expect(rig.directChanges, [true, false]);
+    expect(rig.mux.direct, isFalse);
+    expect(rig.signalsOf('rtc-close'), isNotEmpty);
+  });
+
   test('多通道 P2P：按钮边沿走 input(0x45+epoch)、纯移动走 motion(epoch+seq)、控制消息走 input', () async {
     final peers = <_FakeMultiChannelPeer>[];
     final wsInput = <Uint8List>[];

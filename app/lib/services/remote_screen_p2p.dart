@@ -440,6 +440,12 @@ class RemoteScreenP2pMux {
     if (_peer != null) _failAttempt();
   }
 
+  /// 直连视频流卡死时主动退回 WS 中继（保留 WS 会话，由服务端补发关键帧）。
+  void fallbackToRelay() {
+    if (_disposed || !_direct) return;
+    _failAttempt();
+  }
+
   Duration _retryDelayFor(int attempt) {
     final shift = (attempt - 1).clamp(0, 3);
     final scaled = retryDelay * (1 << shift);

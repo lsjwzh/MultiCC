@@ -212,12 +212,12 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
 
   // 「最近一帧 N 秒前」：画面冻住时 fps 读数停在最后一个值，看着像「点击没传过去」。
   // 按 1s 计时器数秒（不读 DateTime.now，widget 测试可推进）；静止屏幕上 H.264 看门狗
-  // 每 ≤8s 会补一个关键帧，所以健康时不会出现，发了输入还没新帧则 5s 就提示。
+  // 每 ~4s 会补一个关键帧，所以健康时不会出现，发了输入还没新帧则 7s 才提示。
   int _frameAge = 0;
   bool _inputSinceFrame = false;
   Timer? _ageTimer;
   bool get _frameAgeShown =>
-      _frameAge >= 10 || (_inputSinceFrame && _frameAge >= 5);
+      _frameAge >= 10 || (_inputSinceFrame && _frameAge >= 7);
 
   bool _waking = false;
   Map<String, dynamic> _wakeState = {};
@@ -1793,30 +1793,65 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
             bottom: keyTaken,
             child: _stage(),
           ),
-          SkydiveFloatingPill(
-            settings: widget.settings,
-            service: _skydive,
-            viewedPtsUs: (_svc.source is RemoteScreenH264)
-                ? (_svc.source! as RemoteScreenH264).lastRenderedPtsUs
-                : null,
-          ),
-          // 安全信息（权限 / 急停）永远整宽置顶，HUD 排在它下面。
+          // 安全信息（权限 / 急停）永远整宽置顶，HUD/缩放徽标与 Skydive 依次排在下面不重叠。
           Positioned(
             top: safe.top + 6,
-            left: 0,
-            right: 0,
+            left: safe.left + 8,
+            right: safe.right + 8,
             child: Column(
               mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 if (_permGate != null) _permBanner(),
                 if (_halted) _haltBanner(),
-                const SizedBox(height: 6),
-                if (_hudVisible) Center(child: _hud()),
+                if (_hudVisible || _zoomed || _svc.region != null) ...[
+                  const SizedBox(height: 6),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: _hudVisible
+                            ? Align(
+                                alignment: (_zoomed || _svc.region != null)
+                                    ? Alignment.centerLeft
+                                    : Alignment.center,
+                                child: _hud(),
+                              )
+                            : const SizedBox.shrink(),
+                      ),
+                      if (_zoomed || _svc.region != null) ...[
+                        const SizedBox(width: 8),
+                        _zoomBadgeWidget(),
+                      ],
+                    ],
+                  ),
+                ],
                 if (_boxSelOn)
                   Padding(
                     padding: const EdgeInsets.only(top: 6),
                     child: Center(child: _boxHint()),
                   ),
+                ListenableBuilder(
+                  listenable: _skydive,
+                  builder: (_, __) {
+                    final showSkydive =
+                        !_keyOpen ||
+                        _skydive.state == SkydiveSessionState.active ||
+                        _skydive.confirmId != null;
+                    if (!showSkydive) return const SizedBox.shrink();
+                    return Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: SkydiveFloatingPill(
+                        settings: widget.settings,
+                        service: _skydive,
+                        viewedPtsUs: (_svc.source is RemoteScreenH264)
+                            ? (_svc.source! as RemoteScreenH264).lastRenderedPtsUs
+                            : null,
+                        positioned: false,
+                      ),
+                    );
+                  },
+                ),
               ],
             ),
           ),
@@ -1825,7 +1860,15 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
             left: _railLeft ? safe.left + 6 : null,
             right: _railLeft ? null : safe.right + 6,
             top: safe.top + 56,
-            bottom: safe.bottom + 56 + keyTaken,
+            bottom: _keyOpen
+                ? keyTaken +
+                      (!_railLeft && _canInput && _mouseMode && !_boxSelOn
+                          ? 104
+                          : 8)
+                : safe.bottom +
+                      (!_railLeft && _canInput && _mouseMode && !_boxSelOn
+                          ? 154
+                          : 56),
             child: Align(
               alignment: _railLeft
                   ? Alignment.centerLeft
@@ -1861,7 +1904,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
           if (_canInput && _mouseMode && !_boxSelOn)
             Positioned(
               right: safe.right + 10,
-              bottom: keyTaken + safe.bottom + 58,
+              bottom: _keyOpen ? keyTaken + 8 : safe.bottom + 58,
               child: _mouseButtons(),
             ),
           if (_panel != null) _panelOverlay(media, safe, actions, phone),
@@ -1920,12 +1963,17 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
                 child: RemoteStickyStrip(sticky: _sticky, onSticky: _tapSticky),
               ),
             ),
+          if (_loupe && _zoomed && !_boxSelOn) _loupeOverlayFromStage(safe),
         ],
       ),
     );
   }
 
-  bool get _showStats => _statusErr != null || _frameAgeShown || _hudOn;
+  bool get _showStats =>
+      _statusErr != null ||
+      _frameAgeShown ||
+      _hudOn ||
+      (_svc.mode == RemoteScreenMode.connecting && _image != null);
   bool get _hudVisible => _showStats || (!_control && _canStartControl);
 
   /// 顶部 HUD：正常读数出现几秒就淡出；错误与「画面冻住」常驻。
@@ -2550,41 +2598,56 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   }
 
   Widget _stage() {
-    if (_svc.mode == RemoteScreenMode.live) {
-      final img = _image;
-      final source = _svc.source;
-      if (img == null || source == null || source.width <= 0) {
+    final img = _image;
+    final source = _svc.source;
+    final keepLiveStage =
+        _svc.mode == RemoteScreenMode.live ||
+        (_svc.mode == RemoteScreenMode.connecting &&
+            img != null &&
+            _svc.region == null);
+    if (keepLiveStage) {
+      if (img == null) {
+        return const Center(child: CircularProgressIndicator());
+      }
+      final srcW = source != null && source.width > 0
+          ? source.width.toDouble()
+          : img.width.toDouble();
+      final srcH = source != null && source.height > 0
+          ? source.height.toDouble()
+          : img.height.toDouble();
+      if (srcW <= 0 || srcH <= 0) {
         return const Center(child: CircularProgressIndicator());
       }
       return LayoutBuilder(
         builder: (context, constraints) {
           final size = constraints.biggest;
-          final scale = size.width / source.width < size.height / source.height
-              ? size.width / source.width
-              : size.height / source.height;
+          final scale = size.width / srcW < size.height / srcH
+              ? size.width / srcW
+              : size.height / srcH;
           return _zoomStage(
             size,
-            source.width * scale,
-            source.height * scale,
+            srcW * scale,
+            srcH * scale,
             Stack(
               fit: StackFit.expand,
               children: [
                 CustomPaint(painter: _ScreenPainter(img), size: Size.infinite),
-                // 本地光标 / 落点：不等往返就跟手（IgnorePointer，不抢手势）
-                IgnorePointer(
-                  child: AnimatedBuilder(
-                    animation: Listenable.merge([_cursorMark, _xform]),
-                    builder: (context, _) => CustomPaint(
-                      painter: _CursorPainter(
-                        _cursorMark.value,
-                        source.width.toDouble(),
-                        source.height.toDouble(),
-                        viewScale: _xform.value.getMaxScaleOnAxis(),
+                if (source != null)
+                  // 本地光标 / 落点：不等往返就跟手（IgnorePointer，不抢手势）
+                  IgnorePointer(
+                    child: AnimatedBuilder(
+                      animation: Listenable.merge([_cursorMark, _xform]),
+                      builder: (context, _) => CustomPaint(
+                        painter: _CursorPainter(
+                          _cursorMark.value,
+                          srcW,
+                          srcH,
+                          viewScale: _xform.value.getMaxScaleOnAxis(),
+                        ),
+                        size: Size.infinite,
                       ),
-                      size: Size.infinite,
                     ),
                   ),
-                ),
               ],
             ),
           );
@@ -2711,9 +2774,6 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
               ),
             ),
           ),
-        if (_loupe && _zoomed && !_boxSelOn)
-          _loupeOverlay(vp, offX, offY, dw, dh),
-        if (_zoomed || _svc.region != null) _zoomBadge(vp, offX, offY, dw, dh),
       ],
     );
   }
@@ -2826,48 +2886,44 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     _onZoomUpdate(g.vp, g.offX, g.offY, g.dw, g.dh);
   }
 
-  Widget _zoomBadge(Size vp, double offX, double offY, double dw, double dh) {
-    final pad = MediaQuery.paddingOf(context);
-    return Positioned(
-      top: pad.top + 8,
-      right: pad.right + 10,
-      child: Semantics(
-        label: t('rsZoomReset'),
-        button: true,
-        child: GestureDetector(
-          onTap: () {
-            _cancelGestures();
-            if (_svc.region != null) _svc.selectRegion(null);
-            _xform.value = Matrix4.identity();
-            _onZoomUpdate(vp, offX, offY, dw, dh);
-          },
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-            decoration: BoxDecoration(
-              color: const Color(0xD9161b26),
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: const Color(0xFF3a465c)),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(
-                  Icons.fit_screen_rounded,
-                  size: 14,
-                  color: Color(0xFF92caff),
+  Widget _zoomBadgeWidget() {
+    return Semantics(
+      label: t('rsZoomReset'),
+      button: true,
+      child: GestureDetector(
+        onTap: () {
+          _cancelGestures();
+          if (_svc.region != null) _svc.selectRegion(null);
+          _xform.value = Matrix4.identity();
+          final g = _stageGeo;
+          if (g != null) _onZoomUpdate(g.vp, g.offX, g.offY, g.dw, g.dh);
+        },
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          decoration: BoxDecoration(
+            color: const Color(0xD9161b26),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: const Color(0xFF3a465c)),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.fit_screen_rounded,
+                size: 14,
+                color: Color(0xFF92caff),
+              ),
+              const SizedBox(width: 5),
+              Text(
+                _svc.region != null
+                    ? t('rsZoomFull', {'pct': '$_zoomPct'})
+                    : '$_zoomPct% · 复位',
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  color: Color(0xFFdce6f1),
                 ),
-                const SizedBox(width: 5),
-                Text(
-                  _svc.region != null
-                      ? t('rsZoomFull', {'pct': '$_zoomPct'})
-                      : '$_zoomPct% · 复位',
-                  style: const TextStyle(
-                    fontSize: 11.5,
-                    color: Color(0xFFdce6f1),
-                  ),
-                ),
-              ],
-            ),
+              ),
+            ],
           ),
         ),
       ),
@@ -2882,58 +2938,68 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
 
   /// 放大取景器：双指放大之后，单指落点常常差几个像素，手指本身又把目标挡住了。
   /// 按住时在手指上方开一个 2.4× 的小窗，看到的就是要点的位置。
-  Widget _loupeOverlay(
-    Size vp,
-    double offX,
-    double offY,
-    double dw,
-    double dh,
-  ) {
-    return ValueListenableBuilder<_CursorMark?>(
-      valueListenable: _cursorMark,
-      builder: (context, mark, _) {
-        final img = _image;
-        final source = _svc.source;
-        if (mark == null || !mark.pressed || img == null || source == null) {
-          return const SizedBox.shrink();
-        }
-        final src = Size(source.width.toDouble(), source.height.toDouble());
-        if (src.width <= 0 || src.height <= 0) {
-          return const SizedBox.shrink();
-        }
-        final content = Offset(
-          mark.pos.dx / src.width * dw + offX,
-          mark.pos.dy / src.height * dh + offY,
-        );
-        final at = MatrixUtils.transformPoint(_xform.value, content);
-        const d = 96.0;
-        const lift = 78.0; // 指腹高度：窗口要整个在手指上方
-        final left = (at.dx - d / 2).clamp(2.0, vp.width - d - 2);
-        // 靠近上缘时翻到手指下方，而不是夹取 —— 夹取会把窗口压到目标自己身上。
-        final above = at.dy - d - lift;
-        final top = above >= 2
-            ? above
-            : (at.dy + 40).clamp(2.0, vp.height - d - 2);
-        // 倍率是**相对**舞台的：固定 2.4 在 iPad 上会失效（画面 3× 时舞台本身
-        // 已经约 2.0 源像素/逻辑像素，取景器只比它清楚不到两成，白挡视线）。
-        final stage = _xform.value.getMaxScaleOnAxis() * (dw / src.width);
-        return Positioned(
-          left: left,
-          top: top,
-          child: IgnorePointer(
-            child: CustomPaint(
-              size: const Size(d, d),
-              painter: _LoupePainter(
-                img,
-                mark.pos,
-                src.width,
-                src.height,
-                math.max(2.4, stage * 2),
-              ),
-            ),
-          ),
-        );
-      },
+  /// 挂在最外层 Stack，确保始终高于 Skydive / HUD / 侧栏。
+  Widget _loupeOverlayFromStage(EdgeInsets safe) {
+    return Positioned.fill(
+      child: IgnorePointer(
+        child: ValueListenableBuilder<_CursorMark?>(
+          valueListenable: _cursorMark,
+          builder: (context, mark, _) {
+            final img = _image;
+            final g = _stageGeo;
+            final source = _svc.source;
+            if (mark == null || !mark.pressed || img == null || g == null) {
+              return const SizedBox.shrink();
+            }
+            final srcW = source != null && source.width > 0
+                ? source.width.toDouble()
+                : img.width.toDouble();
+            final srcH = source != null && source.height > 0
+                ? source.height.toDouble()
+                : img.height.toDouble();
+            if (srcW <= 0 || srcH <= 0) {
+              return const SizedBox.shrink();
+            }
+            final content = Offset(
+              mark.pos.dx / srcW * g.dw + g.offX,
+              mark.pos.dy / srcH * g.dh + g.offY,
+            );
+            final at = MatrixUtils.transformPoint(_xform.value, content);
+            const d = 96.0;
+            const lift = 78.0; // 指腹高度：窗口要整个在手指上方
+            final maxLeft = math.max(2.0, g.vp.width - d - 2);
+            final left = (at.dx - d / 2).clamp(2.0, maxLeft);
+            // 靠近上缘（或顶部浮条区域）时翻到手指下方，而不是夹取压在目标上。
+            final minTop = safe.top + 48;
+            final maxTop = math.max(minTop, g.vp.height - d - 2);
+            final above = at.dy - d - lift;
+            final top = above >= minTop
+                ? above
+                : (at.dy + 40).clamp(minTop, maxTop);
+            // 倍率是**相对**舞台的：固定 2.4 在 iPad 上会失效（画面 3× 时舞台本身
+            // 已经约 2.0 源像素/逻辑像素，取景器只比它清楚不到两成，白挡视线）。
+            final stage = _xform.value.getMaxScaleOnAxis() * (g.dw / srcW);
+            return Stack(
+              children: [
+                Positioned(
+                  left: left,
+                  top: top,
+                  child: CustomPaint(
+                    size: const Size(d, d),
+                    painter: _LoupePainter(
+                      img,
+                      mark.pos,
+                      srcW,
+                      srcH,
+                      math.max(2.4, stage * 2),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
     );
   }
 

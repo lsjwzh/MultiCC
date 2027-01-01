@@ -494,4 +494,55 @@ void main() {
       clock.flushMicrotasks();
     });
   });
+
+  test('1s watchdog tick refreshes mid-period frames and triggers onStallFallback before fail', () {
+    fakeAsync((clock) {
+      final incoming = StreamController<Uint8List>();
+      final decoder = _RecordingDecoder();
+      final sent = <Uint8List>[];
+      var stallFallbacks = 0;
+      var closed = 0;
+      final session = RemoteScreenH264(
+        incoming: incoming.stream,
+        send: sent.add,
+        decoder: decoder,
+        onStallFallback: () => stallFallbacks++,
+        onClosed: () => closed++,
+        now: () => DateTime(2026).add(clock.elapsed),
+      );
+      unawaited(session.run());
+      clock.flushMicrotasks();
+      // Frame arrives 100ms after start (mid-period of a 4s watchdog).
+      clock.elapse(const Duration(milliseconds: 100));
+      decoder.emit(Uint8List(4), 1, 1);
+      clock.flushMicrotasks();
+      sent.clear();
+
+      // At t=5.0s (4.9s idle), 1s watchdog catches it (would have waited until 8s before).
+      clock.elapse(const Duration(milliseconds: 4900));
+      expect(_inputs(sent), [
+        [h264ReqKey],
+      ]);
+      expect(stallFallbacks, 0);
+      expect(closed, 0);
+
+      // At t=9.0s (8.9s idle >= 2 * 4s), triggers onStallFallback once before recoveryTimeout (12s).
+      clock.elapse(const Duration(seconds: 4));
+      expect(stallFallbacks, 1);
+      expect(closed, 0);
+
+      // Recovery frame resets the stallFallback latch.
+      decoder.emit(Uint8List(4), 1, 1);
+      clock.flushMicrotasks();
+      clock.elapse(const Duration(seconds: 9));
+      expect(stallFallbacks, 2);
+      expect(closed, 0);
+
+      // Staying stalled until recoveryTimeout (12s) closes the session.
+      clock.elapse(const Duration(seconds: 3));
+      expect(closed, 1);
+      unawaited(incoming.close());
+      clock.flushMicrotasks();
+    });
+  });
 }

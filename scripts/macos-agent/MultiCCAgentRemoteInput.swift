@@ -210,7 +210,7 @@ func rfbPressButton(_ c: RfbClient, down: CGEventType, button: CGMouseButton,
                     at p: CGPoint, count: Int) -> Bool {
   _ = control.preemptByRemoteUser()
   let r = withMutation(["op": "pointer", "x": Int(p.x), "y": Int(p.y), "allowSystem": true],
-                       session: "remote-screen", target: pidAt(p), kind: .pointer) {
+                       session: "remote-screen", target: nil, kind: .pointer) {
     if c.transientMods {
       c.inputLock.lock(); let wanted = c.wantedTransientMods; c.inputLock.unlock()
       rfbSyncTransientMods(c, wanted: wanted)
@@ -354,7 +354,7 @@ func rfbPointer(_ c: RfbClient, mask: Int, x rfbX: Int, y rfbY: Int) {
     let v = Int32(wheelUp ? 3 : (wheelDown ? -3 : 0))
     let h = Int32(wheelLeft ? 3 : (wheelRight ? -3 : 0))   // 0x20 scrolls left
     _ = withMutation(["op": "scroll", "x": x, "y": y, "allowSystem": true],
-                     session: "remote-screen", target: pidAt(p), kind: .pointer) {
+                     session: "remote-screen", target: nil, kind: .pointer) {
       let flags = rfbFlags(c)
       post(CGEvent(scrollWheelEvent2Source: automationEventSource, units: .line,
                    wheelCount: h != 0 ? 2 : 1, wheel1: v, wheel2: h, wheel3: 0), flags: flags)

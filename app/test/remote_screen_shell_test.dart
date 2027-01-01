@@ -595,4 +595,41 @@ void main() {
     expect(find.byKey(const ValueKey('rs-rail')), findsOneWidget);
     await _close(tester);
   });
+
+  testWidgets('放大后 HUD、复位徽标与 Skydive 浮条互不重叠', (tester) async {
+    await _open(tester, viewport: const Size(390, 844));
+    await _rail(tester, 'more');
+    await tester.tap(find.text('2×'));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('rs-panel-close')));
+    await tester.pumpAndSettle();
+
+    final hudRect = tester.getRect(find.byKey(const ValueKey('rs-hud')));
+    final resetRect = tester.getRect(find.text('200% · 复位'));
+    final skydiveRect = tester.getRect(find.textContaining('Skydive'));
+
+    expect(hudRect.overlaps(resetRect), isFalse, reason: 'HUD 与缩放复位不能重叠');
+    expect(
+      skydiveRect.top,
+      greaterThanOrEqualTo(hudRect.bottom),
+      reason: 'Skydive 浮条应排在 HUD 下方',
+    );
+    await _close(tester);
+  });
+
+  testWidgets('鼠标模式打开键盘时鼠标按钮不撞右侧栏且隐藏待机 Skydive', (tester) async {
+    await _open(tester, viewport: const Size(390, 844), mouseMode: true);
+    expect(find.textContaining('Skydive'), findsOneWidget);
+
+    await _rail(tester, 'keys');
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('Skydive'), findsNothing);
+    final mouseRect = tester.getRect(
+      find.byKey(const ValueKey('rs-mouse-left')),
+    );
+    final railRect = tester.getRect(find.byKey(const ValueKey('rs-rail')));
+    expect(mouseRect.overlaps(railRect), isFalse, reason: '鼠标按钮与侧栏不能重叠');
+    await _close(tester);
+  });
 }

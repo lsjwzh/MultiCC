@@ -92,6 +92,7 @@ class RemoteScreenH264 with ScreenInputMixin implements ScreenSource {
     void Function(Uint8List bytes)? sendControl,
     void Function()? onClosed,
     void Function()? onFrame,
+    void Function()? onStallFallback,
     Duration firstFrameTimeout = const Duration(seconds: 10),
     Duration stallTimeout = const Duration(seconds: 4),
     Duration recoveryTimeout = const Duration(seconds: 12),
@@ -105,6 +106,7 @@ class RemoteScreenH264 with ScreenInputMixin implements ScreenSource {
        _decoder = decoder,
        _onClosed = onClosed,
        _onFrame = onFrame,
+       _onStallFallback = onStallFallback,
        _firstFrameTimeout = firstFrameTimeout,
        _stallTimeout = stallTimeout,
        _recoveryTimeout = recoveryTimeout,
@@ -121,6 +123,7 @@ class RemoteScreenH264 with ScreenInputMixin implements ScreenSource {
   final H264Decoder _decoder;
   final void Function()? _onClosed;
   final void Function()? _onFrame;
+  final void Function()? _onStallFallback;
   final Duration _firstFrameTimeout;
   final Duration _stallTimeout;
   final Duration _recoveryTimeout;
@@ -146,6 +149,8 @@ class RemoteScreenH264 with ScreenInputMixin implements ScreenSource {
   int _pingToken = 0;
   final Map<int, int> _pings = <int, int>{}; // token → 发出时刻 ms
   DateTime? _lastDecodedAt;
+  DateTime _lastWatchdogKeyAt = DateTime.fromMillisecondsSinceEpoch(0);
+  bool _stallFallbackFired = false;
 
   bool _closed = false;
   bool _gotFrame = false;
@@ -195,16 +200,29 @@ class RemoteScreenH264 with ScreenInputMixin implements ScreenSource {
       final kbps = _rate.tick(_clockMs());
       if (kbps != null) _sendCap(kbps);
     });
-    _watchdog = Timer.periodic(_stallTimeout, (_) {
+    final checkInterval = _stallTimeout < const Duration(seconds: 1)
+        ? _stallTimeout
+        : const Duration(seconds: 1);
+    _watchdog = Timer.periodic(checkInterval, (_) {
       final last = _lastDecodedAt;
       if (last == null || _closed) return;
-      final idle = _now().difference(last);
+      final now = _now();
+      final idle = now.difference(last);
       if (idle >= _recoveryTimeout) {
         _fail();
       } else if (idle >= _stallTimeout) {
-        // Capture is change-driven: requesting a key also refreshes a still
-        // image, and recovers a decoder that stopped producing output.
-        requestKeyFrame();
+        if (!_stallFallbackFired &&
+            _onStallFallback != null &&
+            idle >= _stallTimeout * 2) {
+          _stallFallbackFired = true;
+          _onStallFallback();
+        }
+        if (now.difference(_lastWatchdogKeyAt) >= _stallTimeout) {
+          _lastWatchdogKeyAt = now;
+          // Capture is change-driven: requesting a key also refreshes a still
+          // image, and recovers a decoder that stopped producing output.
+          requestKeyFrame();
+        }
       }
     });
   }
@@ -364,6 +382,7 @@ class RemoteScreenH264 with ScreenInputMixin implements ScreenSource {
     if (_closed || frame.width <= 0 || frame.height <= 0) return;
     _gotFrame = true;
     _lastDecodedAt = _now();
+    _stallFallbackFired = false;
     _firstTimer?.cancel();
     _firstTimer = null;
     width = frame.width;

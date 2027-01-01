@@ -1400,13 +1400,14 @@ func maybeShowOverlay(_ req: [String: Any], x: Double, y: Double, w: Double? = n
 
 func withMutation(_ req: [String: Any], session: String, target: pid_t?, kind: MutKind,
                   _ body: () -> [String: Any]) -> [String: Any] {
+  let isRemoteHuman = session == "remote-screen"
   if let planGenId = uint64Exact(req["planGenId"]), control.isPlanCancelled(planGenId) {
     return ["ok": false, "stoppedReason": "voice-barge-in", "completed": 0]
   }
   if !AXIsProcessTrusted() { return refused("accessibility-not-granted", "grant Accessibility to MultiCC Agent") }
   if screenLocked() { return refused("screen-locked", "the screen is locked; input would go to the login window. Wait for the user") }
   let policy = loadDesktopPolicy()
-  if let blocked = checkDesktopPolicy(op: req["op"] as? String ?? "", targetPid: target, policy: policy) {
+  if !isRemoteHuman, let blocked = checkDesktopPolicy(op: req["op"] as? String ?? "", targetPid: target, policy: policy) {
     return blocked
   }
   if control.isHalted && !control.clearIdleHalt() {
@@ -1423,7 +1424,7 @@ func withMutation(_ req: [String: Any], session: String, target: pid_t?, kind: M
   if session != "remote-screen" && control.remoteTakeoverActive {
     return ["ok": false, "stoppedReason": "remote-user-takeover", "completed": 0]
   }
-  if let pid = target, let b = bundleOf(pid) {
+  if !isRemoteHuman, let pid = target, let b = bundleOf(pid) {
     if PROTECTED_APPS.contains(b) { return refused("protected-app", "\(b) is for the user to operate (passwords, permissions, System Settings)", retrySafe: false) }
     if SYSTEM_SURFACES.contains(b) && !((req["allowSystem"] as? Bool) ?? false) {
       return refused("system-surface", "\(b) is shared system UI; pass allowSystem only if the task really needs it", retrySafe: false)
@@ -1472,13 +1473,15 @@ func withMutation(_ req: [String: Any], session: String, target: pid_t?, kind: M
   // The user may have switched windows during the pause. Re-check protection
   // and refuse stale foreground/coordinate targets before delivering input.
   if screenLocked() { return refused("screen-locked", "screen locked while computer use was paused") }
-  let current: pid_t?
-  if let x = num(req["x"]), let y = num(req["y"]) { current = pidAt(CGPoint(x: x, y: y)) }
-  else if req["pid"] == nil && req["on"] == nil && req["query"] == nil { current = focusedAppPid() }
-  else { current = target }
-  if current != target { return refused("stale", "input target changed while paused; observe the screen again") }
-  if let pid = current, let b = bundleOf(pid), PROTECTED_APPS.contains(b) {
-    return refused("protected-app", "target became protected while paused", retrySafe: false)
+  if !isRemoteHuman {
+    let current: pid_t?
+    if let x = num(req["x"]), let y = num(req["y"]) { current = pidAt(CGPoint(x: x, y: y)) }
+    else if req["pid"] == nil && req["on"] == nil && req["query"] == nil { current = focusedAppPid() }
+    else { current = target }
+    if current != target { return refused("stale", "input target changed while paused; observe the screen again") }
+    if let pid = current, let b = bundleOf(pid), PROTECTED_APPS.contains(b) {
+      return refused("protected-app", "target became protected while paused", retrySafe: false)
+    }
   }
   if automation { DispatchQueue.main.sync { computerUseHUD.update() } }
   return body()

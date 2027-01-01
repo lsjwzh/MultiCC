@@ -13,11 +13,13 @@ class SkydiveFloatingPill extends StatefulWidget {
     required this.settings,
     required this.service,
     this.viewedPtsUs,
+    this.positioned = true,
   });
 
   final SettingsService settings;
   final SkydiveService service;
   final int? viewedPtsUs;
+  final bool positioned;
 
   @override
   State<SkydiveFloatingPill> createState() => _SkydiveFloatingPillState();
@@ -88,153 +90,148 @@ class _SkydiveFloatingPillState extends State<SkydiveFloatingPill> {
           : active
           ? (service.userTranscript.isNotEmpty ? '正在聆听' : '活跃聆听')
           : '💤 待机 · 0 计费';
-      return Positioned(
-        top: MediaQuery.paddingOf(context).top + 54,
-        left: 12,
-        right: 12,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (service.confirmId != null) _confirmBanner(service),
-            Align(
-              alignment: Alignment.topLeft,
-              child: Material(
-                color: const Color(0xe8172331),
+      final content = Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (service.confirmId != null) _confirmBanner(service),
+          Align(
+            alignment: Alignment.topLeft,
+            child: Material(
+              color: const Color(0xe8172331),
+              borderRadius: BorderRadius.circular(22),
+              child: InkWell(
                 borderRadius: BorderRadius.circular(22),
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(22),
-                  onTap: _toggle,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          active ? Icons.graphic_eq : Icons.mic_none,
-                          color: Colors.lightBlueAccent,
-                          size: 18,
-                        ),
-                        const SizedBox(width: 6),
-                        Flexible(
-                          child: Text(
-                            'Skydive · $label',
-                            overflow: TextOverflow.ellipsis,
-                            maxLines: 1,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 12,
-                            ),
+                onTap: _toggle,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 8,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        active ? Icons.graphic_eq : Icons.mic_none,
+                        color: Colors.lightBlueAccent,
+                        size: 18,
+                      ),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          'Skydive · $label',
+                          overflow: TextOverflow.ellipsis,
+                          maxLines: 1,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12,
                           ),
                         ),
-                        if (active) ...[
-                          const SizedBox(width: 8),
-                          SizedBox(
-                            width: 24,
-                            child: LinearProgressIndicator(
-                              value: service.level.clamp(0.0, 1.0),
-                            ),
+                      ),
+                      if (active) ...[
+                        const SizedBox(width: 8),
+                        SizedBox(
+                          width: 24,
+                          child: LinearProgressIndicator(
+                            value: service.level.clamp(0.0, 1.0),
                           ),
-                        ],
-                        IconButton(
-                          icon: Icon(
-                            _expanded ? Icons.expand_less : Icons.expand_more,
-                            size: 18,
-                          ),
-                          color: Colors.white70,
-                          onPressed: () =>
-                              setState(() => _expanded = !_expanded),
-                        ),
-                        IconButton(
-                          icon: Icon(
-                            _muted ? Icons.mic_off : Icons.mic,
-                            size: 18,
-                          ),
-                          color: Colors.white70,
-                          onPressed: () {
-                            setState(() => _muted = !_muted);
-                            service.muted = _muted;
-                          },
-                        ),
-                        IconButton(
-                          icon: const Icon(Icons.settings_outlined, size: 18),
-                          color: Colors.white70,
-                          onPressed: () {
-                            unawaited(
-                              Navigator.of(context).push(
-                                MaterialPageRoute<void>(
-                                  builder: (_) => SkydiveSettingsScreen(
-                                    settings: widget.settings,
-                                    service: service,
-                                  ),
-                                ),
-                              ),
-                            );
-                          },
                         ),
                       ],
-                    ),
+                      IconButton(
+                        icon: Icon(
+                          _expanded ? Icons.expand_less : Icons.expand_more,
+                          size: 18,
+                        ),
+                        color: Colors.white70,
+                        onPressed: () => setState(() => _expanded = !_expanded),
+                      ),
+                      IconButton(
+                        icon: Icon(
+                          _muted ? Icons.mic_off : Icons.mic,
+                          size: 18,
+                        ),
+                        color: Colors.white70,
+                        onPressed: () {
+                          setState(() => _muted = !_muted);
+                          service.muted = _muted;
+                        },
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.settings_outlined, size: 18),
+                        color: Colors.white70,
+                        onPressed: () {
+                          unawaited(
+                            Navigator.of(context).push(
+                              MaterialPageRoute<void>(
+                                builder: (_) => SkydiveSettingsScreen(
+                                  settings: widget.settings,
+                                  service: service,
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ],
                   ),
                 ),
               ),
             ),
-            if (_expanded && active)
-              Container(
-                margin: const EdgeInsets.only(top: 4),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 6,
-                ),
-                decoration: BoxDecoration(
-                  color: const Color(0xd9172331),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        service.userTranscript.isNotEmpty
-                            ? '你：${service.userTranscript}'
-                            : service.assistantTranscript.isNotEmpty
-                            ? 'AI：${service.assistantTranscript}'
-                            : '说出指令，或输入文字',
-                        style: const TextStyle(
-                          color: Colors.white70,
-                          fontSize: 12,
-                        ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                    SizedBox(
-                      width: 120,
-                      height: 32,
-                      child: TextField(
-                        controller: _text,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 12,
-                        ),
-                        decoration: const InputDecoration(
-                          hintText: '文字指令',
-                          isDense: true,
-                        ),
-                        onSubmitted: (v) {
-                          widget.service.sendText(
-                            v,
-                            viewedPtsUs: widget.viewedPtsUs,
-                          );
-                          _text.clear();
-                        },
-                      ),
-                    ),
-                  ],
-                ),
+          ),
+          if (_expanded && active)
+            Container(
+              margin: const EdgeInsets.only(top: 4),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: const Color(0xd9172331),
+                borderRadius: BorderRadius.circular(12),
               ),
-          ],
-        ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      service.userTranscript.isNotEmpty
+                          ? '你：${service.userTranscript}'
+                          : service.assistantTranscript.isNotEmpty
+                          ? 'AI：${service.assistantTranscript}'
+                          : '说出指令，或输入文字',
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 12,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  SizedBox(
+                    width: 120,
+                    height: 32,
+                    child: TextField(
+                      controller: _text,
+                      style: const TextStyle(color: Colors.white, fontSize: 12),
+                      decoration: const InputDecoration(
+                        hintText: '文字指令',
+                        isDense: true,
+                      ),
+                      onSubmitted: (v) {
+                        widget.service.sendText(
+                          v,
+                          viewedPtsUs: widget.viewedPtsUs,
+                        );
+                        _text.clear();
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      );
+      if (!widget.positioned) return content;
+      return Positioned(
+        top: MediaQuery.paddingOf(context).top + 54,
+        left: 12,
+        right: 12,
+        child: content,
       );
     },
   );

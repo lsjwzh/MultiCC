@@ -390,6 +390,7 @@ class RemoteScreenService {
         decoder: decoder,
         onClosed: handleClosed,
         onFrame: _onLiveFrame,
+        onStallFallback: activeMux.fallbackToRelay,
       );
       _h264 = session;
       unawaited(session.run().catchError((Object _) => handleClosed()));

@@ -264,7 +264,7 @@ class RemoteTouchController {
     if (_pressed) {
       _pressed = false;
       if (!_externalHeld) _sendRelease();
-    } else if (_state == _Gesture.pending &&
+    } else if ((_state == _Gesture.pending || _state == _Gesture.armed) &&
         _eligible &&
         !_externalHeld &&
         !_tapSuppressed) {

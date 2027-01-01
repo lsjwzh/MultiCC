@@ -146,14 +146,23 @@ void main() {
         r.c.reset();
       });
     });
-    test('$mode 按住不动抬起不点击，取消也不点击', () {
+    test('$mode 按住不动抬起点击（放大镜瞄准），取消不点击', () {
       fakeAsync((clock) {
         final r = _Rig(mode: mode);
+        if (mode == RemoteTouchMode.trackpad) {
+          r.c.seedCursor(const Offset(400, 200));
+        }
         r.down(1, 100, 50);
         clock.elapse(const Duration(milliseconds: 400));
+        expect(r.c.dragReady, isTrue);
         r.up(1, 100, 50);
-        expect(r.events, isEmpty);
+        final expected = mode == RemoteTouchMode.direct
+            ? [(1, 200, 100), (0, 200, 100)]
+            : [(1, 400, 200), (0, 400, 200)];
+        expect(r.events, expected);
+        r.events.clear();
         r.down(2, 100, 50);
+        clock.elapse(const Duration(milliseconds: 400));
         r.c.cancel(2);
         clock.elapse(const Duration(seconds: 1));
         expect(r.events, isEmpty);

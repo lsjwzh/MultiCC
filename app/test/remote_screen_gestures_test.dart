@@ -520,20 +520,33 @@ void main() {
     },
   );
 
-  testWidgets('input with no new frame flags the picture after 5s, in amber', (
+  testWidgets('input with no new frame flags the picture after 7s, in amber', (
     tester,
   ) async {
     await _openLive(tester);
     final stage = find.byType(InteractiveViewer);
     await tester.tap(stage);
-    await tester.pump(const Duration(seconds: 4));
+    await tester.pump(const Duration(seconds: 6));
     expect(ageShown(tester), isNull);
     await tester.pump(const Duration(seconds: 1));
-    expect(ageShown(tester), '5');
+    expect(ageShown(tester), '7');
     final status = tester
         .widgetList<Text>(find.byType(Text))
         .firstWhere((w) => frameAge.hasMatch(w.data ?? ''));
     expect(status.style?.color, const Color(0xFFe0b45a));
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('reconnecting from live keeps last frame visible instead of black screen', (
+    tester,
+  ) async {
+    final service = await _openLive(tester);
+    service.mode = RemoteScreenMode.connecting;
+    service.modes.add(null);
+    await tester.pump();
+    expect(find.byType(InteractiveViewer), findsOneWidget);
+    expect(find.text('正在取第一帧…'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 1));
   });
