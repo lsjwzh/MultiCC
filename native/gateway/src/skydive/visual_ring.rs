@@ -42,4 +42,7 @@ impl VisualRing {
     pub fn len(&self) -> usize {
         self.frames.len()
     }
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
 }

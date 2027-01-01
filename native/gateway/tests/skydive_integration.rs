@@ -64,6 +64,7 @@ fn control_frame_contract_flattens_fields_for_flutter_and_web() {
 #[test]
 fn visual_ring_keeps_twelve_frames_and_matches_anchor() {
     let mut ring = VisualRing::default();
+    assert!(ring.is_empty());
     for pts in 0..13 {
         ring.push(VisualFrame {
             pts_us: pts * 100,
@@ -71,6 +72,7 @@ fn visual_ring_keeps_twelve_frames_and_matches_anchor() {
             logical_size: [800, 600],
         });
     }
+    assert!(!ring.is_empty());
     assert_eq!(ring.len(), 12);
     assert_eq!(ring.by_anchor(Some(1_001)).unwrap().pts_us, 1_000);
     assert_eq!(ring.latest().unwrap().pts_us, 1_200);

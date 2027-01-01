@@ -75,6 +75,8 @@ impl Gateway {
         for path in [&dir, &data, &home] {
             fs::create_dir_all(path).unwrap();
         }
+        // An existing empty directory list avoids first-run Git setup in the isolated HOME.
+        fs::write(data.join("directories.json"), b"[]").unwrap();
         setup(&dir, &data);
         let port = free_port();
         let log = fs::File::create(dir.join("gateway.log")).unwrap();
@@ -114,7 +116,7 @@ impl Gateway {
         common::configure_gateway_command(&mut command);
         let child = command.spawn().expect("spawn standalone multicc-gateway");
         let mut gateway = Self { dir, port, child };
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(if cfg!(windows) { 30 } else { 15 });
         while Instant::now() < deadline {
             if let Ok(Some(status)) = gateway.child.try_wait() {
                 panic!("standalone gateway exited ({status})\n{}", gateway.log());

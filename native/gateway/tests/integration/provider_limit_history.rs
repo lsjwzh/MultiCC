@@ -113,6 +113,8 @@ impl Gateway {
         for path in [&dir, &data, &home] {
             fs::create_dir_all(path).unwrap();
         }
+        // An existing empty directory list avoids first-run Git setup in the isolated HOME.
+        fs::write(data.join("directories.json"), b"[]").unwrap();
         write_seed_files(&data, &golden);
         let db = data.join("provider-quota-history.db");
         if garbage_db {
@@ -162,7 +164,7 @@ impl Gateway {
             port: 0,
             child,
         };
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(if cfg!(windows) { 30 } else { 15 });
         while Instant::now() < deadline {
             if let Ok(Some(status)) = gateway.child.try_wait() {
                 panic!("gateway exited early ({status})\n{}", gateway.log());
