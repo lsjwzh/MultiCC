@@ -91,6 +91,16 @@ MultiCC 经 `MULTICC_PLUGIN_DATA_DIR` 给出，默认 `~/.multicc/plugins-data/g
 
 ## 构建、测试、本机安装
 
+普通构建会下载并校验清单中的预编译 Web2API。开发本地 Web2API-Go 修复版时，设置
+`GEMINI_WEB2API_GO_SRC` 指向 Go 源码目录，构建脚本会把该源码编译后放进同一个插件包：
+
+```sh
+GEMINI_WEB2API_GO_SRC=/path/to/gemini-web2api-go scripts/build.sh
+```
+
+未设置该变量时仍使用 `bundled-binaries.json` 中的 Release 和 SHA256 校验。
+
+
 ```sh
 cargo test            # 纯逻辑单测（配置、服务进程参数、URL 脱敏、命令分发）
 scripts/build.sh      # 产物到 bin/darwin-arm64/：插件二进制 + 上游原生服务二进制（sha256 校验）

@@ -31,6 +31,20 @@ build_one() {
 # 从上游 Release 拉取原生服务二进制并校验 sha256（清单在 bundled-binaries.json）。
 fetch_server() {
   key="$1"
+  # 开发或发布本地修复版时可指向 gemini-web2api-go 源码目录。默认仍从
+  # 已校验的官方 fork Release 下载，避免普通构建意外带入未审阅的二进制。
+  if [ -n "${GEMINI_WEB2API_GO_SRC:-}" ]; then
+    src_dir="$GEMINI_WEB2API_GO_SRC"
+    [ -f "$src_dir/go.mod" ] || { echo "GEMINI_WEB2API_GO_SRC 不是 Go 模块：$src_dir" >&2; exit 1; }
+    tmp="$(mktemp "${TMPDIR:-/tmp}/gw2api-local.XXXXXX")"
+    trap 'rm -f "$tmp"' EXIT HUP INT TERM
+    (cd "$src_dir" && CGO_ENABLED=0 go build -trimpath -o "$tmp" .)
+    mv "$tmp" "$ROOT/bin/$key/gemini-web2api"
+    chmod 755 "$ROOT/bin/$key/gemini-web2api"
+    trap - EXIT HUP INT TERM
+    echo "bundled bin/$key/gemini-web2api (本地源码构建)"
+    return
+  fi
   manifest="$ROOT/bundled-binaries.json"
   [ -f "$manifest" ] || { echo "缺少 bundled-binaries.json" >&2; exit 1; }
   url="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['assets'][sys.argv[2]]['url'])" "$manifest" "$key")"
