@@ -1,0 +1,25 @@
+{
+  "fetchedAt": 1798783856888.0,
+  "models": [
+    "hy4std",
+    "hy4.1-flash",
+    "hy4.1-flash-paid",
+    "minimax-m4",
+    "qwen4-max",
+    "minimax-m4-highspeed",
+    "deepseek-v4.1-flash",
+    "kimi-k3.2-flash",
+    "glm-5.4",
+    "glm-5.3",
+    "glm-5.3-flash",
+    "glm-5.2",
+    "space-bunny",
+    "minimax-m3.1-flash",
+    "kimi-k3.1-pro",
+    "kimi-k3-1",
+    "kimi-k2.8-preview",
+    "deepseek-v4-pro",
+    "step-5",
+    "mimo-v2.6-pro"
+  ]
+}
