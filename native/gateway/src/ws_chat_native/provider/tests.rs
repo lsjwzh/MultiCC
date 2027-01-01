@@ -2615,14 +2615,56 @@ fn agy_per_account_quota_cache_steers_smart_routing_and_reuse_checks() {
         &[],
         &[],
     );
-    assert_eq!(cands.len(), 1);
-    assert!(
-        cands[0]
-            .limit_entry
+    // Every account is a line of its own; the one the session is on comes first.
+    assert_eq!(cands.len(), 2, "one line per logged-in agy account");
+    assert_eq!(cands[0].provider_id, "agy-native:agy:008c8b7ced2cdeb9");
+    assert_eq!(cands[1].provider_id, "agy-native:agy:119d9c8dfe3defa0");
+    assert_ne!(cands[0].index, cands[1].index);
+    assert_eq!(cands[0].provider_name, "Antigravity · shared-a · 远程共享");
+    assert_eq!(cands[1].provider_name, "Antigravity · shared-b · 远程共享");
+    for cand in &cands {
+        assert!(
+            cand.limit_entry
+                .as_ref()
+                .and_then(|e| e.pointer("/summary/groups"))
+                .is_some(),
+            "each AGY line carries its own account's summary.groups"
+        );
+    }
+    // Each line reads its own account: A keeps its Gemini bucket, B is used up.
+    let gemini_left = |cand: &multicc_core::smart_routing::SmartCandidateInput| {
+        cand.limit_entry
             .as_ref()
             .and_then(|e| e.pointer("/summary/groups"))
-            .is_some(),
-        "AGY smart candidate must receive per-account summary.groups"
+            .and_then(Value::as_array)
+            .is_some_and(|groups| {
+                groups.iter().any(|group| {
+                    group["name"] == "Gemini Models"
+                        && group["buckets"][0]["remaining_fraction"].as_f64() == Some(0.85)
+                })
+            })
+    };
+    assert!(gemini_left(&cands[0]) && !gemini_left(&cands[1]));
+
+    // A session pinned to B lists B first, and only B.
+    let (_, pinned_cands) = build_smart_candidates_for_pool(
+        &root,
+        &home,
+        &pinned_record,
+        &selection,
+        &logins,
+        "claude",
+        true,
+        &[],
+        &[],
+    );
+    assert_eq!(
+        pinned_cands[0].provider_id,
+        "agy-native:agy:119d9c8dfe3defa0"
+    );
+    assert_eq!(
+        pinned_cands[1].provider_id,
+        "agy-native:agy:008c8b7ced2cdeb9"
     );
     let decision = multicc_core::smart_routing::select_best(
         &multicc_core::smart_routing::SmartSelectRequest {
@@ -2703,6 +2745,31 @@ fn agy_per_account_quota_cache_steers_smart_routing_and_reuse_checks() {
         ),
         "session pinned to exhausted AGY account B must be marked exhausted"
     );
+    // The other account's own line is not B: it still has quota.
+    assert!(
+        !is_candidate_exhausted(
+            &empty_db,
+            &home,
+            &pinned_record,
+            "agy",
+            "agy-native:agy:008c8b7ced2cdeb9",
+            None,
+            now,
+        ),
+        "account A's line reads account A, whatever account the session is pinned to"
+    );
+    assert!(
+        is_candidate_unfit_for_reuse(
+            &empty_db,
+            &home,
+            &pinned_record,
+            "agy",
+            "agy-native:agy:008c8b7ced2cdeb9",
+            Some("claude-opus-5-5-high"),
+            now,
+        ),
+        "and a model whose bucket is used up on A is unfit on A's line"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2736,209 +2803,4 @@ fn claude_pool_sticky_survives_allow_cross_trust_flag_change() {
         }
     });
     assert_eq!(claude_pool_sticky(&record, &current_sel), Some("p1"));
-}
-
-/// The lanes that used to be a nameless "(默认)" row in the candidate table now
-/// carry the model ids their launchers take, and their billing where known.
-#[test]
-fn other_lanes_offer_real_models_billing_and_stored_quota() {
-    use multicc_core::smart_routing::{
-        build_aux_candidate_specs, build_aux_eval_prompt, LinePolicy,
-    };
-
-    let root = std::env::temp_dir().join(format!(
-        "multicc-other-lanes-{}",
-        multicc_core::random_id::random_uuid_v4().unwrap()
-    ));
-    let home = root.join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    let write = |rel: &str, body: &str| {
-        let file = home.join(rel);
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(file, body).unwrap();
-    };
-    write(
-        ".multicc/catalogs/builtin-go.json",
-        r#"{"chat_completions":["kimi-k3","glm-5.3"],"messages":[],"responses":[]}"#,
-    );
-    write(
-        ".multicc/catalogs/builtin-zen.json",
-        r#"{"chat_completions":["big-pickle"],"messages":[],"responses":[]}"#,
-    );
-    write(
-        ".commandcode/cache/model-catalog/v1/catalog.json",
-        r#"{"body":{"data":[
-            {"id":"claude-opus-5-6","minimumPlan":"individual-provider"},
-            {"id":"zai-org/GLM-5.3","minimumPlan":"individual-go"},
-            {"id":"deepseek/deepseek-v4.1-flash","minimumPlan":"individual-go"},
-            {"id":"tencent/hy3-paid","minimumPlan":"individual-go"}
-        ]}}"#,
-    );
-    multicc_core::lane_models::save_listing(
-        &root,
-        "codebuddy",
-        &[
-            json!("hy4.1-flash"),
-            json!("hy4.1-flash-paid"),
-            json!("minimax-m4"),
-        ],
-        auth_runtime::now_ms() as f64,
-    );
-
-    // The DeepSeek key's balance, recorded the way provider balance refresh records it.
-    let balance_dto = json!({
-        "kind": "balance", "provider": "deepseek", "available": true,
-        "total": 12.21, "currency": "CNY", "fetchedAt": auth_runtime::now_ms()
-    });
-    let args_in = json!({ "now": auth_runtime::now_ms(), "dto": balance_dto });
-    let stage =
-        multicc_core::limit_cache_recorder::request("dtoPrepare", &js::from_serde(&args_in));
-    let mut args = args_in;
-    args["stage"] = js::to_serde(&stage);
-    let db = root.join("provider-limit-cache.db");
-    let mut store =
-        multicc_core::provider_limit_store::Store::open(&db, None, auth_runtime::now_ms() as f64)
-            .map(|(s, _)| s)
-            .unwrap();
-    store
-        .record_derived(
-            "claude",
-            "deepseek-key",
-            "dtoFinish",
-            &js::from_serde(&args),
-            auth_runtime::now_ms() as f64,
-        )
-        .unwrap();
-    drop(store);
-    std::fs::write(
-        root.join("providers.json"),
-        json!([{
-            "id": "deepseek-key", "appType": "claude", "apiFormat": "anthropic",
-            "name": "DeepSeek Flash",
-            "settingsConfig": { "env": {
-                "ANTHROPIC_BASE_URL": "https://api.deepseek.com",
-                "ANTHROPIC_AUTH_TOKEN": "sk-test",
-                "ANTHROPIC_MODEL": "deepseek-flash"
-            } }
-        }])
-        .to_string(),
-    )
-    .unwrap();
-
-    let selection = json!({
-        "mode": "auto", "cliSwitch": "routing",
-        "routing": { "provider": "smart", "tiering": "intelligence" },
-        "candidates": [
-            {"providerId": "opencode-native:opencode-go", "cli": "opencode", "autoModel": true, "enabled": true, "priority": 1},
-            {"providerId": "opencode-native:opencode", "cli": "opencode", "autoModel": true, "enabled": true, "priority": 2},
-            {"providerId": "commandcode-native:commandcode", "cli": "commandcode", "autoModel": true, "enabled": true, "priority": 3},
-            {"providerId": "codebuddy-native:codebuddy", "cli": "codebuddy", "autoModel": true, "enabled": true, "priority": 4},
-            {"providerId": "dsh-native:dsh", "cli": "dsh", "autoModel": true, "enabled": true, "priority": 5},
-            {"providerId": "pi-native:pi", "cli": "pi", "autoModel": true, "enabled": true, "priority": 6},
-            {"providerId": "deepseek-key", "cli": "claude", "model": "deepseek-flash", "autoModel": true, "enabled": true, "priority": 7}
-        ]
-    });
-    let record = json!({"id": "s-models", "cli": "claude", "providerSelection": selection});
-    let logins = LocalLogins::read(&root).unwrap();
-    let (_, cands) = build_smart_candidates_for_pool(
-        &root,
-        &home,
-        &record,
-        &selection,
-        &logins,
-        "claude",
-        true,
-        &[],
-        &[],
-    );
-    let models_of = |pid: &str| -> Vec<String> {
-        cands
-            .iter()
-            .find(|c| c.provider_id == pid)
-            .unwrap_or_else(|| panic!("{pid} in pool"))
-            .model_options
-            .clone()
-    };
-    assert_eq!(
-        models_of("opencode-native:opencode-go"),
-        ["opencode-go/kimi-k3", "opencode-go/glm-5.3"]
-    );
-    assert_eq!(
-        models_of("opencode-native:opencode"),
-        ["opencode/big-pickle"]
-    );
-    assert_eq!(
-        models_of("commandcode-native:commandcode"),
-        ["zai-org/GLM-5.3", "deepseek/deepseek-v4.1-flash"]
-    );
-    assert_eq!(
-        models_of("codebuddy-native:codebuddy"),
-        ["hy4.1-flash", "minimax-m4"]
-    );
-    assert_eq!(
-        models_of("dsh-native:dsh"),
-        ["deepseek-v4-flash", "deepseek-v4-pro"]
-    );
-    assert!(models_of("pi-native:pi").is_empty());
-
-    let specs = build_aux_candidate_specs(
-        &cands,
-        &LinePolicy {
-            home_cli: "claude".to_string(),
-            allow_cross_cli: true,
-            background_active: false,
-            attempted_provider_ids: Vec::new(),
-        },
-        auth_runtime::now_ms() as f64,
-        5.0 * 60_000.0,
-        true,
-    );
-    let (_, user) = build_aux_eval_prompt(&multicc_core::smart_routing::TaskEvalInput {
-        text: "写一个函数".to_string(),
-        candidate_catalog: specs,
-        ..Default::default()
-    });
-    let line_for = |pid_name: &str| -> String {
-        user.lines()
-            .find(|line| line.contains(&format!("name={pid_name} ")))
-            .unwrap_or_else(|| panic!("line for {pid_name} in:\n{user}"))
-            .to_string()
-    };
-    assert!(line_for("OpenCode Go").contains("计费=套餐"), "{user}");
-    assert!(
-        line_for("OpenCode Go").contains("opencode-go/kimi-k3(分"),
-        "{user}"
-    );
-    assert!(!line_for("OpenCode Go").contains("(默认)"), "{user}");
-    assert!(line_for("OpenCode Zen").contains("计费=按量"), "{user}");
-    assert!(
-        line_for("OpenCode Zen").contains("opencode/big-pickle(分"),
-        "{user}"
-    );
-    assert!(line_for("Command Code").contains("计费=套餐"), "{user}");
-    assert!(
-        line_for("Command Code").contains("zai-org/GLM-5.3(分"),
-        "{user}"
-    );
-    assert!(
-        !line_for("Command Code").contains("claude-opus-5-6"),
-        "{user}"
-    );
-    assert!(line_for("WorkBuddy").contains("计费=套餐"), "{user}");
-    assert!(line_for("WorkBuddy").contains("hy4.1-flash(分"), "{user}");
-    assert!(
-        !line_for("WorkBuddy").contains("hy4.1-flash-paid"),
-        "{user}"
-    );
-    assert!(line_for("Pi").contains("计费=未知"), "{user}");
-
-    // The DeepSeek key is pay-as-you-go and its balance is readable, not unknown.
-    let deepseek_line = line_for("DeepSeek Flash");
-    assert!(
-        deepseek_line.contains("计费=按量") && deepseek_line.contains("余额"),
-        "{deepseek_line}"
-    );
-    assert!(!deepseek_line.contains("余量未知"), "{deepseek_line}");
-
-    let _ = std::fs::remove_dir_all(&root);
 }

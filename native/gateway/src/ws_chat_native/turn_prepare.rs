@@ -154,6 +154,40 @@ pub(super) async fn apply_auto_cross_cli_switch_record(
     Ok(Some(updated))
 }
 
+/// Smart routing may land on an agy account other than the one the session is
+/// on. The session then moves to that account exactly as when the user picks
+/// it: the binding is written and the lane's conversation state is dropped,
+/// since that conversation belongs to the previous account. Returns the updated
+/// record, or `None` when the session is already on the account.
+pub(super) async fn move_session_to_agy_account(
+    app: &App,
+    id: &str,
+    record: &V,
+    account: &str,
+) -> Option<V> {
+    if !multicc_core::agy_accounts::has_account(&app.home_dir, account) {
+        return None;
+    }
+    let current = provider::effective_agy_account_id(&app.home_dir, &js::to_serde(record));
+    if current.as_deref() == Some(account) {
+        return None;
+    }
+    let session_id = id.to_owned();
+    let account = account.to_owned();
+    let _records = app.native_chat.records.lock().await;
+    let owner = app.session_records().ok()?;
+    shell::blocking(move || {
+        store::update_record(&owner, &session_id, |record| {
+            let mut row = js::to_serde(record);
+            multicc_core::cli_switch_runtime::drop_lane_conversation(&mut row, "agy");
+            row["cliAccounts"]["agy"] = json!(account);
+            *record = js::from_serde(&row);
+        })
+    })
+    .await
+    .ok()
+}
+
 pub(super) async fn prepare_turn(
     app: &Arc<App>,
     id: &str,
@@ -230,7 +264,8 @@ pub(super) async fn prepare_turn(
             ) => {
                 let current_cli =
                     multicc_core::cli_capability::name_of(&store::cli(&state.stored.record));
-                if plan.cli != current_cli {
+                let mut ready = plan.cli == current_cli;
+                if !ready {
                     if let Ok(Some(updated)) = apply_auto_cross_cli_switch_record(
                         app,
                         id,
@@ -241,9 +276,21 @@ pub(super) async fn prepare_turn(
                     .await
                     {
                         lifecycle::refresh_live(state, updated, None).await;
-                        preplanned_smart = Some(plan);
+                        ready = true;
                     }
-                } else {
+                }
+                if ready {
+                    // An agy line names the account it routed to.
+                    if let Some(account) =
+                        multicc_core::agy_accounts::line_account(&plan.provider_id)
+                    {
+                        if let Some(updated) =
+                            move_session_to_agy_account(app, id, &state.stored.record, account)
+                                .await
+                        {
+                            lifecycle::refresh_live(state, updated, None).await;
+                        }
+                    }
                     preplanned_smart = Some(plan);
                 }
             }
@@ -1233,6 +1280,10 @@ async fn open_provider_proxy_for_runner(
             }
             options.vendor_env = provider.vendor_env;
             options.redactions = provider.vendor_redactions;
+            // An agy line that names an account launches on that account.
+            if let Some(account) = multicc_core::agy_accounts::line_account(&provider.id) {
+                options.cli_account_id = Some(account.to_owned());
+            }
             None
         }
         _ => None,

@@ -32,10 +32,10 @@ use crate::app::App;
 
 use super::{
     apply_auto_cross_cli_switch_record, build_auto_route_artifacts, claude_resident, cli_runner,
-    codex, finish, frames, history, launch, lifecycle, observe, optional_text, prompt_assembly,
-    property, provider, question, save_row, shell, spawn_unverified_reconciler, store,
-    turn_finalization::classify_replay_fence, turn_runtime, usage, value, ClaudeResident,
-    RunningTurn, Session, TurnEnd, TurnRunner, UnverifiedRecovery,
+    codex, finish, frames, history, launch, lifecycle, move_session_to_agy_account, observe,
+    optional_text, prompt_assembly, property, provider, question, save_row, shell,
+    spawn_unverified_reconciler, store, turn_finalization::classify_replay_fence, turn_runtime,
+    usage, value, ClaudeResident, RunningTurn, Session, TurnEnd, TurnRunner, UnverifiedRecovery,
 };
 
 const MAX_MID_TURN_CONTINUATION_HOPS: u32 = 3;
@@ -1709,6 +1709,8 @@ struct PreparedCrossCliSwitch {
 struct PreparedFailover {
     provider: Option<provider::Provider>,
     cross_cli_switch: Option<PreparedCrossCliSwitch>,
+    /// The agy account the planned line names, when it is not the session's.
+    agy_account: Option<String>,
 }
 
 /// In-memory preview of what `cli_handoff::apply_auto_switch` would persist
@@ -1775,6 +1777,7 @@ async fn prepare_failover_candidate(
                                 model: plan.model,
                                 effort: plan.effort,
                             }),
+                            agy_account: None,
                         });
                     }
                 } else if let Ok(provider) =
@@ -1783,6 +1786,8 @@ async fn prepare_failover_candidate(
                     return Some(PreparedFailover {
                         provider,
                         cross_cli_switch: None,
+                        agy_account: multicc_core::agy_accounts::line_account(&plan.provider_id)
+                            .map(ToOwned::to_owned),
                     });
                 }
             }
@@ -1799,6 +1804,7 @@ async fn prepare_failover_candidate(
         Ok(provider) => Some(PreparedFailover {
             provider,
             cross_cli_switch: None,
+            agy_account: None,
         }),
         Err(_) => {
             if !attempted_clis.iter().any(|c| c == active_cli_canonical) {
@@ -1835,6 +1841,7 @@ async fn prepare_failover_candidate(
                                 model: target_model,
                                 effort: None,
                             }),
+                            agy_account: None,
                         });
                     }
                     Err(_) => {
@@ -1892,6 +1899,18 @@ async fn commit_prepared_failover<'a>(
         *launched_record = updated_record;
     } else if let Some(ctx) = mid_turn {
         *provider_prompt = Cow::Owned(build_mid_turn_continuation_prompt(true, ctx));
+    }
+    if let Some(account) = prepared.agy_account.as_deref() {
+        if let Some(updated_record) =
+            move_session_to_agy_account(app, id, active_record, account).await
+        {
+            {
+                let mut state = session.lock().await;
+                lifecycle::refresh_live(&mut state, updated_record.clone(), None).await;
+            }
+            *active_record = updated_record.clone();
+            *launched_record = updated_record;
+        }
     }
     Some(prepared.provider)
 }
@@ -2148,6 +2167,11 @@ async fn build_failover_runner(
             }
             next_options.vendor_env = provider.vendor_env.clone();
             next_options.redactions = provider.vendor_redactions.clone();
+            // An agy line that names an account launches on that account, also
+            // when a retry moves the turn to another one.
+            if let Some(account) = multicc_core::agy_accounts::line_account(&provider.id) {
+                next_options.cli_account_id = Some(account.to_owned());
+            }
         }
         Some((TurnRunner::Cli(Box::new(next_options)), None, None))
     }

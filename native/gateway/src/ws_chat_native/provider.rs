@@ -91,6 +91,23 @@ impl SmartCrossCliDecision {
     }
 }
 
+/// Whether the selection enables the line the last route locked. An agy
+/// account's own line is enabled with the lane's row.
+fn selection_enables_line(selection: &Value, pid: &str, home_cli: &str) -> bool {
+    selection["candidates"].as_array().is_some_and(|rows| {
+        rows.iter().any(|row| {
+            let row_id = row["providerId"].as_str().map(str::trim);
+            let named = row_id == Some(pid)
+                || (multicc_core::agy_accounts::line_account(pid).is_some()
+                    && row_id == Some("agy-native:agy"));
+            row["enabled"] != false
+                && named
+                && multicc_core::cli_capability::name_of(row["cli"].as_str().unwrap_or(home_cli))
+                    == home_cli
+        })
+    })
+}
+
 #[derive(Clone)]
 pub(super) struct Provider {
     pub id: String,
@@ -348,12 +365,26 @@ impl Provider {
                 })
             });
         if pool_has_agy {
-            let agy_acct = effective_agy_account_id(home, &record_json);
-            multicc_cli_relay::agy_quota::maybe_refresh_in_background(
-                home,
-                agy_acct.as_deref(),
-                now,
-            );
+            // Every account the pool can route to needs a current reading, not
+            // only the one the session is on.
+            let accounts = agy_pool_accounts(home, &record_json);
+            if accounts.is_empty() {
+                let agy_acct = effective_agy_account_id(home, &record_json);
+                multicc_cli_relay::agy_quota::maybe_refresh_in_background(
+                    home,
+                    agy_acct.as_deref(),
+                    now,
+                );
+            } else {
+                for account in accounts {
+                    multicc_cli_relay::agy_quota::maybe_refresh_in_background(
+                        home,
+                        Some(&account),
+                        now,
+                    );
+                    ensure_agy_model_cache(home, &account).await;
+                }
+            }
         }
         // The pool only reads stored data; have what is on disk refreshed when
         // it is old. Nothing here blocks the decision.
@@ -406,15 +437,7 @@ impl Provider {
                         .or_else(|| record_json["autoProviderLastRoute"]["decidedAt"].as_f64())
                         .filter(|n| n.is_finite() && *n > 0.0),
                 ) {
-                    let locked_enabled = sel["candidates"].as_array().is_some_and(|rows| {
-                        rows.iter().any(|row| {
-                            row["enabled"] != false
-                                && row["providerId"].as_str().map(str::trim) == Some(pid)
-                                && multicc_core::cli_capability::name_of(
-                                    row["cli"].as_str().unwrap_or(&home_cli),
-                                ) == home_cli
-                        })
-                    });
+                    let locked_enabled = selection_enables_line(&sel, pid, &home_cli);
                     let idle = now - ts;
                     if locked_enabled
                         && !logins.terminal_disabled(pid)
@@ -871,6 +894,9 @@ impl Provider {
                             &lane_owned,
                             Some(&json!(plan_owned.provider_id)),
                         )
+                        || (lane_owned == "agy"
+                            && multicc_core::agy_accounts::line_account(&plan_owned.provider_id)
+                                .is_some())
                     {
                         let mut p = Self::make_native_line(
                             &root,
@@ -879,8 +905,9 @@ impl Provider {
                             plan_owned.model.clone(),
                         );
                         if lane_owned == "agy" {
-                            let record_json = js::to_serde(&record_owned);
-                            let (agy_name, _, _) = collect_agy_provider_info(&home, &record_json);
+                            let account =
+                                multicc_core::agy_accounts::line_account(&plan_owned.provider_id);
+                            let (agy_name, _, _) = agy_provider_info(&home, account);
                             if !agy_name.is_empty() {
                                 p.name = agy_name;
                             }
@@ -2066,6 +2093,8 @@ impl Provider {
     }
 }
 
+#[cfg(test)]
+mod lane_tests;
 mod proxy;
 mod selection_pool;
 pub(in crate::ws_chat_native) use proxy::*;
