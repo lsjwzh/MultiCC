@@ -607,6 +607,57 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
   });
 
+  testWidgets('触控模式双指轻点在第一根手指位置右击；底部右键按钮支持点选与放大瞄准右击', (tester) async {
+    final service = await _openLive(tester);
+    final stage = find.byType(InteractiveViewer);
+    final center = tester.getCenter(stage);
+    final p1 = center - const Offset(50, 0);
+    final p2 = center + const Offset(50, 0);
+
+    // Baseline single tap at p1 to capture exact mapped source coordinates.
+    service.input.events.clear();
+    await tester.tapAt(p1);
+    await tester.pump();
+    final ref = _pointers(service.input).first;
+    expect(ref.$1, 1);
+
+    // Two-finger tap: right-click lands at first finger (p1), not midpoint.
+    service.input.events.clear();
+    final f1 = await tester.startGesture(p1, pointer: 20);
+    final f2 = await tester.startGesture(p2, pointer: 21);
+    await tester.pump(const Duration(milliseconds: 40));
+    await f1.up();
+    await f2.up();
+    await tester.pump();
+    expect(_pointers(service.input), [(4, ref.$2, ref.$3), (0, ref.$2, ref.$3)]);
+
+    // Mutual exclusion with rs-direct-drag, then magnifier-aim right-click.
+    await tester.tap(find.byKey(const ValueKey('rs-direct-drag')));
+    await tester.pump();
+    expect(find.text('拖动中'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('rs-direct-right')));
+    await tester.pump();
+    expect(find.text('拖动中'), findsNothing);
+    expect(find.text('待右击'), findsOneWidget);
+
+    service.input.events.clear();
+    final aim = await tester.startGesture(p1, pointer: 22);
+    await tester.pump(const Duration(milliseconds: 320));
+    await aim.moveBy(const Offset(40, 10));
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(_pointers(service.input), isEmpty);
+    await aim.up();
+    await tester.pump();
+    final rightAim = _pointers(service.input);
+    expect(rightAim.map((e) => e.$1).toList(), [4, 0]);
+    expect(rightAim.first.$2, greaterThan(ref.$2));
+    expect(find.text('待右击'), findsNothing);
+    expect(find.text('右键'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 1));
+  });
+
   testWidgets('a zoomed pad drag auto-pans along with the virtual cursor', (
     tester,
   ) async {

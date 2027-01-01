@@ -307,7 +307,15 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
         : _CursorMark(s, pressed, arrow: _mouseMode),
     onHold: () => HapticFeedback.selectionClick(),
     onRightUsed: () {
-      if (mounted) setState(() => _rightOnce = false);
+      if (!mounted || !_rightOnce) return;
+      if (WidgetsBinding.instance.schedulerPhase ==
+          SchedulerPhase.persistentCallbacks) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _rightOnce) setState(() => _rightOnce = false);
+        });
+      } else {
+        setState(() => _rightOnce = false);
+      }
     },
     onDirectDragUsed: () {
       if (!mounted || !_directDrag) return;
@@ -1103,6 +1111,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     _cancelGestures();
     setState(() {
       _directDrag = false;
+      _rightOnce = false;
       _loupeBelow = null;
       _rememberMouseMode(!_mouseMode);
     });
@@ -1737,12 +1746,47 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
             onPressed: () {
               setState(() {
                 _directDrag = !_directDrag;
+                if (_directDrag) {
+                  _rightOnce = false;
+                  _touch.rightOnce = false;
+                }
                 _touch.directDrag = _directDrag;
               });
             },
             icon: const Icon(Icons.open_with_rounded, size: 16),
             label: Text(
               t(_directDrag ? 'rsDirectDragActive' : 'rsDirectDrag'),
+            ),
+          ),
+        ),
+      if (!_mouseMode)
+        Tooltip(
+          message: t('rsDirectRightTooltip'),
+          child: TextButton.icon(
+            key: const ValueKey('rs-direct-right'),
+            style: TextButton.styleFrom(
+              foregroundColor: _rightOnce
+                  ? const Color(0xff082442)
+                  : const Color(0xffdce6f1),
+              backgroundColor: _rightOnce
+                  ? const Color(0xff92caff)
+                  : Colors.transparent,
+              minimumSize: const Size(0, 36),
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+            ),
+            onPressed: () {
+              setState(() {
+                _rightOnce = !_rightOnce;
+                if (_rightOnce) {
+                  _directDrag = false;
+                  _touch.directDrag = false;
+                }
+                _touch.rightOnce = _rightOnce;
+              });
+            },
+            icon: const Icon(Icons.ads_click_rounded, size: 16),
+            label: Text(
+              t(_rightOnce ? 'rsDirectRightActive' : 'rsMouseRight'),
             ),
           ),
         ),

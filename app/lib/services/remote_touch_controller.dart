@@ -89,6 +89,7 @@ class RemoteTouchController {
       _pts.length == 1 &&
       (_state == _Gesture.cursor || _state == _Gesture.drag);
   Offset _c0 = Offset.zero, _lastC = Offset.zero, _scrollAt = Offset.zero;
+  Offset _multiTapAt = Offset.zero;
   double _d0 = 0, _lastD = 0, _scrollAcc = 0;
   Duration _multiStart = Duration.zero;
   Duration? _lastSentAt;
@@ -135,6 +136,7 @@ class RemoteTouchController {
       final pair = _pts.values.toList();
       _d0 = _lastD = (pair[0].global - pair[1].global).distance;
       _c0 = _lastC = (pair[0].global + pair[1].global) / 2;
+      _multiTapAt = _toSource(_downLocal);
       _scrollAt = mode == RemoteTouchMode.trackpad
           ? cursor
           : _toSource((pair[0].local + pair[1].local) / 2);
@@ -292,11 +294,19 @@ class RemoteTouchController {
       _multiEnding = true;
       if (_pts.isEmpty) {
         if (_state == _Gesture.multi &&
-            mode == RemoteTouchMode.trackpad &&
             _eligible &&
             _tapCandidate &&
             t - _multiStart <= tapMax) {
-          clickRight();
+          if (mode == RemoteTouchMode.trackpad) {
+            clickRight();
+          } else {
+            _lastTapUpAt = null;
+            _lastTapUpGlobal = null;
+            _doubleTapDrag = false;
+            _click(_multiTapAt, forceRight: true);
+            onCursor?.call(_multiTapAt, false);
+            _fade();
+          }
         }
         _state = _Gesture.idle;
         _multiEnding = false;

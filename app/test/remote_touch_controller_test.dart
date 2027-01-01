@@ -225,6 +225,52 @@ void main() {
     });
   });
 
+  test('direct 双指轻点在第一根手指位置触发右键', () {
+    final r = _Rig(mode: RemoteTouchMode.direct);
+    r.down(1, 100, 50);
+    r.down(2, 180, 90);
+    r.up(1, 100, 50);
+    r.up(2, 180, 90);
+    expect(r.events, [(4, 200, 100), (0, 200, 100)]);
+    r.c.reset();
+  });
+
+  test('direct 双指轻点超过 tapMax 后不触发右键', () {
+    final r = _Rig(mode: RemoteTouchMode.direct);
+    r.c.down(1, const Offset(100, 50), const Offset(100, 50), Duration.zero);
+    r.c.down(2, const Offset(180, 90), const Offset(180, 90), const Duration(milliseconds: 20));
+    r.c.up(1, const Offset(100, 50), const Offset(100, 50), const Duration(milliseconds: 350));
+    r.c.up(2, const Offset(180, 90), const Offset(180, 90), const Duration(milliseconds: 360));
+    expect(r.events, isEmpty);
+    r.c.reset();
+  });
+
+  test('direct 一次性 rightOnce 配合长按放大瞄准松手发送右键并复位', () {
+    fakeAsync((clock) {
+      var used = 0;
+      final events = <(int, int, int)>[];
+      final c = RemoteTouchController(
+        onPointer: (m, x, y) => events.add((m, x, y)),
+        onRightUsed: () => used++,
+        moveInterval: Duration.zero,
+      )
+        ..mode = RemoteTouchMode.direct
+        ..display = const Size(400, 200)
+        ..source = const Size(800, 400)
+        ..rightOnce = true;
+      c.down(1, const Offset(100, 50), const Offset(100, 50), Duration.zero);
+      clock.elapse(const Duration(milliseconds: 300));
+      expect(c.aiming, isTrue);
+      c.move(1, const Offset(130, 70), const Offset(130, 70), const Duration(milliseconds: 320));
+      expect(events, isEmpty);
+      c.up(1, const Offset(140, 75), const Offset(140, 75), const Duration(milliseconds: 340));
+      expect(events, [(4, 280, 150), (0, 280, 150)]);
+      expect(c.rightOnce, isFalse);
+      expect(used, 1);
+      c.reset();
+    });
+  });
+
   test('direct 显式 directDrag 模式单指直接左键拖动，松手自动复原', () {
     var used = 0;
     final r = _Rig(mode: RemoteTouchMode.direct);
