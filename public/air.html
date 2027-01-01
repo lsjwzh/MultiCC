@@ -13,10 +13,7 @@
   <link rel="stylesheet" href="air.css">
   <link rel="stylesheet" href="air-more.css">
   <link rel="stylesheet" href="chat-remote-screen.css">
-  <!-- Voice HUD / refine panel / mic toast for the quick-task composer. Same
-       markup and styles as the Chat page (public/voice-composer.css mirrors
-       chat.html's inline rules); the shared module public/voice-composer.js
-       drives both, so dictation behaves identically here and in the chat. -->
+  <!-- One-shot voice HUD and mic toast for the quick-task composer. -->
   <link rel="stylesheet" href="voice-composer.css">
   <link rel="stylesheet" href="git-manager.css">
   <link rel="stylesheet" href="air-git-push.css">
@@ -468,9 +465,8 @@
               <button id="quick-task-submit" class="primary" type="submit" data-i18n="airCreateAndRun">创建并执行 ↑</button>
             </div>
             <button id="quick-task-retention" class="quick-task-retention" type="button" data-i18n="airRetentionManage">管理任务容量</button>
-            <!-- Voice layer: the Chat page's own mic toast, floating HUD and
-                 refine panel (public/voice-composer.css mirrors chat.html's
-                 inline rules), driven by public/voice-composer.js. It rides
+            <!-- Voice layer: the shared one-shot HUD driven by
+                 public/voice-composer.js. It rides
                  inside the composer form so the ＋新任务 dialog — a top-layer
                  <dialog> — shows it above its backdrop; on the directory home
                  it floats fixed near the box exactly as in Chat. Buttons carry
@@ -480,11 +476,7 @@
               <div id="voice-hud">
                 <div class="vh-row vh-raw">
                   <div class="vh-icon">🎤</div>
-                  <div class="vh-text" id="vh-raw-text" contenteditable="true" data-placeholder="聆听中…" data-i18n-data-placeholder="voiceRawPlaceholder"></div>
-                </div>
-                <div class="vh-row vh-refined">
-                  <div class="vh-icon">✨</div>
-                  <div class="vh-text" id="vh-refined-text" contenteditable="true" data-placeholder="（AI 处理中…）" data-i18n-data-placeholder="voiceRefinedPlaceholder"></div>
+                  <div class="vh-text" id="vh-raw-text" data-placeholder="录音中…" data-i18n-data-placeholder="voiceRawPlaceholder"></div>
                 </div>
                 <div class="vh-bar">
                   <div class="vh-status">
@@ -493,21 +485,8 @@
                   </div>
                   <div class="vh-btns">
                     <button id="vh-cancel" type="button" title="放弃并关闭" data-i18n-title="voiceCancelTitle" data-i18n="cancel">取消</button>
-                    <button id="vh-send" type="button" class="vh-primary" title="停止听并直接发送" data-i18n-title="voiceSendTitle" data-i18n="voiceSend">发送</button>
-                  </div>
-                </div>
-              </div>
-              <div id="voice-panel">
-                <div id="voice-panel-inner">
-                  <div style="font-size:14px;font-weight:600;color:var(--chat-heading, #f0f6fc);">Voice Input</div>
-                  <div class="vp-label">Raw transcription</div>
-                  <textarea id="vp-raw"></textarea>
-                  <div class="vp-label">AI refined <span id="vp-status" style="color:var(--chat-success, #3fb950);font-size:10px;"></span></div>
-                  <textarea id="vp-refined" placeholder="Processing..."></textarea>
-                  <div class="vp-actions">
-                    <button id="vp-cancel" type="button">Cancel</button>
-                    <button id="vp-use-raw" type="button">Use raw</button>
-                    <button id="vp-use-refined" type="button" class="primary">Use refined</button>
+                    <button id="vh-insert" type="button" title="转文字放入输入框" data-i18n-title="voiceInsertTitle" data-i18n="voiceInsert">转文字</button>
+                    <button id="vh-send" type="button" class="vh-primary" title="停止录音并直接发送" data-i18n-title="voiceSendTitle" data-i18n="voiceSend">发送</button>
                   </div>
                 </div>
               </div>
@@ -884,11 +863,7 @@
   <script src="git-manager.js"></script>
   <script src="air-git-push.js"></script>
   <script src="air-git-credentials.js"></script>
-  <!-- Voice dictation for the quick-task composer. Same two modules the Chat
-       page loads: voice-stream.js (VoiceStream over /ws/voice) and the shared
-       public/voice-composer.js. auth-client.js (loaded at the top) already
-       provides window.multiccWsUrl. Must precede air.js, which builds the
-       composer. -->
+  <!-- One-shot voice dictation for the quick-task composer. -->
   <script src="voice-stream.js"></script>
   <script src="voice-readiness.js"></script>
   <script src="voice-composer.js"></script>

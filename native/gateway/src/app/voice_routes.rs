@@ -1,6 +1,5 @@
 //! Voice REST routes retired from `src/routes/voice.js`:
 //!
-//! * `POST /api/voice/refine`
 //! * `POST /api/voice/feedback`
 //! * `POST /api/voice/confirm`
 //! * `POST /api/voice/progress-summary`
@@ -21,8 +20,8 @@
 //!
 //! The retired handlers that wrote state ran to completion on the event loop;
 //! the write routes here await one host round trip, so
-//! [`App::voice_routes`] serializes them. refine / confirm / progress-summary
-//! only enqueue work and are not serialized.
+//! [`App::voice_routes`] serializes them. confirm / progress-summary only
+//! enqueue work and are not serialized.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,7 +37,6 @@ use crate::app::App;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
-    Refine,
     Feedback,
     Confirm,
     ProgressSummary,
@@ -95,11 +93,6 @@ pub fn claim(method: &Method, path: &str) -> Option<Route> {
             }
         }
         [voice, name] if is(voice, "voice") => match name.to_ascii_lowercase().as_str() {
-            "refine" => match method.as_str() {
-                "POST" => Some(Route::Refine),
-                "OPTIONS" => Some(Route::Options(rules::REFINE_ALLOW)),
-                _ => None,
-            },
             "feedback" => match method.as_str() {
                 "POST" => Some(Route::Feedback),
                 "OPTIONS" => Some(Route::Options(rules::FEEDBACK_ALLOW)),
@@ -205,54 +198,6 @@ fn random_unit() -> f64 {
 /// `res.status(500).json({ error: errMsg })`.
 fn caught_error(ctx: &RequestCtx, message: &str) -> Response<Body> {
     express::json(ctx, 500, &json!({ "error": message }), &[])
-}
-
-// ── refine ─────────────────────────────────────────────────────────────────
-
-async fn refine(app: &Arc<App>, ctx: &RequestCtx, body: &Value) -> Response<Body> {
-    let started = super::now_ms();
-    let req_id = rules::req_id("vr_", started, random_unit());
-    let raw = match rules::trim_body_field(body, "raw") {
-        Ok(raw) => raw,
-        Err(error) => return send_thrown(ctx, &error),
-    };
-    if raw.is_empty() {
-        return express::json(ctx, 200, &json!({ "ok": true, "text": "", "ms": 0 }), &[]);
-    }
-
-    let file = app.data_root.join("voice_examples.json");
-    let examples = tokio::task::spawn_blocking(move || {
-        let data = multicc_core::provider_store::read(&file)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        data.as_array()
-            .map(|v| v[v.len().saturating_sub(5)..].to_vec())
-            .unwrap_or_default()
-    })
-    .await
-    .unwrap_or_default();
-    let prompt = match rules::refine_prompt(&raw, &examples) {
-        Ok(prompt) => prompt,
-        Err(error) => return send_thrown(ctx, &error),
-    };
-
-    let t0 = super::now_ms();
-    let payload = rules::aux_enqueue_payload("voice_refine", &prompt, &req_id);
-    let answer = match aux_call(app, &payload).await {
-        Some(answer) => answer,
-        None => return unavailable(ctx),
-    };
-    let ms = super::now_ms() - t0;
-    match rules::aux_outcome(&answer) {
-        rules::AuxOutcome::Success(text) => {
-            express::json(ctx, 200, &rules::refine_success(text.as_ref(), ms), &[])
-        }
-        rules::AuxOutcome::Failure(message) => {
-            express::json(ctx, 200, &rules::refine_failure(&message, ms), &[])
-        }
-        rules::AuxOutcome::Invalid => unavailable(ctx),
-    }
 }
 
 // ── feedback ───────────────────────────────────────────────────────────────
@@ -529,7 +474,6 @@ pub async fn handle(
         return super::options(ctx, allow);
     }
     match route {
-        Route::Refine => refine(app, ctx, body).await,
         Route::Feedback => feedback(app, ctx, body).await,
         Route::Confirm => confirm(app, ctx, body).await,
         Route::ProgressSummary => progress_summary(app, ctx, body).await,
@@ -553,7 +497,6 @@ mod tests {
     #[test]
     fn claims_follow_express_matching() {
         for (method, path, route) in [
-            (&Method::POST, "/api/voice/refine", Route::Refine),
             (&Method::POST, "/api/voice/feedback", Route::Feedback),
             (&Method::POST, "/api/voice/confirm", Route::Confirm),
             (
@@ -584,11 +527,6 @@ mod tests {
                 Route::AsrModel,
             ),
             (&Method::GET, "/api/voice/test-sse", Route::TestSse),
-            (
-                &Method::OPTIONS,
-                "/api/voice/refine",
-                Route::Options(rules::REFINE_ALLOW),
-            ),
             (
                 &Method::OPTIONS,
                 "/api/voice/feedback",

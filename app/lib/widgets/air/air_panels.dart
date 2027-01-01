@@ -1080,9 +1080,8 @@ class _AirQuickComposerState extends State<AirQuickComposer> {
   bool _uploading = false;
   String _attachError = '';
 
-  /// 🎙 语音输入：与聊天页输入条共用同一个 [VoiceComposerController]（流式听写
-  /// `/ws/voice` 加实时浮层，起不来回退整段 `/api/voice/stt`）—— 行为完全一样，
-  /// 不再另摘一套。识别到的文本由它自己插进 [_controller]。
+  /// 🎙 语音输入：与聊天页输入条共用同一个 [VoiceComposerController]。
+  /// 统一走整段录音 → `/api/voice/stt`，识别后由 HUD 决定插入或直接提交。
   late final VoiceComposerController _voice;
 
   /// 贴底模式的展开态。收起/展开跟着焦点和草稿走：聚焦或有字/有附件就展开，
@@ -1144,6 +1143,7 @@ class _AirQuickComposerState extends State<AirQuickComposer> {
     _voice = VoiceComposerController(
       settings: widget.settings,
       target: _controller,
+      onSend: _submit,
     );
     // 无人值守的「AI 补全判断标准」沿用全局目标预检配置（维度 + 等待预算）。
     // 拿不到就用默认四项；预检本身失败也只显示原因，不挡创建。
@@ -1681,8 +1681,7 @@ class _AirQuickComposerState extends State<AirQuickComposer> {
               ),
             ),
           const SizedBox(height: 8),
-          // 🎙 流式听写的实时浮层：与聊天页输入条同一块，摆在输入框上方，
-          // 说的过程中就能看见字（起不来才回退到整段录音面板）。
+          // 🎙 整段录音转写完成后的操作浮层。
           if (_voice.showHud)
             Padding(
               padding: const EdgeInsets.only(bottom: 8),

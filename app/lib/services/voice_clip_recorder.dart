@@ -11,13 +11,8 @@ import 'settings_service.dart';
 
 /// 一次性的「录一段 → 整段转写」：`/api/voice/stt`。
 ///
-/// Web 上这条路有三个落点，长得一模一样 —— Air 快速新建那颗 `#quick-task-mic`
-/// （`public/air.js` 的 `toggleQuickDictation`：点一下开始、再点一下结束，
-/// 转写结果追加进输入框）、任务板输入条、以及聊天页在流式听写（`/ws/voice`）
-/// 用不了时的退路 —— 所以收成一份，谁用谁自带一个实例。
-///
-/// 听写（边说边出字、`/ws/voice`）是另一件事，在
-/// [VoiceDictationService](voice_dictation_service.dart) 里。
+/// All input-bar dictation uses this path. Realtime voice calls have a separate
+/// service and are not part of this recorder.
 ///
 /// 这份契约只把上面那几个动作列出来，好让语音输入那份共用交互在测试里能塞一个
 /// 假录音器进来（真录音要平台通道，widget 测试里没有）。
@@ -96,10 +91,28 @@ class VoiceClipRecorder implements VoiceClipRecording {
       );
       final res = await req.send().timeout(const Duration(seconds: 60));
       final body = await res.stream.bytesToString();
-      if (res.statusCode != 200) {
-        throw VoiceClipException(statusCode: res.statusCode);
+      Map<String, dynamic>? json;
+      try {
+        final decoded = jsonDecode(body);
+        if (decoded is Map<String, dynamic>) json = decoded;
+      } catch (_) {
+        // Keep the HTTP status as the useful error when a proxy returned HTML.
       }
-      final json = jsonDecode(body) as Map<String, dynamic>;
+      if (res.statusCode != 200) {
+        throw VoiceClipException(
+          statusCode: res.statusCode,
+          code: json?['code']?.toString(),
+          message: (json?['error'] ?? json?['message'])?.toString(),
+          body: body,
+        );
+      }
+      if (json == null) {
+        throw VoiceClipException(
+          statusCode: res.statusCode,
+          message: 'invalid response',
+          body: body,
+        );
+      }
       final text = (json['text'] as String? ?? '').trim();
       // 转写成功之后录音就没用了 —— 留着只会在临时目录里越堆越多。
       unawaited(_deleteQuietly(path));
@@ -142,12 +155,28 @@ class VoiceClipRecorder implements VoiceClipRecording {
 /// `toString` 拼出来的就是原来聊天页 SnackBar 上那两句
 /// （`STT failed: 500` / `STT error: …`），所以搬过来之后提示不变。
 class VoiceClipException implements Exception {
-  const VoiceClipException({this.statusCode, this.cause});
+  const VoiceClipException({
+    this.statusCode,
+    this.code,
+    this.message,
+    this.body,
+    this.cause,
+  });
 
   final int? statusCode;
+  final String? code;
+  final String? message;
+  final String? body;
   final Object? cause;
 
   @override
-  String toString() =>
-      statusCode != null ? 'STT failed: $statusCode' : 'STT error: $cause';
+  String toString() {
+    final detail = message?.trim();
+    final suffix = detail == null || detail.isEmpty ? '' : ': $detail';
+    if (statusCode != null) {
+      final machineCode = code == null || code!.isEmpty ? '' : ' [$code]';
+      return 'STT failed: $statusCode$machineCode$suffix';
+    }
+    return 'STT error: ${cause ?? detail ?? body ?? 'unknown error'}';
+  }
 }

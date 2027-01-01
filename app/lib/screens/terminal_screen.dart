@@ -61,8 +61,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
   /// 「复制」按钮要读的就是它的 selection。
   final TerminalController _controller = TerminalController();
 
-  /// 语音输入：复用输入框那套流式听写（/ws/voice），但终端没有输入框——
-  /// 提交后文字会落进这个隐形的 [_voiceTarget]，监听器立刻把它打进 pty 并清空。
+  /// 语音输入：整段录音后经 `/api/voice/stt` 转写，终端没有输入框——
+  /// 转文字后会落进这个隐形的 [_voiceTarget]，监听器立刻把它打进 pty 并清空。
   /// 和 web 终端一致：只写入文字、不自动回车，让用户确认后自己按 Enter。
   final TextEditingController _voiceTarget = TextEditingController();
   late final VoiceComposerController _voice;

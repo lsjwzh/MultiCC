@@ -1,12 +1,12 @@
-// VoiceDictationService — 输入框麦克风的流式听写（Flutter 端口）。
+// VoiceDictationService — 旧版输入框流式听写兼容层。
 //
 // 对齐 web 的 public/voice-stream.js + chat-composer.js 的语音 HUD：
 //   麦克风 → PCM16LE 单声道帧 → /ws/voice → 边说边回 partial/final →
-//   final 变动后去抖调用 /api/voice/refine 润色 → 用户点提交时取 refined || raw（见 [autoRefine]）。
 //
-// 与旧的「录 m4a → /api/voice/stt → 面板」相比，用户在说的过程中就能看见文字，
-// 也不用等整段上传。旧流程保留在 input_bar 里当回退：这条链路依赖 /ws/voice
-// 与后端 ASR provider，任一不可用时仍要有能用的语音输入。
+// 输入栏生产路径已迁移到 VoiceClipRecorder 的整段录音流程。此类仅保留给旧
+// 集成代码使用，不能再调用润色接口。
+//
+// 新的输入栏不再使用这条链路。实时语音通话和 SkyDive 由各自的服务负责。
 //
 // 服务端契约见 plugins/voice/voice-asr.js 的 handleVoiceWs：
 //   → {type:'start', provider, lang}      ← {type:'ready', provider, sampleRate}
@@ -584,11 +584,7 @@ class VoiceDictationService extends ChangeNotifier {
   /// 实时稳态合包最大缓冲等待时长，避免短句尾音或停顿产生明显延迟。
   final Duration liveFlushInterval;
 
-  /// 是否在听写过程中自动调用 /api/voice/refine 润色。
-  ///
-  /// 默认开启（与 Web 端对齐）：收到 `final` 后按 [refineDebounce] 去抖调用
-  /// `/api/voice/refine`，实时展示并优先采用润色稿（失败或超时回退原文）；
-  /// 听写帧仍会附带 `voiceRaw` 供主模型参考。需要关闭时可显式传 `false`。
+  /// Deprecated compatibility flag. Refinement has been removed.
   final bool autoRefine;
 
   VoiceDictationService({
@@ -608,7 +604,7 @@ class VoiceDictationService extends ChangeNotifier {
     this.pollInterval = const Duration(milliseconds: 80),
     int? minLiveChunkBytes,
     this.liveFlushInterval = const Duration(milliseconds: 80),
-    this.autoRefine = true,
+    this.autoRefine = false,
     @visibleForTesting bool? useSharedPool,
   }) : _connect = channelFactory ?? _defaultConnect,
        _http =
@@ -716,7 +712,6 @@ class VoiceDictationService extends ChangeNotifier {
   String get _transcript => (_rawFinal + _rawPartial).trim();
   String _refineSource = '';
   Timer? _refineTimer;
-  int _refineSeq = 0;
   Future<void>? _refineInFlight;
 
   // ── 生命周期 ──────────────────────────────────────────────────────────────
@@ -1273,58 +1268,17 @@ class VoiceDictationService extends ChangeNotifier {
     }
   }
 
-  // ── 润色 ──────────────────────────────────────────────────────────────────
+  // Refinement was removed from input dictation. Keep these private hooks as
+  // no-op compatibility shims for old callers and persisted constructor args.
 
   void _scheduleRefine(int generation, {bool partial = false}) {
-    final raw = _transcript;
-    if (raw != _refineSource) {
-      // 在新文本到达时立即作废旧响应，避免去抖期间旧稿覆盖末句。
-      _refineSeq++;
-      _refined = '';
-      _refineInFlight = null;
-      _refineTimer?.cancel();
-      _refineTimer = null;
-      _refineSource = raw;
-    }
-    if (raw.isEmpty || _refined.isNotEmpty || _refineInFlight != null) return;
-    if (partial && (!_codexTurn || _refineTimer != null)) return;
     _refineTimer?.cancel();
-    _refineTimer = Timer(partial ? partialRefineDebounce : refineDebounce, () {
-      _refineTimer = null;
-      _runRefine(generation, raw);
-    });
+    _refineTimer = null;
+    _refined = '';
   }
 
-  Future<void> _runRefine(int generation, String raw) {
-    _refineSource = raw;
-    final seq = ++_refineSeq;
-    final headers = <String, String>{'Content-Type': 'application/json'};
-    if (settings.token.isNotEmpty) headers['X-Access-Token'] = settings.token;
-    final pending = () async {
-      try {
-        final res = await _http.post(
-          Uri.parse(settings.buildHttpUrl('/api/voice/refine')),
-          headers: headers,
-          body: jsonEncode({'raw': raw}),
-        );
-        // 迟到的润色不能盖掉更新的一版，也不能污染下一轮听写。
-        if (seq != _refineSeq || generation != _generation || !isBusy) return;
-        if (res.statusCode != 200) return;
-        final data = jsonDecode(utf8.decode(res.bodyBytes));
-        if (data is! Map || data['ok'] != true) return;
-        final text = (data['text'] ?? '').toString().trim();
-        if (text.isEmpty) return;
-        _refined = text;
-        notifyListeners();
-      } catch (_) {
-        // 润色是锦上添花，失败就用原文发。
-      }
-    }();
-    _refineInFlight = pending;
-    pending.whenComplete(() {
-      if (identical(_refineInFlight, pending)) _refineInFlight = null;
-    });
-    return pending;
+  Future<void> _runRefine(int generation, String raw) async {
+    _refined = '';
   }
 
   // ── 内部状态 ──────────────────────────────────────────────────────────────
@@ -1347,7 +1301,6 @@ class VoiceDictationService extends ChangeNotifier {
     _error = VoiceDictationError.none;
     _errorDetail = '';
     _errorCode = '';
-    _refineSeq++;
     _refineTimer?.cancel();
     _refineTimer = null;
     _refineInFlight = null;

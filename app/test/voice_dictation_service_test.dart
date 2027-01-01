@@ -815,17 +815,18 @@ void main() {
         channel.sendJson({'type': 'partial', 'text': '原'});
         channel.sendJson({'type': 'partial', 'text': '原文'});
         await Future<void>.delayed(const Duration(milliseconds: 50));
-        expect(service.refined, '润色稿');
+        expect(service.refined, isEmpty);
         channel.sendJson({'type': 'final', 'text': '原文'});
         await Future<void>.delayed(Duration.zero);
         final result = await service.commit();
-        expect(requests, ['原文', if (changed) '新全文']);
+        expect(requests, isEmpty);
         expect(result.raw, finalText);
-        expect(result.text, changed ? '新全文' : '润色稿');
+        expect(result.refined, isEmpty);
+        expect(result.text, finalText);
       });
     }
 
-    test('defaults to autoRefine=true, refines on final debounce, and commits refined text', () async {
+    test('legacy dictation keeps raw text without refinement', () async {
       final settings = await _setupSettings();
       final mic = _FakeMicHarness();
       final channels = <_FakeChannel>[];
@@ -876,24 +877,23 @@ void main() {
       );
       addTearDown(service.dispose);
 
-      expect(service.autoRefine, isTrue);
+      expect(service.autoRefine, isFalse);
       expect(await service.start(), isTrue);
       await Future<void>.delayed(Duration.zero);
 
       channels.first.sendJson({'type': 'final', 'text': '帮我看下这个接口'});
       await Future<void>.delayed(const Duration(milliseconds: 50));
 
-      expect(refineBodies, hasLength(1));
-      expect(refineBodies.first['raw'], '帮我看下这个接口');
-      expect(service.refined, '帮我看下这个接口。');
+      expect(refineBodies, isEmpty);
+      expect(service.refined, isEmpty);
 
       final result = await service.commit();
       expect(result.raw, '帮我看下这个接口');
-      expect(result.refined, '帮我看下这个接口。');
-      expect(result.text, '帮我看下这个接口。');
+      expect(result.refined, isEmpty);
+      expect(result.text, '帮我看下这个接口');
     });
 
-    test('flushes pending debounce refine on commit and respects refineGrace timeout', () async {
+    test('legacy dictation commit does not start refinement', () async {
       final settings = await _setupSettings();
       final mic = _FakeMicHarness();
       final channels = <_FakeChannel>[];
@@ -952,10 +952,8 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       expect(refineCalls, 0);
 
-      // Commit immediately before debounce expires -> fires refine immediately,
-      // times out after refineGrace, and falls back to raw transcript.
       final result = await service.commit();
-      expect(refineCalls, 1);
+      expect(refineCalls, 0);
       expect(result.raw, '原始句子');
       expect(result.text, '原始句子');
     });

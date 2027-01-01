@@ -886,10 +886,7 @@
     }
     #mic-toast.show { display: block; }
 
-    /* ── Voice HUD (real-time streaming ASR: 边说边出字 + 停顿自动 refine) ──
-     * Floats above the input bar. Committed transcript on top (🎤 line),
-     * AI-refined text below (✨ line, fades in when refine returns).
-     */
+    /* ── Voice HUD for one-shot recording and STT ── */
     #voice-hud {
       display: none;
       position: fixed;
@@ -926,42 +923,13 @@
       font-size: 15px;
       word-break: break-word;
       min-height: 22px;
-      outline: none;
       padding: 2px 6px;
-      border-radius: 5px;
-      border: 1px dashed transparent;
-      cursor: text;
-      transition: border-color 120ms ease, background 120ms ease;
-    }
-    #voice-hud .vh-text[contenteditable="true"]:hover,
-    #voice-hud .vh-text[contenteditable="true"]:focus {
-      border-color: var(--chat-line);
-      background: #0d111744;
-    }
-    #voice-hud .vh-text[contenteditable="true"]:focus {
-      border-color: #388bfd;
-      background: var(--chat-canvas);
     }
     #voice-hud .vh-text[data-placeholder]:empty::before {
       content: attr(data-placeholder);
       color: var(--chat-muted);
       pointer-events: none;
     }
-    #voice-hud .vh-raw .vh-text { color: var(--chat-text); }
-    #voice-hud .vh-raw .vh-partial { color: var(--chat-muted); font-style: italic; }
-    #voice-hud .vh-refined .vh-text {
-      color: var(--chat-blue);
-      font-weight: 500;
-      opacity: 0;
-      transition: opacity 140ms ease;
-      min-height: 22px;
-    }
-    #voice-hud.has-refined .vh-refined .vh-text { opacity: 1; }
-    #voice-hud.refining .vh-refined .vh-text::after {
-      content: ' ✨';
-      animation: vh-pulse 1s ease-in-out infinite;
-    }
-    @keyframes vh-pulse { 0%,100%{opacity:.3}50%{opacity:1} }
     #voice-hud .vh-bar {
       display: flex;
       gap: 6px;
@@ -1049,57 +1017,6 @@
       from { opacity: 0; transform: translateX(-50%) translateY(-20px); }
       to   { opacity: 1; transform: translateX(-50%) translateY(0); }
     }
-
-    /* ── Voice panel ── */
-    #voice-panel {
-      display: none;
-      position: fixed;
-      inset: 0;
-      background:var(--chat-overlay);
-      z-index: 20000;
-      align-items: center;
-      justify-content: center;
-    }
-    #voice-panel.open { display: flex; }
-    #voice-panel-inner {
-      background: var(--chat-surface);
-      border: 1px solid var(--chat-line);
-      border-radius: 12px;
-      padding: 16px;
-      width: 500px;
-      max-width: 94vw;
-      box-shadow:var(--chat-shadow);
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-    .vp-label { font-size: 11px; color: var(--chat-muted); }
-    #voice-panel textarea {
-      width: 100%;
-      background: var(--chat-canvas);
-      border: 1px solid var(--chat-line);
-      border-radius: 6px;
-      color: var(--chat-text);
-      font-size: 13px;
-      font-family: inherit;
-      padding: 8px 10px;
-      resize: vertical;
-      outline: none;
-      min-height: 60px;
-    }
-    #voice-panel textarea:focus { border-color: #388bfd; }
-    .vp-actions {
-      display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap;
-    }
-    .vp-actions button {
-      padding: 7px 14px; border-radius: 6px; border: 1px solid var(--chat-line);
-      background: var(--chat-soft); color: var(--chat-text); font-size: 13px; cursor: pointer;
-    }
-    .vp-actions button:hover { background: var(--chat-line); }
-    .vp-actions button.primary {
-      background: #238636; border-color: #2ea043; color: #fff; font-weight: 600;
-    }
-    .vp-actions button.primary:hover { background: #2ea043; }
 
     /* ── S2S voice conversation panel ── */
     #s2s-panel {
@@ -1331,7 +1248,6 @@
       #input-bar textarea,
       #cwd-modal-inner input,
       #memo-text,
-      #voice-panel textarea { font-size: 16px; }
       #debug-panel { width: 100vw; max-width: 100vw; }
     }
 
