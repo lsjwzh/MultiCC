@@ -1328,6 +1328,8 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
             final committedMsg = p['message'] is Map
                 ? Map<String, dynamic>.from(p['message'] as Map)
                 : null;
+            final committedContent = (committedMsg?['content'] ?? '')
+                .toString();
             final clientMsgId =
                 (p['clientMsgId'] ?? committedMsg?['clientMsgId'])?.toString();
             if (_messages.any((m) => m.id == id)) {
@@ -1345,6 +1347,11 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
               }
               if (exact != null) {
                 exact.id = id;
+                if (wantUser &&
+                    committedContent.isNotEmpty &&
+                    exact.content != committedContent) {
+                  exact.content = committedContent;
+                }
                 if (identical(exact, _seededInitialUserMessage)) {
                   _seededInitialUserMessage = null;
                 }
@@ -1353,7 +1360,11 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
               }
               // Staged FIFO send may still be pending in `_stagedTracker` if the
               // `started` frame was missed; commit it now and stamp the durable id.
-              if (wantUser && _stagedTracker.commitByClientMsgId(clientMsgId)) {
+              if (wantUser &&
+                  _stagedTracker.commitByClientMsgId(
+                    clientMsgId,
+                    text: committedContent.isNotEmpty ? committedContent : null,
+                  )) {
                 for (final message in _messages.reversed) {
                   if (message.clientMsgId == clientMsgId &&
                       message.role == MessageRole.user) {
@@ -1491,7 +1502,10 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
           final text = (p['message'] ?? '').toString();
           if (clientMsgId.isNotEmpty &&
               !_messages.any((message) => message.clientMsgId == clientMsgId)) {
-            final committed = _stagedTracker.commitByClientMsgId(clientMsgId);
+            final committed = _stagedTracker.commitByClientMsgId(
+              clientMsgId,
+              text: text.isNotEmpty ? text : null,
+            );
             if (!committed && text.isNotEmpty) {
               // 回填可能晚于 message_start：插到流式助手气泡之前，别让用户
               // 消息落到它自己的回答下面。
@@ -1579,6 +1593,8 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
                 )) {
               final committed = _stagedTracker.commitByClientMsgId(
                 activeClientMsgId,
+                text: activeText,
+                isPreview: true,
               );
               if (!committed) {
                 _messages.insert(
@@ -1604,7 +1620,10 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
             if (promotedClientId.isNotEmpty &&
                 promotedText.isNotEmpty &&
                 !_messages.any((m) => m.clientMsgId == promotedClientId)) {
-              if (!_stagedTracker.commitByClientMsgId(promotedClientId)) {
+              if (!_stagedTracker.commitByClientMsgId(
+                promotedClientId,
+                text: promotedText,
+              )) {
                 _messages.insert(
                   userBubbleInsertIndex(_messages, _folder.currentMsg),
                   ChatMessage(
@@ -2764,6 +2783,13 @@ class ChatProvider extends ChangeNotifier with ChatProviderUnattended {
       toIndex: toIndex,
       text: text,
     );
+    if (action == 'edit_queued' &&
+        entryId != null &&
+        entryId.isNotEmpty &&
+        text != null &&
+        text.trim().isNotEmpty) {
+      _stagedTracker.updateText(entryId: entryId, text: text.trim());
+    }
     final schedule = result['schedule'];
     if (schedule is Map) {
       final next = applyActionSchedule(

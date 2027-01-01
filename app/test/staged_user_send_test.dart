@@ -445,4 +445,178 @@ void main() {
       240,
     );
   });
+
+  group('queued message edit sync in StagedSendTracker', () {
+    test(
+      'snapshot items[].text updates staged text before started commits it',
+      () {
+        fakeAsync((async) {
+          final committed = <({String id, String text})>[];
+          final t = StagedSendTracker(
+            onCommit: (s) => committed.add((id: s.clientMsgId, text: s.text)),
+          );
+          t.stage('app-1', 'original');
+          t.reconcile('queued', {
+            'queued': true,
+            'entryId': 'entry-a',
+            'clientMsgId': 'app-1',
+            'items': [
+              {
+                'entryId': 'entry-a',
+                'clientMsgId': 'app-1',
+                'text': 'original',
+              },
+            ],
+          });
+          // Match by entryId.
+          t.reconcile('snapshot', {
+            'items': [
+              {'entryId': 'entry-a', 'text': 'edited by entryId'},
+            ],
+          });
+          expect(t.pending.single.text, 'edited by entryId');
+
+          // Match by clientMsgId.
+          t.reconcile('snapshot', {
+            'items': [
+              {'clientMsgId': 'app-1', 'text': 'edited by clientMsgId'},
+            ],
+          });
+          expect(t.pending.single.text, 'edited by clientMsgId');
+
+          t.reconcile('started', {'entryId': 'entry-a'});
+          expect(committed, [(id: 'app-1', text: 'edited by clientMsgId')]);
+        });
+      },
+    );
+
+    test(
+      'claimed and started carrying authoritative message commit edited text without snapshot',
+      () {
+        fakeAsync((async) {
+          final committed = <({String id, String text})>[];
+          final t = StagedSendTracker(
+            onCommit: (s) => committed.add((id: s.clientMsgId, text: s.text)),
+          );
+          t.stage('app-1', 'original-1');
+          t.reconcile('queued', {
+            'queued': true,
+            'entryId': 'entry-1',
+            'clientMsgId': 'app-1',
+          });
+          t.reconcile('claimed', {
+            'entryId': 'entry-1',
+            'clientMsgId': 'app-1',
+            'message': 'edited-on-claimed',
+          });
+
+          t.stage('app-2', 'original-2');
+          t.reconcile('queued', {
+            'queued': true,
+            'entryId': 'entry-2',
+            'clientMsgId': 'app-2',
+          });
+          t.reconcile('started', {
+            'entryId': 'entry-2',
+            'clientMsgId': 'app-2',
+            'message': 'edited-on-started',
+          });
+
+          expect(committed, [
+            (id: 'app-1', text: 'edited-on-claimed'),
+            (id: 'app-2', text: 'edited-on-started'),
+          ]);
+        });
+      },
+    );
+
+    test('queued_edited updates staged text and keeps it staged until started', () {
+      fakeAsync((async) {
+        final committed = <({String id, String text})>[];
+        final t = StagedSendTracker(
+          onCommit: (s) => committed.add((id: s.clientMsgId, text: s.text)),
+        );
+        t.stage('app-1', 'original');
+        t.reconcile('queued', {
+          'queued': true,
+          'entryId': 'entry-a',
+          'clientMsgId': 'app-1',
+        });
+        t.reconcile('queued_edited', {
+          'entryId': 'entry-a',
+          'text': 'edited via event',
+        });
+        expect(committed, isEmpty);
+        expect(t.pending.single.text, 'edited via event');
+        expect(t.pending.single.queuedVerdict, isTrue);
+
+        // Fallback stays cancelled after queued_edited.
+        async.elapse(const Duration(seconds: 10));
+        expect(committed, isEmpty);
+
+        t.reconcile('started', {'entryId': 'entry-a'});
+        expect(committed, [(id: 'app-1', text: 'edited via event')]);
+      });
+    });
+
+    test('updateText(entryId: ...) updates staged text before started', () {
+      fakeAsync((async) {
+        final committed = <({String id, String text})>[];
+        final t = StagedSendTracker(
+          onCommit: (s) => committed.add((id: s.clientMsgId, text: s.text)),
+        );
+        t.stage('app-1', 'original');
+        t.reconcile('queued', {
+          'queued': true,
+          'entryId': 'entry-a',
+          'clientMsgId': 'app-1',
+        });
+        t.updateText(entryId: 'entry-a', text: 'edited locally');
+        expect(t.pending.single.text, 'edited locally');
+        t.reconcile('started', {'entryId': 'entry-a'});
+        expect(committed, [(id: 'app-1', text: 'edited locally')]);
+      });
+    });
+
+    test(
+      'commitByClientMsgId applies authoritative text and protects unedited long messages from 20k preview truncation',
+      () {
+        final committed = <({String id, String text})>[];
+        final t = StagedSendTracker(
+          onCommit: (s) => committed.add((id: s.clientMsgId, text: s.text)),
+        );
+
+        // Long unedited message (>20,000 chars) should NOT be truncated by its own 20k preview.
+        final longOriginal = List.filled(20500, 'a').join();
+        final prefix20k = longOriginal.substring(0, 20000);
+        t.stage('app-long', longOriginal);
+        expect(
+          t.commitByClientMsgId('app-long', text: prefix20k, isPreview: true),
+          isTrue,
+        );
+        expect(committed.last.text.length, 20500);
+
+        // Edited 20k preview (does not match original prefix) SHOULD replace staged text.
+        final editedLongPreview = 'X${prefix20k.substring(1)}';
+        t.stage('app-long-edited', longOriginal);
+        expect(
+          t.commitByClientMsgId(
+            'app-long-edited',
+            text: editedLongPreview,
+            isPreview: true,
+          ),
+          isTrue,
+        );
+        expect(committed.last.text, editedLongPreview);
+
+        // Non-preview authoritative text always replaces staged text.
+        t.stage('app-auth', 'original');
+        expect(
+          t.commitByClientMsgId('app-auth', text: 'authoritative'),
+          isTrue,
+        );
+        expect(committed.last.text, 'authoritative');
+      },
+    );
+  });
 }

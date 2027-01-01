@@ -41,11 +41,24 @@ bool _isRecoverableCodexReconnectErrorText(String text) {
 // 时生效：queued:true 一旦到达，这条已确定进了 durable FIFO，兜底被取消并封死，
 // 永远不会把它画进对话区。
 
+const int _kQueuePreviewLimit = 20000;
+
+void _applyPreviewText(StagedUserSend staged, String preview) {
+  if (preview.isEmpty) return;
+  // Server queue snapshots truncate text at 20,000 UTF-16 units; never
+  // overwrite an unedited longer staged message with its own truncated prefix.
+  if (preview.length >= _kQueuePreviewLimit &&
+      staged.text.startsWith(preview)) {
+    return;
+  }
+  staged.text = preview;
+}
+
 /// 一条已发送、等待 FIFO 裁决的用户消息。
 @visibleForTesting
 class StagedUserSend {
   final String clientMsgId;
-  final String text;
+  String text;
 
   /// 服务端 admit 后回填；started / queued_cancelled 用它精确匹配暂存条目。
   String? entryId;
@@ -153,6 +166,10 @@ StagedVerdict resolveStagedQueueEvent(
         target,
         target == null ? StagedResolution.keep : StagedResolution.commit,
       );
+    case 'queued_edited':
+      final target = (entryId == null ? null : byEntryId(entryId)) ??
+          (clientMsgId == null ? null : byClientMsgId(clientMsgId));
+      return StagedVerdict(target, StagedResolution.keep);
     case 'queued_cancelled':
       // 用户在队列面板取消了这条：丢弃暂存，不显示气泡。
       final target = entryId == null ? null : byEntryId(entryId);
@@ -241,11 +258,60 @@ class StagedSendTracker {
     });
   }
 
+  /// Updates the cached text of a still-staged entry (e.g. after `edit_queued`
+  /// succeeds locally or a server queue snapshot delivers edited text).
+  void updateText({
+    String? entryId,
+    String? clientMsgId,
+    required String text,
+    bool isPreview = false,
+  }) {
+    if (text.isEmpty) return;
+    final eid = entryId?.trim() ?? '';
+    final cid = clientMsgId?.trim() ?? '';
+    if (eid.isEmpty && cid.isEmpty) return;
+    for (final staged in _staged) {
+      if (staged.resolved) continue;
+      final matchesEntry = eid.isNotEmpty && staged.entryId == eid;
+      final matchesClient = cid.isNotEmpty && staged.clientMsgId == cid;
+      if (!matchesEntry && !matchesClient) continue;
+      if (isPreview) {
+        _applyPreviewText(staged, text);
+      } else {
+        staged.text = text;
+      }
+    }
+  }
+
+  void _syncFromQueueItems(dynamic rawItems) {
+    if (rawItems is! List) return;
+    for (final raw in rawItems) {
+      if (raw is! Map) continue;
+      final text = (raw['text'] ?? '').toString();
+      if (text.isEmpty) continue;
+      updateText(
+        entryId: raw['entryId']?.toString(),
+        clientMsgId: raw['clientMsgId']?.toString(),
+        text: text,
+        isPreview: true,
+      );
+    }
+  }
+
   /// 用一个 session_queue 事件裁决暂存消息：绑 entryId、按需 commit / discard。
   void reconcile(String event, Map<String, dynamic> payload) {
+    _syncFromQueueItems(payload['items']);
     final verdict = resolveStagedQueueEvent(_staged, event, payload);
-    if (verdict.target != null && verdict.bindEntryId != null) {
-      verdict.target!.entryId = verdict.bindEntryId;
+    if (verdict.target != null) {
+      if (verdict.bindEntryId != null) {
+        verdict.target!.entryId = verdict.bindEntryId;
+      }
+      final authoritativeText = event == 'queued_edited'
+          ? (payload['text'] ?? payload['message'] ?? '').toString()
+          : (payload['message'] ?? '').toString();
+      if (authoritativeText.isNotEmpty) {
+        verdict.target!.text = authoritativeText;
+      }
     }
     if (verdict.target == null) return;
     switch (verdict.resolution) {
@@ -276,9 +342,20 @@ class StagedSendTracker {
   /// Commits the exact client-correlated send when a pre-FIFO admission event
   /// confirms the server received it. Returns false for another window or a
   /// replay whose bubble was already committed.
-  bool commitByClientMsgId(String clientMsgId) {
+  bool commitByClientMsgId(
+    String clientMsgId, {
+    String? text,
+    bool isPreview = false,
+  }) {
     for (final staged in List<StagedUserSend>.of(_staged)) {
       if (staged.clientMsgId != clientMsgId) continue;
+      if (text != null && text.isNotEmpty) {
+        if (isPreview) {
+          _applyPreviewText(staged, text);
+        } else {
+          staged.text = text;
+        }
+      }
       commit(staged);
       return true;
     }
