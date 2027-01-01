@@ -46,6 +46,8 @@ air-pins.json
 air-todos.json
 air-todo-ignores.json
 air-task-topics.json
+air-task-topic-config.json
+/catalogs/
 task-short-codes.json
 task-short-codes.json.bak-*
 # Auto 线路池预设库：服务端运行时数据（src/paths.js），Web/App 本地存储只是缓存。
