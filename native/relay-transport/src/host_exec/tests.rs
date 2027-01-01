@@ -258,6 +258,13 @@ async fn host_exec_server_runs_commands_fs_ops_and_enforces_auth_and_jail() {
     .unwrap();
     assert_eq!(exec["ok"], true);
     assert_eq!(exec["exitCode"], 0);
+    assert!(exec.get("status").is_none());
+    assert!(exec.get("jobId").is_none());
+    let jobs_dir = jobs::jobs_base_dir(&dir, &token).unwrap();
+    assert!(!std::fs::read_dir(jobs_dir)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("job-")));
     assert_eq!(exec["stdout"].as_str().unwrap().trim(), "hello host");
     assert_eq!(before_count.load(Ordering::SeqCst), 1);
     assert_eq!(after_count.load(Ordering::SeqCst), 1);
@@ -761,6 +768,17 @@ async fn host_exec_background_job_lifecycle_detach_and_kill() {
         }
     };
 
+    let timed: Value = post_val(
+        format!("{base}/exec"),
+        json!({"command":"exec sleep 5", "timeoutMs":1000}),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(timed["timedOut"], true, "{timed}");
+    assert!(timed.get("jobId").is_none());
+
     // 显式后台：立即返回 running + jobId，轮询等到完成并拿到输出尾。
     let started: Value = serde_json::from_slice(
         &post_val(
@@ -1161,4 +1179,71 @@ async fn host_view_image_allows_own_session_assist_screenshots_and_blocks_other_
     let _ = std::fs::remove_dir_all(&own_assist);
     let _ = std::fs::remove_dir_all(&other_assist);
     let _ = std::fs::remove_dir_all(&ws_dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "real-time regression for the former two-minute deadline"]
+async fn host_exec_default_survives_two_minutes() {
+    let token = generate_token().unwrap();
+    let dir = std::env::temp_dir().join(format!("multicc-host-long-{token}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (addr, handle) = start_host_exec_server(HostExecServerConfig {
+        local_root: dir.clone(),
+        remote_root: "/remote".into(),
+        file_mode: "remote_mcp".into(),
+        token: token.clone(),
+        data_root: None,
+        before_exec: None,
+        after_exec: None,
+        secrets: None,
+        router: None,
+    })
+    .await
+    .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let post = |path: &str, body: Value| {
+        client
+            .post(format!("http://{addr}/{path}"))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+    };
+    let started: Value = post(
+        "exec",
+        json!({"command":"echo start >> runs; sleep 121; echo done; exit 7"}),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(started["status"], "running", "{started}");
+    assert_eq!(started["timedOut"], false);
+    let job_id = started["jobId"].as_str().unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(150), async {
+        loop {
+            let poll: Value = post("jobs/poll", json!({"jobId":job_id, "waitMs":55000}))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if poll["status"] != "running" {
+                break poll;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(done["exitCode"], 7);
+    assert_eq!(done["stdoutTail"], "done\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("runs")).unwrap(),
+        "start\n"
+    );
+    jobs::remove_artifacts(&jobs::jobs_base_dir(&dir, &token).unwrap(), job_id).await;
+    handle.abort();
+    std::fs::remove_dir_all(dir).unwrap();
 }

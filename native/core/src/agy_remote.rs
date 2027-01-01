@@ -530,7 +530,7 @@ pub fn wrap_remote_prompt(
 You are running on a remote host, while the user's real workspace lives on their {local_os} machine at `{local_root}`.\n\
 Built-in local command and file tools (`run_command`, `read_file`, `write_file`, `edit_file`) are ALL disabled by policy — do NOT call `read_file` to inspect MCP schema JSONs.\n\
 Invoke `call_mcp_tool` directly with `ServerName: \"multicc_host_exec\"` (or the `mcp_multicc_host_exec_*` alias if exposed) using these exact tool names and `Arguments`:\n\
-- `host_run_command`: {{\"command\": \"<shell command>\", \"cwd\": \"<optional relative, workspace, or MultiCC-managed path>\", \"timeoutMs\": 120000}}\n\
+- `host_run_command`: {{\"command\": \"<shell command>\", \"cwd\": \"<optional relative, workspace, or MultiCC-managed path>\"}}\n\
 - `host_read_file`: {{\"path\": \"<relative, workspace, or MultiCC-managed path>\"}}\n\
 - `host_edit_file`: {{\"path\": \"<relative, workspace, or MultiCC-managed path>\", \"old_text\": \"<exact match>\", \"new_text\": \"<replacement>\", \"replace_all\": false}}\n\
 - `host_write_file`: {{\"path\": \"<relative, workspace, or MultiCC-managed path>\", \"content\": \"<utf-8 text>\"}}\n\
@@ -546,7 +546,8 @@ Built-in `run_command` is intentionally disabled. For ALL shell, build, test, gi
 [End of remote execution environment]\n\n"
         )
     };
-    format!("{guidance}{prompt}")
+    let commands = "Omit `timeout_seconds` unless a hard stop is required. If a command returns a job_id, use `host_exec_poll` with that `job_id` until it finishes. Do not re-run it.";
+    format!("{guidance}{commands}\n\n{prompt}")
 }
 
 /// 构造远端 `HOME` 切换与目录创建片段：
@@ -1221,6 +1222,17 @@ mod tests {
             json!({"command":gateway.to_str().unwrap(), "args":["router-mcp"]})
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remote_prompt_explains_background_completion() {
+        for mode in [FILE_MODE_REMOTE_MCP, FILE_MODE_MUTAGEN] {
+            let prompt = wrap_remote_prompt("hello", "/local", "/remote", "linux", mode);
+            assert!(prompt.contains("host_exec_poll"));
+            assert!(prompt.contains("timeout_seconds"));
+            assert!(!prompt.contains("timeoutMs"));
+            assert!(prompt.ends_with("hello"));
+        }
     }
 
     #[test]

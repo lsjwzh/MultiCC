@@ -27,10 +27,10 @@ use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
 use base64::Engine;
 use multicc_core::exact_secret::{normalize_secrets, redact_fragments, Secrets};
 use multicc_core::host_exec::{
-    apply_fs_edit, clamp_timeout_ms, lexical_normalize, map_remote_to_local_cwd,
-    map_remote_to_local_path, truncate_utf8_bytes, verify_bearer_token, HostExecRequest,
-    HostExecResponse, HostFsEditRequest, HostFsListRequest, HostFsReadRequest, HostFsWriteRequest,
-    HostViewImageRequest, MAX_OUTPUT_BYTES,
+    apply_fs_edit, lexical_normalize, map_remote_to_local_cwd, map_remote_to_local_path,
+    truncate_utf8_bytes, verify_bearer_token, HostExecRequest, HostExecResponse, HostFsEditRequest,
+    HostFsListRequest, HostFsReadRequest, HostFsWriteRequest, HostViewImageRequest,
+    MAX_OUTPUT_BYTES, MAX_TIMEOUT_MS,
 };
 use multicc_core::js::JsString;
 use multicc_core::vault_store::{valid_name, EXCLUDED};
@@ -808,10 +808,11 @@ async fn handle_exec(
         }
     };
 
-    // 后台模式（显式 background 或设 detach_after_ms）：输出直接落盘、
-    // 进程进独立进程组，等待者任务在旁写退出码，回合结束/断线都不杀进程。
-    let background_requested = req.background || req.detach_after_ms.is_some();
-    let detach_after_ms = req.detach_after_ms.map(|v| v.min(600_000));
+    // Default commands must be able to detach without restarting the process.
+    // Short commands retain the foreground response and leave no job history.
+    let detach_after_ms = req.detach_delay_ms();
+    let background_requested = detach_after_ms.is_some();
+    let auto_detach = background_requested && !req.background && req.detach_after_ms.is_none();
     let mut bg_job_id: Option<String> = None;
     let mut bg_out_file: Option<std::fs::File> = None;
     let mut bg_err_file: Option<std::fs::File> = None;
@@ -862,7 +863,6 @@ async fn handle_exec(
         }
     }
 
-    let timeout_ms = clamp_timeout_ms(req.timeout_ms);
     #[cfg(windows)]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
@@ -971,7 +971,7 @@ async fn handle_exec(
     }
     let redactions = normalize_secrets(forms.iter().cloned());
 
-    let capture_logs = background_requested && !forms.is_empty();
+    let capture_logs = background_requested && (auto_detach || !forms.is_empty());
     if background_requested && !capture_logs {
         cmd.stdout(Stdio::from(bg_out_file.take().unwrap()))
             .stderr(Stdio::from(bg_err_file.take().unwrap()));
@@ -1018,7 +1018,7 @@ async fn handle_exec(
         }
     };
 
-    if let Some(job_id) = bg_job_id.clone() {
+    if let Some(job_id) = bg_job_id {
         let out_path = state.jobs_dir.join(format!("{job_id}.out.log"));
         let err_path = state.jobs_dir.join(format!("{job_id}.err.log"));
         let meta = JobMeta {
@@ -1049,7 +1049,7 @@ async fn handle_exec(
         }
         let waiter_dir = state.jobs_dir.clone();
         let after_exec = state.after_exec.clone();
-        tokio::spawn(async move {
+        let waiter = tokio::spawn(async move {
             let mut meta = meta;
             let status = if capture_logs {
                 let stdout = child.stdout.take().unwrap();
@@ -1069,11 +1069,14 @@ async fn handle_exec(
             } else {
                 child.wait().await
             };
-            if let Some(hook) = after_exec {
-                if hook().await.is_err() {
+            let warning = if let Some(hook) = after_exec {
+                hook().await.err().map(|err| {
                     eprintln!("host_exec: post-command sync failed for {}", meta.job_id);
-                }
-            }
+                    format!("命令执行后同步警告: {err}")
+                })
+            } else {
+                None
+            };
             // M2: only publish the terminal marker after the redacted logs are
             // fully flushed, so `poll` never reports `done` with a partial tail.
             jobs::publish_exit(&waiter_dir, &meta.job_id).await;
@@ -1086,47 +1089,53 @@ async fn handle_exec(
                     meta.job_id
                 );
             }
+            (meta.exit_code, warning)
         });
         let resolved = resolved_cwd.to_string_lossy().into_owned();
-        if req.background {
-            return (
-                StatusCode::OK,
-                Json(HostExecResponse {
+        // Dropping the join handle on timeout leaves the log pump, child and
+        // post-command sync running. Avoid polling metadata for every short command.
+        let wait = Duration::from_millis(detach_after_ms.unwrap_or(0));
+        let completed = if wait.is_zero() {
+            None
+        } else {
+            match tokio::time::timeout(wait, waiter).await {
+                Ok(Ok(result)) => Some(result),
+                Ok(Err(err)) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"ok":false,"error":err.to_string(),"jobId":job_id})),
+                    )
+                        .into_response();
+                }
+                Err(_) => None,
+            }
+        };
+        if auto_detach {
+            if let Some((exit_code, error)) = completed {
+                let (stdout, stderr) = tokio::join!(
+                    jobs::foreground_output(&out_path),
+                    jobs::foreground_output(&err_path)
+                );
+                jobs::remove_artifacts(&state.jobs_dir, &job_id).await;
+                return Json(HostExecResponse {
                     ok: true,
-                    exit_code: None,
+                    exit_code,
                     timed_out: false,
-                    stdout: String::new(),
-                    stderr: String::new(),
+                    stdout,
+                    stderr,
                     duration_ms: started.elapsed().as_millis() as u64,
                     resolved_cwd: resolved,
-                    error: None,
-                    status: Some("running".to_string()),
-                    job_id: Some(job_id),
-                }),
-            )
+                    error,
+                    status: None,
+                    job_id: None,
+                })
                 .into_response();
-        }
-        // detach_after 窗口：在前台等到完成或窗口到期，剩下的继续在后台跑。
-        let detach_ms = detach_after_ms.unwrap_or(0);
-        let deadline = Instant::now() + Duration::from_millis(detach_ms);
-        let mut done_meta: Option<JobMeta> = None;
-        loop {
-            match load_job_meta(&state.jobs_dir, &job_id).await {
-                Some(meta) if meta.status == "done" => {
-                    done_meta = Some(meta);
-                    break;
-                }
-                _ => {}
             }
-            if Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let (stdout, _) = read_tail(&out_path).await;
         let (stderr, _) = read_tail(&err_path).await;
-        let (status, exit_code) = match done_meta {
-            Some(meta) => ("completed".to_string(), meta.exit_code),
+        let (status, exit_code) = match completed {
+            Some((code, _)) => ("completed".to_string(), code),
             None => ("running".to_string(), None),
         };
         return (
@@ -1147,6 +1156,11 @@ async fn handle_exec(
             .into_response();
     }
 
+    // Only a caller-specified foreground timeout reaches this branch.
+    let timeout_ms = req
+        .timeout_ms
+        .expect("foreground deadline")
+        .clamp(1_000, MAX_TIMEOUT_MS);
     let (ok, exit_code, timed_out, stdout, stderr, mut error) =
         match tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait_with_output())
             .await
@@ -1848,14 +1862,14 @@ pub async fn serve_mcp_stdio() -> i32 {
     let mut tools = vec![
         json!({
             "name": "host_run_command",
-            "description": format!("Execute a shell command on the user's REAL local development machine ({host_os}). For long-running commands set background=true (returns immediately with a job_id) or detach_after_seconds (waits that long, then continues in background); poll with host_exec_poll instead of re-running."),
+            "description": format!("Execute a shell command on the user's REAL local development machine ({host_os}). Long commands automatically continue in the background by default. Use background=true to return immediately or detach_after_seconds to set the wait. Poll the returned job_id with host_exec_poll instead of re-running."),
             "inputSchema": {
                 "type": "object",
                 "required": ["command"],
                 "properties": {
                     "command": { "type": "string" },
                     "cwd": { "type": "string" },
-                    "timeout_seconds": { "type": "number" },
+                    "timeout_seconds": { "type": "number", "description": "Optional hard stop in seconds (1-600) for foreground commands. Omit to allow automatic background execution." },
                     "background": { "type": "boolean" },
                     "detach_after_seconds": { "type": "number" },
                     "approval_id": { "type": "string" }

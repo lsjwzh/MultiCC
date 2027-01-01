@@ -13,7 +13,8 @@ use std::path::{Component, Path, PathBuf};
 use subtle::ConstantTimeEq;
 
 pub const MAX_OUTPUT_BYTES: usize = 128 * 1024;
-pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+/// Keep a normal MCP request below a minute. Only an explicit timeout kills a command.
+pub const DEFAULT_DETACH_AFTER_MS: u64 = 55_000;
 pub const MAX_TIMEOUT_MS: u64 = 600_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -371,10 +372,17 @@ pub fn truncate_utf8_bytes(bytes: &[u8], max_bytes: usize) -> String {
     )
 }
 
-pub fn clamp_timeout_ms(requested: Option<u64>) -> u64 {
-    requested
-        .unwrap_or(DEFAULT_TIMEOUT_MS)
-        .clamp(1_000, MAX_TIMEOUT_MS)
+impl HostExecRequest {
+    /// Explicit background modes take precedence, as in the original wire protocol.
+    pub fn detach_delay_ms(&self) -> Option<u64> {
+        if self.background {
+            Some(0)
+        } else if let Some(ms) = self.detach_after_ms {
+            Some(ms.min(MAX_TIMEOUT_MS))
+        } else {
+            self.timeout_ms.is_none().then_some(DEFAULT_DETACH_AFTER_MS)
+        }
+    }
 }
 
 /// 生成部署在远端 VPS 上的零依赖 Node.js stdio MCP 桥接脚本（`multicc_host_exec`）。
@@ -401,14 +409,14 @@ const TOOLS = [
     description:
       'Execute a shell command on the user\'s REAL local development machine (' + HOST_OS + '). ' +
       'Built-in run_command is disabled because this agent runs remotely; always use this tool for builds, tests, git, package managers, and local probes. ' +
-      'For long commands use background=true or detach_after_seconds, then poll with host_exec_poll instead of re-running.',
+      'By default long commands continue in the background. Poll the returned job_id with host_exec_poll instead of re-running.',
     inputSchema: {
       type: 'object',
       required: ['command'],
       properties: {
         command: { type: 'string', description: 'Shell command to execute on the real host machine.' },
         cwd: { type: 'string', description: 'Optional working directory (relative to workspace root, or mapped workspace path).' },
-        timeout_seconds: { type: 'number', description: 'Optional timeout in seconds (1-600, default 120).' },
+        timeout_seconds: { type: 'number', description: 'Optional hard stop in seconds (1-600) for foreground commands. Omit to allow automatic background execution.' },
         background: { type: 'boolean', description: 'Return immediately with a job_id.' },
         detach_after_seconds: { type: 'number', description: 'Wait up to this many seconds (0-600), then continue in the background.' },
         approval_id: { type: 'string', description: 'Retry an out-of-workspace command in a later turn only after user confirmation.' },
@@ -858,12 +866,21 @@ server.listen(0, '127.0.0.1', () => {
         assert!(!legacy.background);
         assert_eq!(legacy.detach_after_ms, None);
         assert_eq!(legacy.approval_id, None);
+        assert_eq!(legacy.detach_delay_ms(), Some(DEFAULT_DETACH_AFTER_MS));
+        let mut explicit = legacy;
+        explicit.timeout_ms = Some(1_000);
+        assert_eq!(explicit.detach_delay_ms(), None);
+        explicit.detach_after_ms = Some(123);
+        assert_eq!(explicit.detach_delay_ms(), Some(123));
+        explicit.detach_after_ms = Some(u64::MAX);
+        assert_eq!(explicit.detach_delay_ms(), Some(MAX_TIMEOUT_MS));
 
         let full: HostExecRequest = serde_json::from_str(
             r#"{"command":"sleep 1","background":true,"detachAfterMs":5000,"approvalId":"appr-x"}"#,
         )
         .unwrap();
         assert!(full.background);
+        assert_eq!(full.detach_delay_ms(), Some(0));
         assert_eq!(full.detach_after_ms, Some(5000));
         assert_eq!(full.approval_id.as_deref(), Some("appr-x"));
 

@@ -94,7 +94,7 @@ pub fn build_cli_remote_guidance(
   * `host_edit_file` — exact search-and-replace edit on a file in the real machine (pass `path`, `old_text`, `new_text`, optional `replace_all`)\n\
   * `host_write_file` — write a file directly on the real machine (pass `path`, `content`)\n\
   * `host_view_image` — view an image file (png/jpeg/gif/webp) on the real machine as a native multimodal image\n\
-  * `host_run_command` — run shell commands (git, build, tests, grep, etc.) on the real machine (pass `command`, optional `cwd`, optional `timeout_seconds`; for long-running commands pass `background: true` or `detach_after_seconds` and poll with `host_exec_poll` — never re-run a backgrounded command; an out-of-workspace `cwd` returns `awaiting_approval` with an approvalId to show the user)\n\
+  * `host_run_command` — run shell commands (git, build, tests, grep, etc.) on the real machine (pass `command`, optional `cwd`, omit `timeout_seconds` unless a hard stop is needed; long commands continue in the background automatically, or use `background: true` or `detach_after_seconds` to return earlier. Poll the returned job_id with `host_exec_poll` — never re-run a backgrounded command; an out-of-workspace `cwd` returns `awaiting_approval` with an approvalId to show the user)\n\
   * `host_info` — inspect real machine OS and workspace root mapping{router_note}\n\
 - If you spawn subagents, explicitly instruct them to use `multicc_host_exec` tools as well.\n\
 - Always pass relative paths (e.g. `src/main.rs`) or paths under `{local_root}`."
