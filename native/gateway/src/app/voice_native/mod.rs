@@ -300,9 +300,12 @@ impl VoiceNativeRuntime {
         tokio::task::spawn_blocking(move || {
             local_asr.warmup_blocking(&settings, &asr_installer);
         });
+        // Keep the Qwen Audio Node runtime lazy. Ordinary web dictation uses
+        // the browser microphone plus Rust `/ws/voice` and must not start the
+        // full-duplex gateway merely because it is enabled in settings. The
+        // realtime voice launch path starts it on demand.
         if gateway_service::is_global_gateway_enabled(records) {
             let _ = gateway_service::ensure_voice_router(records, &self.router_cwd);
-            let _ = self.supervisor.reconcile_global(records).await;
         }
     }
 
