@@ -753,11 +753,13 @@ fn publish_profile_change(host: &Host, id: &str, before: &Value, current: &Value
         || before["workspaceState"] != current["workspaceState"]
         || before["worktreePath"] != current["worktreePath"]
         || before["autoCommit"] != current["autoCommit"]
+        || before["autoSync"] != current["autoSync"]
         || before["autoContinue"] != current["autoContinue"]
     {
         host.publish(id, value(json!({"type":"session_updated","sessionId":id,
             "label":current["label"],"dirId":current["dirId"],"workspaceState":current["workspaceState"],
             "worktreePath":current["worktreePath"],"autoCommit":current["autoCommit"],
+            "autoSync":current["autoSync"],
             "autoContinue":current["autoContinue"],"taskBindingChanged":task_binding_changed,
             "chatScopeChanged":chat_scope_changed,
             "taskBoundTaskId":current["taskBoundTaskId"]})), false);

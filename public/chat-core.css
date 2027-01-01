@@ -122,7 +122,7 @@
       #status { margin-left: auto; }
       #reconnect-btn, #cli-btn, #merge-btn, #header-more-btn, #clear-ctx-btn { min-height: 40px; min-width: 40px; }
       #cli-btn { margin-left: auto; }
-      #model-btn, #role-btn, #memory-btn, #auto-commit-btn, #share-btn { max-width: 100%; }
+      #model-btn, #role-btn, #memory-btn, #auto-commit-btn, #auto-sync-btn, #share-btn { max-width: 100%; }
       #header-more-menu > .hdr-btn, #clear-ctx-menu button { width: 100%; min-height: 44px; }
       #clear-ctx-menu { max-width: calc(100vw - 32px); }
     }

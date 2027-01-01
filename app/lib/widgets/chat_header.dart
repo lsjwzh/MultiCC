@@ -50,6 +50,8 @@ class ChatHeader extends StatelessWidget {
   /// 按钮，App 的页头放不下，收进 ⋯ 菜单 —— 文案沿用 web 的 ✓/✕ 后缀。
   final bool autoCommit;
   final VoidCallback onAutoCommit;
+  final bool autoSync;
+  final VoidCallback? onAutoSync;
 
   /// 「调试面板」（Web 页头那颗 `#dbg-btn`）。
   final VoidCallback onDebug;
@@ -93,6 +95,8 @@ class ChatHeader extends StatelessWidget {
     required this.onChatWidth,
     required this.autoCommit,
     required this.onAutoCommit,
+    this.autoSync = true,
+    this.onAutoSync,
     required this.onDebug,
     this.artifactsLabel,
     required this.onArtifacts,
@@ -389,6 +393,8 @@ class ChatHeader extends StatelessWidget {
               onChatWidth: onChatWidth,
               autoCommit: autoCommit,
               onAutoCommit: onAutoCommit,
+              autoSync: autoSync,
+              onAutoSync: onAutoSync,
               onDebug: onDebug,
               settings: settings,
               sessionId: provider.sessionName,
@@ -1104,6 +1110,8 @@ class _HeaderOverflowMenu extends StatelessWidget {
   final VoidCallback onChatWidth;
   final bool autoCommit;
   final VoidCallback onAutoCommit;
+  final bool autoSync;
+  final VoidCallback? onAutoSync;
   final VoidCallback onDebug;
 
   /// 会话级「任务提醒」开关（Web 页头那颗 `#notify-btn`，public/chat.html:2423）。
@@ -1140,6 +1148,8 @@ class _HeaderOverflowMenu extends StatelessWidget {
     required this.onChatWidth,
     required this.autoCommit,
     required this.onAutoCommit,
+    this.autoSync = true,
+    this.onAutoSync,
     required this.onDebug,
     required this.settings,
     required this.sessionId,
@@ -1202,6 +1212,9 @@ class _HeaderOverflowMenu extends StatelessWidget {
             break;
           case 'auto-commit':
             onAutoCommit();
+            break;
+          case 'auto-sync':
+            onAutoSync?.call();
             break;
           case 'debug':
             onDebug();
@@ -1333,6 +1346,13 @@ class _HeaderOverflowMenu extends StatelessWidget {
           autoCommit ? t('autoCommitOn') : t('autoCommitOff'),
           autoCommit ? const Color(0xFF2ba67a) : const Color(0xFF6f8096),
         ),
+        if (onAutoSync != null)
+          _item(
+            'auto-sync',
+            autoSync ? Icons.sync : Icons.sync_disabled,
+            autoSync ? t('autoSyncOn') : t('autoSyncOff'),
+            autoSync ? const Color(0xFF2ba67a) : const Color(0xFF6f8096),
+          ),
         _item(
           'share',
           Icons.share_outlined,

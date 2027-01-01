@@ -183,7 +183,7 @@ fn planned_record(app: &App, task: &Value, dir: &Value) -> Result<Value> {
     }
     let defaults = json!({
         "id":id,"dirId":dir["id"],"kind":"chat","cliSessionId":null,"label":task["title"],
-        "autoCommit":true,"streaming":cli_capability::is_resident(&effective_cli),"autoContinue":true,"createdAt":at,
+        "autoCommit":true,"autoSync":true,"streaming":cli_capability::is_resident(&effective_cli),"autoContinue":true,"createdAt":at,
         "workspaceState":"planned","workspaceBaseCommit":null,"lastWorkAt":at,
         "worktreePath":path.join(".multicc-worktrees").join(id),
         "branch":format!("multicc/{id}"),"workspaceOwnerSessionId":null,

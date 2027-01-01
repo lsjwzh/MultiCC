@@ -44,3 +44,33 @@ Future<void> toggleSessionAutoCommit({
     );
   }
 }
+
+/// 会话级「自动同步」开关当前值（缺省开；关闭即锁定当前基线，不做自动快进/rebase）。
+bool sessionAutoSyncOf(
+  List<Session> sessions,
+  String sessionId, {
+  Map<String, bool> cached = const {},
+}) {
+  for (final s in sessions) {
+    if (s.id == sessionId) return s.autoSync;
+  }
+  return cached[sessionId] ?? true;
+}
+
+/// 切换会话级「自动同步✓/✕」开关（PATCH `/api/sessions/:id` `{autoSync}`）。
+Future<void> toggleSessionAutoSync({
+  required ChatProvider provider,
+  required SessionManager manager,
+}) async {
+  final next = !manager.autoSyncFor(provider.sessionName);
+  try {
+    await manager.updateSessionAutoSync(provider.sessionName, next);
+    provider.addLocalSystemMessage(
+      next ? t('autoSyncEnabled') : t('autoSyncDisabled'),
+    );
+  } catch (e) {
+    provider.addLocalSystemMessage(
+      t('autoSyncPatchFailed', {'error': '$e'}),
+    );
+  }
+}

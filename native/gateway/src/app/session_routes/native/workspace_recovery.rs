@@ -170,7 +170,14 @@ pub(in crate::app::session_routes) async fn restore_session_workspace(
     let restored = if target.shared_owner.is_some() {
         target.path.clone()
     } else {
-        directory_list::restore_worktree(&target.repo, id, &ready.base_branch).await?
+        let auto_sync = expected["autoSync"] != false;
+        directory_list::restore_worktree_with_sync(
+            &target.repo,
+            id,
+            &ready.base_branch,
+            auto_sync,
+        )
+        .await?
     };
     let restored = json!({"worktreePath":restored,"branch":&target.branch});
     persist_workspace_recovery(app, id, expected, restored, target, &pause).await

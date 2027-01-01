@@ -1712,6 +1712,7 @@ fn detail(store: &mut TaskStore, inputs: &Inputs, q: &Value) -> Result<Value> {
                 "id":r["id"],"kind":"chat","dirId":r["dirId"],"label":r["label"],"cli":r["cli"],
                 "cwd":first(&r["worktreePath"],&directory["path"]),"createdAt":r["createdAt"],
                 "taskBoundTaskId":r["taskBoundTaskId"],"autoCommit":r["autoCommit"] != false,
+                "autoSync":r["autoSync"] != false,
             })
         });
         return Ok(json!({

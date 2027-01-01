@@ -276,7 +276,7 @@ const headerMoreController = window.MultiCCChatLiveUi.bindHeaderMoreMenu({
   // duplicate reconnect. Those stay mounted for programmatic opens but never
   // join the header or More.
   ids: [
-    'notify-btn', 'dbg-btn', 'memory-btn', 'hook-btn', 'auto-commit-btn', 'share-btn',
+    'notify-btn', 'dbg-btn', 'memory-btn', 'hook-btn', 'auto-commit-btn', 'auto-sync-btn', 'share-btn',
     'restart-spawn-btn', 'doctor-btn', 'memo-btn', 'chat-layout-btn',
     ...(airHostMode ? ['air-delete-task-btn'] : []),
     'merge-btn', 'clear-ctx-wrap', 'session-title',
@@ -1796,6 +1796,8 @@ async function loadSessionModel() {
   _sessionEffort = info.effort || ''; _sessionEffectiveEffort = info.effectiveEffort || _sessionEffort || defaultEffortForCurrentCli();
   _sessionAutoCommit = info.autoCommit !== false; // 缺字段 = 开，和 create-record 同一口径
   safe('auto-commit-btn', updateAutoCommitBtn);
+  _sessionAutoSync = info.autoSync !== false; // 缺字段 = 开，关闭即锁定当前基线
+  safe('auto-sync-btn', updateAutoSyncBtn);
   void window.MultiCCChatAiConfig.maybePromptZcodeSetup({
     cli: _sessionCli, provider: _sessionProvider, sessionId: _sessionName, loadProviders: () => ensureProviderList('zcode'),
     onProvider: () => modelBtn?.click(), onSettings: () => window.open('/air?view=provider', '_blank', 'noopener'),
@@ -1996,6 +1998,37 @@ autoCommitBtn?.addEventListener('click', async () => {
     _sessionAutoCommit = data.autoCommit !== false;
     updateAutoCommitBtn();
     addSystemMsg(_sessionAutoCommit ? '✓ 已开启「每轮执行成功后自动提交合并」，每轮执行成功后将自动 commit 并合并回基分支' : '✓ 已关闭「每轮执行成功后自动提交合并」');
+  } catch (e) {
+    addSystemMsg('保存失败：' + chatApi.errorText(e));
+  }
+});
+
+/* ── Per-session auto-sync (background clean ff + pre-turn lossless rebase) ── */
+const autoSyncBtn = document.getElementById('auto-sync-btn');
+let _sessionAutoSync = true;
+
+function updateAutoSyncBtn() {
+  if (!autoSyncBtn) return;
+  autoSyncBtn.style.display = '';
+  autoSyncBtn.textContent = _sessionAutoSync ? tt('autoSyncOn') : tt('autoSyncOff');
+  autoSyncBtn.style.opacity = _sessionAutoSync ? '1' : '0.6';
+  autoSyncBtn.title = tt('autoSyncTitle');
+  autoSyncBtn.dataset.state = _sessionAutoSync ? 'on' : 'off';
+}
+
+autoSyncBtn?.addEventListener('click', async () => {
+  const newVal = !_sessionAutoSync;
+  try {
+    const res = await fetch(withToken(`/api/sessions/${encodeURIComponent(_sessionName)}`), {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ autoSync: newVal }),
+    });
+    const data = await res.json();
+    if (!res.ok) { addSystemMsg('保存失败：' + chatApi.errorText(chatApi.errorFromPayload(data, { response: res }))); return; }
+    _sessionAutoSync = data.autoSync !== false;
+    updateAutoSyncBtn();
+    addSystemMsg(_sessionAutoSync ? tt('autoSyncEnabled') : tt('autoSyncDisabled'));
   } catch (e) {
     addSystemMsg('保存失败：' + chatApi.errorText(e));
   }

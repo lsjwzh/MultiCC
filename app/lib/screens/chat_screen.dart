@@ -636,6 +636,13 @@ class _ChatViewState extends State<ChatView> {
         manager: context.read<SessionManager>(),
       );
 
+  /// 页头 ⋯ 里的「自动同步✓/✕」（Web 的 `#auto-sync-btn` 点击）。
+  Future<void> _toggleAutoSync(ChatProvider provider) =>
+      toggleSessionAutoSync(
+        provider: provider,
+        manager: context.read<SessionManager>(),
+      );
+
   // ── Deep-link focus resolution ────────────────────────────────────────────
   // Called once (post-frame) after the initial history page is applied. If the
   // target is already in the loaded transcript we just scroll+highlight;
@@ -752,6 +759,9 @@ class _ChatViewState extends State<ChatView> {
     final autoCommit = context.select<SessionManager, bool>(
       (m) => m.autoCommitFor(provider.sessionName),
     );
+    final autoSync = context.select<SessionManager, bool>(
+      (m) => m.autoSyncFor(provider.sessionName),
+    );
     final dispatchExpanded =
         _dispatchExpanded && provider.dispatchQueue.isNotEmpty;
     // 页头的产物入口。null = 这个会话没有任务壳（web 在没有 scope 时连按钮
@@ -791,6 +801,7 @@ class _ChatViewState extends State<ChatView> {
             provider,
             mergeReady,
             autoCommit,
+            autoSync,
             dispatchExpanded,
             artifactsLabel,
           ),
@@ -804,6 +815,7 @@ class _ChatViewState extends State<ChatView> {
     ChatProvider provider,
     bool mergeReady,
     bool autoCommit,
+    bool autoSync,
     bool dispatchExpanded,
     String? artifactsLabel,
   ) {
@@ -875,6 +887,8 @@ class _ChatViewState extends State<ChatView> {
                             showChatWidthDialog(context, widget.settings),
                         autoCommit: autoCommit,
                         onAutoCommit: () => _toggleAutoCommit(provider),
+                        autoSync: autoSync,
+                        onAutoSync: () => _toggleAutoSync(provider),
                         onDebug: _panels.toggleDebug,
                         artifactsLabel: artifactsLabel,
                         onArtifacts: _panels.toggleArtifacts,

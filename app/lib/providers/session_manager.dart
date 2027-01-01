@@ -87,6 +87,7 @@ class SessionManager extends ChangeNotifier with WidgetsBindingObserver {
   /// arrives with the session when it is opened (`/api/air/tasks/:id/open`)
   /// and every PATCH is remembered here.
   final Map<String, bool> _autoCommitById = {};
+  final Map<String, bool> _autoSyncById = {};
 
   /// Session-level auto-commit value for [id]. Fleet sessions win (their list
   /// row is refreshed every few seconds); hidden task-bound sessions resolve
@@ -94,6 +95,11 @@ class SessionManager extends ChangeNotifier with WidgetsBindingObserver {
   /// `autoCommit !== false`.
   bool autoCommitFor(String id) =>
       sessionAutoCommitOf(_sessions, id, cached: _autoCommitById);
+
+  /// Session-level auto-sync value for [id]. Defaults to `true` like the
+  /// server's `autoSync !== false`.
+  bool autoSyncFor(String id) =>
+      sessionAutoSyncOf(_sessions, id, cached: _autoSyncById);
 
   /// Currently viewed session (null = show session list).
   String? _activeSessionId;
@@ -888,6 +894,7 @@ class SessionManager extends ChangeNotifier with WidgetsBindingObserver {
     // task-bound sessions that the fleet list never returns — remember it
     // before the header asks. Fleet rows keep the list as the source of truth.
     _autoCommitById[session.id] = session.autoCommit;
+    _autoSyncById[session.id] = session.autoSync;
     if (session.taskBoundTaskId?.isNotEmpty == true) {
       _taskBoundSessionsById[session.id] = session;
     }
@@ -1222,6 +1229,19 @@ class SessionManager extends ChangeNotifier with WidgetsBindingObserver {
       final s = _sessions[i];
       if (s.id != id) continue;
       _sessions[i] = s.copyWith(autoCommit: value);
+      break;
+    }
+    notifyListeners();
+  }
+
+  /// Flip the session-level auto-sync switch (web's `#auto-sync-btn`).
+  Future<void> updateSessionAutoSync(String id, bool value) async {
+    await _sessionService.updateSessionAutoSync(id, value);
+    _autoSyncById[id] = value;
+    for (var i = 0; i < _sessions.length; i++) {
+      final s = _sessions[i];
+      if (s.id != id) continue;
+      _sessions[i] = s.copyWith(autoSync: value);
       break;
     }
     notifyListeners();

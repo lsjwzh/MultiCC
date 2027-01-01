@@ -264,6 +264,7 @@ pub(super) fn registry(
                 "preferSubtasks": source_record["preferSubtasks"],
                 "autoContinue": true,
                 "autoCommit": true,
+                "autoSync": true,
                 "taskBoundTaskId": new_task_id,
                 "forkedFromSessionId": source_session_id,
                 "forkedFromTaskId": task_id,

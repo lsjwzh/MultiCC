@@ -355,7 +355,10 @@ pub(super) async fn call(app: &Arc<App>, params: Value) -> Option<Value> {
                 if let Some(id) = field(&row, "id") {
                     app.session_merge.store(id, &next);
                 }
-                if single_session_view && super::auto_sync::should_trigger_background_ff(&next) {
+                if single_session_view
+                    && super::auto_sync::is_auto_sync_enabled(&row)
+                    && super::auto_sync::should_trigger_background_ff(&next)
+                {
                     if let Some(session_id) = sid {
                         super::auto_sync::spawn_background_ff_only(
                             Arc::clone(app),
@@ -366,14 +369,15 @@ pub(super) async fn call(app: &Arc<App>, params: Value) -> Option<Value> {
                 next
             } else if single_session_view {
                 let session_id = sid.unwrap_or_default().to_owned();
+                let auto_sync_on = super::auto_sync::is_auto_sync_enabled(&row);
                 let app_for_probe = Arc::clone(app);
                 let sid_for_probe = session_id.clone();
                 let cached = app.session_merge.get_and_then(&row, &dir, move |probed| {
-                    if super::auto_sync::should_trigger_background_ff(&probed) {
+                    if auto_sync_on && super::auto_sync::should_trigger_background_ff(&probed) {
                         super::auto_sync::spawn_background_ff_only(app_for_probe, sid_for_probe);
                     }
                 });
-                if super::auto_sync::should_trigger_background_ff(&cached) {
+                if auto_sync_on && super::auto_sync::should_trigger_background_ff(&cached) {
                     super::auto_sync::spawn_background_ff_only(Arc::clone(app), session_id);
                 }
                 cached

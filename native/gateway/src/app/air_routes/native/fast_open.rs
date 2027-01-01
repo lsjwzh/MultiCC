@@ -215,6 +215,7 @@ pub(super) async fn try_open(app: &Arc<App>, request: &Value) -> Result<Option<V
                     "id": r["id"], "kind": "chat", "dirId": r["dirId"], "label": r["label"], "cli": r["cli"],
                     "cwd": first(&r["worktreePath"], &directory["path"]), "createdAt": r["createdAt"],
                     "taskBoundTaskId": r["taskBoundTaskId"], "autoCommit": r["autoCommit"] != false,
+                    "autoSync": r["autoSync"] != false,
                 })
             });
             let provider_names = crate::ws_chat_native::provider::provider_names_with_home(

@@ -55,7 +55,7 @@ pub(crate) async fn create_worktree(
     id: &str,
     base_branch: &str,
 ) -> Result<PathBuf, String> {
-    materialize(repo, id, base_branch, false).await
+    materialize(repo, id, base_branch, false, false).await
 }
 
 /// Restore a hibernated checkout only if the saved branch is still present,
@@ -66,7 +66,17 @@ pub(crate) async fn restore_worktree(
     id: &str,
     base_branch: &str,
 ) -> Result<PathBuf, String> {
-    materialize(repo, id, base_branch, true).await
+    materialize(repo, id, base_branch, true, true).await
+}
+
+/// Restore a hibernated checkout while respecting the session's `autoSync` flag.
+pub(crate) async fn restore_worktree_with_sync(
+    repo: &Path,
+    id: &str,
+    base_branch: &str,
+    auto_sync: bool,
+) -> Result<PathBuf, String> {
+    materialize(repo, id, base_branch, true, auto_sync).await
 }
 
 /// Validate a persisted checkout before making it runnable again.
@@ -117,6 +127,7 @@ async fn materialize(
     id: &str,
     base_branch: &str,
     require_existing: bool,
+    run_wake_sync: bool,
 ) -> Result<PathBuf, String> {
     if !valid_id(id) {
         return Err("invalid worktree id".into());
@@ -149,7 +160,7 @@ async fn materialize(
         let path = repo.join(WORKTREE_SUBDIR).join(&id);
         let branch = format!("multicc/{id}");
         worktree_sync::materialize_planned(&top, &path, &branch, &base)?;
-        if require_existing {
+        if require_existing && run_wake_sync {
             match worktree_sync::synchronize(&top, &path, &branch, base_branch_name.as_deref()) {
                 Ok(sync) if sync.code == Some("wake_sync_recovery_required") => {
                     return Err("wake_sync_recovery_required".into());

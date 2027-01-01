@@ -1674,6 +1674,8 @@ class Session {
   /// 服务端缺省是「开」（`create-record.js` 里是 `autoCommit !== false`），
   /// 所以这里也把「字段缺失」当成 true，而不是 false。
   final bool autoCommit;
+  /// 会话级「自动同步」开关（空闲安全快进 + 发消息前无损 rebase；关闭即锁定当前基线）。
+  final bool autoSync;
 
   Session({
     required this.id,
@@ -1707,6 +1709,7 @@ class Session {
     this.auxLabel,
     this.taskBoundTaskId,
     this.autoCommit = true,
+    this.autoSync = true,
   });
 
   factory Session.fromJson(Map<String, dynamic> json) {
@@ -1754,6 +1757,7 @@ class Session {
       auxLabel: json['label']?.toString(),
       taskBoundTaskId: json['taskBoundTaskId']?.toString(),
       autoCommit: json['autoCommit'] != false,
+      autoSync: json['autoSync'] != false,
     );
   }
 
@@ -1771,6 +1775,7 @@ class Session {
     String? provider,
     String? agent,
     bool? autoCommit,
+    bool? autoSync,
   }) {
     return Session(
       id: id,
@@ -1804,6 +1809,7 @@ class Session {
       auxLabel: label ?? this.label,
       taskBoundTaskId: taskBoundTaskId,
       autoCommit: autoCommit ?? this.autoCommit,
+      autoSync: autoSync ?? this.autoSync,
     );
   }
 

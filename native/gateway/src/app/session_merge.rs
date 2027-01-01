@@ -368,11 +368,27 @@ pub(super) async fn probe(d: &Value, s: &Value) -> Value {
         .filter_map(|n| n.parse::<u64>().ok());
     let behind = parts.next().unwrap_or(0);
     let ahead = parts.next().unwrap_or(0);
+    let equivalent_ahead = if !dirty && current == base && ahead > 0 && ahead <= 256 {
+        let tree_path = tree.to_path_buf();
+        let base_name = base.to_owned();
+        tokio::task::spawn_blocking(move || {
+            multicc_core::worktree_sync::is_equivalent_only_ahead(&tree_path, &base_name)
+        })
+        .await
+        .unwrap_or(false)
+    } else {
+        false
+    };
     let content = ahead > 0
+        && !equivalent_ahead
         && git(repo, &["diff", "--quiet", &range, "--"])
             .await
             .is_none();
-    json!({"mergeReady":(dirty||content)&&current==base,"dirty":dirty,"ahead":ahead,"behind":behind,"baseBranch":base,"branch":branch,"baseCheckedOut":current==base,"conflict":false})
+    let mut out = json!({"mergeReady":(dirty||content)&&current==base,"dirty":dirty,"ahead":ahead,"behind":behind,"baseBranch":base,"branch":branch,"baseCheckedOut":current==base,"conflict":false});
+    if equivalent_ahead {
+        out["equivalentAhead"] = json!(true);
+    }
+    out
 }
 
 #[cfg(test)]

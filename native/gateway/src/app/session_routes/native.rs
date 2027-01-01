@@ -540,6 +540,9 @@ fn apply_preferences(home: &Path, record: &mut Value, body: &Value) -> Result<()
     if let Some(value) = body.get("autoCommit") {
         record["autoCommit"] = json!(js::serde::truthy(value));
     }
+    if let Some(value) = body.get("autoSync") {
+        record["autoSync"] = json!(js::serde::truthy(value));
+    }
     if let Some(value) = body.get("memory") {
         if !(value.is_null() || value.is_array()) {
             return Err(fail(400, "invalid memory"));
@@ -1082,6 +1085,7 @@ fn initialize_configuration(
     apply_profile(root, home, record, input)?;
     apply_preferences(home, record, input)?;
     record["autoCommit"] = json!(create_rules::auto_commit(input["autoCommit"] == false));
+    record["autoSync"] = json!(create_rules::auto_sync(input["autoSync"] == false));
     crate::ws_chat_native::session_list::normalize_provider(record);
     if record["kind"] == "chat" {
         let cli = text(&record["cli"]).to_owned();
@@ -1181,7 +1185,7 @@ async fn create_record(
         let mut record = json!({"id":id,"dirId":dir_id,"cli":cli,"kind":kind,
             "cliSessionId":null,"label":null,"model":null,"provider":null,"providerSelection":null,
             "effort":null,"agent":null,"streaming":kind=="chat" && cli_capability::is_resident(cli),
-            "autoContinue":true,"autoCommit":true,"workspaceState":if planned { "planned" } else { "awake" },
+            "autoContinue":true,"autoCommit":true,"autoSync":true,"workspaceState":if planned { "planned" } else { "awake" },
             "workspaceOwnerSessionId":null,"workspaceBaseCommit":null,"createdAt":created,"lastWorkAt":created,
             "worktreePath":path,"branch":branch});
         initialize_configuration(&root, &home, &mut record, &input)?;

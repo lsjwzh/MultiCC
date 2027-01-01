@@ -130,6 +130,7 @@ class SessionService {
             DateTime.now(),
         taskBoundTaskId: marker,
         autoCommit: j['autoCommit'] != false,
+        autoSync: j['autoSync'] != false,
       );
     } catch (_) {
       return null;
@@ -772,6 +773,21 @@ class SessionService {
           Uri.parse(_url('/api/sessions/$id')),
           headers: _headers,
           body: jsonEncode({'autoCommit': value}),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (res.statusCode >= 400) {
+      final err = _tryParseError(res.body);
+      throw Exception(err ?? '${res.statusCode}');
+    }
+  }
+
+  /// 会话级「自动同步」开关（关闭即锁定当前基线，不做自动快进/rebase）。
+  Future<void> updateSessionAutoSync(String id, bool value) async {
+    final res = await http
+        .patch(
+          Uri.parse(_url('/api/sessions/$id')),
+          headers: _headers,
+          body: jsonEncode({'autoSync': value}),
         )
         .timeout(const Duration(seconds: 10));
     if (res.statusCode >= 400) {

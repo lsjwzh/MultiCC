@@ -607,6 +607,7 @@ pub fn to_session_dto(source: &Value) -> Value {
     );
     out.insert("subagent".into(), subagent_dto(source.get("subagent")));
     out.insert("autoCommit".into(), not_false(source.get("autoCommit")));
+    out.insert("autoSync".into(), not_false(source.get("autoSync")));
     out.insert("createdAt".into(), timestamp(source.get("createdAt")));
     out.insert("lastActivity".into(), timestamp(source.get("lastActivity")));
     out.insert("clients".into(), non_negative_int(source.get("clients")));
@@ -660,6 +661,7 @@ pub fn session_dto_source(record: &Value, runtime: &Value) -> Value {
     );
     out.insert("subagent".into(), subagent);
     out.insert("autoCommit".into(), clone_field(record, "autoCommit"));
+    out.insert("autoSync".into(), clone_field(record, "autoSync"));
     out.insert("createdAt".into(), clone_field(record, "createdAt"));
     out.insert("lastActivity".into(), clone_field(runtime, "lastActivity"));
     out.insert("clients".into(), clone_field(runtime, "clients"));
@@ -876,6 +878,7 @@ pub fn legacy_session_list(record: &Value, runtime: &Value, facts: &Value) -> Va
     );
     out.insert("subagent".into(), clone_field(runtime, "subagent"));
     out.insert("autoCommit".into(), not_false(record.get("autoCommit")));
+    out.insert("autoSync".into(), not_false(record.get("autoSync")));
     out.insert("cliStates".into(), clone_field(facts, "cliStates"));
     out.insert(
         "pendingCliHandoff".into(),
@@ -1135,6 +1138,7 @@ pub fn legacy_session_detail(record: &Value, runtime: &Value, facts: &Value) -> 
     out.insert("streaming".into(), Value::Bool(is_claude_chat));
     out.insert("autoContinue".into(), not_false(record.get("autoContinue")));
     out.insert("autoCommit".into(), not_false(record.get("autoCommit")));
+    out.insert("autoSync".into(), not_false(record.get("autoSync")));
     out.insert(
         "taskBoundTaskId".into(),
         or_null(record.get("taskBoundTaskId")),
@@ -1352,6 +1356,7 @@ mod tests {
             "kind": "bogus",
             "type": "commander",
             "autoCommit": false,
+            "autoSync": false,
             "createdAt": 1000,
             "clients": -2,
             "active": 1,
@@ -1383,6 +1388,7 @@ mod tests {
                 "experimentalMode",
                 "subagent",
                 "autoCommit",
+                "autoSync",
                 "createdAt",
                 "lastActivity",
                 "clients",
@@ -1399,6 +1405,7 @@ mod tests {
         assert_eq!(dto["type"], json!("session"));
         assert_eq!(dto["providerSelection"], Value::Null);
         assert_eq!(dto["autoCommit"], json!(false));
+        assert_eq!(dto["autoSync"], json!(false));
         assert_eq!(dto["clients"], json!(0));
         assert_eq!(dto["active"], json!(true));
         assert_eq!(dto["workspaceState"], json!("hibernated"));
@@ -1548,7 +1555,7 @@ mod tests {
             "model": "m", "effort": "high", "agent": "a", "rolePrompt": "r",
             "rolePresetId": "rp", "provider": "p", "experimentalMode": "x",
             "pendingConfiguration": null, "createdAt": 5, "branch": "b",
-            "worktreePath": "w", "autoCommit": false, "autoContinue": false,
+            "worktreePath": "w", "autoCommit": false, "autoSync": false, "autoContinue": false,
             "cliAccounts": ["a1"], "memory": {"m": 1}, "taskBoundTaskId": "t1",
         });
         let runtime = json!({
@@ -1593,6 +1600,7 @@ mod tests {
                 "experimentalMode",
                 "subagent",
                 "autoCommit",
+                "autoSync",
                 "cliStates",
                 "pendingCliHandoff",
                 "pendingConfiguration",
@@ -1737,6 +1745,7 @@ mod tests {
                 "streaming",
                 "autoContinue",
                 "autoCommit",
+                "autoSync",
                 "taskBoundTaskId",
                 "dirId",
                 "label",
@@ -1744,6 +1753,7 @@ mod tests {
         );
         assert_eq!(detail["streaming"], json!(false));
         assert_eq!(detail["autoCommit"], json!(false));
+        assert_eq!(detail["autoSync"], json!(false));
         assert_eq!(detail["providerBaseUrl"], json!("http://x"));
     }
 

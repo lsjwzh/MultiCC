@@ -520,6 +520,7 @@ pub(super) async fn separation_decide(app: &Arc<App>, payload: &Value) -> Result
             "label": title,
             "autoContinue": true,
             "autoCommit": true,
+            "autoSync": true,
             "taskBoundTaskId": target_task_id,
             "workspaceState": "planned",
             "workspaceBaseCommit": src_head,

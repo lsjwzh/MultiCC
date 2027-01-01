@@ -63,8 +63,15 @@ fn acquire_inflight(app: &Arc<App>, owner_id: &str) -> Option<InflightGuard> {
     })
 }
 
+pub(crate) fn is_auto_sync_enabled(session: &Value) -> bool {
+    session["autoSync"] != false
+}
+
 fn is_eligible_workspace_session(session: &Value) -> bool {
     if session.is_null() {
+        return false;
+    }
+    if !is_auto_sync_enabled(session) {
         return false;
     }
     if matches!(field(session, "type"), Some("aux" | "gateway")) {
@@ -84,7 +91,9 @@ fn is_eligible_workspace_session(session: &Value) -> bool {
 }
 
 /// Returns `true` when a probed/cached `mergeState` indicates a clean worktree
-/// with zero local commits that is strictly behind its base branch.
+/// that is strictly behind its base branch (`ahead == 0 && behind > 0`), OR a
+/// clean ghost-diverged worktree whose `ahead` commits are all proven
+/// patch-equivalent to commits already in the base branch (`equivalentAhead`).
 pub(crate) fn should_trigger_background_ff(state: &Value) -> bool {
     if !state.is_object() {
         return false;
@@ -100,7 +109,8 @@ pub(crate) fn should_trigger_background_ff(state: &Value) -> bool {
     }
     let ahead = state["ahead"].as_u64().unwrap_or(0);
     let behind = state["behind"].as_u64().unwrap_or(0);
-    ahead == 0 && behind > 0
+    let equivalent_ahead = state["equivalentAhead"] == true;
+    (ahead == 0 && behind > 0) || (ahead > 0 && equivalent_ahead)
 }
 
 async fn worktree_busy(
@@ -178,8 +188,12 @@ fn format_turn_system_notice(result: &SyncResult) -> Option<String> {
     let base = result.base_branch.as_deref().unwrap_or("main");
     if result.updated() {
         let behind = result.behind;
+        let ahead = result.ahead;
         return Some(match result.action {
             "rebase" => format!("✓ 已自动 rebase 到 {base} 最新提交（同步 +{behind} 个提交）"),
+            "fast_forward" if behind == 0 && ahead > 0 => {
+                format!("✓ 已自动对齐到 {base} 最新提交（清理 {ahead} 条已合入等价提交）")
+            }
             "fast_forward" => format!("✓ 已自动快进到 {base} 最新提交（同步 +{behind} 个提交）"),
             _ => return None,
         });
@@ -201,6 +215,12 @@ fn format_turn_prompt_notice(result: &SyncResult) -> Option<String> {
     }
     let base = result.base_branch.as_deref().unwrap_or("main");
     let behind = result.behind;
+    let ahead = result.ahead;
+    if result.action == "fast_forward" && behind == 0 && ahead > 0 {
+        return Some(format!(
+            "[Worktree auto-sync] 本会话工作区分支已自动对齐到基分支 {base} 最新提交（清理 {ahead} 条已合入等价提交）。\n\n"
+        ));
+    }
     let mode_label = if result.action == "rebase" {
         "rebase"
     } else {
@@ -501,10 +521,70 @@ mod tests {
             "behind": 1,
             "reason": "loading",
         })));
+        // Ghost-diverged worktree whose ahead commits are all patch-equivalent in base
+        // is eligible for background cleanup even when ahead > 0 (or behind == 0).
+        assert!(should_trigger_background_ff(&json!({
+            "mergeReady": false,
+            "dirty": false,
+            "ahead": 16,
+            "behind": 18,
+            "equivalentAhead": true,
+            "conflict": false,
+        })));
+        assert!(should_trigger_background_ff(&json!({
+            "mergeReady": false,
+            "dirty": false,
+            "ahead": 2,
+            "behind": 0,
+            "equivalentAhead": true,
+            "conflict": false,
+        })));
+        assert!(!should_trigger_background_ff(&json!({
+            "mergeReady": true,
+            "dirty": true,
+            "ahead": 2,
+            "behind": 1,
+            "equivalentAhead": true,
+            "conflict": false,
+        })));
+    }
+
+    #[test]
+    fn auto_sync_toggle_defaults_on_and_disables_eligibility_when_false() {
+        let base_session = json!({
+            "id": "s1",
+            "kind": "chat",
+            "worktreePath": "/tmp/wt",
+            "branch": "multicc/s1",
+            "workspaceState": "awake",
+        });
+        assert!(is_auto_sync_enabled(&base_session));
+        assert!(is_eligible_workspace_session(&base_session));
+
+        let mut pinned = base_session.clone();
+        pinned["autoSync"] = json!(false);
+        assert!(!is_auto_sync_enabled(&pinned));
+        assert!(!is_eligible_workspace_session(&pinned));
     }
 
     #[test]
     fn formats_turn_notices_for_rebase_ff_and_conflict() {
+        let ghost_aligned = SyncResult {
+            ok: true,
+            action: "fast_forward",
+            code: None,
+            backup_ref: Some("refs/multicc/auto-sync-backups/b/123".into()),
+            base_branch: Some("main".into()),
+            ahead: 2,
+            behind: 0,
+        };
+        assert_eq!(
+            format_turn_system_notice(&ghost_aligned).as_deref(),
+            Some("✓ 已自动对齐到 main 最新提交（清理 2 条已合入等价提交）")
+        );
+        assert!(format_turn_prompt_notice(&ghost_aligned)
+            .unwrap()
+            .contains("清理 2 条已合入等价提交"));
         let rebased = SyncResult {
             ok: true,
             action: "rebase",

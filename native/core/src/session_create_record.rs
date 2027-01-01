@@ -119,6 +119,11 @@ pub fn auto_commit(is_explicit_false: bool) -> bool {
     !is_explicit_false
 }
 
+/// Explicit `false` is the only way to disable worktree auto-sync.
+pub fn auto_sync(is_explicit_false: bool) -> bool {
+    !is_explicit_false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

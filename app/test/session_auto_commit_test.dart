@@ -14,12 +14,14 @@ import 'package:multicc_app/services/auto_commit.dart';
 import 'package:multicc_app/services/settings_service.dart';
 import 'package:multicc_app/widgets/chat_header.dart';
 
-Session _session(String id, {required bool autoCommit}) => Session(
-  id: id,
-  kind: SessionKind.chat,
-  createdAt: DateTime(2026),
-  autoCommit: autoCommit,
-);
+Session _session(String id, {required bool autoCommit, bool autoSync = true}) =>
+    Session(
+      id: id,
+      kind: SessionKind.chat,
+      createdAt: DateTime(2026),
+      autoCommit: autoCommit,
+      autoSync: autoSync,
+    );
 
 /// 只记值、不发请求的 SessionManager：opening a task chat must not start a
 /// full dashboard fetch in the middle of this test.
@@ -67,6 +69,8 @@ Widget _host(
             onChatWidth: () {},
             autoCommit: manager.autoCommitFor(provider.sessionName),
             onAutoCommit: () {},
+            autoSync: manager.autoSyncFor(provider.sessionName),
+            onAutoSync: () {},
             onDebug: () {},
             onArtifacts: () {},
           ),
@@ -123,7 +127,7 @@ void main() {
       expect(request.url.path, '/api/air/tasks/stock/open');
       return http.Response(
         '{"ok":true,"session":{"id":"task-stock","kind":"chat",'
-        '"label":"库存同步","autoCommit":false,"taskBoundTaskId":"stock"}}',
+        '"label":"库存同步","autoCommit":false,"autoSync":false,"taskBoundTaskId":"stock"}}',
         200,
         headers: {'content-type': 'application/json; charset=utf-8'},
       );
@@ -132,19 +136,33 @@ void main() {
     final service = AirService(settings: settings, httpClient: client);
     final session = await service.openTaskSession('stock');
     expect(session.autoCommit, false);
+    expect(session.autoSync, false);
 
     final manager = _Manager(settings: settings);
     final provider = manager.openSession(session);
     // Not in the fleet list at all — the old lookup defaulted to true here.
     expect(manager.sessions.any((s) => s.id == session.id), false);
     expect(manager.autoCommitFor(session.id), false);
+    expect(manager.autoSyncFor(session.id), false);
 
     await tester.pumpWidget(_host(manager, provider, settings));
     await tester.tap(find.byTooltip(t('moreActions')));
     await tester.pumpAndSettle();
     expect(find.text(t('autoCommitOff')), findsOneWidget);
     expect(find.text(t('autoCommitOn')), findsNothing);
+    expect(find.text(t('autoSyncOff')), findsOneWidget);
+    expect(find.text(t('autoSyncOn')), findsNothing);
 
     manager.dispose();
+  });
+
+  test('sessionAutoSyncOf mirrors default-on and cached task session values', () {
+    final sessions = [_session('plain', autoCommit: true, autoSync: false)];
+    expect(sessionAutoSyncOf(sessions, 'plain'), false);
+    expect(sessionAutoSyncOf(const [], 'missing'), true);
+    expect(
+      sessionAutoSyncOf(sessions, 'task-pinned', cached: {'task-pinned': false}),
+      false,
+    );
   });
 }

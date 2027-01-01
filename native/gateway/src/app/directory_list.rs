@@ -26,8 +26,8 @@ mod worktrees;
 pub(super) use worktrees::repo_lock;
 pub(crate) use worktrees::{
     create_worktree, detach_worktree, prepare_worktree_migration, remove_worktree,
-    remove_worktree_report, restore_worktree, validate_worktree, OrphanScanner, WorktreeMigration,
-    WorktreeRemovalError,
+    remove_worktree_report, restore_worktree, restore_worktree_with_sync, validate_worktree,
+    OrphanScanner, WorktreeMigration, WorktreeRemovalError,
 };
 
 /// Compare ownership claims only. Keep record revision checks byte-exact.

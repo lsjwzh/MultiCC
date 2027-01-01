@@ -414,6 +414,7 @@ async fn advance_continuation(app: &Arc<App>, op_id: &str) -> Result<Value, Stri
                     "taskBoundTaskId": task_id,
                     "autoContinue": true,
                     "autoCommit": true,
+                    "autoSync": true,
                     "workspaceState": "planned",
                     "workspaceBaseCommit": code_commit,
                     "worktreePath": wt.to_string_lossy(),

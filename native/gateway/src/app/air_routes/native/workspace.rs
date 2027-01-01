@@ -514,9 +514,15 @@ async fn maintain_paused(app: &App, record: Value, operation: Operation) -> Resu
                 )
             })?,
         Operation::Restore => {
-            let worktree = directory_list::restore_worktree(&dir.path, id, &dir.base_branch)
-                .await
-                .map_err(|err| {
+            let auto_sync = record["autoSync"] != false;
+            let worktree = directory_list::restore_worktree_with_sync(
+                &dir.path,
+                id,
+                &dir.base_branch,
+                auto_sync,
+            )
+            .await
+            .map_err(|err| {
                     directory_list::WorkspaceError::from_worktree_error(
                         &dir.name, &dir.path, branch, &path, err,
                     )

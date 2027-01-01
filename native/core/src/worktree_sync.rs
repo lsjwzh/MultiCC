@@ -221,6 +221,8 @@ fn exclude_worktree_dir(common_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+const MAX_EQUIVALENT_SCAN_COMMITS: u64 = 256;
+
 fn verify_synced(worktree: &Path, base_oid: &str) -> Result<(), String> {
     read(worktree, &["merge-base", "--is-ancestor", base_oid, "HEAD"])?;
     if !read(
@@ -232,6 +234,203 @@ fn verify_synced(worktree: &Path, base_oid: &str) -> Result<(), String> {
         return Err("wake_sync_incomplete".into());
     }
     Ok(())
+}
+
+fn trees_equal(worktree: &Path, left: &str, right: &str) -> bool {
+    let Ok(left_tree) = read(worktree, &["rev-parse", "--verify", &format!("{left}^{{tree}}")])
+    else {
+        return false;
+    };
+    let Ok(right_tree) = read(
+        worktree,
+        &["rev-parse", "--verify", &format!("{right}^{{tree}}")],
+    ) else {
+        return false;
+    };
+    !left_tree.is_empty() && left_tree == right_tree
+}
+
+fn is_clean_merge_commit(worktree: &Path, commit: &str) -> bool {
+    let Ok(line) = read(worktree, &["rev-list", "--parents", "-n", "1", commit]) else {
+        return false;
+    };
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    // Conservatively treat octopus merges (>2 parents) as non-trivial.
+    if parts.len() != 3 {
+        return false;
+    }
+    let Ok(merge_tree_out) = read(worktree, &["merge-tree", "--write-tree", parts[1], parts[2]])
+    else {
+        return false;
+    };
+    let Some(expected_tree) = merge_tree_out.lines().next().map(str::trim) else {
+        return false;
+    };
+    let Ok(actual_tree) = read(
+        worktree,
+        &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
+    ) else {
+        return false;
+    };
+    !expected_tree.is_empty() && expected_tree == actual_tree
+}
+
+fn all_merges_clean(worktree: &Path, base_oid: &str, head: &str) -> bool {
+    let Ok(merges) = read(
+        worktree,
+        &["rev-list", "--merges", &format!("{base_oid}..{head}")],
+    ) else {
+        return false;
+    };
+    merges
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .all(|commit| is_clean_merge_commit(worktree, commit))
+}
+
+fn commit_has_file_changes(worktree: &Path, commit: &str) -> bool {
+    read(
+        worktree,
+        &["diff-tree", "--no-commit-id", "--name-only", "-r", commit],
+    )
+    .map(|out| !out.is_empty())
+    .unwrap_or(false)
+}
+
+fn cherry_marks_equivalent(cherry_output: &str, commit: &str) -> bool {
+    cherry_output.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        parts.next() == Some("-") && parts.next() == Some(commit)
+    })
+}
+
+/// Returns `true` ONLY when every commit in `base_oid..head` is provably already
+/// present in `base_oid` (e.g. a worktree branched from an older `main` before
+/// `main` was rebased onto upstream):
+/// - `ahead` is bounded (`1..=MAX_EQUIVALENT_SCAN_COMMITS`).
+/// - `head` shares a merge-base with `base_oid` and contains no remote commits.
+/// - Every merge commit in `base_oid..head` is a clean unmodified 2-parent merge.
+/// - Every non-merge commit in `base_oid..head` has non-empty file changes (so
+///   intentional `--allow-empty` commits are preserved) and is patch-equivalent
+///   (`git cherry` `-`) to an existing commit in `base_oid`.
+/// - When `base_oid..head` contains only merge commits, `head^{tree} == base_oid^{tree}`.
+fn all_ahead_equivalent_to_base(worktree: &Path, head: &str, base_oid: &str, ahead: u64) -> bool {
+    if ahead == 0 || ahead > MAX_EQUIVALENT_SCAN_COMMITS {
+        return false;
+    }
+    if read(worktree, &["merge-base", head, base_oid]).is_err() {
+        return false;
+    }
+    let Ok((all, local)) = git_history::count_range(worktree, &format!("{base_oid}..{head}"))
+    else {
+        return false;
+    };
+    if all != local {
+        return false;
+    }
+    if !all_merges_clean(worktree, base_oid, head) {
+        return false;
+    }
+    let Ok(non_merges_raw) = read(
+        worktree,
+        &["rev-list", "--no-merges", &format!("{base_oid}..{head}")],
+    ) else {
+        return false;
+    };
+    let non_merges: Vec<&str> = non_merges_raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if non_merges.is_empty() {
+        return trees_equal(worktree, head, base_oid);
+    }
+    let Ok(bulk_cherry) = read(worktree, &["cherry", base_oid, head]) else {
+        return false;
+    };
+    for commit in non_merges {
+        if !commit_has_file_changes(worktree, commit) {
+            return false;
+        }
+        if cherry_marks_equivalent(&bulk_cherry, commit) {
+            continue;
+        }
+        // When an earlier merge on `head` already brought in the upstream twin
+        // of `commit`, `git cherry <base_oid> <head>` cannot see that twin in
+        // `head..base_oid`. Re-check `commit` directly against `base_oid`.
+        let Ok(single_cherry) = read(worktree, &["cherry", base_oid, commit]) else {
+            return false;
+        };
+        if !cherry_marks_equivalent(&single_cherry, commit) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Read-only probe used by `session_merge` to distinguish clean ghost-diverged
+/// worktrees (every `ahead` commit already patch-equivalent in `base_branch`)
+/// from branches with genuine unmerged work.
+pub fn is_equivalent_only_ahead(worktree: &Path, base_branch: &str) -> bool {
+    if base_branch.is_empty() {
+        return false;
+    }
+    let Ok(head) = read(worktree, &["rev-parse", "--verify", "HEAD^{commit}"]) else {
+        return false;
+    };
+    let Ok(base_oid) = read(
+        worktree,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{base_branch}^{{commit}}"),
+        ],
+    ) else {
+        return false;
+    };
+    let Ok(counts) = read(
+        worktree,
+        &[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{head}...{base_oid}"),
+        ],
+    ) else {
+        return false;
+    };
+    let mut parts = counts
+        .split_whitespace()
+        .filter_map(|n| n.parse::<u64>().ok());
+    let ahead = parts.next().unwrap_or(0);
+    let behind = parts.next().unwrap_or(0);
+    if ahead == 0 || ahead > MAX_EQUIVALENT_SCAN_COMMITS {
+        return false;
+    }
+    if behind == 0 && !trees_equal(worktree, &head, &base_oid) {
+        return false;
+    }
+    all_ahead_equivalent_to_base(worktree, &head, &base_oid, ahead)
+}
+
+fn align_equivalent_to_base(
+    worktree: &Path,
+    branch: &str,
+    head: &str,
+    base_oid: &str,
+    backup_namespace: &str,
+) -> Result<String, String> {
+    let namespace = if backup_namespace.is_empty() {
+        "wake-backups"
+    } else {
+        backup_namespace
+    };
+    let backup = format!("refs/multicc/{namespace}/{branch}/{head}");
+    read(worktree, &["update-ref", "--create-reflog", &backup, head])?;
+    git(worktree, &["reset", "--keep", base_oid], &BTreeMap::new())?;
+    verify_synced(worktree, base_oid)?;
+    Ok(backup)
 }
 
 pub fn synchronize(
@@ -361,17 +560,32 @@ pub fn synchronize_with_mode(
         .parse::<u64>()
         .map_err(|_| "wake_sync_git_failed".to_owned())?;
     if behind == 0 {
+        if ahead > 0
+            && read(
+                worktree,
+                &[
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                ],
+            )?
+            .is_empty()
+            && trees_equal(worktree, &head, &base_oid)
+            && all_ahead_equivalent_to_base(worktree, &head, &base_oid, ahead)
+        {
+            let backup =
+                align_equivalent_to_base(worktree, branch, &head, &base_oid, backup_namespace)?;
+            return Ok(outcome(
+                "fast_forward",
+                None,
+                Some(backup),
+                Some(base),
+                ahead,
+                0,
+            ));
+        }
         return Ok(outcome("current", None, None, Some(base), ahead, 0));
-    }
-    if mode == SyncMode::FastForwardOnly && ahead > 0 {
-        return Ok(outcome(
-            "skipped",
-            Some("auto_sync_ahead_requires_rebase"),
-            None,
-            Some(base),
-            ahead,
-            behind,
-        ));
     }
     if !read(
         worktree,
@@ -384,6 +598,16 @@ pub fn synchronize_with_mode(
     )?
     .is_empty()
     {
+        if mode == SyncMode::FastForwardOnly && ahead > 0 {
+            return Ok(outcome(
+                "skipped",
+                Some("auto_sync_ahead_requires_rebase"),
+                None,
+                Some(base),
+                ahead,
+                behind,
+            ));
+        }
         return Ok(outcome(
             "skipped",
             Some("wake_sync_dirty"),
@@ -439,6 +663,32 @@ pub fn synchronize_with_mode(
             behind,
         ));
     }
+    // If every local commit in `base_oid..HEAD` is already patch-equivalent in
+    // `base_oid` (e.g. `main` was rebased onto upstream while this worktree sat
+    // idle), align cleanly to `base_oid` even in background `FastForwardOnly`
+    // mode, saving a durable backup ref first.
+    if all_ahead_equivalent_to_base(worktree, &head, &base_oid, ahead) {
+        let backup =
+            align_equivalent_to_base(worktree, branch, &head, &base_oid, backup_namespace)?;
+        return Ok(outcome(
+            "fast_forward",
+            None,
+            Some(backup),
+            Some(base),
+            ahead,
+            behind,
+        ));
+    }
+    if mode == SyncMode::FastForwardOnly {
+        return Ok(outcome(
+            "skipped",
+            Some("auto_sync_ahead_requires_rebase"),
+            None,
+            Some(base),
+            ahead,
+            behind,
+        ));
+    }
     let env = BTreeMap::new();
     let namespace = if backup_namespace.is_empty() {
         "wake-backups"
@@ -447,20 +697,25 @@ pub fn synchronize_with_mode(
     };
     let backup = format!("refs/multicc/{namespace}/{branch}/{head}");
     read(worktree, &["update-ref", "--create-reflog", &backup, &head])?;
-    let result = git(
-        worktree,
-        &[
-            "-c",
-            "rebase.autoStash=false",
-            "-c",
-            "rebase.updateRefs=false",
-            "rebase",
-            "--no-autostash",
-            "--rebase-merges",
-            &base_oid,
-        ],
-        &env,
-    );
+    // Only pass `--rebase-merges` when a merge commit in `base_oid..HEAD`
+    // carries non-trivial merge edits; clean merges from an older `main`
+    // topology linearize cleanly without leaving empty ghost merge commits.
+    let preserve_merges = !all_merges_clean(worktree, &base_oid, &head);
+    let mut rebase_args = vec![
+        "-c",
+        "rebase.autoStash=false",
+        "-c",
+        "rebase.updateRefs=false",
+        "rebase",
+        "--no-autostash",
+    ];
+    if preserve_merges {
+        rebase_args.push("--rebase-merges");
+    } else {
+        rebase_args.push("--empty=drop");
+    }
+    rebase_args.push(&base_oid);
+    let result = git(worktree, &rebase_args, &env);
     if result.is_err() {
         let conflicted = !read(worktree, &["diff", "--name-only", "--diff-filter=U"])
             .unwrap_or_default()
@@ -760,5 +1015,175 @@ mod tests {
         assert_eq!(dirty_skip.code, Some("wake_sync_dirty"));
 
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn fast_forward_only_aligns_pure_equivalent_ghost_divergence_after_base_rebase() {
+        let (repo, wt) = init_repo_with_worktree("ghost-ff", "multicc/ghost");
+
+        // Simulate local main having commit A, then worktree fast-forwards to A.
+        let initial = git_ok(&repo, &["rev-parse", "HEAD"]);
+        fs::write(repo.join("local.txt"), "local-change\n").unwrap();
+        git_ok(&repo, &["add", "local.txt"]);
+        git_ok(&repo, &["commit", "-m", "local A"]);
+        let local_a = git_ok(&repo, &["rev-parse", "HEAD"]);
+        git_ok(&wt, &["merge", "--ff-only", &local_a]);
+
+        // Simulate dual-machine sync rebasing main onto an upstream commit U,
+        // rewriting local A into patch-equivalent A'.
+        git_ok(&repo, &["checkout", "-b", "upstream-tmp", &initial]);
+        fs::write(repo.join("upstream.txt"), "upstream-change\n").unwrap();
+        git_ok(&repo, &["add", "upstream.txt"]);
+        git_ok(&repo, &["commit", "-m", "upstream U"]);
+        let upstream_u = git_ok(&repo, &["rev-parse", "HEAD"]);
+        git_ok(&repo, &["checkout", "main"]);
+        git_ok(&repo, &["rebase", &upstream_u]);
+        git_ok(&repo, &["branch", "-D", "upstream-tmp"]);
+        let new_main = git_ok(&repo, &["rev-parse", "HEAD"]);
+        assert_ne!(new_main, local_a);
+
+        // Worktree now appears ahead 1 / behind 2, but has zero unique work.
+        assert!(is_equivalent_only_ahead(&wt, "main"));
+
+        let res = synchronize_with_mode(
+            &repo,
+            &wt,
+            "multicc/ghost",
+            Some("main"),
+            SyncMode::FastForwardOnly,
+            "auto-sync-backups",
+        )
+        .unwrap();
+        assert!(res.updated());
+        assert_eq!(res.action, "fast_forward");
+        assert!(res
+            .backup_ref
+            .as_deref()
+            .is_some_and(|r| r.starts_with("refs/multicc/auto-sync-backups/multicc/ghost/")));
+        assert_eq!(git_ok(&wt, &["rev-parse", "HEAD"]), new_main);
+        assert_eq!(
+            git_ok(&wt, &["rev-list", "--left-right", "--count", "HEAD...main"]),
+            "0\t0"
+        );
+        assert_eq!(
+            fs::read_to_string(wt.join("upstream.txt")).unwrap(),
+            "upstream-change\n"
+        );
+        assert_eq!(
+            fs::read_to_string(wt.join("local.txt")).unwrap(),
+            "local-change\n"
+        );
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn cleans_ghost_merge_when_behind_is_zero_and_linearizes_clean_merges_on_rebase() {
+        let (repo, wt) = init_repo_with_worktree("ghost-merge", "multicc/gm");
+        let initial = git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        // Create pre-rebase commit A on side branch and patch-equivalent A' on main.
+        git_ok(&repo, &["checkout", "-b", "pre-rebase", &initial]);
+        fs::write(repo.join("shared.txt"), "same-content\n").unwrap();
+        git_ok(&repo, &["add", "shared.txt"]);
+        git_ok(&repo, &["commit", "-m", "A"]);
+        let old_a = git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        git_ok(&repo, &["checkout", "main"]);
+        fs::write(repo.join("other.txt"), "other\n").unwrap();
+        git_ok(&repo, &["add", "other.txt"]);
+        git_ok(&repo, &["commit", "-m", "other"]);
+        fs::write(repo.join("shared.txt"), "same-content\n").unwrap();
+        git_ok(&repo, &["add", "shared.txt"]);
+        git_ok(&repo, &["commit", "-m", "A prime"]);
+        let main_head = git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        // Put worktree at an empty merge of main_head + old_a (ahead 2 / behind 0).
+        git_ok(&wt, &["merge", "--ff-only", &main_head]);
+        git_ok(&wt, &["merge", "--no-ff", "-m", "ghost merge", &old_a]);
+        assert_eq!(
+            git_ok(&wt, &["rev-list", "--left-right", "--count", "HEAD...main"]),
+            "2\t0"
+        );
+        assert!(is_equivalent_only_ahead(&wt, "main"));
+
+        let cleaned = synchronize_with_mode(
+            &repo,
+            &wt,
+            "multicc/gm",
+            Some("main"),
+            SyncMode::FastForwardOnly,
+            "auto-sync-backups",
+        )
+        .unwrap();
+        assert!(cleaned.updated());
+        assert_eq!(cleaned.action, "fast_forward");
+        assert_eq!(git_ok(&wt, &["rev-parse", "HEAD"]), main_head);
+        assert_eq!(
+            git_ok(&wt, &["rev-list", "--left-right", "--count", "HEAD...main"]),
+            "0\t0"
+        );
+
+        // Now recreate ghost merge + a real unique commit, advance main, and rebase:
+        // linear rebase drops the ghost merge + duplicate commit and keeps only the unique commit.
+        git_ok(&wt, &["merge", "--no-ff", "-m", "ghost merge 2", &old_a]);
+        fs::write(wt.join("unique.txt"), "mine\n").unwrap();
+        git_ok(&wt, &["add", "unique.txt"]);
+        git_ok(&wt, &["commit", "-m", "unique work"]);
+        assert!(!is_equivalent_only_ahead(&wt, "main"));
+
+        fs::write(repo.join("new_main.txt"), "main-next\n").unwrap();
+        git_ok(&repo, &["add", "new_main.txt"]);
+        git_ok(&repo, &["commit", "-m", "main next"]);
+        let main_next = git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        let rebased = synchronize_with_mode(
+            &repo,
+            &wt,
+            "multicc/gm",
+            Some("main"),
+            SyncMode::FastForwardOrRebase,
+            "auto-sync-backups",
+        )
+        .unwrap();
+        assert!(rebased.updated());
+        assert_eq!(rebased.action, "rebase");
+        assert_eq!(
+            git_ok(&wt, &["rev-list", "--left-right", "--count", "HEAD...main"]),
+            "1\t0"
+        );
+        git_ok(&wt, &["merge-base", "--is-ancestor", &main_next, "HEAD"]);
+        assert_eq!(fs::read_to_string(wt.join("unique.txt")).unwrap(), "mine\n");
+        assert_eq!(
+            fs::read_to_string(wt.join("new_main.txt")).unwrap(),
+            "main-next\n"
+        );
+
+        git_ok(&repo, &["branch", "-D", "pre-rebase"]);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn never_treats_allow_empty_or_ours_merge_as_equivalent() {
+        let (repo, wt) = init_repo_with_worktree("safe-equiv", "multicc/safe");
+
+        // 1. Intentional --allow-empty commit must never be dropped.
+        git_ok(&wt, &["commit", "--allow-empty", "-m", "marker"]);
+        assert!(!is_equivalent_only_ahead(&wt, "main"));
+
+        // 2. Clean branch with `-s ours` merge that discarded a main commit must not be dropped.
+        let (repo2, wt2) = init_repo_with_worktree("safe-ours", "multicc/ours");
+        fs::write(repo2.join("main_only.txt"), "keep-me\n").unwrap();
+        git_ok(&repo2, &["add", "main_only.txt"]);
+        git_ok(&repo2, &["commit", "-m", "main feature"]);
+        let main_feat = git_ok(&repo2, &["rev-parse", "HEAD"]);
+        git_ok(
+            &wt2,
+            &["merge", "-s", "ours", "-m", "discard main", &main_feat],
+        );
+        assert!(!is_equivalent_only_ahead(&wt2, "main"));
+
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&repo2);
     }
 }
