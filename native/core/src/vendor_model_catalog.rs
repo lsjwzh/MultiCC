@@ -8,6 +8,8 @@ use crate::js::{
 use regex::Regex;
 use std::{collections::HashSet, sync::LazyLock};
 
+pub(crate) const COMMAND_CODE_BYOK_MODEL: &str = "deepseek/deepseek-flash";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Vendor {
     Commandcode,
@@ -38,22 +40,26 @@ impl Vendor {
             Self::Grok => &["grok-4.6", "grok-4.5"],
             Self::Qoder => &["Auto", "ultimate", "performance", "efficient", "lite"],
             Self::Codebuddy => &[
-                "hy4-preview-f",
-                "hy3",
-                "hy3-x",
+                "hy4std",
+                "hy4.1-flash",
+                "hy4.1-flash-paid",
+                "minimax-m4",
+                "qwen4-max",
+                "minimax-m4-highspeed",
                 "deepseek-v4.1-flash",
+                "kimi-k3.2-flash",
+                "glm-5.4",
                 "glm-5.3",
                 "glm-5.3-flash",
                 "glm-5.2",
-                "glm-5.1",
-                "glm-5v-turbo",
-                "minimax-m3",
-                "minimax-m2.7",
+                "space-bunny",
+                "minimax-m3.1-flash",
+                "kimi-k3.1-pro",
                 "kimi-k3-1",
                 "kimi-k2.8-preview",
-                "kimi-k2.7",
-                "kimi-k2.6",
                 "deepseek-v4-pro",
+                "step-5",
+                "mimo-v2.6-pro",
             ],
             Self::Commandcode => {
                 return V::Array(
@@ -65,7 +71,7 @@ impl Vendor {
                         ("zai-org/glm-5.3", "Open Source"),
                         ("claude-sonnet-5-5", "Anthropic"),
                         ("claude-opus-5-5", "Anthropic"),
-                        ("deepseek/deepseek-flash", "DeepSeek Flash (byok)"),
+                        (COMMAND_CODE_BYOK_MODEL, "DeepSeek Flash (byok)"),
                     ]
                     .into_iter()
                     .map(|(model, group)| {

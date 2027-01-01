@@ -1107,6 +1107,9 @@ test('main.js: hardened window, single instance, local-only navigation', () => {
   assert.match(src, /setWindowOpenHandler/);
   assert.match(src, /will-navigate/);
   assert.match(src, /setPermissionRequestHandler/);
+  assert.match(src, /setPermissionCheckHandler/);
+  assert.match(src, /isOwnMicrophoneRequest/);
+  assert.match(src, /mediaTypes\.includes\('audio'\)/);
   assert.match(src, /shell\.openExternal/);
   assert.match(src, /before-quit/, 'teardown hook exists');
   assert.doesNotMatch(src, /loadURL\(\s*['"]https?:\/\/(?!127\.0\.0\.1)/, 'no remote page loads');

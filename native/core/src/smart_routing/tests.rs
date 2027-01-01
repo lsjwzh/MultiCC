@@ -1,6 +1,6 @@
 use super::*;
 
-fn base_req(text: &str, candidates: Vec<SmartCandidateInput>) -> SmartSelectRequest {
+pub(super) fn base_req(text: &str, candidates: Vec<SmartCandidateInput>) -> SmartSelectRequest {
     SmartSelectRequest {
         home_cli: "claude".to_string(),
         now_ms: 1_700_000_000_000.0,
@@ -24,7 +24,7 @@ fn base_req(text: &str, candidates: Vec<SmartCandidateInput>) -> SmartSelectRequ
     }
 }
 
-fn mk_candidate(
+pub(super) fn mk_candidate(
     index: usize,
     cli: &str,
     id: &str,
@@ -57,6 +57,7 @@ fn mk_candidate(
         effort: None,
         priority: (index as i64) + 1,
         is_official: true,
+        billing_hint: None,
         cli_available: true,
         limit_entry,
         guard_blocked_reason: None,
@@ -67,8 +68,7 @@ fn mk_candidate(
     }
 }
 
-/// A line offering several generations of one tier defaults to the newest;
-/// the older one is only a fallback when the line does not have the new one.
+/// Older models of a tier are fallbacks when the newest is unavailable.
 #[test]
 fn newest_generation_of_a_tier_wins_when_the_line_offers_it() {
     let mut both = mk_candidate(0, "claude", "p-both", "claude-opus-4-6", Some(10.0), None);

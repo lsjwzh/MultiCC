@@ -1,15 +1,16 @@
 {
-  "source": "https://github.com/zexadev/gemini-web2api-go",
-  "version": "v4.37.0",
+  "source": "https://github.com/lsjwzh/gemini-web2api-go",
+  "upstream": "https://github.com/zexadev/gemini-web2api-go",
+  "version": "v4.37.0-multicc.1",
   "license": "MIT",
   "assets": {
     "darwin-arm64": {
-      "url": "https://github.com/zexadev/gemini-web2api-go/releases/download/v4.37.0/gemini-web2api-go_v4.37.0_darwin_arm64",
-      "sha256": "8bcadf9a398c14c20663e7712ccf652775f4a84dacedccdcbf7db92ac6e91f82"
+      "url": "https://github.com/lsjwzh/gemini-web2api-go/releases/download/v4.37.0-multicc.1/gemini-web2api-go_v4.37.0-multicc.1_darwin_arm64",
+      "sha256": "dbdedd3ce219585bc46822da5c640579a22eaa5c68ce2dfd50f1235ad1b5c581"
     },
     "darwin-x64": {
-      "url": "https://github.com/zexadev/gemini-web2api-go/releases/download/v4.37.0/gemini-web2api-go_v4.37.0_darwin_amd64",
-      "sha256": "6c5088aa96e4839f3a0d59080b01e333d3d87aa199ff99c8f4b734872042d265"
+      "url": "https://github.com/lsjwzh/gemini-web2api-go/releases/download/v4.37.0-multicc.1/gemini-web2api-go_v4.37.0-multicc.1_darwin_amd64",
+      "sha256": "f7efeb1146e03fd621d134257bcc174b18bb68b11d0617f8922decd8314108f9"
     }
   }
 }

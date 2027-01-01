@@ -2,7 +2,7 @@
 
 在本机原生运行 gemini-web2api 的 MultiCC 常驻插件：插件拉起包内附带的原生二进制处理全部业务请求，并负责启停、探活、状态汇总和告警。
 
-服务本体是上游 [gemini-web2api-go](https://github.com/zexadev/gemini-web2api-go) 的官方原生二进制（MIT 许可证，版本与校验值见 `bundled-binaries.json`，由 `scripts/build.sh` 从上游 Release 拉取并校验后放入 `bin/<os>-<arch>/`，与插件二进制并排）。插件进程作为父进程拉起它、监督存活、把它的输出落到 `server.log`；业务请求（`/v1/*`、`/admin/api/*`）全部由它在本机处理，本插件不做模型处理。
+服务本体是 [lsjwzh/gemini-web2api-go](https://github.com/lsjwzh/gemini-web2api-go)（fork 自 [zexadev/gemini-web2api-go](https://github.com/zexadev/gemini-web2api-go)）的原生二进制（MIT 许可证，版本与校验值见 `bundled-binaries.json`，由 `scripts/build.sh` 从 Release 拉取并校验后放入 `bin/<os>-<arch>/`，与插件二进制并排）。插件进程作为父进程拉起它、监督存活、把它的输出落到 `server.log`；业务请求（`/v1/*`、`/admin/api/*`）全部由它在本机处理，本插件不做模型处理。
 
 数据落在插件数据目录的 `gemini.db`（与二进制同进程本地打开，不再经过 Docker 卷）。
 
@@ -90,6 +90,16 @@ MultiCC 经 `MULTICC_PLUGIN_DATA_DIR` 给出，默认 `~/.multicc/plugins-data/g
 注意：服务进程是本插件的子进程，插件退出（含 MultiCC 重启、停用插件）会一并停掉它，新常驻进程拉起后自动重新拉起。要保持停机，在面板点「停止服务」（监督循环会保持停机不再拉起，直到点「启动服务」）。
 
 ## 构建、测试、本机安装
+
+普通构建会下载并校验清单中的预编译 Web2API。开发本地 Web2API-Go 修复版时，设置
+`GEMINI_WEB2API_GO_SRC` 指向 Go 源码目录，构建脚本会把该源码编译后放进同一个插件包：
+
+```sh
+GEMINI_WEB2API_GO_SRC=/path/to/gemini-web2api-go scripts/build.sh
+```
+
+未设置该变量时仍使用 `bundled-binaries.json` 中的 Release 和 SHA256 校验。
+
 
 ```sh
 cargo test            # 纯逻辑单测（配置、服务进程参数、URL 脱敏、命令分发）

@@ -480,6 +480,29 @@ pub fn request(op: &str, input: &str) -> Result<String, String> {
     serde_json::to_string(&plan(op, &input)?).map_err(|e| e.to_string())
 }
 
+/// A lane's conversation belongs to the account that started it. When the
+/// session moves to another account on that lane (the user picks one, or smart
+/// routing lands on one) the conversation ids are dropped: the next turn starts
+/// a fresh conversation and the continuity prompt carries the context over.
+pub fn drop_lane_conversation(record: &mut Value, lane: &str) {
+    if record["cli"] == lane {
+        record["cliSessionId"] = Value::Null;
+        record["nativePromptLedger"] = Value::Null;
+        if let Some(entries) = record.as_object_mut() {
+            entries.retain(|key, _| key != "_streamSessionId");
+        }
+    }
+    if let Some(state) = record
+        .get_mut("cliStates")
+        .and_then(Value::as_object_mut)
+        .and_then(|states| states.get_mut(lane))
+        .and_then(Value::as_object_mut)
+    {
+        state.insert("cliSessionId".into(), Value::Null);
+        state.insert("streamSessionId".into(), Value::Null);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,5 +599,45 @@ mod tests {
         malformed["subagentChange"] = json!("cleared");
         let notice = plan("switchNotice", &malformed).unwrap();
         assert!(notice["chat"].get("subagentChange").is_none());
+    }
+}
+
+#[cfg(test)]
+mod account_line_tests {
+    use super::*;
+
+    #[test]
+    fn dropping_a_lanes_conversation_clears_only_that_lane() {
+        let mut record = json!({
+            "cli": "agy",
+            "cliSessionId": "conv-a",
+            "nativePromptLedger": {"turn": 1},
+            "_streamSessionId": "stream-a",
+            "cliStates": {
+                "agy": {"cliSessionId": "conv-a", "streamSessionId": "stream-a", "extra": 1},
+                "claude": {"cliSessionId": "conv-c"}
+            }
+        });
+        drop_lane_conversation(&mut record, "agy");
+        assert!(record["cliSessionId"].is_null());
+        assert!(record["nativePromptLedger"].is_null());
+        assert!(record.get("_streamSessionId").is_none());
+        assert!(record["cliStates"]["agy"]["cliSessionId"].is_null());
+        assert!(record["cliStates"]["agy"]["streamSessionId"].is_null());
+        assert_eq!(record["cliStates"]["agy"]["extra"], json!(1));
+        assert_eq!(
+            record["cliStates"]["claude"]["cliSessionId"],
+            json!("conv-c")
+        );
+
+        // A lane that is not the session's current lane keeps its live ids.
+        let mut other = json!({
+            "cli": "claude",
+            "cliSessionId": "conv-c",
+            "cliStates": {"agy": {"cliSessionId": "conv-a"}}
+        });
+        drop_lane_conversation(&mut other, "agy");
+        assert_eq!(other["cliSessionId"], json!("conv-c"));
+        assert!(other["cliStates"]["agy"]["cliSessionId"].is_null());
     }
 }

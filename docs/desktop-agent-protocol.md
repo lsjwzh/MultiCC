@@ -256,9 +256,9 @@ Chrome 不支持 `attachToBrowserTarget` 时 lane 退回 `shared` 模式（原�
 | code | 含义 | 调用方该做什么 |
 |---|---|---|
 | `chrome_unavailable` | Chrome 没在听 / 地址不对（没有弹窗） | 可随时重试 |
-| `chrome_rejected` | Chrome 拒绝了握手（通常是用户点了拒绝） | 告诉用户；进入冷却 |
+| `chrome_rejected` | Chrome 拒绝了握手（通常是用户点了拒绝） | 告诉用户处理授权，然后立即重试 |
 | `chrome_approval_timeout` | 默认 180s 内没人点允许（`MULTICC_CDP_APPROVAL_TIMEOUT_SECS`） | 同上 |
-| `chrome_cooldown` | 上次被拒/超时后的冷却期（30s 起按次数加倍，上限 10 分钟），带 `retryAfterMs` | 别循环重试——那正是「刚拒绝又弹出来」；用户说「我去点」时带 `force` |
+| `chrome_cooldown` | 旧版本可能返回的授权冷却错误 | 当前本机 Chrome 连接不再设置冷却，确认授权状态后可立即重试 |
 | `bad-request` | 参数错、非本机 Chrome、lane 名不合法 | 修请求；这是唯一允许回退直连的拒绝 |
 | `cdp-upstream-closed` / `cdp-lane-released` | 已就绪后上游断开 / lane 被释放 | 重新 attach |
 | `cdp-target-busy`（CDP error） | 租约冲突 | 自己开新 tab |

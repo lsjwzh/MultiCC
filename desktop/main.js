@@ -188,8 +188,22 @@ function wireSecurity(win) {
       if (!isAllowedPage(url)) event.preventDefault();
     });
   }
-  // No geolocation/camera/notifications prompts from a local tool UI.
-  win.webContents.session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+  // The voice composer captures audio in the renderer with getUserMedia. Keep
+  // that one capability available for our own loopback page. All other web
+  // permissions remain denied, and camera requests are never accepted.
+  const isOwnMicrophoneRequest = (wc, permission, details = {}) => {
+    if (permission !== 'media' || !isAllowedPage(wc?.getURL?.())) return false;
+    const mediaTypes = Array.isArray(details.mediaTypes) ? details.mediaTypes : [];
+    return mediaTypes.length === 0 || (mediaTypes.includes('audio') && !mediaTypes.includes('video'));
+  };
+  const permissionSession = win.webContents.session;
+  permissionSession.setPermissionRequestHandler((wc, permission, callback, details) => {
+    callback(isOwnMicrophoneRequest(wc, permission, details));
+  });
+  permissionSession.setPermissionCheckHandler((wc, permission, requestingOrigin, details) => {
+    if (requestingOrigin && requestingOrigin !== currentOrigin) return false;
+    return isOwnMicrophoneRequest(wc, permission, details);
+  });
 }
 
 // ── Error page ──────────────────────────────────────────────────────────────

@@ -310,3 +310,29 @@ test('unconfigured model, errors and retry retain existing topics without a retr
   await new Promise(setImmediate);
   assert.equal(controller.result().state, 'ready');
 });
+
+test('custom clustering overrides inline aiTopic and recluster posts strategy without immediate inference', async () => {
+  const overridden = topicFolders(
+    { overrideInline: true, groups: [{ name: '开发实现', ids: ['t7'] }], ungrouped: [] },
+    folders,
+    'Waiting',
+    [{ id: 't7', title: 'Export records', aiTopic: 'Orders' }],
+  );
+  assert.deepEqual(overridden, [{ id: 'topic:开发实现', name: '开发实现', ids: ['t7'] }]);
+  const calls = [];
+  const controller = topicSync({
+    api: async (path, body) => {
+      calls.push({ path, body });
+      return { state: 'pending', remaining: 2, groups: [], ungrouped: [] };
+    },
+    active: () => true,
+    repaint() {},
+    schedule: () => 1,
+  });
+  const ok = await controller.recluster({ presetId: 'stage', customPrompt: '' });
+  assert.equal(ok, true);
+  assert.deepEqual(calls, [{
+    path: '/api/air/topics',
+    body: { presetId: 'stage', customPrompt: '', recluster: true, infer: false },
+  }]);
+});

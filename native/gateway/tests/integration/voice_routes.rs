@@ -1,5 +1,4 @@
 //! Pure-Rust (`--no-node`) integration coverage for voice REST routes:
-//!   POST/OPTIONS          /api/voice/refine
 //!   POST/OPTIONS          /api/voice/feedback
 //!   POST/OPTIONS          /api/voice/confirm
 //!   POST/OPTIONS          /api/voice/progress-summary
@@ -222,19 +221,7 @@ async fn voice_settings_vocab_hotwords_readiness_and_validations() {
         json!({ "ok": true })
     );
 
-    // Empty-input fast paths on refine / confirm / progress-summary.
-    let refine_empty = gateway
-        .request(Method::POST, "/api/voice/refine")
-        .json(&json!({ "raw": "   " }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(refine_empty.status(), 200);
-    assert_eq!(
-        refine_empty.json::<Value>().await.unwrap(),
-        json!({ "ok": true, "text": "", "ms": 0 })
-    );
-
+    // Empty-input fast paths on confirm / progress-summary.
     let confirm_empty = gateway
         .request(Method::POST, "/api/voice/confirm")
         .json(&json!({ "text": "  " }))
@@ -296,7 +283,6 @@ async fn voice_test_sse_and_options_allow_lists() {
     assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
 
     for (path, allow) in [
-        ("/api/voice/refine", "POST"),
         ("/api/voice/feedback", "POST"),
         ("/api/voice/confirm", "POST"),
         ("/api/voice/progress-summary", "POST"),
@@ -318,11 +304,10 @@ async fn voice_test_sse_and_options_allow_lists() {
         );
     }
 
-    assert_eq!(
-        gateway
-            .send(Method::GET, "/api/voice/refine")
-            .await
-            .status(),
-        404
-    );
+    for method in [Method::GET, Method::POST] {
+        assert_eq!(
+            gateway.send(method, "/api/voice/refine").await.status(),
+            404
+        );
+    }
 }

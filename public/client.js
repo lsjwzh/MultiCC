@@ -1191,552 +1191,202 @@ term.onResize(() => {
 /* ── Start (moved to end of file, after all const declarations) ── */
 // see bottom of file
 
-/* ── Voice Input (Whisper STT via MediaRecorder) ── */
-const micBtn    = document.getElementById('mic-btn');
+/* ── Voice Input (one-shot clip -> POST /api/voice/stt) ── */
+const micBtn = document.getElementById('mic-btn');
 const micStatus = document.getElementById('mic-status');
-let mediaRecorder   = null;
-let audioChunks     = [];
-let isRecording     = false;
+const vhHud = document.getElementById('voice-hud');
+const vhText = document.getElementById('vh-raw-text');
+const vhStatus = document.getElementById('vh-status-text');
+const vhCancel = document.getElementById('vh-cancel');
+const vhInsert = document.getElementById('vh-insert');
+let mediaRecorder = null;
+let audioChunks = [];
 let recordingStream = null;
+let isRecording = false;
+let voiceUploading = false;
+let pendingVoiceText = '';
+let nativeRecordingCancelled = false;
 
-// Voice panel elements
-const voicePanel   = document.getElementById('voice-panel');
-const vpRaw        = document.getElementById('vp-raw');
-const vpRefined    = document.getElementById('vp-refined');
-const vpStatus     = document.getElementById('vp-status');
-const vpUseRaw     = document.getElementById('vp-use-raw');
-const vpUseRefined = document.getElementById('vp-use-refined');
-const vpCancel     = document.getElementById('vp-cancel');
-
-let _vpRefinedFinal = '';  // tracks last fully-streamed AI text
-
-function closeVoicePanel() {
-  voicePanel.classList.remove('open');
+function voiceCopy(key, fallback) {
+  return typeof t === 'function' ? t(key) : fallback;
 }
 
-function sendVoiceText(text, raw, refined) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: 'input', data: text }));
-  }
-  // Save feedback (server ignores if userFinal === refined)
-  fetch(withToken(`/api/voice/feedback`), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ raw, refined, userFinal: text }),
-  }).catch(() => {});
-  closeVoicePanel();
+function setVoiceHudStatus(text, done = false) {
+  if (vhStatus) vhStatus.textContent = text;
+  vhHud?.classList.toggle('done', done);
 }
 
-async function fetchRefined(raw) {
-  console.log('[voice-client] fetchRefined called, raw length:', raw.length);
-  vpStatus.textContent = t('termProcessing');
-  vpRefined.value = '';
-  vpRefined.placeholder = t('termAiProcessing');
-  _vpRefinedFinal = '';
-  const timingInfo = {};
-  const vpTimingEl = document.getElementById('vp-timing');
-  if (vpTimingEl) vpTimingEl.textContent = '';
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => {
-    console.warn('[voice-client] AbortController timeout fired (75s)');
-    controller.abort();
-  }, 75000);
-  try {
-    const fetchStart = Date.now();
-    console.log('[voice-client] Sending POST /api/voice/refine ...');
-    const res = await fetch(withToken(`/api/voice/refine`), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ raw }),
-      signal: controller.signal,
-    });
-    console.log('[voice-client] Response received, status:', res.status, 'ok:', res.ok);
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || data.text || `HTTP ${res.status}`);
-
-    timingInfo.frontend_total = Date.now() - fetchStart;
-    if (typeof data.ms === 'number') timingInfo.server_total = data.ms;
-    vpRefined.value = data.ok && typeof data.text === 'string' ? data.text : '';
-    _vpRefinedFinal = vpRefined.value;
-    console.log('[voice-client] Timing info:', timingInfo);
-    if (vpRefined.value.trim()) {
-      vpStatus.textContent = t('termDoneCheck');
-    } else if (!data.ok) {
-      vpStatus.textContent = `⚠ ${data.text || t('termFailedShort')}`;
-    } else {
-      vpStatus.textContent = `⚠ ${t('termAiNoResult')}`;
-    }
-    vpRefined.placeholder = t('termAiEditableDone');
-    if (vpTimingEl) {
-      const labels = [];
-      if (timingInfo.server_total != null) labels.push(t('termTimingServer', { s: (timingInfo.server_total / 1000).toFixed(1) }));
-      if (timingInfo.frontend_total != null) labels.push(t('termTimingTotal', { s: (timingInfo.frontend_total / 1000).toFixed(1) }));
-      vpTimingEl.textContent = labels.join(' | ');
-    }
-  } catch (e) {
-    console.error('[voice-client] fetchRefined error:', e.name, e.message, e);
-    if (e.name === 'AbortError') {
-      vpStatus.textContent = `⚠ ${t('termTimeoutShort')}`;
-    } else {
-      vpStatus.textContent = `⚠ ${t('termFailedShort')}`;
-    }
-    vpRefined.placeholder = t('termAiEditableFailed');
-  } finally {
-    clearTimeout(timeoutId);
-    console.log('[voice-client] fetchRefined finished. Final status:', vpStatus.textContent);
-  }
+function setVoiceHudText(text) {
+  if (vhText) vhText.textContent = text || '';
 }
 
-function showVoicePanel(rawText) {
-  vpRaw.value = rawText;
-  vpRefined.value = '';
-  vpRefined.placeholder = t('termClickRefineHint');
-  vpStatus.textContent = '';
-  _vpRefinedFinal = '';
-  voicePanel.classList.add('open');
-  // No longer auto-refine — user clicks the button when ready
+function openVoiceHud() {
+  vhHud?.classList.add('open');
+  setVoiceHudText('');
+  setVoiceHudStatus(voiceCopy('termListening', '录音中…'));
 }
 
-vpUseRaw.addEventListener('click', () => {
-  sendVoiceText(vpRaw.value, vpRaw.value, _vpRefinedFinal);
-});
+function closeVoiceHud() {
+  vhHud?.classList.remove('open', 'done');
+  setVoiceHudText('');
+  pendingVoiceText = '';
+}
 
-vpUseRefined.addEventListener('click', () => {
-  // If AI hasn't been run yet, trigger it first
-  if (!vpRefined.value.trim() && vpRaw.value.trim()) {
-    fetchRefined(vpRaw.value);
-    return;
-  }
-  sendVoiceText(vpRefined.value, vpRaw.value, _vpRefinedFinal);
-});
+function stopVoiceTracks() {
+  recordingStream?.getTracks?.().forEach(track => track.stop());
+  recordingStream = null;
+}
 
-vpCancel.addEventListener('click', closeVoicePanel);
+const hasNativeVoiceBridge = !!(window.MultiCCBridge && window.MultiCCBridge.isAvailable?.());
 
-voicePanel.addEventListener('click', (e) => {
-  if (e.target === voicePanel) closeVoicePanel();
-});
-
-// ── Native bridge callbacks (Android WebView) ──
-const _hasNativeBridge = !!(window.MultiCCBridge && window.MultiCCBridge.isAvailable());
-
-let _bridgeRecTimeout = null;
-
-// Called when Java confirms recording started
-window.__multiccRecStarted = () => {
-  console.log('[voice-bridge] recording started on native side');
-};
-
-// Called when recording file is ready — fetch it via localhost URL
+window.__multiccRecStarted = () => {};
 window.__multiccRecReady = async () => {
-  clearTimeout(_bridgeRecTimeout);
   isRecording = false;
-  micBtn.classList.remove('active');
-  micStatus.textContent = t('termRecognizing');
+  micBtn?.classList.remove('active');
   try {
-    const resp = await fetch('http://localhost/__recording');
-    const blob = await resp.blob();
-    if (blob.size > 0) {
-      uploadAudioForSTT(blob);
-    } else {
-      micStatus.textContent = t('termRecordingEmpty');
-      setTimeout(() => { micStatus.textContent = ''; }, 3000);
+    const response = await fetch('http://localhost/__recording');
+    const blob = await response.blob();
+    if (nativeRecordingCancelled) {
+      nativeRecordingCancelled = false;
+      closeVoiceHud();
+      return;
     }
-  } catch (e) {
-    console.error('[voice-bridge] fetch recording error:', e);
-    micStatus.textContent = t('termGetRecordingFailed', { msg: e.message });
-    setTimeout(() => { micStatus.textContent = ''; }, 4000);
+    await uploadAudioForSTT(blob);
+  } catch (error) {
+    showVoiceError(error);
   }
 };
-
-window.__multiccRecError = (msg) => {
-  clearTimeout(_bridgeRecTimeout);
+window.__multiccRecError = message => {
   isRecording = false;
-  micBtn.classList.remove('active');
-  micStatus.textContent = t('termRecordingError', { msg });
-  console.error('[voice-bridge] error:', msg);
-  setTimeout(() => { micStatus.textContent = ''; }, 4000);
+  micBtn?.classList.remove('active');
+  showVoiceError(new Error(message || 'recording failed'));
 };
 
 function startRecording() {
-  if (_hasNativeBridge) {
-    window.MultiCCBridge.startRecording();
-    isRecording = true;
-    micBtn.classList.add('active');
-    micStatus.textContent = t('termRecording');
+  if (isRecording || voiceUploading) return;
+  openVoiceHud();
+  micBtn?.classList.add('active');
+  if (hasNativeVoiceBridge) {
+    try {
+      window.MultiCCBridge.startRecording();
+      isRecording = true;
+      micStatus.textContent = voiceCopy('voiceRecordingHint', '录音中，点击结束。');
+    } catch (error) {
+      showVoiceError(error);
+    }
     return;
   }
-
-  // Browser recording via getUserMedia
+  if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    showVoiceError(new Error(voiceCopy('termRecordUnsupported', '当前环境不支持录音')));
+    return;
+  }
   audioChunks = [];
   const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
     ? 'audio/webm;codecs=opus'
     : MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '';
-
   navigator.mediaDevices.getUserMedia({ audio: true }).then(stream => {
     recordingStream = stream;
-    const options = mimeType ? { mimeType } : {};
-    mediaRecorder = new MediaRecorder(stream, options);
-
-    mediaRecorder.ondataavailable = (e) => {
-      if (e.data.size > 0) audioChunks.push(e.data);
+    mediaRecorder = new MediaRecorder(stream, mimeType ? { mimeType } : {});
+    mediaRecorder.ondataavailable = event => {
+      if (event.data?.size) audioChunks.push(event.data);
     };
-
-    mediaRecorder.onstop = () => {
-      if (recordingStream) {
-        recordingStream.getTracks().forEach(t => t.stop());
-        recordingStream = null;
-      }
+    mediaRecorder.onerror = event => showVoiceError(event.error || new Error('recording failed'));
+    mediaRecorder.onstop = async () => {
       const blob = new Blob(audioChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
       audioChunks = [];
-      if (blob.size > 0) {
-        uploadAudioForSTT(blob);
-      }
+      stopVoiceTracks();
+      if (blob.size) await uploadAudioForSTT(blob);
     };
-
     mediaRecorder.start();
     isRecording = true;
-    micBtn.classList.add('active');
-    micStatus.textContent = t('termRecording');
-  }).catch(err => {
-    console.error('[voice] getUserMedia error:', err);
-    micStatus.textContent = t('termMicError', { msg: err.message });
-    setTimeout(() => { micStatus.textContent = ''; }, 3000);
-  });
+    micStatus.textContent = voiceCopy('voiceRecordingHint', '录音中，点击结束。');
+  }).catch(showVoiceError);
 }
 
 function stopRecording() {
-  if (_hasNativeBridge && isRecording) {
-    micStatus.textContent = t('termProcessing');
-    // Timeout: if Java callback never fires, reset state
-    _bridgeRecTimeout = setTimeout(() => {
-      if (isRecording) {
-        isRecording = false;
-        micBtn.classList.remove('active');
-        micStatus.textContent = t('termRecordingTimeout');
-        setTimeout(() => { micStatus.textContent = ''; }, 3000);
-      }
-    }, 15000);
-    try { window.MultiCCBridge.stopRecording(); } catch (e) {
-      clearTimeout(_bridgeRecTimeout);
-      isRecording = false;
-      micBtn.classList.remove('active');
-      micStatus.textContent = t('termStopFailed', { msg: e.message });
-      setTimeout(() => { micStatus.textContent = ''; }, 3000);
-    }
+  if (!isRecording) return;
+  micBtn?.classList.remove('active');
+  micStatus.textContent = voiceCopy('voiceTranscribing', '转写中…');
+  if (hasNativeVoiceBridge) {
+    try { window.MultiCCBridge.stopRecording(); } catch (error) { showVoiceError(error); }
     return;
   }
-  if (mediaRecorder && mediaRecorder.state !== 'inactive') {
-    mediaRecorder.stop();
-  }
   isRecording = false;
-  micBtn.classList.remove('active');
-  micStatus.textContent = '';
+  if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+}
+
+function showVoiceError(error) {
+  isRecording = false;
+  micBtn?.classList.remove('active', 'processing');
+  micStatus.textContent = `${voiceCopy('voiceTranscribeFailed', '转写失败')} ${error?.message || ''}`.trim();
+  setVoiceHudStatus(micStatus.textContent, true);
+  setTimeout(() => { if (micStatus) micStatus.textContent = ''; }, 4000);
 }
 
 async function uploadAudioForSTT(blob) {
-  micBtn.classList.add('processing');
-  micStatus.textContent = t('termRecognizing');
+  if (!blob?.size || voiceUploading) return '';
+  voiceUploading = true;
+  micBtn?.classList.add('processing');
+  micStatus.textContent = voiceCopy('voiceTranscribing', '转写中…');
+  setVoiceHudStatus(micStatus.textContent);
   try {
     const formData = new FormData();
     formData.append('file', blob, 'recording.webm');
-    const res = await fetch(withToken(`/api/voice/stt`), { method: 'POST', body: formData });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    const response = await fetch(withToken('/api/voice/stt'), { method: 'POST', body: formData });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || result.text || `HTTP ${response.status}`);
+    pendingVoiceText = (result.text || '').trim();
+    if (!pendingVoiceText) {
+      setVoiceHudStatus(voiceCopy('voiceEmpty', '没有识别到语音内容'), true);
+      micStatus.textContent = voiceCopy('voiceEmpty', '没有识别到语音内容');
+      return '';
+    }
+    setVoiceHudText(pendingVoiceText);
+    setVoiceHudStatus(voiceCopy('voiceTranscribeDone', '识别完成'), true);
     micStatus.textContent = '';
-    if (data.text && data.text.trim()) {
-      showVoicePanel(data.text.trim());
-    } else {
-      micStatus.textContent = t('termNoSpeech');
-      setTimeout(() => { micStatus.textContent = ''; }, 3000);
-    }
-  } catch (err) {
-    console.error('[voice] STT upload error:', err);
-    micStatus.textContent = t('termRecognitionFailed', { msg: err.message });
-    setTimeout(() => { micStatus.textContent = ''; }, 4000);
+    return pendingVoiceText;
+  } catch (error) {
+    showVoiceError(error);
+    return '';
   } finally {
-    micBtn.classList.remove('processing');
+    voiceUploading = false;
+    micBtn?.classList.remove('processing');
   }
 }
 
-/* ── Streaming voice (real-time ASR: 边说边出字 + 停顿自动 refine) ──
- *
- * UX: no modal. A floating HUD (#voice-hud) sits above the input area and
- * updates live during streaming. Every VAD-closed segment (each pause) fires
- * an auto-refine that overwrites the previous one — so the user sees the
- * cleanest-so-far corrected text drift into place while they keep talking.
- *
- * State machine per session:
- *   raw     = last full transcript from onText(text, true|false)
- *   partial = interim delta (rendered greyed out; not sent to refine)
- *   final   = raw at last VAD segment close; refine input
- *   refined = last successful refine result; sent when user hits 发送
- *
- * Auto-refine is debounced 250ms after each `isFinal` so machine-gun VAD
- * segments (silence blips inside one thought) don't spam the backend, and
- * any in-flight refine is aborted when a new segment closes.
- */
-let _asrCfg = null;          // d.asr from /api/settings/voice
-let _voiceLang = 'zh';
-let _voiceStream = null;
-let _streamingActive = false;
-
-// HUD elements
-const vhHud       = document.getElementById('voice-hud');
-const vhRawText   = document.getElementById('vh-raw-text');
-const vhRefText   = document.getElementById('vh-refined-text');
-const vhStatusEl  = document.getElementById('vh-status-text');
-const vhCancelBtn = document.getElementById('vh-cancel');
-const vhSendBtn   = document.getElementById('vh-send');
-
-// Streaming session state (reset on each open)
-let _hudRawFinal = '';       // committed transcript (from isFinal=true events)
-let _hudRawPartial = '';     // interim hypothesis (rendered greyed-out)
-let _hudRefined = '';        // last successful refine result
-let _hudRefineAbort = null;  // AbortController for in-flight refine
-let _hudRefineTimer = null;  // debounce timer between VAD close and refine start
-let _hudRefineSeq = 0;       // guard for out-of-order refine responses
-
-fetch(withToken('/api/settings/voice'))
-  .then(r => r.json())
-  .then(d => { _asrCfg = d.asr || null; _voiceLang = d.whisperLanguage || 'zh'; })
-  .catch(() => {});
-
-function streamingAvailable() {
-  const s = _asrCfg && _asrCfg.status;
-  return !!(s && (s.local?.ready || s.openai?.ready || s.volcano?.ready || s.funasr?.ready));
-}
-
-function _hudRenderRaw() {
-  // Committed text in white, partial in grey-italic (via .vh-partial span).
-  const committed = _hudRawFinal || '';
-  const partial = _hudRawPartial || '';
-  if (committed || partial) {
-    vhRawText.innerHTML = '';
-    if (committed) {
-      vhRawText.appendChild(document.createTextNode(committed));
-    }
-    if (partial) {
-      const s = document.createElement('span');
-      s.className = 'vh-partial';
-      s.textContent = (committed ? ' ' : '') + partial;
-      vhRawText.appendChild(s);
-    }
-  } else {
-    vhRawText.innerHTML = `<span class="vh-partial">${escapeHtml(t('termListening'))}</span>`;
-  }
-}
-
-function _hudSetStatus(text, cls) {
-  vhStatusEl.textContent = text;
-  vhHud.classList.remove('refining', 'done');
-  if (cls) vhHud.classList.add(cls);
-}
-
-function _hudReset() {
-  _hudRawFinal = '';
-  _hudRawPartial = '';
-  _hudRefined = '';
-  _hudRefineSeq++;                                    // invalidate any pending response
-  if (_hudRefineAbort) { try { _hudRefineAbort.abort(); } catch (_) {} _hudRefineAbort = null; }
-  if (_hudRefineTimer) { clearTimeout(_hudRefineTimer); _hudRefineTimer = null; }
-  vhHud.classList.remove('has-refined', 'refining', 'done');
-  vhRefText.textContent = '';
-  _hudRenderRaw();
-}
-
-// Fire an AI refine on the committed transcript so far. Debounced 250ms after
-// a VAD close so blip-segments coalesce; a fresh call aborts any in-flight
-// refine so the user only ever sees the latest correction.
-function _hudScheduleRefine() {
-  if (_hudRefineTimer) { clearTimeout(_hudRefineTimer); _hudRefineTimer = null; }
-  const raw = (_hudRawFinal || '').trim();
-  if (!raw) return;
-  _hudRefineTimer = setTimeout(() => {
-    _hudRefineTimer = null;
-    _hudRunRefine(raw);
-  }, 250);
-}
-
-async function _hudRunRefine(raw) {
-  if (_hudRefineAbort) { try { _hudRefineAbort.abort(); } catch (_) {} }
-  const seq = ++_hudRefineSeq;
-  const ctrl = new AbortController();
-  _hudRefineAbort = ctrl;
-  vhHud.classList.add('refining');
-  try {
-    const res = await fetch(withToken('/api/voice/refine'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ raw }),
-      signal: ctrl.signal,
-    });
-    const data = await res.json();
-    if (seq !== _hudRefineSeq) return;                // stale response, another refine already superseded
-    if (data.ok && typeof data.text === 'string' && data.text.trim()) {
-      _hudRefined = data.text.trim();
-      vhRefText.textContent = _hudRefined;
-      vhHud.classList.add('has-refined');
-    }
-  } catch (e) {
-    if (e.name !== 'AbortError') console.warn('[voice-hud] refine failed:', e.message);
-  } finally {
-    if (_hudRefineAbort === ctrl) _hudRefineAbort = null;
-    if (seq === _hudRefineSeq) vhHud.classList.remove('refining');
-  }
-}
-
-async function startStreamingVoice() {
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  let wsUrl;
-  try { wsUrl = await window.multiccWsUrl(`${proto}//${location.host}/ws/voice`); }
-  catch (_) { return; }
-
-  _hudReset();
-  vhHud.classList.add('open');
-  _hudSetStatus(t('termListening'));
-  micBtn.classList.add('active');
-  _streamingActive = true;
-  isRecording = true;
-
-  _voiceStream = new VoiceStream({
-    wsUrl,
-    provider: 'auto',
-    lang: _voiceLang,
-    onText: (full, isFinal) => {
-      // With the local SenseVoice+VAD backend, every emit is a segment final
-      // (isFinal=true). Cloud providers still stream partials; treat them as
-      // interim text until they promote to final.
-      if (isFinal) {
-        _hudRawFinal = full;
-        _hudRawPartial = '';
-        _hudRenderRaw();
-        _hudScheduleRefine();
-      } else {
-        _hudRawPartial = full.startsWith(_hudRawFinal) ? full.slice(_hudRawFinal.length) : full;
-        _hudRenderRaw();
-      }
-    },
-    onDone: (finalText) => {
-      // Server closed the ASR upstream. If any text landed, mark 完成; else 空.
-      const text = (finalText || _hudRawFinal || '').trim();
-      _streamingActive = false;
-      isRecording = false;
-      micBtn.classList.remove('active');
-      if (text) _hudSetStatus(t('termRecognizedRefining'), 'done');
-      else      _hudSetStatus(t('termNoSpeech'), 'done');
-    },
-    onError: (msg) => {
-      _hudSetStatus('⚠ ' + msg, 'done');
-      _streamingActive = false;
-      isRecording = false;
-      micBtn.classList.remove('active');
-    },
-  });
-  _voiceStream.start().catch(err => {
-    _hudSetStatus('⚠ ' + (err.message || t('termStartFailed')), 'done');
-    _streamingActive = false;
-    isRecording = false;
-    micBtn.classList.remove('active');
-  });
-}
-
-// Stop listening but keep the HUD visible so a late refine can still complete
-// before the user hits 发送.
-function stopStreamingVoice() {
-  _hudSetStatus(t('termRecognizing'));
-  micBtn.classList.remove('active');
-  if (_voiceStream) { try { _voiceStream.stop(); } catch (_) {} }
-  _streamingActive = false;
-  isRecording = false;
-}
-
-// Commit whatever we have: prefer refined text, fall back to raw. Always give
-// the pending refine one last flush chance for the last utterance.
-async function commitStreamingVoice() {
-  // stop the mic if still open, and wait a tick for any late final
-  if (_voiceStream) { try { _voiceStream.stop(); } catch (_) {} }
-  _streamingActive = false;
-  isRecording = false;
-  micBtn.classList.remove('active');
-  _hudSetStatus(t('termRecognizing'));
-
-  // Wait up to 800ms for the last VAD-closed segment to land after stop() —
-  // SenseVoice needs ~100-200ms to decode the trailing chunk when the user
-  // hits 发送 without finishing the pause.
-  const rawBefore = _hudRawFinal;
-  const t0 = Date.now();
-  while (Date.now() - t0 < 800) {
-    await new Promise(r => setTimeout(r, 80));
-    if (_hudRawFinal !== rawBefore) break;             // last final landed
-  }
-
-  // Flush any debounced refine timer now, or wait for the in-flight refine.
-  if (_hudRefineTimer) {
-    clearTimeout(_hudRefineTimer); _hudRefineTimer = null;
-    const raw = (_hudRawFinal || '').trim();
-    if (raw) await _hudRunRefine(raw);
-  } else if (_hudRefineAbort) {
-    const waitStart = Date.now();
-    while (_hudRefineAbort && Date.now() - waitStart < 3000) {
-      await new Promise(r => setTimeout(r, 80));
-    }
-  }
-
-  const text = (_hudRefined || _hudRawFinal || '').trim();
-  const raw = (_hudRawFinal || '').trim();
-  vhHud.classList.remove('open');
-  if (!text) return;
-
+function insertVoiceTextIntoTerminal(text) {
+  const value = (text || pendingVoiceText || '').trim();
+  if (!value) return;
   if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: 'input', data: text }));
+    ws.send(JSON.stringify({ type: 'input', data: value }));
   }
-  // Feedback (server ignores if userFinal === refined).
-  fetch(withToken('/api/voice/feedback'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ raw, refined: _hudRefined, userFinal: text }),
-  }).catch(() => {});
+  closeVoiceHud();
 }
 
-function cancelStreamingVoice() {
-  if (_voiceStream) { try { _voiceStream.abort ? _voiceStream.abort() : _voiceStream.stop(); } catch (_) {} }
-  _streamingActive = false;
+vhCancel?.addEventListener('click', () => {
+  nativeRecordingCancelled = hasNativeVoiceBridge && isRecording;
+  if (isRecording && hasNativeVoiceBridge) {
+    try { window.MultiCCBridge.stopRecording(); } catch (_) {}
+  } else if (isRecording && mediaRecorder?.state !== 'inactive') {
+    mediaRecorder.stop();
+  }
   isRecording = false;
-  micBtn.classList.remove('active');
-  _hudReset();
-  vhHud.classList.remove('open');
-}
+  stopVoiceTracks();
+  micBtn?.classList.remove('active', 'processing');
+  if (micStatus) micStatus.textContent = '';
+  closeVoiceHud();
+});
+vhInsert?.addEventListener('click', () => insertVoiceTextIntoTerminal());
 
-vhCancelBtn.addEventListener('click', cancelStreamingVoice);
-vhSendBtn.addEventListener('click', () => { commitStreamingVoice(); });
-
-const _canLegacyRecord = _hasNativeBridge || (typeof MediaRecorder !== 'undefined' && !!navigator.mediaDevices);
-const _canStream = !!(navigator.mediaDevices && window.AudioWorkletNode && window.VoiceStream && !_hasNativeBridge);
-
-// Diagnostic: put the resolved decision on the mic button title AND log to console
-// so users hitting the wrong branch (e.g. cached-old-code, no worklet, http-only)
-// can tell at a glance instead of guessing.
-console.log('[voice] canStream=%s canLegacyRecord=%s hasNativeBridge=%s',
-  _canStream, _canLegacyRecord, _hasNativeBridge);
-
-if (!_canLegacyRecord && !_canStream) {
-  micBtn.disabled = true;
-  micBtn.title = t('termRecordUnsupported');
-} else {
-  micBtn.title = t('termVoiceInput');
-  micBtn.onclick = () => {
-    // Real-time streaming when a provider is configured; otherwise legacy upload.
-    const useStream = _canStream && streamingAvailable();
-    console.log('[voice] mic click: useStream=%s streamingActive=%s isRecording=%s',
-      useStream, _streamingActive, isRecording);
-    if (useStream) {
-      if (_streamingActive) commitStreamingVoice();
-      else startStreamingVoice();
-      return;
-    }
-    if (isRecording) stopRecording();
-    else startRecording();
-  };
+if (micBtn) {
+  const canRecord = hasNativeVoiceBridge || (typeof MediaRecorder !== 'undefined' && !!navigator.mediaDevices?.getUserMedia);
+  if (!canRecord) {
+    micBtn.disabled = true;
+    micBtn.title = voiceCopy('termRecordUnsupported', '当前环境不支持录音');
+  } else {
+    micBtn.title = voiceCopy('termVoiceInput', '语音输入');
+    micBtn.onclick = () => { if (isRecording) stopRecording(); else startRecording(); };
+  }
 }
 
 /* ── File Attachment ── */

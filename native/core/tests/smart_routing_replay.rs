@@ -4,15 +4,15 @@
 //!
 //! Point `MULTICC_ROUTING_TRACE_DIR` at a directory of chat-history JSONL
 //! files. Without the variable the test is a no-op so CI stays green without
-//! private data. A trace is an approximation: it carries no timestamps or full
-//! limit entries, so quota health is rebuilt from `remainingPercent`.
+//! private data. Traces lack full limit entries, so quota health is approximated
+//! from `remainingPercent`.
 
 use multicc_core::intelligence_catalog;
 use multicc_core::route_health::RouteHealthSignal;
 use multicc_core::smart_routing::{
-    select_best, ExternalVerdict, PreviousTurn, SmartCandidateInput, SmartPick, SmartPreference,
-    SmartSelectRequest, TaskEvalInput, TaskTier, TierNudge, DEFAULT_CROSS_CLI_PENALTY,
-    DEFAULT_STICKY_HYSTERESIS,
+    select_best, Billing, ExternalVerdict, PreviousTurn, SmartCandidateInput, SmartPick,
+    SmartPreference, SmartSelectRequest, TaskEvalInput, TaskTier, TierNudge,
+    DEFAULT_CROSS_CLI_PENALTY, DEFAULT_STICKY_HYSTERESIS,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -625,6 +625,10 @@ fn candidate_from_trace(v: &Value, pos: usize) -> Result<SmartCandidateInput, &'
             .get("isOfficial")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        billing_hint: v
+            .get("billingHint")
+            .and_then(Value::as_str)
+            .and_then(Billing::parse),
         cli_available: true,
         limit_entry,
         guard_blocked_reason,

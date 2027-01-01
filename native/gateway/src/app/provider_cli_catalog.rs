@@ -151,6 +151,7 @@ async fn opencode(home: &Path) -> Result<(Value, &'static str, bool), &'static s
 
 pub(super) async fn query(
     home: &Path,
+    root: &Path,
     catalog: Catalog,
     refresh: bool,
 ) -> Result<Value, &'static str> {
@@ -224,6 +225,18 @@ pub(super) async fn query(
         }
     };
     if valid {
+        // Keep a copy on disk: smart routing picks on the request path and
+        // cannot spawn a CLI to learn which models a lane still accepts.
+        if vendor.is_some() {
+            if let Some(rows) = models.as_array() {
+                multicc_core::lane_models::save_listing(
+                    root,
+                    catalog.slug(),
+                    rows,
+                    crate::app::now_ms() as f64,
+                );
+            }
+        }
         *cached = Some((Instant::now(), models.clone()));
     }
     Ok(json!({"models":models,"source":source,"cached":false}))

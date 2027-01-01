@@ -215,6 +215,29 @@ fn query_one(
     })
 }
 
+/// Reuse the balance endpoint's single-flight query and cache writer. A failed
+/// poll must not turn every routing decision into another network request.
+pub(crate) fn refresh_for_routing(app: &Arc<App>, cli: &str, id: &str) {
+    use std::time::{Duration, Instant};
+    static TRIES: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let Ok(mut tries) = TRIES.get_or_init(Default::default).lock() else {
+        return;
+    };
+    tries.retain(|_, at| at.elapsed() < Duration::from_secs(60));
+    let key = format!("{}:{cli}:{id}", app.data_root.display());
+    if tries.contains_key(&key) {
+        return;
+    }
+    tries.insert(key, Instant::now());
+    drop(tries);
+    tokio::spawn(query_one(
+        Arc::clone(app),
+        cli.to_owned(),
+        id.to_owned(),
+        true,
+    ));
+}
+
 async fn fetch_one(
     app: Arc<App>,
     app_type: String,

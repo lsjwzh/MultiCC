@@ -191,6 +191,10 @@ pub struct AuxModelSpec {
     pub relative_cost: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub efforts: Vec<String>,
+    /// Quota left in this model's own bucket, when the line's models draw on
+    /// different ones (agy: Gemini models apart from Claude and GPT models).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_percent: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -214,6 +218,21 @@ pub struct AuxCandidateSpec {
     pub health_note: Option<String>,
     #[serde(default)]
     pub models: Vec<AuxModelSpec>,
+    /// How the line is charged: a plan's window quota, or a balance drawn down per token.
+    #[serde(default)]
+    pub billing: Billing,
+    /// The windows behind `remaining_percent`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_windows: Vec<QuotaWindow>,
+    /// Money left, on a line charged per token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<Balance>,
+    /// The reading is older than the freshness window, so usage may have grown since.
+    #[serde(default)]
+    pub quota_stale: bool,
+    /// How old the reading is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_age_ms: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

@@ -7,6 +7,7 @@
 library;
 
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -256,28 +257,77 @@ class _RunChipState extends State<RunChip> {
     final label = selection != null
         ? _autoLabel(cli, selection, live)
         : _fixedLabel(cli, _withActualRoute(runtime, live, pending));
-    final chip = _chip(
-      context: context,
-      cli: cli,
-      label: label,
-      pending: pending,
+    if (selection?.isSmart != true) {
+      return _boundedChip(
+        context: context,
+        cli: cli,
+        label: label,
+        pending: pending,
+      );
+    }
+    final nudge = SmartTierNudgeControl(
+      value: live.smartTierNudge,
+      onChanged: live.sessionGone || live.pendingSmartTierNudgeUpdate != null
+          ? null
+          : (next) => _updateNudge(live, next),
     );
-    if (selection?.isSmart != true) return chip;
-    return Wrap(
-      spacing: 6,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      children: [
-        chip,
-        SmartTierNudgeControl(
-          value: live.smartTierNudge,
-          onChanged:
-              live.sessionGone || live.pendingSmartTierNudgeUpdate != null
-              ? null
-              : (next) => _updateNudge(live, next),
-        ),
-      ],
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (!constraints.hasBoundedWidth) {
+          return Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _chip(
+                context: context,
+                cli: cli,
+                label: label,
+                pending: pending,
+              ),
+              const SizedBox(width: 6),
+              nudge,
+            ],
+          );
+        }
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Flexible(
+              child: _boundedChip(
+                context: context,
+                cli: cli,
+                label: label,
+                pending: pending,
+              ),
+            ),
+            const SizedBox(width: 6),
+            nudge,
+          ],
+        );
+      },
     );
   }
+
+  Widget _boundedChip({
+    required BuildContext context,
+    required SessionCli cli,
+    required String label,
+    required bool pending,
+  }) => LayoutBuilder(
+    builder: (context, chipConstraints) {
+      final requested = widget.maxLabelWidth ?? 240.0;
+      final chrome = (widget.compact ? 14.0 : 38.0) + (pending ? 62.0 : 0.0);
+      final available = chipConstraints.hasBoundedWidth
+          ? math.max(40.0, chipConstraints.maxWidth - chrome)
+          : requested;
+      return _chip(
+        context: context,
+        cli: cli,
+        label: label,
+        pending: pending,
+        maxLabelWidth: math.min(requested, available),
+      );
+    },
+  );
 
   /// 会话记录里 provider 为空（旧任务 / 起点没落盘）时，胶囊不能就此说成「官方 ·
   /// 默认」：历史里的路由事件已经告诉了这个会话真正跑过哪条线路与模型
@@ -383,6 +433,7 @@ class _RunChipState extends State<RunChip> {
     required SessionCli cli,
     required String label,
     required bool pending,
+    double? maxLabelWidth,
   }) {
     final color = cliBrandColor(cli);
     const pendingColor = Color(0xFFbd842e);
@@ -413,7 +464,7 @@ class _RunChipState extends State<RunChip> {
                 const SizedBox(width: 4),
                 MarqueeText(
                   text: label,
-                  maxWidth: widget.maxLabelWidth ?? 240,
+                  maxWidth: maxLabelWidth ?? widget.maxLabelWidth ?? 240,
                   style: const TextStyle(
                     color: Color(0xFF233249),
                     fontSize: 11,

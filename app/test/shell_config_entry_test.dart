@@ -15,6 +15,7 @@ import 'package:multicc_app/services/chat_service.dart';
 import 'package:multicc_app/services/settings_service.dart';
 import 'package:multicc_app/widgets/input_bar.dart';
 import 'package:multicc_app/widgets/run_config/run_config_sheet.dart';
+import 'package:multicc_app/widgets/run_config/smart_tier_nudge_control.dart';
 
 class HiddenExecutionManager extends SessionManager {
   HiddenExecutionManager(SettingsService settings) : super(settings: settings);
@@ -158,9 +159,20 @@ void main() {
               child: const MaterialApp(home: Scaffold(body: InputBar())),
             ),
           );
-          final up = find.widgetWithText(ChoiceChip, t('airTierNudgeUp'));
-          final down = find.widgetWithText(ChoiceChip, t('airTierNudgeDown'));
-          expect(tester.widget<ChoiceChip>(down).selected, isTrue);
+          final up = find.byKey(SmartTierNudgeControl.upKey);
+          final down = find.byKey(SmartTierNudgeControl.downKey);
+          expect(
+            find.descendant(of: down, matching: find.text(t('airTierNudgeDown'))),
+            findsOneWidget,
+          );
+          expect(
+            find.descendant(of: up, matching: find.text('↑')),
+            findsOneWidget,
+          );
+          expect(
+            tester.getSize(find.byType(SmartTierNudgeControl)).height,
+            lessThanOrEqualTo(26),
+          );
           await tester.enterText(
             find.byKey(const Key('chat-message-input')),
             '升档后发送',
@@ -176,11 +188,27 @@ void main() {
           patchResponse.complete(http.Response('{"smartTierNudge":"up"}', 200));
           await tester.pump();
           expect(chat.sent, ['升档后发送']);
-          expect(tester.widget<ChoiceChip>(up).selected, isTrue);
+          expect(
+            find.descendant(of: up, matching: find.text(t('airTierNudgeUp'))),
+            findsOneWidget,
+          );
+          expect(
+            find.descendant(of: down, matching: find.text('↓')),
+            findsOneWidget,
+          );
           persisted = null;
           await chat.refreshPendingConfiguration();
           await tester.pump();
-          expect(tester.widget<ChoiceChip>(up).selected, isFalse);
+          expect(
+            find.descendant(of: up, matching: find.text('↑')),
+            findsOneWidget,
+          );
+          expect(
+            find.descendant(of: down, matching: find.text('↓')),
+            findsOneWidget,
+          );
+          expect(find.text(t('airTierNudgeUp')), findsNothing);
+          expect(find.text(t('airTierNudgeDown')), findsNothing);
         } finally {
           await tester.pumpWidget(const SizedBox.shrink());
           chat.dispose();
@@ -192,6 +220,67 @@ void main() {
           if (request.method == 'PATCH') {
             sentPatch.add(jsonDecode(request.body));
             return patchResponse.future;
+          }
+          return http.Response(jsonEncode({'smartTierNudge': persisted}), 200);
+        }
+        return http.Response('{}', 200);
+      }),
+    );
+  });
+
+  testWidgets('320px 窄屏下智能池与升/降档微胶囊保持单行且不溢出', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 640);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    SharedPreferences.setMockInitialValues({
+      'multicc_host': 'http://127.0.0.1:1',
+    });
+    final settings = await SettingsService.getInstance();
+    final manager = HiddenExecutionManager(settings);
+    final chat = SmartTierChat(settings: settings);
+    String? persisted;
+
+    await http.runWithClient(
+      () async {
+        try {
+          await chat.refreshPendingConfiguration();
+          await tester.pumpWidget(
+            MultiProvider(
+              providers: [
+                ChangeNotifierProvider<SessionManager>.value(value: manager),
+                ChangeNotifierProvider<ChatProvider>.value(value: chat),
+              ],
+              child: const MaterialApp(home: Scaffold(body: InputBar())),
+            ),
+          );
+          final band = find.byKey(const Key('chat-composer-band'));
+          final nudge = find.byType(SmartTierNudgeControl);
+          expect(tester.getSize(nudge).height, lessThanOrEqualTo(26));
+          expect(tester.getSize(band).height, lessThanOrEqualTo(42));
+          expect(tester.getRect(nudge).right, lessThanOrEqualTo(320));
+          expect(tester.takeException(), isNull);
+
+          // 选中升档展开文字后仍在同一行且无溢出（窄屏下 RunChip 跑马灯会循环滚动，
+          // 用定长 pump 推进 150ms 展开动画，不能用 pumpAndSettle）。
+          persisted = 'up';
+          await tester.tap(find.byKey(SmartTierNudgeControl.upKey));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 200));
+          expect(find.text(t('airTierNudgeUp')), findsOneWidget);
+          expect(tester.getSize(band).height, lessThanOrEqualTo(42));
+          expect(tester.getRect(nudge).right, lessThanOrEqualTo(320));
+          expect(tester.takeException(), isNull);
+        } finally {
+          await tester.pumpWidget(const SizedBox.shrink());
+          chat.dispose();
+          manager.dispose();
+        }
+      },
+      () => MockClient((request) async {
+        if (request.url.path == '/api/sessions/smart-chat') {
+          if (request.method == 'PATCH') {
+            return http.Response(jsonEncode({'smartTierNudge': persisted}), 200);
           }
           return http.Response(jsonEncode({'smartTierNudge': persisted}), 200);
         }

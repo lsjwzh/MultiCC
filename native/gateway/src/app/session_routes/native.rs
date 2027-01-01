@@ -588,23 +588,7 @@ fn apply_preferences(home: &Path, record: &mut Value, body: &Value) -> Result<()
             let prev = record["cliAccounts"][lane].clone();
             let next = existing.get(lane).cloned().unwrap_or(Value::Null);
             if prev != next {
-                if record["cli"] == lane {
-                    record["cliSessionId"] = Value::Null;
-                    record["nativePromptLedger"] = Value::Null;
-                    record
-                        .as_object_mut()
-                        .expect("session")
-                        .remove("_streamSessionId");
-                }
-                if let Some(state) = record
-                    .get_mut("cliStates")
-                    .and_then(Value::as_object_mut)
-                    .and_then(|states| states.get_mut(lane))
-                    .and_then(Value::as_object_mut)
-                {
-                    state.insert("cliSessionId".into(), Value::Null);
-                    state.insert("streamSessionId".into(), Value::Null);
-                }
+                multicc_core::cli_switch_runtime::drop_lane_conversation(record, lane);
             }
         }
         if existing.is_empty() {

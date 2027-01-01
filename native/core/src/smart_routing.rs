@@ -20,11 +20,14 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
 mod aux_eval;
+mod billing;
 mod demand;
+#[cfg(test)]
+mod line_facts_tests;
 mod quota_health;
 mod selector;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 mod types;
 
 pub use self::aux_eval::{
@@ -32,9 +35,11 @@ pub use self::aux_eval::{
     build_aux_eval_prompt, failover_inherited_verdict, inherited_verdict, parse_aux_eval_response,
     should_break_cache_lock, AuxGate, LinePolicy,
 };
+pub use self::billing::{billing_of, provider_billing_hint, Balance, Billing};
 pub use self::demand::evaluate_task;
 pub use self::quota_health::{
     agy_all_buckets_exhausted, agy_bucket_for_model, evaluate_quota_health, QuotaHealth,
+    QuotaWindow,
 };
 pub use self::selector::{
     build_routing_trace, select_best, select_best_json, SkippedCandidate, SmartCandidateInput,
@@ -51,15 +56,19 @@ pub use self::types::{
 use self::aux_eval::{
     aux_route_kind_label, capability_shortfall, default_complexity_for_tier, escalation_bar,
     extract_first_json_object, normalize_aux_effort, normalize_domain_str, parse_tier_str,
-    previous_turn_score, CapabilityShortfall, DirectVeto, ESCALATION_MIN_GAIN,
+    previous_turn_score, quota_label, CapabilityShortfall, DirectVeto, ESCALATION_MIN_GAIN,
 };
+#[allow(unused_imports)]
+use self::billing::{billing_without_id, summary_balance};
 #[allow(unused_imports)]
 use self::demand::{
     contains_any_owned, count_matches_owned, evaluate_task_from_aux, evaluate_task_inherited,
     evaluate_task_local, tier_score_bounds,
 };
 #[allow(unused_imports)]
-use self::quota_health::{bucket_matches_group, estimate_window_duration_ms};
+use self::quota_health::{
+    bucket_matches_group, estimate_window_duration_ms, line_quota_health, model_quota_health,
+};
 #[allow(unused_imports)]
 use self::selector::{
     candidate_efforts, candidate_models, default_cross_cli_penalty, default_hysteresis,

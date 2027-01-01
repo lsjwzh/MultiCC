@@ -304,6 +304,8 @@ pub(super) fn choose_smart(
                 effort,
                 priority,
                 is_official,
+                billing_hint: field(Some(c), "provider")
+                    .and_then(smart_routing::provider_billing_hint),
                 cli_available: true,
                 limit_entry,
                 guard_blocked_reason,

@@ -1339,10 +1339,9 @@ where
     }
 }
 
-/// Codex official-account dictation turn: buffers 16kHz PCM16 and posts WAV
-/// clips to the ChatGPT `/backend-api/transcribe` endpoint. Partial results
-/// follow the same pause/interval heuristic as the Whisper WS fallback; an
-/// unimplemented upstream surfaces as an explicit WS error on the final clip.
+/// Codex official-account dictation turn (ChatGPT voice-button model):
+/// buffers 16kHz PCM16 while recording and posts the complete WAV clip once
+/// on `stop` to the ChatGPT `/backend-api/transcribe` endpoint.
 pub(super) async fn run_codex_turn<S>(
     app: &std::sync::Arc<App>,
     client_ws: &mut WebSocketStream<S>,
@@ -1372,201 +1371,89 @@ where
     let mut pending_byte: Option<u8> = None;
     let mut pcm_buf: Vec<u8> = Vec::new();
     let mut has_speech = false;
-    let mut last_transcribed_len: usize = 0;
-    let mut last_text = String::new();
-    let mut silent_ms: u64 = 0;
-    let mut speech_since_last_pause = false;
-
-    type CodexTask = (
-        usize,
-        bool,
-        tokio::task::JoinHandle<Result<String, codex_transcribe::CodexTranscribeError>>,
-    );
-    let mut inflight: Option<CodexTask> = None;
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_dispatch_at = tokio::time::Instant::now();
 
     async fn transcribe_pcm_codex(
         target: &codex_transcribe::CodexTranscribeTarget,
         pcm: &[u8],
     ) -> Result<String, codex_transcribe::CodexTranscribeError> {
-        let trimmed = trim_pcm16_silence(pcm, WHISPER_WS_SAMPLE_RATE);
-        if trimmed.is_empty() {
-            return Ok(String::new());
-        }
-        let wav = pcm16_to_wav(WHISPER_WS_SAMPLE_RATE, trimmed);
+        let wav = pcm16_to_wav(WHISPER_WS_SAMPLE_RATE, pcm);
         codex_transcribe::transcribe_target_audio(target, "audio/wav", &wav).await
     }
 
     loop {
-        tokio::select! {
-            result = async {
-                (&mut inflight.as_mut().expect("guarded by if").2).await
-            }, if inflight.is_some() => {
-                let (snap_len, is_pause_final, _) = inflight.take().expect("guarded by if");
-                match result {
-                    Ok(Ok(text)) => {
-                        last_transcribed_len = snap_len;
-                        if !text.is_empty() {
-                            last_text = text.clone();
-                            let kind = if is_pause_final { "final" } else { "partial" };
-                            if client_ws
-                                .send(Message::Text(
-                                    json!({"type": kind, "text": text}).to_string().into(),
-                                ))
-                                .await
-                                .is_err()
+        match client_ws.next().await {
+            Some(Ok(Message::Binary(raw))) => {
+                let aligned = align_pcm16(&mut pending_byte, &raw);
+                if !aligned.is_empty() {
+                    if !has_speech && pcm16_has_speech(&aligned) {
+                        has_speech = true;
+                    }
+                    if pcm_buf.len().saturating_add(aligned.len()) <= WHISPER_WS_MAX_PCM_BYTES {
+                        pcm_buf.extend_from_slice(&aligned);
+                    }
+                }
+            }
+            Some(Ok(Message::Text(text))) => {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+                    match parsed.get("type").and_then(Value::as_str) {
+                        Some("stop") => {
+                            let mut final_text = String::new();
+                            if has_speech && !pcm_buf.is_empty() {
+                                match transcribe_pcm_codex(&target, &pcm_buf).await {
+                                    Ok(text) => final_text = text,
+                                    Err(err) => {
+                                        return send_ws_error(client_ws, err.code, &err.message)
+                                            .await;
+                                    }
+                                }
+                            }
+                            if !final_text.is_empty()
+                                && client_ws
+                                    .send(Message::Text(
+                                        json!({"type": "final", "text": final_text})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await
+                                    .is_err()
                             {
                                 return false;
                             }
+                            return client_ws
+                                .send(Message::Text(
+                                    json!({"type": "done", "text": final_text})
+                                        .to_string()
+                                        .into(),
+                                ))
+                                .await
+                                .is_ok();
                         }
-                    }
-                    Ok(Err(err)) => {
-                        eprintln!(
-                            "[multicc/voice] codex partial transcription failed: {} {}",
-                            err.code, err.message
-                        );
-                    }
-                    Err(_) => {}
-                }
-            }
-            _ = tick.tick() => {
-                if inflight.is_none() && has_speech && pcm_buf.len() > last_transcribed_len {
-                    let new_bytes = pcm_buf.len() - last_transcribed_len;
-                    let pause_ready = speech_since_last_pause && silent_ms >= WHISPER_WS_PAUSE_MS;
-                    let periodic_ready = new_bytes >= WHISPER_WS_MIN_NEW_BYTES
-                        && last_dispatch_at.elapsed() >= Duration::from_millis(WHISPER_WS_PARTIAL_INTERVAL_MS);
-                    if pause_ready || periodic_ready {
-                        if pause_ready {
-                            speech_since_last_pause = false;
+                        Some("cancel") => {
+                            return client_ws
+                                .send(Message::Text(
+                                    json!({"type": "done", "text": "", "cancelled": true})
+                                        .to_string()
+                                        .into(),
+                                ))
+                                .await
+                                .is_ok();
                         }
-                        last_dispatch_at = tokio::time::Instant::now();
-                        let snap = pcm_buf.clone();
-                        let snap_len = snap.len();
-                        let target = target.clone();
-                        let task = tokio::spawn(async move {
-                            transcribe_pcm_codex(&target, &snap).await
-                        });
-                        inflight = Some((snap_len, pause_ready, task));
+                        Some("ping") => {
+                            let _ = client_ws
+                                .send(Message::Text(json!({"type": "pong"}).to_string().into()))
+                                .await;
+                        }
+                        _ => {}
                     }
                 }
             }
-            frame = client_ws.next() => {
-                match frame {
-                    Some(Ok(Message::Binary(raw))) => {
-                        let aligned = align_pcm16(&mut pending_byte, &raw);
-                        if !aligned.is_empty() {
-                            let chunk_ms = (aligned.len() as u64) * 1000 / ((WHISPER_WS_SAMPLE_RATE as u64) * 2);
-                            if pcm16_has_speech(&aligned) {
-                                has_speech = true;
-                                speech_since_last_pause = true;
-                                silent_ms = 0;
-                            } else if has_speech {
-                                silent_ms = silent_ms.saturating_add(chunk_ms.max(20));
-                            }
-                            if pcm_buf.len().saturating_add(aligned.len()) <= WHISPER_WS_MAX_PCM_BYTES {
-                                pcm_buf.extend_from_slice(&aligned);
-                            }
-                        }
-                    }
-                    Some(Ok(Message::Text(text))) => {
-                        if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
-                            match parsed.get("type").and_then(Value::as_str) {
-                                Some("stop") => {
-                                    let mut final_error: Option<codex_transcribe::CodexTranscribeError> = None;
-                                    if let Some((snap_len, _, handle)) = inflight.take() {
-                                        if snap_len == pcm_buf.len() {
-                                            match handle.await {
-                                                Ok(Ok(t)) => {
-                                                    last_transcribed_len = snap_len;
-                                                    if !t.is_empty() {
-                                                        last_text = t;
-                                                    }
-                                                }
-                                                Ok(Err(err)) => final_error = Some(err),
-                                                Err(_) => {}
-                                            }
-                                        } else {
-                                            handle.abort();
-                                        }
-                                    }
-                                    if has_speech && pcm_buf.len() > last_transcribed_len {
-                                        match transcribe_pcm_codex(&target, &pcm_buf).await {
-                                            Ok(t) => {
-                                                if !t.is_empty() {
-                                                    last_text = t;
-                                                }
-                                            }
-                                            Err(err) => {
-                                                if last_text.is_empty() {
-                                                    final_error = Some(err);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if last_text.is_empty() {
-                                        if let Some(err) = final_error {
-                                            return send_ws_error(client_ws, err.code, &err.message).await;
-                                        }
-                                    }
-                                    if !last_text.is_empty()
-                                        && client_ws
-                                            .send(Message::Text(
-                                                json!({"type": "final", "text": last_text})
-                                                    .to_string()
-                                                    .into(),
-                                            ))
-                                            .await
-                                            .is_err()
-                                    {
-                                        return false;
-                                    }
-                                    return client_ws
-                                        .send(Message::Text(
-                                            json!({"type": "done", "text": last_text})
-                                                .to_string()
-                                                .into(),
-                                        ))
-                                        .await
-                                        .is_ok();
-                                }
-                                Some("cancel") => {
-                                    if let Some((_, _, handle)) = inflight.take() {
-                                        handle.abort();
-                                    }
-                                    return client_ws
-                                        .send(Message::Text(
-                                            json!({"type": "done", "text": "", "cancelled": true})
-                                                .to_string()
-                                                .into(),
-                                        ))
-                                        .await
-                                        .is_ok();
-                                }
-                                Some("ping") => {
-                                    let _ = client_ws
-                                        .send(Message::Text(
-                                            json!({"type": "pong"}).to_string().into(),
-                                        ))
-                                        .await;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    Some(Ok(Message::Ping(payload))) => {
-                        let _ = client_ws.send(Message::Pong(payload)).await;
-                    }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
-                        if let Some((_, _, handle)) = inflight.take() {
-                            handle.abort();
-                        }
-                        return false;
-                    }
-                    _ => {}
-                }
+            Some(Ok(Message::Ping(payload))) => {
+                let _ = client_ws.send(Message::Pong(payload)).await;
             }
+            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                return false;
+            }
+            _ => {}
         }
     }
 }

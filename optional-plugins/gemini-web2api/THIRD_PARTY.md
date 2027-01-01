@@ -4,7 +4,7 @@
 
 | 组件 | 来源 | 版本 | 许可证 |
 |---|---|---|---|
-| `gemini-web2api`（原生服务二进制） | https://github.com/zexadev/gemini-web2api-go | v4.37.0（Release 资产，sha256 校验见 `bundled-binaries.json`） | MIT |
+| `gemini-web2api`（原生服务二进制） | https://github.com/lsjwzh/gemini-web2api-go（fork 自 https://github.com/zexadev/gemini-web2api-go） | v4.37.0-multicc.1（Release 资产，sha256 校验见 `bundled-binaries.json`） | MIT |
 
 插件进程在本地拉起该二进制处理全部业务请求（`/v1/*`、`/admin/api/*` 等）；本插件的 Rust 代码只负责拉起、监督存活、健康检查、状态汇总与 HTTP 转发。
 

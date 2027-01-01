@@ -49,6 +49,13 @@ pub(super) fn jobs_base_dir(root: &Path, session: &str) -> Result<PathBuf, Strin
     Ok(dir)
 }
 
+/// Auto-detachable commands always use capped, redacted capture. Return the
+/// same prefix as a foreground invocation, not the smaller background tail.
+pub(super) async fn foreground_output(path: &Path) -> String {
+    let bytes = tokio::fs::read(path).await.unwrap_or_default();
+    truncate_utf8_bytes(&bytes, MAX_OUTPUT_BYTES)
+}
+
 pub(super) async fn read_tail(path: &Path) -> (String, u64) {
     let read = async {
         let mut file = tokio::fs::File::open(path).await.ok()?;
@@ -195,9 +202,13 @@ pub(super) async fn cleanup_finished(dir: &Path, retention_ms: u64) {
         if now_ms().saturating_sub(end_ms) <= retention_ms {
             continue;
         }
-        for ext in ["json", "out.log", "err.log", "exit", "code"] {
-            let _ = tokio::fs::remove_file(dir.join(format!("{stem}.{ext}"))).await;
-        }
+        remove_artifacts(dir, &stem).await;
+    }
+}
+
+pub(super) async fn remove_artifacts(dir: &Path, id: &str) {
+    for ext in ["json", "out.log", "err.log", "exit", "code"] {
+        let _ = tokio::fs::remove_file(dir.join(format!("{id}.{ext}"))).await;
     }
 }
 

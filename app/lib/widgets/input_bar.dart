@@ -59,8 +59,8 @@ class _InputBarState extends State<InputBar> {
   final Set<UploadedAttachment> _replacingAttachments = {};
   bool _uploading = false;
 
-  // 语音输入（流式听写 /ws/voice，起不来回退整段 m4a → /api/voice/stt）。
-  // 这一套与目录快速新建共用同一个 [VoiceComposerController] —— 交互只有一份。
+  // 输入栏语音统一为本地整段录音 → /api/voice/stt。
+  // 实时语音通话由下面独立的 VoiceLaunchService 处理。
   late final VoiceComposerController _voice;
 
   // Commander 专属的「派发方式」四选一，按会话记住（web 端同一组下拉）。
@@ -73,6 +73,7 @@ class _InputBarState extends State<InputBar> {
     _voice = VoiceComposerController(
       settings: context.read<ChatProvider>().settings,
       target: _ctrl,
+      onSend: _sendVoiceTranscript,
     );
     // 录音/转写状态会改写输入框的边框色与提示语，所以整条输入条要跟着重建
     // （原先这些 setState 散在录音流程里，现在由控制器统一通知）。
@@ -93,6 +94,19 @@ class _InputBarState extends State<InputBar> {
 
   void _onVoiceChanged() {
     if (mounted) setState(() {});
+  }
+
+  Future<void> _sendVoiceTranscript() async {
+    if (!mounted) return;
+    final provider = context.read<ChatProvider>();
+    Session? active;
+    for (final session in context.read<SessionManager>().sessions) {
+      if (session.id == provider.sessionName) {
+        active = session;
+        break;
+      }
+    }
+    await _send(provider, commander: isCommanderSessionType(active?.type));
   }
 
   @override
@@ -595,9 +609,7 @@ class _InputBarState extends State<InputBar> {
                         settings: provider.settings,
                         busy: _replacingAttachments.contains(att),
                         onTap: () => _previewAttachment(att),
-                        onEdit: att.isImage
-                            ? () => _editAttachment(att)
-                            : null,
+                        onEdit: att.isImage ? () => _editAttachment(att) : null,
                         onRemove: () =>
                             setState(() => _attachments.remove(att)),
                       ),
@@ -623,8 +635,8 @@ class _InputBarState extends State<InputBar> {
                 ),
               ),
 
-            // Streaming voice dictation HUD — lives just above the input row so the
-            // live transcript is visible while the keyboard / send button stay usable.
+            // One-shot voice HUD. The transcript is shown only after /api/voice/stt
+            // returns, then the user can cancel, insert, or send it.
             if (_voice.showHud)
               Padding(
                 padding: const EdgeInsets.only(bottom: 6),
@@ -637,7 +649,8 @@ class _InputBarState extends State<InputBar> {
             ChatEmployeeMentions(
               controller: _ctrl,
               focusNode: _focusNode,
-              loadEmployees: () => EmployeeService(settings: provider.settings).list(),
+              loadEmployees: () =>
+                  EmployeeService(settings: provider.settings).list(),
             ),
             _ComposerBand(provider: provider),
             _composerCard(
@@ -784,8 +797,7 @@ class _InputBarState extends State<InputBar> {
                 ),
               ),
               const SizedBox(width: 4),
-              // Voice button — streaming /ws/voice dictation (falls back to the
-              // legacy m4a → /api/voice/stt flow when the socket is unavailable).
+              // Voice button — local clip recording followed by /api/voice/stt.
               VoiceMicButton(
                 key: const Key('chat-mic-button'),
                 controller: _voice,
@@ -856,8 +868,8 @@ class _ComposerBand extends StatelessWidget {
             cli: provider.pendingConfiguration.desiredCli(provider.cli),
             pending: provider.pendingConfiguration.value,
             settings: provider.settings,
-            // web 的 `max-width: min(68%, 320px)`；「下一轮生效」角标另占一截。
-            maxLabelWidth: (constraints.maxWidth * 0.68).clamp(80.0, 320.0),
+            // 配置带里 RunChip 会自行给右侧紧凑升/降档微胶囊让位，其余宽度全部留给线路名。
+            maxLabelWidth: (constraints.maxWidth - 40).clamp(80.0, 320.0),
           ),
         ),
       ),

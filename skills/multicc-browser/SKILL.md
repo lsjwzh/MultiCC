@@ -71,7 +71,7 @@ $MB close                                # 任务结束只关本次自己开的�
 - **主浏览器没在运行**：mbrowser 会用主 profile 在后台把它启动起来（macOS 用 `open -g`，不置前），再经网关连接。这就是「实在要启动 Chrome 也走主 profile」的默认做法。
 - **第一次连接**：Chrome 若弹出“允许远程调试？”，网关会先尝试用辅助功能自动点「允许」（通常 1~2 秒内自己消失）；等几秒没消失再告诉用户点一次。之后的命令、别的会话都复用这条已授权连接，不会再弹。
 - **报 `main_not_debuggable`**：主浏览器在运行但没开远程调试。请用户在主浏览器打开 `chrome://inspect/#remote-debugging`，勾选“Allow remote debugging for this browser instance”——只需一次，Chrome 重启后仍记得。不要为此退出、重启或强杀用户的浏览器。
-- **报 `chrome_rejected` / `chrome_approval_timeout` / `chrome_cooldown`**：用户拒绝了或没应答授权弹窗。别循环重试（那就是「刚拒绝又弹出来」），先问用户。
+- **报 `chrome_rejected` / `chrome_approval_timeout`**：提示用户处理 Chrome 授权后立即重试。当前本机 Chrome 连接不设置冷却。
 - **报 `gateway_unavailable`**：网关不在且找不到它的二进制；在 MultiCC 会话里运行 mbrowser，或设 `MULTICC_CDP_BIN`。主浏览器绝不绕过网关直连。
 - `tabs` 里标 `user` 的是用户自己的标签：只在用户明确要你看/操作某个已打开页面时用 `--tab` 指定它；不要关、不要导航走用户的标签。
 - `stop` 只停 mbrowser 自己的守护进程，**永远不会关闭主浏览器**；`start main --headed/--headless` 会被拒绝。

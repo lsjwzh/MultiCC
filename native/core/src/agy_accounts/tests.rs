@@ -672,3 +672,14 @@ fn account_name_index_resolves_pinned_active_local_and_fallback() {
     assert!(watched.contains(&meta_file(&home, a_id).unwrap()));
     let _ = fs::remove_dir_all(&home);
 }
+
+#[test]
+fn agy_account_lines_have_their_own_ids() {
+    let line = account_line_id("008c8b7ced2cdeb9");
+    assert_eq!(line, "agy-native:agy:008c8b7ced2cdeb9");
+    assert_eq!(line_account(&line), Some("008c8b7ced2cdeb9"));
+    // The bare lane line names no account, and neither does anything else.
+    assert_eq!(line_account("agy-native:agy"), None);
+    assert_eq!(line_account("agy-native:agy:not-an-account"), None);
+    assert_eq!(line_account("claude-official-008c8b7ced2cdeb9"), None);
+}

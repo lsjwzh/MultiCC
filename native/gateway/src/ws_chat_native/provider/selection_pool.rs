@@ -279,7 +279,10 @@ pub(super) fn load_limit_entries(root: &Path) -> Value {
     }
 }
 
-pub(super) fn effective_agy_account_id(home: &Path, record_json: &Value) -> Option<String> {
+pub(in crate::ws_chat_native) fn effective_agy_account_id(
+    home: &Path,
+    record_json: &Value,
+) -> Option<String> {
     record_json["cliAccounts"]["agy"]
         .as_str()
         .map(str::trim)
@@ -309,6 +312,24 @@ fn is_active_availability_block(entry: &Value, now: f64) -> bool {
     status.as_deref() == Some("rejected") && blocked_until.is_some_and(|until| until > now)
 }
 
+/// Only known direct balance sources are polled. A model name or an
+/// inferred pay-as-you-go label on another lane is not a balance endpoint.
+pub(super) fn needs_balance_refresh(
+    candidate: &multicc_core::smart_routing::SmartCandidateInput,
+    now: f64,
+) -> bool {
+    if candidate.billing_hint != Some(multicc_core::smart_routing::Billing::PayAsYouGo) {
+        return false;
+    }
+    let Some(entry) = &candidate.limit_entry else {
+        return true;
+    };
+    !is_active_availability_block(entry, now)
+        && entry["fetchedAt"]
+            .as_f64()
+            .is_none_or(|at| now - at >= 5.0 * 60_000.0)
+}
+
 pub(super) fn limit_entry_for_candidate(
     entries: &Value,
     home: &Path,
@@ -320,7 +341,16 @@ pub(super) fn limit_entry_for_candidate(
     let key = format!("{lane}:{provider_id}");
     let db_entry = entries
         .get("entries")
-        .and_then(|map| map.get(&key))
+        .and_then(|map| {
+            // Go used both spellings. Keep an exact failure/limit entry if
+            // present, and never share the plan reading with prepaid Zen.
+            map.get(&key).or_else(|| match (lane, provider_id) {
+                ("opencode", "opencode-native:opencodego") => {
+                    map.get("opencode:opencode-native:opencode-go")
+                }
+                _ => None,
+            })
+        })
         .cloned();
     if lane != "agy" {
         return db_entry;
@@ -330,7 +360,11 @@ pub(super) fn limit_entry_for_candidate(
             return Some(existing.clone());
         }
     }
-    let acct_id = effective_agy_account_id(home, record_json);
+    // A line that names an account reads that account; the bare line reads the
+    // one the session is on.
+    let acct_id = multicc_core::agy_accounts::line_account(provider_id)
+        .map(|account| account.to_owned())
+        .or_else(|| effective_agy_account_id(home, record_json));
     multicc_cli_relay::agy_quota::cached_limit_entry(home, acct_id.as_deref()).or(db_entry)
 }
 
@@ -1277,8 +1311,32 @@ pub(super) fn collect_agy_provider_info(
     home: &Path,
     record_json: &Value,
 ) -> (String, Vec<String>, bool) {
-    let active = effective_agy_account_id(home, record_json);
-    let (provider_name, is_official) = match active.as_deref() {
+    agy_provider_info(home, effective_agy_account_id(home, record_json).as_deref())
+}
+
+/// The agy accounts smart routing may land on: every logged-in account on this
+/// machine, the one the session is on first. Empty when none can be listed, and
+/// the caller keeps the bare line.
+pub(super) fn agy_pool_accounts(home: &Path, record_json: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = multicc_core::agy_accounts::list_accounts(home)
+        .into_iter()
+        .filter(|row| row["loggedIn"] != false)
+        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+        .filter(|id| multicc_core::agy_accounts::has_account(home, id))
+        .collect();
+    if let Some(effective) = effective_agy_account_id(home, record_json) {
+        if let Some(at) = ids.iter().position(|id| *id == effective) {
+            let first = ids.remove(at);
+            ids.insert(0, first);
+        }
+    }
+    ids
+}
+
+/// Display name, model ids and official flag of one agy account.
+pub(super) fn agy_provider_info(home: &Path, account: Option<&str>) -> (String, Vec<String>, bool) {
+    let active = account.map(str::trim).filter(|s| !s.is_empty());
+    let (provider_name, is_official) = match active {
         Some(acct_id) => {
             if let Some((label, _)) = multicc_core::agy_accounts::get_remote_account(home, acct_id)
             {
@@ -1310,21 +1368,74 @@ pub(super) fn collect_agy_provider_info(
         }
         None => ("Antigravity".to_string(), true),
     };
-    let key = active.unwrap_or_else(|| "__default__".to_string());
+    let key = active
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| "__default__".to_string());
     let cache_path = multicc_core::agy_accounts::account_root(home)
         .join("model-cache")
         .join(format!("{key}.json"));
     let mut models = Vec::new();
-    if let Ok(raw) = std::fs::read_to_string(&cache_path) {
-        if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-            if let Some(map) = parsed["models"].as_object() {
-                for model_id in map.keys() {
-                    push_unique_model(&mut models, model_id);
+    // A listing the vendor has had a week to change names in is no listing.
+    let listed = std::fs::metadata(&cache_path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|stamp| stamp.elapsed().ok())
+        .is_some_and(|age| age.as_millis() as f64 <= multicc_core::lane_models::LISTING_MAX_AGE_MS);
+    if listed {
+        if let Ok(raw) = std::fs::read_to_string(&cache_path) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                if let Some(map) = parsed["models"].as_object() {
+                    for model_id in map.keys() {
+                        push_unique_model(&mut models, model_id);
+                    }
                 }
             }
         }
     }
     (provider_name, models, is_official)
+}
+
+/// How long an account's model listing counts as current, and how long to wait
+/// before re-taking one that is not.
+const AGY_MODEL_LIST_FRESH_MS: u64 = 6 * 3_600_000;
+const AGY_MODEL_LIST_RETRY_MS: u64 = 10 * 60_000;
+
+/// An account the pool can route to launches with the models its listing names,
+/// so a listing older than a few hours is re-taken in the background, at most
+/// once per account every ten minutes. Nothing here blocks the routing.
+pub(super) async fn ensure_agy_model_cache(home: &Path, account: &str) {
+    let path = multicc_core::agy_accounts::account_root(home)
+        .join("model-cache")
+        .join(format!("{account}.json"));
+    let age_ms = |file: &Path| {
+        std::fs::metadata(file)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|stamp| stamp.elapsed().ok())
+            .map_or(u64::MAX, |age| age.as_millis() as u64)
+    };
+    if age_ms(&path) <= AGY_MODEL_LIST_FRESH_MS {
+        return;
+    }
+    static ASKED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let Ok(mut asked) = asked.lock() else {
+        return;
+    };
+    if asked
+        .get(account)
+        .is_some_and(|at| (at.elapsed().as_millis() as u64) < AGY_MODEL_LIST_RETRY_MS)
+    {
+        return;
+    }
+    asked.insert(account.to_owned(), std::time::Instant::now());
+    drop(asked);
+    let account = account.to_owned();
+    tokio::spawn(async move {
+        let _ = multicc_cli_relay::agy_catalog::resolve_models(Some(&account), true).await;
+    });
 }
 
 pub(super) fn load_base_quota_guard_config(root: &Path, now_ms: f64) -> V {
@@ -1335,6 +1446,9 @@ pub(super) fn load_base_quota_guard_config(root: &Path, now_ms: f64) -> V {
     multicc_core::quota_guard::Guard::new(Some(root.join("quota-guard.json")))
         .config(&js::from_serde(&Value::Object(env)), now_ms)
 }
+
+/// One line a selection row stands for: provider id, name, model, models, official.
+type PoolLine = (String, String, Option<String>, Vec<String>, bool);
 
 pub(super) fn quota_guard_blocked_reason(
     base_config: &V,
@@ -1403,10 +1517,11 @@ pub(super) fn build_smart_candidates_for_pool(
     let notes = multicc_core::route_health::active_context_notes(Some(root), now);
     let mut smart_cands = Vec::new();
     let list = stored_catalog(root).ok().flatten().unwrap_or_default();
-    let record_v = js::from_serde(record_json);
     let Some(rows) = selection["candidates"].as_array() else {
         return (notes, smart_cands);
     };
+    let mut next_extra_index = rows.len();
+    let mut agy_accounts = None;
     for (idx, row) in rows.iter().enumerate() {
         if row["enabled"] == false {
             continue;
@@ -1444,12 +1559,16 @@ pub(super) fn build_smart_candidates_for_pool(
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .map(ToOwned::to_owned);
-        let (provider_name, model, model_options, is_official) = match lane.as_str() {
+        // One selection row is one line, except agy: its row is the lane, and every
+        // account on this machine is a line of its own, as each Claude and Codex
+        // account already is. A session that sees only the account it is on
+        // never routes to another one that still has quota.
+        let lines: Vec<PoolLine> = match lane.as_str() {
             "claude" => {
                 let Ok(Some(config)) = lookup_claude_provider(root, home, &list, id) else {
                     continue;
                 };
-                match Provider::configured_claude(
+                let (name, model, models, official) = match Provider::configured_claude(
                     config.clone(),
                     id.to_owned(),
                     row_model.clone(),
@@ -1470,10 +1589,11 @@ pub(super) fn build_smart_candidates_for_pool(
                         true,
                     ),
                     Err(_) => continue,
-                }
+                };
+                vec![(id.to_owned(), name, model, models, official)]
             }
             "codex" => {
-                if id == "codex-official" {
+                let (name, model, models, official) = if id == "codex-official" {
                     let models = collect_codex_provider_models(&Value::Null, home, true);
                     let model = multicc_core::provider_catalog::resolve_codex_model(
                         home,
@@ -1496,14 +1616,36 @@ pub(super) fn build_smart_candidates_for_pool(
                         home, &config, official, row_model,
                     );
                     (name, model, models, official)
-                }
+                };
+                vec![(id.to_owned(), name, model, models, official)]
             }
             "agy" => {
-                if agy_unavailable(logins, home, &record_v) {
-                    continue;
+                let accounts =
+                    agy_accounts.get_or_insert_with(|| agy_pool_accounts(home, record_json));
+                if accounts.is_empty() {
+                    // The local-login toggle applies only to the machine's
+                    // default login. Never resurrect a signed-out pin as it.
+                    if logins.agy_disabled || effective_agy_account_id(home, record_json).is_some()
+                    {
+                        continue;
+                    }
+                    let (name, models, official) = collect_agy_provider_info(home, record_json);
+                    vec![(id.to_owned(), name, row_model, models, official)]
+                } else {
+                    accounts
+                        .iter()
+                        .map(|account| {
+                            let (name, models, official) = agy_provider_info(home, Some(account));
+                            (
+                                multicc_core::agy_accounts::account_line_id(account),
+                                name,
+                                row_model.clone(),
+                                models,
+                                official,
+                            )
+                        })
+                        .collect()
                 }
-                let (name, models, official) = collect_agy_provider_info(home, record_json);
-                (name, row_model, models, official)
             }
             other_lane => {
                 let native_name = multicc_core::provider_registry::NativeProviderLine::parse(id)
@@ -1519,63 +1661,96 @@ pub(super) fn build_smart_candidates_for_pool(
                 let official = multicc_core::provider_registry::NativeProviderLine::parse(id)
                     .is_some()
                     || provider_catalog::is_official_provider_id(other_lane, Some(&json!(id)));
-                (name, row_model, Vec::new(), official)
+                // A lane the pool otherwise draws as "(默认)" has real models the
+                // router can name; reading them from disk costs nothing per call.
+                let model_options = multicc_core::lane_models::native_line_models(
+                    root, home, other_lane, id, now as f64,
+                );
+                vec![(id.to_owned(), name, row_model, model_options, official)]
             }
         };
-        let entry = limit_entry_for_candidate(&snap_json, home, record_json, &lane, id, now);
-        let guard_blocked_reason = quota_guard_blocked_reason(
-            &base_guard_config,
-            &list,
-            &lane,
-            id,
-            entry.as_ref(),
-            now as f64,
-        );
-        let egress_key = if multicc_core::route_health::has_cooling_egress(Some(root), now) {
-            list.iter()
-                .find(|p| p["id"].as_str() == Some(id))
-                .map(|p| crate::ws_chat_native::network_guard::quick_egress_key(&lane, p))
-                .or_else(|| {
-                    Some(crate::ws_chat_native::network_guard::quick_egress_key(
-                        &lane,
-                        &Value::Null,
-                    ))
-                })
-        } else {
-            None
-        };
-        let route_health_sig = multicc_core::route_health::evaluate_route_with_egress(
-            Some(root),
-            &lane,
-            id,
-            None,
-            egress_key.as_deref(),
-            now,
-        );
-        let mut pool_models: Vec<String> = model.iter().cloned().collect();
-        pool_models.extend(model_options.iter().cloned());
-        let blocked_models =
-            multicc_core::route_health::blocked_models(Some(root), &lane, id, &pool_models, now);
-        smart_cands.push(multicc_core::smart_routing::SmartCandidateInput {
-            index: idx,
-            cli: lane,
-            provider_id: id.to_string(),
-            provider_name,
-            enabled: true,
-            model,
-            model_options,
-            auto_model: row["autoModel"] == true,
-            effort: row["effort"].as_str().map(ToOwned::to_owned),
-            priority: row["priority"].as_i64().unwrap_or(idx as i64 + 1),
-            is_official,
-            cli_available: true,
-            limit_entry: entry,
-            guard_blocked_reason,
-            in_flight_turns: 0,
-            claude_workflow: row["claudeWorkflow"].as_bool(),
-            route_health: Some(route_health_sig),
-            blocked_models,
-        });
+        for (at, (line_id, provider_name, model, model_options, is_official)) in
+            lines.into_iter().enumerate()
+        {
+            // The row's own index for its first line. Any further line of the
+            // row gets one past the selection: every candidate has an index of
+            // its own for the candidate table and the verdict that names it.
+            let index = if at == 0 {
+                idx
+            } else {
+                let i = next_extra_index;
+                next_extra_index += 1;
+                i
+            };
+            if attempted_providers.contains(&line_id) {
+                continue;
+            }
+            let entry =
+                limit_entry_for_candidate(&snap_json, home, record_json, &lane, &line_id, now);
+            let guard_blocked_reason = quota_guard_blocked_reason(
+                &base_guard_config,
+                &list,
+                &lane,
+                &line_id,
+                entry.as_ref(),
+                now as f64,
+            );
+            let egress_key = if multicc_core::route_health::has_cooling_egress(Some(root), now) {
+                list.iter()
+                    .find(|p| p["id"].as_str() == Some(&line_id))
+                    .map(|p| crate::ws_chat_native::network_guard::quick_egress_key(&lane, p))
+                    .or_else(|| {
+                        Some(crate::ws_chat_native::network_guard::quick_egress_key(
+                            &lane,
+                            &Value::Null,
+                        ))
+                    })
+            } else {
+                None
+            };
+            let route_health_sig = multicc_core::route_health::evaluate_route_with_egress(
+                Some(root),
+                &lane,
+                &line_id,
+                None,
+                egress_key.as_deref(),
+                now,
+            );
+            let mut pool_models: Vec<String> = model.iter().cloned().collect();
+            pool_models.extend(model_options.iter().cloned());
+            let blocked_models = multicc_core::route_health::blocked_models(
+                Some(root),
+                &lane,
+                &line_id,
+                &pool_models,
+                now,
+            );
+            let billing_hint = list
+                .iter()
+                .find(|p| p["id"] == line_id && p["appType"] == lane)
+                .and_then(multicc_core::smart_routing::provider_billing_hint);
+            smart_cands.push(multicc_core::smart_routing::SmartCandidateInput {
+                index,
+                cli: lane.clone(),
+                provider_id: line_id,
+                provider_name,
+                enabled: true,
+                model,
+                model_options,
+                auto_model: row["autoModel"] == true,
+                effort: row["effort"].as_str().map(ToOwned::to_owned),
+                priority: row["priority"].as_i64().unwrap_or(idx as i64 + 1),
+                is_official,
+                billing_hint,
+                cli_available: true,
+                limit_entry: entry,
+                guard_blocked_reason,
+                in_flight_turns: 0,
+                claude_workflow: row["claudeWorkflow"].as_bool(),
+                route_health: Some(route_health_sig),
+                blocked_models,
+            });
+        }
     }
     (notes, smart_cands)
 }
@@ -2096,6 +2271,9 @@ pub(super) fn choose(
                     effort: c["effort"].as_str().map(ToOwned::to_owned),
                     priority: c["priority"].as_i64().unwrap_or(idx as i64 + 1),
                     is_official: provider_official_flags.get(idx).copied().unwrap_or(false),
+                    billing_hint: providers.get(idx).and_then(Option::as_ref).and_then(|p| {
+                        multicc_core::smart_routing::provider_billing_hint(&p.provider)
+                    }),
                     cli_available: true,
                     limit_entry: entry,
                     guard_blocked_reason: (c["limitState"] == "exhausted")

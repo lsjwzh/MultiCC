@@ -2,6 +2,12 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.32 - Air voice workflows and smart routing updates (2026-12-31)
+
+- Improve Air task groups, voice dictation and composer workflows across web and Flutter clients, with updated localized catalogs and regression coverage.
+- Refine smart routing, provider balance and quota handling in the Rust gateway, including voice transcription and model catalog updates.
+- Add blocked AutoCommit guidance, local Web2API bundling support and more resilient local Chrome/CDP retries.
+
 ## v2.27.31 - AutoCommit deduplication and Air workspace improvements (2026-12-30)
 
 - Prevent AutoCommit from creating empty merge commits or repeatedly wrapping merge titles when branches already contain the same content. Fast-forward synchronization now avoids redundant history while preserving conflict and local-file protection.

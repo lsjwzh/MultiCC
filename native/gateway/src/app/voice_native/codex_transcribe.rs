@@ -6,9 +6,9 @@
 //! * borrowed/relayed Codex lines call the host's relay voice endpoint
 //!   `POST <relay base>/codex-proxy/<providerId>/voice/transcribe` with the
 //!   share credential from the imported provider record;
-//! * other custom Codex providers are tried through their configured upstream
-//!   (`/audio/transcriptions` for OpenAI-compatible relays, or `/transcribe`
-//!   for ChatGPT-backend-shaped mirrors).
+//! * custom/API-key Codex providers are rejected. Input transcription follows
+//!   the same ChatGPT-account path as Codex, or the host relay path for a
+//!   borrowed official line.
 //!
 //! Credentials stay inside the server: voice settings only store an account
 //! ref (`""`, `"global"`, a 16-hex official account id, or
@@ -31,11 +31,9 @@ use crate::app::App;
 
 pub const SETTING_KEY: &str = "CODEX_TRANSCRIBE_ACCOUNT_ID";
 pub const DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api";
-pub const DEFAULT_MODEL: &str = "gpt-4o-mini-transcribe";
 pub const RELAY_VOICE_TAIL: &str = "voice/transcribe";
 const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(45);
 const MULTIPART_BOUNDARY: &str = "----MultiCCCodexTranscribeBoundary7f9a";
-const OPENAI_MULTIPART_BOUNDARY: &str = "----MultiCCOpenAiTranscribeBoundary3b1c";
 
 #[derive(Debug, Clone)]
 pub struct CodexTranscribeError {
@@ -72,21 +70,6 @@ pub struct CodexTranscribeAuth {
     pub account_ref: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DirectTranscribeApi {
-    CodexBackend,
-    OpenAiAudio,
-}
-
-#[derive(Debug, Clone)]
-pub struct DirectTranscribeCandidate {
-    endpoint: String,
-    api: DirectTranscribeApi,
-    api_key: String,
-    account_id: String,
-    model: String,
-}
-
 #[derive(Debug, Clone)]
 pub enum CodexTranscribeTarget {
     Official {
@@ -98,11 +81,6 @@ pub enum CodexTranscribeTarget {
         endpoint: String,
         auth_token: String,
         client: reqwest::Client,
-    },
-    Custom {
-        candidates: Vec<DirectTranscribeCandidate>,
-        client: reqwest::Client,
-        provider_id: String,
     },
 }
 
@@ -238,21 +216,6 @@ fn extract_provider_token(record: &Value) -> String {
         let token = pick_string(candidate);
         if !token.is_empty() {
             return token;
-        }
-    }
-    String::new()
-}
-
-fn extract_provider_account_id(record: &Value) -> String {
-    let cfg = settings_config(record);
-    for candidate in [
-        cfg.pointer("/auth/tokens/account_id"),
-        cfg.pointer("/auth/account_id"),
-        cfg.pointer("/auth/tokens/accountId"),
-    ] {
-        let account = pick_string(candidate);
-        if !account.is_empty() {
-            return account;
         }
     }
     String::new()
@@ -397,6 +360,15 @@ fn provider_status(data_root: &Path, home: &Path, provider_id: &str) -> Value {
             "reason": "provider_credential_missing",
         });
     }
+    if !relay {
+        return json!({
+            "ready": false,
+            "accountId": account_ref,
+            "providerId": provider_id,
+            "kind": "provider",
+            "reason": "provider_requires_chatgpt_oauth",
+        });
+    }
     json!({
         "ready": true,
         "accountId": account_ref,
@@ -536,106 +508,6 @@ fn build_codex_multipart(mime: &str, ext: &str, bytes: &[u8]) -> (String, Vec<u8
     )
 }
 
-fn sanitize_model(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|ch| !matches!(ch, '\r' | '\n' | '"'))
-        .take(128)
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        DEFAULT_MODEL.to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn default_transcribe_model() -> String {
-    sanitize_model(
-        &std::env::var("CODEX_TRANSCRIBE_MODEL")
-            .ok()
-            .unwrap_or_default(),
-    )
-}
-
-/// OpenAI-compatible `/audio/transcriptions` multipart body (`model` + `file`).
-fn build_openai_multipart(mime: &str, ext: &str, model: &str, bytes: &[u8]) -> (String, Vec<u8>) {
-    let model = sanitize_model(model);
-    let mut body = Vec::with_capacity(bytes.len() + 512);
-    body.extend_from_slice(
-        format!(
-            "--{OPENAI_MULTIPART_BOUNDARY}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n"
-        )
-        .as_bytes(),
-    );
-    body.extend_from_slice(
-        format!(
-            "--{OPENAI_MULTIPART_BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.{ext}\"\r\nContent-Type: {mime}\r\n\r\n"
-        )
-        .as_bytes(),
-    );
-    body.extend_from_slice(bytes);
-    body.extend_from_slice(format!("\r\n--{OPENAI_MULTIPART_BOUNDARY}--\r\n").as_bytes());
-    (
-        format!("multipart/form-data; boundary={OPENAI_MULTIPART_BOUNDARY}"),
-        body,
-    )
-}
-
-fn normalize_direct_base_url(base: &str) -> String {
-    let trimmed = base.trim().trim_end_matches('/');
-    if let Some(rest) = trimmed.strip_suffix("/responses") {
-        if rest.ends_with("/v1") || rest.starts_with("http") {
-            return rest.to_string();
-        }
-    }
-    trimmed.to_string()
-}
-
-fn direct_candidates(
-    base_url: &str,
-    api_key: &str,
-    account_id: &str,
-) -> Vec<DirectTranscribeCandidate> {
-    let base = normalize_direct_base_url(base_url);
-    let model = default_transcribe_model();
-    let make = |endpoint: String, api: DirectTranscribeApi| DirectTranscribeCandidate {
-        endpoint,
-        api,
-        api_key: api_key.to_owned(),
-        account_id: account_id.to_owned(),
-        model: model.clone(),
-    };
-    if base.to_ascii_lowercase().contains("/backend-api") {
-        let lower = base.to_ascii_lowercase();
-        let mut chat_root = base.clone();
-        if lower.ends_with("/codex") {
-            let cut = base.len() - "/codex".len();
-            chat_root.truncate(cut);
-        }
-        return vec![
-            make(
-                format!("{chat_root}/transcribe"),
-                DirectTranscribeApi::CodexBackend,
-            ),
-            make(
-                format!("{base}/audio/transcriptions"),
-                DirectTranscribeApi::OpenAiAudio,
-            ),
-        ];
-    }
-    vec![
-        make(
-            format!("{base}/audio/transcriptions"),
-            DirectTranscribeApi::OpenAiAudio,
-        ),
-        make(
-            format!("{base}/transcribe"),
-            DirectTranscribeApi::CodexBackend,
-        ),
-    ]
-}
-
 fn is_loopback_url(raw: &str) -> bool {
     url::Url::parse(raw)
         .ok()
@@ -767,6 +639,9 @@ fn known_error_code(code: &str) -> Option<&'static str> {
             Some("codex_transcribe_provider_base_url_missing")
         }
         "codex_transcribe_provider_unsupported" => Some("codex_transcribe_provider_unsupported"),
+        "codex_transcribe_requires_chatgpt_oauth" => {
+            Some("codex_transcribe_requires_chatgpt_oauth")
+        }
         "codex_transcribe_credential_missing" => Some("codex_transcribe_credential_missing"),
         "codex_transcribe_unsupported_audio" => Some("codex_transcribe_unsupported_audio"),
         "codex_transcribe_not_implemented" => Some("codex_transcribe_not_implemented"),
@@ -790,7 +665,8 @@ fn status_for_error_code(code: &str) -> u16 {
         | "codex_transcribe_credential_missing" => 401,
         "codex_transcribe_unsupported_audio"
         | "codex_transcribe_provider_base_url_missing"
-        | "codex_transcribe_provider_unsupported" => 400,
+        | "codex_transcribe_provider_unsupported"
+        | "codex_transcribe_requires_chatgpt_oauth" => 400,
         "codex_transcribe_provider_not_found" => 404,
         "codex_transcribe_rate_limited" => 429,
         "codex_transcribe_payload_too_large" => 413,
@@ -890,24 +766,11 @@ pub async fn prepare_provider_record(
             client,
         });
     }
-    let account_id = extract_provider_account_id(record);
-    let candidates = direct_candidates(&base_url, &token, &account_id);
-    let endpoint = candidates
-        .first()
-        .map(|candidate| candidate.endpoint.clone())
-        .unwrap_or_else(|| base_url.clone());
-    let client = build_http_client(app, &endpoint).await.map_err(|error| {
-        CodexTranscribeError::new(
-            502,
-            "codex_transcribe_client_error",
-            format!("创建 Codex 转写客户端失败: {error}"),
-        )
-    })?;
-    Ok(CodexTranscribeTarget::Custom {
-        candidates,
-        client,
-        provider_id: provider_id.to_owned(),
-    })
+    Err(CodexTranscribeError::new(
+        400,
+        "codex_transcribe_requires_chatgpt_oauth",
+        "Codex 语音仅支持 ChatGPT 账号登录或官方共享线路，API Key / 自定义线路暂不支持，请切换账号或在语音设置中改用其他语音引擎",
+    ))
 }
 
 async fn prepare_provider(
@@ -1017,45 +880,6 @@ async fn send_codex_backend(
     parse_transcript(status.as_u16(), &text)
 }
 
-async fn send_openai_audio(
-    client: &reqwest::Client,
-    candidate: &DirectTranscribeCandidate,
-    mime: &str,
-    ext: &str,
-    bytes: &[u8],
-) -> Result<String, CodexTranscribeError> {
-    let (content_type, body) = build_openai_multipart(mime, ext, &candidate.model, bytes);
-    let mut request = client
-        .post(&candidate.endpoint)
-        .header("Accept", "application/json")
-        .header("Content-Type", content_type);
-    if !candidate.api_key.trim().is_empty() {
-        request = request.header(
-            "Authorization",
-            format!("Bearer {}", candidate.api_key.trim()),
-        );
-    }
-    let response = request.body(body).send().await.map_err(|error| {
-        CodexTranscribeError::new(
-            502,
-            "codex_transcribe_upstream_unreachable",
-            format!("Codex 转写上游不可达: {error}"),
-        )
-    })?;
-    let status = response.status();
-    let text = response.text().await.map_err(|error| {
-        CodexTranscribeError::new(
-            502,
-            "codex_transcribe_upstream_read_error",
-            format!("读取 Codex 转写结果失败: {error}"),
-        )
-    })?;
-    if !status.is_success() {
-        return Err(upstream_error(status.as_u16(), &text));
-    }
-    parse_transcript(status.as_u16(), &text)
-}
-
 async fn send_relay(
     client: &reqwest::Client,
     endpoint: &str,
@@ -1126,51 +950,6 @@ pub async fn transcribe_target_audio(
             auth_token,
             client,
         } => send_relay(client, endpoint, auth_token, mime, bytes).await,
-        CodexTranscribeTarget::Custom {
-            candidates,
-            client,
-            provider_id: _,
-        } => {
-            let mut last_error = None;
-            for (index, candidate) in candidates.iter().enumerate() {
-                let result = match candidate.api {
-                    DirectTranscribeApi::CodexBackend => {
-                        let account_id = (!candidate.account_id.is_empty())
-                            .then_some(candidate.account_id.as_str());
-                        send_codex_backend(
-                            client,
-                            &candidate.endpoint,
-                            &candidate.api_key,
-                            account_id,
-                            mime,
-                            ext,
-                            bytes,
-                        )
-                        .await
-                    }
-                    DirectTranscribeApi::OpenAiAudio => {
-                        send_openai_audio(client, candidate, mime, ext, bytes).await
-                    }
-                };
-                match result {
-                    Ok(text) => return Ok(text),
-                    Err(error)
-                        if index + 1 < candidates.len()
-                            && error.code == "codex_transcribe_not_implemented" =>
-                    {
-                        last_error = Some(error);
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            Err(last_error.unwrap_or_else(|| {
-                CodexTranscribeError::new(
-                    502,
-                    "codex_transcribe_upstream_rejected",
-                    "Codex 转写上游不可达",
-                )
-            }))
-        }
     }
 }
 
@@ -1265,40 +1044,6 @@ mod tests {
     }
 
     #[test]
-    fn openai_multipart_carries_model_and_file() {
-        let (content_type, body) =
-            build_openai_multipart("audio/wav", "wav", "gpt-4o-mini-transcribe", b"AB");
-        assert_eq!(
-            content_type,
-            format!("multipart/form-data; boundary={OPENAI_MULTIPART_BOUNDARY}")
-        );
-        let raw = String::from_utf8_lossy(&body);
-        assert!(raw.contains("name=\"model\"\r\n\r\ngpt-4o-mini-transcribe\r\n"));
-        assert!(raw.contains("name=\"file\"; filename=\"audio.wav\""));
-        assert!(raw.contains("Content-Type: audio/wav\r\n\r\nAB"));
-    }
-
-    #[test]
-    fn direct_candidates_cover_backend_and_openai_shapes() {
-        let backend = direct_candidates("https://mirror.example/backend-api/codex", "k", "");
-        assert_eq!(
-            backend[0].endpoint,
-            "https://mirror.example/backend-api/transcribe"
-        );
-        assert!(matches!(backend[0].api, DirectTranscribeApi::CodexBackend));
-
-        let openai = direct_candidates("https://api.example/v1", "k", "acct");
-        assert_eq!(
-            openai[0].endpoint,
-            "https://api.example/v1/audio/transcriptions"
-        );
-        assert!(matches!(openai[0].api, DirectTranscribeApi::OpenAiAudio));
-        assert_eq!(openai[0].model, DEFAULT_MODEL);
-        assert_eq!(openai[1].endpoint, "https://api.example/v1/transcribe");
-        assert!(matches!(openai[1].api, DirectTranscribeApi::CodexBackend));
-    }
-
-    #[test]
     fn borrowed_codex_line_uses_host_voice_relay_endpoint() {
         assert_eq!(
             relay_voice_endpoint("https://host.example/codex-proxy/abc-1"),
@@ -1358,8 +1103,9 @@ mod tests {
         let settings = VoiceSettingsStore::new(&dir, &dir, &home);
         settings.apply_settings(&updates).unwrap();
         let custom = status(&settings, &dir, &home);
-        assert_eq!(custom["ready"], true);
+        assert_eq!(custom["ready"], false);
         assert_eq!(custom["kind"], "provider");
+        assert_eq!(custom["reason"], "provider_requires_chatgpt_oauth");
 
         updates.insert(
             SETTING_KEY.to_string(),

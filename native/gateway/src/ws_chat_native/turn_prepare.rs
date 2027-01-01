@@ -104,6 +104,7 @@ pub(super) async fn apply_auto_cross_cli_switch_record(
     target_cli: &str,
     target_model: Option<&str>,
     target_effort: Option<&str>,
+    agy_account: Option<&str>,
 ) -> Result<Option<V>, String> {
     let (_, availability) = launch::init_facts(
         app,
@@ -120,11 +121,22 @@ pub(super) async fn apply_auto_cross_cli_switch_record(
     let target = target_cli.to_owned();
     let model = target_model.map(ToOwned::to_owned);
     let effort = target_effort.map(ToOwned::to_owned);
+    let account = agy_account.map(ToOwned::to_owned);
     let _records = app.native_chat.records.lock().await;
     let owner = app.session_records()?;
     let updated = shell::blocking(move || {
+        if let Some(id) = &account {
+            if target != "agy" || !multicc_core::agy_accounts::has_account(&home, id) {
+                return Err("所选 agy 账号不可用".into());
+            }
+        }
         store::update_record(&owner, &session_id, |record| {
             let mut row = js::to_serde(record);
+            // Drop the other account's dormant thread before the handoff
+            // decides whether the target has a conversation it can resume.
+            if let Some(id) = &account {
+                bind_agy_account(&home, &mut row, id);
+            }
             if cli_handoff::apply_auto_switch(
                 &root,
                 &home,
@@ -152,6 +164,45 @@ pub(super) async fn apply_auto_cross_cli_switch_record(
         app.native_chat.publish(id, value(event), false);
     }
     Ok(Some(updated))
+}
+
+fn bind_agy_account(home: &std::path::Path, row: &mut Value, account: &str) {
+    if provider::effective_agy_account_id(home, row).as_deref() != Some(account) {
+        multicc_core::cli_switch_runtime::drop_lane_conversation(row, "agy");
+    }
+    row["cliAccounts"]["agy"] = json!(account);
+}
+
+/// A selected line must never launch under another account's conversation id,
+/// even when persisting the binding fails.
+pub(super) async fn move_session_to_agy_account(
+    app: &App,
+    id: &str,
+    record: &V,
+    account: &str,
+) -> Result<Option<V>, String> {
+    if !multicc_core::agy_accounts::has_account(&app.home_dir, account) {
+        return Err("所选 agy 账号不可用".into());
+    }
+    if provider::effective_agy_account_id(&app.home_dir, &js::to_serde(record)).as_deref()
+        == Some(account)
+    {
+        return Ok(None);
+    }
+    let session_id = id.to_owned();
+    let account = account.to_owned();
+    let home = app.home_dir.clone();
+    let _records = app.native_chat.records.lock().await;
+    let owner = app.session_records()?;
+    shell::blocking(move || {
+        store::update_record(&owner, &session_id, |record| {
+            let mut row = js::to_serde(record);
+            bind_agy_account(&home, &mut row, &account);
+            *record = js::from_serde(&row);
+        })
+    })
+    .await
+    .map(Some)
 }
 
 pub(super) async fn prepare_turn(
@@ -200,6 +251,7 @@ pub(super) async fn prepare_turn(
         new_id("m")?,
         random_id::random_uuid_v4().map_err(|error| ("internal_error", error.to_string()))?,
     );
+    let mut switched_agy_account = false;
     let mut preplanned_smart: Option<provider::SmartCrossCliPlan> = None;
     let mut smart_waiting_emitted = false;
     if provider::Provider::uses_cross_cli_smart_routing(&state.stored.record) {
@@ -230,20 +282,33 @@ pub(super) async fn prepare_turn(
             ) => {
                 let current_cli =
                     multicc_core::cli_capability::name_of(&store::cli(&state.stored.record));
-                if plan.cli != current_cli {
+                let account = multicc_core::agy_accounts::line_account(&plan.provider_id);
+                let mut ready = plan.cli == current_cli;
+                if !ready {
                     if let Ok(Some(updated)) = apply_auto_cross_cli_switch_record(
                         app,
                         id,
                         &plan.cli,
                         plan.model.as_deref(),
                         plan.effort.as_deref(),
+                        account,
                     )
                     .await
                     {
                         lifecycle::refresh_live(state, updated, None).await;
-                        preplanned_smart = Some(plan);
+                        ready = true;
                     }
-                } else {
+                } else if let Some(account) = account {
+                    if let Some(updated) =
+                        move_session_to_agy_account(app, id, &state.stored.record, account)
+                            .await
+                            .map_err(|err| ("chat_route_unavailable", err))?
+                    {
+                        lifecycle::refresh_live(state, updated, None).await;
+                        switched_agy_account = true;
+                    }
+                }
+                if ready {
                     preplanned_smart = Some(plan);
                 }
             }
@@ -259,7 +324,7 @@ pub(super) async fn prepare_turn(
             provider::should_preempt_cross_cli(&app.data_root, &app.home_dir, &state.stored.record)
         {
             if let Ok(Some(updated)) =
-                apply_auto_cross_cli_switch_record(app, id, &target_cli, None, None).await
+                apply_auto_cross_cli_switch_record(app, id, &target_cli, None, None, None).await
             {
                 lifecycle::refresh_live(state, updated, None).await;
             }
@@ -305,6 +370,14 @@ pub(super) async fn prepare_turn(
                 .map_err(|error| ("NATIVE_CONTEXT_ROTATION_FAILED", error))?;
             reference_seed.insert_str(0, &checkpoint.as_str_lossy());
         }
+    } else if switched_agy_account {
+        let checkpoint = super::turn_execute::build_agy_recovery_checkpoint_prefix(
+            state.stored.history_path.clone(),
+            state.stored.record.clone(),
+            turn_id.clone(),
+        )
+        .await;
+        reference_seed.insert_str(0, &checkpoint);
     }
     let curated_lines = load_curated_memory_lines(app, state, prompt, is_system_session).await;
     let active_cli = store::cli(&state.stored.record);
@@ -1233,6 +1306,10 @@ async fn open_provider_proxy_for_runner(
             }
             options.vendor_env = provider.vendor_env;
             options.redactions = provider.vendor_redactions;
+            // An agy line that names an account launches on that account.
+            if let Some(account) = multicc_core::agy_accounts::line_account(&provider.id) {
+                options.cli_account_id = Some(account.to_owned());
+            }
             None
         }
         _ => None,
@@ -1468,6 +1545,33 @@ pub(super) async fn codex_input_ack(app: &App, id: &str, row: &V) -> Option<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_account_change_prevents_cross_cli_handoff_from_resuming_the_old_thread() {
+        let root = std::env::temp_dir().join(random_id::prefixed_id("agy-handoff").unwrap());
+        std::fs::create_dir_all(root.join("chat_history")).unwrap();
+        let mut row = json!({
+            "cli":"codex", "cliSessionId":"codex-thread",
+            "cliAccounts":{"agy":"008c8b7ced2cdeb9"},
+            "cliStates":{"agy":{"cliSessionId":"old-agy","streamSessionId":"old-stream"}}
+        });
+        let target = "119d9c8dfe3defa0";
+        bind_agy_account(&root, &mut row, target);
+        assert_eq!(row["cliSessionId"], "codex-thread");
+        cli_handoff::apply_auto_switch(&root, &root, "agy-retry", &mut row, "agy", None, None)
+            .unwrap();
+        assert_eq!(row["cliAccounts"]["agy"], target);
+        assert_eq!(row["cliStates"]["codex"]["cliSessionId"], "codex-thread");
+        assert_eq!(row["pendingCliHandoff"]["reusedTarget"], false);
+        assert!(row["cliSessionId"].is_null());
+        assert!(row["_streamSessionId"].is_null());
+        row["cliSessionId"] = json!("new-agy");
+        bind_agy_account(&root, &mut row, target);
+        assert_eq!(row["cliSessionId"], "new-agy");
+        bind_agy_account(&root, &mut row, "008c8b7ced2cdeb9");
+        assert!(row["cliSessionId"].is_null());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn codex_provider_host_guard_accepts_string_provider_and_auto_selection() {

@@ -2615,14 +2615,56 @@ fn agy_per_account_quota_cache_steers_smart_routing_and_reuse_checks() {
         &[],
         &[],
     );
-    assert_eq!(cands.len(), 1);
-    assert!(
-        cands[0]
-            .limit_entry
+    // Every account is a line of its own; the one the session is on comes first.
+    assert_eq!(cands.len(), 2, "one line per logged-in agy account");
+    assert_eq!(cands[0].provider_id, "agy-native:agy:008c8b7ced2cdeb9");
+    assert_eq!(cands[1].provider_id, "agy-native:agy:119d9c8dfe3defa0");
+    assert_ne!(cands[0].index, cands[1].index);
+    assert_eq!(cands[0].provider_name, "Antigravity · shared-a · 远程共享");
+    assert_eq!(cands[1].provider_name, "Antigravity · shared-b · 远程共享");
+    for cand in &cands {
+        assert!(
+            cand.limit_entry
+                .as_ref()
+                .and_then(|e| e.pointer("/summary/groups"))
+                .is_some(),
+            "each AGY line carries its own account's summary.groups"
+        );
+    }
+    // Each line reads its own account: A keeps its Gemini bucket, B is used up.
+    let gemini_left = |cand: &multicc_core::smart_routing::SmartCandidateInput| {
+        cand.limit_entry
             .as_ref()
             .and_then(|e| e.pointer("/summary/groups"))
-            .is_some(),
-        "AGY smart candidate must receive per-account summary.groups"
+            .and_then(Value::as_array)
+            .is_some_and(|groups| {
+                groups.iter().any(|group| {
+                    group["name"] == "Gemini Models"
+                        && group["buckets"][0]["remaining_fraction"].as_f64() == Some(0.85)
+                })
+            })
+    };
+    assert!(gemini_left(&cands[0]) && !gemini_left(&cands[1]));
+
+    // A session pinned to B lists B first, and only B.
+    let (_, pinned_cands) = build_smart_candidates_for_pool(
+        &root,
+        &home,
+        &pinned_record,
+        &selection,
+        &logins,
+        "claude",
+        true,
+        &[],
+        &[],
+    );
+    assert_eq!(
+        pinned_cands[0].provider_id,
+        "agy-native:agy:119d9c8dfe3defa0"
+    );
+    assert_eq!(
+        pinned_cands[1].provider_id,
+        "agy-native:agy:008c8b7ced2cdeb9"
     );
     let decision = multicc_core::smart_routing::select_best(
         &multicc_core::smart_routing::SmartSelectRequest {
@@ -2702,6 +2744,31 @@ fn agy_per_account_quota_cache_steers_smart_routing_and_reuse_checks() {
             now,
         ),
         "session pinned to exhausted AGY account B must be marked exhausted"
+    );
+    // The other account's own line is not B: it still has quota.
+    assert!(
+        !is_candidate_exhausted(
+            &empty_db,
+            &home,
+            &pinned_record,
+            "agy",
+            "agy-native:agy:008c8b7ced2cdeb9",
+            None,
+            now,
+        ),
+        "account A's line reads account A, whatever account the session is pinned to"
+    );
+    assert!(
+        is_candidate_unfit_for_reuse(
+            &empty_db,
+            &home,
+            &pinned_record,
+            "agy",
+            "agy-native:agy:008c8b7ced2cdeb9",
+            Some("claude-opus-5-5-high"),
+            now,
+        ),
+        "and a model whose bucket is used up on A is unfit on A's line"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

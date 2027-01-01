@@ -400,6 +400,7 @@ async fn answer(app: &Arc<App>, ctx: &RequestCtx, route: Route, body: &Value) ->
         Route::AgyQuotaGet => super::agy_quota::handle(ctx).await,
         Route::OpenCodeQuotaGet => {
             let result = opencode::query(app).await;
+            opencode::record_usage(app, &result).await;
             let bar = render_bar("opencode", Some(&result), &json!({}));
             with_bar(ctx, opencode_http(&status_of(&result)), &result, bar)
         }
@@ -593,6 +594,7 @@ async fn refresh_bar(app: &Arc<App>, input: &BarInput) -> Refresh {
     match input.kind.as_str() {
         "opencode" => {
             let result = opencode::query(app).await;
+            opencode::record_usage(app, &result).await;
             let bar = render_bar("opencode", Some(&result), &json!({}));
             Refresh::Ok {
                 result,
@@ -723,4 +725,10 @@ async fn commit_bar(
         &bar_refresh_body(Some(&result), bar, cached),
         &[],
     )
+}
+
+/// Smart routing's side of OpenCode's quota: the Go plan's caps go into the
+/// limit store, and a missing or old reading is re-taken in the background.
+pub async fn ensure_opencode_quota_for_routing(app: &Arc<App>) {
+    opencode::ensure_for_routing(app).await;
 }

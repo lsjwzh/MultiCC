@@ -685,6 +685,24 @@ pub fn mark_login_verified(home: &Path, id: &str, email: Option<&str>) -> Result
     state_file::write_json_atomic(&path, &record).map_err(|err| err.to_string())
 }
 
+/// Smart routing gives every agy account a line of its own, the way each
+/// Claude and Codex account has one: `agy-native:agy:<accountId>`. The bare
+/// `agy-native:agy` stays the lane's line and means "the account this session
+/// is on"; only the routing pool hands out the per-account ids.
+pub const ACCOUNT_LINE_PREFIX: &str = "agy-native:agy:";
+
+/// The routing line of one agy account.
+pub fn account_line_id(account_id: &str) -> String {
+    format!("{ACCOUNT_LINE_PREFIX}{}", account_id.trim())
+}
+
+/// The account a provider id names, when it is an agy account's own line.
+pub fn line_account(provider_id: &str) -> Option<&str> {
+    provider_id
+        .strip_prefix(ACCOUNT_LINE_PREFIX)
+        .filter(|id| valid_account(id))
+}
+
 /// Every account, oldest first, with its login state and whether it is active.
 pub fn list_accounts(home: &Path) -> Vec<Value> {
     let Ok(entries) = fs::read_dir(account_root(home)) else {

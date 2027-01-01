@@ -48,12 +48,13 @@ class AirTaskGroup {
       group.ids.add(taskId);
     }
 
+    final overrideInline = cached['overrideInline'] == true;
     for (final task in live) {
-      final name = task.aiTopic?.trim() ?? '';
       if (task.status == 'archived') {
         seen.add(task.id);
-      } else if (name.isNotEmpty) {
-        add(name, task.id);
+      } else if (!overrideInline) {
+        final name = task.aiTopic?.trim() ?? '';
+        if (name.isNotEmpty) add(name, task.id);
       }
     }
     for (final group in cached['groups'] ?? const []) {
