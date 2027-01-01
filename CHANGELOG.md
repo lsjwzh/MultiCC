@@ -2,6 +2,13 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.33 - Remote screen control and queued message reliability (2027-01-01)
+
+- Fix remote-screen gesture, H.264, WebRTC, P2P, and touch-controller paths across the Flutter client and macOS Agent, including safer pointer activation and direct-drag handling.
+- Fix queued-message editing and staged-send reconciliation so edited messages remain consistent across queue snapshots, claims, and chat metadata.
+- Harden Rust Codex transcription, AGY relay, maintenance, and cron paths while keeping provider and session state isolated.
+- Refresh localized catalogs, voice composer/setup behavior, and the associated regression coverage.
+
 ## v2.27.32 - Air voice workflows and smart routing updates (2026-12-31)
 
 - Improve Air task groups, voice dictation and composer workflows across web and Flutter clients, with updated localized catalogs and regression coverage.

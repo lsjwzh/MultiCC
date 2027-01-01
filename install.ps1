@@ -50,7 +50,7 @@ $ProgressPreference = 'SilentlyContinue'
 
 # Keep this in sync with package.json when cutting a release. The stable raw
 # URL and the release asset are intentionally pinned to the same immutable tag.
-$InstallerVersion = '2.27.32'
+$InstallerVersion = '2.27.33'
 $Repository = 'lsjwzh/MultiCC'
 $ReleasesUrl = "https://github.com/$Repository/releases"
 $LatestApi = "https://api.github.com/repos/$Repository/releases/latest"
