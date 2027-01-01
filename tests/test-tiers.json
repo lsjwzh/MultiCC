@@ -1250,6 +1250,11 @@
       ]
     },
     {
+      "path": "tests/test-chat-auto-commit-help.js",
+      "tier": "core",
+      "lane": "deterministic"
+    },
+    {
       "path": "tests/test-chat-auto-route-detail.js",
       "tier": "other",
       "lane": "deterministic",
