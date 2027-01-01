@@ -51,6 +51,8 @@ const JANITOR_BOOT_DELAY: Duration = Duration::from_secs(45);
 const JANITOR_INTERVAL: Duration = Duration::from_secs(3600);
 const DEFAULT_RUNTIME_HOME_TTL_DAYS: f64 = 7.0;
 const DEFAULT_ATTEMPT_HOME_TTL_HOURS: f64 = 24.0;
+const DEFAULT_CODEX_TEMP_TTL_HOURS: f64 = 1.0;
+const CODEX_SESSION_TEMP_SUBDIRS: &[&str] = &[".tmp", "tmp"];
 
 const WATCHDOG_BOOT_DELAY: Duration = Duration::from_secs(30);
 const WATCHDOG_DEFAULT_INTERVAL_SECS: u64 = 60;
@@ -167,8 +169,12 @@ pub async fn run_runtime_homes_janitor_loop(app: Arc<App>) {
     }
     let attempt_ttl_hours =
         env_f64("MULTICC_ATTEMPT_HOME_TTL_HOURS").unwrap_or(DEFAULT_ATTEMPT_HOME_TTL_HOURS);
+    let codex_temp_ttl_hours =
+        env_f64("MULTICC_CODEX_TEMP_TTL_HOURS").unwrap_or(DEFAULT_CODEX_TEMP_TTL_HOURS);
     let ttl_ms = ttl_days * 24.0 * 3600.0 * 1000.0;
     let attempt_ttl_ms = attempt_ttl_hours.max(1.0) * 3600.0 * 1000.0;
+    let codex_temp_ttl_ms = (codex_temp_ttl_hours > 0.0)
+        .then_some(codex_temp_ttl_hours * 3600.0 * 1000.0);
 
     let mut timer = tokio::time::interval_at(Instant::now() + JANITOR_BOOT_DELAY, JANITOR_INTERVAL);
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -205,8 +211,9 @@ pub async fn run_runtime_homes_janitor_loop(app: Arc<App>) {
             }
         };
 
+        let live_ids = app.native_chat.active_session_ids().await;
         let mut active_ids = active_from_store;
-        active_ids.extend(app.native_chat.active_session_ids().await);
+        active_ids.extend(live_ids.iter().cloned());
 
         let data_root = app.data_root.clone();
         let home_dir = app.home_dir.clone();
@@ -216,9 +223,11 @@ pub async fn run_runtime_homes_janitor_loop(app: Arc<App>) {
                 &data_root,
                 &home_dir,
                 &active_ids,
+                &live_ids,
                 now,
                 ttl_ms,
                 attempt_ttl_ms,
+                codex_temp_ttl_ms,
             )
         })
         .await
@@ -348,13 +357,60 @@ fn sweep_isolated_collection(
     removed
 }
 
+fn sweep_codex_session_home_temps(
+    dir: &Path,
+    cutoff_ms: f64,
+    live_protected: &HashSet<String>,
+) -> u32 {
+    if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0u32;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if live_protected.contains(&name) {
+            continue;
+        }
+        let home_path = entry.path();
+        let Ok(home_meta) = fs::symlink_metadata(&home_path) else {
+            continue;
+        };
+        if home_meta.file_type().is_symlink() || !home_meta.is_dir() {
+            continue;
+        }
+        for sub in CODEX_SESSION_TEMP_SUBDIRS {
+            let target = home_path.join(sub);
+            let Ok(meta) = fs::symlink_metadata(&target) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            if !is_entry_stale(&target, cutoff_ms).unwrap_or(false) {
+                continue;
+            }
+            match fs::remove_dir_all(&target) {
+                Ok(()) => removed += 1,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => removed += 1,
+                Err(_) => {}
+            }
+        }
+    }
+    removed
+}
+
 fn run_runtime_homes_janitor_once(
     data_root: &Path,
     home_dir: &Path,
     active_session_ids: &HashSet<String>,
+    live_session_ids: &HashSet<String>,
     now_ms: f64,
     ttl_ms: f64,
     attempt_ttl_ms: f64,
+    codex_temp_ttl_ms: Option<f64>,
 ) -> u32 {
     let multicc_home = home_dir.join(".multicc");
     let regular_cutoff = now_ms - ttl_ms;
@@ -380,6 +436,19 @@ fn run_runtime_homes_janitor_once(
         &codex_protected,
         false,
     );
+    // Sweep `.tmp` / `tmp` inside retained idle session homes AFTER orphan
+    // removal so removing a subdir never bumps an expired orphan home's mtime.
+    if let Some(temp_ttl_ms) = codex_temp_ttl_ms {
+        let mut live_codex_protected = live_session_ids.clone();
+        for id in live_session_ids {
+            live_codex_protected.insert(codex_session_home_dir_name(id));
+        }
+        removed += sweep_codex_session_home_temps(
+            &multicc_home.join("codex-session-homes"),
+            now_ms - temp_ttl_ms,
+            &live_codex_protected,
+        );
+    }
     removed += sweep_isolated_collection(
         &multicc_home.join("codex-homes"),
         regular_cutoff,
@@ -1105,15 +1174,18 @@ mod tests {
 
         let mut active = HashSet::new();
         active.insert(active_id.to_owned());
+        let live = active.clone();
 
         let future_ms = now_ms() as f64 + 10.0 * 24.0 * 3600.0 * 1000.0;
         let removed = run_runtime_homes_janitor_once(
             &data,
             &home,
             &active,
+            &live,
             future_ms,
             7.0 * 24.0 * 3600.0 * 1000.0,
             24.0 * 3600.0 * 1000.0,
+            Some(3600.0 * 1000.0),
         );
         assert_eq!(removed, 3);
         assert!(active_codex.is_dir(), "active codex home must be kept");
@@ -1124,6 +1196,74 @@ mod tests {
             "orphan attempt home must be removed"
         );
         assert!(!orphan_override.exists(), "orphan override must be removed");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn janitor_prunes_stale_temp_dirs_in_idle_codex_session_homes_only() {
+        let root = temp_dir("janitor-codex-temp");
+        let data = root.join("data");
+        let home = root.join("home");
+        let codex_root = home.join(".multicc").join("codex-session-homes");
+
+        let idle_id = "sess-idle-1";
+        let live_id = "sess-live-2";
+        let fresh_idle_id = "sess-idle-fresh-3";
+
+        let idle_home = codex_root.join(codex_session_home_dir_name(idle_id));
+        let live_home = codex_root.join(codex_session_home_dir_name(live_id));
+        let fresh_home = codex_root.join(codex_session_home_dir_name(fresh_idle_id));
+
+        for dir in [&idle_home, &live_home, &fresh_home] {
+            fs::create_dir_all(dir.join(".tmp").join("plugins")).unwrap();
+            fs::create_dir_all(dir.join("tmp").join("arg0")).unwrap();
+            fs::create_dir_all(dir.join("sessions")).unwrap();
+            fs::write(dir.join("config.toml"), "").unwrap();
+        }
+
+        let mut active = HashSet::new();
+        active.insert(idle_id.to_owned());
+        active.insert(live_id.to_owned());
+        active.insert(fresh_idle_id.to_owned());
+        let mut live = HashSet::new();
+        live.insert(live_id.to_owned());
+
+        // Stale temp sweep runs on idle_home and live_home when cutoff is in the future.
+        let future_ms = now_ms() as f64 + 2.0 * 3600.0 * 1000.0;
+        let removed_stale = run_runtime_homes_janitor_once(
+            &data,
+            &home,
+            &active,
+            &live,
+            future_ms,
+            7.0 * 24.0 * 3600.0 * 1000.0,
+            24.0 * 3600.0 * 1000.0,
+            Some(3600.0 * 1000.0),
+        );
+        assert_eq!(removed_stale, 4);
+        assert!(!idle_home.join(".tmp").exists(), "idle stale .tmp removed");
+        assert!(!idle_home.join("tmp").exists(), "idle stale tmp removed");
+        assert!(idle_home.join("sessions").is_dir(), "sessions kept");
+        assert!(idle_home.join("config.toml").is_file(), "config.toml kept");
+        assert!(live_home.join(".tmp").is_dir(), "live .tmp protected");
+        assert!(live_home.join("tmp").is_dir(), "live tmp protected");
+
+        // Fresh temp dirs in retained idle session homes must be preserved.
+        let fresh_tmp = fresh_home.join(".tmp");
+        fs::create_dir_all(fresh_tmp.join("plugins")).unwrap();
+        let removed_fresh = run_runtime_homes_janitor_once(
+            &data,
+            &home,
+            &active,
+            &live,
+            now_ms() as f64,
+            7.0 * 24.0 * 3600.0 * 1000.0,
+            24.0 * 3600.0 * 1000.0,
+            Some(3600.0 * 1000.0),
+        );
+        assert_eq!(removed_fresh, 0);
+        assert!(fresh_tmp.is_dir(), "fresh idle .tmp must be kept");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -349,7 +349,7 @@ fn proxy_config_settings(
     stream_idle_timeout_ms: u64,
     subagent_stream_idle_timeout_ms: Option<u64>,
 ) -> Vec<String> {
-    let mut settings = Vec::with_capacity(8 + PROXY_PROVIDERS.len() * 8);
+    let mut settings = Vec::with_capacity(10 + PROXY_PROVIDERS.len() * 8);
     settings.push(format!("model_provider={}", json!(active_provider)));
     let base_url = json!(endpoint);
     let idle_ms = stream_idle_timeout_value(stream_idle_timeout_ms);
@@ -386,6 +386,10 @@ fn proxy_config_settings(
         ));
     }
     settings.push("cli_auth_credentials_store=\"file\"".to_owned());
+    // Isolated per-session CODEX_HOME must not clone the ~100MB curated plugins
+    // repository into every session's `.tmp/plugins` on startup.
+    settings.push("features.plugins=false".to_owned());
+    settings.push("features.remote_plugin=false".to_owned());
     settings
 }
 
@@ -1339,6 +1343,8 @@ mod tests {
             None,
         );
         assert!(settings.contains(&"model_provider=\"multicc_native\"".to_owned()));
+        assert!(settings.contains(&"features.plugins=false".to_owned()));
+        assert!(settings.contains(&"features.remote_plugin=false".to_owned()));
         for id in [
             "multicc_native",
             "custom",

@@ -316,6 +316,10 @@ pub(super) async fn manual(
             .unwrap_or_else(|| (404, json!({"error":"task not found"})))
     })
 }
+fn format_cron_storage_error(id: &str, err: &str) -> String {
+    format!("[multicc-gateway] cron storage unavailable (task={id}): {err}")
+}
+
 pub(crate) async fn run(app: Arc<App>, records: Arc<SessionRecords>) {
     let mut workers = tokio::task::JoinSet::new();
     let mut ticks = tokio::time::interval(Duration::from_secs(30));
@@ -336,8 +340,8 @@ pub(crate) async fn run(app: Arc<App>, records: Arc<SessionRecords>) {
                     workers.spawn(async move {
                         let _execution = execution;
                         let _guard = guard;
-                        if super::unattended_runtime::sweep(owner, records).await.is_err() {
-                            eprintln!("[multicc-gateway] unattended state unavailable");
+                        if let Err(err) = super::unattended_runtime::sweep(owner, records).await {
+                            eprintln!("[multicc-gateway] unattended state unavailable: {err}");
                         }
                     });
                 }
@@ -363,27 +367,50 @@ pub(crate) async fn run(app: Arc<App>, records: Arc<SessionRecords>) {
             )
         })
         .await;
-        if let Ok(Ok(jobs)) = jobs {
-            for (id, reason) in jobs {
-                let execution = app.cron_execution.for_rule(&id).await;
-                let mut cancelled = execution.cancelled.subscribe();
-                let Ok(guard) = execution.lock.clone().try_lock_owned() else {
-                    continue;
-                };
-                let owner = app.clone();
-                let records = records.clone();
-                workers.spawn(async move {
-                    let _execution = execution;
-                    let _guard = guard;
-                    if fire(&owner, &records, id, reason, &mut cancelled)
-                        .await
-                        .is_err()
-                    {
-                        eprintln!("[multicc-gateway] cron storage unavailable");
-                    }
-                });
+        match jobs {
+            Ok(Ok(jobs)) => {
+                for (id, reason) in jobs {
+                    let execution = app.cron_execution.for_rule(&id).await;
+                    let mut cancelled = execution.cancelled.subscribe();
+                    let Ok(guard) = execution.lock.clone().try_lock_owned() else {
+                        continue;
+                    };
+                    let owner = app.clone();
+                    let records = records.clone();
+                    workers.spawn(async move {
+                        let _execution = execution;
+                        let _guard = guard;
+                        if let Err(err) =
+                            fire(&owner, &records, id.clone(), reason, &mut cancelled).await
+                        {
+                            eprintln!("{}", format_cron_storage_error(&id, &err));
+                        }
+                    });
+                }
+            }
+            Ok(Err(err)) => {
+                eprintln!("[multicc-gateway] cron storage unavailable (list): {err}");
+            }
+            Err(err) => {
+                eprintln!("[multicc-gateway] cron tick task failed: {err}");
             }
         }
         recovery = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_cron_storage_error;
+
+    #[test]
+    fn cron_storage_error_preserves_prefix_task_and_cause() {
+        let line = format_cron_storage_error(
+            "cron_6wznsg7j951q",
+            "Write: No space left on device (os error 28)",
+        );
+        assert!(line.contains("cron storage unavailable"));
+        assert!(line.contains("task=cron_6wznsg7j951q"));
+        assert!(line.contains("No space left on device (os error 28)"));
     }
 }
