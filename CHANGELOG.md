@@ -8,6 +8,7 @@ All notable changes to MultiCC are documented in this file.
 - Refine smart routing, provider balance and quota handling in the Rust gateway, including voice transcription and model catalog updates.
 - Add blocked AutoCommit guidance, local Web2API bundling support and more resilient local Chrome/CDP retries.
 - Preserve the shared voice composer streaming contract while keeping the one-shot recording fallback available to Chat and Air.
+- Keep generated catalog budgets and Windows gateway fixtures aligned with the expanded localization and isolated test environments.
 
 ## v2.27.31 - AutoCommit deduplication and Air workspace improvements (2026-12-30)
 
