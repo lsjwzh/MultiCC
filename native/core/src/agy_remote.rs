@@ -496,24 +496,15 @@ pub fn resolve_mutagen_ignores(extra: &[String]) -> Vec<String> {
 }
 
 /// 构造传给远端 `agy --settings` 的权限 JSON：
-/// - `mutagen` 模式：仅禁用内置 `command(*)`，文件工具直接本地高速操作同步目录；
-/// - `remote_mcp` 零落盘模式：同时禁用 `command(*)`、`read_file(*)`、`write_file(*)`。
-pub fn build_remote_permissions_settings(file_mode: &str) -> String {
-    if file_mode == FILE_MODE_REMOTE_MCP {
-        json!({
-            "permissions": {
-                "deny": ["command(*)", "read_file(*)", "write_file(*)"]
-            }
-        })
-        .to_string()
-    } else {
-        json!({
-            "permissions": {
-                "deny": ["command(*)"]
-            }
-        })
-        .to_string()
-    }
+/// - 仅禁用内置 `command(*)`，确保终端命令统一经 `host_run_command` 在用户本机执行；
+/// - 放开内置 `read_file`/`write_file` 等文件工具，避免拦截 Host 侧暂存附件（如图片）或临时文件的读取。
+pub fn build_remote_permissions_settings(_file_mode: &str) -> String {
+    json!({
+        "permissions": {
+            "deny": ["command(*)"]
+        }
+    })
+    .to_string()
 }
 
 /// 给发往远端 `agy` 的 prompt 附加清晰的执行环境说明。
@@ -528,13 +519,14 @@ pub fn wrap_remote_prompt(
         format!(
             "[Remote execution environment]\n\
 You are running on a remote host, while the user's real workspace lives on their {local_os} machine at `{local_root}`.\n\
-Built-in local command and file tools (`run_command`, `read_file`, `write_file`, `edit_file`) are ALL disabled by policy — do NOT call `read_file` to inspect MCP schema JSONs.\n\
-Invoke `call_mcp_tool` directly with `ServerName: \"multicc_host_exec\"` (or the `mcp_multicc_host_exec_*` alias if exposed) using these exact tool names and `Arguments`:\n\
+Built-in `run_command` is disabled by policy. Use `call_mcp_tool` with `ServerName: \"multicc_host_exec\"` (or the `mcp_multicc_host_exec_*` alias if exposed) to access the user's real workspace and run commands:\n\
 - `host_run_command`: {{\"command\": \"<shell command>\", \"cwd\": \"<optional relative, workspace, or MultiCC-managed path>\"}}\n\
 - `host_read_file`: {{\"path\": \"<relative, workspace, or MultiCC-managed path>\"}}\n\
 - `host_edit_file`: {{\"path\": \"<relative, workspace, or MultiCC-managed path>\", \"old_text\": \"<exact match>\", \"new_text\": \"<replacement>\", \"replace_all\": false}}\n\
 - `host_write_file`: {{\"path\": \"<relative, workspace, or MultiCC-managed path>\", \"content\": \"<utf-8 text>\"}}\n\
 - `host_list_dir`: {{\"path\": \"<optional relative, workspace, or MultiCC-managed path>\"}}\n\
+- `host_view_image`: {{\"path\": \"<image path on the user's real machine>\"}}\n\
+Built-in file tools (`read_file`, `write_file`) remain available for staged attachments or temporary files on the remote host (e.g. inside `{remote_root}`).\n\
 [End of remote execution environment]\n\n"
         )
     } else {
@@ -1380,5 +1372,28 @@ mod tests {
             cmd.contains("command(*)"),
             "must keep remote deny permissions: {cmd}"
         );
+        assert!(
+            !cmd.contains("read_file(*)") && !cmd.contains("write_file(*)"),
+            "remote_mcp must not deny built-in file tools: {cmd}"
+        );
+    }
+
+    #[test]
+    fn remote_mcp_settings_allow_builtin_file_tools_and_prompt_mentions_view_image() {
+        let settings: Value =
+            serde_json::from_str(&build_remote_permissions_settings(FILE_MODE_REMOTE_MCP)).unwrap();
+        let deny = settings["permissions"]["deny"].as_array().unwrap();
+        assert_eq!(deny, &[json!("command(*)")]);
+
+        let prompt = wrap_remote_prompt(
+            "check image",
+            "/local",
+            "/remote",
+            "macos",
+            FILE_MODE_REMOTE_MCP,
+        );
+        assert!(prompt.contains("host_view_image"));
+        assert!(prompt.contains("/remote"));
+        assert!(!prompt.contains("ALL disabled by policy"));
     }
 }
