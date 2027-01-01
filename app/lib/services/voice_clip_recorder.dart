@@ -50,11 +50,16 @@ class VoiceClipRecorder implements VoiceClipRecording {
     if (_recording) return true;
     if (!await _recorder.hasPermission()) return false;
     final dir = await getTemporaryDirectory();
+    // Codex's official `/backend-api/transcribe` endpoint accepts the same
+    // PCM16 WAV payload produced by the CLI reliably. AAC-in-an-M4A container
+    // recordings intermittently reach the endpoint as an opaque ASR 500, so
+    // keep the one-shot clip in the lossless format used by local SenseVoice
+    // and the official relay.
     final path =
-        '${dir.path}/multicc_voice_${DateTime.now().millisecondsSinceEpoch}.m4a';
+        '${dir.path}/multicc_voice_${DateTime.now().millisecondsSinceEpoch}.wav';
     await _recorder.start(
       const RecordConfig(
-        encoder: AudioEncoder.aacLc,
+        encoder: AudioEncoder.wav,
         numChannels: 1,
         sampleRate: 16000,
       ),
@@ -86,7 +91,7 @@ class VoiceClipRecorder implements VoiceClipRecording {
         await http.MultipartFile.fromPath(
           'file',
           path,
-          contentType: MediaType('audio', 'mp4'),
+          contentType: MediaType('audio', 'wav'),
         ),
       );
       final res = await req.send().timeout(const Duration(seconds: 60));

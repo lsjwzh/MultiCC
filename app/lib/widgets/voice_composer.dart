@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../i18n.dart';
+import '../screens/voice_settings_screen.dart';
 import '../services/manage_service.dart';
 import '../services/settings_service.dart';
 import '../services/voice_clip_recorder.dart';
@@ -218,6 +219,17 @@ class VoiceComposerController extends ChangeNotifier {
           SnackBar(
             content: Text(error.toString()),
             backgroundColor: const Color(0xFFb64e43),
+            action: SnackBarAction(
+              label: t('voiceSettings'),
+              onPressed: () {
+                if (!context.mounted) return;
+                Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => VoiceSettingsScreen(settings: _settings),
+                  ),
+                );
+              },
+            ),
           ),
         );
       }
@@ -399,16 +411,6 @@ class VoiceDictationHud extends StatelessWidget {
                   ),
                 ],
               ),
-              if (transcript != null) ...[
-                const SizedBox(height: 8),
-                Text(
-                  transcript,
-                  style: const TextStyle(
-                    color: Color(0xFF233249),
-                    fontSize: 14,
-                  ),
-                ),
-              ],
               if (transcript != null) ...[
                 const SizedBox(height: 8),
                 Row(

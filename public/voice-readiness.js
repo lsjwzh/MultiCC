@@ -175,6 +175,12 @@
           : tr('voiceGuideDisabled', 'Offline recognition is turned off (ASR_LOCAL=off). Enter a cloud recognition key to use voice input.');
         local.hidden = true;
         cloud.className = 'primary';
+      } else if (reason === 'provider_requires_chatgpt_oauth') {
+        desc.textContent = tr('voiceGuideCodexSwitch', 'This Codex line does not support voice transcription. Switch to a ChatGPT account or the official shared relay.');
+        desc.classList.add('err');
+        local.hidden = true;
+        cloud.className = 'primary';
+        cloud.textContent = tr('voiceSettings', 'Voice settings');
       } else {
         desc.textContent = tr('voiceGuideMissing', 'Speech is recognised on this computer once the offline model ({size}) is downloaded — free and private. Or use a cloud service with your own key.', {
           size: dl.totalBytes ? bytes(dl.totalBytes) : '253 MB',

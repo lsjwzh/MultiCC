@@ -200,6 +200,9 @@ class _VoiceSetupPanelState extends State<VoiceSetupPanel> {
         desc = t('voiceGuideUnsupported');
       case 'disabled':
         desc = t('voiceGuideDisabled');
+      case 'provider_requires_chatgpt_oauth':
+        desc = t('voiceGuideCodexSwitch');
+        descColor = AppColors.danger;
       default:
         final total = (dl['totalBytes'] is num)
             ? (dl['totalBytes'] as num).round()

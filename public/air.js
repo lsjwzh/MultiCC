@@ -867,10 +867,8 @@
     submitQuickTask, uploadQuickTaskFiles,
   } = quickComposer;
 
-  // Dictation on the quick-task composer is the Chat page's own voice module
-  // (public/voice-composer.js): press the mic to stream speech into the floating
-  // HUD with live AI refine, press again (or 发送) to replace the input and
-  // commit; a second, legacy path records one shot and opens the refine panel.
+  // Dictation on the quick-task composer uses the shared one-shot voice module
+  // (public/voice-composer.js). The HUD only offers cancel, insert, or send.
   // The only host difference is onCommit — here it submits this form exactly as
   // pressing 创建并执行 / Enter does. Guarded so a CDP harness that strips
   // scripts cannot blank the page.

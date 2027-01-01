@@ -5211,6 +5211,7 @@
   "voiceGuideFailed": "离线模型下载失败：{error}。可以重试，或改用云端识别。",
   "voiceGuideUnsupported": "这台电脑不能运行离线识别模型，请配置云端语音识别 Key 后再用语音输入。",
   "voiceGuideDisabled": "离线识别已被关闭（ASR_LOCAL=off），请配置云端语音识别 Key 后再用语音输入。",
+  "voiceGuideCodexSwitch": "当前 Codex 线路不支持语音转写，请切换到 ChatGPT 账号或官方共享线路。",
   "voiceGuideDownload": "下载离线模型",
   "voiceGuideUseCloud": "改用云端识别（填 Key）",
   "voiceGuideClose": "关闭",

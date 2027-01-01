@@ -1,14 +1,14 @@
 //! Codex dictation transcription for every Codex account/line.
 //!
-//! Three upstream shapes are supported behind one voice setting:
+//! Two upstream shapes are supported behind one voice setting:
 //! * official ChatGPT OAuth accounts (and the local Codex CLI login) call
 //!   `POST https://chatgpt.com/backend-api/transcribe`;
 //! * borrowed/relayed Codex lines call the host's relay voice endpoint
 //!   `POST <relay base>/codex-proxy/<providerId>/voice/transcribe` with the
 //!   share credential from the imported provider record;
-//! * other custom Codex providers are tried through their configured upstream
-//!   (`/audio/transcriptions` for OpenAI-compatible relays, or `/transcribe`
-//!   for ChatGPT-backend-shaped mirrors).
+//! API-key and arbitrary custom Codex providers are rejected for direct local
+//! selection. A host relay-share request may use the shared line upstream only
+//! after its share credential has been validated.
 //!
 //! Credentials stay inside the server: voice settings only store an account
 //! ref (`""`, `"global"`, a 16-hex official account id, or
@@ -59,7 +59,8 @@ pub enum CodexSelection {
     /// Empty string means the local Codex CLI login (`~/.codex/auth.json`),
     /// otherwise a 16-hex MultiCC official account id.
     Official(String),
-    /// Any Codex provider/line id from the provider store (custom or relay).
+    /// A Codex provider/line id from the provider store. Only official shared
+    /// relay records are accepted for transcription.
     Provider(String),
 }
 
@@ -388,6 +389,15 @@ fn provider_status(data_root: &Path, home: &Path, provider_id: &str) -> Value {
     }
     let token = extract_provider_token(&record);
     let relay = relay_voice_endpoint(&base_url).is_some();
+    if !relay {
+        return json!({
+            "ready": false,
+            "accountId": account_ref,
+            "providerId": provider_id,
+            "kind": "provider",
+            "reason": "provider_requires_chatgpt_oauth",
+        });
+    }
     if relay && token.is_empty() {
         return json!({
             "ready": false,
@@ -767,6 +777,9 @@ fn known_error_code(code: &str) -> Option<&'static str> {
             Some("codex_transcribe_provider_base_url_missing")
         }
         "codex_transcribe_provider_unsupported" => Some("codex_transcribe_provider_unsupported"),
+        "codex_transcribe_requires_chatgpt_oauth" => {
+            Some("codex_transcribe_requires_chatgpt_oauth")
+        }
         "codex_transcribe_credential_missing" => Some("codex_transcribe_credential_missing"),
         "codex_transcribe_unsupported_audio" => Some("codex_transcribe_unsupported_audio"),
         "codex_transcribe_not_implemented" => Some("codex_transcribe_not_implemented"),
@@ -790,7 +803,8 @@ fn status_for_error_code(code: &str) -> u16 {
         | "codex_transcribe_credential_missing" => 401,
         "codex_transcribe_unsupported_audio"
         | "codex_transcribe_provider_base_url_missing"
-        | "codex_transcribe_provider_unsupported" => 400,
+        | "codex_transcribe_provider_unsupported"
+        | "codex_transcribe_requires_chatgpt_oauth" => 400,
         "codex_transcribe_provider_not_found" => 404,
         "codex_transcribe_rate_limited" => 429,
         "codex_transcribe_payload_too_large" => 413,
@@ -848,6 +862,15 @@ pub async fn prepare_provider_record(
     record: &Value,
     provider_id: &str,
 ) -> Result<CodexTranscribeTarget, CodexTranscribeError> {
+    prepare_provider_record_mode(app, record, provider_id, false).await
+}
+
+async fn prepare_provider_record_mode(
+    app: &Arc<App>,
+    record: &Value,
+    provider_id: &str,
+    allow_shared_relay_upstream: bool,
+) -> Result<CodexTranscribeTarget, CodexTranscribeError> {
     if is_official_record(record, provider_id) {
         let account_ref =
             official_account_ref_for_record(Some(record), provider_id, &app.data_root);
@@ -889,6 +912,13 @@ pub async fn prepare_provider_record(
             auth_token: token,
             client,
         });
+    }
+    if !allow_shared_relay_upstream {
+        return Err(CodexTranscribeError::new(
+            400,
+            "codex_transcribe_requires_chatgpt_oauth",
+            "Codex 语音仅支持 ChatGPT 账号登录或官方共享线路，API Key / 自定义线路暂不支持，请切换账号或在语音设置中改用其他语音引擎",
+        ));
     }
     let account_id = extract_provider_account_id(record);
     let candidates = direct_candidates(&base_url, &token, &account_id);
@@ -952,7 +982,11 @@ pub async fn transcribe_provider_record(
     mime: &str,
     bytes: &[u8],
 ) -> Result<String, CodexTranscribeError> {
-    let target = prepare_provider_record(app, record, provider_id).await?;
+    // This path is reached only after the host has validated an official
+    // relay-share credential. The host may then use the shared line's own
+    // upstream credential, while direct local selection remains OAuth/relay
+    // only.
+    let target = prepare_provider_record_mode(app, record, provider_id, true).await?;
     transcribe_target_audio(&target, mime, bytes).await
 }
 
@@ -1358,8 +1392,9 @@ mod tests {
         let settings = VoiceSettingsStore::new(&dir, &dir, &home);
         settings.apply_settings(&updates).unwrap();
         let custom = status(&settings, &dir, &home);
-        assert_eq!(custom["ready"], true);
+        assert_eq!(custom["ready"], false);
         assert_eq!(custom["kind"], "provider");
+        assert_eq!(custom["reason"], "provider_requires_chatgpt_oauth");
 
         updates.insert(
             SETTING_KEY.to_string(),

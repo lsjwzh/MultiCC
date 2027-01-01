@@ -938,8 +938,8 @@ async fn spawn_mock_asr_upstream(expected: usize) -> (u16, tokio::task::JoinHand
 }
 
 #[tokio::test]
-async fn codex_voice_setting_uses_custom_and_borrowed_codex_lines() {
-    let (upstream_port, upstream) = spawn_mock_asr_upstream(2).await;
+async fn codex_voice_setting_rejects_custom_and_allows_borrowed_codex_lines() {
+    let (upstream_port, upstream) = spawn_mock_asr_upstream(1).await;
     let gateway = Gateway::start(|_, _| {}).await;
 
     let created = gateway
@@ -978,8 +978,8 @@ async fn codex_voice_setting_uses_custom_and_borrowed_codex_lines() {
         "{catalog_json}"
     );
 
-    // Selecting the line in voice settings persists its provider ref and /api/voice/stt
-    // calls the line's OpenAI-compatible transcription upstream.
+    // Selecting a custom/API-key line persists the choice, but voice STT
+    // refuses it and asks the user to switch to OAuth or an official relay.
     let saved = gateway
         .send_json(
             Method::POST,
@@ -1002,10 +1002,14 @@ async fn codex_voice_setting_uses_custom_and_borrowed_codex_lines() {
         json!(format!("provider:{provider_id}"))
     );
     assert_eq!(
-        settings["asr"]["status"]["codex"]["ready"], true,
+        settings["asr"]["status"]["codex"]["ready"], false,
         "{settings}"
     );
     assert_eq!(settings["asr"]["status"]["codex"]["kind"], "provider");
+    assert_eq!(
+        settings["asr"]["status"]["codex"]["reason"],
+        "provider_requires_chatgpt_oauth"
+    );
 
     let boundary = "----multicc-voice-stt-test";
     let multipart = format!(
@@ -1025,10 +1029,9 @@ async fn codex_voice_setting_uses_custom_and_borrowed_codex_lines() {
         .unwrap();
     let stt_status = stt.status();
     let stt_text = stt.text().await.unwrap();
-    assert_eq!(stt_status, 200, "{stt_text}");
+    assert_eq!(stt_status, 400, "{stt_text}");
     let stt_json: Value = serde_json::from_str(&stt_text).unwrap();
-    assert_eq!(stt_json["text"], "hello from mock line");
-    assert_eq!(stt_json["engine"], "codex");
+    assert_eq!(stt_json["code"], "codex_transcribe_requires_chatgpt_oauth");
 
     // Creating a relay share and invoking the host voice relay endpoint yields the same
     // transcription using only the share credential (no access token).
@@ -1073,7 +1076,7 @@ async fn codex_voice_setting_uses_custom_and_borrowed_codex_lines() {
     assert_eq!(relay_json["text"], "hello from mock line");
 
     let upstream_requests = upstream.await.unwrap();
-    assert_eq!(upstream_requests.len(), 2);
+    assert_eq!(upstream_requests.len(), 1);
     for raw in &upstream_requests {
         let lower = raw.to_ascii_lowercase();
         assert!(

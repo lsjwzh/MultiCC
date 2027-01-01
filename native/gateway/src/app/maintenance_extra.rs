@@ -173,8 +173,8 @@ pub async fn run_runtime_homes_janitor_loop(app: Arc<App>) {
         env_f64("MULTICC_CODEX_TEMP_TTL_HOURS").unwrap_or(DEFAULT_CODEX_TEMP_TTL_HOURS);
     let ttl_ms = ttl_days * 24.0 * 3600.0 * 1000.0;
     let attempt_ttl_ms = attempt_ttl_hours.max(1.0) * 3600.0 * 1000.0;
-    let codex_temp_ttl_ms = (codex_temp_ttl_hours > 0.0)
-        .then_some(codex_temp_ttl_hours * 3600.0 * 1000.0);
+    let codex_temp_ttl_ms =
+        (codex_temp_ttl_hours > 0.0).then_some(codex_temp_ttl_hours * 3600.0 * 1000.0);
 
     let mut timer = tokio::time::interval_at(Instant::now() + JANITOR_BOOT_DELAY, JANITOR_INTERVAL);
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);

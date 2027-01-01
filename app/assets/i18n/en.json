@@ -5210,6 +5210,7 @@
   "voiceGuideFailed": "The offline model download failed: {error}. Retry, or use cloud recognition instead.",
   "voiceGuideUnsupported": "This computer cannot run the offline speech model. Enter a cloud recognition key to use voice input.",
   "voiceGuideDisabled": "Offline recognition is turned off (ASR_LOCAL=off). Enter a cloud recognition key to use voice input.",
+  "voiceGuideCodexSwitch": "This Codex line does not support voice transcription. Switch to a ChatGPT account or the official shared relay.",
   "voiceGuideDownload": "Download offline model",
   "voiceGuideUseCloud": "Use cloud recognition (enter a key)",
   "voiceGuideClose": "Close",
