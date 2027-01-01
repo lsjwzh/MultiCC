@@ -92,6 +92,10 @@ impl Gateway {
             .env("PORT", port.to_string())
             .env("ACCESS_TOKEN", TOKEN)
             .env("HOME", &home)
+            // Git resolves the user config through USERPROFILE on Windows.
+            // Keep the fixture isolated there as well as on Unix, otherwise
+            // the gateway cannot initialize its default directory.
+            .env("USERPROFILE", &home)
             .env("TZ", timezone)
             .env("MULTICC_DATA_DIR", &data)
             .env("MULTICC_LAN_DISCOVERY", "0")
