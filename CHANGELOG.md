@@ -6,6 +6,8 @@ All notable changes to MultiCC are documented in this file.
 
 - Prevent AutoCommit from creating empty merge commits or repeatedly wrapping merge titles when branches already contain the same content. Fast-forward synchronization now avoids redundant history while preserving conflict and local-file protection.
 - Improve Air task-group navigation, task configuration, mobile workspace behavior, and smart-tier routing controls across the web and Flutter clients.
+- Add Skydive voice controls and guided setup for remote desktop sessions.
+- Allow cleanup of sessions after their project folder has been deleted, including Windows checkouts saved with extended path prefixes. Cleanup still checks the project path and branch.
 - Expand employee defaults, session administration, task deletion handling, and localized UI coverage with regression tests for the updated routes and task flows.
 
 ## v2.27.30 - Air task group navigation and longer question lists (2026-12-30)
