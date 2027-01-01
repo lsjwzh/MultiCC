@@ -309,6 +309,17 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     onRightUsed: () {
       if (mounted) setState(() => _rightOnce = false);
     },
+    onDirectDragUsed: () {
+      if (!mounted || !_directDrag) return;
+      if (WidgetsBinding.instance.schedulerPhase ==
+          SchedulerPhase.persistentCallbacks) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _directDrag) setState(() => _directDrag = false);
+        });
+      } else {
+        setState(() => _directDrag = false);
+      }
+    },
   );
 
   /// 指针事件出口：舞台与悬浮操作台共用一套（坐标都是源画面像素）。
@@ -387,8 +398,10 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   bool _keyOpen = false;
   bool _computerKeyboard = false;
 
-  /// 放大后的取景器：点在画面上时，手指上方放大 2.4×，用来精确落点。
+  /// 放大后的取景器：触控长按瞄准时，手指上方放大显示准星，用来精确落点。
   bool _loupe = true;
+  bool _directDrag = false;
+  bool? _loupeBelow;
 
   /// 网络读数与手势提示短暂显示，只看状态和告警单独保持可见。
   bool _hudOn = true;
@@ -676,7 +689,11 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     setState(() {
       _control = on;
       if (mouseMode != null) _rememberMouseMode(mouseMode);
-      if (!on) _panel = null;
+      if (!on) {
+        _panel = null;
+        _directDrag = false;
+        _loupeBelow = null;
+      }
     });
     if (on) {
       _hadControl = true;
@@ -770,6 +787,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
           ? RemoteTouchMode.trackpad
           : RemoteTouchMode.direct
       ..inputEnabled = _canInput
+      ..directDrag = _canInput && !_mouseMode && _directDrag
       ..rightOnce = _rightOnce;
   }
 
@@ -838,6 +856,8 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     _inputOwner = null;
     _dragLocked = _mouseButtonHeld = _wheelActive = false;
     _pointerUsed = false;
+    _directDrag = false;
+    _loupeBelow = null;
   }
 
   void _onPointerDown(PointerDownEvent e, double dw, double dh) {
@@ -1081,7 +1101,11 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
 
   void _toggleMouseMode() {
     _cancelGestures();
-    setState(() => _rememberMouseMode(!_mouseMode));
+    setState(() {
+      _directDrag = false;
+      _loupeBelow = null;
+      _rememberMouseMode(!_mouseMode);
+    });
     _armHud();
   }
 
@@ -1695,17 +1719,56 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
           ],
         ),
       ),
+      if (!_mouseMode)
+        Tooltip(
+          message: t('rsDirectDragTooltip'),
+          child: TextButton.icon(
+            key: const ValueKey('rs-direct-drag'),
+            style: TextButton.styleFrom(
+              foregroundColor: _directDrag
+                  ? const Color(0xff082419)
+                  : const Color(0xffdce6f1),
+              backgroundColor: _directDrag
+                  ? const Color(0xff91e6c2)
+                  : Colors.transparent,
+              minimumSize: const Size(0, 36),
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+            ),
+            onPressed: () {
+              setState(() {
+                _directDrag = !_directDrag;
+                _touch.directDrag = _directDrag;
+              });
+            },
+            icon: const Icon(Icons.open_with_rounded, size: 16),
+            label: Text(
+              t(_directDrag ? 'rsDirectDragActive' : 'rsDirectDrag'),
+            ),
+          ),
+        ),
       ValueListenableBuilder<_CursorMark?>(
         valueListenable: _cursorMark,
-        builder: (_, mark, child) => _touch.dragReady
-            ? Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 6),
-                child: Text(
-                  t('rsDragReady'),
-                  style: const TextStyle(color: Color(0xff91e6c2)),
-                ),
-              )
-            : const SizedBox.shrink(),
+        builder: (_, mark, child) {
+          if (_touch.aiming) {
+            return Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              child: Text(
+                t('rsAimReady'),
+                style: const TextStyle(color: Color(0xff92caff)),
+              ),
+            );
+          }
+          if (_touch.dragReady) {
+            return Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              child: Text(
+                t('rsDragReady'),
+                style: const TextStyle(color: Color(0xff91e6c2)),
+              ),
+            );
+          }
+          return const SizedBox.shrink();
+        },
       ),
       IconButton(
         key: const ValueKey('rs-copy-selection'),
@@ -1963,7 +2026,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
                 child: RemoteStickyStrip(sticky: _sticky, onSticky: _tapSticky),
               ),
             ),
-          if (_loupe && _zoomed && !_boxSelOn) _loupeOverlayFromStage(safe),
+          if (_loupe && !_mouseMode && !_boxSelOn) _loupeOverlayFromStage(safe),
         ],
       ),
     );
@@ -2948,7 +3011,12 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
             final img = _image;
             final g = _stageGeo;
             final source = _svc.source;
-            if (mark == null || !mark.pressed || img == null || g == null) {
+            if (!_touch.aiming ||
+                mark == null ||
+                !mark.pressed ||
+                img == null ||
+                g == null) {
+              _loupeBelow = null;
               return const SizedBox.shrink();
             }
             final srcW = source != null && source.width > 0
@@ -2969,13 +3037,20 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
             const lift = 78.0; // 指腹高度：窗口要整个在手指上方
             final maxLeft = math.max(2.0, g.vp.width - d - 2);
             final left = (at.dx - d / 2).clamp(2.0, maxLeft);
-            // 靠近上缘（或顶部浮条区域）时翻到手指下方，而不是夹取压在目标上。
+            // 靠近上缘（或顶部浮条区域）时翻到手指下方，并带迟滞锁定避免抖动。
             final minTop = safe.top + 48;
             final maxTop = math.max(minTop, g.vp.height - d - 2);
             final above = at.dy - d - lift;
-            final top = above >= minTop
-                ? above
-                : (at.dy + 40).clamp(minTop, maxTop);
+            if (_loupeBelow == null) {
+              _loupeBelow = above < minTop;
+            } else if (!_loupeBelow! && above < minTop - 16) {
+              _loupeBelow = true;
+            } else if (_loupeBelow! && above > minTop + 48) {
+              _loupeBelow = false;
+            }
+            final top = _loupeBelow!
+                ? (at.dy + 40).clamp(safe.top + 8, maxTop)
+                : above.clamp(safe.top + 8, maxTop);
             // 倍率是**相对**舞台的：固定 2.4 在 iPad 上会失效（画面 3× 时舞台本身
             // 已经约 2.0 源像素/逻辑像素，取景器只比它清楚不到两成，白挡视线）。
             final stage = _xform.value.getMaxScaleOnAxis() * (g.dw / srcW);

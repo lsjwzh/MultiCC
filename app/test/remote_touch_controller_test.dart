@@ -121,32 +121,137 @@ void main() {
     r.c.reset();
   });
 
-  for (final mode in RemoteTouchMode.values) {
-    test('$mode 长按只给提示，随后移动按下；抬起立即释放，无自动续拖', () {
-      fakeAsync((clock) {
-        final r = _Rig(mode: mode);
-        r.down(1, 100, 50);
-        clock.elapse(const Duration(milliseconds: 259));
-        expect(r.holds, 0);
-        clock.elapse(const Duration(milliseconds: 1));
-        expect(r.holds, 1);
-        expect(r.events, isEmpty);
-        r.move(1, 130, 50);
-        final origin = mode == RemoteTouchMode.direct
-            ? (1, 200, 100)
-            : (1, 400, 200);
-        expect(r.events.first, origin);
-        expect(r.c.dragging, isTrue);
-        r.up(1, 140, 50);
-        expect(r.events.last.$1, 0);
-        expect(r.c.dragging, isFalse);
-        final count = r.events.length;
-        clock.elapse(const Duration(seconds: 4));
-        expect(r.events.length, count);
-        r.c.reset();
-      });
+  test('trackpad 长按只给提示，随后移动按下；抬起立即释放，无自动续拖', () {
+    fakeAsync((clock) {
+      final r = _Rig(mode: RemoteTouchMode.trackpad);
+      r.down(1, 100, 50);
+      clock.elapse(const Duration(milliseconds: 259));
+      expect(r.holds, 0);
+      clock.elapse(const Duration(milliseconds: 1));
+      expect(r.holds, 1);
+      expect(r.c.dragReady, isTrue);
+      expect(r.events, isEmpty);
+      r.move(1, 130, 50);
+      expect(r.events.first, (1, 400, 200));
+      expect(r.c.dragging, isTrue);
+      r.up(1, 140, 50);
+      expect(r.events.last.$1, 0);
+      expect(r.c.dragging, isFalse);
+      final count = r.events.length;
+      clock.elapse(const Duration(seconds: 4));
+      expect(r.events.length, count);
+      r.c.reset();
     });
-    test('$mode 按住不动抬起点击（放大镜瞄准），取消不点击', () {
+  });
+
+  test('direct 长按进入瞄准模式，滑动不按左键，松手在最终瞄准点单击', () {
+    fakeAsync((clock) {
+      final r = _Rig(mode: RemoteTouchMode.direct);
+      r.down(1, 100, 50);
+      clock.elapse(const Duration(milliseconds: 259));
+      expect(r.holds, 0);
+      clock.elapse(const Duration(milliseconds: 1));
+      expect(r.holds, 1);
+      expect(r.c.aiming, isTrue);
+      expect(r.c.dragReady, isFalse);
+      expect(r.c.dragging, isFalse);
+      r.move(1, 130, 70);
+      expect(r.c.aiming, isTrue);
+      expect(r.c.dragging, isFalse);
+      expect(r.events, isEmpty);
+      r.up(1, 140, 75);
+      expect(r.c.aiming, isFalse);
+      expect(r.events, [(1, 280, 150), (0, 280, 150)]);
+      r.c.reset();
+    });
+  });
+
+  test('direct 瞄准中第二指落下取消瞄准不点击', () {
+    fakeAsync((clock) {
+      final r = _Rig(mode: RemoteTouchMode.direct);
+      r.down(1, 100, 50);
+      clock.elapse(const Duration(milliseconds: 300));
+      expect(r.c.aiming, isTrue);
+      r.down(2, 160, 50);
+      expect(r.c.aiming, isFalse);
+      r.move(1, 120, 60);
+      r.up(1, 120, 60);
+      r.up(2, 160, 50);
+      expect(r.events, isEmpty);
+      r.c.reset();
+    });
+  });
+
+  test('direct 双击第二下按住滑动直接左键拖动，松手释放', () {
+    fakeAsync((clock) {
+      final r = _Rig(mode: RemoteTouchMode.direct);
+      r.down(1, 100, 50);
+      clock.elapse(const Duration(milliseconds: 60));
+      r.up(1, 100, 50);
+      expect(r.events, [(1, 200, 100), (0, 200, 100)]);
+      r.events.clear();
+      clock.elapse(const Duration(milliseconds: 120));
+      r.down(2, 102, 52);
+      r.move(2, 140, 52);
+      expect(r.c.dragging, isTrue);
+      expect(r.c.aiming, isFalse);
+      expect(r.events.first, (1, 204, 104));
+      expect(r.events.last.$1, 1);
+      r.up(2, 150, 52);
+      expect(r.c.dragging, isFalse);
+      expect(r.events.last, (0, 300, 104));
+      r.c.reset();
+    });
+  });
+
+  test('direct 快速双击仍触发两次正常单击', () {
+    fakeAsync((clock) {
+      final r = _Rig(mode: RemoteTouchMode.direct);
+      r.down(1, 100, 50);
+      clock.elapse(const Duration(milliseconds: 50));
+      r.up(1, 100, 50);
+      clock.elapse(const Duration(milliseconds: 100));
+      r.down(2, 101, 51);
+      clock.elapse(const Duration(milliseconds: 50));
+      r.up(2, 101, 51);
+      expect(r.events, [
+        (1, 200, 100),
+        (0, 200, 100),
+        (1, 202, 102),
+        (0, 202, 102),
+      ]);
+      expect(r.c.dragging, isFalse);
+      r.c.reset();
+    });
+  });
+
+  test('direct 显式 directDrag 模式单指直接左键拖动，松手自动复原', () {
+    var used = 0;
+    final r = _Rig(mode: RemoteTouchMode.direct);
+    final c = RemoteTouchController(
+      onPointer: (m, x, y) => r.events.add((m, x, y)),
+      onDirectDragUsed: () => used++,
+      moveInterval: Duration.zero,
+    )
+      ..mode = RemoteTouchMode.direct
+      ..display = const Size(400, 200)
+      ..source = const Size(800, 400)
+      ..directDrag = true;
+    c.down(1, const Offset(100, 50), const Offset(100, 50), const Duration(milliseconds: 16));
+    c.move(1, const Offset(110, 50), const Offset(110, 50), const Duration(milliseconds: 32));
+    expect(c.dragging, isTrue);
+    expect(c.aiming, isFalse);
+    expect(r.events.first, (1, 200, 100));
+    c.up(1, const Offset(130, 50), const Offset(130, 50), const Duration(milliseconds: 48));
+    expect(c.dragging, isFalse);
+    expect(c.directDrag, isFalse);
+    expect(used, 1);
+    expect(r.events.last, (0, 260, 100));
+    c.reset();
+  });
+
+  for (final mode in RemoteTouchMode.values) {
+    test('$mode 按住不动抬起点击（瞄准），取消不点击', () {
       fakeAsync((clock) {
         final r = _Rig(mode: mode);
         if (mode == RemoteTouchMode.trackpad) {
@@ -154,7 +259,10 @@ void main() {
         }
         r.down(1, 100, 50);
         clock.elapse(const Duration(milliseconds: 400));
-        expect(r.c.dragReady, isTrue);
+        expect(
+          mode == RemoteTouchMode.direct ? r.c.aiming : r.c.dragReady,
+          isTrue,
+        );
         r.up(1, 100, 50);
         final expected = mode == RemoteTouchMode.direct
             ? [(1, 200, 100), (0, 200, 100)]
@@ -188,8 +296,13 @@ void main() {
     test('$mode 拖动中第二指加入先释放，等全抬起再开始新手势', () {
       fakeAsync((clock) {
         final r = _Rig(mode: mode);
+        if (mode == RemoteTouchMode.direct) {
+          r.c.directDrag = true;
+        }
         r.down(1, 100, 50);
-        clock.elapse(const Duration(milliseconds: 400));
+        if (mode == RemoteTouchMode.trackpad) {
+          clock.elapse(const Duration(milliseconds: 400));
+        }
         r.move(1, 130, 50);
         r.down(2, 180, 50);
         expect(r.events.last.$1, 0);
@@ -309,8 +422,8 @@ void main() {
   test('长拖动心跳维持左键，cancel 立即释放并停止心跳', () {
     fakeAsync((clock) {
       final r = _Rig();
+      r.c.directDrag = true;
       r.down(1, 100, 50);
-      clock.elapse(const Duration(milliseconds: 400));
       r.move(1, 130, 50);
       r.events.clear();
       clock.elapse(const Duration(seconds: 3));
@@ -356,9 +469,9 @@ void main() {
               moveInterval: const Duration(milliseconds: 50),
             )
             ..display = const Size(400, 200)
-            ..source = const Size(800, 400);
+            ..source = const Size(800, 400)
+            ..directDrag = true;
       c.down(1, const Offset(100, 50), const Offset(100, 50), Duration.zero);
-      clock.elapse(const Duration(milliseconds: 400));
       c.move(
         1,
         const Offset(120, 50),

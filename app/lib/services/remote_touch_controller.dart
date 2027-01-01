@@ -7,7 +7,7 @@ import 'dart:ui' show Offset, Rect, Size;
 /// local 是内容坐标，global 是未变换的触控面坐标（舞台使用视口坐标）。
 enum RemoteTouchMode { direct, trackpad }
 
-enum _Gesture { idle, pending, pan, cursor, armed, drag, multi, blocked }
+enum _Gesture { idle, pending, pan, cursor, armed, aim, drag, multi, blocked }
 
 class RemoteTouchController {
   RemoteTouchController({
@@ -15,6 +15,7 @@ class RemoteTouchController {
     this.onCursor,
     this.onHold,
     this.onRightUsed,
+    this.onDirectDragUsed,
     this.onPan,
     this.onPinch,
     this.holdDelay = const Duration(milliseconds: 260),
@@ -22,6 +23,8 @@ class RemoteTouchController {
     this.heartbeatInterval = const Duration(seconds: 3),
     this.moveInterval = const Duration(milliseconds: 8),
     this.tapMax = const Duration(milliseconds: 300),
+    this.doubleTapWindow = const Duration(milliseconds: 320),
+    this.doubleTapSlop = 36.0,
     this.slop = 14.0,
     this.scrollStep = 24.0,
   });
@@ -30,6 +33,7 @@ class RemoteTouchController {
   final void Function(Offset? source, bool pressed)? onCursor;
   final void Function()? onHold;
   final void Function()? onRightUsed;
+  final void Function()? onDirectDragUsed;
   final void Function(Offset delta)? onPan;
   final void Function(double ratio, Offset previousCenter, Offset center)?
   onPinch;
@@ -37,10 +41,12 @@ class RemoteTouchController {
       longPressDelay,
       heartbeatInterval,
       moveInterval,
-      tapMax;
-  final double slop, scrollStep;
+      tapMax,
+      doubleTapWindow;
+  final double slop, scrollStep, doubleTapSlop;
   RemoteTouchMode mode = RemoteTouchMode.direct;
   bool rightOnce = false;
+  bool directDrag = false;
   bool inputEnabled = true;
   Size display = Size.zero;
   Size source = Size.zero;
@@ -58,6 +64,7 @@ class RemoteTouchController {
   bool get dragging => _pressed || _externalHeld;
   bool get active => _pts.isNotEmpty || dragging;
   bool get dragReady => _state == _Gesture.armed;
+  bool get aiming => _state == _Gesture.aim;
   bool get _ready =>
       display.width > 0 &&
       display.height > 0 &&
@@ -73,6 +80,10 @@ class RemoteTouchController {
   bool _scrolling = false, _pinching = false, _tapCandidate = false;
   bool _multiEnding = false;
   bool _tapSuppressed = false;
+  Duration? _lastTapUpAt;
+  Offset? _lastTapUpGlobal;
+  bool _doubleTapDrag = false;
+  Duration _downAt = Duration.zero;
   bool get movingCursor =>
       mode == RemoteTouchMode.trackpad &&
       _pts.length == 1 &&
@@ -109,7 +120,7 @@ class RemoteTouchController {
       _block();
       return;
     }
-    if (_pts.length > 2 || (_pts.length == 2 && dragging)) {
+    if (_pts.length > 2 || (_pts.length == 2 && (dragging || aiming))) {
       _block();
       return;
     }
@@ -140,13 +151,25 @@ class RemoteTouchController {
     _eligible = inputEnabled && (mode == RemoteTouchMode.trackpad || inside);
     _downLocal = local;
     _downGlobal = _lastGlobal = global;
+    _downAt = t;
     _lastT = t;
     _lastSentAt = null;
+    final isDoubleTap =
+        mode == RemoteTouchMode.direct &&
+        _eligible &&
+        !directDrag &&
+        !_externalHeld &&
+        _lastTapUpAt != null &&
+        _lastTapUpGlobal != null &&
+        t >= _lastTapUpAt! &&
+        t - _lastTapUpAt! <= doubleTapWindow &&
+        (global - _lastTapUpGlobal!).distance <= doubleTapSlop;
+    _doubleTapDrag = isDoubleTap;
     if (mode == RemoteTouchMode.trackpad) _ensureCursor();
     _lastSrc = mode == RemoteTouchMode.direct ? _toSource(local) : cursor;
     if (_eligible) {
       onCursor?.call(_lastSrc, _externalHeld);
-      if (!_externalHeld) {
+      if (!_externalHeld && !(mode == RemoteTouchMode.direct && directDrag)) {
         _holdTimer = Timer(
           mode == RemoteTouchMode.direct ? longPressDelay : holdDelay,
           () {
@@ -155,7 +178,10 @@ class RemoteTouchController {
                 !inputEnabled) {
               return;
             }
-            _state = _Gesture.armed;
+            _state =
+                mode == RemoteTouchMode.direct && !_doubleTapDrag
+                ? _Gesture.aim
+                : _Gesture.armed;
             onCursor?.call(_lastSrc, true);
             onHold?.call();
           },
@@ -185,10 +211,25 @@ class RemoteTouchController {
       }
       return;
     }
+    if (_state == _Gesture.aim) {
+      _lastSrc = _toSource(local);
+      onCursor?.call(_lastSrc, true);
+      _lastGlobal = global;
+      _lastT = t;
+      return;
+    }
     if (_state == _Gesture.pending || _state == _Gesture.armed) {
-      if ((global - _downGlobal).distance <= slop) return;
+      final moveSlop = (mode == RemoteTouchMode.direct && directDrag)
+          ? 4.0
+          : slop;
+      if ((global - _downGlobal).distance <= moveSlop) return;
       _holdTimer?.cancel();
-      if (_state == _Gesture.armed && _eligible) {
+      final enterDrag =
+          _eligible &&
+          (_state == _Gesture.armed ||
+              (mode == RemoteTouchMode.direct &&
+                  (_doubleTapDrag || directDrag)));
+      if (enterDrag) {
         _state = _Gesture.drag;
         _pressed = true;
         _lastSrc = mode == RemoteTouchMode.direct
@@ -200,7 +241,11 @@ class RemoteTouchController {
         _state = mode == RemoteTouchMode.direct || !inputEnabled
             ? _Gesture.pan
             : _Gesture.cursor;
-        if (_state == _Gesture.pan) onCursor?.call(null, false);
+        if (_state == _Gesture.pan) {
+          _lastTapUpAt = null;
+          _lastTapUpGlobal = null;
+          onCursor?.call(null, false);
+        }
       }
     }
     if (_state == _Gesture.pan) {
@@ -261,16 +306,54 @@ class RemoteTouchController {
     }
     _flush(t);
     _cancelFlush();
+    if (_state == _Gesture.aim) {
+      _lastSrc = _toSource(local);
+      _state = _Gesture.idle;
+      _lastTapUpAt = null;
+      _lastTapUpGlobal = null;
+      _doubleTapDrag = false;
+      _click(_lastSrc);
+      onCursor?.call(_lastSrc, false);
+      _fade();
+      return;
+    }
+    final wasPan = _state == _Gesture.pan;
+    final wasPending = _state == _Gesture.pending;
     if (_pressed) {
       _pressed = false;
+      _lastTapUpAt = null;
+      _lastTapUpGlobal = null;
+      _doubleTapDrag = false;
       if (!_externalHeld) _sendRelease();
+      _consumeDirectDrag();
     } else if ((_state == _Gesture.pending || _state == _Gesture.armed) &&
         _eligible &&
         !_externalHeld &&
         !_tapSuppressed) {
+      final isQuickFirstTap =
+          mode == RemoteTouchMode.direct &&
+          !_doubleTapDrag &&
+          !directDrag &&
+          wasPending &&
+          t >= _downAt &&
+          t - _downAt <= tapMax;
       _click(mode == RemoteTouchMode.direct ? _toSource(_downLocal) : cursor);
+      if (isQuickFirstTap) {
+        _lastTapUpAt = t;
+        _lastTapUpGlobal = global;
+      } else {
+        _lastTapUpAt = null;
+        _lastTapUpGlobal = null;
+      }
+      _doubleTapDrag = false;
+      _consumeDirectDrag();
+    } else {
+      if (wasPan) {
+        _lastTapUpAt = null;
+        _lastTapUpGlobal = null;
+      }
+      _doubleTapDrag = false;
     }
-    final wasPan = _state == _Gesture.pan;
     _state = _Gesture.idle;
     if (!_externalHeld) _stopHeartbeat();
     if (mode == RemoteTouchMode.direct) {
@@ -375,6 +458,12 @@ class RemoteTouchController {
     onPointer(0, s.dx.round(), s.dy.round());
   }
 
+  void _consumeDirectDrag() {
+    if (!directDrag) return;
+    directDrag = false;
+    onDirectDragUsed?.call();
+  }
+
   void _sendRelease() => onPointer(0, _lastSrc.dx.round(), _lastSrc.dy.round());
 
   void _block() {
@@ -384,6 +473,10 @@ class RemoteTouchController {
     _cancelFlush();
     if (dragging) _sendRelease();
     _pressed = _externalHeld = false;
+    _doubleTapDrag = false;
+    _lastTapUpAt = null;
+    _lastTapUpGlobal = null;
+    _consumeDirectDrag();
     _stopHeartbeat();
     _state = _Gesture.blocked;
     _tapCandidate = false;

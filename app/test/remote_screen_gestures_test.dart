@@ -184,9 +184,10 @@ void main() {
         ),
       );
       await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('rs-direct-drag')));
+      await tester.pump();
       final stage = find.byType(InteractiveViewer);
       final gesture = await tester.startGesture(tester.getCenter(stage));
-      await tester.pump(const Duration(milliseconds: 400));
       await gesture.moveBy(const Offset(30, 0));
       await tester.pump(const Duration(milliseconds: 16));
       final held = service.requests
@@ -215,11 +216,12 @@ void main() {
     await tester.pump();
     final before = transform.value.clone();
     final center = tester.getCenter(stage);
+    await tester.tap(find.byKey(const ValueKey('rs-direct-drag')));
+    await tester.pump();
     final first = await tester.startGesture(
       center - const Offset(60, 0),
       pointer: 1,
     );
-    await tester.pump(const Duration(milliseconds: 400));
     await first.moveBy(const Offset(25, 0));
     await tester.pump(const Duration(milliseconds: 16));
     expect(
@@ -551,6 +553,60 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
   });
 
+  testWidgets('触控模式长按滑动只移动放大取景器，松手在最终位置单击；显式拖动不弹放大取景器', (tester) async {
+    final service = await _openLive(tester);
+    final stage = find.byType(InteractiveViewer);
+    final center = tester.getCenter(stage);
+    service.input.events.clear();
+
+    // Long-press and slide: aims without dragging, loupe visible.
+    final g1 = await tester.startGesture(center - const Offset(40, 0), pointer: 10);
+    await tester.pump(const Duration(milliseconds: 320));
+    await g1.moveBy(const Offset(50, 20));
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(find.text('移动准星，松手点击'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(RemoteScreenScreen),
+        matching: find.byWidgetPredicate(
+          (w) => w is CustomPaint && w.size == const Size(96, 96),
+        ),
+      ),
+      findsOneWidget,
+    );
+    expect(_pointers(service.input), isEmpty);
+    await g1.up();
+    await tester.pump();
+    final clicks = _pointers(service.input);
+    expect(clicks.map((e) => e.$1).toList(), [1, 0]);
+    expect(clicks.first.$2, greaterThan(200));
+
+    // Explicit direct drag: sends mask=1 immediately, no loupe.
+    service.input.events.clear();
+    await tester.tap(find.byKey(const ValueKey('rs-direct-drag')));
+    await tester.pump();
+    expect(find.text('拖动中'), findsOneWidget);
+    final g2 = await tester.startGesture(center, pointer: 11);
+    await g2.moveBy(const Offset(40, 0));
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(_pointers(service.input).first.$1, 1);
+    expect(
+      find.descendant(
+        of: find.byType(RemoteScreenScreen),
+        matching: find.byWidgetPredicate(
+          (w) => w is CustomPaint && w.size == const Size(96, 96),
+        ),
+      ),
+      findsNothing,
+    );
+    await g2.up();
+    await tester.pump();
+    expect(_pointers(service.input).last.$1, 0);
+    expect(find.text('拖动'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 1));
+  });
+
   testWidgets('a zoomed pad drag auto-pans along with the virtual cursor', (
     tester,
   ) async {
@@ -788,8 +844,9 @@ void main() {
     await tester.pump();
     final before = transform.value.clone();
     service.input.events.clear();
+    await tester.tap(find.byKey(const ValueKey('rs-direct-drag')));
+    await tester.pump();
     final drag = await tester.startGesture(tester.getCenter(stage));
-    await tester.pump(const Duration(milliseconds: 400));
     for (var i = 0; i < 30; i++) {
       await drag.moveBy(const Offset(14, 0));
       await tester.pump(const Duration(milliseconds: 16));
