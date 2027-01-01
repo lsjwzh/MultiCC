@@ -856,8 +856,8 @@ class _ComposerBand extends StatelessWidget {
             cli: provider.pendingConfiguration.desiredCli(provider.cli),
             pending: provider.pendingConfiguration.value,
             settings: provider.settings,
-            // web 的 `max-width: min(68%, 320px)`；「下一轮生效」角标另占一截。
-            maxLabelWidth: (constraints.maxWidth * 0.68).clamp(80.0, 320.0),
+            // 配置带里 RunChip 会自行给右侧紧凑升/降档微胶囊让位，其余宽度全部留给线路名。
+            maxLabelWidth: (constraints.maxWidth - 40).clamp(80.0, 320.0),
           ),
         ),
       ),

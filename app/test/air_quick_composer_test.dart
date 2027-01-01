@@ -7,6 +7,7 @@ import 'package:multicc_app/services/air_service.dart';
 import 'package:multicc_app/services/settings_service.dart';
 import 'package:multicc_app/widgets/air/air_panels.dart';
 import 'package:multicc_app/widgets/air/air_task_config.dart';
+import 'package:multicc_app/widgets/run_config/smart_tier_nudge_control.dart';
 
 /// 目录首页贴底那条创建输入条（[AirQuickComposer] 的 `docked` 形态）。
 ///
@@ -92,17 +93,29 @@ void main() {
     );
     await tester.tap(find.byKey(const ValueKey('air-quick-input')));
     await tester.pump(const Duration(milliseconds: 300));
-    final up = find.widgetWithText(ChoiceChip, t('airTierNudgeUp'));
-    final down = find.widgetWithText(ChoiceChip, t('airTierNudgeDown'));
+    final up = find.byKey(SmartTierNudgeControl.upKey);
+    final down = find.byKey(SmartTierNudgeControl.downKey);
+    expect(find.descendant(of: up, matching: find.text('↑')), findsOneWidget);
+    expect(find.descendant(of: down, matching: find.text('↓')), findsOneWidget);
+    expect(
+      tester.getSize(find.byType(SmartTierNudgeControl)).height,
+      lessThanOrEqualTo(31),
+    );
     await tester.tap(up);
     await tester.pump();
-    expect(tester.widget<ChoiceChip>(up).selected, isTrue);
+    expect(
+      find.descendant(of: up, matching: find.text(t('airTierNudgeUp'))),
+      findsOneWidget,
+    );
     await tester.tap(up);
     await tester.pump();
-    expect(tester.widget<ChoiceChip>(up).selected, isFalse);
+    expect(find.descendant(of: up, matching: find.text('↑')), findsOneWidget);
     await tester.tap(down);
     await tester.pump();
-    expect(tester.widget<ChoiceChip>(down).selected, isTrue);
+    expect(
+      find.descendant(of: down, matching: find.text(t('airTierNudgeDown'))),
+      findsOneWidget,
+    );
     await tester.enterText(_realInput, '选择档位');
     await tester.pump();
     await tester.tap(find.text('创建并执行 ↑'));

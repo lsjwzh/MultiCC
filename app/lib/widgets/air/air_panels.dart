@@ -1591,6 +1591,7 @@ class _AirQuickComposerState extends State<AirQuickComposer> {
           Wrap(
             spacing: 8,
             runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               Tooltip(
                 message: '新任务的 AI 配置：CLI、线路与模型（创建后即生效）',
@@ -1607,6 +1608,7 @@ class _AirQuickComposerState extends State<AirQuickComposer> {
               ),
               if (_runtime.providerSelection?.isSmart == true)
                 SmartTierNudgeControl(
+                  pill: true,
                   value: _runtime.smartTierNudge,
                   onChanged: widget.busy
                       ? null
