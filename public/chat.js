@@ -1099,6 +1099,10 @@ function addSystemMsg(text) {
   const div = document.createElement('div');
   div.className = 'msg system-msg';
   div.textContent = text;
+  window.MultiCCAutoCommitHelp?.decorate(div, text, prompt => {
+    inputEl.value = prompt;
+    return chatComposer?.send() === true;
+  });
   messagesEl.appendChild(div);
   maybeScrollToBottom();
   return div;
