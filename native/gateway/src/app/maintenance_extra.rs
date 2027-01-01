@@ -402,6 +402,7 @@ fn sweep_codex_session_home_temps(
     removed
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_runtime_homes_janitor_once(
     data_root: &Path,
     home_dir: &Path,
