@@ -1,5 +1,4 @@
 use std::path::Path;
-use std::time::Duration;
 
 use axum::http::StatusCode;
 use multicc_core::desktop_fast::{normalize_app_alias, parse_instant_intent};
@@ -674,6 +673,7 @@ pub async fn frame_tap(
 
 #[cfg(unix)]
 pub async fn agent_rpc(app: &App, request: Value) -> Result<Value, ExecutorError> {
+    use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let path = std::env::var_os("MULTICC_AGENT_SOCK")
         .map(std::path::PathBuf::from)

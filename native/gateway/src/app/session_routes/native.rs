@@ -1443,18 +1443,16 @@ fn worktree_disposal(
     if path_missing(raw_dir) && path_missing(stored_path) {
         let expected_branch = format!("multicc/{id}");
         let expected_dir = raw_dir.join(WORKTREE_SUBDIR).join(id);
-        let matches_dir = stored_path == expected_dir
-            || (stored_path.file_name() == Some(std::ffi::OsStr::new(id))
-                && stored_path.parent().and_then(Path::file_name)
-                    == Some(std::ffi::OsStr::new(WORKTREE_SUBDIR))
-                && stored_path.parent().and_then(Path::parent) == Some(raw_dir));
+        // checkout() canonicalizes the repo, so the saved Windows path may
+        // have a verbatim prefix. The deleted directory cannot be resolved again.
+        let matches_dir = worktree_sync::strip_windows_verbatim(stored_path)
+            == worktree_sync::strip_windows_verbatim(&expected_dir);
         if !matches_dir || record["branch"] != expected_branch {
             return Err(fail(409, "workspace_identity_conflict"));
         }
         return Ok(None);
     }
     let (repo, path, branch, base) = checkout(dir, id)?;
-    let stored_path = Path::new(text(&record["worktreePath"]));
     if (stored_path != path
         && stored_path
             != Path::new(text(&dir["path"]))
@@ -2165,6 +2163,36 @@ async fn fork(app: &App, id: &str, body: &Value) -> Result<Value, String> {
         "session": record,
         "url": format!("/?id={}", text(&record["id"])),
     }))
+}
+
+#[cfg(test)]
+mod disposal_tests {
+    use super::*;
+
+    #[test]
+    fn missing_checkout_still_requires_the_original_repo_and_branch() {
+        let root = std::env::temp_dir().canonicalize().unwrap();
+        let repo = root.join(random_id::random_uuid_v4().unwrap());
+        let dir = json!({"path": worktree_sync::strip_windows_verbatim(&repo)});
+        let mut record = json!({
+            "id": "chat",
+            "branch": "multicc/chat",
+            "worktreePath": repo.join(WORKTREE_SUBDIR).join("chat")
+        });
+        assert!(worktree_disposal(&dir, &record, &[], false)
+            .unwrap()
+            .is_none());
+
+        let conflict = fail(409, "workspace_identity_conflict");
+        record["branch"] = json!("multicc/other");
+        assert_eq!(
+            worktree_disposal(&dir, &record, &[], true),
+            Err(conflict.clone())
+        );
+        record["branch"] = json!("multicc/chat");
+        record["worktreePath"] = json!(repo.join("other").join(WORKTREE_SUBDIR).join("chat"));
+        assert_eq!(worktree_disposal(&dir, &record, &[], true), Err(conflict));
+    }
 }
 
 #[cfg(test)]
