@@ -6,6 +6,7 @@
 //! * borrowed/relayed Codex lines call the host's relay voice endpoint
 //!   `POST <relay base>/codex-proxy/<providerId>/voice/transcribe` with the
 //!   share credential from the imported provider record;
+//!
 //! API-key and arbitrary custom Codex providers are rejected for direct local
 //! selection. A host relay-share request may use the shared line upstream only
 //! after its share credential has been validated.
