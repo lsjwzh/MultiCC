@@ -740,6 +740,11 @@
       "lane": "flutter"
     },
     {
+      "path": "app/test/queued_message_edit_provider_test.dart",
+      "tier": "core",
+      "lane": "flutter"
+    },
+    {
       "path": "app/test/quota_bar_render_test.dart",
       "tier": "other",
       "lane": "flutter"
