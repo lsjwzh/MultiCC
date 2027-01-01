@@ -69,7 +69,7 @@ enum ParsedIntent {
 fn parse_semantic_text(raw: &str) -> Option<ParsedIntent> {
     let trimmed = raw
         .trim()
-        .trim_end_matches(|c: char| matches!(c, '。' | '！' | '？' | '.' | '!' | '?'))
+        .trim_end_matches(['。', '！', '？', '.', '!', '?'])
         .trim();
     if trimmed.is_empty() {
         return None;
