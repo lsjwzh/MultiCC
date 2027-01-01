@@ -509,7 +509,7 @@ void main() {
     expect(moves, isEmpty);
     await tester.tap(find.text('启用触控'));
     await tester.pump();
-    expect(find.text('触控已启用 · 滑动平移，长按瞄准，双指轻点右击，双击按住拖动'), findsOneWidget);
+    expect(find.text('触控已启用 · 滑动平移，长按拖动，双指轻点右击，双指滑动滚动'), findsOneWidget);
     expect(mode, findsOneWidget);
     expect(find.byKey(const ValueKey('rs-mouse-left')), findsNothing);
     await tester.tapAt(const Offset(190, 400));

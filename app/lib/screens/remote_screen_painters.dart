@@ -88,88 +88,44 @@ class _CursorPainter extends CustomPainter {
     if (m.pressed) {
       canvas.drawCircle(
         Offset.zero,
+        24,
+        Paint()..color = accent.withValues(alpha: 0.16),
+      );
+      canvas.drawCircle(
+        Offset.zero,
+        24,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.5
+          ..color = accent.withValues(alpha: 0.55),
+      );
+      canvas.drawCircle(
+        Offset.zero,
+        12,
+        Paint()..color = accent.withValues(alpha: 0.28),
+      );
+      canvas.drawCircle(
+        Offset.zero,
+        12,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.0
+          ..color = accent,
+      );
+    } else {
+      canvas.drawCircle(
+        Offset.zero,
         11,
-        Paint()..color = accent.withValues(alpha: 0.22),
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.8
+          ..color = accent,
       );
     }
-    canvas.drawCircle(
-      Offset.zero,
-      11,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.8
-        ..color = accent,
-    );
     canvas.restore();
   }
 
   @override
   bool shouldRepaint(_CursorPainter old) =>
       old.mark != mark || old.viewScale != viewScale;
-}
-
-/// 放大取景器：把指针附近的源画面按 2.4× 画进一个圆里。
-class _LoupePainter extends CustomPainter {
-  _LoupePainter(this.image, this.at, this.srcW, this.srcH, this.zoom);
-
-  final ui.Image image;
-  final Offset at;
-  final double srcW;
-  final double srcH;
-
-  /// 逻辑像素 / 源像素。由页面按当前舞台倍率算（见 `_loupeOverlay`）。
-  final double zoom;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (srcW <= 0 || srcH <= 0) return;
-    final radius = math.min(size.width, size.height) / 2;
-    final center = Offset(size.width / 2, size.height / 2);
-    canvas.save();
-    canvas.clipPath(
-      Path()..addOval(Rect.fromCircle(center: center, radius: radius)),
-    );
-    final span = radius * 2 / zoom;
-    final src = Rect.fromCenter(center: at, width: span, height: span);
-    // 边缘处让源矩形留在画面里，取景器不出现黑角。
-    final clamped = Rect.fromLTWH(
-      src.left.clamp(0.0, math.max(0.0, srcW - span)),
-      src.top.clamp(0.0, math.max(0.0, srcH - span)),
-      math.min(span, srcW),
-      math.min(span, srcH),
-    );
-    canvas.drawImageRect(
-      image,
-      clamped,
-      Rect.fromCircle(center: center, radius: radius),
-      Paint()..filterQuality = FilterQuality.medium,
-    );
-    canvas.restore();
-    canvas.drawCircle(
-      center,
-      radius - 1,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2
-        ..color = const Color(0xCC4da3ff),
-    );
-    // 十字准星：圆心就是将要落下的那个点。
-    final hair = Paint()
-      ..color = const Color(0xCC4da3ff)
-      ..strokeWidth = 1;
-    canvas.drawLine(
-      center - const Offset(9, 0),
-      center + const Offset(9, 0),
-      hair,
-    );
-    canvas.drawLine(
-      center - const Offset(0, 9),
-      center + const Offset(0, 9),
-      hair,
-    );
-  }
-
-  @override
-  bool shouldRepaint(_LoupePainter old) =>
-      !identical(old.image, image) || old.at != at || old.zoom != zoom;
 }
