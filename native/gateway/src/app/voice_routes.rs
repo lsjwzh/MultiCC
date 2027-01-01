@@ -14,14 +14,10 @@
 //! * `POST /api/settings/voice`
 //! * `GET|HEAD /api/voice/test-sse`
 //!
-//! `POST /api/voice/stt` stays in Node: it is a multer memory upload feeding the
-//! in-process sherpa-onnx ASR and sits behind the upload admission gate.
-//!
-//! Path matching, methods, prompts, status codes, error rendering and the SSE
-//! frame schedule live in [`multicc_core::voice_routes`]. Node keeps the
-//! in-process voice service, the AuxQueue, the env file and the ASR model
-//! installer behind one host port, `POST /api/__host/voice`
-//! (`voice_settings_host` in the addon).
+//! `POST /api/voice/stt` is handled by the native Rust voice gateway in
+//! `crate::ws_voice`, which owns multipart admission, local ASR and cloud
+//! fallback. Path matching, methods, prompts, status codes, error rendering
+//! and the SSE frame schedule live in [`multicc_core::voice_routes`].
 //!
 //! The retired handlers that wrote state ran to completion on the event loop;
 //! the write routes here await one host round trip, so
@@ -139,7 +135,7 @@ pub fn claim(method: &Method, path: &str) -> Option<Route> {
                 "OPTIONS" => Some(Route::Options(rules::TEST_SSE_ALLOW)),
                 _ => None,
             },
-            // `/api/voice/stt` and anything else on this path stays in Node.
+            // `/api/voice/stt` is handled by `crate::ws_voice`.
             _ => None,
         },
         [voice, hotwords, reject]
@@ -652,8 +648,8 @@ mod tests {
             assert_eq!(claim(method, path), Some(route), "{method} {path}");
         }
 
-        // `/api/voice/stt` stays in Node, as do other methods, other paths,
-        // empty segments and a differently-cased prefix.
+        // `/api/voice/stt` is handled by `crate::ws_voice`. Other methods,
+        // paths, empty segments and a differently-cased prefix remain unclaimed.
         for (method, path) in [
             (&Method::POST, "/api/voice/stt"),
             (&Method::GET, "/api/voice/refine"),
