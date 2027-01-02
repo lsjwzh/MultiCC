@@ -798,3 +798,176 @@ fn fresh_file_store_seeds_two_default_employees_and_never_resurrects() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn existing_empty_file_store_without_marker_is_backfilled_once_and_bumps_epoch() {
+    let dir = std::env::temp_dir().join(format!(
+        "multicc-employee-backfill-empty-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("employees.sqlite");
+
+    // 模拟老版本创建的空物理库：无默认员工，也无 defaults_seeded_v1 标记。
+    let store = EmployeeStore::open(&db).unwrap();
+    store
+        .conn
+        .execute_batch(
+            "DELETE FROM employees;
+             DELETE FROM employees_meta WHERE key = 'defaults_seeded_v1';
+             UPDATE employees_meta SET value = '3' WHERE key = 'epoch';",
+        )
+        .unwrap();
+    drop(store);
+
+    let reopened = EmployeeStore::open(&db).unwrap();
+    let seeded = reopened.list(false).unwrap();
+    assert_eq!(seeded.len(), 2);
+    assert_eq!(reopened.epoch().unwrap(), 4);
+    let marker: Option<String> = reopened
+        .conn
+        .query_row(
+            "SELECT value FROM employees_meta WHERE key = ?1",
+            [defaults::DEFAULTS_SEEDED_META_KEY],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(marker.as_deref(), Some("1"));
+
+    // 再次打开不再重复补种或无谓 bump epoch。
+    drop(reopened);
+    let again = EmployeeStore::open(&db).unwrap();
+    assert_eq!(again.list(false).unwrap().len(), 2);
+    assert_eq!(again.epoch().unwrap(), 4);
+
+    // 硬删默认员工后重开不得复活，且 epoch 不变。
+    again.conn.execute("DELETE FROM employees", []).unwrap();
+    drop(again);
+    let after_delete = EmployeeStore::open(&db).unwrap();
+    assert!(after_delete.list(true).unwrap().is_empty());
+    assert_eq!(after_delete.epoch().unwrap(), 4);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn existing_store_with_custom_employee_gets_defaults_without_overwriting() {
+    let dir = std::env::temp_dir().join(format!(
+        "multicc-employee-backfill-custom-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("employees.sqlite");
+
+    // 模拟本机存量库：已有 1 名自建员工 Multicc主程序员，无标记。
+    let mut store = EmployeeStore::open(&db).unwrap();
+    store.conn.execute("DELETE FROM employees", []).unwrap();
+    store
+        .conn
+        .execute(
+            "DELETE FROM employees_meta WHERE key = ?1",
+            [defaults::DEFAULTS_SEEDED_META_KEY],
+        )
+        .unwrap();
+    let custom = store
+        .create(&json!({ "name": "Multicc主程序员", "title": "Custom Lead" }))
+        .unwrap();
+    let before_epoch = store.epoch().unwrap();
+    drop(store);
+
+    let reopened = EmployeeStore::open(&db).unwrap();
+    let all = reopened.list(false).unwrap();
+    assert_eq!(all.len(), 3);
+    let got_custom = reopened.get(&custom.id).unwrap().unwrap();
+    assert_eq!(got_custom.name, "Multicc主程序员");
+    assert_eq!(got_custom.title, "Custom Lead");
+    assert!(reopened
+        .get(defaults::DEFAULT_LEAD_PROGRAMMER_ID)
+        .unwrap()
+        .is_some());
+    assert!(reopened
+        .get(defaults::DEFAULT_TEST_ENGINEER_ID)
+        .unwrap()
+        .is_some());
+    assert_eq!(reopened.epoch().unwrap(), before_epoch + 1);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn backfill_skips_epoch_bump_when_defaults_already_exist() {
+    let dir = std::env::temp_dir().join(format!(
+        "multicc-employee-backfill-noop-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("employees.sqlite");
+
+    let store = EmployeeStore::open(&db).unwrap();
+    store
+        .conn
+        .execute(
+            "DELETE FROM employees_meta WHERE key = ?1",
+            [defaults::DEFAULTS_SEEDED_META_KEY],
+        )
+        .unwrap();
+    let before_epoch = store.epoch().unwrap();
+    drop(store);
+
+    let reopened = EmployeeStore::open(&db).unwrap();
+    assert_eq!(reopened.list(false).unwrap().len(), 2);
+    assert_eq!(reopened.epoch().unwrap(), before_epoch);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn concurrent_open_backfill_is_idempotent_and_bumps_epoch_once() {
+    let dir = std::env::temp_dir().join(format!(
+        "multicc-employee-backfill-race-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("employees.sqlite");
+
+    let store = EmployeeStore::open(&db).unwrap();
+    store
+        .conn
+        .execute_batch(
+            "DELETE FROM employees;
+             DELETE FROM employees_meta WHERE key = 'defaults_seeded_v1';
+             UPDATE employees_meta SET value = '5' WHERE key = 'epoch';",
+        )
+        .unwrap();
+    drop(store);
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let path = db.clone();
+            let b = barrier.clone();
+            std::thread::spawn(move || {
+                b.wait();
+                let s = EmployeeStore::open(&path).unwrap();
+                (s.list(false).unwrap().len(), s.epoch().unwrap())
+            })
+        })
+        .collect();
+    for h in handles {
+        let (count, epoch) = h.join().unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(epoch, 6);
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn colon_memory_path_never_seeds_defaults() {
+    let store = EmployeeStore::open(std::path::Path::new(":memory:")).unwrap();
+    assert!(store.list(true).unwrap().is_empty());
+}

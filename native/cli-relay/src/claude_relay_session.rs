@@ -108,8 +108,32 @@ pub fn handle_admitted_ws(
     public_port: u16,
     router_mcp: Option<RouterMcpSpec>,
 ) -> Response<Body> {
+    handle_admitted_ws_with_usage(
+        request,
+        response_headers,
+        provider_id,
+        public_port,
+        router_mcp,
+        None,
+    )
+}
+
+pub fn handle_admitted_ws_with_usage(
+    request: Request<Body>,
+    response_headers: &[(String, String)],
+    provider_id: String,
+    public_port: u16,
+    router_mcp: Option<RouterMcpSpec>,
+    usage_ctx: Option<multicc_core::relay_usage::RelayUsageContext>,
+) -> Response<Body> {
     serve_admitted_ws(request, response_headers, move |socket| {
-        serve_claude_relay_session(socket, provider_id, public_port, router_mcp)
+        serve_claude_relay_session_with_usage(
+            socket,
+            provider_id,
+            public_port,
+            router_mcp,
+            usage_ctx,
+        )
     })
 }
 
@@ -155,6 +179,18 @@ pub async fn serve_claude_relay_session<S>(
     provider_id: String,
     public_port: u16,
     router_mcp: Option<RouterMcpSpec>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    serve_claude_relay_session_with_usage(socket, provider_id, public_port, router_mcp, None).await;
+}
+
+pub async fn serve_claude_relay_session_with_usage<S>(
+    socket: WebSocketStream<S>,
+    provider_id: String,
+    public_port: u16,
+    router_mcp: Option<RouterMcpSpec>,
+    usage_ctx: Option<multicc_core::relay_usage::RelayUsageContext>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -460,13 +496,36 @@ pub async fn serve_claude_relay_session<S>(
     });
 
     let ws_tx_out = ws_tx.clone();
+    let initial_model = model.clone();
     let stdout_task = tokio::spawn(async move {
         let mut saw_result = false;
+        let mut result_event: Option<Value> = None;
+        let mut observed_model = initial_model;
         if let Some(out) = child_stdout {
             let mut lines = BufReader::new(out).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                if observed_model.is_none()
+                    && (line.contains("\"type\":\"system\"")
+                        || line.contains("\"type\": \"system\""))
+                {
+                    if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                        if val.get("type").and_then(Value::as_str) == Some("system") {
+                            observed_model = val
+                                .get("model")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                        }
+                    }
+                }
                 if line.contains("\"type\":\"result\"") || line.contains("\"type\": \"result\"") {
-                    saw_result = true;
+                    if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                        if val.get("type").and_then(Value::as_str) == Some("result") {
+                            saw_result = true;
+                            result_event = Some(val);
+                        }
+                    }
                 }
                 if ws_tx_out
                     .send(json!({ "type": "cli_event", "line": line }).to_string())
@@ -476,7 +535,7 @@ pub async fn serve_claude_relay_session<S>(
                 }
             }
         }
-        saw_result
+        (saw_result, result_event, observed_model)
     });
 
     let stderr_task = tokio::spawn(async move {
@@ -514,8 +573,37 @@ pub async fn serve_claude_relay_session<S>(
         tokio::time::timeout(Duration::from_secs(2), &mut stdout_task),
         tokio::time::timeout(Duration::from_secs(2), &mut stderr_task)
     );
-    let saw_result = stdout.ok().and_then(Result::ok).unwrap_or(false);
+    let (saw_result, result_event, observed_model) =
+        stdout
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or((false, None, model.clone()));
     let stderr_text = stderr.ok().and_then(Result::ok).unwrap_or_default();
+    if let Some(ctx) = usage_ctx {
+        if saw_result {
+            let entries = match result_event.as_ref() {
+                Some(val) => extract_claude_result_usage(val, observed_model.as_deref()),
+                None => vec![(
+                    observed_model.unwrap_or_else(|| "unknown".to_owned()),
+                    multicc_core::relay_usage::RelayUsageDelta {
+                        turns: 1,
+                        requests_without_usage: 1,
+                        ..Default::default()
+                    },
+                )],
+            };
+            let day = multicc_core::relay_usage::local_day_today();
+            tokio::task::spawn_blocking(move || {
+                let refs: Vec<(&str, multicc_core::relay_usage::RelayUsageDelta)> =
+                    entries.iter().map(|(m, d)| (m.as_str(), *d)).collect();
+                if let Err(err) =
+                    multicc_core::relay_usage::record_many(&ctx.data_root, &day, &ctx.share, &refs)
+                {
+                    eprintln!("[multicc-relay] claude relay usage write failed: {err}");
+                }
+            });
+        }
+    }
     stdout_task.abort();
     stderr_task.abort();
     reader_task.abort();
@@ -557,9 +645,116 @@ pub async fn serve_claude_relay_session<S>(
     let _ = writer_task.await;
 }
 
+fn extract_claude_result_usage(
+    val: &Value,
+    fallback_model: Option<&str>,
+) -> Vec<(String, multicc_core::relay_usage::RelayUsageDelta)> {
+    use multicc_core::relay_usage::RelayUsageDelta;
+    let fallback = fallback_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+
+    if let Some(model_usage) = val
+        .get("modelUsage")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+    {
+        let mut keys: Vec<&String> = model_usage.keys().collect();
+        keys.sort();
+        let mut out = Vec::with_capacity(keys.len());
+        for (idx, model_name) in keys.into_iter().enumerate() {
+            let row = &model_usage[model_name];
+            let read_u64 = |a: &str, b: &str| {
+                row.get(a)
+                    .or_else(|| row.get(b))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            };
+            let delta = RelayUsageDelta {
+                input_tokens: read_u64("inputTokens", "input_tokens"),
+                output_tokens: read_u64("outputTokens", "output_tokens"),
+                cache_write: read_u64("cacheCreationInputTokens", "cache_creation_input_tokens"),
+                cache_read: read_u64("cacheReadInputTokens", "cache_read_input_tokens"),
+                requests: row.get("requests").and_then(Value::as_u64).unwrap_or(0),
+                turns: if idx == 0 { 1 } else { 0 },
+                requests_without_usage: 0,
+            };
+            out.push((model_name.clone(), delta));
+        }
+        return out;
+    }
+
+    if let Some(u) = val.get("usage").and_then(Value::as_object) {
+        let delta = RelayUsageDelta {
+            input_tokens: u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+            output_tokens: u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+            cache_write: u
+                .get("cache_creation_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            cache_read: u
+                .get("cache_read_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            requests: 0,
+            turns: 1,
+            requests_without_usage: 0,
+        };
+        if delta.has_tokens() {
+            return vec![(fallback.to_owned(), delta)];
+        }
+    }
+
+    vec![(
+        fallback.to_owned(),
+        RelayUsageDelta {
+            turns: 1,
+            requests_without_usage: 1,
+            ..Default::default()
+        },
+    )]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_claude_result_model_usage_and_fallbacks() {
+        let multi = json!({
+            "type": "result",
+            "modelUsage": {
+                "claude-sonnet-4": {"inputTokens": 100, "outputTokens": 20, "cacheCreationInputTokens": 10, "cacheReadInputTokens": 50},
+                "claude-haiku-4": {"inputTokens": 30, "outputTokens": 5, "cacheCreationInputTokens": 0, "cacheReadInputTokens": 0}
+            }
+        });
+        let entries = extract_claude_result_usage(&multi, Some("ignored"));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, "claude-haiku-4");
+        assert_eq!(entries[0].1.turns, 1);
+        assert_eq!(entries[0].1.input_tokens, 30);
+        assert_eq!(entries[1].0, "claude-sonnet-4");
+        assert_eq!(entries[1].1.turns, 0);
+        assert_eq!(entries[1].1.cache_read, 50);
+
+        let fallback = json!({
+            "type": "result",
+            "usage": {"input_tokens": 42, "output_tokens": 8, "cache_creation_input_tokens": 3, "cache_read_input_tokens": 7}
+        });
+        let entries = extract_claude_result_usage(&fallback, Some("claude-opus-4"));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "claude-opus-4");
+        assert_eq!(entries[0].1.input_tokens, 42);
+        assert_eq!(entries[0].1.requests_without_usage, 0);
+
+        let empty = json!({"type": "result"});
+        let entries = extract_claude_result_usage(&empty, None);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "unknown");
+        assert_eq!(entries[0].1.turns, 1);
+        assert_eq!(entries[0].1.requests_without_usage, 1);
+    }
 
     #[test]
     fn parses_claude_cli_relay_paths() {

@@ -144,6 +144,7 @@ pub mod quota_routes;
 pub mod relay_model_catalog;
 pub mod relay_observability;
 pub mod relay_shares;
+pub mod relay_usage;
 pub mod retry_policy;
 pub mod route_health;
 pub mod route_options;

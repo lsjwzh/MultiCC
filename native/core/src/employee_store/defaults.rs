@@ -1,17 +1,20 @@
-//! 默认虚拟员工种子：全新 `employees.sqlite` 首次建库时自动入职两名基础岗位
-//! （主程序员、测试工程师）。其余岗位（市场、销售等）不预置，留给角色库引导添加。
+//! 默认虚拟员工种子：未打 `defaults_seeded_v1` 标记的物理 `employees.sqlite`
+//! 一次性自动入职两名基础岗位（主程序员、测试工程师）。其余岗位（市场、销售等）
+//! 不预置，留给角色库引导添加。
 //!
-//! 种子只在「物理库文件此前不存在」时触发一次：固定 ID + `INSERT OR IGNORE`
-//! 保证并发建库幂等；同一文件复用（重启、复查、归档后重开）不再种子，
-//! 因此用户删除或归档的默认员工不会被复活。内存库（`open_in_memory` 与
-//! `:memory:` 路径）永不种子，测试与一次性探查拿到的是空库。
+//! 通过 `employees_meta.defaults_seeded_v1` 控制一次性补种：全新库与老版本遗留的
+//! 存量物理库（含空库或已有自建员工的库）都会在升级后补种一次；固定 ID +
+//! `INSERT OR IGNORE` 与 `IMMEDIATE` 事务保证并发幂等，仅在实际插入新行时递增
+//! `epoch`。标记写入后用户删除或归档默认员工永不复活。内存库（`open_in_memory`
+//! 与 `:memory:` 路径）永不种子，测试与一次性探查拿到的是空库。
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
-use super::{now_ms, EmployeeError};
+use super::{now_ms, EmployeeError, EmployeeStore};
 
 pub const DEFAULT_LEAD_PROGRAMMER_ID: &str = "emp_default_lead_programmer";
 pub const DEFAULT_TEST_ENGINEER_ID: &str = "emp_default_test_engineer";
+pub const DEFAULTS_SEEDED_META_KEY: &str = "defaults_seeded_v1";
 
 const LEAD_PROGRAMMER_PROMPT: &str = r#"You are the lead programmer in this workspace's virtual team.
 
@@ -77,20 +80,64 @@ const DEFAULT_EMPLOYEES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ),
 ];
 
-/// 只在全新库的 schema 初始化之后调用一次；ID 冲突时静默跳过（幂等）。
-/// 不 bump epoch：种子先于任何读者存在，无需失效缓存。
-pub(super) fn seed(conn: &Connection) -> Result<(), EmployeeError> {
-    let now = now_ms();
-    for (id, name, avatar, title, department, role_prompt) in DEFAULT_EMPLOYEES {
-        conn.execute(
-            "INSERT OR IGNORE INTO employees(
-                id, name, avatar, title, department, role_prompt, default_dir_id, runtime_json,
-                skills_policy, allowed_skills, secrets_policy, allowed_secrets, resource_locks,
-                version, created_at, updated_at, archived_at
-             ) VALUES (?1,?2,?3,?4,?5,?6,NULL,'{}','all','[]','inherit','[]','[]',1,?7,?7,NULL)",
-            params![id, name, avatar, title, department, role_prompt, now],
+/// 对未打 `defaults_seeded_v1` 标记的物理库执行一次性默认员工补种。
+///
+/// 先做轻量只读查询检查标记，已打标直接返回，避免每次 `open()` 争抢写锁；
+/// 未打标时再开启 `IMMEDIATE` 事务二次检查、执行 `INSERT OR IGNORE` 并写标记，
+/// 仅在实际插入新行时在同一事务内递增 `epoch`。
+pub(super) fn seed_if_needed(conn: &mut Connection) -> Result<usize, EmployeeError> {
+    let seeded: Option<String> = conn
+        .query_row(
+            "SELECT value FROM employees_meta WHERE key = ?1",
+            params![DEFAULTS_SEEDED_META_KEY],
+            |r| r.get(0),
         )
-        .map_err(|e| EmployeeError::Storage(format!("写入默认虚拟员工失败：{e}")))?;
+        .optional()
+        .map_err(|e| EmployeeError::Storage(format!("读取默认员工补种标记失败：{e}")))?;
+    if seeded.is_some() {
+        return Ok(0);
     }
-    Ok(())
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| EmployeeError::Storage(format!("开启默认员工补种事务失败：{e}")))?;
+    let locked_seeded: Option<String> = tx
+        .query_row(
+            "SELECT value FROM employees_meta WHERE key = ?1",
+            params![DEFAULTS_SEEDED_META_KEY],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| EmployeeError::Storage(format!("复核默认员工补种标记失败：{e}")))?;
+    if locked_seeded.is_some() {
+        tx.commit()
+            .map_err(|e| EmployeeError::Storage(format!("提交默认员工补种事务失败：{e}")))?;
+        return Ok(0);
+    }
+
+    let now = now_ms();
+    let mut inserted = 0usize;
+    for (id, name, avatar, title, department, role_prompt) in DEFAULT_EMPLOYEES {
+        inserted += tx
+            .execute(
+                "INSERT OR IGNORE INTO employees(
+                    id, name, avatar, title, department, role_prompt, default_dir_id, runtime_json,
+                    skills_policy, allowed_skills, secrets_policy, allowed_secrets, resource_locks,
+                    version, created_at, updated_at, archived_at
+                 ) VALUES (?1,?2,?3,?4,?5,?6,NULL,'{}','all','[]','inherit','[]','[]',1,?7,?7,NULL)",
+                params![id, name, avatar, title, department, role_prompt, now],
+            )
+            .map_err(|e| EmployeeError::Storage(format!("写入默认虚拟员工失败：{e}")))?;
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO employees_meta(key, value) VALUES (?1, '1')",
+        params![DEFAULTS_SEEDED_META_KEY],
+    )
+    .map_err(|e| EmployeeError::Storage(format!("写入默认员工补种标记失败：{e}")))?;
+    if inserted > 0 {
+        EmployeeStore::bump_epoch_tx(&tx)?;
+    }
+    tx.commit()
+        .map_err(|e| EmployeeError::Storage(format!("提交默认员工补种事务失败：{e}")))?;
+    Ok(inserted)
 }

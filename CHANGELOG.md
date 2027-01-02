@@ -2,6 +2,13 @@
 
 All notable changes to MultiCC are documented in this file.
 
+## v2.27.35 - Relay usage reporting and Android remote screen recovery (2027-01-02)
+
+- Show daily outbound token usage for shared providers in Air, with per-model totals and historical labels that remain available after a share is revoked.
+- Restore missing default employees in existing file stores while preserving user changes.
+- Improve Android remote screen playback in app 2.50.38+242. Reuse frame buffers to reduce garbage collection pauses and request a new keyframe when the H.264 decoder stalls.
+- Add automated mobile tests for remote gestures and playback under poor network conditions.
+
 ## v2.27.34 - Air voice panel CSS fix, worktree auto-sync, live Air terminal status, and turn progress updates (2027-01-02)
 
 - Fix missing voice panel CSS in the collapsed Air composer state that caused the page to clip into a large blue circle, align the Web Chat and Air voice composer HUD and refine panel styles with real-time streaming dictation, and restore missing terminal voice localization keys (`termVhInsertTitle`, `termInsert`, `voiceTranscribeDone`) in the generated i18n catalog.

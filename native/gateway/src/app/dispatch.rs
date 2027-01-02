@@ -103,7 +103,7 @@ pub async fn handle(
     {
         let admission = provider_relay::admission_for_app(&app, &ctx, &peer).await;
         let headers = match admission {
-            Ok(headers) => headers,
+            Ok(admission) => admission.headers,
             Err(response) => return *response,
         };
         // These read routes were mounted before express.json; even POST quota
@@ -390,7 +390,9 @@ pub async fn handle(
         | Route::ClaudeSubscriptionOptions
         | Route::CodexSubscriptionOptions
         | Route::TokenUsageGlobalOptions => return options(&ctx, "GET,HEAD"),
-        Route::TokenUsageByRoleOptions => return options(&ctx, "GET,HEAD"),
+        Route::TokenUsageByRoleOptions | Route::TokenUsageRelayOutOptions => {
+            return options(&ctx, "GET,HEAD")
+        }
         Route::HostReadOptions(route) => return options(&ctx, route.allow()),
         Route::TurnLedgerOptions(route) => return options(&ctx, route.allow()),
         Route::FilesOptions => return options(&ctx, file_transfer::Route::Files.allow()),
@@ -432,6 +434,9 @@ pub async fn handle(
         }
         Route::TokenUsageByRoleGet => {
             return token_usage_by_role::get_native(&app, &ctx).await;
+        }
+        Route::TokenUsageRelayOutGet => {
+            return token_usage_relay_out::get_native(&app, &ctx).await;
         }
         Route::HostReadGet(sub) => {
             return match sub {

@@ -15,8 +15,9 @@ use crate::app::{provider_relay, App};
 use crate::cli_relay_bridge::RouterMcpSpec;
 
 pub use multicc_cli_relay::claude_relay_session::{
-    claims_ping, claims_ws, handle_admitted_ws, host_claude_bin, parse_cli_ping_provider_id,
-    parse_cli_turn_provider_id, serve_claude_relay_session, CLAUDE_RELAY_BUILTIN_TOOLS,
+    claims_ping, claims_ws, handle_admitted_ws, handle_admitted_ws_with_usage, host_claude_bin,
+    parse_cli_ping_provider_id, parse_cli_turn_provider_id, serve_claude_relay_session,
+    CLAUDE_RELAY_BUILTIN_TOOLS,
 };
 
 /// `GET /claude-proxy/<providerId>/remote/cli-ping`
@@ -25,7 +26,7 @@ pub async fn handle_ping(app: &Arc<App>, ctx: &RequestCtx, peer: &str) -> Respon
         return express::error(ctx, 404, "not found");
     };
     let headers = match provider_relay::admission_for_app(app, ctx, peer).await {
-        Ok(h) => h,
+        Ok(admission) => admission.headers,
         Err(refusal) => return *refusal,
     };
     let lookup = provider_relay::provider_name(app, "claude", &provider_id).await;
@@ -101,8 +102,9 @@ pub async fn handle_ws(
 
     let (parts, body) = request.into_parts();
     let ctx = RequestCtx::new(&parts);
-    let headers = match provider_relay::admission_for_app(app, &ctx, &peer.ip().to_string()).await {
-        Ok(headers) => headers,
+    let admission = match provider_relay::admission_for_app(app, &ctx, &peer.ip().to_string()).await
+    {
+        Ok(admission) => admission,
         Err(refusal) => return *refusal,
     };
     let lookup = provider_relay::provider_name(app, "claude", &provider_id).await;
@@ -121,11 +123,18 @@ pub async fn handle_ws(
         }
     }
 
-    handle_admitted_ws(
+    let usage_ctx = admission
+        .share
+        .map(|share| multicc_core::relay_usage::RelayUsageContext {
+            data_root: app.data_root.clone(),
+            share,
+        });
+    handle_admitted_ws_with_usage(
         Request::from_parts(parts, body),
-        &headers,
+        &admission.headers,
         provider_id,
         public_port,
         router_mcp,
+        usage_ctx,
     )
 }
