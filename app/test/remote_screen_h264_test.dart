@@ -389,6 +389,40 @@ void main() {
     });
   });
 
+  test("config 声明帧率能力后按秒下发 F 上限", () {
+    fakeAsync((clock) {
+      final incoming = StreamController<Uint8List>();
+      final decoder = _RecordingDecoder();
+      final sent = <Uint8List>[];
+      final session = RemoteScreenH264(
+        incoming: incoming.stream,
+        send: sent.add,
+        decoder: decoder,
+        now: () => DateTime(2026).add(clock.elapsed),
+      );
+      unawaited(session.run());
+      clock.flushMicrotasks();
+      incoming.add(
+        _frame(
+          h264Config,
+          utf8.encode(
+            jsonEncode({'width': 1470, 'height': 956, 'fpsControl': true}),
+          ),
+        ),
+      );
+      clock.flushMicrotasks();
+      decoder.emit(Uint8List(4), 1, 1);
+      clock.flushMicrotasks();
+      clock.elapse(const Duration(seconds: 1));
+      expect(sent.where((m) => m[0] == h264Fps).toList(), [
+        [h264Fps, 30],
+      ]);
+      session.dispose();
+      unawaited(incoming.close());
+      clock.flushMicrotasks();
+    });
+  });
+
   test('config 带 inputWidth/inputHeight 时，指针映射到逻辑点而不是编码尺寸', () async {
     final incoming = StreamController<Uint8List>();
     final sent = <Uint8List>[];

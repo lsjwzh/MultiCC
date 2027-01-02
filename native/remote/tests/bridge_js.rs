@@ -6,8 +6,8 @@ mod support;
 
 use bytes::Bytes;
 use multicc_remote::h264::{
-    H264Bridge, H264Options, CAP_KBPS, EPOCH_POINTER, PING, REQ_KEY, T_CONFIG, T_DELTA, T_KEY,
-    T_PONG,
+    H264Bridge, H264Options, CAP_FPS, CAP_KBPS, EPOCH_POINTER, PING, REQ_KEY, T_CONFIG, T_DELTA,
+    T_KEY, T_PONG,
 };
 use multicc_remote::p2p_api::{P2pControl, P2pEvent, P2pFactory, P2pSink};
 use multicc_remote::rfb::{self, RfbConnector, RfbOptions};
@@ -170,6 +170,7 @@ fn browser_to_agent_passes_only_key_requests_rate_control_and_rfb_events() {
         vec![5, 1, 0, 10, 0, 20],
         vec![CAP_KBPS, 0, 0, 5, 0xdc],
         vec![CAP_KBPS, 0, 0, 0, 0],
+        vec![CAP_FPS, 24],
         vec![PING, 0, 0, 0, 7],
         vec![CAP_KBPS, 0, 5, 0xdc],         // 长度不对
         vec![PING, 0, 0, 7],                // 长度不对
@@ -188,6 +189,7 @@ fn browser_to_agent_passes_only_key_requests_rate_control_and_rfb_events() {
             "0501000a0014",
             "42000005dc",
             "4200000000",
+            "4618",
             "5000000007"
         ]
     );

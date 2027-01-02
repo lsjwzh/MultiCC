@@ -11,7 +11,7 @@
 //! （节流），画面从下一个关键帧继续，连接不断。pong 是控制消息，不走丢帧规则，
 //! 也不算「出过帧」：只有真正的视频帧才解除无首帧超时。
 //!
-//! 浏览器 → Agent 只放行五种定长消息：'K'（要关键帧）、'B' + kbps、'P' + token、
+//! 浏览器 → Agent 只放行六种定长消息：'K'（要关键帧）、'B' + kbps、'F' + fps、'P' + token、
 //! RFB KeyEvent、RFB PointerEvent。输入在 Agent 侧走 rfbKey/rfbPointer，护栏照旧。
 
 use crate::p2p_api::{ice_servers_json, P2pControl, P2pEvent, P2pFactory, P2pOptions, P2pSink};
@@ -36,6 +36,7 @@ pub const T_DELTA: u8 = 3;
 pub const T_PONG: u8 = 4;
 pub const REQ_KEY: u8 = 0x4b;
 pub const CAP_KBPS: u8 = 0x42; // 'B' + kbps u32 BE
+pub const CAP_FPS: u8 = 0x46; // 'F' + fps u8
 pub const PING: u8 = 0x50; // 'P' + token u32 BE
 pub const EPOCH_POINTER: u8 = 0x45; // 'E' + epoch u16 BE + RFB PointerEvent (6 bytes)
 
@@ -45,6 +46,7 @@ pub const CLIENT_LENGTHS: &[(u8, usize)] = &[
     (4, 8),
     (5, 6),
     (CAP_KBPS, 5),
+    (CAP_FPS, 2),
     (PING, 5),
     (EPOCH_POINTER, 9),
 ];

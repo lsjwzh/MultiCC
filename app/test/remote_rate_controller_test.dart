@@ -209,4 +209,32 @@ void main() {
     expect(c.targetKbps, 550);
     c.dispose();
   });
+
+  test('拥塞同时降低帧率，恢复时逐步升回 30fps', () {
+    var now = 0;
+    final c = RemoteRateController(clock: () => now);
+    expect(c.tick(0), 2000);
+    expect(c.fpsCapToSend(0), 30);
+    // 5 秒前的基线：准时到达，作为「时钟偏移 + 空链路」的零点。
+    for (var i = 0; i < 5; i++) {
+      _frame(c, i * 100 - 5000, 0, 1000);
+    }
+    for (var i = 1; i <= 10; i++) {
+      _frame(c, i * 100, 400, 50000);
+    }
+    now = 1000;
+    c.tick(now);
+    expect(c.targetFps, 24);
+    expect(c.fpsCapToSend(now), 24);
+
+    // 充足流量和低排队持续 3 秒，帧率与码率一起恢复一档。
+    for (var i = 11; i <= 50; i++) {
+      _frame(c, i * 100, 0, 20000);
+    }
+    for (now = 2000; now <= 5000; now += 1000) {
+      c.tick(now);
+    }
+    expect(c.targetFps, 29);
+    c.dispose();
+  });
 }

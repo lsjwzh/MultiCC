@@ -9,7 +9,7 @@
 // Agent → server, one message per frame:
 //   [type u8][len u32 BE][payload]
 //     type 1  config  payload = JSON {"codec":"avc1.PPCCLL","width":W,"height":H,
-//                                     "inputWidth":IW,"inputHeight":IH}
+//                                     "inputWidth":IW,"inputHeight":IH,"fpsControl":true}
 //                     width/height = encode size (shrinks when the rate controller
 //                     picks a smaller scale); inputWidth/inputHeight = the main
 //                     display in logical points, which is the pointer domain and
@@ -22,6 +22,8 @@
 //     0x42 'B' + kbps u32 BE   cap the shared encoder at this client's link budget
 //                              (0 = revoke). The encoder runs at the smallest cap
 //                              of all clients; with no cap it keeps the default.
+//     0x46 'F' + fps u8        cap the shared capture rate for this client
+//                              (0 = revoke), using the smallest cap across clients.
 //     0x50 'P' + token u32 BE  ping; answered at once with type 4 pong so the
 //                              client measures RTT and reads the applied rate.
 //     4 + 7 bytes              RFB KeyEvent     ┐ coordinates are logical points;
@@ -49,6 +51,7 @@ let H264_DELTA: UInt8 = 3
 let H264_PONG: UInt8 = 4
 let H264_REQ_KEY: UInt8 = 0x4B
 let H264_CAP: UInt8 = 0x42
+let H264_FPS: UInt8 = 0x46
 let H264_PING: UInt8 = 0x50
 let H264_MAX_PENDING = 4            // queued frames per client before deltas are dropped
 let H264_REFINE_DELAYS = [0.35, 1.2]  // seconds after the last change
@@ -76,6 +79,7 @@ final class H264Client {
   private var servedKey = false
   private var closed = false
   private var cap = 0   // kbps this client wants the shared encoder capped at; 0 = no cap
+  private var fpsCap = 0 // fps this client wants the shared encoder capped at; 0 = no cap
   init(_ fd: Int32) { self.fd = fd; input = RfbClient(fd); input.div = 1; input.hoverMoves = true }
 
   var isClosed: Bool { lock.lock(); defer { lock.unlock() }; return closed }
@@ -86,6 +90,12 @@ final class H264Client {
 
   func setCapKbps(_ kbps: Int) {
     lock.lock(); cap = max(0, kbps); lock.unlock()
+  }
+
+  var capFps: Int { lock.lock(); defer { lock.unlock() }; return fpsCap }
+
+  func setCapFps(_ fps: Int) {
+    lock.lock(); fpsCap = max(0, fps); lock.unlock()
   }
 
   func shutdown() {
@@ -135,6 +145,7 @@ final class H264Screen: NSObject, SCStreamOutput, SCStreamDelegate {
   private var encodedW = 0           // current capture/encode size (after the scale)
   private var encodedH = 0
   private var appliedKbps = 0        // rate actually set on the encoder
+  private var appliedFps = 30
   // Rate-controller state: encodeQueue only.
   private var scale = 1.0
   private var lastScaleAt = Date.distantPast
@@ -153,7 +164,7 @@ final class H264Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     max(1500, min(12000, w * h * 3 / 1000))
   }
 
-  private func makeSession(_ w: Int, _ h: Int, kbps: Int) -> VTCompressionSession? {
+  private func makeSession(_ w: Int, _ h: Int, kbps: Int, fps: Int) -> VTCompressionSession? {
     var s: VTCompressionSession?
     let lowLatency = [kVTVideoEncoderSpecification_EnableLowLatencyRateControl: kCFBooleanTrue] as CFDictionary
     if VTCompressionSessionCreate(allocator: nil, width: Int32(w), height: Int32(h), codecType: kCMVideoCodecType_H264,
@@ -169,7 +180,7 @@ final class H264Screen: NSObject, SCStreamOutput, SCStreamDelegate {
       kVTCompressionPropertyKey_RealTime: true,
       kVTCompressionPropertyKey_AllowFrameReordering: false,
       kVTCompressionPropertyKey_ProfileLevel: kVTProfileLevel_H264_ConstrainedHigh_AutoLevel,
-      kVTCompressionPropertyKey_ExpectedFrameRate: 30,
+      kVTCompressionPropertyKey_ExpectedFrameRate: fps,
       kVTCompressionPropertyKey_MaxKeyFrameInterval: 1800,
       kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: 60,
     ]
@@ -201,6 +212,16 @@ final class H264Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     return min(fallback, max(H264_MIN_KBPS, cap))
   }
 
+  /// Smallest client frame-rate cap, clamped to a useful range. Older clients
+  /// do not send a cap and therefore keep the original 30fps behavior.
+  private func effectiveFps() -> Int {
+    lock.lock()
+    let caps = clients.map { $0.capFps }.filter { $0 > 0 }
+    lock.unlock()
+    guard let cap = caps.min() else { return 30 }
+    return min(30, max(8, cap))
+  }
+
   /// Encode scale for a rate: bits per logical pixel per second. Below ~0.6 the
   /// encoder spends everything on motion, so drop resolution instead.
   private func scaleFor(_ kbps: Int) -> Double {
@@ -211,14 +232,14 @@ final class H264Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     return 0.5
   }
 
-  private func streamConfiguration(_ w: Int, _ h: Int) -> SCStreamConfiguration {
+  private func streamConfiguration(_ w: Int, _ h: Int, fps: Int) -> SCStreamConfiguration {
     let cfg = SCStreamConfiguration()
     cfg.showsCursor = true
     cfg.width = w
     cfg.height = h
     cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
     cfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
-    cfg.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+    cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
     cfg.queueDepth = 6
     return cfg
   }
@@ -239,8 +260,9 @@ final class H264Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     let w = logicalW & ~1, h = logicalH & ~1
     lock.lock(); inputW = logicalW; inputH = logicalH; encodedW = w; encodedH = h; lock.unlock()
     let kbps = effectiveKbps()
-    guard let vt = makeSession(w, h, kbps: kbps) else { return "VTCompressionSessionCreate failed" }
-    let cfg = streamConfiguration(w, h)
+    let fps = effectiveFps()
+    guard let vt = makeSession(w, h, kbps: kbps, fps: fps) else { return "VTCompressionSessionCreate failed" }
+    let cfg = streamConfiguration(w, h, fps: fps)
     let s = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: cfg, delegate: self)
     do { try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: encodeQueue) }
     catch { VTCompressionSessionInvalidate(vt); return "addStreamOutput: \(error.localizedDescription)" }
@@ -249,7 +271,7 @@ final class H264Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     s.startCapture { e in if let e { startErr = e.localizedDescription }; sem2.signal() }
     if sem2.wait(timeout: .now() + 5) == .timedOut { VTCompressionSessionInvalidate(vt); return "startCapture timed out" }
     if let startErr { VTCompressionSessionInvalidate(vt); return "startCapture: \(startErr)" }
-    lock.lock(); stream = s; session = vt; self.display = display; appliedKbps = kbps; lock.unlock()
+    lock.lock(); stream = s; session = vt; self.display = display; appliedKbps = kbps; appliedFps = fps; lock.unlock()
     encodeQueue.async { [self] in scale = 1.0; lastScaleAt = Date() }
     return nil
   }
@@ -318,6 +340,12 @@ final class H264Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     recomputeRate()
   }
 
+  /// A client can lower the shared capture rate when its link is congested.
+  func setFrameRate(_ c: H264Client, fps: Int) {
+    c.setCapFps(fps)
+    recomputeRate()
+  }
+
   /// 0x50 'P': answer on this client's connection at once with the rate actually
   /// on the encoder, so the client can measure RTT against a known send time.
   func ping(_ c: H264Client, token: UInt32) {
@@ -341,8 +369,24 @@ final class H264Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     rateCheckScheduled = false
     let kbps = effectiveKbps()
     guard kbps > 0 else { return }
+    let fps = effectiveFps()
     lock.lock(); let vt = session; appliedKbps = kbps; lock.unlock()
-    if let vt { applyRate(vt, kbps: kbps) }
+    guard let vt else { return }
+    applyRate(vt, kbps: kbps)
+    lock.lock()
+    let oldFps = appliedFps
+    let stream = self.stream
+    let lw = inputW, lh = inputH
+    if fps != oldFps { appliedFps = fps }
+    lock.unlock()
+    if fps != oldFps {
+      stream?.updateConfiguration(streamConfiguration(max(2, Int(Double(max(2, lw)) * scale)) & ~1,
+                                   max(2, Int(Double(max(2, lh)) * scale)) & ~1,
+                                   fps: fps)) { err in
+        if let err { log("h264: updateFrameRate failed: \(err.localizedDescription)") }
+      }
+      VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: fps as CFTypeRef)
+    }
     let want = scaleFor(kbps)
     considerScale(want)
   }
@@ -391,7 +435,8 @@ final class H264Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     scale = next
     lastScaleAt = Date()
     upscaleSince = nil
-    stream.updateConfiguration(streamConfiguration(w, h)) { err in
+    let fps = effectiveFps()
+    stream.updateConfiguration(streamConfiguration(w, h, fps: fps)) { err in
       if let err { log("h264: updateConfiguration failed: \(err.localizedDescription)") }
     }
     // Drop the old-size image: it cannot be fed to the new session, and letting
@@ -404,12 +449,12 @@ final class H264Screen: NSObject, SCStreamOutput, SCStreamDelegate {
       VTCompressionSessionCompleteFrames(old, untilPresentationTimeStamp: .invalid)
       VTCompressionSessionInvalidate(old)
     }
-    guard let vt = makeSession(w, h, kbps: kbps) else { log("h264: cannot rebuild encoder at \(w)x\(h)"); return }
+    guard let vt = makeSession(w, h, kbps: kbps, fps: fps) else { log("h264: cannot rebuild encoder at \(w)x\(h)"); return }
     // Capture may have been released while the session was being rebuilt: keep
     // the old (nil) state and throw the new session away instead of leaking it.
     lock.lock()
     let running = stream == self.stream
-    if running { session = vt; encodedW = w; encodedH = h; appliedKbps = kbps }
+    if running { session = vt; encodedW = w; encodedH = h; appliedKbps = kbps; appliedFps = fps }
     lock.unlock()
     guard running else { VTCompressionSessionInvalidate(vt); return }
     requestKey()
@@ -489,6 +534,7 @@ final class H264Screen: NSObject, SCStreamOutput, SCStreamDelegate {
         let json = try? JSONSerialization.data(withJSONObject: [
           "codec": codec, "width": Int(dims.width), "height": Int(dims.height),
           "inputWidth": iw, "inputHeight": ih,
+          "fpsControl": true,
         ])
         if let json {
           let msg = h264Message(H264_CONFIG, json)
@@ -554,6 +600,10 @@ func h264Session(_ fd: Int32) {
       // [kbps u32 BE] — this client's link budget; 0 revokes it.
       guard let b = readFully(fd, 4) else { break reader }
       H264Screen.shared.setCapability(client, kbps: Int(UInt32(b[0]) << 24 | UInt32(b[1]) << 16 | UInt32(b[2]) << 8 | UInt32(b[3])))
+    case H264_FPS:
+      // [fps u8] — this client's frame-rate ceiling; 0 revokes it.
+      guard let b = readFully(fd, 1) else { break reader }
+      H264Screen.shared.setFrameRate(client, fps: Int(b[0]))
     case H264_PING:
       // [token u32 BE] — echoed at once in a type 4 pong with the applied rate.
       guard let b = readFully(fd, 4) else { break reader }

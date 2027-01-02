@@ -45,7 +45,7 @@ const REVIEWED_EXEMPTIONS = Object.freeze({
   }),
   'public/i18n-catalog.js': Object.freeze({
     maxLines: 12400,
-    maxBytes: 820075,
+    maxBytes: 820151,
     reason: 'generated bilingual dictionary (scripts/generate-i18n.js) — data, not hand-written source',
   }),
   'scripts/macos-agent/MultiCCAgent.swift': Object.freeze({

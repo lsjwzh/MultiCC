@@ -925,11 +925,15 @@ void main() {
     expect(peers.single.answers.single, 'answer-sdp');
 
     peers.single.openChannel();
+    final directStart = peers.single.sent.length;
     rig.channels[0].add(jsonEncode({'t': 'rtc-active', 'on': true}));
     await _pumpUntil(() => service.linkPath.value == RemoteLinkPath.p2p);
 
     // 切换路径会在新通道请求关键帧，控制包与指针输入分别断言。
-    expect(peers.single.sent.first, [h264ReqKey]);
+    expect(
+      peers.single.sent.skip(directStart),
+      contains(orderedEquals([h264ReqKey])),
+    );
 
     // DataChannel 的完整帧进解码器。
     final before = rig.decoders.last.decoded.length;
@@ -941,21 +945,25 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 60));
     expect(rig.decoders.last.decoded.length, before + 1);
 
-    // 输入改走 DataChannel，WS 上不再出现输入字节。
-    final wsBytes = rig.sent[0].length;
-    final directStart = peers.single.sent.length;
+    // 关键帧请求和心跳也会走这两个通道，只统计鼠标输入。
+    bool isPointer(Uint8List bytes) => bytes.length == 6 && bytes[0] == 5;
+    final wsPointers = rig.sent[0].where(isPointer);
+    final peerPointers = peers.single.sent.where(isPointer);
+    expect(wsPointers, isEmpty);
+    expect(peerPointers, isEmpty);
     service.source!.pointerEvent(1, 10, 20);
-    final directPointers = peers.single.sent
-        .skip(directStart)
-        .where((packet) => packet.first == 5);
-    await _pumpUntil(() => directPointers.isNotEmpty);
-    expect(rig.sent[0].length, wsBytes);
-    expect(directPointers.single, [5, 1, 0, 10, 0, 20]);
+    await _pumpUntil(() => peerPointers.isNotEmpty);
+    expect(wsPointers, isEmpty);
+    expect(peerPointers, [[5, 1, 0, 10, 0, 20]]);
 
     // 服务端说直连没了：回局域网，WS 帧重新生效（服务端会补关键帧）。
+    final relayStart = rig.sent[0].length;
     rig.channels[0].add(jsonEncode({'t': 'rtc-active', 'on': false}));
     await _pumpUntil(() => service.linkPath.value == RemoteLinkPath.lan);
-    expect(rig.sent[0][wsBytes], [h264ReqKey]);
+    expect(
+      rig.sent[0].skip(relayStart),
+      contains(orderedEquals([h264ReqKey])),
+    );
     final afterDirect = rig.decoders.last.decoded.length;
     rig.channels[0].add(_h264Key());
     await _pumpUntil(
@@ -964,15 +972,10 @@ void main() {
     expect(service.mode, RemoteScreenMode.live);
 
     // 退回中继后输入不再进 DataChannel。
-    final peerBytes = peers.single.sent.length;
-    final relayStart = rig.sent[0].length;
     service.source!.pointerEvent(1, 11, 21);
-    final relayPointers = rig.sent[0]
-        .skip(relayStart)
-        .where((packet) => packet.first == 5);
-    await _pumpUntil(() => relayPointers.isNotEmpty);
-    expect(relayPointers.single, [5, 1, 0, 11, 0, 21]);
-    expect(peers.single.sent.length, peerBytes);
+    await _pumpUntil(() => wsPointers.isNotEmpty);
+    expect(wsPointers, [[5, 1, 0, 11, 0, 21]]);
+    expect(peerPointers, [[5, 1, 0, 10, 0, 20]]);
   });
 
   // —— ④ 同一 Wi‑Fi：采用服务端自报的局域网地址 ——
