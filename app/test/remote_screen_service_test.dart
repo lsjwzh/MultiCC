@@ -938,12 +938,16 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 60));
     expect(rig.decoders.last.decoded.length, before + 1);
 
-    // 输入改走 DataChannel，WS 上不再出现输入字节。
-    final wsBytes = rig.sent[0].length;
+    // 关键帧请求和心跳也会走这两个通道，只统计鼠标输入。
+    bool isPointer(Uint8List bytes) => bytes.length == 6 && bytes[0] == 5;
+    final wsPointers = rig.sent[0].where(isPointer);
+    final peerPointers = peers.single.sent.where(isPointer);
+    expect(wsPointers, isEmpty);
+    expect(peerPointers, isEmpty);
     service.source!.pointerEvent(1, 10, 20);
-    await _pumpUntil(() => peers.single.sent.isNotEmpty);
-    expect(rig.sent[0].length, wsBytes);
-    expect(peers.single.sent.single[0], 5);
+    await _pumpUntil(() => peerPointers.isNotEmpty);
+    expect(wsPointers, isEmpty);
+    expect(peerPointers, hasLength(1));
 
     // 服务端说直连没了：回局域网，WS 帧重新生效（服务端会补关键帧）。
     rig.channels[0].add(jsonEncode({'t': 'rtc-active', 'on': false}));
@@ -956,10 +960,10 @@ void main() {
     expect(service.mode, RemoteScreenMode.live);
 
     // 退回中继后输入不再进 DataChannel。
-    final peerBytes = peers.single.sent.length;
     service.source!.pointerEvent(1, 11, 21);
-    await _pumpUntil(() => rig.sent[0].length > wsBytes);
-    expect(peers.single.sent.length, peerBytes);
+    await _pumpUntil(() => wsPointers.isNotEmpty);
+    expect(wsPointers, hasLength(1));
+    expect(peerPointers, hasLength(1));
   });
 
   // —— ④ 同一 Wi‑Fi：采用服务端自报的局域网地址 ——
