@@ -55,23 +55,19 @@ fn task_reader_pool() -> &'static std::sync::Mutex<HashMap<PathBuf, Vec<PooledRe
 #[cfg(unix)]
 fn take_pooled_reader(file: &Path, identity: StoreIdentity) -> Option<PooledReader> {
     let mut map = task_reader_pool().lock().ok()?;
-    let matched = if let Some(bucket) = map.get_mut(file) {
-        let mut found = None;
-        while let Some(entry) = bucket.pop() {
-            if entry.identity == identity {
-                found = Some(entry);
-                break;
-            }
+    let bucket = map.get_mut(file)?;
+    let mut found = None;
+    while let Some(entry) = bucket.pop() {
+        if entry.identity == identity {
+            found = Some(entry);
+            break;
         }
-        let empty = bucket.is_empty();
-        (found, empty)
-    } else {
-        return None;
-    };
-    if matched.1 {
+    }
+    let empty = bucket.is_empty();
+    if empty {
         map.remove(file);
     }
-    matched.0
+    found
 }
 
 #[cfg(unix)]
