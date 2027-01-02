@@ -2333,16 +2333,15 @@ mod schedule_truth_tests {
         use std::sync::Barrier;
 
         let path = unique_temp_path("pool-cap-and-err");
-        let mut store =
-            Store::open(path.to_str().unwrap(), None, 1000, RetentionPolicy::default()).unwrap();
+        let mut store = Store::open(
+            path.to_str().unwrap(),
+            None,
+            1000,
+            RetentionPolicy::default(),
+        )
+        .unwrap();
 
-        let count_for = |p: &Path| {
-            read_db_pool()
-                .lock()
-                .unwrap()
-                .get(p)
-                .map_or(0, Vec::len)
-        };
+        let count_for = |p: &Path| read_db_pool().lock().unwrap().get(p).map_or(0, Vec::len);
 
         // Failed query must drop the connection instead of caching it.
         let res: Result<()> = with_read_only(&path, |_| Err("boom".into()));
@@ -2358,9 +2357,7 @@ mod schedule_truth_tests {
                 let b = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     with_read_only(&p, |conn| {
-                        let _: i64 = conn
-                            .query_row("SELECT 1", [], |r| r.get(0))
-                            .map_err(err)?;
+                        let _: i64 = conn.query_row("SELECT 1", [], |r| r.get(0)).map_err(err)?;
                         b.wait();
                         Ok(())
                     })
