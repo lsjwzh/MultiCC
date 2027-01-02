@@ -64,7 +64,38 @@ fn blocked_message(base: &str, result: &Value) -> String {
     }
 }
 
+/// Note appended to the status line when the commit policy kept temporary
+/// output or user data out of Git.
+fn excluded_note(result: &Value) -> Option<String> {
+    let excluded = result.get("excluded")?;
+    let count = excluded["count"].as_u64().filter(|count| *count > 0)?;
+    let patterns: Vec<&str> = excluded["patterns"]
+        .as_array()
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut shown = patterns
+        .iter()
+        .take(6)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if patterns.len() > 6 || excluded["more"].as_u64().unwrap_or(0) > 0 {
+        shown.push_str(" 等");
+    }
+    Some(format!(
+        "🧹 已按入库规则把 {count} 个临时产物/用户数据文件留在本地、未提交（{shown}）；规则记在 .git/info/exclude，确需入库请手动 git add -f。"
+    ))
+}
+
 fn status_message(base: &str, result: &Value) -> String {
+    let message = status_line(base, result);
+    match excluded_note(result) {
+        Some(note) => format!("{message}\n{note}"),
+        None => message,
+    }
+}
+
+fn status_line(base: &str, result: &Value) -> String {
     if result["blocked"] == true {
         blocked_message(base, result)
     } else if result["ok"] == true {
@@ -424,5 +455,22 @@ mod tests {
         assert!(msg.contains("f8.txt"));
         assert!(!msg.contains("f9.txt"));
         assert!(msg.contains("等 10 个"));
+    }
+
+    #[test]
+    fn appends_excluded_note() {
+        let result = json!({
+            "ok": true,
+            "merged": true,
+            "committed": true,
+            "commits": 1,
+            "excluded": {"count": 3, "patterns": ["tmp/", "debug.log"], "more": 0},
+        });
+        let msg = status_message("main", &result);
+        assert!(msg.starts_with("✓ 自动提交完成"));
+        assert!(msg.contains("3 个临时产物/用户数据文件"));
+        assert!(msg.contains("tmp/, debug.log"));
+        let plain = json!({"ok": true, "merged": false});
+        assert!(!status_message("main", &plain).contains("🧹"));
     }
 }
