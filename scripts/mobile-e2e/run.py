@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -167,16 +169,19 @@ def main():
     parser = argparse.ArgumentParser(description="MultiCC Genymotion Mobile E2E Benchmark Runner")
     parser.add_argument("--scenario", default="perf-weaknet", help="Scenario name in scenarios/ or path to JSON")
     parser.add_argument("--target-pkg", default="com.multicc.multicc_app", help="Android package name under test")
+    parser.add_argument("--apk", default="", help="Optional APK path to install before running (ensures exact build under test)")
     parser.add_argument("--adb", default=None, help="Explicit path to adb binary")
     parser.add_argument("--serial", default=None, help="ADB device serial (auto-detects first online device)")
     parser.add_argument("--net-mode", choices=("none", "shaper", "emulator-tc", "both"), default="shaper")
     parser.add_argument("--server-host", default="127.0.0.1", help="Upstream MultiCC host for shaper proxy")
     parser.add_argument("--server-port", type=int, default=3000, help="Upstream MultiCC port for shaper proxy")
     parser.add_argument("--shaper-port", type=int, default=18080, help="Shaper listen & adb reverse port")
-    parser.add_argument("--arena-port", type=int, default=18790, help="Mac target arena HTTP port")
+    parser.add_argument("--arena-port", type=int, default=0, help="Mac target arena HTTP port (0 = ephemeral to avoid stale tabs)")
     parser.add_argument("--open-arena", action="store_true", help="Open arena URL in default Mac browser")
     parser.add_argument("--no-video", action="store_true", help="Skip screenrecord capture & barcode decoding")
     parser.add_argument("--wait-ready-sec", type=float, default=0.0, help="Pause before stages so operator can connect")
+    parser.add_argument("--launch-app", action="store_true", help="Force-stop and launch target-pkg MainActivity, waiting for first RS_TELEM frame")
+    parser.add_argument("--connect-timeout", type=float, default=110.0, help="Timeout (s) waiting for first remote frame when --launch-app is set")
     parser.add_argument("--compare", default="", help="Optional previous summary.json baseline for diff report")
     parser.add_argument("--out-dir", default="", help="Override output directory (defaults to /tmp/multicc-mobile-e2e/<run-id>)")
     args = parser.parse_args()
@@ -193,6 +198,32 @@ def main():
     print(f"[preflight] device={dev_info.serial} arch={dev_info.arch} screen={dev_info.screen_width}x{dev_info.screen_height} "
           f"touch={dev_info.touch.path}(proto={dev_info.touch.protocol}, max={dev_info.touch.max_x}x{dev_info.touch.max_y}) root={dev_info.is_root}")
     print(f"[clock] offset={clock_sync['offsetMs']}ms (±{clock_sync['uncertaintyMs']}ms)")
+
+    apk_reinstalled = False
+    if args.apk:
+        apk_path = Path(args.apk)
+        if not apk_path.is_file():
+            raise FileNotFoundError(f"APK not found: {apk_path}")
+        local_sha = hashlib.sha256(apk_path.read_bytes()).hexdigest()
+        # Check whether the exact same APK is already installed to avoid wiping ART/shader warm caches
+        path_out = adb.shell(f"pm path {args.target_pkg}", check=False).stdout.strip()
+        remote_apk = path_out.splitlines()[0].split(":", 1)[1].strip() if "package:" in path_out else ""
+        remote_sha = ""
+        if remote_apk:
+            sha_out = adb.shell(f"sha256sum {remote_apk}", check=False).stdout.strip()
+            if sha_out:
+                remote_sha = sha_out.split()[0].strip()
+        if remote_sha and remote_sha == local_sha:
+            print(f"[apk] exact build already installed (sha256={local_sha[:12]}), keeping warm cache")
+        else:
+            print(f"[apk] installing {apk_path} (sha256={local_sha[:12]}) ...")
+            res = adb.run(["install", "-r", "-t", str(apk_path)], check=False, timeout=120.0)
+            if res.returncode != 0:
+                print(f"[apk] reinstall after uninstall ({res.stderr.strip() or res.stdout.strip()})")
+                adb.run(["uninstall", args.target_pkg], check=False, timeout=30.0)
+                adb.run(["install", "-r", "-t", str(apk_path)], check=True, timeout=120.0)
+            apk_reinstalled = True
+            print("[apk] installed OK")
 
     emu_net = EmulatorNetController(adb.adb_bin, dev_info.serial) if dev_info.is_root else None
     procs: list[subprocess.Popen] = []
@@ -257,7 +288,18 @@ def main():
         print(f"[arena] ready at {arena_ready['url']}")
 
         if args.open_arena:
+            # Open in the existing foreground desktop browser on an ephemeral port (no first-run/profile dialog)
             subprocess.run(["open", arena_ready["url"]], check=False)
+            t_arena = time.monotonic() + 10.0
+            while time.monotonic() < t_arena:
+                try:
+                    h = http_json(f"{arena_url}/api/health")
+                    if h.get("subscribers", 0) >= 1 and h.get("eventCount", 0) >= 1:
+                        print(f"[arena] browser active (subscribers={h['subscribers']}, events={h['eventCount']})")
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.3)
 
         # 2. Start optional bidirectional network shaper proxy + adb reverse
         if args.net_mode in ("shaper", "both"):
@@ -289,14 +331,67 @@ def main():
         if emu_net is not None:
             emu_net.reset()
 
-        # 3. Start logcat capture
+        # 3. Clean cold-start before clearing logcat so stale RS_TELEM or fallback state cannot leak in
+        if args.launch_app:
+            adb.shell("input keyevent KEYCODE_WAKEUP", check=False)
+            adb.shell("am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS", check=False)
+            adb.shell(f"am force-stop {args.target_pkg}", check=False)
+            time.sleep(0.8)
+
         adb.clear_logcat()
-        logcat_proc, logcat_fh = adb.start_logcat_capture(run_dir / "logcat.txt")
+        logcat_path = run_dir / "logcat.txt"
+        logcat_proc, logcat_fh = adb.start_logcat_capture(logcat_path)
         procs.append(logcat_proc)
+
+        if args.launch_app:
+            print(f"[app] launching {args.target_pkg}/.MainActivity ...")
+            adb.shell(f"am start -n {args.target_pkg}/.MainActivity", check=True)
+            # Wait until RS_TELEM reports live H.264 stream with decoded frame visible
+            deadline = time.monotonic() + args.connect_timeout
+            connected = False
+            last_logged_mode = None
+            rfb_seen_since: float | None = None
+            retried_h264 = False
+            while time.monotonic() < deadline:
+                info = parse_logcat_telemetry(logcat_path, args.target_pkg)
+                telem_list = info.get("telem", [])
+                if telem_list:
+                    last = telem_list[-1]
+                    sig = (last.get("mode"), last.get("h264Active"), last.get("hasImage"), last.get("linkPath"), last.get("encodedWidth"))
+                    if sig != last_logged_mode:
+                        print(f"[app] telemetry: mode={last.get('mode')} h264={last.get('h264Active')} hasImage={last.get('hasImage')} link={last.get('linkPath')} res={last.get('encodedWidth')}x{last.get('encodedHeight')} fps={last.get('fps')}")
+                        last_logged_mode = sig
+                    if last.get("mode") == "live" and last.get("h264Active") and last.get("hasImage"):
+                        connected = True
+                        break
+                    # If an initial /capabilities probe timed out on cold start and fell back to RFB,
+                    # relaunch once cleanly so the H.264 benchmark exercises the H.264 pipeline.
+                    if last.get("mode") == "live" and not last.get("h264Active") and last.get("hasImage"):
+                        if rfb_seen_since is None:
+                            rfb_seen_since = time.monotonic()
+                        elif not retried_h264 and (time.monotonic() - rfb_seen_since) >= 3.0:
+                            print("[app] connected in RFB fallback; relaunching once to acquire H.264 stream...")
+                            retried_h264 = True
+                            rfb_seen_since = None
+                            adb.shell(f"am force-stop {args.target_pkg}", check=False)
+                            time.sleep(1.0)
+                            adb.shell(f"am start -n {args.target_pkg}/.MainActivity", check=True)
+                    else:
+                        rfb_seen_since = None
+                time.sleep(0.5)
+            if not connected:
+                print(f"[app] warn: timed out after {args.connect_timeout}s waiting for live H.264 frame; proceeding anyway", file=sys.stderr)
+            else:
+                # Let initial lan->p2p handoff & keyframe refresh settle before Stage 1
+                time.sleep(2.5)
 
         if args.wait_ready_sec > 0:
             print(f"[wait] waiting {args.wait_ready_sec:.1f}s before starting scenario...")
             time.sleep(args.wait_ready_sec)
+
+        # Re-sync host-device clock right before stages in case emulator NTP stepped after boot
+        clock_sync = adb.sync_clock(samples=5)
+        print(f"[clock] stage-aligned offset={clock_sync['offsetMs']}ms (±{clock_sync['uncertaintyMs']}ms)")
 
         # 4. Run scenario stages
         stage_records = []
@@ -350,6 +445,17 @@ def main():
                         adb.stop_and_pull_screenrecord(rec_proc, remote_mp4, local_mp4)
                     except Exception as exc:
                         print(f"[stage] warn: screenrecord pull failed for {sname}: {exc}", file=sys.stderr)
+                if want_video:
+                    for snap_idx in (1, 2):
+                        snap_file = run_dir / f"snap-{sname}-{snap_idx}.png"
+                        try:
+                            adb.screencap(snap_file)
+                            probe = decode_video_file(snap_file)
+                            if int(probe.get("decodedFrames", 0)) > 0:
+                                break
+                        except Exception as exc:
+                            print(f"[stage] warn: fallback screencap {snap_idx} failed for {sname}: {exc}", file=sys.stderr)
+                        time.sleep(0.6)
 
                 gfx = adb.collect_gfxinfo(args.target_pkg)
                 (run_dir / f"gfxinfo-{sname}.json").write_text(json.dumps(gfx, indent=2), encoding="utf-8")
@@ -364,6 +470,9 @@ def main():
                         "expectNoClick": stage.get("expectNoClick", False),
                         "expectSelection": stage.get("expectSelection", False),
                         "expectWheel": stage.get("expectWheel", False),
+                        "expectPointerMoves": stage.get("expectPointerMoves", False),
+                        "minPointerMoves": stage.get("minPointerMoves", 5),
+                        "expectBarcode": stage.get("expectBarcode", False),
                     }
                 )
 
@@ -384,7 +493,7 @@ def main():
         touches = read_jsonl(run_dir / "device-touches.jsonl")
         host_events = read_jsonl(run_dir / "host-events.jsonl")
         shaper_rows = read_jsonl(run_dir / "net-shaper.jsonl")
-        logcat_info = parse_logcat_telemetry(run_dir / "logcat.txt")
+        logcat_info = parse_logcat_telemetry(run_dir / "logcat.txt", args.target_pkg)
 
         analyzed_stages = []
         for st in stage_records:
@@ -393,9 +502,35 @@ def main():
             if vid_mp4.exists() and vid_mp4.stat().st_size > 1024:
                 print(f"[decode] decoding {vid_mp4.name} ...")
                 vid_metrics = decode_video_file(vid_mp4)
+            if not vid_metrics or int(vid_metrics.get("decodedFrames", 0)) == 0:
+                for snap_idx in (1, 2):
+                    snap_png = run_dir / f"snap-{st['name']}-{snap_idx}.png"
+                    if not snap_png.exists():
+                        continue
+                    print(f"[decode] mp4 decoded 0 frames, falling back to {snap_png.name} ...")
+                    snap_metrics = decode_video_file(snap_png)
+                    if vid_metrics:
+                        snap_metrics["mp4TotalVideoFrames"] = vid_metrics.get("totalVideoFrames", 0)
+                        snap_metrics["mp4DurationMs"] = vid_metrics.get("durationMs", 0)
+                    snap_metrics["fallbackSnap"] = True
+                    vid_metrics = snap_metrics
+                    if int(snap_metrics.get("decodedFrames", 0)) > 0:
+                        break
+            if vid_metrics is not None:
                 (run_dir / f"video-{st['name']}.json").write_text(json.dumps(vid_metrics, indent=2), encoding="utf-8")
             gfx = json.loads((run_dir / f"gfxinfo-{st['name']}.json").read_text(encoding="utf-8"))
-            analyzed_stages.append(analyze_stage(st, touches, host_events, shaper_rows, vid_metrics, gfx))
+            analyzed_stages.append(
+                analyze_stage(
+                    st,
+                    touches,
+                    host_events,
+                    shaper_rows,
+                    vid_metrics,
+                    gfx,
+                    logcat_info.get("telem"),
+                    clock_sync["offsetMs"],
+                )
+            )
 
         all_passed = all(s["passed"] for s in analyzed_stages) and len(logcat_info["crashes"]) == 0
         summary = {

@@ -5,10 +5,16 @@ import 'package:flutter/services.dart';
 import 'i18n.dart';
 import 'theme.dart';
 import 'widgets/computer_spaces_shell.dart';
+import 'screens/remote_screen_screen.dart';
 import 'screens/setup_screen.dart';
 import 'services/notification_service.dart';
 import 'services/settings_service.dart';
 import 'services/update_service.dart';
+
+const String _e2eServerUrl = String.fromEnvironment('E2E_SERVER_URL');
+const String _e2eToken = String.fromEnvironment('E2E_TOKEN');
+const bool _e2eAutoRemote = bool.fromEnvironment('E2E_AUTO_REMOTE');
+const bool _e2eMouseMode = bool.fromEnvironment('E2E_MOUSE_MODE');
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -25,6 +31,9 @@ Future<void> main() async {
 
   await NotificationService.init();
   final settings = await SettingsService.getInstance();
+  if (_e2eServerUrl.isNotEmpty) {
+    settings.enterDemo(host: _e2eServerUrl, token: _e2eToken);
+  }
   await I18n.init(settings.lang);
   runApp(MultiCCApp(settings: settings));
 
@@ -45,7 +54,13 @@ class MultiCCApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final Widget home;
-    if (settings.isConfigured) {
+    if (_e2eAutoRemote && settings.host.isNotEmpty) {
+      home = RemoteScreenScreen(
+        settings: settings,
+        initialControl: true,
+        initialMouseMode: _e2eMouseMode,
+      );
+    } else if (settings.isConfigured) {
       home = ComputerSpacesShell(settings: settings);
     } else {
       home = SetupScreen(settings: settings);
@@ -98,9 +113,11 @@ class _StartupWrapperState extends State<_StartupWrapper> {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      UpdateService.checkUpdate(context, widget.settings);
-    });
+    if (!_e2eAutoRemote) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        UpdateService.checkUpdate(context, widget.settings);
+      });
+    }
   }
 
   @override

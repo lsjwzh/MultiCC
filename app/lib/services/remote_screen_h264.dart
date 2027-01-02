@@ -232,10 +232,12 @@ class RemoteScreenH264 with ScreenInputMixin implements ScreenSource {
     if (!_closed) _sendControl(bytes);
   }
 
-  /// 传输路径切换（relay ↔ p2p）：立即重置过时的 RTT 与排队基线。
+  /// 传输路径切换（relay ↔ p2p）：立即重置过时的 RTT 与排队基线，并主动请求关键帧，
+  /// 避免切路径瞬间丢 P 帧造成花屏或软解卡死。
   void onTransportChanged() {
     if (_closed) return;
     _rate.resetPath();
+    requestKeyFrame(force: true);
   }
 
   /// 页面按 [width]×[height]（解码后的帧缓冲）归一化出 x/y；Agent 对 H.264

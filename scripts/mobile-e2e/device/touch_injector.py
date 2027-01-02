@@ -147,16 +147,24 @@ class TouchInjector:
         buf = bytearray()
 
         if self.info.protocol == "A":
+            was_touching = bool(self._active_slots)
+            is_touching = bool(points)
             if not points:
+                if was_touching:
+                    buf += pack_event(EV_KEY, BTN_TOUCH, 0, is64)
                 buf += pack_event(EV_SYN, SYN_MT_REPORT, 0, is64)
                 buf += pack_event(EV_SYN, SYN_REPORT, 0, is64)
+                self._active_slots.clear()
             else:
+                if not was_touching:
+                    buf += pack_event(EV_KEY, BTN_TOUCH, 1, is64)
                 for x, y in points:
                     buf += pack_event(EV_ABS, ABS_MT_POSITION_X, x, is64)
                     buf += pack_event(EV_ABS, ABS_MT_POSITION_Y, y, is64)
                     buf += pack_event(EV_ABS, ABS_MT_PRESSURE, pressure, is64)
                     buf += pack_event(EV_SYN, SYN_MT_REPORT, 0, is64)
                 buf += pack_event(EV_SYN, SYN_REPORT, 0, is64)
+                self._active_slots = set(range(len(points)))
         else:
             # MT Protocol B (slot-based)
             new_slots = set(range(len(points)))

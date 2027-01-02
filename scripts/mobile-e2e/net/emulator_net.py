@@ -24,11 +24,15 @@ from net.profiles import NetProfile, resolve_profile  # noqa: E402
 
 
 IPTABLES_CHAIN = "MULTICC_E2E_NET"
-DEFAULT_IFACES = ("eth0", "wlan0", "radio0")
+# Genymotion routes its virtual GPU (local_opengl:22468), ADB (5555), and internal
+# control bus (redis:6379) over eth0 (10.0.2.0/24). Never shape/block eth0 or the
+# emulator display pipeline itself will stall! Only impair guest data ifaces.
+DATA_IFACES = ("wlan0", "radio0")
+ALL_CLEANUP_IFACES = ("eth0", "wlan0", "radio0")
 
 
 class EmulatorNetController:
-    def __init__(self, adb_bin: str, serial: str | None = None, ifaces: tuple[str, ...] = DEFAULT_IFACES):
+    def __init__(self, adb_bin: str, serial: str | None = None, ifaces: tuple[str, ...] = DATA_IFACES):
         self.adb_bin = adb_bin
         self.serial = serial
         self.ifaces = ifaces
@@ -46,12 +50,12 @@ class EmulatorNetController:
         for iface in self.ifaces:
             if f": {iface}:" in res.stdout:
                 found.append(iface)
-        return found or ["eth0"]
+        return found
 
     def reset(self) -> dict:
         """Idempotently remove all tc netem qdiscs and our dedicated iptables chain."""
         cleared_ifaces = []
-        for iface in self.ifaces:
+        for iface in ALL_CLEANUP_IFACES:
             r = self._adb_shell(f"tc qdisc del dev {iface} root 2>/dev/null || true")
             if r.returncode == 0:
                 cleared_ifaces.append(iface)
@@ -76,9 +80,11 @@ class EmulatorNetController:
         if profile.blackout or profile.block_udp:
             setup_cmds = [
                 f"iptables -N {IPTABLES_CHAIN} 2>/dev/null || iptables -F {IPTABLES_CHAIN}",
-                # Never break ADB or loopback
+                # Never break ADB, loopback, or Genymotion host-mgmt/OpenGL bus on eth0 (10.0.2.0/24)
                 f"iptables -A {IPTABLES_CHAIN} -i lo -j RETURN",
                 f"iptables -A {IPTABLES_CHAIN} -o lo -j RETURN",
+                f"iptables -A {IPTABLES_CHAIN} -i eth0 -j RETURN",
+                f"iptables -A {IPTABLES_CHAIN} -o eth0 -j RETURN",
                 f"iptables -A {IPTABLES_CHAIN} -p tcp --sport 5555 -j RETURN",
                 f"iptables -A {IPTABLES_CHAIN} -p tcp --dport 5555 -j RETURN",
             ]

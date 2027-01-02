@@ -346,7 +346,7 @@ def test_live_genymotion(tmp: Path):
         assert r2["ok"], f"udp-blocked apply failed: {r2}"
     finally:
         net.reset()
-    qdisc_after = adb.shell("tc qdisc show dev eth0").stdout
+    qdisc_after = adb.shell("tc qdisc show dev wlan0; tc qdisc show dev eth0").stdout
     assert "netem" not in qdisc_after, f"netem leaked after reset: {qdisc_after}"
 
     # 2) Verify streaming MT Protocol A injection actually reaches kernel evdev

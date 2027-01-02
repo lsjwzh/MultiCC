@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -142,6 +143,7 @@ class RemoteScreenScreen extends StatefulWidget {
     super.key,
     required this.settings,
     this.initialControl = false,
+    this.initialMouseMode,
     this.service,
   });
 
@@ -150,6 +152,9 @@ class RemoteScreenScreen extends StatefulWidget {
 
   /// 聊天里点 `#rs=control` 直达链接进来时直接处于可操作模式（与 Web 一致）。
   final bool initialControl;
+
+  /// 测试/直达入口可选指定初始输入模式（null 时沿用持久化偏好）。
+  final bool? initialMouseMode;
 
   @override
   State<RemoteScreenScreen> createState() => _RemoteScreenScreenState();
@@ -419,6 +424,8 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
   /// 网络读数与手势提示短暂显示，只看状态和告警单独保持可见。
   bool _hudOn = true;
   Timer? _hudTimer;
+  Timer? _telemTimer;
+  static const bool _e2eTelemetry = bool.fromEnvironment('E2E_TELEMETRY');
 
   static const _podPref = 'remote_screen_pod';
   static const _podGainPref = 'remote_screen_pod_gain';
@@ -498,7 +505,9 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
           }
           setState(() {
             _podVisible = pod;
-            _mouseMode = prefs.getBool(_mouseModePref) ?? false;
+            _mouseMode =
+                widget.initialMouseMode ??
+                (prefs.getBool(_mouseModePref) ?? false);
             _padGain = gain.clamp(0.4, 2.0);
             _podCorner = switch (corner) {
               'topLeft' => RemotePodCorner.topLeft,
@@ -511,10 +520,40 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
         })
         .catchError((Object _) {});
     _armHud();
+    if (widget.initialMouseMode != null) {
+      _mouseMode = widget.initialMouseMode!;
+    }
     if (widget.initialControl) {
       _control = true;
       _hadControl = true;
       _startHaltPoll();
+    }
+    if (_e2eTelemetry) {
+      _telemTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+        final source = _svc.source;
+        final h264 = source is RemoteScreenH264 ? source : null;
+        final stats = h264?.rateStats.value;
+        // ignore: avoid_print
+        print(
+          'RS_TELEM ${jsonEncode({
+            'tsMs': DateTime.now().millisecondsSinceEpoch,
+            'mode': _svc.mode.name,
+            'h264Active': _svc.h264Active,
+            'hasImage': _image != null,
+            'fps': _fps == null ? null : double.parse(_fps!.toStringAsFixed(2)),
+            'frameAge': _frameAge,
+            'linkPath': _svc.linkPath.value.name,
+            'targetKbps': stats?.targetKbps,
+            'recvKbps': stats?.recvKbps,
+            'appliedKbps': stats?.appliedKbps,
+            'rttMs': stats?.rttMs,
+            'encodedWidth': stats?.encodedWidth,
+            'encodedHeight': stats?.encodedHeight,
+            'control': _control,
+            'mouseMode': _mouseMode,
+          })}',
+        );
+      });
     }
     _checkPermsThenConnect();
   }
@@ -639,6 +678,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     _railTimer?.cancel();
     _railLabelTimer?.cancel();
     _hudTimer?.cancel();
+    _telemTimer?.cancel();
     _gestureHudTimer?.cancel();
     _cancelKeyboardInput();
     _releaseStickyAll(rebuild: false);

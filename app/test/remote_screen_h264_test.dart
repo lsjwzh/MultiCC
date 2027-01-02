@@ -482,12 +482,15 @@ void main() {
       expect(controlSent.any((m) => m[0] == h264Ping), isTrue);
       expect(controlSent.any((m) => m[0] == h264Cap), isTrue);
 
-      // 收到 pong 记录 RTT，随后 onTransportChanged 清除旧 RTT。
+      // 收到 pong 记录 RTT，随后 onTransportChanged 清除旧 RTT 并请求关键帧。
       incoming.add(_frame(h264Pong, const [0, 0, 0, 0, 0, 0, 5, 0xdc]));
       clock.flushMicrotasks();
       expect(session.rateStats.value.rttMs, isNotNull);
+      final reqBefore = controlSent.where((m) => m.length == 1 && m[0] == h264ReqKey).length;
       session.onTransportChanged();
       expect(session.rateStats.value.rttMs, isNull);
+      final reqAfter = controlSent.where((m) => m.length == 1 && m[0] == h264ReqKey).length;
+      expect(reqAfter, reqBefore + 1);
 
       session.dispose();
       unawaited(incoming.close());

@@ -90,6 +90,8 @@ def analyze_stage(
     shaper_rows: list[dict],
     video_metrics: dict | None,
     gfxinfo: dict | None,
+    telem_rows: list[dict] | None = None,
+    clock_offset_ms: float = 0.0,
 ) -> dict:
     t0 = stage_meta["startMs"]
     t1 = stage_meta["endMs"]
@@ -97,6 +99,11 @@ def analyze_stage(
     stage_touches = [e for e in touches if t0 <= e.get("hostTsMs", 0) <= t1]
     stage_host = [e for e in host_events if t0 <= e.get("hostTsMs", 0) <= t1 + 800]
     stage_shaper = [e for e in shaper_rows if t0 <= e.get("hostTsMs", 0) <= t1]
+    # Align device-clock RS_TELEM timestamps into host epoch milliseconds
+    stage_telem = [
+        e for e in (telem_rows or [])
+        if t0 - 1000 <= (e.get("tsMs", 0) + clock_offset_ms) <= t1 + 1000
+    ]
 
     pointer_moves = [e for e in stage_host if e.get("type") == "pointermove"]
     pointer_downs = [e for e in stage_host if e.get("type") == "pointerdown"]
@@ -187,6 +194,36 @@ def analyze_stage(
             "pass": len(wheel_events) > 0,
             "detail": f"wheelEvents={len(wheel_events)}, dy={wheel_total_dy}",
         })
+    if stage_meta.get("expectPointerMoves"):
+        min_moves = int(stage_meta.get("minPointerMoves", 5))
+        checks.append({
+            "name": "pointer_moves_received",
+            "pass": len(pointer_moves) >= min_moves,
+            "detail": f"pointerMoves={len(pointer_moves)} (min={min_moves})",
+        })
+    if stage_meta.get("expectBarcode"):
+        decoded_n = int((video_metrics or {}).get("decodedFrames", 0))
+        checks.append({
+            "name": "barcode_video_decoded",
+            "pass": decoded_n > 0,
+            "detail": f"decodedFrames={decoded_n}, effFps={(video_metrics or {}).get('effectiveFps', 0)}",
+        })
+
+    def _avg(vals):
+        clean = [float(v) for v in vals if v is not None]
+        return round(sum(clean) / len(clean), 1) if clean else None
+
+    telem_summary = {
+        "samples": len(stage_telem),
+        "avgAppFps": _avg([r.get("fps") for r in stage_telem]),
+        "avgTargetKbps": _avg([r.get("targetKbps") for r in stage_telem]),
+        "minTargetKbps": min((r["targetKbps"] for r in stage_telem if r.get("targetKbps") is not None), default=None),
+        "avgRecvKbps": _avg([r.get("recvKbps") for r in stage_telem]),
+        "avgAppliedKbps": _avg([r.get("appliedKbps") for r in stage_telem]),
+        "avgRttMs": _avg([r.get("rttMs") for r in stage_telem]),
+        "linkPaths": sorted({str(r.get("linkPath")) for r in stage_telem if r.get("linkPath")}),
+        "h264Active": any(bool(r.get("h264Active")) for r in stage_telem),
+    }
 
     return {
         "name": stage_meta["name"],
@@ -214,6 +251,7 @@ def analyze_stage(
             "upKbpsAvg": up_kbps_avg,
             "samples": len(stage_shaper),
         },
+        "telemetry": telem_summary,
         "video": video_metrics or {},
         "gfxinfo": gfxinfo or {},
         "checks": checks,
@@ -221,23 +259,33 @@ def analyze_stage(
     }
 
 
-def parse_logcat_telemetry(logcat_path: Path) -> dict:
+def parse_logcat_telemetry(logcat_path: Path, target_pkg: str = "") -> dict:
     if not logcat_path or not logcat_path.exists():
-        return {"telemCount": 0, "crashes": [], "telem": []}
+        return {"telemCount": 0, "crashes": [], "otherCrashes": [], "telem": []}
     telem = []
     crashes = []
+    other_crashes = []
     pat = re.compile(r"RS_TELEM\s+(\{.*\})")
-    with open(logcat_path, "r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            m = pat.search(line)
-            if m:
-                try:
-                    telem.append(json.loads(m.group(1)))
-                except json.JSONDecodeError:
-                    pass
-            elif "FATAL EXCEPTION" in line or "ANR in " in line:
+    lines = logcat_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    for idx, line in enumerate(lines):
+        m = pat.search(line)
+        if m:
+            try:
+                telem.append(json.loads(m.group(1)))
+            except json.JSONDecodeError:
+                pass
+        elif "FATAL EXCEPTION" in line or "ANR in " in line:
+            context = "\n".join(lines[idx : idx + 4])
+            if not target_pkg or target_pkg in context:
                 crashes.append(line.strip()[:200])
-    return {"telemCount": len(telem), "crashes": crashes[:20], "telem": telem[-500:]}
+            else:
+                other_crashes.append(line.strip()[:200])
+    return {
+        "telemCount": len(telem),
+        "crashes": crashes[:20],
+        "otherCrashes": other_crashes[:20],
+        "telem": telem[-500:],
+    }
 
 
 def build_svg_bar_chart(stages: list[dict], title: str, getter, unit: str, color: str) -> str:
@@ -292,6 +340,13 @@ def render_html_report(summary: dict, baseline: dict | None = None) -> str:
         max_freeze = vid.get("maxFreezeMs")
         p50_lat = he.get("onsetLatencyP50Ms")
         gap_p95 = he.get("moveGapP95Ms")
+        telem = s.get("telemetry") or {}
+        app_telem_str = (
+            f"fps={telem.get('avgAppFps', '-')}<br>"
+            f"<span class='muted'>tgt={telem.get('avgTargetKbps', '-')}k rtt={telem.get('avgRttMs', '-')}ms</span>"
+            if telem.get("samples", 0) > 0
+            else "-"
+        )
 
         status_badge = '<span class="badge pass">PASS</span>' if s["passed"] else '<span class="badge fail">FAIL</span>'
         rows_html.append(
@@ -303,6 +358,7 @@ def render_html_report(summary: dict, baseline: dict | None = None) -> str:
             f"<td>{gap_p95} ms{fmt_delta(gap_p95, b_he.get('moveGapP95Ms'), True)}</td>"
             f"<td>{eff_fps if eff_fps is not None else '-'} fps{fmt_delta(eff_fps, b_vid.get('effectiveFps'), False)}</td>"
             f"<td>{max_freeze if max_freeze is not None else '-'} ms<br><span class='muted'>&gt;250ms: {vid.get('freezeCountOver250ms', '-')}</span></td>"
+            f"<td>{app_telem_str}</td>"
             f"<td>{gfx.get('jankyPct', '-')}%</td>"
             f"<td>{net.get('downKbpsAvg', '-')} / {net.get('upKbpsAvg', '-')}</td>"
             f"<td>{'STUCK!' if he['stuckButton'] else 'OK'}</td>"
@@ -362,6 +418,7 @@ def render_html_report(summary: dict, baseline: dict | None = None) -> str:
         <th>Move Gap P95</th>
         <th>Effective FPS</th>
         <th>Max Freeze</th>
+        <th>App Telemetry</th>
         <th>Janky</th>
         <th>Net Down/Up (kbps)</th>
         <th>Stuck Btn</th>
@@ -404,7 +461,7 @@ def main():
     touches = read_jsonl(run_dir / "device-touches.jsonl")
     host_events = read_jsonl(run_dir / "host-events.jsonl")
     shaper_rows = read_jsonl(run_dir / "net-shaper.jsonl")
-    logcat_info = parse_logcat_telemetry(run_dir / "logcat.txt")
+    logcat_info = parse_logcat_telemetry(run_dir / "logcat.txt", manifest.get("targetPackage", ""))
 
     stages_out = []
     for st in manifest.get("stages", []):
@@ -419,7 +476,8 @@ def main():
 
         gfx_path = run_dir / f"gfxinfo-{st['name']}.json"
         gfx = json.loads(gfx_path.read_text(encoding="utf-8")) if gfx_path.exists() else None
-        stages_out.append(analyze_stage(st, touches, host_events, shaper_rows, vid_metrics, gfx))
+        clk_off = float((manifest.get("clockSync") or {}).get("offsetMs", 0.0))
+        stages_out.append(analyze_stage(st, touches, host_events, shaper_rows, vid_metrics, gfx, logcat_info.get("telem"), clk_off))
 
     all_passed = all(s["passed"] for s in stages_out) and len(logcat_info["crashes"]) == 0
     summary = {

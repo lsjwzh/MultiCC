@@ -1,6 +1,8 @@
 import AVFoundation
+import CoreGraphics
 import CoreVideo
 import Foundation
+import ImageIO
 
 // Decodes an Android screenrecord MP4 using macOS AVFoundation (zero external
 // dependencies), locates the 36-cell visual timecode barcode rendered by
@@ -47,12 +49,12 @@ struct VideoSummary: Codable {
 
 @inline(__always)
 func isMagenta(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> Bool {
-    return r >= 150 && b >= 150 && g <= 115 && (Int(r) - Int(g)) >= 60 && (Int(b) - Int(g)) >= 60
+    return r >= 145 && b >= 145 && g <= 130 && (Int(r) - Int(g)) >= 50 && (Int(b) - Int(g)) >= 50
 }
 
 @inline(__always)
 func isCyan(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> Bool {
-    return g >= 150 && b >= 150 && r <= 115 && (Int(g) - Int(r)) >= 60 && (Int(b) - Int(r)) >= 60
+    return g >= 145 && b >= 145 && r <= 130 && (Int(g) - Int(r)) >= 50 && (Int(b) - Int(r)) >= 50
 }
 
 @inline(__always)
@@ -108,13 +110,32 @@ func locateBarcode(base: UnsafePointer<UInt8>, width: Int, height: Int, bpr: Int
         }
 
         if checkM(c0x) && checkC(c1x) && checkC(c34x) && checkM(c35x) {
-            let candidate = BarcodeBox(xStart: leftMagStart, xEnd: rightMagEnd, yMid: y)
-            if decodeBarcode(base: base, width: width, height: height, bpr: bpr, box: candidate) != nil {
-                // Prefer wider span (full horizontal barcode)
-                let score = rightMagEnd - leftMagStart
-                if score > bestScore {
-                    bestScore = score
-                    bestBox = candidate
+            // Find the full vertical extent of the Magenta anchor so we sample the exact
+            // vertical center (far from H.264 top/bottom ringing & chroma subsampling).
+            var yTop = y
+            while yTop > 1 {
+                let rPtr = base.advanced(by: (yTop - 1) * bpr + c0x * 4)
+                if !isMagenta(rPtr[2], rPtr[1], rPtr[0]) { break }
+                yTop -= 1
+            }
+            var yBot = y
+            while yBot < height - 2 {
+                let rPtr = base.advanced(by: (yBot + 1) * bpr + c0x * 4)
+                if !isMagenta(rPtr[2], rPtr[1], rPtr[0]) { break }
+                yBot += 1
+            }
+            let yCenter = (yTop + yBot) / 2
+            let candidateYs = [yCenter, min(yBot, yTop + 3), max(yTop, yBot - 3)]
+            for cy in candidateYs {
+                let candidate = BarcodeBox(xStart: leftMagStart, xEnd: rightMagEnd, yMid: cy)
+                if decodeBarcode(base: base, width: width, height: height, bpr: bpr, box: candidate) != nil {
+                    // Prefer wider span + taller bar
+                    let score = (rightMagEnd - leftMagStart) * max(1, (yBot - yTop + 1))
+                    if score > bestScore {
+                        bestScore = score
+                        bestBox = candidate
+                    }
+                    break
                 }
             }
         }
@@ -134,28 +155,30 @@ func decodeBarcode(
     if cellW < 2.5 { return nil }
 
     var lumas = [Double](repeating: 0.0, count: 32)
+    // Sample a vertical strip at the exact horizontal cell center (dx = 0) so
+    // narrow low-bitrate H.264 cells never bleed across adjacent bit boundaries.
     for i in 0..<32 {
-        let cx = box.xStart + Int((Double(i + 2) + 0.5) * cellW)
+        let cx = min(width - 1, max(0, box.xStart + Int(round((Double(i + 2) + 0.5) * cellW))))
         var sum = 0.0
         var cnt = 0
-        for dy in -1...1 {
+        for dy in -2...2 {
             let yy = min(height - 1, max(0, box.yMid + dy))
-            for dx in -1...1 {
-                let xx = min(width - 1, max(0, cx + dx))
-                sum += pixelLuma(base, bpr, xx, yy)
-                cnt += 1
-            }
+            sum += pixelLuma(base, bpr, cx, yy)
+            cnt += 1
         }
         lumas[i] = sum / Double(max(1, cnt))
     }
 
-    // Adaptive threshold from preamble [1, 0, 1, 0]
+    // Adaptive threshold from full barcode dynamic range (more resilient than
+    // preamble-only when low-bitrate H.264 attenuates alternating 1,0,1,0 bars).
     let hi = (lumas[0] + lumas[2]) * 0.5
     let lo = (lumas[1] + lumas[3]) * 0.5
     if hi - lo < 35.0 {
         return nil
     }
-    let thresh = (hi + lo) * 0.5
+    let minLuma = lumas.min() ?? lo
+    let maxLuma = lumas.max() ?? hi
+    let thresh = ((minLuma + maxLuma) * 0.5 + (hi + lo) * 0.5) * 0.5
 
     var bits = [Int](repeating: 0, count: 32)
     for i in 0..<32 {
@@ -219,6 +242,54 @@ if let idx = args.firstIndex(of: "--max-samples"), idx + 1 < args.count, let v =
 }
 
 let url = URL(fileURLWithPath: inputPath)
+if inputPath.lowercased().hasSuffix(".png") {
+    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+        emitAndExit(
+            VideoSummary(
+                ok: false, inputPath: inputPath, width: 0, height: 0, durationMs: 0,
+                totalVideoFrames: 0, decodedFrames: 0, decodeSuccessRate: 0,
+                uniqueSeqFrames: 0, effectiveFps: 0, interUpdateP50Ms: 0, interUpdateP95Ms: 0,
+                maxFreezeMs: 0, freezeCountOver100ms: 0, freezeCountOver250ms: 0,
+                freezeCountOver500ms: 0, barcodeBox: nil, samples: [],
+                error: "Failed to load PNG"
+            ),
+            code: 1
+        )
+    }
+    let w = cg.width, h = cg.height, bpr = w * 4
+    var raw = [UInt8](repeating: 0, count: bpr * h)
+    let cs = CGColorSpaceCreateDeviceRGB()
+    let bi = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+    _ = raw.withUnsafeMutableBytes { ptr -> Bool in
+        guard let base = ptr.baseAddress,
+              let ctx = CGContext(data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: bpr, space: cs, bitmapInfo: bi)
+        else { return false }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return true
+    }
+    var boxArr: [Int]? = nil
+    var samples: [DecodedSample] = []
+    raw.withUnsafeBufferPointer { buf in
+        if let base = buf.baseAddress,
+           let box = locateBarcode(base: base, width: w, height: h, bpr: bpr),
+           let d = decodeBarcode(base: base, width: w, height: h, bpr: bpr, box: box) {
+            boxArr = [box.xStart, box.xEnd, box.yMid]
+            samples.append(DecodedSample(videoFrame: 1, ptsMs: 0.0, frameSeq: d.frameSeq, hostMs12: d.hostMs12))
+        }
+    }
+    emitAndExit(
+        VideoSummary(
+            ok: true, inputPath: inputPath, width: w, height: h, durationMs: 0,
+            totalVideoFrames: 1, decodedFrames: samples.count, decodeSuccessRate: samples.isEmpty ? 0.0 : 1.0,
+            uniqueSeqFrames: samples.count, effectiveFps: 0.0, interUpdateP50Ms: 0, interUpdateP95Ms: 0,
+            maxFreezeMs: 0, freezeCountOver100ms: 0, freezeCountOver250ms: 0,
+            freezeCountOver500ms: 0, barcodeBox: boxArr, samples: samples, error: nil
+        ),
+        code: 0
+    )
+}
+
 let asset = AVURLAsset(url: url)
 guard let track = asset.tracks(withMediaType: .video).first else {
     emitAndExit(
@@ -299,7 +370,13 @@ while let sbuf = trackOutput.copyNextSampleBuffer() {
 
     var decoded: (frameSeq: Int, hostMs12: Int)? = nil
     if let box = cachedBox {
-        decoded = decodeBarcode(base: base, width: vidW, height: vidH, bpr: bpr, box: box)
+        for dy in [0, -4, 4, -6, 6] {
+            let probe = BarcodeBox(xStart: box.xStart, xEnd: box.xEnd, yMid: min(vidH - 2, max(1, box.yMid + dy)))
+            if let d = decodeBarcode(base: base, width: vidW, height: vidH, bpr: bpr, box: probe) {
+                decoded = d
+                break
+            }
+        }
     }
     if decoded == nil && (cachedBox == nil || totalFrames % 10 == 1) {
         if let newBox = locateBarcode(base: base, width: vidW, height: vidH, bpr: bpr) {
@@ -318,6 +395,39 @@ while let sbuf = trackOutput.copyNextSampleBuffer() {
                 hostMs12: d.hostMs12
             )
         )
+    }
+}
+
+// Fallback for 1-frame Android screenrecord MP4s whose duration==0 causes AVAssetReader to yield 0 samples.
+if totalFrames == 0 {
+    let gen = AVAssetImageGenerator(asset: asset)
+    gen.appliesPreferredTrackTransform = true
+    if let cg = try? gen.copyCGImage(at: .zero, actualTime: nil) {
+        vidW = cg.width
+        vidH = cg.height
+        let bpr = vidW * 4
+        var raw = [UInt8](repeating: 0, count: bpr * vidH)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        let okCtx = raw.withUnsafeMutableBytes { ptr -> Bool in
+            guard let base = ptr.baseAddress,
+                  let ctx = CGContext(data: base, width: vidW, height: vidH, bitsPerComponent: 8, bytesPerRow: bpr, space: colorSpace, bitmapInfo: bitmapInfo)
+            else { return false }
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: vidW, height: vidH))
+            return true
+        }
+        if okCtx {
+            totalFrames = 1
+            raw.withUnsafeBufferPointer { buf in
+                if let base = buf.baseAddress,
+                   let box = locateBarcode(base: base, width: vidW, height: vidH, bpr: bpr),
+                   let d = decodeBarcode(base: base, width: vidW, height: vidH, bpr: bpr, box: box) {
+                    cachedBox = box
+                    decodedFrames = 1
+                    allSamples.append(DecodedSample(videoFrame: 1, ptsMs: 0.0, frameSeq: d.frameSeq, hostMs12: d.hostMs12))
+                }
+            }
+        }
     }
 }
 

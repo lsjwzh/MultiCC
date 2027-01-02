@@ -214,7 +214,7 @@ class AdbClient:
     def start_screenrecord(
         self,
         remote_path: str = "/data/local/tmp/multicc_e2e.mp4",
-        bitrate: int = 8_000_000,
+        bitrate: int = 4_000_000,
         time_limit: int = 120,
     ) -> subprocess.Popen:
         self.shell(f"rm -f {remote_path}", check=False)

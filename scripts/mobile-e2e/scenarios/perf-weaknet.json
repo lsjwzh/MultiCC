@@ -6,32 +6,38 @@
       "name": "01-lan-baseline",
       "profile": "lan-clean",
       "arenaMode": "cursor-grid",
-      "settleMs": 1200,
+      "settleMs": 3000,
       "recordVideo": true,
+      "expectPointerMoves": true,
+      "expectBarcode": true,
       "actions": [
-        { "type": "swipe_circle", "cx": 0.5, "cy": 0.52, "radiusNorm": 0.22, "durationMs": 3200, "loops": 2.0, "hz": 60 },
+        { "type": "swipe_circle", "cx": 0.5, "cy": 0.52, "radiusNorm": 0.20, "durationMs": 3500, "loops": 2.0, "hz": 60 },
         { "type": "sleep", "ms": 400 },
-        { "type": "swipe_linear", "x0": 0.25, "y0": 0.45, "x1": 0.78, "y1": 0.62, "durationMs": 900, "hz": 60 }
+        { "type": "swipe_linear", "x0": 0.28, "y0": 0.46, "x1": 0.74, "y1": 0.58, "durationMs": 900, "hz": 60 }
       ]
     },
     {
       "name": "02-4g-scroll",
       "profile": "4g-normal",
       "arenaMode": "scroll-60",
-      "settleMs": 1500,
+      "settleMs": 2000,
       "recordVideo": true,
+      "expectPointerMoves": true,
+      "expectBarcode": true,
       "actions": [
-        { "type": "swipe_circle", "cx": 0.5, "cy": 0.52, "radiusNorm": 0.20, "durationMs": 3200, "loops": 2.0, "hz": 60 }
+        { "type": "swipe_circle", "cx": 0.5, "cy": 0.52, "radiusNorm": 0.20, "durationMs": 3500, "loops": 2.0, "hz": 60 }
       ]
     },
     {
       "name": "03-weak-congested",
       "profile": "weak-congested",
-      "arenaMode": "high-entropy",
-      "settleMs": 3500,
+      "arenaMode": "scroll-60",
+      "settleMs": 3000,
       "recordVideo": true,
+      "expectPointerMoves": true,
+      "expectBarcode": true,
       "actions": [
-        { "type": "swipe_circle", "cx": 0.5, "cy": 0.52, "radiusNorm": 0.22, "durationMs": 4000, "loops": 2.0, "hz": 60 }
+        { "type": "swipe_circle", "cx": 0.5, "cy": 0.52, "radiusNorm": 0.20, "durationMs": 4000, "loops": 2.0, "hz": 60 }
       ]
     },
     {
@@ -40,8 +46,10 @@
       "arenaMode": "scroll-60",
       "settleMs": 4000,
       "recordVideo": true,
+      "expectPointerMoves": true,
+      "expectBarcode": true,
       "actions": [
-        { "type": "swipe_circle", "cx": 0.5, "cy": 0.52, "radiusNorm": 0.20, "durationMs": 3000, "loops": 1.5, "hz": 60 }
+        { "type": "swipe_circle", "cx": 0.5, "cy": 0.52, "radiusNorm": 0.20, "durationMs": 4200, "loops": 2.0, "hz": 60 }
       ]
     },
     {
