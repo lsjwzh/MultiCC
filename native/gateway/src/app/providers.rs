@@ -718,10 +718,32 @@ async fn relay_shares(app: &Arc<App>, ctx: &RequestCtx) -> Response<Body> {
         // safeErrorHandler answered the internal_error DTO.
         return express::error(ctx, 500, "relay share list failed");
     }
-    let shares = answer
+    let mut shares = answer
         .get("shares")
         .cloned()
         .unwrap_or_else(|| Value::Array(Vec::new()));
+    let root = app.data_root.clone();
+    let totals = tokio::task::spawn_blocking(move || {
+        multicc_core::relay_usage::read_ledger(&root)
+            .map(|ledger| {
+                multicc_core::relay_usage::share_totals(&ledger, chrono::Local::now().date_naive())
+            })
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+    if let Some(list) = shares.as_array_mut() {
+        for item in list {
+            if let Some(obj) = item.as_object_mut() {
+                let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+                let t = totals.get(id).copied().unwrap_or_default();
+                obj.insert("totalTokens".into(), json!(t.total_tokens));
+                obj.insert("freshTokens".into(), json!(t.fresh_tokens));
+                obj.insert("todayTokens".into(), json!(t.today_tokens));
+                obj.insert("todayFreshTokens".into(), json!(t.today_fresh_tokens));
+            }
+        }
+    }
     express::json(ctx, 200, &json!({ "shares": shares }), &[])
 }
 

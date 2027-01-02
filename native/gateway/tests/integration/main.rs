@@ -57,6 +57,7 @@ mod task_routes;
 mod task_shell;
 mod token_usage_by_role;
 mod token_usage_global;
+mod token_usage_relay_out;
 mod turn_ledger;
 mod voice_gateway;
 mod voice_no_node;

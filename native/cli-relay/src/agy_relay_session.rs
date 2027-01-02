@@ -123,9 +123,105 @@ pub fn handle_admitted_ws(
     account_id: String,
     router_mcp: Option<RouterMcpSpec>,
 ) -> Response<Body> {
+    handle_admitted_ws_with_usage(request, response_headers, home, account_id, router_mcp, None)
+}
+
+pub fn handle_admitted_ws_with_usage(
+    request: Request<Body>,
+    response_headers: &[(String, String)],
+    home: PathBuf,
+    account_id: String,
+    router_mcp: Option<RouterMcpSpec>,
+    usage_ctx: Option<multicc_core::relay_usage::RelayUsageContext>,
+) -> Response<Body> {
     serve_admitted_ws(request, response_headers, move |socket| {
-        serve_relay_session_with_router(socket, home, account_id, router_mcp)
+        serve_relay_session_with_router_and_usage(
+            socket,
+            home,
+            account_id,
+            router_mcp,
+            usage_ctx,
+        )
     })
+}
+
+fn agy_usage_delta_from_value(
+    usage: Option<&Value>,
+) -> multicc_core::relay_usage::RelayUsageDelta {
+    use multicc_core::relay_usage::RelayUsageDelta;
+    let Some(u) = usage.filter(|v| v.is_object()) else {
+        return RelayUsageDelta {
+            turns: 1,
+            requests_without_usage: 1,
+            ..Default::default()
+        };
+    };
+    let read = |a: &str, b: &str| {
+        u.get(a)
+            .or_else(|| u.get(b))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    let delta = RelayUsageDelta {
+        input_tokens: read("input_tokens", "inputTokens"),
+        output_tokens: read("output_tokens", "outputTokens"),
+        cache_write: read("cache_creation_input_tokens", "cacheWrite"),
+        cache_read: read("cache_read_input_tokens", "cacheRead"),
+        requests: 0,
+        turns: 1,
+        requests_without_usage: 0,
+    };
+    if delta.has_tokens() {
+        delta
+    } else {
+        RelayUsageDelta {
+            turns: 1,
+            requests_without_usage: 1,
+            ..Default::default()
+        }
+    }
+}
+
+fn feed_agy_line(
+    decoder: &mut multicc_core::agy_stream::AgyStreamDecoder,
+    line: &str,
+    saw_result: &mut bool,
+    observed_model: &mut Option<String>,
+    result_usage: &mut Option<Value>,
+    last_live_usage: &mut Option<Value>,
+) {
+    if line.contains("\"event\":\"result\"") || line.contains("\"event\": \"result\"") {
+        *saw_result = true;
+    }
+    let Ok(raw) = serde_json::from_str::<Value>(line) else {
+        return;
+    };
+    for evt in decoder.decode(&raw) {
+        match evt.get("type").and_then(Value::as_str) {
+            Some("session_init") => {
+                if let Some(m) = evt
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    *observed_model = Some(m.to_owned());
+                }
+            }
+            Some("live_usage") => {
+                if let Some(u) = evt.get("usage").filter(|v| v.is_object()) {
+                    *last_live_usage = Some(u.clone());
+                }
+            }
+            Some("result") => {
+                *saw_result = true;
+                if let Some(u) = evt.get("usage").filter(|v| v.is_object()) {
+                    *result_usage = Some(u.clone());
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn ensure_host_relay_mcp_config(
@@ -256,6 +352,18 @@ pub async fn serve_relay_session_with_router<S>(
     host_home: PathBuf,
     account_id: String,
     router_mcp: Option<RouterMcpSpec>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    serve_relay_session_with_router_and_usage(socket, host_home, account_id, router_mcp, None).await;
+}
+
+pub async fn serve_relay_session_with_router_and_usage<S>(
+    socket: WebSocketStream<S>,
+    host_home: PathBuf,
+    account_id: String,
+    router_mcp: Option<RouterMcpSpec>,
+    usage_ctx: Option<multicc_core::relay_usage::RelayUsageContext>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -515,15 +623,29 @@ pub async fn serve_relay_session_with_router<S>(
         let _ = cancel_tx.send(());
     });
 
+    let initial_model = final_args
+        .windows(2)
+        .find(|w| w[0] == "--model")
+        .map(|w| w[1].trim().to_owned())
+        .filter(|s| !s.is_empty());
     let ws_tx_out = ws_tx.clone();
     let stdout_task = tokio::spawn(async move {
         let mut saw_result = false;
+        let mut observed_model = initial_model;
+        let mut result_usage: Option<Value> = None;
+        let mut last_live_usage: Option<Value> = None;
+        let mut decoder = multicc_core::agy_stream::AgyStreamDecoder::new();
         if let Some(out) = child_stdout {
             let mut lines = BufReader::new(out).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                if line.contains("\"event\":\"result\"") || line.contains("\"event\": \"result\"") {
-                    saw_result = true;
-                }
+                feed_agy_line(
+                    &mut decoder,
+                    &line,
+                    &mut saw_result,
+                    &mut observed_model,
+                    &mut result_usage,
+                    &mut last_live_usage,
+                );
                 if ws_tx_out
                     .send(json!({ "type": "agy_event", "line": line }).to_string())
                     .is_err()
@@ -532,7 +654,7 @@ pub async fn serve_relay_session_with_router<S>(
                 }
             }
         }
-        saw_result
+        (saw_result, observed_model, result_usage, last_live_usage)
     });
 
     let stderr_task = tokio::spawn(async move {
@@ -570,8 +692,30 @@ pub async fn serve_relay_session_with_router<S>(
         tokio::time::timeout(Duration::from_secs(2), &mut stdout_task),
         tokio::time::timeout(Duration::from_secs(2), &mut stderr_task)
     );
-    let saw_result = stdout.ok().and_then(Result::ok).unwrap_or(false);
+    let (saw_result, observed_model, result_usage, last_live_usage) = stdout
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or((false, None, None, None));
     let stderr_text = stderr.ok().and_then(Result::ok).unwrap_or_default();
+    if let Some(ctx) = usage_ctx {
+        if saw_result || last_live_usage.is_some() {
+            let usage_val = result_usage.or(last_live_usage);
+            let delta = agy_usage_delta_from_value(usage_val.as_ref());
+            let model_name = observed_model.unwrap_or_else(|| "unknown".to_owned());
+            let day = multicc_core::relay_usage::local_day_today();
+            tokio::task::spawn_blocking(move || {
+                if let Err(err) = multicc_core::relay_usage::record(
+                    &ctx.data_root,
+                    &day,
+                    &ctx.share,
+                    &model_name,
+                    delta,
+                ) {
+                    eprintln!("[multicc-relay] agy relay usage write failed: {err}");
+                }
+            });
+        }
+    }
     stdout_task.abort();
     stderr_task.abort();
     reader_task.abort();
@@ -605,4 +749,35 @@ pub async fn serve_relay_session_with_router<S>(
 
     drop(ws_tx);
     let _ = writer_task.await;
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn agy_decoder_extracts_per_turn_step_usage_on_multi_turn_result() {
+        let mut decoder = multicc_core::agy_stream::AgyStreamDecoder::new();
+        let mut saw_result = false;
+        let mut model = None;
+        let mut result_usage = None;
+        let mut last_live = None;
+
+        for line in [
+            r#"{"event":"init","conversation_id":"c1","init":{"model":"gemini-2.5-pro"}}"#,
+            r#"{"event":"step_update","conversation_id":"c1","step_update":{"step_index":1,"step_type":"agent_response","state":"DONE","usage":{"input_tokens":100,"output_tokens":20,"cache_read_tokens":50}}}"#,
+            r#"{"event":"step_update","conversation_id":"c1","step_update":{"step_index":2,"step_type":"agent_response","state":"DONE","usage":{"input_tokens":40,"output_tokens":10}}}"#,
+            r#"{"event":"result","conversation_id":"c1","result":{"status":"SUCCESS","num_turns":2,"usage":{"input_tokens":9999,"output_tokens":9999}}}"#,
+        ] {
+            feed_agy_line(&mut decoder, line, &mut saw_result, &mut model, &mut result_usage, &mut last_live);
+        }
+        assert!(saw_result);
+        assert_eq!(model.as_deref(), Some("gemini-2.5-pro"));
+        let delta = agy_usage_delta_from_value(result_usage.or(last_live).as_ref());
+        assert_eq!(delta.input_tokens, 140);
+        assert_eq!(delta.output_tokens, 30);
+        assert_eq!(delta.cache_read, 50);
+        assert_eq!(delta.turns, 1);
+        assert_eq!(delta.requests_without_usage, 0);
+    }
 }

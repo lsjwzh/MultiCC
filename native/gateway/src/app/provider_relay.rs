@@ -8,6 +8,7 @@ use multicc_core::js::serde::{js_string, truthy};
 use multicc_core::js::string::js_trim;
 use multicc_core::provider_registry::relay_models_of;
 use multicc_core::relay_model_catalog::{normalize_models, revision};
+use multicc_core::relay_usage::{self, RelayShareMeta, RelayUsageContext, RelayUsageDelta};
 use multicc_core::{http_entry, js::JsString};
 use serde_json::{json, Map, Value};
 #[cfg(test)]
@@ -56,13 +57,20 @@ pub fn claim(method: &Method, path: &str) -> Option<Route> {
     }
 }
 
+/// Result of scoped relay or normal gateway admission.
+#[derive(Clone, Debug)]
+pub struct Admission {
+    pub headers: Vec<(String, String)>,
+    pub share: Option<RelayShareMeta>,
+}
+
 /// Admit a relay request with the same scoped store that issues and revokes
 /// its credential. Call this once, before the body is read or a WS upgrades.
 pub async fn admission_native(
     app: &App,
     ctx: &RequestCtx,
     peer: &str,
-) -> Result<Vec<(String, String)>, Box<Response<Body>>> {
+) -> Result<Admission, Box<Response<Body>>> {
     if app.lan_only && !http_gate::is_private_network_address(peer) {
         return Err(Box::new(express::json(
             ctx,
@@ -94,7 +102,10 @@ pub async fn admission_native(
         {
             let cookie = super::auth::cookie(ctx, &snapshot.secret)
                 .map_err(|_| Box::new(express::error(ctx, 500, "authentication cookie failed")))?;
-            return Ok(vec![("Set-Cookie".into(), cookie)]);
+            return Ok(Admission {
+                headers: vec![("Set-Cookie".into(), cookie)],
+                share: None,
+            });
         }
     }
     if http_entry::relay_path(&JsString::from_rust_str(&ctx.path)) {
@@ -120,7 +131,10 @@ pub async fn admission_native(
             .await
             .map_err(|_| Box::new(express::error(ctx, 500, "relay authorization failed")))?;
             if verdict["ok"] == true {
-                return Ok(Vec::new());
+                return Ok(Admission {
+                    headers: Vec::new(),
+                    share: RelayShareMeta::from_authorize_verdict(&verdict),
+                });
             }
             // 显式携带了 mcr1. 借道分享凭据却未通过校验（已撤销、错误密钥或跨作用域）时，
             // 必须立即 fail-closed 拒绝，绝不能降级走 127.0.0.1 本地免密。
@@ -152,7 +166,10 @@ pub async fn admission_native(
         )));
     };
     match app.gate(ctx, peer, &snapshot).await {
-        None => Ok(Vec::new()),
+        None => Ok(Admission {
+            headers: Vec::new(),
+            share: None,
+        }),
         Some(refusal) => Err(Box::new(refusal)),
     }
 }
@@ -161,7 +178,7 @@ pub(crate) async fn admission_for_app(
     app: &App,
     ctx: &RequestCtx,
     peer: &str,
-) -> Result<Vec<(String, String)>, Box<Response<Body>>> {
+) -> Result<Admission, Box<Response<Body>>> {
     if !app.auth.has_local() {
         return Err(Box::new(super::auth_runtime_unavailable()));
     }
@@ -1032,7 +1049,7 @@ pub async fn handle_codex_voice_transcribe(
         return express::error(&ctx, 404, "not found");
     };
     let extra_headers = match admission_for_app(&app, &ctx, &peer.ip().to_string()).await {
-        Ok(headers) => headers,
+        Ok(admission) => admission.headers,
         Err(refusal) => return *refusal,
     };
     let Some(provider_id) = super::download::decode_uri_component(raw_id) else {
@@ -1154,9 +1171,9 @@ pub async fn handle_inference(
 
     let peer_str = peer.ip().to_string();
     let uses_relay_admission = matches!(lane, InferenceLane::ClaudeRemote | InferenceLane::Codex);
-    let extra_headers = if uses_relay_admission {
+    let (extra_headers, relay_share) = if uses_relay_admission {
         match admission_for_app(&app, &ctx, &peer_str).await {
-            Ok(headers) => headers,
+            Ok(admission) => (admission.headers, admission.share),
             Err(refusal) => return *refusal,
         }
     } else {
@@ -1183,7 +1200,7 @@ pub async fn handle_inference(
         if let Some(refusal) = app.gate(&ctx, &peer_str, &snapshot).await {
             return refusal;
         }
-        Vec::new()
+        (Vec::new(), None)
     };
 
     let kind = if lane == InferenceLane::Codex {
@@ -1300,6 +1317,19 @@ pub async fn handle_inference(
     }
 
     let mut outgoing_body = collected.to_vec();
+    let fallback_model = if relay_share.is_some() && parts.method == Method::POST {
+        serde_json::from_slice::<Value>(&outgoing_body)
+            .ok()
+            .and_then(|v| {
+                v.get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+    } else {
+        None
+    };
     let prune_protocol = if parts.method == Method::POST {
         match lane {
             InferenceLane::Codex => {
@@ -1666,16 +1696,240 @@ pub async fn handle_inference(
             builder = builder.header(hn, hv);
         }
     }
+    let track_relay_usage = relay_share.is_some()
+        && parts.method == Method::POST
+        && (200..300).contains(&status)
+        && !tail_owned.to_ascii_lowercase().ends_with("count_tokens");
+    let body = if track_relay_usage {
+        let share = relay_share.expect("checked is_some");
+        let is_sse = header_map
+            .get("content-type")
+            .and_then(Value::as_str)
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+        let usage_ctx = RelayUsageContext {
+            data_root: app.data_root.clone(),
+            share,
+        };
+        Body::from_stream(RelayUsageTeeStream::new(
+            upstream.bytes_stream(),
+            lane != InferenceLane::Codex,
+            is_sse,
+            usage_ctx,
+            fallback_model,
+        ))
+    } else {
+        Body::from_stream(upstream.bytes_stream())
+    };
     let mut response = builder
-        .body(Body::from_stream(upstream.bytes_stream()))
+        .body(body)
         .unwrap_or_else(|_| express::error(&ctx, 502, "failed to build proxy response"));
     append_headers(&mut response, &extra_headers);
     response
 }
 
+struct RelayUsageTeeStream<S> {
+    inner: std::pin::Pin<Box<S>>,
+    observer: multicc_cpr::observer::Observer,
+    recorded: bool,
+    ctx: RelayUsageContext,
+    fallback_model: Option<String>,
+}
+
+impl<S> RelayUsageTeeStream<S> {
+    fn new(
+        inner: S,
+        claude: bool,
+        sse: bool,
+        ctx: RelayUsageContext,
+        fallback_model: Option<String>,
+    ) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            observer: multicc_cpr::observer::Observer::new(claude, sse),
+            recorded: false,
+            ctx,
+            fallback_model,
+        }
+    }
+
+    fn flush_once(&mut self) {
+        if self.recorded {
+            return;
+        }
+        self.recorded = true;
+        self.observer.finish();
+        let model = self
+            .observer
+            .model
+            .clone()
+            .or_else(|| self.fallback_model.clone())
+            .unwrap_or_else(|| "unknown".to_owned());
+        let delta = match self.observer.usage.as_ref() {
+            Some(u) => RelayUsageDelta {
+                input_tokens: u["inputTokens"].as_u64().unwrap_or(0),
+                output_tokens: u["outputTokens"].as_u64().unwrap_or(0),
+                cache_write: u["cacheWrite"].as_u64().unwrap_or(0),
+                cache_read: u["cacheRead"].as_u64().unwrap_or(0),
+                requests: 1,
+                turns: 0,
+                requests_without_usage: 0,
+            },
+            None => RelayUsageDelta {
+                requests: 1,
+                requests_without_usage: 1,
+                ..Default::default()
+            },
+        };
+        let ctx = self.ctx.clone();
+        let day = relay_usage::local_day_today();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                if let Err(err) = relay_usage::record(&ctx.data_root, &day, &ctx.share, &model, delta)
+                {
+                    eprintln!("[multicc-relay] relay usage write failed: {err}");
+                }
+            });
+        } else if let Err(err) = relay_usage::record(&ctx.data_root, &day, &ctx.share, &model, delta)
+        {
+            eprintln!("[multicc-relay] relay usage write failed: {err}");
+        }
+    }
+}
+
+impl<S, E> futures_util::Stream for RelayUsageTeeStream<S>
+where
+    S: futures_util::Stream<Item = Result<axum::body::Bytes, E>> + Unpin,
+{
+    type Item = Result<axum::body::Bytes, E>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        match self.inner.as_mut().poll_next(cx) {
+            std::task::Poll::Ready(Some(Ok(chunk))) => {
+                self.observer.feed(&chunk);
+                std::task::Poll::Ready(Some(Ok(chunk)))
+            }
+            std::task::Poll::Ready(Some(Err(err))) => {
+                self.flush_once();
+                std::task::Poll::Ready(Some(Err(err)))
+            }
+            std::task::Poll::Ready(None) => {
+                self.flush_once();
+                std::task::Poll::Ready(None)
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+impl<S> Drop for RelayUsageTeeStream<S> {
+    fn drop(&mut self) {
+        self.flush_once();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_usage_ctx(label: &str) -> (std::path::PathBuf, RelayUsageContext) {
+        let dir = std::env::temp_dir().join(format!(
+            "multicc-relay-tee-test-{}-{}",
+            label,
+            multicc_core::random_id::random_uuid_v4().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = RelayUsageContext {
+            data_root: dir.clone(),
+            share: RelayShareMeta {
+                share_id: "share_tee".into(),
+                app_type: "claude".into(),
+                provider_id: "p1".into(),
+                provider_name: "Claude Main".into(),
+                label: "Tee Test".into(),
+                mode: "proxy".into(),
+                token_fingerprint: "0123456789ab".into(),
+            },
+        };
+        (dir, ctx)
+    }
+
+    #[tokio::test]
+    async fn tee_stream_records_once_on_completion() {
+        use futures_util::StreamExt;
+        let (dir, ctx) = test_usage_ctx("complete");
+        let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = vec![
+            Ok(axum::body::Bytes::from_static(
+                b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":50,\"cache_read_input_tokens\":200,\"output_tokens\":1}}}\n\n",
+            )),
+            Ok(axum::body::Bytes::from_static(
+                b"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":19}}\n\n",
+            )),
+        ];
+        let mut tee = RelayUsageTeeStream::new(
+            futures_util::stream::iter(chunks),
+            true,
+            true,
+            ctx,
+            Some("fallback-model".into()),
+        );
+        while let Some(item) = tee.next().await {
+            assert!(item.is_ok());
+        }
+        drop(tee);
+        let day = relay_usage::local_day_today();
+        let mut ledger = Value::Null;
+        for _ in 0..40 {
+            ledger = relay_usage::read_ledger(&dir).unwrap();
+            if ledger[&day]["share_tee"]["byModel"]["claude-sonnet-4"]["requests"].as_u64() == Some(1) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let bucket = &ledger[&day]["share_tee"]["byModel"]["claude-sonnet-4"];
+        assert_eq!(bucket["inputTokens"], 50);
+        assert_eq!(bucket["cacheRead"], 200);
+        assert_eq!(bucket["outputTokens"], 19);
+        assert_eq!(bucket["requests"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tee_stream_records_on_early_drop() {
+        use futures_util::StreamExt;
+        let (dir, ctx) = test_usage_ctx("drop");
+        let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = vec![
+            Ok(axum::body::Bytes::from_static(
+                b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":33,\"output_tokens\":4}}}\n\n",
+            )),
+            Ok(axum::body::Bytes::from_static(b"event: ping\ndata: {}\n\n")),
+        ];
+        let mut tee = RelayUsageTeeStream::new(
+            futures_util::stream::iter(chunks),
+            true,
+            true,
+            ctx,
+            Some("claude-haiku".into()),
+        );
+        assert!(tee.next().await.is_some());
+        drop(tee);
+        let day = relay_usage::local_day_today();
+        let mut ledger = Value::Null;
+        for _ in 0..40 {
+            ledger = relay_usage::read_ledger(&dir).unwrap();
+            if ledger[&day]["share_tee"]["byModel"]["claude-haiku"]["requests"].as_u64() == Some(1) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let bucket = &ledger[&day]["share_tee"]["byModel"]["claude-haiku"];
+        assert_eq!(bucket["inputTokens"], 33);
+        assert_eq!(bucket["outputTokens"], 4);
+        assert_eq!(bucket["requests"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn refresh_is_explicit_and_restricted_to_codex_get() {

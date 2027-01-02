@@ -111,6 +111,7 @@ pub mod task_routes;
 pub mod task_shell;
 pub mod token_usage_by_role;
 pub mod token_usage_global;
+pub mod token_usage_relay_out;
 pub(crate) mod trigger_scheduler;
 pub mod tunnel_settings;
 pub(crate) mod turn_classify;

@@ -59,6 +59,8 @@ pub enum Route {
     TokenUsageGlobalOptions,
     TokenUsageByRoleGet,
     TokenUsageByRoleOptions,
+    TokenUsageRelayOutGet,
+    TokenUsageRelayOutOptions,
     SubagentDefaultsGet,
     SubagentDefaultsOptions,
     SubagentDefaultsSync,
@@ -586,6 +588,8 @@ pub fn claim(method: &Method, path: &str) -> Option<Route> {
         ("token-usage/global", "OPTIONS") => Some(Route::TokenUsageGlobalOptions),
         ("token-usage/by-role", "GET" | "HEAD") => Some(Route::TokenUsageByRoleGet),
         ("token-usage/by-role", "OPTIONS") => Some(Route::TokenUsageByRoleOptions),
+        ("token-usage/relay-out", "GET" | "HEAD") => Some(Route::TokenUsageRelayOutGet),
+        ("token-usage/relay-out", "OPTIONS") => Some(Route::TokenUsageRelayOutOptions),
         ("subagent-defaults", "GET" | "HEAD") => Some(Route::SubagentDefaultsGet),
         ("subagent-defaults", "OPTIONS") => Some(Route::SubagentDefaultsOptions),
         ("subagent-defaults/sync", "POST") => Some(Route::SubagentDefaultsSync),
@@ -821,6 +825,21 @@ mod tests {
         assert_eq!(claim(&Method::POST, "/api/token-usage/by-role"), None);
         assert_eq!(claim(&Method::GET, "/API/token-usage/by-role"), None);
         assert_eq!(claim(&Method::GET, "/api/token-usage/by-role/x"), None);
+        assert_eq!(
+            claim(&Method::GET, "/api/token-usage/relay-out"),
+            Some(Route::TokenUsageRelayOutGet)
+        );
+        assert_eq!(
+            claim(&Method::HEAD, "/api/Token-Usage/Relay-Out/"),
+            Some(Route::TokenUsageRelayOutGet)
+        );
+        assert_eq!(
+            claim(&Method::OPTIONS, "/api/token-usage/relay-out"),
+            Some(Route::TokenUsageRelayOutOptions)
+        );
+        assert_eq!(claim(&Method::POST, "/api/token-usage/relay-out"), None);
+        assert_eq!(claim(&Method::GET, "/API/token-usage/relay-out"), None);
+        assert_eq!(claim(&Method::GET, "/api/token-usage/relay-out/x"), None);
         assert_eq!(claim(&Method::GET, "/api/token-usage"), None);
         assert_eq!(claim(&Method::GET, "/api/files"), Some(Route::FilesGet));
         assert_eq!(claim(&Method::HEAD, "/api/Files/"), Some(Route::FilesGet));

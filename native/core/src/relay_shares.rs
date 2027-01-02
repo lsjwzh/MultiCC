@@ -449,11 +449,13 @@ impl Store {
                 let mut next = self.records.clone();
                 put(&mut next[index], "accessCount", V::Number(count + 1.0));
                 put(&mut next[index], "lastUsedAt", V::Number(now));
+                let share_public = public(&next[index]);
                 self.commit(next)?;
                 Ok(V::object(vec![
                     ("ok", V::Bool(true)),
                     ("code", V::Null),
                     ("shareId", V::string(&id)),
+                    ("share", share_public),
                 ]))
             }
             "revoke" => {
