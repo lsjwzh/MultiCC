@@ -88,6 +88,12 @@ function _relayDate(value) {
   try { return new Date(value).toLocaleString(); } catch (_) { return '未知'; }
 }
 
+function _relayTokens(value) {
+  const n = Number(value) || 0;
+  const fmt = typeof window !== 'undefined' && window.MultiCCProviderCatalog && window.MultiCCProviderCatalog.formatCompactTokens;
+  return typeof fmt === 'function' ? fmt(n) : String(n);
+}
+
 function _newRelayCredential() {
   const bytes = new Uint8Array(24);
   crypto.getRandomValues(bytes);
@@ -209,7 +215,7 @@ function manageRelayShares(appType = '', providerId = '') {
             ${escapeHtml(share.appType)} · ${escapeHtml(share.providerName || share.providerId)} · ${escapeHtml(relayModeLabel(share.mode))}<br>
             地址：${escapeHtml(share.relayBaseUrl)}<br>
             指纹：${escapeHtml(share.tokenFingerprint)} · 创建：${escapeHtml(_relayDate(share.createdAt))}<br>
-            访问：${Number(share.accessCount) || 0} 次 · 最后使用：${escapeHtml(_relayDate(share.lastUsedAt))}
+            访问：${Number(share.accessCount) || 0} 次 · Token：总 ${_relayTokens(share.totalTokens)}（今日 ${_relayTokens(share.todayTokens)}）· 最后使用：${escapeHtml(_relayDate(share.lastUsedAt))}
           </div>
           ${share.status === 'active' ? `<div style="display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-top:7px">${share.recoverable
             ? `<button class="btn" data-copy="${escapeHtml(share.id)}" style="font-size:11px">复制分享码</button>`

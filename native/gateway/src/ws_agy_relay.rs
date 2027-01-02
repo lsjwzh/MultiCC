@@ -15,9 +15,10 @@ use crate::app::{provider_relay, App};
 use crate::cli_relay_bridge::RouterMcpSpec;
 
 pub use multicc_cli_relay::agy_relay_session::{
-    claims_models, claims_ping, claims_quota, claims_ws, handle_admitted_ws, home_dir,
-    host_agy_bin, parse_models_account_id, parse_ping_account_id, parse_quota_account_id,
-    parse_turn_account_id, serve_relay_session, serve_relay_session_with_router,
+    claims_models, claims_ping, claims_quota, claims_ws, handle_admitted_ws,
+    handle_admitted_ws_with_usage, home_dir, host_agy_bin, parse_models_account_id,
+    parse_ping_account_id, parse_quota_account_id, parse_turn_account_id, serve_relay_session,
+    serve_relay_session_with_router,
 };
 
 /// `GET /agy-proxy/<16hex>/models[?refresh=1|true]`：供借用方透明拉取出借方对应反重力账号的实时模型目录。
@@ -29,7 +30,7 @@ pub async fn handle_models(app: &App, ctx: &RequestCtx, peer: &str) -> Response<
         return express::error(ctx, 404, "not found");
     };
     let headers = match provider_relay::admission_for_app(app, ctx, peer).await {
-        Ok(h) => h,
+        Ok(admission) => admission.headers,
         Err(refusal) => return *refusal,
     };
     let Some(home) = home_dir() else {
@@ -117,7 +118,7 @@ pub async fn handle_quota(app: &App, ctx: &RequestCtx, peer: &str) -> Response<B
         return express::error(ctx, 404, "not found");
     };
     let headers = match provider_relay::admission_for_app(app, ctx, peer).await {
-        Ok(h) => h,
+        Ok(admission) => admission.headers,
         Err(refusal) => return *refusal,
     };
     let Some(home) = home_dir() else {
@@ -172,7 +173,7 @@ pub async fn handle_ping(app: &App, ctx: &RequestCtx, peer: &str) -> Response<Bo
         return express::error(ctx, 404, "not found");
     };
     let headers = match provider_relay::admission_for_app(app, ctx, peer).await {
-        Ok(h) => h,
+        Ok(admission) => admission.headers,
         Err(refusal) => return *refusal,
     };
     let Some(home) = home_dir() else {
@@ -228,8 +229,9 @@ pub async fn handle_ws(
     // 先做认证与作用域校验（拒绝时直接返回 HTTP 401/403，不升级 101）。
     let (parts, body) = request.into_parts();
     let ctx = RequestCtx::new(&parts);
-    let headers = match provider_relay::admission_for_app(app, &ctx, &peer.ip().to_string()).await {
-        Ok(headers) => headers,
+    let admission = match provider_relay::admission_for_app(app, &ctx, &peer.ip().to_string()).await
+    {
+        Ok(admission) => admission,
         Err(refusal) => return *refusal,
     };
     let Some(home) = home_dir() else {
@@ -249,11 +251,18 @@ pub async fn handle_ws(
         );
     }
 
-    handle_admitted_ws(
+    let usage_ctx = admission
+        .share
+        .map(|share| multicc_core::relay_usage::RelayUsageContext {
+            data_root: app.data_root.clone(),
+            share,
+        });
+    handle_admitted_ws_with_usage(
         Request::from_parts(parts, body),
-        &headers,
+        &admission.headers,
         home,
         account_id,
         router_mcp,
+        usage_ctx,
     )
 }

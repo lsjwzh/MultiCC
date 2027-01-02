@@ -184,9 +184,107 @@ pub fn handle_admitted_ws(
     public_port: u16,
     router_mcp: Option<RouterMcpSpec>,
 ) -> Response<Body> {
+    handle_admitted_ws_with_usage(
+        request,
+        response_headers,
+        provider_id,
+        public_port,
+        router_mcp,
+        None,
+    )
+}
+
+pub fn handle_admitted_ws_with_usage(
+    request: Request<Body>,
+    response_headers: &[(String, String)],
+    provider_id: String,
+    public_port: u16,
+    router_mcp: Option<RouterMcpSpec>,
+    usage_ctx: Option<multicc_core::relay_usage::RelayUsageContext>,
+) -> Response<Body> {
     serve_admitted_ws(request, response_headers, move |socket| {
-        serve_codex_relay_session(socket, provider_id, public_port, router_mcp)
+        serve_codex_relay_session_with_usage(
+            socket,
+            provider_id,
+            public_port,
+            router_mcp,
+            usage_ctx,
+        )
     })
+}
+
+#[derive(Debug, Default)]
+struct CodexRelayUsageAcc {
+    input_tokens: u64,
+    cache_read: u64,
+    cache_write: u64,
+    output_tokens: u64,
+    requests: u64,
+    latest_total: Option<(u64, u64, u64, u64)>,
+}
+
+impl CodexRelayUsageAcc {
+    fn feed(&mut self, token_usage: &Value) {
+        let read_row = |row: &Value| {
+            let get = |k: &str| row.get(k).and_then(Value::as_u64).unwrap_or(0);
+            let cached = get("cachedInputTokens");
+            let fresh = get("inputTokens").saturating_sub(cached);
+            let write = get("cacheWriteInputTokens");
+            let output = get("outputTokens");
+            (fresh, cached, write, output)
+        };
+        if let Some(last) = token_usage.get("last").filter(|v| v.is_object()) {
+            let (fresh, cached, write, output) = read_row(last);
+            self.input_tokens = self.input_tokens.saturating_add(fresh);
+            self.cache_read = self.cache_read.saturating_add(cached);
+            self.cache_write = self.cache_write.saturating_add(write);
+            self.output_tokens = self.output_tokens.saturating_add(output);
+            self.requests = self.requests.saturating_add(1);
+        } else if let Some(total) = token_usage.get("total").filter(|v| v.is_object()) {
+            self.latest_total = Some(read_row(total));
+        }
+    }
+
+    fn has_any(&self) -> bool {
+        self.requests > 0
+            || self
+                .latest_total
+                .is_some_and(|(f, c, w, o)| f > 0 || c > 0 || w > 0 || o > 0)
+    }
+
+    fn finish(self) -> multicc_core::relay_usage::RelayUsageDelta {
+        use multicc_core::relay_usage::RelayUsageDelta;
+        if self.requests > 0 {
+            RelayUsageDelta {
+                input_tokens: self.input_tokens,
+                output_tokens: self.output_tokens,
+                cache_write: self.cache_write,
+                cache_read: self.cache_read,
+                requests: self.requests,
+                turns: 1,
+                requests_without_usage: 0,
+            }
+        } else if let Some((fresh, cached, write, output)) = self
+            .latest_total
+            .filter(|(f, c, w, o)| *f > 0 || *c > 0 || *w > 0 || *o > 0)
+        {
+            RelayUsageDelta {
+                input_tokens: fresh,
+                output_tokens: output,
+                cache_write: write,
+                cache_read: cached,
+                requests: 1,
+                turns: 1,
+                requests_without_usage: 0,
+            }
+        } else {
+            RelayUsageDelta {
+                turns: 1,
+                requests_without_usage: 1,
+                ..Default::default()
+            }
+        }
+    }
 }
 
 fn send_codex_error_and_exit(tx: &mpsc::UnboundedSender<String>, message: &str) {
@@ -240,6 +338,18 @@ pub async fn serve_codex_relay_session<S>(
     provider_id: String,
     public_port: u16,
     router_mcp: Option<RouterMcpSpec>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    serve_codex_relay_session_with_usage(socket, provider_id, public_port, router_mcp, None).await;
+}
+
+pub async fn serve_codex_relay_session_with_usage<S>(
+    socket: WebSocketStream<S>,
+    provider_id: String,
+    public_port: u16,
+    router_mcp: Option<RouterMcpSpec>,
+    usage_ctx: Option<multicc_core::relay_usage::RelayUsageContext>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -569,6 +679,8 @@ pub async fn serve_codex_relay_session<S>(
 
     let mut phase = Phase::WaitInit(init_id);
     let mut active_thread_id: Option<String> = None;
+    let mut usage_acc = CodexRelayUsageAcc::default();
+    let mut observed_model = model.clone();
 
     while rpc_failed.is_none() && phase != Phase::Done {
         let next_line = tokio::select! {
@@ -813,6 +925,22 @@ pub async fn serve_codex_relay_session<S>(
 
         // 3) Notification from codex app-server → 透传给 Client
         if let Some(method) = msg.get("method").and_then(Value::as_str) {
+            if method == "thread/tokenUsage/updated" {
+                if let Some(tu) = msg.pointer("/params/tokenUsage") {
+                    usage_acc.feed(tu);
+                }
+            } else if observed_model.is_none()
+                && (method == "thread/started" || method == "turn/started")
+            {
+                observed_model = msg
+                    .pointer("/params/model")
+                    .or_else(|| msg.pointer("/params/thread/model"))
+                    .or_else(|| msg.pointer("/params/turn/model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
             if ws_tx
                 .send(json!({ "type": "cli_event", "line": trimmed }).to_string())
                 .is_err()
@@ -852,6 +980,25 @@ pub async fn serve_codex_relay_session<S>(
     bridge.shutdown().await;
     if !keep_scratch {
         let _ = std::fs::remove_dir_all(&scratch_dir);
+    }
+
+    if let Some(ctx) = usage_ctx {
+        if usage_acc.has_any() || matches!(phase, Phase::Done) || waiting_for_user {
+            let delta = usage_acc.finish();
+            let model_name = observed_model.unwrap_or_else(|| "unknown".to_owned());
+            let day = multicc_core::relay_usage::local_day_today();
+            tokio::task::spawn_blocking(move || {
+                if let Err(err) = multicc_core::relay_usage::record(
+                    &ctx.data_root,
+                    &day,
+                    &ctx.share,
+                    &model_name,
+                    delta,
+                ) {
+                    eprintln!("[multicc-relay] codex relay usage write failed: {err}");
+                }
+            });
+        }
     }
 
     let mut exit = json!({"type":"exit","writerStopped":writer_stopped});
@@ -944,5 +1091,40 @@ mod tests {
         ));
         assert!(joined.contains("default_tools_approval_mode=\"approve\""));
         assert!(!joined.contains("Bearer "));
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn codex_acc_sums_last_and_falls_back_to_latest_total() {
+        let mut acc = CodexRelayUsageAcc::default();
+        acc.feed(
+            &json!({"last": {"inputTokens": 1000, "cachedInputTokens": 800, "outputTokens": 50}}),
+        );
+        acc.feed(&json!({"last": {"inputTokens": 1200, "cachedInputTokens": 900, "cacheWriteInputTokens": 10, "outputTokens": 70}}));
+        let d = acc.finish();
+        assert_eq!(d.input_tokens, 500);
+        assert_eq!(d.cache_read, 1700);
+        assert_eq!(d.cache_write, 10);
+        assert_eq!(d.output_tokens, 120);
+        assert_eq!(d.requests, 2);
+        assert_eq!(d.turns, 1);
+
+        let mut total_only = CodexRelayUsageAcc::default();
+        total_only.feed(
+            &json!({"total": {"inputTokens": 400, "cachedInputTokens": 100, "outputTokens": 20}}),
+        );
+        total_only.feed(
+            &json!({"total": {"inputTokens": 900, "cachedInputTokens": 300, "outputTokens": 60}}),
+        );
+        let d2 = total_only.finish();
+        assert_eq!(d2.input_tokens, 600);
+        assert_eq!(d2.cache_read, 300);
+        assert_eq!(d2.output_tokens, 60);
+        assert_eq!(d2.requests, 1);
+        assert_eq!(d2.turns, 1);
     }
 }

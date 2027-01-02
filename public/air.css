@@ -1385,6 +1385,7 @@ button.admin-stat:hover { transform: translateY(-1px); }
 .air-usage-role-tile { min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: #fff; }
 .air-usage-role-tile small { display: block; color: var(--faint); font-size: 9px; }
 .air-usage-role-tile strong { display: block; margin-top: 4px; color: var(--accent); font-size: 17px; font-weight: 620; letter-spacing: -.2px; }
+.air-usage-submeta { display: block; margin-top: 2px; color: var(--faint); font-size: 9px; font-weight: 400; }
 
 .air-migration-note { display: flex; align-items: center; gap: 9px; margin-bottom: 10px; padding: 10px 12px; color: #617991; border: 1px solid #d6e6f5; border-radius: 11px; background: #f1f7fe; font-size: 10px; }.air-migration-note strong { flex: 0 0 auto; color: #2071bf; }
 .air-legacy-frame { width: 100%; min-height: 720px; height: calc(100dvh - 240px); border: 1px solid #d8e5f2; border-radius: 16px; background: #f8fbff; box-shadow: 0 10px 32px #35577d0a; }
@@ -2120,7 +2121,7 @@ dialog { border-color: var(--hairline); border-radius: 22px; box-shadow: var(--s
   .air-usage-card .admin-panel-head { align-items: flex-start; flex-direction: column; }
   .air-usage-action { width: 100%; }
   /* 按模型明细列多，窄屏让它自己横滑，不要把整页撑宽。 */
-  #air-usage-global { overflow-x: auto; }
+  #air-usage-global, #air-usage-relay-out { overflow-x: auto; }
   .air-usage-role-grid { grid-template-columns: 1fr 1fr; }
   .air-legacy-frame { min-height: 620px; height: calc(100dvh - 260px); }
   #console-center { padding: 22px 15px 36px; }

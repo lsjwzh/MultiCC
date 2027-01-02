@@ -17,6 +17,7 @@ pub struct Observer {
     current_block: Option<Value>,
     tools: BTreeMap<String, String>,
     pub usage: Option<Value>,
+    pub model: Option<String>,
     pub events: Vec<Value>,
     pub completed: bool,
     pub failed: bool,
@@ -41,6 +42,7 @@ impl Observer {
             current_block: None,
             tools: BTreeMap::new(),
             usage: None,
+            model: None,
             events: vec![],
             completed: false,
             failed: false,
@@ -139,6 +141,17 @@ impl Observer {
         }
     }
     fn capture_claude(&mut self, value: &Value, typ: &str) {
+        if self.model.is_none() {
+            if let Some(m) = value
+                .pointer("/message/model")
+                .or_else(|| value.get("model"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.model = Some(m.to_owned());
+            }
+        }
         if let Some(u) = value
             .pointer("/message/usage")
             .or_else(|| value.get("usage"))
@@ -244,6 +257,17 @@ impl Observer {
         }
     }
     fn capture_responses(&mut self, value: &Value, typ: &str) {
+        if self.model.is_none() {
+            if let Some(m) = value
+                .pointer("/response/model")
+                .or_else(|| value.get("model"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.model = Some(m.to_owned());
+            }
+        }
         if let Some(u) = value
             .pointer("/response/usage")
             .or_else(|| value.get("usage"))
@@ -349,4 +373,68 @@ fn normalize_responses_usage(u: &Value) -> Value {
 
 fn short_text(value: &Value) -> String {
     value.as_str().unwrap_or("").chars().take(1024).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn captures_claude_sse_model_and_usage() {
+        let mut obs = Observer::new(true, true);
+        obs.feed(
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":120,\"cache_creation_input_tokens\":30,\"cache_read_input_tokens\":500,\"output_tokens\":2}}}\n\n",
+        );
+        obs.feed(
+            b"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":45}}\n\n",
+        );
+        obs.finish();
+        assert_eq!(obs.model.as_deref(), Some("claude-sonnet-4"));
+        assert_eq!(
+            obs.usage,
+            Some(json!({"inputTokens":120,"outputTokens":45,"cacheWrite":30,"cacheRead":500}))
+        );
+    }
+
+    #[test]
+    fn captures_claude_non_streaming_json() {
+        let mut obs = Observer::new(true, false);
+        obs.feed(
+            br#"{"id":"msg_1","model":"claude-opus-4","usage":{"input_tokens":80,"cache_creation_input_tokens":10,"cache_read_input_tokens":200,"output_tokens":15}}"#,
+        );
+        obs.finish();
+        assert_eq!(obs.model.as_deref(), Some("claude-opus-4"));
+        assert_eq!(
+            obs.usage,
+            Some(json!({"inputTokens":80,"outputTokens":15,"cacheWrite":10,"cacheRead":200}))
+        );
+    }
+
+    #[test]
+    fn captures_codex_responses_sse_model_and_usage() {
+        let mut obs = Observer::new(false, true);
+        obs.feed(
+            b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5-codex\",\"usage\":{\"input_tokens\":1000,\"input_tokens_details\":{\"cached_tokens\":400},\"output_tokens\":80}}}\n\n",
+        );
+        obs.finish();
+        assert_eq!(obs.model.as_deref(), Some("gpt-5-codex"));
+        assert_eq!(
+            obs.usage,
+            Some(json!({"inputTokens":600,"outputTokens":80,"cacheWrite":0,"cacheRead":400}))
+        );
+    }
+
+    #[test]
+    fn captures_openai_non_streaming_json() {
+        let mut obs = Observer::new(false, false);
+        obs.feed(
+            br#"{"model":"gpt-4.1","usage":{"prompt_tokens":300,"prompt_tokens_details":{"cached_tokens":100},"completion_tokens":50}}"#,
+        );
+        obs.finish();
+        assert_eq!(obs.model.as_deref(), Some("gpt-4.1"));
+        assert_eq!(
+            obs.usage,
+            Some(json!({"inputTokens":200,"outputTokens":50,"cacheWrite":0,"cacheRead":100}))
+        );
+    }
 }

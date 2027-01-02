@@ -67,11 +67,11 @@ flowchart LR
 
 | 系统 | 适用设备 | 安装包 |
 |---|---|---|
-| macOS 13+ | Apple 芯片（M1／M2／M3／M4 等） | [下载 DMG](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.33/multicc-desktop-2.27.32-macos-arm64.dmg) |
-| macOS 13+ | Intel 芯片 | [下载 DMG](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.33/multicc-desktop-2.27.32-macos-x64.dmg) |
-| Windows | 64 位 Intel／AMD | [下载安装程序](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.33/multicc-desktop-2.27.32-windows-x64.exe) |
-| Linux | 64 位 Intel／AMD，通用发行版 | [下载 AppImage](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.33/multicc-desktop-2.27.32-linux-x64.AppImage) |
-| Linux | 64 位 Intel／AMD，Debian／Ubuntu | [下载 DEB](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.33/multicc-desktop-2.27.32-linux-x64.deb) |
+| macOS 13+ | Apple 芯片（M1／M2／M3／M4 等） | [下载 DMG](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.34/multicc-desktop-2.27.34-macos-arm64.dmg) |
+| macOS 13+ | Intel 芯片 | [下载 DMG](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.34/multicc-desktop-2.27.34-macos-x64.dmg) |
+| Windows | 64 位 Intel／AMD | [下载安装程序](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.34/multicc-desktop-2.27.34-windows-x64.exe) |
+| Linux | 64 位 Intel／AMD，通用发行版 | [下载 AppImage](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.34/multicc-desktop-2.27.34-linux-x64.AppImage) |
+| Linux | 64 位 Intel／AMD，Debian／Ubuntu | [下载 DEB](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.34/multicc-desktop-2.27.34-linux-x64.deb) |
 
 ### 手机 App
 
@@ -79,7 +79,7 @@ flowchart LR
 
 | 系统 | 下载入口 |
 |---|---|
-| Android | [下载官方签名 APK](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.33/multicc.apk) |
+| Android | [下载官方签名 APK](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.34/multicc.apk) |
 | iPhone／iPad | [前往 App Store](https://apps.apple.com/app/id6807642727)（商店版本以 Apple 审核进度为准） |
 
 <details>
@@ -89,15 +89,15 @@ flowchart LR
 
 | 系统 | 架构 | 独立包 |
 |---|---|---|
-| macOS 11+ | Apple 芯片 | [下载](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.33/multicc-standalone-2.27.32-darwin-arm64.tar.gz) |
-| macOS 11+ | Intel | [下载](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.33/multicc-standalone-2.27.32-darwin-x64.tar.gz) |
-| Linux | x64 | [下载](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.33/multicc-standalone-2.27.32-linux-x64.tar.gz) |
-| Linux | ARM64 | [下载](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.33/multicc-standalone-2.27.32-linux-arm64.tar.gz) |
-| Windows | x64 | [下载](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.33/multicc-standalone-2.27.32-win32-x64.zip) |
+| macOS 11+ | Apple 芯片 | [下载](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.34/multicc-standalone-2.27.34-darwin-arm64.tar.gz) |
+| macOS 11+ | Intel | [下载](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.34/multicc-standalone-2.27.34-darwin-x64.tar.gz) |
+| Linux | x64 | [下载](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.34/multicc-standalone-2.27.34-linux-x64.tar.gz) |
+| Linux | ARM64 | [下载](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.34/multicc-standalone-2.27.34-linux-arm64.tar.gz) |
+| Windows | x64 | [下载](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.34/multicc-standalone-2.27.34-win32-x64.zip) |
 
 </details>
 
-当前桌面版与独立版：**v2.27.33**。校验文件、历史版本和签名说明见 [Releases](https://github.com/lsjwzh/MultiCC/releases)；[下载 SHA-256 清单](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.33/SHA256SUMS.txt)。[桌面版安装说明](docs/desktop.md)。
+当前桌面版与独立版：**v2.27.34**。校验文件、历史版本和签名说明见 [Releases](https://github.com/lsjwzh/MultiCC/releases)；[下载 SHA-256 清单](https://github.com/lsjwzh/MultiCC/releases/download/v2.27.34/SHA256SUMS.txt)。[桌面版安装说明](docs/desktop.md)。
 
 > 这是一份**中文导引**，不是英文 README 的逐句翻译。完整的技术细节都在 [`docs/`](docs/) 下的分主题文档里（中英混合，逐步补全）。
 
@@ -242,12 +242,12 @@ HOST=127.0.0.1 ./multicc-service/bin/multicc-gateway serve --cwd "$PWD/multicc-s
 
 ```bash
 # macOS / Linux
-curl -sSL https://raw.githubusercontent.com/lsjwzh/MultiCC/v2.27.33/install.sh | bash
+curl -sSL https://raw.githubusercontent.com/lsjwzh/MultiCC/v2.27.34/install.sh | bash
 ```
 
 ```powershell
 # Windows PowerShell
-irm https://raw.githubusercontent.com/lsjwzh/MultiCC/v2.27.33/install.ps1 | iex
+irm https://raw.githubusercontent.com/lsjwzh/MultiCC/v2.27.34/install.ps1 | iex
 ```
 
 一行命令，没有任何参数：URL 里的 tag **就是**版本。脚本下载该版本的**独立包**——服务端 + 固定版本的 Node 运行时 + 全部生产依赖，一个压缩包；校验 SHA-256、解压到稳定的 `~/MultiCC`（Windows 为 `%USERPROFILE%\MultiCC`）、移除 macOS 下载隔离标记、生成 `ACCESS_TOKEN`、启动服务并自动打开浏览器，同时可选注册为登录自启（macOS `launchd` / Linux systemd user / Windows Startup）。命令结束时界面已经可用；全程不编译任何东西，**目标机器不需要 Node、npm、Homebrew、Visual Studio 或 Xcode**。MultiCC 运行时需要可用的 `git`（每个会话都有独立 worktree）；安装器会检查并在缺失时给出对应平台的最短修复方法。
