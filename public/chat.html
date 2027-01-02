@@ -941,11 +941,15 @@
   <!-- Mic toast -->
   <div id="mic-toast"></div>
 
-  <!-- Floating voice HUD for one-shot recording and STT -->
+  <!-- Floating voice HUD (real-time transcript + auto-refine on pause) -->
   <div id="voice-hud">
     <div class="vh-row vh-raw">
       <div class="vh-icon">🎤</div>
-      <div class="vh-text" id="vh-raw-text" data-placeholder="录音中…" data-i18n-data-placeholder="voiceRawPlaceholder"></div>
+      <div class="vh-text" id="vh-raw-text" contenteditable="true" data-placeholder="聆听中…" data-i18n-data-placeholder="voiceRawPlaceholder"></div>
+    </div>
+    <div class="vh-row vh-refined">
+      <div class="vh-icon">✨</div>
+      <div class="vh-text" id="vh-refined-text" contenteditable="true" data-placeholder="（AI 处理中…）" data-i18n-data-placeholder="voiceRefinedPlaceholder"></div>
     </div>
     <div class="vh-bar">
       <div class="vh-status">
@@ -954,8 +958,7 @@
       </div>
       <div class="vh-btns">
         <button id="vh-cancel" title="放弃并关闭" data-i18n-title="voiceCancelTitle" data-i18n="cancel">取消</button>
-        <button id="vh-insert" title="转文字放入输入框" data-i18n-title="voiceInsertTitle" data-i18n="voiceInsert">转文字</button>
-        <button id="vh-send" class="vh-primary" title="停止录音并直接发送" data-i18n-title="voiceSendTitle" data-i18n="voiceSend">发送</button>
+        <button id="vh-send" class="vh-primary" title="停止听并直接发送" data-i18n-title="voiceSendTitle" data-i18n="voiceSend">发送</button>
       </div>
     </div>
   </div>
@@ -1012,6 +1015,22 @@
           </span>
           <span class="dm-tick" aria-hidden="true">✓</span>
         </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Voice panel -->
+  <div id="voice-panel">
+    <div id="voice-panel-inner">
+      <div style="font-size:14px;font-weight:600;color:var(--chat-heading);">Voice Input</div>
+      <div class="vp-label">Raw transcription</div>
+      <textarea id="vp-raw"></textarea>
+      <div class="vp-label">AI refined <span id="vp-status" style="color:var(--chat-success);font-size:10px;"></span></div>
+      <textarea id="vp-refined" placeholder="Processing..."></textarea>
+      <div class="vp-actions">
+        <button id="vp-cancel">Cancel</button>
+        <button id="vp-use-raw">Use raw</button>
+        <button id="vp-use-refined" class="primary">Use refined</button>
       </div>
     </div>
   </div>
