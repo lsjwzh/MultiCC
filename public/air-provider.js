@@ -2919,14 +2919,22 @@
     try {
       applyAgyResponse(await context.api(`/api/agy/accounts/${encodeURIComponent(id)}/activate`, {}, 'POST'));
       context?.notice(t('airOfficialAcctSwitched'));
-    } catch (error) { context?.notice(t('airOfficialAcctSwitchFailed', { message: error.message })); }
+      return true;
+    } catch (error) {
+      context?.notice(t('airOfficialAcctSwitchFailed', { message: error.message }));
+      return false;
+    }
   }
 
   async function deactivateAgyAccount() {
     try {
       applyAgyResponse(await context.api('/api/agy/accounts/deactivate', {}, 'POST'));
       context?.notice(t('airOfficialAcctSwitched'));
-    } catch (error) { context?.notice(t('airOfficialAcctSwitchFailed', { message: error.message })); }
+      return true;
+    } catch (error) {
+      context?.notice(t('airOfficialAcctSwitchFailed', { message: error.message }));
+      return false;
+    }
   }
 
   async function deleteAgyAccount(id) {

@@ -267,6 +267,12 @@ fn share_id_in(path: &str) -> Option<String> {
 }
 
 async fn state_with_mutagen(app: &App, home: &Path) -> Value {
+    // 旧版本只写入 active.json、没有同步宿主终端登录态；首次读取时补齐备份与同步。
+    if let Some(id) = store::active_id(home) {
+        if store::get_remote_account(home, &id).is_none() {
+            store::host_login::reconcile_if_needed(home, &id);
+        }
+    }
     let mut local = store::local_status(home);
     if multicc_core::provider_catalog::LocalLogins::read(&app.data_root)
         .is_ok_and(|logins| logins.agy_disabled)
