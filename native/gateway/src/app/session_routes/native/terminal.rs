@@ -534,9 +534,7 @@ fn apply_claude_terminal_provider_settings(
     if !is_official && provider_env.is_none() {
         return base;
     }
-    let mut settings = base
-        .filter(|v| v.is_object())
-        .unwrap_or_else(|| json!({}));
+    let mut settings = base.filter(|v| v.is_object()).unwrap_or_else(|| json!({}));
     let env_obj = settings
         .as_object_mut()?
         .entry("env")
@@ -562,8 +560,8 @@ fn apply_claude_terminal_provider_settings(
 fn prepare_claude_terminal_settings(app: &App, record: &Value) -> (PathBuf, Option<Value>) {
     let (home, base) = read_claude_base_settings(app);
     let providers_path = app.data_root.join("providers.json");
-    let merged = apply_claude_terminal_provider_settings(base.clone(), &providers_path, record)
-        .or(base);
+    let merged =
+        apply_claude_terminal_provider_settings(base.clone(), &providers_path, record).or(base);
     (home, merged)
 }
 

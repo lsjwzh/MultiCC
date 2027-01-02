@@ -2,8 +2,8 @@
 
 // Live execution progress card rendered inside an active assistant bubble so
 // long-running CLI turns surface their current stage, concise thinking summary,
-// and concrete tool actions + verification outcomes while running. Once the
-// final answer settles, the temporary panel collapses/removes cleanly.
+// and concrete tool actions + verification outcomes while running, and remain
+// as a settled turn summary with the "说人话" button after completion.
 (function attachChatTurnProgress(root, factory) {
   const api = factory();
   if (typeof module === 'object' && module.exports) module.exports = api;
@@ -98,9 +98,12 @@
       }
     }
 
+    const hasDetails = Boolean(p.thought || p.entries.length);
+    const collapsed = settled && hasDetails && panel.dataset?.settledUserExpanded !== '1';
     const classes = ['turn-progress-live', `phase-${p.phase || 'running'}`];
     if (p.failedTools > 0) classes.push('has-errors');
     if (settled) classes.push('is-settled');
+    if (collapsed) classes.push('is-collapsed');
     panel.className = classes.join(' ');
     panel._multiccProgress = p;
 
@@ -120,13 +123,39 @@
     head.appendChild(stage);
     if (meta.textContent) head.appendChild(meta);
 
+    let toggleEl = null;
+    if (settled && hasDetails) {
+      toggleEl = document.createElement('span');
+      toggleEl.className = 'turn-progress-toggle';
+      toggleEl.textContent = collapsed ? '▸' : '▾';
+      head.title = '点击展开或收起执行过程';
+      head.setAttribute?.('aria-expanded', collapsed ? 'false' : 'true');
+      head.onclick = (e) => {
+        const target = e?.target;
+        if (target && (target.classList?.contains('turn-explain-btn') || target.closest?.('.turn-explain-btn'))) {
+          return;
+        }
+        const nextCollapsed = !panel.classList.contains('is-collapsed');
+        panel.classList.toggle('is-collapsed', nextCollapsed);
+        if (panel.dataset) {
+          if (nextCollapsed) delete panel.dataset.settledUserExpanded;
+          else panel.dataset.settledUserExpanded = '1';
+        }
+        toggleEl.textContent = nextCollapsed ? '▸' : '▾';
+        head.setAttribute?.('aria-expanded', nextCollapsed ? 'false' : 'true');
+      };
+    }
+
     const explainApi = (typeof window !== 'undefined' && window.MultiCCChatTurnExplain)
       || (typeof globalThis !== 'undefined' && globalThis.MultiCCChatTurnExplain)
       || null;
     if (explainApi && typeof explainApi.createTriggerButton === 'function') {
       const explainBtn = explainApi.createTriggerButton(document, {
+        contentEl,
         getProgress: () => panel._multiccProgress || p,
         getMessageId: () => {
+          const resolved = explainApi.resolveTargetFromElement?.(contentEl);
+          if (resolved?.messageId) return resolved.messageId;
           let cur = contentEl;
           while (cur) {
             if (cur.dataset?.msgId) return cur.dataset.msgId;
@@ -137,6 +166,8 @@
       });
       if (explainBtn) head.appendChild(explainBtn);
     }
+    if (toggleEl) head.appendChild(toggleEl);
+    directChildByClass(contentEl, 'turn-explain-settled-row')?.remove();
 
     const children = [head];
 
@@ -220,14 +251,66 @@
     return panel;
   }
 
-  function settleTurnProgress(document, contentEl, hasFinalText) {
+  function buildFallbackProgressFromTools(tools) {
+    if (!Array.isArray(tools) || !tools.length) return null;
+    const entries = [];
+    let thought = '';
+    let failedTools = 0;
+    for (let i = 0; i < tools.length; i += 1) {
+      const tool = tools[i];
+      if (!tool || typeof tool !== 'object') continue;
+      const name = asText(tool.name || 'Tool');
+      if (name.toLowerCase() === 'thinking') {
+        const text = asText(tool.reasoning || tool.input?.text).trim();
+        if (text) thought = text.length > 180 ? text.slice(0, 179) + '…' : text;
+        continue;
+      }
+      const failed = !!(tool.isError || tool.is_error);
+      if (failed) failedTools += 1;
+      const startedAt = Number(tool.startedAt);
+      const endedAt = Number(tool.endedAt);
+      const durationMs = Number.isFinite(startedAt) && Number.isFinite(endedAt) && endedAt >= startedAt
+        ? endedAt - startedAt
+        : undefined;
+      entries.push({
+        id: asText(tool.id || tool.tool_use_id || `t_${i}`),
+        kind: 'tool',
+        category: 'delegate',
+        toolName: name,
+        title: name,
+        status: failed ? 'failed' : 'done',
+        count: 1,
+        durationMs,
+      });
+    }
+    if (!entries.length && !thought) return null;
+    return {
+      phase: 'output',
+      stageLabel: '执行过程摘要',
+      totalTools: entries.length,
+      completedTools: entries.length,
+      runningTools: 0,
+      failedTools,
+      thought,
+      activeSummary: '',
+      entries,
+    };
+  }
+
+  function settleTurnProgress(document, contentEl, hasFinalText, fallbackTools) {
     if (!contentEl) return;
     const panel = directChildByClass(contentEl, 'turn-progress-live');
-    if (!panel) return;
-    if (panel._multiccProgress) {
-      renderTurnProgress(document, contentEl, panel._multiccProgress, { settled: true });
-    } else {
-      panel.classList?.add('is-settled');
+    if (panel) {
+      if (panel._multiccProgress) {
+        renderTurnProgress(document, contentEl, panel._multiccProgress, { settled: true });
+      } else {
+        panel.classList?.add('is-settled');
+      }
+      return;
+    }
+    const fallback = buildFallbackProgressFromTools(fallbackTools);
+    if (fallback) {
+      renderTurnProgress(document, contentEl, fallback, { settled: true });
     }
   }
 
@@ -240,6 +323,7 @@
   return Object.freeze({
     normalizeProgress,
     formatTailFromProgress,
+    buildFallbackProgressFromTools,
     renderTurnProgress,
     settleTurnProgress,
     removeTurnProgress,

@@ -525,6 +525,28 @@ impl LiveTrace {
         })
     }
 
+    /// Settle any open thinking/tool state at turn end and produce a final
+    /// `turnProgress` snapshot suitable for durable persistence.
+    pub fn settled_snapshot(&mut self, now_ms: f64, failed_turn: bool) -> Option<Value> {
+        self.in_thinking_block = false;
+        for tool in &mut self.tools {
+            if tool.status == ToolStatus::Running {
+                tool.status = if failed_turn {
+                    ToolStatus::Failed
+                } else {
+                    ToolStatus::Done
+                };
+                if tool.ended_at.is_none() {
+                    tool.ended_at = Some(now_ms);
+                }
+                if failed_turn && tool.outcome.is_empty() {
+                    tool.outcome = "已中断".to_string();
+                }
+            }
+        }
+        self.snapshot(now_ms)
+    }
+
     pub fn snapshot(&self, _now_ms: f64) -> Option<Value> {
         let visible_tools: Vec<&ToolRecord> = self
             .tools
@@ -737,10 +759,8 @@ impl LiveTrace {
     }
 }
 
-/// Build an explain-progress context from persisted history tools when the
-/// user asks to explain a completed assistant turn.
-pub fn explain_context_from_history_tools(tools: &[Value], content: &str) -> Value {
-    let mut trace = LiveTrace::new("history");
+fn build_history_trace(tools: &[Value], content: &str, turn_id: &str) -> LiveTrace {
+    let mut trace = LiveTrace::new(turn_id);
     for (idx, tool) in tools.iter().enumerate() {
         let id = tool
             .get("id")
@@ -771,9 +791,30 @@ pub fn explain_context_from_history_tools(tools: &[Value], content: &str) -> Val
     if !content.trim().is_empty() {
         trace.has_text_output = true;
     }
+    trace
+}
+
+/// Build a `turnProgress` summary snapshot from persisted history tools so
+/// historical assistant turns keep their settled progress card across reloads.
+pub fn turn_progress_from_history_tools(
+    tools: &[Value],
+    content: &str,
+    turn_id: &str,
+) -> Option<Value> {
+    if tools.is_empty() {
+        return None;
+    }
+    build_history_trace(tools, content, turn_id).snapshot(0.0)
+}
+
+/// Build an explain-progress context from persisted history tools when the
+/// user asks to explain a completed assistant turn.
+pub fn explain_context_from_history_tools(tools: &[Value], content: &str) -> Value {
+    let trace = build_history_trace(tools, content, "history");
     let mut ctx = trace.explain_context();
     if !content.trim().is_empty() {
-        ctx["replyPreview"] = json!(truncate_chars(content.trim(), 500));
+        let limit = if tools.is_empty() { 1500 } else { 500 };
+        ctx["replyPreview"] = json!(truncate_chars(content.trim(), limit));
     }
     ctx
 }
@@ -1972,5 +2013,53 @@ mod tests {
             snap["entries"][0]["outcome"],
             "exit 1 · AssertionError: expected 2 to equal 3"
         );
+    }
+
+    #[test]
+    fn settled_snapshot_closes_running_tools_and_history_builder_replays_persisted_tools() {
+        let mut trace = LiveTrace::new("turn_6");
+        trace.observe(
+            &json!({
+                "type": "assistant",
+                "message": {"content": [{"type": "tool_use", "id": "t_open", "name": "Read", "input": {"file_path": "src/main.rs"}}]}
+            }),
+            1000.0,
+        );
+        let settled = trace
+            .settled_snapshot(1500.0, false)
+            .expect("settled snapshot");
+        assert_eq!(settled["runningTools"], 0);
+        assert_eq!(settled["completedTools"], 1);
+        assert_eq!(settled["entries"][0]["status"], "done");
+
+        let from_history = turn_progress_from_history_tools(
+            &[
+                json!({
+                    "id": "th1",
+                    "name": "Thinking",
+                    "input": {"text": "先确认历史工具重建摘要"}
+                }),
+                json!({
+                    "id": "t_hist",
+                    "name": "Bash",
+                    "input": {"command": "cargo test -p multicc-core"},
+                    "result": "test result: ok. 5 passed",
+                    "is_error": false,
+                    "startedAt": 100.0,
+                    "endedAt": 600.0
+                }),
+            ],
+            "已完成验证。",
+            "turn_hist",
+        )
+        .expect("history turnProgress");
+        assert_eq!(from_history["phase"], "output");
+        assert_eq!(from_history["totalTools"], 1);
+        assert_eq!(from_history["completedTools"], 1);
+        assert_eq!(from_history["runningTools"], 0);
+        assert!(from_history["thought"]
+            .as_str()
+            .unwrap()
+            .contains("历史工具重建摘要"));
     }
 }

@@ -148,9 +148,17 @@ test('turnProgress renders phase, thought, entries and outcomes without HTML par
     entries: [],
   }), '正在执行验证 · 运行 Rust 测试 (live_trace)');
 
-  // Settling with final text keeps the panel as the completed-turn summary.
+  // Settling with final text keeps the panel as a compact collapsed summary that expands on click.
   turnProgress.settleTurnProgress(doc, content, true);
-  assert.ok(content.querySelector('.turn-progress-live')?.classList.contains('is-settled'));
+  const settledPanel = content.querySelector('.turn-progress-live');
+  assert.ok(settledPanel?.classList.contains('is-settled'));
+  assert.ok(settledPanel?.classList.contains('is-collapsed'));
+  assert.equal(settledPanel.querySelector('.turn-progress-toggle')?.textContent, '▸');
+  settledPanel.querySelector('.turn-progress-head').onclick({});
+  assert.equal(settledPanel.classList.contains('is-collapsed'), false);
+  assert.equal(settledPanel.querySelector('.turn-progress-toggle')?.textContent, '▾');
+  settledPanel.querySelector('.turn-progress-head').onclick({});
+  assert.equal(settledPanel.classList.contains('is-collapsed'), true);
 });
 
 test('tool-stack summary stays running during streaming-dot even between tool calls, then settles on finishStreaming', () => {
@@ -336,4 +344,101 @@ test('turn-explain floating popup supports Aux fetch, collapse, drag and close',
   // Close removes element
   ctrl.close();
   assert.equal(ctrl.isOpen(), false);
+});
+
+test('history replay preserves settled summary card from turnProgress or tools, and pure-text replies keep explain button', async () => {
+  const turnExplain = require('../public/chat-turn-explain.js');
+  const prevExplain = globalThis.MultiCCChatTurnExplain;
+  const requests = [];
+  const doc = makeDoc();
+  doc.body = doc.createElement('body');
+  const messagesEl = doc.createElement('div');
+  const fakeCtrl = turnExplain.createTurnExplainController({
+    window: { innerWidth: 1200, innerHeight: 800, location: { search: '?session=fallback-s' } },
+    document: doc,
+    withToken: url => `${url}?token=tok123`,
+    fetch: async (url, init) => {
+      requests.push({ url, body: JSON.parse(init.body) });
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            source: 'local',
+            fallback: false,
+            generatedAt: 1796612855000,
+            isStreaming: false,
+            totalTools: 0,
+            headline: '本轮答复摘要',
+            doing: '用大白话概括结论',
+            verified: [],
+            next: '可直接继续提问',
+          };
+        },
+      };
+    },
+  });
+  globalThis.MultiCCChatTurnExplain = fakeCtrl;
+  try {
+    const view = historyViewModule.createHistoryView({ document: doc, messagesEl });
+
+    // 1. Historical assistant message with persisted turnProgress -> settled card + 说人话 button.
+    const withProgress = view.renderMessage({
+      id: 'm-hist-1',
+      role: 'assistant',
+      content: '已修复接口。',
+      streaming: false,
+      turnProgress: {
+        phase: 'output',
+        stageLabel: '执行过程摘要',
+        totalTools: 2,
+        completedTools: 2,
+        runningTools: 0,
+        failedTools: 0,
+        thought: '确认服务端历史消息也带摘要',
+        entries: [
+          { id: 'e1', kind: 'tool', category: 'verify', toolName: 'Bash', title: '运行单测', outcome: '通过', status: 'done', count: 1 },
+        ],
+      },
+    });
+    const histCard = withProgress.querySelector('.turn-progress-live');
+    assert.ok(histCard?.classList.contains('is-settled'));
+    assert.ok(histCard?.classList.contains('is-collapsed'));
+    assert.equal(histCard.querySelector('.turn-explain-btn')?.textContent, '说人话');
+    assert.equal(withProgress.querySelector('.turn-explain-settled-row'), null, 'no duplicate button when progress card is shown');
+
+    // 2. Historical assistant message with tools only (no turnProgress field) -> fallback settled card.
+    const toolsOnly = view.renderMessage({
+      id: 'm-hist-2',
+      role: 'assistant',
+      content: '已检查旧会话。',
+      streaming: false,
+      tools: [
+        { id: 't1', name: 'Read', input: { file_path: 'public/chat.js' }, result: 'ok', startedAt: 100, endedAt: 250 },
+      ],
+    });
+    const fallbackCard = toolsOnly.querySelector('.turn-progress-live');
+    assert.ok(fallbackCard?.classList.contains('is-settled'));
+    assert.ok(fallbackCard?.classList.contains('is-collapsed'));
+    assert.equal(fallbackCard.querySelector('.turn-explain-btn')?.textContent, '说人话');
+
+    // 3. Historical pure-text assistant message (no tools, no turnProgress) -> compact settled 说人话 row.
+    const textOnly = view.renderMessage({
+      id: 's_exec_9:m-pure-1',
+      sourceSessionId: 's_exec_9',
+      sourceMessageId: 'm-pure-1',
+      role: 'assistant',
+      content: '这是一段纯文字的技术分析结论。',
+      streaming: false,
+    });
+    const settledBtn = textOnly.querySelector('.turn-explain-settled-row')?.querySelector('.turn-explain-btn');
+    assert.ok(settledBtn, 'pure-text completed assistant message exposes 说人话 button');
+    await settledBtn.onclick({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].url, '/api/sessions/s_exec_9/explain-progress?token=tok123');
+    assert.equal(requests[0].body.messageId, 'm-pure-1');
+  } finally {
+    globalThis.MultiCCChatTurnExplain = prevExplain;
+  }
 });

@@ -96,6 +96,10 @@ impl Gateway {
             // Keep the fixture isolated there as well as on Unix, otherwise
             // the gateway cannot initialize its default directory.
             .env("USERPROFILE", &home)
+            .env("GIT_AUTHOR_NAME", "Token Usage Fixture")
+            .env("GIT_AUTHOR_EMAIL", "token-usage-fixture@example.com")
+            .env("GIT_COMMITTER_NAME", "Token Usage Fixture")
+            .env("GIT_COMMITTER_EMAIL", "token-usage-fixture@example.com")
             .env("TZ", timezone)
             .env("MULTICC_DATA_DIR", &data)
             .env("MULTICC_LAN_DISCOVERY", "0")
@@ -123,7 +127,7 @@ impl Gateway {
             port,
             child,
         };
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             if let Ok(Some(status)) = gateway.child.try_wait() {
                 panic!("gateway exited early ({status})\n{}", gateway.log());

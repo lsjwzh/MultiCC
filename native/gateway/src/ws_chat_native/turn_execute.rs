@@ -334,7 +334,7 @@ pub(super) async fn run_turn(
         let mut attempt_no: u32 = 1;
         let mut mid_turn_continuation_hops: u32 = 0;
         let mut retried_session_resume = false;
-        let mut retried_agy_missing_conversation = false;
+        let mut retried_missing_native_session = false;
         let mut retried_same_provider_network = false;
         let mut current_runner = launched.runner;
         let mut current_relay = launched.relay;
@@ -351,16 +351,25 @@ pub(super) async fn run_turn(
             let is_claude_runner = matches!(&current_runner, TurnRunner::Claude(_));
             let was_claude_fresh =
                 matches!(&current_runner, TurnRunner::Claude(opts) if !opts.launch.resume);
-            let agy_resumed_options = match &current_runner {
+            let resumed_native_cli = match &current_runner {
+                TurnRunner::Claude(opts)
+                    if opts.launch.resume && !opts.launch.session_id.trim().is_empty() =>
+                {
+                    Some("claude".to_owned())
+                }
+                TurnRunner::Codex(opts)
+                    if opts.thread.as_deref().is_some_and(|s| !s.trim().is_empty()) =>
+                {
+                    Some("codex".to_owned())
+                }
                 TurnRunner::Cli(opts)
-                    if multicc_core::cli_capability::name_of(&opts.cli) == "agy"
-                        && !opts.is_first_turn
+                    if !opts.is_first_turn
                         && opts
                             .native_id
                             .as_deref()
                             .is_some_and(|s| !s.trim().is_empty()) =>
                 {
-                    Some(opts.as_ref().clone())
+                    Some(multicc_core::cli_capability::name_of(&opts.cli))
                 }
                 _ => None,
             };
@@ -876,15 +885,16 @@ pub(super) async fn run_turn(
                     host.publish(id, limit_evt, true);
                 }
             }
-            let is_agy_missing_conversation = agy_resumed_options.is_some()
-                && multicc_core::agy_stream::missing_conversation(&failure.detail);
+            let is_missing_native_session = resumed_native_cli.as_deref().is_some_and(|cli| {
+                multicc_core::api_error_policy::is_missing_native_session(cli, &failure.detail)
+            });
             let prev_provider_name = active_provider_name.clone();
             if !proxy_fault_flag
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
                 && !active_provider_id.is_empty()
                 && !multicc_core::api_error_policy::is_session_id_in_use(&failure.detail)
-                && !is_agy_missing_conversation
+                && !is_missing_native_session
             {
                 let analysis = multicc_core::route_health::record_failure(
                     Some(&app.data_root),
@@ -998,20 +1008,24 @@ pub(super) async fn run_turn(
                     continue;
                 }
 
-                // Recovery A2: Antigravity launched with `--conversation <id>` whose
-                // native conversation no longer exists on the active account or remote
-                // host (e.g. after switching AGY account, deleting an account, or
-                // pruning remote brain state). Clear the stale conversation id, build
-                // a bounded checkpoint from MultiCC's chat history, and retry once as
-                // a fresh native conversation without penalizing route health.
-                if is_agy_missing_conversation && !retried_agy_missing_conversation {
-                    if let Some(mut next_options) = agy_resumed_options {
-                        retried_agy_missing_conversation = true;
+                // Recovery A2: Any CLI resumed a native session/conversation/thread ID
+                // that no longer exists on disk, on the active account, or on the remote
+                // host (e.g. Claude `No conversation found with session ID`, Codex
+                // `no rollout found for thread id`, Antigravity `conversation ... not found`,
+                // or other vendor CLIs). Rotate/clear the stale native ID, build a bounded
+                // checkpoint from MultiCC's chat history, and retry once as a fresh native
+                // session without penalizing route health.
+                if is_missing_native_session && !retried_missing_native_session {
+                    if let Some(missing_cli) = resumed_native_cli.clone() {
+                        retried_missing_native_session = true;
                         if let Ok(updated_record) =
-                            clear_stale_agy_conversation_record(app, id).await
+                            clear_stale_native_session_record(app, id, &missing_cli).await
                         {
-                            let (history_path, role, is_system_session) = {
+                            let (history_path, role, is_system_session, next_rx) = {
                                 let mut state = session.lock().await;
+                                if let Some(mut resident) = state.resident_claude.take() {
+                                    let _ = resident.lane.close(false).await;
+                                }
                                 lifecycle::refresh_live(&mut state, updated_record.clone(), None)
                                     .await;
                                 state.native_started = false;
@@ -1040,62 +1054,95 @@ pub(super) async fn run_turn(
                                         writer_stopped: true,
                                     });
                                 }
-                                current_cancelled = rx;
-                                (state.stored.history_path.clone(), role, is_system_session)
+                                (state.stored.history_path.clone(), role, is_system_session, rx)
                             };
                             active_record = updated_record.clone();
                             launched.record = updated_record.clone();
-                            let channel = prompt_assembly::assemble_channel_prompts(
-                                "agy",
-                                true,
-                                role.as_deref(),
-                                is_system_session,
-                            );
-                            let checkpoint_prefix = if has_multicc_handoff_prefix(&provider_prompt)
-                            {
-                                String::new()
-                            } else {
-                                build_agy_recovery_checkpoint_prefix(
-                                    history_path,
-                                    updated_record,
-                                    turn_id.clone(),
+                            let retry_relay = current_provider
+                                .as_ref()
+                                .and_then(|p| p.cli_relay(app.public_port()));
+                            if let Some((next_runner, next_proxy, next_contract)) =
+                                build_failover_runner(
+                                    app,
+                                    id,
+                                    session,
+                                    &active_record,
+                                    launched.role_prompt.as_deref(),
+                                    current_provider.as_ref(),
+                                    retry_relay.as_ref(),
                                 )
                                 .await
-                            };
-                            provider_prompt = Cow::Owned(compose_agy_recovery_prompt(
-                                &channel.first_turn_prefix,
-                                &checkpoint_prefix,
-                                &provider_prompt,
-                            ));
-                            next_options.native_id = None;
-                            next_options.is_first_turn = true;
-                            eprintln!(
-                                "[multicc-gateway] agy_missing_conversation_recovered (session={id} turn={turn_id})"
-                            );
-                            host.publish(
-                                id,
-                                value(json!({
-                                    "type": "system",
-                                    "subtype": "warning",
-                                    "message": "Antigravity 原生会话记录在当前账号或远端主机上不存在，已自动新建上下文并重试本条消息。",
-                                })),
-                                false,
-                            );
-                            current_runner = TurnRunner::Cli(Box::new(next_options));
-                            continue;
+                            {
+                                let channel = prompt_assembly::assemble_channel_prompts(
+                                    &missing_cli,
+                                    true,
+                                    role.as_deref(),
+                                    is_system_session,
+                                );
+                                let checkpoint_prefix =
+                                    if has_multicc_handoff_prefix(&provider_prompt) {
+                                        String::new()
+                                    } else {
+                                        build_native_recovery_checkpoint_prefix(
+                                            missing_cli.clone(),
+                                            history_path,
+                                            updated_record,
+                                            turn_id.clone(),
+                                        )
+                                        .await
+                                    };
+                                provider_prompt = Cow::Owned(compose_native_recovery_prompt(
+                                    &channel.first_turn_prefix,
+                                    &checkpoint_prefix,
+                                    &provider_prompt,
+                                ));
+                                eprintln!(
+                                    "[multicc-gateway] native_session_missing_recovered (cli={missing_cli} session={id} turn={turn_id})"
+                                );
+                                let warning_msg = if missing_cli == "agy" {
+                                    "Antigravity 原生会话记录在当前账号或远端主机上不存在，已自动新建上下文并重试本条消息。".to_owned()
+                                } else {
+                                    format!(
+                                        "{} 原生会话记录不存在或已失效，已自动新建上下文并重试本条消息。",
+                                        store::display_name(&missing_cli)
+                                    )
+                                };
+                                host.publish(
+                                    id,
+                                    value(json!({
+                                        "type": "system",
+                                        "subtype": "warning",
+                                        "message": warning_msg,
+                                    })),
+                                    false,
+                                );
+                                current_cancelled = next_rx;
+                                current_runner = next_runner;
+                                current_relay = retry_relay;
+                                current_proxy = next_proxy;
+                                current_contract = next_contract;
+                                continue;
+                            }
                         }
                     }
                 }
-            } else if is_agy_missing_conversation {
-                // Even if partial output prevented safe in-turn replay, clear the dead
-                // conversation id so the next user message starts cleanly instead of
-                // hitting `conversation "<id>" not found` forever.
-                if let Ok(updated_record) = clear_stale_agy_conversation_record(app, id).await {
-                    let mut state = session.lock().await;
-                    lifecycle::refresh_live(&mut state, updated_record.clone(), None).await;
-                    state.native_started = false;
-                    active_record = updated_record.clone();
-                    launched.record = updated_record;
+            } else if is_missing_native_session {
+                // Even if partial output prevented safe in-turn replay, clear/rotate
+                // the dead native session ID so the next user message starts cleanly
+                // instead of hitting the missing-session error forever.
+                if let Some(missing_cli) = resumed_native_cli.as_deref() {
+                    if let Ok(updated_record) =
+                        clear_stale_native_session_record(app, id, missing_cli).await
+                    {
+                        let mut state = session.lock().await;
+                        if let Some(mut resident) = state.resident_claude.take() {
+                            let _ = resident.lane.close(false).await;
+                        }
+                        lifecycle::refresh_live(&mut state, updated_record.clone(), None).await;
+                        state.native_started = false;
+                        active_record = updated_record.clone();
+                        launched.record = updated_record;
+                    }
                 }
             }
 
@@ -1583,29 +1630,58 @@ pub(super) async fn run_turn(
     end
 }
 
-fn clear_agy_native_session_fields(record: &mut V) {
-    quota_guard::set(record, "cliSessionId", V::Null);
+fn clear_native_session_fields_for_cli(
+    record: &mut V,
+    cli: &str,
+    replacement_session_id: Option<&str>,
+) {
+    let next_id = replacement_session_id
+        .filter(|id| !id.trim().is_empty())
+        .map(V::from)
+        .unwrap_or(V::Null);
+    quota_guard::set(record, "cliSessionId", next_id);
     quota_guard::set(record, "_streamSessionId", V::Null);
     quota_guard::set(record, "nativePromptLedger", V::Null);
+    let canonical = multicc_core::cli_capability::name_of(cli);
     let mut states = property(record, "cliStates");
     if matches!(states, V::Object(_)) {
-        let mut agy_state = property(&states, "agy");
-        if matches!(agy_state, V::Object(_)) {
-            quota_guard::set(&mut agy_state, "cliSessionId", V::Null);
-            quota_guard::set(&mut agy_state, "streamSessionId", V::Null);
-            quota_guard::set(&mut states, "agy", agy_state);
+        let mut updated_any = false;
+        let keys: Vec<String> = match &states {
+            V::Object(entries) => entries
+                .iter()
+                .map(|(k, _)| k.to_string_lossy())
+                .filter(|k| multicc_core::cli_capability::name_of(k) == canonical)
+                .collect(),
+            _ => Vec::new(),
+        };
+        for key in keys {
+            let mut cli_state = property(&states, &key);
+            if matches!(cli_state, V::Object(_)) {
+                quota_guard::set(&mut cli_state, "cliSessionId", V::Null);
+                quota_guard::set(&mut cli_state, "streamSessionId", V::Null);
+                quota_guard::set(&mut states, &key, cli_state);
+                updated_any = true;
+            }
+        }
+        if updated_any {
             quota_guard::set(record, "cliStates", states);
         }
     }
 }
 
-async fn clear_stale_agy_conversation_record(app: &App, id: &str) -> Result<V, String> {
+async fn clear_stale_native_session_record(app: &App, id: &str, cli: &str) -> Result<V, String> {
     let _records = app.native_chat.records.lock().await;
     let owner = app.session_records()?;
     let session_id = id.to_owned();
+    let cli_owned = multicc_core::cli_capability::name_of(cli);
+    let replacement = if cli_owned == "claude" {
+        Some(random_id::random_uuid_v4().map_err(|err| err.to_string())?)
+    } else {
+        None
+    };
     shell::blocking(move || {
         store::update_record(&owner, &session_id, |record| {
-            clear_agy_native_session_fields(record);
+            clear_native_session_fields_for_cli(record, &cli_owned, replacement.as_deref());
         })
     })
     .await
@@ -1617,7 +1693,7 @@ fn has_multicc_handoff_prefix(prompt: &str) -> bool {
         || trimmed.starts_with("[MultiCC CLI handoff")
 }
 
-fn compose_agy_recovery_prompt(
+fn compose_native_recovery_prompt(
     first_turn_prefix: &str,
     checkpoint_prefix: &str,
     base_prompt: &str,
@@ -1633,12 +1709,14 @@ fn compose_agy_recovery_prompt(
     out
 }
 
-fn render_agy_recovery_checkpoint_from_path(
+fn render_native_recovery_checkpoint_from_path(
+    cli: &str,
     history_path: &std::path::Path,
     record: &V,
     turn_id: &str,
 ) -> Result<String, String> {
     use multicc_core::cli_switch;
+    let canonical = multicc_core::cli_capability::name_of(cli);
     let exclude = (!turn_id.is_empty()).then(|| V::from(turn_id));
     let mut checkpoint = cli_switch::checkpoint_from_transcript(
         history_path,
@@ -1663,16 +1741,16 @@ fn render_agy_recovery_checkpoint_from_path(
     for (field, val) in [
         ("version", V::Number(1.0)),
         ("createdAt", V::from(now_iso)),
-        ("fromCli", V::from("agy")),
-        ("toCli", V::from("agy")),
+        ("fromCli", V::from(canonical.as_str())),
+        ("toCli", V::from(canonical.as_str())),
         ("reason", V::from("auto_native_resume_recovery")),
     ] {
         quota_guard::set(&mut checkpoint, field, val);
     }
     let mut handoff = value(json!({
-        "id": "agy-resume-recovery",
-        "fromCli": "agy",
-        "toCli": "agy",
+        "id": format!("{canonical}-resume-recovery"),
+        "fromCli": canonical,
+        "toCli": canonical,
         "reason": "auto_native_resume_recovery",
     }));
     quota_guard::set(&mut handoff, "checkpoint", checkpoint);
@@ -1680,21 +1758,23 @@ fn render_agy_recovery_checkpoint_from_path(
     Ok(rendered.as_str_lossy().into_owned())
 }
 
-pub(super) async fn build_agy_recovery_checkpoint_prefix(
+pub(super) async fn build_native_recovery_checkpoint_prefix(
+    cli: String,
     history_path: std::path::PathBuf,
     record: V,
     turn_id: String,
 ) -> String {
     let turn_id_for_log = turn_id.clone();
+    let cli_for_log = cli.clone();
     match shell::blocking(move || {
-        render_agy_recovery_checkpoint_from_path(&history_path, &record, &turn_id)
+        render_native_recovery_checkpoint_from_path(&cli, &history_path, &record, &turn_id)
     })
     .await
     {
         Ok(prefix) => prefix,
         Err(error) => {
             eprintln!(
-                "[multicc-gateway] agy missing-conversation checkpoint fallback (turn={turn_id_for_log}): {error}"
+                "[multicc-gateway] {cli_for_log} missing-session checkpoint fallback (turn={turn_id_for_log}): {error}"
             );
             String::new()
         }
@@ -1915,7 +1995,8 @@ async fn commit_prepared_failover<'a>(
                 // earlier turns and the partial output across as for a new CLI.
                 switched_account = true;
                 if !has_multicc_handoff_prefix(base_provider_prompt) || mid_turn.is_some() {
-                    prefix = build_agy_recovery_checkpoint_prefix(
+                    prefix = build_native_recovery_checkpoint_prefix(
+                        "agy".to_owned(),
                         history_path,
                         updated_record.clone(),
                         turn_id.to_owned(),
@@ -2463,7 +2544,7 @@ mod tests {
                 }
             }
         }));
-        clear_agy_native_session_fields(&mut record);
+        clear_native_session_fields_for_cli(&mut record, "agy", None);
         assert_eq!(record.get("cliSessionId"), Some(&V::Null));
         assert_eq!(record.get("_streamSessionId"), Some(&V::Null));
         assert_eq!(record.get("nativePromptLedger"), Some(&V::Null));
@@ -2491,6 +2572,52 @@ mod tests {
     }
 
     #[test]
+    fn clear_native_session_fields_rotates_claude_uuid_and_preserves_other_clis() {
+        let mut record = value(json!({
+            "id": "s2",
+            "cli": "claude",
+            "cliSessionId": "11111111-1111-4111-8111-111111111111",
+            "_streamSessionId": "11111111-1111-4111-8111-111111111111",
+            "nativePromptLedger": {"threadId": "11111111-1111-4111-8111-111111111111"},
+            "cliStates": {
+                "claude": {
+                    "cliSessionId": "11111111-1111-4111-8111-111111111111",
+                    "streamSessionId": "11111111-1111-4111-8111-111111111111"
+                },
+                "codex": {
+                    "cliSessionId": "codex-keep",
+                    "streamSessionId": "codex-keep"
+                }
+            }
+        }));
+        clear_native_session_fields_for_cli(
+            &mut record,
+            "claude",
+            Some("22222222-2222-4222-8222-222222222222"),
+        );
+        assert_eq!(
+            record.get("cliSessionId"),
+            Some(&V::from("22222222-2222-4222-8222-222222222222"))
+        );
+        assert_eq!(record.get("_streamSessionId"), Some(&V::Null));
+        assert_eq!(record.get("nativePromptLedger"), Some(&V::Null));
+        assert_eq!(
+            record
+                .get("cliStates")
+                .and_then(|s| s.get("claude"))
+                .and_then(|s| s.get("cliSessionId")),
+            Some(&V::Null)
+        );
+        assert_eq!(
+            record
+                .get("cliStates")
+                .and_then(|s| s.get("codex"))
+                .and_then(|s| s.get("cliSessionId")),
+            Some(&V::from("codex-keep"))
+        );
+    }
+
+    #[test]
     fn agy_recovery_checkpoint_renders_prior_history_and_excludes_active_turn() {
         let dir = std::env::temp_dir().join(format!(
             "multicc-agy-recovery-ckpt-{}",
@@ -2511,14 +2638,16 @@ mod tests {
         )
         .unwrap();
         let record = value(json!({"id": "s1", "cli": "agy"}));
-        let rendered = render_agy_recovery_checkpoint_from_path(&history, &record, "t2").unwrap();
+        let rendered =
+            render_native_recovery_checkpoint_from_path("agy", &history, &record, "t2").unwrap();
         assert!(rendered.contains("[MultiCC context checkpoint v1]"));
         assert!(rendered.contains("The native CLI transcript required for resume was unavailable"));
         assert!(rendered.contains("earlier question"));
         assert!(rendered.contains("earlier answer"));
         assert!(!rendered.contains("current question"));
 
-        let combined = compose_agy_recovery_prompt("[EFFICIENCY]\n", &rendered, "current question");
+        let combined =
+            compose_native_recovery_prompt("[EFFICIENCY]\n", &rendered, "current question");
         assert!(combined.starts_with("[EFFICIENCY]\n[MultiCC context checkpoint v1]"));
         assert!(combined.ends_with("current question"));
         assert!(has_multicc_handoff_prefix(&rendered));
@@ -2527,7 +2656,7 @@ mod tests {
         let empty = dir.join("empty.jsonl");
         std::fs::write(&empty, "").unwrap();
         assert_eq!(
-            render_agy_recovery_checkpoint_from_path(&empty, &record, "t1").unwrap(),
+            render_native_recovery_checkpoint_from_path("agy", &empty, &record, "t1").unwrap(),
             ""
         );
         let _ = std::fs::remove_dir_all(&dir);

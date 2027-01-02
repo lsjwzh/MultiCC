@@ -420,6 +420,46 @@ pub fn is_session_id_in_use(text: &str) -> bool {
     regex.is_match(text)
 }
 
+/// Generic missing/expired native session detector for non-Claude/Codex/AGY CLIs
+/// (e.g. ZCode, Kimi, Qoder, CodeBuddy, Pi, Dsh, CommandCode, OpenCode, Grok).
+const TEXT_FALLBACK_GENERIC_MISSING_SESSION_SOURCE: &str = concat!(
+    r#"\bsession(?:\s+id|\s+file)?\s+(?:"[^"\r\n]+"|'[^'\r\n]+'|\[id\]|[^\s\r\n]+)\s+(?:not found|does not exist|no longer exists|expired|is invalid)\b"#,
+    r"|\bsession\s+(?:not found|does not exist|no longer exists|expired)\b",
+    r"|\bconversation\s+(?:not found|does not exist|no longer exists|expired)\b",
+    r#"|\bthread\s+(?:"[^"\r\n]+"|'[^'\r\n]+'|\[id\]|[^\s\r\n]+)\s+not found\b"#,
+    r"|\bthread\s+(?:not found|does not exist)\b",
+    r"|\b(?:no such|unknown|missing|invalid)\s+(?:session|conversation|thread)(?:\s+id)?\b",
+    r"|\b(?:failed to|cannot|could not|unable to)\s+(?:resume|load)\s+(?:session|conversation|thread)\b",
+    r"|\bzcode_invalid_session_id\b"
+);
+
+/// Detect CLI output reporting that the native session/conversation/thread ID
+/// passed for resume no longer exists or cannot be resumed on the active CLI.
+/// Never matches "session id ... is already in use" or generic "model not found".
+pub fn is_missing_native_session(_cli: &str, text: &str) -> bool {
+    if text.trim().is_empty() || is_session_id_in_use(text) {
+        return false;
+    }
+    static INVALID_SESSION_RE: OnceLock<Regex> = OnceLock::new();
+    static AGY_NO_CONV_RE: OnceLock<Regex> = OnceLock::new();
+    static CODEX_NO_ROLLOUT_RE: OnceLock<Regex> = OnceLock::new();
+    static GENERIC_MISSING_RE: OnceLock<Regex> = OnceLock::new();
+    let lower = text.to_lowercase();
+    no_session_regex().is_match(&lower)
+        || INVALID_SESSION_RE
+            .get_or_init(|| compile(TEXT_FALLBACK_INVALID_SESSION_SOURCE, false))
+            .is_match(&lower)
+        || AGY_NO_CONV_RE
+            .get_or_init(|| compile(TEXT_FALLBACK_AGY_NO_CONVERSATION_SOURCE, false))
+            .is_match(&lower)
+        || CODEX_NO_ROLLOUT_RE
+            .get_or_init(|| compile(TEXT_FALLBACK_CODEX_NO_ROLLOUT_SOURCE, false))
+            .is_match(&lower)
+        || GENERIC_MISSING_RE
+            .get_or_init(|| compile(TEXT_FALLBACK_GENERIC_MISSING_SESSION_SOURCE, false))
+            .is_match(&lower)
+}
+
 pub(super) fn compiled(
     cell: &'static OnceLock<Vec<Regex>>,
     sources: &[&str],

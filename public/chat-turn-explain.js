@@ -64,13 +64,53 @@
     }
   }
 
+  function resolveTargetFromElement(el) {
+    let cur = el || null;
+    while (cur) {
+      const ds = cur.dataset;
+      if (ds && (ds.msgId || ds.sourceSessionId || ds.sourceMessageId || ds.rawText)) {
+        let sessionId = asText(ds.sourceSessionId).trim();
+        let messageId = asText(ds.sourceMessageId || ds.msgId).trim();
+        if (!ds.sourceMessageId && messageId) {
+          const colon = messageId.indexOf(':');
+          if (colon > 0 && sessionId && messageId.slice(0, colon) === sessionId) {
+            messageId = messageId.slice(colon + 1);
+          } else if (!sessionId && colon > 0 && cur.classList?.contains?.('msg')) {
+            // In task-shell views where sourceSessionId wasn't stamped on dataset,
+            // `<sourceSessionId>:<sourceMessageId>` can be split cleanly if prefixed.
+            const prefix = messageId.slice(0, colon);
+            if (/^s_[a-zA-Z0-9_-]+$/.test(prefix)) {
+              sessionId = prefix;
+              messageId = messageId.slice(colon + 1);
+            }
+          }
+        }
+        let replyPreview = asText(ds.rawText).trim();
+        if (!replyPreview && typeof cur.querySelector === 'function') {
+          const md = cur.querySelector('.message-markdown');
+          if (md) replyPreview = asText(md.textContent).trim();
+        }
+        return {
+          sessionId,
+          messageId,
+          replyPreview: replyPreview.slice(0, 1500),
+        };
+      }
+      cur = cur.parentNode || null;
+    }
+    return { sessionId: '', messageId: '', replyPreview: '' };
+  }
+
   function createTurnExplainController(options = {}) {
     const win = options.window || (typeof window !== 'undefined' ? window : null);
     const doc = options.document || win?.document || null;
     const fetchFn = options.fetch || (win && typeof win.fetch === 'function' ? win.fetch.bind(win) : null);
-    const getSessionId = typeof options.getSessionId === 'function'
+    let getSessionId = typeof options.getSessionId === 'function'
       ? options.getSessionId
       : () => readCurrentSessionId(win);
+    let withTokenFn = typeof options.withToken === 'function'
+      ? options.withToken
+      : (url) => (win && typeof win.withToken === 'function' ? win.withToken(url) : url);
     const storage = options.storage !== undefined ? options.storage : (() => {
       try { return win?.sessionStorage || null; } catch (_) { return null; }
     })();
@@ -84,10 +124,15 @@
     let collapsed = false;
     let loading = false;
     let reqSeq = 0;
-    let currentTarget = { messageId: '', progress: null };
+    let currentTarget = { sessionId: '', messageId: '', progress: null, replyPreview: '' };
     let currentData = null;
     let pos = loadSavedPos(storage);
     let drag = null;
+
+    function configure(next = {}) {
+      if (typeof next.getSessionId === 'function') getSessionId = next.getSessionId;
+      if (typeof next.withToken === 'function') withTokenFn = next.withToken;
+    }
 
     function viewportSize() {
       const w = Number(win?.innerWidth) || 1200;
@@ -403,12 +448,14 @@
       }
 
       try {
-        const resp = await fetchFn(`/api/sessions/${encodeURIComponent(sid)}/explain-progress`, {
+        const endpoint = withTokenFn(`/api/sessions/${encodeURIComponent(sid)}/explain-progress`);
+        const resp = await fetchFn(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             messageId: target.messageId || undefined,
             progress: target.progress || undefined,
+            replyPreview: (!target.messageId && target.replyPreview) ? target.replyPreview : undefined,
           }),
         });
         const payload = await resp.json().catch(() => null);
@@ -433,6 +480,7 @@
         sessionId: target.sessionId || '',
         messageId: target.messageId || '',
         progress: target.progress || null,
+        replyPreview: target.replyPreview || '',
       };
       currentData = null;
       ensurePopup(target.anchorEl || null);
@@ -445,22 +493,29 @@
       btn.type = 'button';
       btn.className = 'turn-explain-btn';
       btn.textContent = '说人话';
-      btn.title = '用辅助模型把当前工具步骤与验证结果翻译成大白话';
+      btn.title = '用辅助模型把当前步骤或回复翻译成大白话';
       btn.onclick = (e) => {
         e?.preventDefault?.();
         e?.stopPropagation?.();
+        const resolved = optionsForBtn.contentEl
+          ? resolveTargetFromElement(optionsForBtn.contentEl)
+          : { sessionId: '', messageId: '', replyPreview: '' };
         const getProgress = typeof optionsForBtn.getProgress === 'function' ? optionsForBtn.getProgress : null;
         const getMessageId = typeof optionsForBtn.getMessageId === 'function' ? optionsForBtn.getMessageId : null;
+        const getSessionIdOverride = typeof optionsForBtn.getSessionId === 'function' ? optionsForBtn.getSessionId : null;
         open({
           anchorEl: btn,
+          sessionId: (getSessionIdOverride ? getSessionIdOverride() : '') || resolved.sessionId,
+          messageId: (getMessageId ? getMessageId() : '') || resolved.messageId,
           progress: getProgress ? getProgress() : null,
-          messageId: getMessageId ? getMessageId() : '',
+          replyPreview: resolved.replyPreview,
         });
       };
       return btn;
     }
 
     return Object.freeze({
+      configure,
       open,
       close,
       setCollapsed,
@@ -468,6 +523,7 @@
       isOpen: () => !!(popEl && popEl.parentNode),
       getElement: () => popEl,
       createTriggerButton,
+      resolveTargetFromElement,
     });
   }
 
@@ -479,6 +535,11 @@
     return sharedInstance;
   }
 
+  function configure(opts) {
+    const ctrl = getSharedController();
+    if (ctrl && typeof ctrl.configure === 'function') ctrl.configure(opts);
+  }
+
   function createTriggerButton(docRef, opts) {
     const ctrl = getSharedController();
     if (ctrl) return ctrl.createTriggerButton(docRef, opts);
@@ -488,6 +549,8 @@
   return Object.freeze({
     createTurnExplainController,
     getSharedController,
+    configure,
     createTriggerButton,
+    resolveTargetFromElement,
   });
 });

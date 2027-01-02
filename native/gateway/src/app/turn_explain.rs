@@ -127,6 +127,23 @@ pub async fn handle(app: &App, route: Route, ctx: &RequestCtx, body: Body) -> Re
     if context.is_none() {
         if let Some(client_progress) = req_body.get("progress").filter(|v| v.is_object()) {
             context = Some(context_from_client_progress(client_progress));
+        } else if let Some(reply_preview) = req_body
+            .get("replyPreview")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let clipped: String = reply_preview.chars().take(1500).collect();
+            context = Some(json!({
+                "phase": "output",
+                "stageLabel": "已完成",
+                "totalTools": 0,
+                "runningTools": 0,
+                "failedTools": 0,
+                "isStreaming": false,
+                "steps": [],
+                "replyPreview": clipped,
+            }));
         }
     }
 
@@ -359,6 +376,11 @@ fn build_user_prompt(ctx: &Value) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        if total == 0 && ctx["isStreaming"] != true {
+            out.push_str(
+                "\n（本轮无工具调用，请将下方最终回复提炼成非技术人员一眼看懂的几句话总结）\n",
+            );
+        }
         out.push_str(&format!("\n【已有正文输出片段】\n{reply}\n"));
     }
     out
@@ -470,6 +492,8 @@ fn build_local_fallback(ctx: &Value) -> ExplainResult {
     let headline = if !is_streaming {
         if failed > 0 {
             format!("本轮共执行 {total} 步（{failed} 项异常）")
+        } else if total == 0 {
+            "本轮答复摘要".to_string()
         } else {
             format!("本轮已完成 {total} 步工具操作")
         }
@@ -499,8 +523,22 @@ fn build_local_fallback(ctx: &Value) -> ExplainResult {
     {
         doing_parts.push(format!("模型当前思路：{thought}"));
     }
+    if doing_parts.is_empty() && !is_streaming {
+        if let Some(reply) = ctx["replyPreview"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let clipped: String = reply.chars().take(240).collect();
+            doing_parts.push(format!("核心答复要点：{clipped}"));
+        }
+    }
     let doing = if doing_parts.is_empty() {
-        "正在分析上下文并规划下一步操作。".to_string()
+        if is_streaming {
+            "正在分析上下文并规划下一步操作。".to_string()
+        } else {
+            "本轮直接给出文字答复，未调用外部工具。".to_string()
+        }
     } else {
         doing_parts.join("\n")
     };

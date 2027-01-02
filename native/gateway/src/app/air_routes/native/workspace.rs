@@ -523,10 +523,10 @@ async fn maintain_paused(app: &App, record: Value, operation: Operation) -> Resu
             )
             .await
             .map_err(|err| {
-                    directory_list::WorkspaceError::from_worktree_error(
-                        &dir.name, &dir.path, branch, &path, err,
-                    )
-                })?;
+                directory_list::WorkspaceError::from_worktree_error(
+                    &dir.name, &dir.path, branch, &path, err,
+                )
+            })?;
             let head = directory_list::validate_worktree(&dir.path, &worktree, branch)
                 .await
                 .map_err(|err| {

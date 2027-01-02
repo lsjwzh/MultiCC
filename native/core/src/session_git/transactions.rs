@@ -1,6 +1,6 @@
 //! Local Git operations. Callers hold the repository's write lease across a
 //! transaction, including validation, publication and integration cleanup.
-use super::error_text;
+use super::{commit_policy, error_text};
 use crate::{publication, random_id};
 use serde_json::{json, Value};
 use std::{
@@ -136,6 +136,86 @@ async fn conflicts(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Untracked (`??`) paths from `git status --porcelain -z` output.
+fn untracked(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut entries = raw.split('\0');
+    while let Some(entry) = entries.next() {
+        let Some(code) = entry.get(..3) else {
+            continue;
+        };
+        if code.as_bytes()[..2]
+            .iter()
+            .any(|b| matches!(b, b'R' | b'C'))
+        {
+            // Rename/copy entries carry the original path as the next field.
+            entries.next();
+        }
+        if code == "?? " && entry.len() > 3 {
+            out.push(entry[3..].to_owned());
+        }
+    }
+    out
+}
+
+/// Keep temporary output and user data out of automatic commits: classify
+/// the untracked paths of `path` with [`commit_policy`] and record rejected
+/// ones in the repository-wide `info/exclude` (shared by all worktrees), so
+/// `git add -A` and dirty checks ignore them while the files stay on disk.
+async fn exclude_uncommittable(path: &Path) -> Result<Vec<commit_policy::Skip>, String> {
+    let raw = run(
+        path,
+        &[
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )
+    .await?;
+    let candidates = untracked(&raw);
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let listed = git(path, &["ls-files", "-z", "--cached"], 16 * BUFFER, true).await;
+    let listed = listed["stdout"]
+        .as_str()
+        .ok_or_else(|| error_text(listed["stderr"].as_str(), listed["message"].as_str()))?;
+    let tracked = commit_policy::Tracked::from_ls_files(listed);
+    let mut skipped = Vec::new();
+    for candidate in candidates {
+        let size = fs::symlink_metadata(path.join(&candidate))
+            .await
+            .ok()
+            .filter(|meta| meta.is_file())
+            .map(|meta| meta.len());
+        if let Some(skip) = commit_policy::classify(&candidate, size, &tracked) {
+            skipped.push(skip);
+        }
+    }
+    if skipped.is_empty() {
+        return Ok(skipped);
+    }
+    let location = read(path, &["rev-parse", "--git-path", "info/exclude"]).await?;
+    let file = path.join(location);
+    let existing = match fs::read_to_string(&file).await {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.to_string()),
+    };
+    let patterns: Vec<String> = skipped.iter().map(|skip| skip.pattern.clone()).collect();
+    if let Some(next) = commit_policy::merge_exclude_block(&existing, &patterns) {
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        fs::write(&file, next).await.map_err(|e| e.to_string())?;
+    }
+    Ok(skipped)
+}
+
 fn blocked(reason: &str, error: impl Into<String>) -> Value {
     json!({"ok":false,"blocked":true,"reasons":[reason],"error":error.into()})
 }
@@ -216,8 +296,26 @@ impl Checkout {
         Ok(())
     }
 
+    /// Auto-commit the worktree and merge it back into the base branch.
+    ///
+    /// Before anything is staged, untracked temporary output and user data
+    /// (see [`commit_policy`]) in both checkouts is moved into the shared
+    /// `info/exclude`, so only code and intentionally versioned artifacts
+    /// are committed and stray runtime files never block the merge.
     pub async fn merge(&self) -> Result<Value, String> {
         self.validate_tree().await?;
+        // The base side is best effort: on failure the dirty gate below still
+        // protects it. The session side must succeed before `git add -A`.
+        let mut skipped = exclude_uncommittable(&self.repo).await.unwrap_or_default();
+        skipped.extend(exclude_uncommittable(&self.tree).await?);
+        let mut result = self.merge_filtered().await?;
+        if !skipped.is_empty() && result.is_object() {
+            result["excluded"] = commit_policy::summary(&skipped);
+        }
+        Ok(result)
+    }
+
+    async fn merge_filtered(&self) -> Result<Value, String> {
         if checked_branch(&self.repo).await? != self.base_ref() {
             return Ok(blocked(
                 "base-not-checked-out",

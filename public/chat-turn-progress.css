@@ -33,6 +33,32 @@
   background: var(--chat-danger, #b64e43);
 }
 
+.turn-progress-live.is-settled {
+  padding: 6px 10px;
+}
+
+.turn-progress-live.is-settled .turn-progress-head {
+  cursor: pointer;
+  user-select: none;
+}
+
+.turn-progress-live.is-settled.is-collapsed .turn-progress-head {
+  margin-bottom: 0;
+}
+
+.turn-progress-live.is-settled.is-collapsed .turn-progress-thought,
+.turn-progress-live.is-settled.is-collapsed .turn-progress-list {
+  display: none;
+}
+
+.turn-progress-toggle {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--chat-muted);
+  line-height: 1;
+  margin-left: 2px;
+}
+
 .turn-progress-live.is-settled .turn-progress-dot {
   animation: none;
   background: var(--chat-success, #1e8a55);

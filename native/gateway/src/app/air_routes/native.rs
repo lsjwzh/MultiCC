@@ -800,9 +800,10 @@ impl Index {
             let history_root = app.data_root.join("chat_history");
             let schedules =
                 crate::app::cron_list::bound_task_schedules(&app.data_root, &app.package_root);
-            let has_terminals = inputs.records.values().any(|r| {
-                r["kind"] == "terminal" && !matches!(text(&r["type"]), "aux" | "gateway")
-            });
+            let has_terminals = inputs
+                .records
+                .values()
+                .any(|r| r["kind"] == "terminal" && !matches!(text(&r["type"]), "aux" | "gateway"));
             let live_terminals = if has_terminals {
                 app.terminals.live_sessions_sync(true)
             } else {
@@ -2343,8 +2344,7 @@ mod tests {
                 "createdAt": "2027-01-01T16:35:46.781Z"
             }),
         ];
-        let inputs =
-            Inputs::from_snapshot(&dir, board, sessions, directories, &mut store).unwrap();
+        let inputs = Inputs::from_snapshot(&dir, board, sessions, directories, &mut store).unwrap();
         let lists = sources::AirLists {
             pins: vec![],
             todos: vec![],

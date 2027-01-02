@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:multicc_app/i18n.dart';
 import 'package:multicc_app/models/message.dart';
 import 'package:multicc_app/services/settings_service.dart';
+import 'package:multicc_app/services/transcript_live_folder.dart';
 import 'package:multicc_app/widgets/message_bubble.dart';
 import 'package:multicc_app/widgets/turn_progress_card.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -209,6 +210,75 @@ void main() {
 
     expect(find.text('已完成项目检查。'), findsOneWidget);
     expect(find.text('执行过程摘要'), findsOneWidget);
+    expect(find.text('说人话'), findsOneWidget);
+    // Settled card starts collapsed so it doesn't occupy vertical space.
+    expect(find.text('运行检查'), findsNothing);
+    expect(find.text('检查结果已汇总'), findsNothing);
+
+    // Tapping the header expands the details, and tapping again collapses them.
+    await tester.tap(find.text('执行过程摘要'));
+    await tester.pump();
+    expect(find.text('运行检查'), findsOneWidget);
+    expect(find.text('检查结果已汇总'), findsOneWidget);
+
+    await tester.tap(find.text('执行过程摘要'));
+    await tester.pump();
+    expect(find.text('运行检查'), findsNothing);
+  });
+
+  testWidgets('settled pure-text assistant bubble exposes 说人话 button and TranscriptLiveFolder preserves turnProgress', (
+    tester,
+  ) async {
+    final messages = <ChatMessage>[];
+    final folder = TranscriptLiveFolder(
+      messages: messages,
+      cliOf: () => SessionCli.codex,
+    );
+    folder.partDelta({
+      'delta': {
+        'type': 'turn_progress',
+        'progress': {
+          'phase': 'verify',
+          'stageLabel': '正在执行验证',
+          'totalTools': 1,
+          'completedTools': 1,
+          'runningTools': 0,
+          'failedTools': 0,
+          'entries': [
+            {
+              'id': 't1',
+              'kind': 'tool',
+              'category': 'verify',
+              'toolName': 'Bash',
+              'title': '运行单测',
+              'status': 'done',
+              'count': 1,
+            },
+          ],
+        },
+      },
+    });
+    folder.partDelta({
+      'delta': {'type': 'text', 'text': '已完成验证。'},
+    });
+    final liveMsg = folder.currentMsg!;
+    folder.finishStreaming();
+    expect(liveMsg.isStreaming, isFalse);
+    expect(liveMsg.turnProgress, isNotNull);
+
+    final pureText = ChatMessage(
+      id: 'm-pure-flutter',
+      role: MessageRole.assistant,
+      content: '这是一段纯文字解释。',
+      isStreaming: false,
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(width: 390, child: MessageBubble(message: pureText)),
+        ),
+      ),
+    );
     expect(find.text('说人话'), findsOneWidget);
   });
 }

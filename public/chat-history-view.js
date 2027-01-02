@@ -527,7 +527,10 @@
           const bar = document.createElement('div');
           bar.className = 'tool-stack-explain-bar';
           const btn = explainApi.createTriggerButton(document, {
+            contentEl,
             getMessageId: () => {
+              const resolved = explainApi.resolveTargetFromElement?.(contentEl);
+              if (resolved?.messageId) return resolved.messageId;
               let cur = contentEl;
               while (cur) {
                 if (cur.dataset?.msgId) return cur.dataset.msgId;
@@ -571,14 +574,39 @@
       return TURN_PROGRESS.renderTurnProgress(document, contentEl, progress, options);
     }
 
-    function settleTurnProgress(contentEl, hasFinalText) {
+    function settleTurnProgress(contentEl, hasFinalText, fallbackTools) {
       if (!TURN_PROGRESS || typeof TURN_PROGRESS.settleTurnProgress !== 'function') return;
-      TURN_PROGRESS.settleTurnProgress(document, contentEl, hasFinalText);
+      TURN_PROGRESS.settleTurnProgress(document, contentEl, hasFinalText, fallbackTools);
     }
 
     function removeTurnProgress(contentEl) {
       if (!TURN_PROGRESS || typeof TURN_PROGRESS.removeTurnProgress !== 'function') return;
       TURN_PROGRESS.removeTurnProgress(contentEl);
+    }
+
+    function ensureSettledExplainBar(contentEl) {
+      if (!contentEl) return null;
+      if (directChildByClass(contentEl, 'turn-progress-live')) return null;
+      const existing = directChildByClass(contentEl, 'turn-explain-settled-row');
+      if (existing) return existing;
+      const explainApi = (typeof window !== 'undefined' && window.MultiCCChatTurnExplain)
+        || (typeof globalThis !== 'undefined' && globalThis.MultiCCChatTurnExplain)
+        || null;
+      if (!explainApi || typeof explainApi.createTriggerButton !== 'function') return null;
+      const btn = explainApi.createTriggerButton(document, { contentEl });
+      if (!btn) return null;
+      const row = document.createElement('div');
+      row.className = 'turn-explain-settled-row';
+      row.appendChild(btn);
+      const anchor = directChildByClass(contentEl, 'msg-usage')
+        || directChildByClass(contentEl, 'msg-timing')
+        || directChildByClass(contentEl, 'tool-trajectory');
+      if (anchor && typeof contentEl.insertBefore === 'function') {
+        contentEl.insertBefore(row, anchor);
+      } else {
+        contentEl.appendChild(row);
+      }
+      return row;
     }
 
     function appendToolCard(contentEl, card) {
@@ -990,10 +1018,16 @@
       if (message.content) renderMarkdownInto(contentEl, message.content, true);
       const tools = Array.isArray(message.tools) ? message.tools : [];
       for (const tool of tools) hydrateTool(tool, contentEl);
-      if (message.turnProgress) {
-        renderTurnProgress(contentEl, message.turnProgress, {
+      const settledProgress = message.turnProgress
+        || (!message.streaming && tools.length && TURN_PROGRESS && typeof TURN_PROGRESS.buildFallbackProgressFromTools === 'function'
+          ? TURN_PROGRESS.buildFallbackProgressFromTools(tools)
+          : null);
+      if (settledProgress) {
+        renderTurnProgress(contentEl, settledProgress, {
           settled: !message.streaming,
         });
+      } else if (!message.streaming && asText(message.content).trim()) {
+        ensureSettledExplainBar(contentEl);
       }
       if (message.streaming || !asText(message.content).trim()) {
         const steps = extractLatestStepsFromTools(tools);
@@ -1696,6 +1730,14 @@
       messagesEl.replaceChildren();
     }
 
+    function syncSettledTurnProgressOnTag(node, role, source) {
+      if (role !== 'assistant' || !node || !source?.turnProgress) return;
+      const contentEl = node.querySelector?.('.msg-content');
+      if (contentEl && !directChildByClass(contentEl, 'turn-progress-live')) {
+        renderTurnProgress(contentEl, source.turnProgress, { settled: true });
+      }
+    }
+
     function tagLatestMessage(role, id, clientMsgId, source = {}) {
       if (!id) return null;
       const clientNode = findByClientMsgId(clientMsgId);
@@ -1707,6 +1749,7 @@
           attachForkButton(clientNode);
           attachQuoteButton(clientNode);
         }
+        syncSettledTurnProgressOnTag(clientNode, role, source);
         return clientNode;
       }
       // A role-tagged commit whose body never reached this client tags the last
@@ -1715,12 +1758,16 @@
       const selector = role === 'user' ? '.msg.user:not(.system-inject)' : '.msg.assistant';
       const nodes = messagesEl.querySelectorAll(selector);
       const node = nodes[nodes.length - 1];
-      if (!node || node.dataset.msgId) return node || null;
+      if (!node || node.dataset.msgId) {
+        syncSettledTurnProgressOnTag(node, role, source);
+        return node || null;
+      }
       node.dataset.msgId = id;
       stampProvenance(node, source);
       attachDeleteButton(node);
       attachForkButton(node);
       attachQuoteButton(node);
+      syncSettledTurnProgressOnTag(node, role, source);
       return node;
     }
 
@@ -1774,6 +1821,7 @@
       createAssistantBubble,
       createToolCard,
       createUserNode,
+      ensureSettledExplainBar,
       findByClientMsgId,
       findById,
       getToolStack,

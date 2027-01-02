@@ -923,6 +923,275 @@ async fn native_agy_missing_conversation_recovers_with_checkpoint_and_fresh_sess
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_claude_missing_conversation_recovers_with_checkpoint_and_rotated_uuid() {
+    let mut gateway = Gateway::start_native();
+    let stale_uuid = "14416f6b-517b-462a-9014-de7a117be276";
+    mutate_native_records(&gateway, |rows| {
+        let bound = rows.iter_mut().find(|row| row["id"] == "bound").unwrap();
+        bound["cli"] = Value::from("claude");
+        bound["cliSessionId"] = Value::from(stale_uuid);
+    });
+    let history_path = gateway.state.join("chat_history").join("bound.json");
+    std::fs::create_dir_all(history_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &history_path,
+        serde_json::to_string(&serde_json::json!([
+            {"role": "user", "content": "earlier claude question", "ts": 1, "turnId": "t0"},
+            {"role": "assistant", "content": "earlier claude answer", "ts": 2, "turnId": "t0"}
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    gateway.restart_native();
+
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    until(&mut socket, "session_queue").await;
+
+    let (status, body) = native_shell_request(
+        &gateway,
+        "POST",
+        "/api/task-shells/shell-bound/messages",
+        serde_json::json!({"clientMsgId":"claude-missing-1","text":"missing-resume-test"}),
+    );
+    assert_eq!(status, 200, "turn should be accepted: {body}");
+
+    let mut saw_warning = false;
+    let mut saw_recovered_text = false;
+    let mut saw_success_result = false;
+    let mut seen = Vec::new();
+    loop {
+        let Message::Text(raw) = next_data(&mut socket).await else {
+            continue;
+        };
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        seen.push(frame.clone());
+        match frame["type"].as_str().unwrap_or("") {
+            "system"
+                if frame["subtype"] == "warning"
+                    && frame["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("Claude 原生会话记录不存在或已失效")) =>
+            {
+                saw_warning = true;
+            }
+            "stream_event"
+                if frame["event"]["delta"]["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("已新建 Claude 会话")) =>
+            {
+                saw_recovered_text = true;
+            }
+            "result" if frame["is_error"] != true => {
+                saw_success_result = true;
+            }
+            "stream_end" => break,
+            _ => {}
+        }
+    }
+    assert!(
+        saw_warning,
+        "expected Claude recovery warning; seen={seen:#?}"
+    );
+    assert!(
+        saw_recovered_text,
+        "expected recovered Claude text; seen={seen:#?}"
+    );
+    assert!(
+        saw_success_result,
+        "expected successful Claude result; seen={seen:#?}"
+    );
+
+    let recovered_payload = std::fs::read_to_string(gateway.state.join("claude-recovered-prompt"))
+        .expect("fresh Claude retry should have captured its prompt");
+    assert!(
+        recovered_payload.contains("[MultiCC context checkpoint v1]"),
+        "expected bounded checkpoint in recovered Claude prompt: {recovered_payload}"
+    );
+    assert!(
+        recovered_payload.contains("earlier claude answer"),
+        "expected prior turn content in recovered Claude prompt: {recovered_payload}"
+    );
+
+    let saved: Value = serde_json::from_str(
+        &std::fs::read_to_string(gateway.state.join("sessions.json")).unwrap(),
+    )
+    .unwrap();
+    let bound = saved["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "bound")
+        .unwrap();
+    let rotated = bound["cliSessionId"].as_str().unwrap_or("");
+    assert!(!rotated.is_empty(), "expected rotated Claude UUID");
+    assert_ne!(rotated, stale_uuid, "stale Claude UUID must be rotated");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_kimi_missing_session_recovers_with_checkpoint_and_fresh_session() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut gateway = Gateway::start_native();
+    let fake_bin_dir = gateway.dir.join("fake-kimi-missing-bin");
+    std::fs::create_dir_all(&fake_bin_dir).unwrap();
+    let captured_prompt = gateway.dir.join("kimi-recovered-prompt.txt");
+    let fake_kimi = fake_bin_dir.join("kimi");
+    std::fs::write(
+        &fake_kimi,
+        format!(
+            "#!/bin/sh\n\
+             sess=\"\"\n\
+             prompt=\"\"\n\
+             prev=\"\"\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$prev\" = \"--session\" ]; then\n\
+                 sess=\"$arg\"\n\
+                 prev=\"\"\n\
+                 continue\n\
+               fi\n\
+               if [ \"$prev\" = \"-p\" ]; then\n\
+                 prompt=\"$arg\"\n\
+                 prev=\"\"\n\
+                 continue\n\
+               fi\n\
+               if [ \"$arg\" = \"--session\" ] || [ \"$arg\" = \"-p\" ]; then\n\
+                 prev=\"$arg\"\n\
+               fi\n\
+             done\n\
+             if [ \"$sess\" = \"kimi_stale_1\" ]; then\n\
+               printf 'Error: Session kimi_stale_1 does not exist\n' >&2\n\
+               exit 1\n\
+             fi\n\
+             if [ -f \"{cap}.turn1\" ]; then\n\
+               printf '%s' \"$prompt\" > \"{cap}\"\n\
+               printf '{{\"role\":\"meta\",\"type\":\"session.resume_hint\",\"session_id\":\"kimi_recovered_2\"}}\n'\n\
+               printf '{{\"role\":\"assistant\",\"content\":\"kimi fresh recovered\"}}\n'\n\
+             else\n\
+               touch \"{cap}.turn1\"\n\
+               printf '{{\"role\":\"meta\",\"type\":\"session.resume_hint\",\"session_id\":\"kimi_stale_1\"}}\n'\n\
+               printf '{{\"role\":\"assistant\",\"content\":\"kimi prior answer\"}}\n'\n\
+             fi\n",
+            cap = captured_prompt.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_kimi, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    mutate_native_records(&gateway, |rows| {
+        let bound = rows.iter_mut().find(|row| row["id"] == "bound").unwrap();
+        bound["cli"] = Value::from("kimi");
+        bound["cliSessionId"] = Value::Null;
+    });
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin_dir.display());
+    gateway.restart_native_with_path(&path_env);
+
+    let mut socket = gateway
+        .connect_with("/ws/chat?session=bound&shell=shell-bound", &[])
+        .await;
+    until(&mut socket, "session_queue").await;
+
+    let (status1, body1) = native_shell_request(
+        &gateway,
+        "POST",
+        "/api/task-shells/shell-bound/messages",
+        serde_json::json!({"clientMsgId":"kimi-stale-1","text":"first kimi prompt"}),
+    );
+    assert_eq!(status1, 200, "turn 1 should be accepted: {body1}");
+    until(&mut socket, "stream_end").await;
+
+    let (status2, body2) = native_shell_request(
+        &gateway,
+        "POST",
+        "/api/task-shells/shell-bound/messages",
+        serde_json::json!({"clientMsgId":"kimi-stale-2","text":"follow up kimi"}),
+    );
+    assert_eq!(status2, 200, "turn 2 should be accepted: {body2}");
+
+    let mut saw_warning = false;
+    let mut saw_recovered_text = false;
+    let mut saw_success_result = false;
+    let mut seen = Vec::new();
+    loop {
+        let Message::Text(raw) = next_data(&mut socket).await else {
+            continue;
+        };
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        seen.push(frame.clone());
+        match frame["type"].as_str().unwrap_or("") {
+            "system"
+                if frame["subtype"] == "warning"
+                    && frame["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("Kimi Code 原生会话记录不存在或已失效")) =>
+            {
+                saw_warning = true;
+            }
+            "stream_event"
+                if frame["event"]["delta"]["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("kimi fresh recovered")) =>
+            {
+                saw_recovered_text = true;
+            }
+            "assistant"
+                if frame["message"]["content"].as_array().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item["text"]
+                            .as_str()
+                            .is_some_and(|t| t.contains("kimi fresh recovered"))
+                    })
+                }) =>
+            {
+                saw_recovered_text = true;
+            }
+            "result" if frame["is_error"] != true => {
+                saw_success_result = true;
+            }
+            "stream_end" => break,
+            _ => {}
+        }
+    }
+    assert!(
+        saw_warning,
+        "expected Kimi recovery warning; seen={seen:#?}"
+    );
+    assert!(
+        saw_recovered_text,
+        "expected recovered Kimi text; seen={seen:#?}"
+    );
+    assert!(
+        saw_success_result,
+        "expected successful Kimi result; seen={seen:#?}"
+    );
+
+    let retry_prompt = std::fs::read_to_string(&captured_prompt)
+        .expect("fresh Kimi retry should have captured its prompt");
+    assert!(
+        retry_prompt.contains("[MultiCC context checkpoint v1]"),
+        "expected bounded checkpoint in recovered Kimi prompt: {retry_prompt}"
+    );
+    assert!(
+        retry_prompt.contains("kimi prior answer"),
+        "expected prior turn content in recovered Kimi prompt: {retry_prompt}"
+    );
+
+    let saved: Value = serde_json::from_str(
+        &std::fs::read_to_string(gateway.state.join("sessions.json")).unwrap(),
+    )
+    .unwrap();
+    let bound = saved["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "bound")
+        .unwrap();
+    assert_eq!(bound["cliSessionId"], "kimi_recovered_2");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_agy_error_persists_streamed_assistant_output_and_reports_error_status() {
     use std::os::unix::fs::PermissionsExt;
 

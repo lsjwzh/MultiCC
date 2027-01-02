@@ -878,6 +878,14 @@ done
         git_ok(&gw.repo, &["add", "main_v2.txt"]);
         git_ok(&gw.repo, &["commit", "-m", "main v2"]);
         let main_head = git_ok(&gw.repo, &["rev-parse", "HEAD"]);
+        let pre_counts = git_ok(&wt, &["rev-list", "--left-right", "--count", "HEAD...main"]);
+        assert_eq!(
+            pre_counts,
+            "1\t1",
+            "expected diverged 1/1 before turn\nrefs:\n{}\nlog:\n{}",
+            git_ok(&wt, &["show-ref"]),
+            git_ok(&wt, &["log", "--all", "--oneline", "--decorate"]),
+        );
 
         socket
             .send(Message::Text(
@@ -913,7 +921,10 @@ done
         let msg = auto_sync_msg.expect("expected auto_sync system message");
         assert!(
             msg.contains("已自动 rebase 到 main") && msg.contains("+1"),
-            "unexpected auto_sync notice: {msg}"
+            "unexpected auto_sync notice: {msg}\nrefs:\n{}\nlog:\n{}\nseen={seen:#?}\ngateway.log:\n{}",
+            git_ok(&wt, &["show-ref"]),
+            git_ok(&wt, &["log", "--all", "--oneline", "--decorate"]),
+            fs::read_to_string(gw.dir.join("gateway.log")).unwrap_or_default(),
         );
 
         let received = fs::read_to_string(gw.state.join("received-prompts.jsonl")).unwrap();
@@ -959,6 +970,14 @@ done
         fs::write(gw.repo.join("README.md"), "main version\n").unwrap();
         git_ok(&gw.repo, &["add", "README.md"]);
         git_ok(&gw.repo, &["commit", "-m", "main readme"]);
+        let pre_counts = git_ok(&wt, &["rev-list", "--left-right", "--count", "HEAD...main"]);
+        assert_eq!(
+            pre_counts,
+            "1\t1",
+            "expected diverged 1/1 before conflict turn\nrefs:\n{}\nlog:\n{}",
+            git_ok(&wt, &["show-ref"]),
+            git_ok(&wt, &["log", "--all", "--oneline", "--decorate"]),
+        );
 
         socket
             .send(Message::Text(
@@ -993,7 +1012,10 @@ done
         let msg = conflict_msg.expect("expected conflict auto_sync system notice");
         assert!(
             msg.contains("发现冲突，已无损回滚"),
-            "unexpected conflict message: {msg}"
+            "unexpected conflict message: {msg}\nrefs:\n{}\nlog:\n{}\nseen={seen:#?}\ngateway.log:\n{}",
+            git_ok(&wt, &["show-ref"]),
+            git_ok(&wt, &["log", "--all", "--oneline", "--decorate"]),
+            fs::read_to_string(gw.dir.join("gateway.log")).unwrap_or_default(),
         );
         assert_eq!(git_ok(&wt, &["rev-parse", "HEAD"]), wt_head_before);
         assert!(git_ok(&wt, &["status", "--porcelain"]).is_empty());

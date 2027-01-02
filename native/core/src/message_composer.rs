@@ -2,6 +2,7 @@
 use crate::js::JsString;
 
 pub const AUTO_ON: &str = r###"[AutoCommit status as of this message] The page-header AutoCommit switch for this session is currently ON. This is a factual status readout, not an instruction: MultiCC will attempt to commit (and merge, if configured) your changes after this turn on its own; you do not need to run git commit/merge yourself. Do not commit or merge in this prompt unless the user explicitly asked you to in this message -- keep your own statements about committing consistent with this status rather than assuming the opposite.
+What the auto-commit may include: everything left in the working tree at the end of this turn is a commit candidate, so leave only content that belongs in the repository -- source code, configuration, and build inputs or generated artifacts the project genuinely depends on. Temporary output (scratch/tmp files, logs, caches, build output, downloads, screenshots, exported reports) and user or runtime data (databases, datasets, .env files and other secrets, personal files) must not be committed. Before the turn ends, delete throwaway files you created or write them outside the repository (for example the system temp directory); if the project legitimately needs a new kind of local-only file, add a matching .gitignore rule in the same change. MultiCC also filters obvious temp/user-data files out of the auto-commit (recorded in .git/info/exclude), but that filter is a safety net, not a substitute for a clean working tree.
 
 "###;
 pub const AUTO_OFF: &str = r###"[AutoCommit status as of this message] The page-header AutoCommit switch for this session is currently OFF. This is a factual status readout, not an instruction: nothing outside this conversation will commit your changes after this turn. Do not commit or merge in this prompt unless the user explicitly asked you to in this message -- keep your own statements about committing consistent with this status rather than assuming the opposite.
@@ -84,6 +85,8 @@ mod tests {
             .windows(2)
             .any(|w| w == raw.as_units()));
         assert!(AUTO_ON.contains("unless the user explicitly asked"));
+        assert!(AUTO_ON.contains("must not be committed"));
+        assert!(!AUTO_OFF.contains("must not be committed"));
         assert!(AUTO_OFF.contains("currently OFF"));
         assert_eq!(AUTO_ON_COMPACT, "[AutoCommit status: ON]\n\n");
         assert_eq!(AUTO_OFF_COMPACT, "[AutoCommit status: OFF]\n\n");
