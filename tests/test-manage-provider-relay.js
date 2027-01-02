@@ -320,6 +320,8 @@ test('new device sharing generates a per-link credential and exposes inventory/r
   assert.doesNotMatch(source, /data-k="token"|data-act="tokengen"/,
     'the UI generates an independent credential without asking the user to understand or type one');
   assert.match(source, /\/api\/provider-relay-shares\?/);
+  assert.match(source, /share\.totalTokens/);
+  assert.match(source, /share\.todayTokens/);
   assert.match(source, /method: 'DELETE'/);
   assert.doesNotMatch(source, /\/api\/settings\/proxy-token/);
   assert.doesNotMatch(source, /RELAY_TOKEN_UNSET/);

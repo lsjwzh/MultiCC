@@ -12,6 +12,9 @@
 //      按模型明细 + 合计 + 近 14 个有活动的日子的趋势。
 //   ② 省主模型 Token：子任务（Task/Agent/Workflow）替主模型跑掉的那部分，从
 //      持久账本 token_by_role.json 读。今天 / 本周 / 本月 / 全部。
+//   ③ 借道出去 Token（对外分享）：其他设备通过本机借道分享消耗的用量，从
+//      持久账本 provider-relay-usage.json 读。今天 / 本周 / 本月 / 全部 ×
+//      新鲜 / 含缓存 × 按分享链接 / 按模型 + 近 14 个有活动的日子的趋势。
 //
 // 口径与旧页逐字一致。同一个数字在两处讲成两个说法，比少了这块更糟。
 (function initAirUsage(root) {
@@ -29,18 +32,27 @@
     ['fresh', t('airUsageMetricFresh')],
     ['inclusive', t('airUsageMetricInclusive')],
   ];
+  const RELAY_VIEWS = [
+    ['share', t('airUsageRelayOutViewByShare')],
+    ['model', t('airUsageRelayOutViewByModel')],
+  ];
   // Claude 官方模型在旧页里挑出来标琥珀色，这里沿用同一个判定，免得两边对不上。
   const OFFICIAL_MODEL = /claude|opus|haiku|sonnet|fable/i;
 
   let context = null;
   let globalUsage = null;
   let roleLedger = null;
+  let relayOutUsage = null;
   let globalError = '';
   let roleError = '';
+  let relayOutError = '';
   // 面板每次打开都会重建 DOM，所以选中的窗口与口径挂在模块上：翻回去看同一个
   // 时段不该要重挑一次（air-provider 的 activeProtocol 也是这个道理）。
   let activeWindow = 'month';
   let activeMetric = 'fresh';
+  let relayWindow = 'month';
+  let relayMetric = 'fresh';
+  let relayView = 'share';
 
   const el = id => document.getElementById(id);
   const make = (tag, text, className) => {
@@ -65,7 +77,7 @@
   // 明细按**当前口径**降序。旧页排的是 `row.total`，而 total 跟着口径走 —— 切到
   // 新鲜口径时，缓存读得多的模型未必还排前面。写死按含缓存排会让两边的行序不一致，
   // 同一个窗口在两处看着像两份数据。
-  const rowTotal = item => (activeMetric === 'inclusive'
+  const itemTotal = (item, metric) => (metric === 'inclusive'
     ? item.input + item.output + item.cacheWrite + item.cacheRead
     : item.input + item.output);
 
@@ -73,32 +85,41 @@
     return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
   }
 
-  // ── ① 全部 CLI 用量 ────────────────────────────────────────────────────
-
-  function windowTabs() {
+  function makeWindowTabs(selected, onSelect) {
     const row = make('div', null, 'air-usage-tabs');
     for (const [value, label] of WINDOWS) {
-      const tab = button(label, () => { activeWindow = value; renderGlobal(); }, 'air-usage-tab');
+      const tab = button(label, () => onSelect(value), 'air-usage-tab');
       tab.dataset.window = value;
-      tab.classList.toggle('active', value === activeWindow);
+      tab.classList.toggle('active', value === selected);
       row.append(tab);
     }
     return row;
   }
 
-  function metricTabs() {
+  function makeMetricTabs(selected, onSelect) {
     const row = make('div', null, 'air-usage-tabs');
     row.append(make('span', t('airUsageMetricLabel'), 'air-usage-tabs-label'));
     for (const [value, label] of METRICS) {
-      const tab = button(label, () => { activeMetric = value; renderGlobal(); }, 'air-usage-tab');
+      const tab = button(label, () => onSelect(value), 'air-usage-tab');
       tab.dataset.metric = value;
-      tab.classList.toggle('active', value === activeMetric);
+      tab.classList.toggle('active', value === selected);
       row.append(tab);
     }
     return row;
   }
 
-  function modelRows(windowData) {
+  function makeViewTabs(selected, onSelect) {
+    const row = make('div', null, 'air-usage-tabs');
+    for (const [value, label] of RELAY_VIEWS) {
+      const tab = button(label, () => onSelect(value), 'air-usage-tab');
+      tab.dataset.view = value;
+      tab.classList.toggle('active', value === selected);
+      row.append(tab);
+    }
+    return row;
+  }
+
+  function modelRows(windowData, metric) {
     const row = (cells, className) => {
       const tr = make('tr', null, className);
       cells.forEach((cell, index) => {
@@ -110,7 +131,7 @@
       });
       return tr;
     };
-    const totalLabel = activeMetric === 'inclusive' ? t('airUsageInclusiveTotal') : t('airUsageFreshTotal');
+    const totalLabel = metric === 'inclusive' ? t('airUsageInclusiveTotal') : t('airUsageFreshTotal');
     const table = make('table', null, 'air-usage-table');
     const head = make('tr');
     for (const [label, numeric] of [[t('airUsageModel'), false], [t('airUsageFreshInput'), true], [t('airUsageOutput'), true], [t('airUsageCacheWrite'), true], [t('airUsageCacheRead'), true], [totalLabel, true]]) {
@@ -128,7 +149,7 @@
       cacheWrite: bucket.cacheWrite || 0,
       cacheRead: bucket.cacheRead || 0,
       msgs: bucket.msgs || 0,
-    })).sort((a, b) => rowTotal(b) - rowTotal(a));
+    })).sort((a, b) => itemTotal(b, metric) - itemTotal(a, metric));
 
     const body = make('tbody');
     for (const item of rows) {
@@ -140,9 +161,7 @@
         { text: tokens(item.output) },
         { text: tokens(item.cacheWrite), dim: true },
         { text: tokens(item.cacheRead), dim: true },
-        { text: tokens(activeMetric === 'inclusive'
-          ? item.input + item.output + item.cacheWrite + item.cacheRead
-          : item.input + item.output) },
+        { text: tokens(itemTotal(item, metric)) },
       ]));
     }
     table.append(body);
@@ -152,7 +171,7 @@
     const foot = make('tr');
     [[t('airUsageTotal'), false], [tokens(sums.input), true], [tokens(sums.output), true],
       [tokens(sums.cacheWrite), true], [tokens(sums.cacheRead), true],
-      [tokens(activeMetric === 'inclusive' ? grandTotal : freshTotal), true]].forEach(([text, numeric]) => {
+      [tokens(metric === 'inclusive' ? grandTotal : freshTotal), true]].forEach(([text, numeric]) => {
       const cell = make('td', text);
       if (numeric) cell.className = 'num';
       foot.append(cell);
@@ -161,15 +180,23 @@
     return { table, freshTotal, grandTotal, msgs: sums.msgs };
   }
 
+  function sumDayValue(val) {
+    if (typeof val === 'number') return val;
+    if (val && typeof val === 'object') {
+      return Object.values(val).reduce((sum, value) => sum + (Number(value) || 0), 0);
+    }
+    return 0;
+  }
+
   // 近 14 个**有活动的**日子。旧服务没有 byDayFresh 时退回含缓存序列，并把回退
   // 这件事写在标签里 —— 拿含缓存的数据冒称「新鲜」是最不该有的那种错。
-  function trend() {
-    const fresh = activeMetric === 'fresh';
-    const hasFreshTrend = !!(globalUsage && globalUsage.byDayFresh);
-    const byDay = (globalUsage && (fresh && hasFreshTrend ? globalUsage.byDayFresh : globalUsage.byDay)) || {};
+  function trend(byDayMap, byDayFreshMap, metric) {
+    const fresh = metric === 'fresh';
+    const hasFreshTrend = !!byDayFreshMap;
+    const byDay = (fresh && hasFreshTrend ? byDayFreshMap : byDayMap) || {};
     const days = Object.keys(byDay).sort().slice(-14);
     if (!days.length) return null;
-    const totals = days.map(day => Object.values(byDay[day] || {}).reduce((sum, value) => sum + value, 0));
+    const totals = days.map(day => sumDayValue(byDay[day]));
     const max = Math.max(...totals, 1);
     const box = make('div', null, 'air-usage-trend');
     const detail = fresh && hasFreshTrend
@@ -188,10 +215,15 @@
     return box;
   }
 
+  // ── ① 全部 CLI 用量 ────────────────────────────────────────────────────
+
   function renderGlobal() {
     const body = el('air-usage-global');
     if (!body) return;
-    body.replaceChildren(windowTabs(), metricTabs());
+    body.replaceChildren(
+      makeWindowTabs(activeWindow, value => { activeWindow = value; renderGlobal(); }),
+      makeMetricTabs(activeMetric, value => { activeMetric = value; renderGlobal(); }),
+    );
     if (globalError) {
       body.append(make('p', t('airUsageLoadFailed', { message: globalError }), 'air-usage-error'));
       return;
@@ -205,7 +237,7 @@
       body.append(make('p', t('airUsageNoDataForWindow'), 'air-usage-muted'));
       return;
     }
-    const { table, freshTotal, grandTotal, msgs } = modelRows(windowData);
+    const { table, freshTotal, grandTotal, msgs } = modelRows(windowData, activeMetric);
     body.append(table);
     const selected = activeMetric === 'inclusive' ? grandTotal : freshTotal;
     const generated = globalUsage.generatedAt ? new Date(globalUsage.generatedAt).toLocaleTimeString(getLocale()) : '';
@@ -216,7 +248,7 @@
       make('span', ` · ${t('airUsageSummaryFresh', { v: tokens(freshTotal) })} · ${t('airUsageSummaryInclusive', { v: tokens(grandTotal) })} · ${t('airUsageSummaryResponses', { n: msgs })}${generated ? ` · ${t('airUsageSummaryScanned', { time: generated })}` : ''}`),
     );
     body.append(summary);
-    const graph = trend();
+    const graph = trend(globalUsage.byDay, globalUsage.byDayFresh, activeMetric);
     if (graph) body.append(graph);
   }
 
@@ -280,6 +312,140 @@
     renderRole();
   }
 
+  // ── ③ 借道出去 Token ───────────────────────────────────────────────────
+
+  function relayModeText(mode) {
+    return mode === 'cli' ? t('airUsageRelayOutModeCli') : t('airUsageRelayOutModeProxy');
+  }
+
+  function relayShareRows(byShare, metric) {
+    const totalLabel = metric === 'inclusive' ? t('airUsageInclusiveTotal') : t('airUsageFreshTotal');
+    const table = make('table', null, 'air-usage-table');
+    const head = make('tr');
+    for (const [label, numeric] of [[t('airUsageRelayOutShareCol'), false], [t('airUsageFreshInput'), true], [t('airUsageOutput'), true], [t('airUsageCacheWrite'), true], [t('airUsageCacheRead'), true], [totalLabel, true]]) {
+      const th = make('th', label);
+      if (numeric) th.className = 'num';
+      head.append(th);
+    }
+    const thead = make('thead'); thead.append(head); table.append(thead);
+
+    const sums = { input: 0, output: 0, cacheWrite: 0, cacheRead: 0 };
+    const rows = (Array.isArray(byShare) ? byShare : []).map(share => ({
+      share,
+      input: share.inputTokens || 0,
+      output: share.outputTokens || 0,
+      cacheWrite: share.cacheWrite || 0,
+      cacheRead: share.cacheRead || 0,
+    })).sort((a, b) => itemTotal(b, metric) - itemTotal(a, metric));
+
+    const body = make('tbody');
+    for (const item of rows) {
+      const s = item.share;
+      sums.input += item.input; sums.output += item.output;
+      sums.cacheWrite += item.cacheWrite; sums.cacheRead += item.cacheRead;
+      const tr = make('tr');
+      const nameTd = make('td', s.label || s.providerName || s.shareId);
+      const subParts = [s.providerName || s.providerId, s.appType, relayModeText(s.mode)].filter(Boolean);
+      if (subParts.length) nameTd.append(make('span', subParts.join(' · '), 'air-usage-submeta'));
+      tr.append(nameTd);
+      const values = [
+        [tokens(item.input), false],
+        [tokens(item.output), false],
+        [tokens(item.cacheWrite), true],
+        [tokens(item.cacheRead), true],
+        [tokens(itemTotal(item, metric)), false],
+      ];
+      for (const [text, dim] of values) {
+        const td = make('td', text, dim ? 'num dim' : 'num');
+        tr.append(td);
+      }
+      body.append(tr);
+    }
+    table.append(body);
+
+    const freshTotal = sums.input + sums.output;
+    const grandTotal = freshTotal + sums.cacheWrite + sums.cacheRead;
+    const foot = make('tr');
+    [[t('airUsageTotal'), false], [tokens(sums.input), true], [tokens(sums.output), true],
+      [tokens(sums.cacheWrite), true], [tokens(sums.cacheRead), true],
+      [tokens(metric === 'inclusive' ? grandTotal : freshTotal), true]].forEach(([text, numeric]) => {
+      const cell = make('td', text);
+      if (numeric) cell.className = 'num';
+      foot.append(cell);
+    });
+    const tfoot = make('tfoot'); tfoot.append(foot); table.append(tfoot);
+    return { table, freshTotal, grandTotal };
+  }
+
+  function renderRelayOut() {
+    const body = el('air-usage-relay-out');
+    if (!body) return;
+    body.replaceChildren(
+      makeWindowTabs(relayWindow, value => { relayWindow = value; renderRelayOut(); }),
+      makeMetricTabs(relayMetric, value => { relayMetric = value; renderRelayOut(); }),
+      makeViewTabs(relayView, value => { relayView = value; renderRelayOut(); }),
+    );
+    if (relayOutError) {
+      body.append(make('p', t('airUsageLoadFailed', { message: relayOutError }), 'air-usage-error'));
+      return;
+    }
+    if (!relayOutUsage) {
+      body.append(make('p', t('airUsageLoading'), 'air-usage-muted'));
+      return;
+    }
+    const allWin = (relayOutUsage.windows || {}).all || {};
+    const allShares = Array.isArray(allWin.byShare) ? allWin.byShare : [];
+    const allTotals = allWin.totals || {};
+    if (!allShares.length && !(allTotals.requests || 0) && !(allTotals.turns || 0)) {
+      body.append(make('p', t('airUsageRelayOutNoData'), 'air-usage-muted'));
+      return;
+    }
+    const win = (relayOutUsage.windows || {})[relayWindow] || {};
+    const byShare = Array.isArray(win.byShare) ? win.byShare : [];
+    const byModel = win.byModel || {};
+    const totals = win.totals || {};
+    const hasWindowData = relayView === 'model' ? Object.keys(byModel).length > 0 : byShare.length > 0;
+    if (!hasWindowData) {
+      body.append(make('p', t('airUsageNoDataForWindow'), 'air-usage-muted'));
+      return;
+    }
+    const rendered = relayView === 'model'
+      ? modelRows(byModel, relayMetric)
+      : relayShareRows(byShare, relayMetric);
+    body.append(rendered.table);
+
+    const selected = relayMetric === 'inclusive' ? rendered.grandTotal : rendered.freshTotal;
+    const summary = make('p', null, 'air-usage-summary');
+    const detailParts = [
+      t('airUsageSummaryFresh', { v: tokens(rendered.freshTotal) }),
+      t('airUsageSummaryInclusive', { v: tokens(rendered.grandTotal) }),
+    ];
+    if ((totals.requests || 0) > 0) detailParts.push(t('airUsageRelayOutRequests', { n: totals.requests }));
+    if ((totals.turns || 0) > 0) detailParts.push(t('airUsageRelayOutTurns', { n: totals.turns }));
+    let detail = ` · ${detailParts.join(' · ')}`;
+    if ((totals.requestsWithoutUsage || 0) > 0) {
+      detail += t('airUsageRelayOutMissingUsageNote', { n: totals.requestsWithoutUsage });
+    }
+    summary.append(
+      make('span', t('airUsageCurrentMetric', { label: relayMetric === 'inclusive' ? t('airUsageInclusiveTotal') : t('airUsageFreshTotal') })),
+      make('strong', tokens(selected)),
+      make('span', detail),
+    );
+    body.append(summary);
+    const graph = trend(relayOutUsage.byDay, relayOutUsage.byDayFresh, relayMetric);
+    if (graph) body.append(graph);
+  }
+
+  async function loadRelayOut() {
+    try {
+      relayOutUsage = await context.api('/api/token-usage/relay-out');
+      relayOutError = '';
+    } catch (error) {
+      relayOutError = error && error.message ? error.message : String(error);
+    }
+    renderRelayOut();
+  }
+
   // ── 外壳 ──────────────────────────────────────────────────────────────
 
   function card(title, description, extra) {
@@ -315,7 +481,15 @@
     roleBody.append(make('p', t('airUsageLoading'), 'air-usage-muted'));
     role.append(roleBody);
 
-    page.append(global, role);
+    const relayOut = card(
+      t('airUsageRelayOutTitle'),
+      t('airUsageRelayOutDesc'),
+    );
+    const relayOutBody = make('div'); relayOutBody.id = 'air-usage-relay-out';
+    relayOutBody.append(make('p', t('airUsageLoading'), 'air-usage-muted'));
+    relayOut.append(relayOutBody);
+
+    page.append(global, role, relayOut);
     return page;
   }
 
@@ -326,13 +500,14 @@
     // 已经有数就先画出来（重开面板不该闪一下空白），再去取最新的。
     renderGlobal();
     renderRole();
-    return Promise.all([loadGlobal(false), loadRole()]);
+    renderRelayOut();
+    return Promise.all([loadGlobal(false), loadRole(), loadRelayOut()]);
   }
 
   // 顶栏的「刷新」走缓存读；「重新扫描」才强制重扫转录文件。
   function reload() {
     if (!context) return Promise.resolve();
-    return Promise.all([loadGlobal(false), loadRole()]);
+    return Promise.all([loadGlobal(false), loadRole(), loadRelayOut()]);
   }
 
   root.MultiCCAirUsage = Object.freeze({ render, reload, rescan: () => loadGlobal(true), section });
