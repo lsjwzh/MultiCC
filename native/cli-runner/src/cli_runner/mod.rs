@@ -238,6 +238,14 @@ impl Launch {
             Protocol::Agy => {
                 if let Some(target_home) = account.agy_local_home.as_deref() {
                     configure_agy_router_mcp(target_home);
+                    if cli_capability::hook_strategy(&self.cli)
+                        == cli_capability::HookStrategy::AgyHooksJsonPreToolUse
+                    {
+                        let _ = multicc_core::desktop_guard::ensure_agy_hooks(
+                            target_home,
+                            &self.data_root,
+                        );
+                    }
                 }
                 let agy_bin = crate::cli_bin::resolve_agy_bin_string();
                 let account_key = account
@@ -260,16 +268,6 @@ impl Launch {
                 let mut bridge_args = built.args;
                 if bridge_args.last().map(String::as_str) == Some("-p") {
                     bridge_args.pop();
-                }
-                if cli_capability::hook_strategy(&self.cli)
-                    == cli_capability::HookStrategy::AgySettingsPreToolUse
-                {
-                    if let Some(settings_json) =
-                        multicc_core::desktop_guard::agy_hook_settings_json(&self.data_root)
-                    {
-                        bridge_args.push("--settings".to_owned());
-                        bridge_args.push(settings_json);
-                    }
                 }
                 let exe = std::env::current_exe().map_err(|err| err.to_string())?;
                 let mut cmd = Command::new(exe);
