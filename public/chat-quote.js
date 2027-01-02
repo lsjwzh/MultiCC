@@ -54,6 +54,7 @@
     if (raw) return String(raw);
     const clone = node.cloneNode(true);
     for (const button of Array.from(clone.querySelectorAll('button'))) button.remove();
+    for (const tp of Array.from(clone.querySelectorAll('.turn-progress-live, .tool-stack-explain-bar, .turn-explain-settled-row'))) tp.remove();
     for (const tail of Array.from(clone.querySelectorAll('.msg-task-tail'))) tail.remove();
     for (const timing of Array.from(clone.querySelectorAll('.msg-timing'))) timing.remove();
     const content = clone.querySelector('.msg-content');

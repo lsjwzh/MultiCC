@@ -32,6 +32,13 @@
   margin-bottom: 6px;
 }
 
+.turn-explain-settled-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  margin: 6px 0 2px;
+}
+
 .turn-explain-pop {
   position: fixed;
   z-index: 1200;

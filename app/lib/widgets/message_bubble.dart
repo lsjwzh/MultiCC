@@ -28,6 +28,7 @@ import 'image_annotate_screen.dart';
 import 'tool_card.dart';
 import 'turn_explain_overlay.dart';
 import 'turn_progress_card.dart';
+import 'turn_explain_overlay.dart';
 
 /// Resolve a markdown link href and open it externally.
 ///
@@ -879,6 +880,14 @@ class _AssistantBubble extends StatelessWidget {
                       progress: message.turnProgress!,
                       settled: !message.isStreaming,
                       messageId: message.id,
+                    ),
+                  if (!message.isStreaming &&
+                      message.turnProgress == null &&
+                      !hasTools &&
+                      hasText)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: TurnExplainButton(messageId: message.id),
                     ),
                   if (hasTools)
                     _BasicToolSummary(

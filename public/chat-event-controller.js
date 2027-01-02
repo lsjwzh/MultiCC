@@ -1758,7 +1758,7 @@
     // 合法的**，所以绝不能只看文本为空就删。
     const DECORATIVE_ONLY = [
       'msg-usage', 'msg-model-attribution', 'msg-model-attribution-row',
-      'msg-stream-tail', 'msg-timing', 'turn-progress-live',
+      'msg-stream-tail', 'msg-timing', 'turn-progress-live', 'turn-explain-settled-row',
     ];
     // 容器自身的直接文本（不含子元素的）。浏览器走文本节点，诊断 harness 的假 DOM
     // 只有 children + _text 两样，所以两种形态都要认 —— 否则守卫在 harness 里走的是
@@ -1827,7 +1827,22 @@
         msgContent?.classList.remove('streaming-dot');
         historyView.refreshToolSummary?.(msgContent);
         const hasFinalText = !!String(state.currentTextContent || '').trim();
-        // 正文已落定时收起临时步骤进度与实时过程面板，避免已完成对话显得冗余；纯工具无正文气泡则保留摘要。
+        const settledTools = Array.from(state.currentToolCards?.values?.() || []).map(tool => {
+          let input;
+          if (tool?.inputJson) {
+            try { input = JSON.parse(tool.inputJson); } catch (_) {}
+          }
+          return {
+            id: tool?.id,
+            name: tool?.name,
+            reasoning: tool?.reasoning,
+            input,
+            startedAt: tool?.startedAt,
+            endedAt: tool?.endedAt,
+            isError: !!tool?.isError,
+          };
+        });
+        // 正文已落定时收起临时步骤进度，同时保留执行过程摘要卡（含「说人话」按钮）。
         if (hasFinalText) {
           historyView.removeStepsProgress?.(msgContent);
         }
@@ -1836,7 +1851,10 @@
           host.warn?.('Failed to render final assistant text');
           host.debug?.('event', 'render final failed [redacted]');
         }
-        historyView.settleTurnProgress?.(msgContent, hasFinalText);
+        historyView.settleTurnProgress?.(msgContent, hasFinalText, settledTools);
+        if (hasFinalText && msgContent && !msgContent.querySelector?.('.turn-progress-live')) {
+          historyView.ensureSettledExplainBar?.(msgContent);
+        }
       }
       state.hasTurnProgress = false;
       // Remember what the finalized bubble shows so a late/replayed snapshot of

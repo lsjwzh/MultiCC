@@ -14,6 +14,28 @@ use multicc_core::{
 };
 use serde_json::{json, Value};
 
+fn attach_history_turn_progress(row: &mut V) {
+    if !is_role(row, "assistant") || row.get("turnProgress").is_some_and(|v| !v.is_nullish()) {
+        return;
+    }
+    let Some(V::Array(tools)) = row.get("tools") else {
+        return;
+    };
+    if tools.is_empty() {
+        return;
+    }
+    let tools_val: Vec<Value> = tools.iter().map(js::to_serde).collect();
+    let content = store::text(row, "content");
+    let turn_id = store::text(row, "turnId");
+    if let Some(progress) =
+        multicc_core::turn_progress::live_trace::turn_progress_from_history_tools(
+            &tools_val, &content, &turn_id,
+        )
+    {
+        quota_guard::set(row, "turnProgress", value(progress));
+    }
+}
+
 pub(super) fn history_page(
     id: &str,
     session: &Session,
@@ -65,6 +87,9 @@ pub(super) fn history_page(
             (page, visible.next().is_some(), false)
         }
     };
+    for row in &mut page {
+        attach_history_turn_progress(row);
+    }
     let mut appended_live_tail = false;
     if let Some(active) = session.active.as_ref() {
         let now = auth_runtime::now_ms();

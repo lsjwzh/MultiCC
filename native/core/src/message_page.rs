@@ -293,6 +293,21 @@ impl Index {
                 row["taskShortCode"] = code.clone();
             }
         }
+        if row["role"] == "assistant" && row.get("turnProgress").is_none() {
+            if let Some(tools) = row.get("tools").and_then(Value::as_array) {
+                if !tools.is_empty() {
+                    let content = row["content"].as_str().unwrap_or("");
+                    let turn_id = row["turnId"].as_str().unwrap_or("");
+                    if let Some(progress) =
+                        crate::turn_progress::live_trace::turn_progress_from_history_tools(
+                            tools, content, turn_id,
+                        )
+                    {
+                        row["turnProgress"] = progress;
+                    }
+                }
+            }
+        }
         Ok(row)
     }
 }

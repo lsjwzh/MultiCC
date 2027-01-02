@@ -1527,6 +1527,25 @@ async fn save_assistant(
         return Ok(());
     }
     let mut row = value(json!({"role":"assistant","content":content}));
+    let now_ms = auth_runtime::now_ms();
+    let failed_turn = matches!(end, AssistantEnd::Cancelled | AssistantEnd::Failed);
+    let settled_progress = turn
+        .live_trace
+        .settled_snapshot(now_ms, failed_turn)
+        .or_else(|| {
+            (!turn.tools.is_empty())
+                .then(|| {
+                    multicc_core::turn_progress::live_trace::turn_progress_from_history_tools(
+                        &turn.tools,
+                        &content,
+                        &turn.id,
+                    )
+                })
+                .flatten()
+        });
+    if let Some(progress) = settled_progress {
+        quota_guard::set(&mut row, "turnProgress", value(progress));
+    }
     if !turn.tools.is_empty() {
         quota_guard::set(
             &mut row,

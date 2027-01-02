@@ -2027,6 +2027,10 @@ fn metadata(row: &V) -> V {
             }
         }
         props.push(("message", V::object(committed)));
+    } else if is_role(row, "assistant") {
+        if let Some(progress) = row.get("turnProgress").filter(|v| !v.is_nullish()) {
+            props.push(("turnProgress", progress.clone()));
+        }
     }
     if let Some(task) = row.get("taskId") {
         props.push(("taskId", task.clone()));

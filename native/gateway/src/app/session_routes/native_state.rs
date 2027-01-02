@@ -1563,6 +1563,27 @@ pub(crate) fn task_short_code(root: &Path, task: Option<&str>) -> Result<String,
     Ok(found)
 }
 
+fn attach_history_turn_progress_json(item: &mut Value) {
+    if item["role"] != "assistant" || item.get("turnProgress").is_some_and(|v| !v.is_null()) {
+        return;
+    }
+    let Some(tools) = item.get("tools").and_then(Value::as_array) else {
+        return;
+    };
+    if tools.is_empty() {
+        return;
+    }
+    let content = item["content"].as_str().unwrap_or("");
+    let turn_id = item["turnId"].as_str().unwrap_or("");
+    if let Some(progress) =
+        multicc_core::turn_progress::live_trace::turn_progress_from_history_tools(
+            tools, content, turn_id,
+        )
+    {
+        item["turnProgress"] = progress;
+    }
+}
+
 fn shell_history(
     root: &Path,
     tasks: &multicc_core::task_store::TaskStore,
@@ -1635,7 +1656,9 @@ fn shell_history(
     let mut rows = Vec::new();
     for mut row in messages.drain(start..end) {
         store::apply_shell_attribution(tasks, &mut row)?;
-        rows.push(js::to_serde(&row));
+        let mut item = js::to_serde(&row);
+        attach_history_turn_progress_json(&mut item);
+        rows.push(item);
     }
     let mut output = json!({"messages":rows,"hasMore":start > 0});
     if around.is_some() {
@@ -1768,11 +1791,12 @@ fn task_detail(
             }
         }
         store::apply_shell_attribution(tasks, &mut row)?;
-        let item = js::to_serde(&row);
+        let mut item = js::to_serde(&row);
         let row_task = item["taskId"].as_str().unwrap_or_default();
         if !row_task.is_empty() && row_task != task_id {
             continue;
         }
+        attach_history_turn_progress_json(&mut item);
         rows.push(item);
     }
     Ok(json!({
