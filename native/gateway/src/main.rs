@@ -54,7 +54,15 @@ fn main() {
     if args.first().map(String::as_str) == Some(multicc_core::desktop_guard::HOOK_COMMAND) {
         use std::io::Read as _;
         let mut input = String::new();
-        if std::io::stdin().read_to_string(&mut input).is_ok() {
+        let read_ok = std::io::stdin().read_to_string(&mut input).is_ok();
+        if args.get(1).map(String::as_str) == Some(multicc_core::desktop_guard::AGY_HOOK_MODE) {
+            let output = if read_ok {
+                multicc_core::desktop_guard::evaluate_agy_pre_tool_use(&input)
+            } else {
+                "{}".to_owned()
+            };
+            println!("{output}");
+        } else if read_ok {
             if let Some(decision) = multicc_core::desktop_guard::evaluate_pre_tool_use(&input) {
                 println!("{decision}");
             }

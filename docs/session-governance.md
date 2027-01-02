@@ -33,7 +33,7 @@ Layer 3 · Execution Interception (Pre-Execution + Login-Shell Shield + OS Hard 
   ├── Pre-execution hooks / in-process guards (per cli_capability::HookStrategy):
   │     Claude Code / CodeBuddy (--settings hooks.PreToolUse)
   │     Codex CLI (--config hooks.PreToolUse=...)
-  │     Antigravity / agy (--settings hooks.PreToolUse matcher=run_command, CommandLine)
+  │     Antigravity / agy (~/.gemini/config/hooks.json PreToolUse matcher=run_command, CommandLine)
   │     Pi (--extension pi-desktop-guard-extension.mjs, tool_call)
   │     OpenCode (OPENCODE_CONFIG_CONTENT plugin tool.execute.before)
   │     MultiCC Builtin aux-agent (in-process Rust inspect_command)
@@ -96,7 +96,7 @@ Every CLI family declares its pre-execution interception strategy in one table
 |---|---|---|
 | `ClaudeSettingsPreToolUse` | `claude`, `codebuddy` | `--settings` JSON `hooks.PreToolUse` (`matcher: "Bash"`) |
 | `CodexConfigPreToolUse` | `codex` | `--config hooks.PreToolUse=...` |
-| `AgySettingsPreToolUse` | `agy` | `--settings` JSON `hooks.PreToolUse` (`matcher: "run_command"`) |
+| `AgyHooksJsonPreToolUse` | `agy` | `~/.gemini/config/hooks.json` `PreToolUse` (`matcher: "run_command"`, `CommandLine`) |
 | `PiExtension` | `pi` | `--extension desktop-guard/pi-desktop-guard-extension.mjs` |
 | `OpenCodePlugin` | `opencode` | `OPENCODE_CONFIG_CONTENT` `plugin: ["file:///.../opencode-desktop-guard.mjs"]` |
 | `InProcessRust` | `builtin` (`aux-agent`), `host_exec` | Direct `session_policy::evaluate_command()` before shell spawn |

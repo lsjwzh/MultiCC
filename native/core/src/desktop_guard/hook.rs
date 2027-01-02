@@ -198,6 +198,113 @@ pub fn evaluate_pre_tool_use_with_target(
     evaluate_pre_tool_use_structured(stdin_json, target).and_then(|(_, _, out)| out)
 }
 
+/// Evaluate an Antigravity (`agy`) `hooks.json` `PreToolUse` payload.
+///
+/// Agy posts camelCase protojson (`toolCall.name` / `toolCall.args.CommandLine`)
+/// and expects `{decision, reason, overwrite}` output. Always emits a JSON
+/// object: `{}` passes through unchanged, `{"decision":"deny",...}` blocks,
+/// and `{"decision":"allow","overwrite":{"CommandLine":...}}` rewrites.
+pub fn evaluate_agy_pre_tool_use(stdin_json: &str) -> String {
+    if crate::session_policy::host_bypass_enabled() {
+        return "{}".to_owned();
+    }
+    let target = CaptureTarget::detect();
+    let (command, decision, out) =
+        evaluate_agy_pre_tool_use_structured(stdin_json, target.as_ref());
+    if let Some(command) = command {
+        crate::session_policy::record_decision_from_env(
+            "pre_tool_use",
+            &command,
+            &decision,
+            None,
+            None,
+            None,
+        );
+    }
+    out
+}
+
+/// Pure, deterministic Antigravity hook entrypoint for unit tests.
+pub fn evaluate_agy_pre_tool_use_with_target(
+    stdin_json: &str,
+    target: Option<&CaptureTarget>,
+) -> String {
+    evaluate_agy_pre_tool_use_structured(stdin_json, target).2
+}
+
+fn evaluate_agy_pre_tool_use_structured(
+    stdin_json: &str,
+    target: Option<&CaptureTarget>,
+) -> (
+    Option<String>,
+    crate::session_policy::PolicyDecision,
+    String,
+) {
+    let allow = (
+        None,
+        crate::session_policy::PolicyDecision::Allow,
+        "{}".to_owned(),
+    );
+    let Ok(payload) = serde_json::from_str::<Value>(stdin_json) else {
+        return allow;
+    };
+    let Some(tool_call) = payload
+        .get("toolCall")
+        .or_else(|| payload.get("tool_call"))
+        .and_then(Value::as_object)
+    else {
+        return allow;
+    };
+    let Some(name) = tool_call
+        .get("name")
+        .or_else(|| tool_call.get("toolName"))
+        .and_then(Value::as_str)
+    else {
+        return allow;
+    };
+    if !is_shell_tool(name) {
+        return allow;
+    }
+    let Some(args) = tool_call
+        .get("args")
+        .or_else(|| tool_call.get("arguments"))
+        .and_then(Value::as_object)
+    else {
+        return allow;
+    };
+    let (cmd_key, command) = if let Some(cmd) = args.get("CommandLine").and_then(Value::as_str) {
+        ("CommandLine", cmd)
+    } else if let Some(cmd) = args.get("command").and_then(Value::as_str) {
+        ("command", cmd)
+    } else if let Some(cmd) = args.get("cmd").and_then(Value::as_str) {
+        ("cmd", cmd)
+    } else {
+        return allow;
+    };
+    let decision = crate::session_policy::evaluate_command_with_target(command, target);
+    let out = match &decision {
+        crate::session_policy::PolicyDecision::Allow => "{}".to_owned(),
+        crate::session_policy::PolicyDecision::Deny { reason, .. } => {
+            json!({"decision": "deny", "reason": reason}).to_string()
+        }
+        crate::session_policy::PolicyDecision::Rewrite {
+            command: rewritten,
+            reason,
+            ..
+        } => {
+            let mut overwrite = serde_json::Map::new();
+            overwrite.insert(cmd_key.to_owned(), Value::String(rewritten.clone()));
+            json!({
+                "decision": "allow",
+                "reason": reason,
+                "overwrite": Value::Object(overwrite),
+            })
+            .to_string()
+        }
+    };
+    (Some(command.to_owned()), decision, out)
+}
+
 fn evaluate_pre_tool_use_structured(
     stdin_json: &str,
     target: Option<&CaptureTarget>,
@@ -1176,6 +1283,61 @@ mod tests {
         assert_eq!(
             inspect_command_with_target("ls -la", Some(&mcu_target())),
             CommandAction::Allow
+        );
+    }
+
+    #[test]
+    fn agy_hooks_json_payload_uses_decision_and_overwrite_contract() {
+        let payload = |command: &str| {
+            json!({
+                "hookEventName": "PreToolUse",
+                "cwd": "/tmp/workspace",
+                "toolCall": {
+                    "id": "toolu_01",
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": command,
+                        "WaitMsBeforeAsync": 5000
+                    }
+                }
+            })
+            .to_string()
+        };
+
+        let rewritten = evaluate_agy_pre_tool_use_with_target(
+            &payload("screencapture -x /tmp/agy.png"),
+            Some(&mcu_target()),
+        );
+        let parsed: Value = serde_json::from_str(&rewritten).unwrap();
+        assert_eq!(parsed["decision"], "allow");
+        let updated = parsed["overwrite"]["CommandLine"].as_str().unwrap();
+        assert!(updated.contains("mcu.sh") && updated.contains("/tmp/agy.png"));
+        assert!(parsed.get("hookSpecificOutput").is_none());
+
+        let denied = evaluate_agy_pre_tool_use_with_target(
+            &payload("osascript -e 'return 1'"),
+            Some(&mcu_target()),
+        );
+        let parsed: Value = serde_json::from_str(&denied).unwrap();
+        assert_eq!(parsed["decision"], "deny");
+        assert!(parsed["reason"].as_str().unwrap().contains("osascript"));
+
+        // Clean commands and non-shell tools pass through as an empty object.
+        assert_eq!(
+            evaluate_agy_pre_tool_use_with_target(&payload("ls -la"), Some(&mcu_target())),
+            "{}"
+        );
+        let non_shell = json!({
+            "toolCall": {"id": "t", "name": "view_file", "args": {"Path": "/tmp/a"}}
+        })
+        .to_string();
+        assert_eq!(
+            evaluate_agy_pre_tool_use_with_target(&non_shell, Some(&mcu_target())),
+            "{}"
+        );
+        assert_eq!(
+            evaluate_agy_pre_tool_use_with_target("not json", Some(&mcu_target())),
+            "{}"
         );
     }
 

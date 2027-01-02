@@ -707,8 +707,8 @@ pub enum HookStrategy {
     ClaudeSettingsPreToolUse,
     /// `--config hooks.PreToolUse=[...]` TOML override.
     CodexConfigPreToolUse,
-    /// `--settings` JSON `hooks.PreToolUse` (`matcher: "run_command"`, `CommandLine`).
-    AgySettingsPreToolUse,
+    /// `~/.gemini/config/hooks.json` `PreToolUse` (`matcher: "run_command"`, `CommandLine`).
+    AgyHooksJsonPreToolUse,
     /// `--extension <pi-desktop-guard-extension.mjs>` (`tool_call`).
     PiExtension,
     /// `OPENCODE_CONFIG_CONTENT` `plugin: ["file:///.../opencode-desktop-guard.mjs"]` (`tool.execute.before`).
@@ -727,7 +727,7 @@ pub fn hook_strategy(cli: &str) -> HookStrategy {
     match name_of(cli).as_str() {
         "claude" | "codebuddy" => HookStrategy::ClaudeSettingsPreToolUse,
         "codex" => HookStrategy::CodexConfigPreToolUse,
-        "agy" => HookStrategy::AgySettingsPreToolUse,
+        "agy" => HookStrategy::AgyHooksJsonPreToolUse,
         "pi" => HookStrategy::PiExtension,
         "opencode" => HookStrategy::OpenCodePlugin,
         "builtin" => HookStrategy::InProcessRust,
@@ -1448,7 +1448,7 @@ mod tests {
             hook_strategy("codex-exp"),
             HookStrategy::CodexConfigPreToolUse
         );
-        assert_eq!(hook_strategy("agy"), HookStrategy::AgySettingsPreToolUse);
+        assert_eq!(hook_strategy("agy"), HookStrategy::AgyHooksJsonPreToolUse);
         assert_eq!(hook_strategy("pi"), HookStrategy::PiExtension);
         assert_eq!(hook_strategy("opencode"), HookStrategy::OpenCodePlugin);
         assert_eq!(hook_strategy("builtin"), HookStrategy::InProcessRust);

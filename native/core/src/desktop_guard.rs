@@ -17,8 +17,9 @@
 //!    `/usr/libexec/path_helper -s`, which otherwise moves `/usr/sbin` ahead
 //!    of custom `PATH` entries under `/bin/zsh -lc` (used by Codex, etc.).
 //! 3. A native `PreToolUse` hook (`multicc-gateway desktop-guard-hook`) wired
-//!    into Claude Code and Codex that inspects shell commands before the shell
-//!    spawns — catching absolute paths (`/usr/sbin/screencapture`,
+//!    into Claude Code, Codex, and Antigravity (`agy`, via
+//!    `~/.gemini/config/hooks.json`) that inspects shell commands before the
+//!    shell spawns — catching absolute paths (`/usr/sbin/screencapture`,
 //!    `/usr/bin/osascript`), inline CoreGraphics/ScreenCaptureKit capture
 //!    snippets, and auto-rewriting clean `screencapture` calls to `mcu.sh`.
 //!
@@ -28,8 +29,8 @@
 pub mod hook;
 
 pub use hook::{
-    evaluate_pre_tool_use, evaluate_pre_tool_use_with_target, inspect_command,
-    inspect_command_with_target, CaptureTarget, CommandAction, HOOK_COMMAND,
+    evaluate_agy_pre_tool_use, evaluate_pre_tool_use, evaluate_pre_tool_use_with_target,
+    inspect_command, inspect_command_with_target, CaptureTarget, CommandAction, HOOK_COMMAND,
 };
 
 #[cfg(unix)]
@@ -231,7 +232,7 @@ const HOOK_WRAPPER_TEMPLATE: &str = concat!(
     "# multicc desktop guard PreToolUse hook\n",
     "dir=$(/usr/bin/dirname \"$0\")\n",
     "worker=$(/bin/cat \"$dir/multicc-desktop-guard-hook.gateway\" 2>/dev/null)\n",
-    "if [ -x \"$worker\" ]; then exec \"$worker\" desktop-guard-hook; fi\n",
+    "if [ -x \"$worker\" ]; then exec \"$worker\" desktop-guard-hook \"$@\"; fi\n",
     "exit 0\n",
 );
 
@@ -569,25 +570,70 @@ pub fn claude_hook_settings_json(root: &Path) -> Option<String> {
     )
 }
 
-/// Build an inline `--settings` JSON string for Antigravity (`agy`) registering
-/// the `PreToolUse` `run_command` desktop guard hook.
-pub fn agy_hook_settings_json(root: &Path) -> Option<String> {
+/// Top-level hook name registered in Antigravity's `hooks.json`.
+pub const AGY_HOOK_NAME: &str = "multicc-desktop-guard";
+
+/// Antigravity global hooks config path, relative to the `agy` HOME.
+pub const AGY_HOOK_CONFIG_FILE: &str = ".gemini/config/hooks.json";
+
+/// Extra argument passed to the hook wrapper so the gateway emits
+/// Antigravity's `{decision, overwrite}` contract instead of Claude Code's
+/// `hookSpecificOutput` envelope.
+pub const AGY_HOOK_MODE: &str = "agy";
+
+/// Command string for Antigravity's `hooks.json` `PreToolUse` handler.
+pub fn agy_hook_command(root: &Path) -> Option<String> {
     let command = hook_command(root)?;
-    Some(
-        json!({
-            "hooks": {
-                "PreToolUse": [{
-                    "matcher": "run_command",
-                    "hooks": [{
-                        "type": "command",
-                        "command": command,
-                        "timeout": 5,
-                    }]
-                }]
-            }
-        })
-        .to_string(),
-    )
+    Some(format!("{command} {AGY_HOOK_MODE}"))
+}
+
+/// Antigravity `hooks.json` hook entry registering the desktop guard
+/// `PreToolUse` handler for `run_command`.
+pub fn agy_hook_entry(root: &Path) -> Option<Value> {
+    let command = agy_hook_command(root)?;
+    Some(json!({
+        "PreToolUse": [{
+            "matcher": "run_command",
+            "hooks": [{
+                "type": "command",
+                "command": command,
+                "timeout": 5,
+            }]
+        }]
+    }))
+}
+
+/// Merge the desktop guard hook into `<agy_home>/.gemini/config/hooks.json`.
+/// Preserves other hooks and user edits; malformed JSON is left untouched.
+/// Returns `Ok(true)` when the file changed.
+pub fn ensure_agy_hooks(agy_home: &Path, root: &Path) -> io::Result<bool> {
+    let Some(entry) = agy_hook_entry(root) else {
+        return Ok(false);
+    };
+    let config_dir = agy_home.join(".gemini").join("config");
+    let config_path = config_dir.join("hooks.json");
+    let mut doc = match std::fs::read_to_string(&config_path) {
+        Ok(raw) if raw.trim().is_empty() => serde_json::Map::new(),
+        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(Value::Object(map)) => map,
+            _ => return Ok(false),
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(err) => return Err(err),
+    };
+    if doc.get(AGY_HOOK_NAME) == Some(&entry) {
+        return Ok(false);
+    }
+    doc.insert(AGY_HOOK_NAME.to_owned(), entry);
+    std::fs::create_dir_all(&config_dir)?;
+    let serialized = serde_json::to_string_pretty(&Value::Object(doc)).map_err(io::Error::other)?;
+    crate::state_file::write_bytes_atomic(
+        &config_path,
+        format!("{serialized}\n").as_bytes(),
+        crate::state_file::FILE_MODE,
+        crate::state_file::DIR_MODE,
+    )?;
+    Ok(true)
 }
 
 /// Strip `//` line comments, `/* ... */` block comments, and trailing commas
@@ -1054,6 +1100,52 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn agy_hooks_merge_preserves_existing_hooks_and_malformed_files() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_root("agy-hooks");
+        let fake_gw = root.join("multicc-gateway");
+        {
+            let mut f = std::fs::File::create(&fake_gw).unwrap();
+            writeln!(f, "#!/bin/sh\nexit 0").unwrap();
+            let mut perms = f.metadata().unwrap().permissions();
+            perms.set_mode(0o755);
+            f.set_permissions(perms).unwrap();
+        }
+        install_hook(&root, &fake_gw).unwrap();
+
+        let agy_home = root.join("home");
+        let hooks_path = agy_home.join(AGY_HOOK_CONFIG_FILE);
+        std::fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &hooks_path,
+            r#"{"user-lint":{"PreToolUse":[{"matcher":"run_command","hooks":[{"command":"/tmp/lint"}]}]}}"#,
+        )
+        .unwrap();
+
+        assert!(ensure_agy_hooks(&agy_home, &root).unwrap());
+        let merged: Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert_eq!(
+            merged["user-lint"]["PreToolUse"][0]["hooks"][0]["command"],
+            "/tmp/lint"
+        );
+        assert_eq!(
+            merged[AGY_HOOK_NAME]["PreToolUse"][0]["matcher"],
+            "run_command"
+        );
+
+        // Malformed files are never clobbered.
+        std::fs::write(&hooks_path, "{broken").unwrap();
+        assert!(!ensure_agy_hooks(&agy_home, &root).unwrap());
+        assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), "{broken");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn hook_install_wires_claude_and_codex_configs_idempotently() {
         use std::io::Write as _;
         use std::os::unix::fs::PermissionsExt;
@@ -1095,13 +1187,28 @@ mod tests {
         assert_eq!(pre[1]["matcher"], "Bash");
         assert_eq!(pre[1]["hooks"][0]["command"], cmd);
 
-        // Inline settings JSON for CodeBuddy & Agy.
+        // Inline settings JSON for CodeBuddy.
         let cb_json: Value =
             serde_json::from_str(&claude_hook_settings_json(&root).unwrap()).unwrap();
         assert_eq!(cb_json["hooks"]["PreToolUse"][0]["matcher"], "Bash");
+
+        // Antigravity reads PreToolUse hooks from ~/.gemini/config/hooks.json.
+        let agy_home = root.join("agy-home");
+        assert!(ensure_agy_hooks(&agy_home, &root).unwrap());
+        let agy_path = agy_home.join(AGY_HOOK_CONFIG_FILE);
         let agy_json: Value =
-            serde_json::from_str(&agy_hook_settings_json(&root).unwrap()).unwrap();
-        assert_eq!(agy_json["hooks"]["PreToolUse"][0]["matcher"], "run_command");
+            serde_json::from_str(&std::fs::read_to_string(&agy_path).unwrap()).unwrap();
+        let agy_pre = &agy_json[AGY_HOOK_NAME]["PreToolUse"][0];
+        assert_eq!(agy_pre["matcher"], "run_command");
+        assert_eq!(
+            agy_pre["hooks"][0]["command"],
+            format!("{cmd} {AGY_HOOK_MODE}")
+        );
+        assert_eq!(agy_pre["hooks"][0]["timeout"], 5);
+        assert!(
+            !ensure_agy_hooks(&agy_home, &root).unwrap(),
+            "agy hooks.json must be idempotent"
+        );
 
         // Pi extension + OpenCode plugin + HOOK_ENV.
         assert!(pi_extension_path(&root).is_file());
