@@ -59,6 +59,66 @@ async fn head(path: &Path) -> String {
 }
 
 #[tokio::test]
+async fn auto_commit_keeps_temp_output_and_user_data_out_of_git() {
+    let f = Fixture::new().await;
+    let c = &f.checkout;
+    for (name, content) in [
+        ("src/lib.rs", "pub fn f() {}"),
+        ("assets/logo.png", "png"),
+        ("tmp/out.txt", "scratch"),
+        ("debug.log", "log"),
+        (".env", "TOKEN=secret"),
+        ("Screenshot 1.png", "png"),
+        ("data/users.sqlite", "db"),
+    ] {
+        let file = c.tree.join(name);
+        fs::create_dir_all(file.parent().unwrap()).await.unwrap();
+        fs::write(file, content).await.unwrap();
+    }
+    // Runtime data dropped in the main checkout must not block the merge.
+    fs::write(c.repo.join("notes.log"), "user data")
+        .await
+        .unwrap();
+
+    let result = c.merge().await.unwrap();
+    assert_eq!(result["committed"], true, "{result}");
+    assert_eq!(result["merged"], true, "{result}");
+    assert_eq!(result["excluded"]["count"], 6, "{result}");
+    let files = read(&c.repo, &["ls-tree", "-r", "--name-only", "HEAD"])
+        .await
+        .unwrap();
+    let files: Vec<&str> = files.lines().collect();
+    assert_eq!(files, vec![".gitignore", "assets/logo.png", "src/lib.rs"]);
+    // Files stay on disk, are ignored from now on, and both sides are clean.
+    assert!(fs::try_exists(c.tree.join(".env")).await.unwrap());
+    assert_eq!(status(&c.tree).await.unwrap(), "");
+    assert_eq!(status(&c.repo).await.unwrap(), "");
+    let exclude = fs::read_to_string(c.repo.join(".git/info/exclude"))
+        .await
+        .unwrap();
+    assert!(exclude.contains("\n/tmp/\n"), "{exclude}");
+    assert!(exclude.contains("\n/notes.log\n"), "{exclude}");
+    let again = c.merge().await.unwrap();
+    assert_eq!(again["merged"], false);
+    assert!(again.get("excluded").is_none());
+}
+
+#[tokio::test]
+async fn base_with_untracked_source_is_still_blocked() {
+    let f = Fixture::new().await;
+    let c = &f.checkout;
+    fs::write(c.repo.join("wip.rs"), "fn main() {}")
+        .await
+        .unwrap();
+    fs::write(c.tree.join("feature.rs"), "fn f() {}")
+        .await
+        .unwrap();
+    let result = c.merge().await.unwrap();
+    assert_eq!(result["blocked"], true, "{result}");
+    assert_eq!(result["reasons"], json!(["base-dirty"]));
+}
+
+#[tokio::test]
 async fn auto_commit_fast_forwards_without_wrapping_the_new_commit() {
     let f = Fixture::new().await;
     let c = &f.checkout;

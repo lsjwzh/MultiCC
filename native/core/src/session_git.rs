@@ -833,5 +833,7 @@ mod tests {
     }
 }
 
+#[path = "session_git/commit_policy.rs"]
+pub mod commit_policy;
 #[path = "session_git/transactions.rs"]
 pub mod transactions;
