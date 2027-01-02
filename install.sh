@@ -103,7 +103,7 @@ gen_token() {
 }
 
 # MultiCC version — keep in sync with package.json when cutting a release
-INSTALLER_VERSION="2.27.33"
+INSTALLER_VERSION="2.27.34"
 
 # ── Parse flags ──────────────────────────────────────────────────────────
 INSTALL_DIR=""
@@ -156,7 +156,7 @@ while [ $# -gt 0 ]; do
 MultiCC — One-Click Installer  v${INSTALLER_VERSION} (standalone package)
 
 Usage — stable release, no flags needed:
-  curl -sSL https://raw.githubusercontent.com/lsjwzh/MultiCC/v2.27.33/install.sh | bash
+  curl -sSL https://raw.githubusercontent.com/lsjwzh/MultiCC/v2.27.34/install.sh | bash
 
 Usage — newest release instead of this pinned one:
   curl -sSL https://raw.githubusercontent.com/lsjwzh/MultiCC/main/install.sh | bash -s -- --version latest
