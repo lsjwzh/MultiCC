@@ -237,8 +237,10 @@ fn verify_synced(worktree: &Path, base_oid: &str) -> Result<(), String> {
 }
 
 fn trees_equal(worktree: &Path, left: &str, right: &str) -> bool {
-    let Ok(left_tree) = read(worktree, &["rev-parse", "--verify", &format!("{left}^{{tree}}")])
-    else {
+    let Ok(left_tree) = read(
+        worktree,
+        &["rev-parse", "--verify", &format!("{left}^{{tree}}")],
+    ) else {
         return false;
     };
     let Ok(right_tree) = read(
@@ -259,8 +261,10 @@ fn is_clean_merge_commit(worktree: &Path, commit: &str) -> bool {
     if parts.len() != 3 {
         return false;
     }
-    let Ok(merge_tree_out) = read(worktree, &["merge-tree", "--write-tree", parts[1], parts[2]])
-    else {
+    let Ok(merge_tree_out) = read(
+        worktree,
+        &["merge-tree", "--write-tree", parts[1], parts[2]],
+    ) else {
         return false;
     };
     let Some(expected_tree) = merge_tree_out.lines().next().map(str::trim) else {

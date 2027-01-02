@@ -177,18 +177,19 @@ impl CheapStamp {
         )
         .unwrap_or(0);
         let (sessions_rev, dirs_rev, terminal_ids) = app.session_records()?.read(|tables| {
-            let str_field = |record: &multicc_core::js::JsValue, key: &str| {
-                match record.get(key) {
-                    Some(multicc_core::js::JsValue::String(s)) => Some(s.to_string_lossy()),
-                    _ => None,
-                }
+            let str_field = |record: &multicc_core::js::JsValue, key: &str| match record.get(key) {
+                Some(multicc_core::js::JsValue::String(s)) => Some(s.to_string_lossy()),
+                _ => None,
             };
             let terminal_ids: Vec<String> = tables
                 .sessions
                 .values()
                 .filter(|record| {
                     str_field(record, "kind").as_deref() == Some("terminal")
-                        && !matches!(str_field(record, "type").as_deref(), Some("aux" | "gateway"))
+                        && !matches!(
+                            str_field(record, "type").as_deref(),
+                            Some("aux" | "gateway")
+                        )
                 })
                 .filter_map(|record| str_field(record, "id"))
                 .collect();
