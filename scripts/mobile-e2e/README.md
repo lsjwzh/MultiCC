@@ -22,17 +22,23 @@
 python3 scripts/mobile-e2e/test_suite.py
 python3 scripts/mobile-e2e/test_suite.py --with-device
 
-# 2. 跑 MultiCC 弱网与跟手专项基准（宿主机双向代理 + 录屏色块解码）
+# 2. 编译带无人值守测试钩子的 x86_64 profile APK（仅编译期启用，不影响正式包）
+cd app && flutter build apk --profile --target-platform android-x64 --no-pub \
+  --dart-define=E2E_SERVER_URL=http://127.0.0.1:18080 \
+  --dart-define=E2E_AUTO_REMOTE=true \
+  --dart-define=E2E_TELEMETRY=true \
+  --dart-define=E2E_MOUSE_MODE=true
+
+# 3. 无人值守闭环基准（校验/安装 APK + 自动拉起远控 + 宿主机代理/tc 双弱网 + 条码核验）
 python3 scripts/mobile-e2e/run.py \
   --scenario perf-weaknet \
-  --target-pkg com.multicc.multicc_app \
-  --net-mode shaper \
-  --server-port 3000 \
-  --shaper-port 18080 \
+  --serial 127.0.0.1:6555 \
+  --apk app/build/app/outputs/flutter-apk/app-profile.apk \
+  --net-mode both \
   --open-arena \
-  --wait-ready-sec 10
+  --launch-app
 
-# 3. 与历史基线或对照组并排比较（如切换 --net-mode emulator-tc 与 --target-pkg）
+# 4. 与历史基线或对照组并排比较（如切换 --net-mode emulator-tc 与 --target-pkg）
 python3 scripts/mobile-e2e/run.py \
   --scenario perf-weaknet \
   --target-pkg <other.package.name> \

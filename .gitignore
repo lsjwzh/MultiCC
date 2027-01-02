@@ -258,3 +258,12 @@ services/openrouter-usage/
 
 # Runtime-generated desktop-guard PATH shims (created by multicc-gateway)
 /desktop-guard/
+
+# Mobile E2E runtime artifacts (default output is /tmp/multicc-mobile-e2e/)
+scripts/mobile-e2e/bin/
+scripts/mobile-e2e/output/
+scripts/mobile-e2e/**/*.apk
+scripts/mobile-e2e/**/*.mp4
+scripts/mobile-e2e/**/*.jsonl
+scripts/mobile-e2e/**/report.html
+scripts/mobile-e2e/**/summary.json
