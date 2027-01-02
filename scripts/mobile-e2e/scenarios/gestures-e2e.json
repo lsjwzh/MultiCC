@@ -1,0 +1,66 @@
+{
+  "name": "gestures-e2e",
+  "description": "Touch/mouse gesture state-machine regression (pinch zoom, pan without accidental click, long-press drag selection, two-finger scroll)",
+  "stages": [
+    {
+      "name": "01-pinch-zoom-in",
+      "profile": "lan-clean",
+      "arenaMode": "static",
+      "settleMs": 1000,
+      "expectNoClick": true,
+      "recordVideo": true,
+      "actions": [
+        { "type": "pinch", "cx": 0.5, "cy": 0.5, "r0Norm": 0.09, "r1Norm": 0.26, "durationMs": 850, "hz": 60 },
+        { "type": "sleep", "ms": 400 }
+      ]
+    },
+    {
+      "name": "02-pan-no-accidental-click",
+      "profile": "lan-clean",
+      "arenaMode": "static",
+      "settleMs": 400,
+      "expectNoClick": true,
+      "recordVideo": false,
+      "actions": [
+        { "type": "swipe_linear", "x0": 0.65, "y0": 0.55, "x1": 0.35, "y1": 0.45, "durationMs": 700, "hz": 60 },
+        { "type": "sleep", "ms": 300 },
+        { "type": "swipe_linear", "x0": 0.35, "y0": 0.45, "x1": 0.60, "y1": 0.52, "durationMs": 700, "hz": 60 }
+      ]
+    },
+    {
+      "name": "03-long-press-drag-select",
+      "profile": "lan-clean",
+      "arenaMode": "static",
+      "settleMs": 500,
+      "expectSelection": true,
+      "recordVideo": true,
+      "actions": [
+        { "type": "long_press_drag", "x0": 0.22, "y0": 0.42, "x1": 0.48, "y1": 0.52, "holdMs": 480, "dragMs": 1100, "hz": 60, "release": true },
+        { "type": "sleep", "ms": 500 }
+      ]
+    },
+    {
+      "name": "04-two-finger-scroll",
+      "profile": "lan-clean",
+      "arenaMode": "static",
+      "settleMs": 500,
+      "expectWheel": true,
+      "recordVideo": true,
+      "actions": [
+        { "type": "two_finger_scroll", "x0": 0.72, "y0": 0.62, "x1": 0.72, "y1": 0.32, "spreadNorm": 0.12, "durationMs": 900, "hz": 60 },
+        { "type": "sleep", "ms": 500 }
+      ]
+    },
+    {
+      "name": "05-pinch-zoom-out",
+      "profile": "lan-clean",
+      "arenaMode": "static",
+      "settleMs": 400,
+      "expectNoClick": true,
+      "recordVideo": false,
+      "actions": [
+        { "type": "pinch", "cx": 0.5, "cy": 0.5, "r0Norm": 0.26, "r1Norm": 0.09, "durationMs": 850, "hz": 60 }
+      ]
+    }
+  ]
+}

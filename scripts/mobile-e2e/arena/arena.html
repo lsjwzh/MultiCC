@@ -1,0 +1,590 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>MultiCC Mobile E2E Target Arena</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #58a6ff;
+    --ok: #3fb950;
+    --warn: #d29922;
+    --danger: #f85149;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    user-select: none;
+  }
+  /* Top calibration & telemetry bar */
+  #topbar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 76px;
+    background: #000000;
+    border-bottom: 2px solid #222;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 8px 14px;
+    z-index: 30;
+  }
+  #barcode-canvas {
+    display: block;
+    background: #000;
+    image-rendering: pixelated;
+    flex-shrink: 0;
+  }
+  #hud {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-size: 13px;
+    line-height: 1.4;
+    color: var(--text);
+  }
+  .pill {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 3px 8px;
+  }
+  .pill strong { color: var(--accent); }
+  .pill.pressed { border-color: var(--danger); background: #3b1216; }
+
+  #stage {
+    position: fixed;
+    top: 76px;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    overflow: hidden;
+  }
+  #bg-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    pointer-events: none;
+  }
+  #cursor-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    pointer-events: none;
+    z-index: 20;
+  }
+  /* Interactive layer for static text selection & scroll testing */
+  #interactive-layer {
+    position: absolute;
+    inset: 0;
+    padding: 24px 32px;
+    display: grid;
+    grid-template-columns: 1.15fr 0.85fr;
+    gap: 24px;
+    z-index: 10;
+  }
+  #interactive-layer.hidden {
+    display: none;
+  }
+  .card {
+    background: rgba(22, 27, 34, 0.92);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .card h2 {
+    margin: 0 0 10px 0;
+    font-size: 15px;
+    color: var(--accent);
+  }
+  #selectable-text {
+    user-select: text;
+    -webkit-user-select: text;
+    font-size: 17px;
+    line-height: 1.75;
+    color: #f0f6fc;
+    cursor: text;
+    overflow: auto;
+    flex: 1;
+  }
+  #selectable-text::selection {
+    background: #1f6feb;
+    color: #ffffff;
+  }
+  #scroll-box {
+    flex: 1;
+    overflow-y: auto;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 12px;
+    background: #0d1117;
+    font-size: 14px;
+    line-height: 1.7;
+  }
+  .scroll-row {
+    padding: 4px 8px;
+    border-bottom: 1px solid #1e242c;
+    display: flex;
+    justify-content: space-between;
+  }
+  .scroll-row:nth-child(even) {
+    background: rgba(255, 255, 255, 0.025);
+  }
+  #hit-target {
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+  }
+</style>
+</head>
+<body>
+  <div id="topbar">
+    <!-- 36 cells * 14px = 504px wide, 56px tall: [M][C] + 32 data bits + [C][M] -->
+    <canvas id="barcode-canvas" width="540" height="56"></canvas>
+    <div id="hud">
+      <div class="pill">MODE: <strong id="hud-mode">cursor-grid</strong></div>
+      <div class="pill">FRAME: <strong id="hud-frame">0</strong></div>
+      <div class="pill">HOST_FPS: <strong id="hud-fps">0.0</strong></div>
+      <div class="pill">PTR: <strong id="hud-ptr">-,-</strong></div>
+      <div class="pill" id="hud-btn-pill">BTN: <strong id="hud-btn">0</strong></div>
+      <div class="pill">WHEEL: <strong id="hud-wheel">0</strong></div>
+      <div class="pill">SEL: <strong id="hud-sel">0</strong></div>
+    </div>
+  </div>
+
+  <div id="stage">
+    <canvas id="bg-canvas"></canvas>
+    <div id="hit-target"></div>
+    <div id="interactive-layer" class="hidden">
+      <div class="card">
+        <h2>文本长按拖选区 (Long-Press Drag &amp; Selection)</h2>
+        <div id="selectable-text">
+          <p>ALPHA_01 MultiCC mobile remote control benchmark paragraph for long-press text selection accuracy and clipboard verification.</p>
+          <p>BETA_02 远控长按 400ms 后拖动应从最初落点按下左键并连续划选文字，抬手立即释放，不产生残留按键状态。</p>
+          <p>GAMMA_03 Fast pointer tracking, adaptive H.264 bitrate and framerate control under congested links without blocking input.</p>
+          <p>DELTA_04 双指平行滑动应平滑滚动右侧列表，双指捏合围绕中心缩放，单指直接滑动只移动本地视野不误触远端。</p>
+          <p>EPSILON_05 Line five anchor token [MULTICC-E2E-SELECT-OK-2027] for automated selection verification.</p>
+        </div>
+      </div>
+      <div class="card">
+        <h2>滚轮 / 双指滚动测试区 (Wheel &amp; Two-Finger Scroll)</h2>
+        <div id="scroll-box"></div>
+      </div>
+    </div>
+    <canvas id="cursor-canvas"></canvas>
+  </div>
+
+<script>
+(() => {
+  'use strict';
+
+  const params = new URLSearchParams(location.search);
+  let currentMode = params.get('mode') || 'cursor-grid';
+  const sessionId = params.get('session') || 'default';
+
+  const barcodeCanvas = document.getElementById('barcode-canvas');
+  const barcodeCtx = barcodeCanvas.getContext('2d', { alpha: false });
+  const bgCanvas = document.getElementById('bg-canvas');
+  const bgCtx = bgCanvas.getContext('2d', { alpha: false });
+  const cursorCanvas = document.getElementById('cursor-canvas');
+  const cursorCtx = cursorCanvas.getContext('2d');
+  const interactiveLayer = document.getElementById('interactive-layer');
+  const scrollBox = document.getElementById('scroll-box');
+
+  const hudMode = document.getElementById('hud-mode');
+  const hudFrame = document.getElementById('hud-frame');
+  const hudFps = document.getElementById('hud-fps');
+  const hudPtr = document.getElementById('hud-ptr');
+  const hudBtn = document.getElementById('hud-btn');
+  const hudBtnPill = document.getElementById('hud-btn-pill');
+  const hudWheel = document.getElementById('hud-wheel');
+  const hudSel = document.getElementById('hud-sel');
+
+  // Populate scroll box rows
+  const frag = document.createDocumentFragment();
+  for (let i = 1; i <= 160; i++) {
+    const row = document.createElement('div');
+    row.className = 'scroll-row';
+    row.innerHTML = `<span>ROW_${String(i).padStart(3, '0')} :: remote-scroll-probe</span><span>offset=${i * 32}px</span>`;
+    frag.appendChild(row);
+  }
+  scrollBox.appendChild(frag);
+
+  // Resize canvases
+  function resize() {
+    const stage = document.getElementById('stage');
+    const w = stage.clientWidth;
+    const h = stage.clientHeight;
+    bgCanvas.width = w;
+    bgCanvas.height = h;
+    cursorCanvas.width = w;
+    cursorCanvas.height = h;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function setMode(mode) {
+    if (!mode) return;
+    currentMode = mode;
+    hudMode.textContent = mode;
+    if (mode === 'static') {
+      interactiveLayer.classList.remove('hidden');
+    } else {
+      interactiveLayer.classList.add('hidden');
+    }
+    queueEvent({
+      type: 'mode',
+      mode,
+      hostTsMs: Date.now(),
+      perfMs: Math.round(performance.now() * 100) / 100,
+    });
+  }
+  setMode(currentMode);
+
+  // ── 24-bit Color Barcode + 4-bit Preamble + 4-bit Checksum = 32 data bits ──
+  // Layout (total 36 cells, each cell 15px wide x 56px tall = 540px wide):
+  //   Cell 0:  Magenta anchor (#ff00ff)
+  //   Cell 1:  Cyan anchor    (#00ffff)
+  //   Cell 2..5:   Preamble [1, 0, 1, 0]
+  //   Cell 6..17:  frameSeq (12-bit MSB first)
+  //   Cell 18..29: hostEpochMs & 0xFFF (12-bit MSB first, wraps every 4096ms)
+  //   Cell 30..33: 4-bit XOR checksum of the 6 nibbles of (frameSeq, hostMs12)
+  //   Cell 34: Cyan anchor    (#00ffff)
+  //   Cell 35: Magenta anchor (#ff00ff)
+  //
+  // Using bright Magenta/Cyan anchors on pure black makes automated barcode
+  // localization resilient to scaling, letterboxing, and low-bitrate H.264.
+  function drawBarcode(frameSeq, hostMs) {
+    const cellW = 15;
+    const h = barcodeCanvas.height;
+    const seq12 = frameSeq & 0xfff;
+    const ms12 = hostMs & 0xfff;
+    const payload24 = (seq12 << 12) | ms12;
+    let csum = 0;
+    for (let shift = 20; shift >= 0; shift -= 4) {
+      csum ^= (payload24 >>> shift) & 0xf;
+    }
+
+    const bits = [];
+    // Preamble 1,0,1,0
+    bits.push(1, 0, 1, 0);
+    for (let i = 11; i >= 0; i--) bits.push((seq12 >>> i) & 1);
+    for (let i = 11; i >= 0; i--) bits.push((ms12 >>> i) & 1);
+    for (let i = 3; i >= 0; i--) bits.push((csum >>> i) & 1);
+
+    barcodeCtx.fillStyle = '#000000';
+    barcodeCtx.fillRect(0, 0, barcodeCanvas.width, h);
+
+    // Left anchors
+    barcodeCtx.fillStyle = '#ff00ff';
+    barcodeCtx.fillRect(0, 4, cellW, h - 8);
+    barcodeCtx.fillStyle = '#00ffff';
+    barcodeCtx.fillRect(cellW, 4, cellW, h - 8);
+
+    // 32 bits
+    for (let i = 0; i < 32; i++) {
+      barcodeCtx.fillStyle = bits[i] ? '#ffffff' : '#101010';
+      barcodeCtx.fillRect((i + 2) * cellW + 1, 4, cellW - 2, h - 8);
+    }
+
+    // Right anchors
+    barcodeCtx.fillStyle = '#00ffff';
+    barcodeCtx.fillRect(34 * cellW, 4, cellW, h - 8);
+    barcodeCtx.fillStyle = '#ff00ff';
+    barcodeCtx.fillRect(35 * cellW, 4, cellW, h - 8);
+  }
+
+  // ── Background load generator ──
+  let scrollOffset = 0;
+  let prngState = 0x12345678;
+  function nextRand() {
+    prngState ^= prngState << 13;
+    prngState ^= prngState >>> 17;
+    prngState ^= prngState << 5;
+    return (prngState >>> 0) / 4294967296;
+  }
+
+  function drawBackground(frameSeq) {
+    const w = bgCanvas.width;
+    const h = bgCanvas.height;
+    if (currentMode === 'cursor-grid') {
+      bgCtx.fillStyle = '#0d1117';
+      bgCtx.fillRect(0, 0, w, h);
+      bgCtx.strokeStyle = '#1f2937';
+      bgCtx.lineWidth = 1;
+      const step = 48;
+      bgCtx.beginPath();
+      for (let x = 0; x < w; x += step) {
+        bgCtx.moveTo(x, 0);
+        bgCtx.lineTo(x, h);
+      }
+      for (let y = 0; y < h; y += step) {
+        bgCtx.moveTo(0, y);
+        bgCtx.lineTo(w, y);
+      }
+      bgCtx.stroke();
+      // Reference circle at center to visually inspect swipe_circle tracking
+      const cx = w / 2;
+      const cy = h / 2;
+      const r = Math.min(w, h) * 0.28;
+      bgCtx.strokeStyle = '#2d4f7c';
+      bgCtx.lineWidth = 2;
+      bgCtx.beginPath();
+      bgCtx.arc(cx, cy, r, 0, Math.PI * 2);
+      bgCtx.stroke();
+      // Moving phase dot so video stream always has controlled light motion
+      const angle = (frameSeq * 0.06) % (Math.PI * 2);
+      bgCtx.fillStyle = '#3fb950';
+      bgCtx.beginPath();
+      bgCtx.arc(cx + Math.cos(angle) * r, cy + Math.sin(angle) * r, 7, 0, Math.PI * 2);
+      bgCtx.fill();
+    } else if (currentMode === 'scroll-60') {
+      bgCtx.fillStyle = '#0d1117';
+      bgCtx.fillRect(0, 0, w, h);
+      scrollOffset = (scrollOffset + 4) % 32;
+      bgCtx.font = '15px ui-monospace, Menlo, monospace';
+      const cols = Math.max(1, Math.floor(w / 460));
+      const rows = Math.ceil(h / 26) + 2;
+      for (let c = 0; c < cols; c++) {
+        const x0 = 18 + c * 460;
+        for (let r = 0; r < rows; r++) {
+          const y = r * 26 - scrollOffset;
+          const lineIdx = frameSeq + r + c * 100;
+          bgCtx.fillStyle = (lineIdx % 2 === 0) ? '#131922' : '#0f141b';
+          bgCtx.fillRect(x0 - 8, y - 16, 444, 24);
+          bgCtx.fillStyle = '#58a6ff';
+          bgCtx.fillText(`L${String(lineIdx % 9999).padStart(4, '0')}`, x0, y);
+          bgCtx.fillStyle = '#c9d1d9';
+          bgCtx.fillText(`fn tick(seq=${frameSeq}, delta=${(lineIdx * 17) % 997}) -> ok;`, x0 + 62, y);
+        }
+      }
+    } else if (currentMode === 'high-entropy') {
+      // High-entropy animated mosaic tiles to push H.264 bitrate & trigger rate/fps adaptation
+      const tile = 32;
+      for (let y = 0; y < h; y += tile) {
+        for (let x = 0; x < w; x += tile) {
+          const v = Math.floor(nextRand() * 255);
+          const hue = ((x * 3 + y * 5 + frameSeq * 11 + v) % 360);
+          bgCtx.fillStyle = `hsl(${hue}, 72%, ${28 + (v % 38)}%)`;
+          bgCtx.fillRect(x, y, tile - 1, tile - 1);
+        }
+      }
+    } else {
+      // static mode
+      bgCtx.fillStyle = '#0d1117';
+      bgCtx.fillRect(0, 0, w, h);
+    }
+  }
+
+  // ── Pointer Trail & Event Queue ──
+  const trail = [];
+  let lastPointer = { x: -1, y: -1, buttons: 0 };
+  let wheelTotal = 0;
+  let pendingEvents = [];
+  let flushing = false;
+
+  function queueEvent(ev) {
+    ev.session = sessionId;
+    pendingEvents.push(ev);
+    if (pendingEvents.length > 2000) {
+      pendingEvents.splice(0, pendingEvents.length - 2000);
+    }
+  }
+
+  async function flushEvents() {
+    if (flushing || pendingEvents.length === 0) return;
+    flushing = true;
+    const batch = pendingEvents.splice(0, 400);
+    try {
+      await fetch('/api/ingest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session: sessionId, events: batch }),
+        keepalive: true,
+      });
+    } catch (_) {
+      // Re-queue on transient error
+      pendingEvents = batch.concat(pendingEvents).slice(-2000);
+    } finally {
+      flushing = false;
+    }
+  }
+  setInterval(flushEvents, 150);
+
+  function recordPointer(type, e) {
+    const rect = cursorCanvas.getBoundingClientRect();
+    const x = Math.round((e.clientX - rect.left) * 10) / 10;
+    const y = Math.round((e.clientY - rect.top) * 10) / 10;
+    const buttons = typeof e.buttons === 'number' ? e.buttons : 0;
+    const hostTsMs = Date.now();
+    lastPointer = { x, y, buttons };
+    trail.push({ x, y, buttons, ts: hostTsMs });
+    if (trail.length > 160) trail.shift();
+
+    hudPtr.textContent = `${Math.round(x)},${Math.round(y)}`;
+    hudBtn.textContent = String(buttons);
+    hudBtnPill.classList.toggle('pressed', buttons !== 0);
+
+    queueEvent({
+      type,
+      hostTsMs,
+      perfMs: Math.round(performance.now() * 100) / 100,
+      x,
+      y,
+      screenX: e.screenX,
+      screenY: e.screenY,
+      buttons,
+      button: e.button,
+      mode: currentMode,
+    });
+  }
+
+  window.addEventListener('pointermove', e => recordPointer('pointermove', e), { passive: true });
+  window.addEventListener('pointerdown', e => recordPointer('pointerdown', e), { passive: true });
+  window.addEventListener('pointerup', e => recordPointer('pointerup', e), { passive: true });
+  window.addEventListener('pointercancel', e => recordPointer('pointercancel', e), { passive: true });
+  window.addEventListener('wheel', e => {
+    wheelTotal += Math.round(e.deltaY);
+    hudWheel.textContent = String(wheelTotal);
+    queueEvent({
+      type: 'wheel',
+      hostTsMs: Date.now(),
+      perfMs: Math.round(performance.now() * 100) / 100,
+      dx: Math.round(e.deltaX * 10) / 10,
+      dy: Math.round(e.deltaY * 10) / 10,
+      scrollTop: scrollBox.scrollTop,
+      mode: currentMode,
+    });
+  }, { passive: true });
+
+  document.addEventListener('selectionchange', () => {
+    const sel = window.getSelection();
+    const text = sel ? sel.toString() : '';
+    hudSel.textContent = String(text.length);
+    queueEvent({
+      type: 'selectionchange',
+      hostTsMs: Date.now(),
+      perfMs: Math.round(performance.now() * 100) / 100,
+      length: text.length,
+      preview: text.slice(0, 80),
+      mode: currentMode,
+    });
+  });
+
+  function drawCursorOverlay() {
+    const w = cursorCanvas.width;
+    const h = cursorCanvas.height;
+    cursorCtx.clearRect(0, 0, w, h);
+
+    if (trail.length > 1) {
+      cursorCtx.lineWidth = 2.5;
+      for (let i = 1; i < trail.length; i++) {
+        const a = trail[i - 1];
+        const b = trail[i];
+        const alpha = i / trail.length;
+        cursorCtx.strokeStyle = b.buttons ? `rgba(248, 81, 73, ${alpha})` : `rgba(88, 166, 255, ${alpha})`;
+        cursorCtx.beginPath();
+        cursorCtx.moveTo(a.x, a.y);
+        cursorCtx.lineTo(b.x, b.y);
+        cursorCtx.stroke();
+      }
+    }
+    if (lastPointer.x >= 0 && lastPointer.y >= 0) {
+      const { x, y, buttons } = lastPointer;
+      cursorCtx.strokeStyle = buttons ? '#f85149' : '#3fb950';
+      cursorCtx.lineWidth = 2;
+      cursorCtx.beginPath();
+      cursorCtx.moveTo(x - 16, y);
+      cursorCtx.lineTo(x + 16, y);
+      cursorCtx.moveTo(x, y - 16);
+      cursorCtx.lineTo(x, y + 16);
+      cursorCtx.stroke();
+      cursorCtx.beginPath();
+      cursorCtx.arc(x, y, buttons ? 9 : 6, 0, Math.PI * 2);
+      cursorCtx.stroke();
+    }
+  }
+
+  // ── Main rAF loop ──
+  let frameSeq = 0;
+  let fpsWindowStart = performance.now();
+  let fpsWindowFrames = 0;
+
+  function tick(now) {
+    frameSeq += 1;
+    const hostMs = Date.now();
+    drawBarcode(frameSeq, hostMs);
+    drawBackground(frameSeq);
+    drawCursorOverlay();
+
+    fpsWindowFrames += 1;
+    const elapsed = now - fpsWindowStart;
+    if (elapsed >= 500) {
+      const fps = (fpsWindowFrames * 1000) / elapsed;
+      hudFps.textContent = fps.toFixed(1);
+      fpsWindowStart = now;
+      fpsWindowFrames = 0;
+      queueEvent({
+        type: 'heartbeat',
+        hostTsMs: hostMs,
+        frameSeq,
+        hostFps: Math.round(fps * 10) / 10,
+        buttons: lastPointer.buttons,
+        mode: currentMode,
+      });
+    }
+    hudFrame.textContent = String(frameSeq);
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+
+  // ── Live control channel via SSE ──
+  function connectControl() {
+    const es = new EventSource('/api/control-stream');
+    es.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'mode' && msg.mode) {
+          setMode(msg.mode);
+        } else if (msg.type === 'reset') {
+          trail.length = 0;
+          wheelTotal = 0;
+          hudWheel.textContent = '0';
+          scrollBox.scrollTop = 0;
+          const sel = window.getSelection();
+          if (sel) sel.removeAllRanges();
+          hudSel.textContent = '0';
+        }
+      } catch (_) {}
+    };
+    es.onerror = () => {
+      es.close();
+      setTimeout(connectControl, 1000);
+    };
+  }
+  connectControl();
+})();
+</script>
+</body>
+</html>

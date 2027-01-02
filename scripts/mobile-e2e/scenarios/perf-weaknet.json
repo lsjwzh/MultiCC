@@ -1,0 +1,61 @@
+{
+  "name": "perf-weaknet",
+  "description": "End-to-end pointer tracking, effective FPS, and weak-network adaptation benchmark",
+  "stages": [
+    {
+      "name": "01-lan-baseline",
+      "profile": "lan-clean",
+      "arenaMode": "cursor-grid",
+      "settleMs": 1200,
+      "recordVideo": true,
+      "actions": [
+        { "type": "swipe_circle", "cx": 0.5, "cy": 0.52, "radiusNorm": 0.22, "durationMs": 3200, "loops": 2.0, "hz": 60 },
+        { "type": "sleep", "ms": 400 },
+        { "type": "swipe_linear", "x0": 0.25, "y0": 0.45, "x1": 0.78, "y1": 0.62, "durationMs": 900, "hz": 60 }
+      ]
+    },
+    {
+      "name": "02-4g-scroll",
+      "profile": "4g-normal",
+      "arenaMode": "scroll-60",
+      "settleMs": 1500,
+      "recordVideo": true,
+      "actions": [
+        { "type": "swipe_circle", "cx": 0.5, "cy": 0.52, "radiusNorm": 0.20, "durationMs": 3200, "loops": 2.0, "hz": 60 }
+      ]
+    },
+    {
+      "name": "03-weak-congested",
+      "profile": "weak-congested",
+      "arenaMode": "high-entropy",
+      "settleMs": 3500,
+      "recordVideo": true,
+      "actions": [
+        { "type": "swipe_circle", "cx": 0.5, "cy": 0.52, "radiusNorm": 0.22, "durationMs": 4000, "loops": 2.0, "hz": 60 }
+      ]
+    },
+    {
+      "name": "04-recovery-to-clean",
+      "profile": "lan-clean",
+      "arenaMode": "scroll-60",
+      "settleMs": 4000,
+      "recordVideo": true,
+      "actions": [
+        { "type": "swipe_circle", "cx": 0.5, "cy": 0.52, "radiusNorm": 0.20, "durationMs": 3000, "loops": 1.5, "hz": 60 }
+      ]
+    },
+    {
+      "name": "05-blackout-no-stuck",
+      "profile": "lan-clean",
+      "arenaMode": "cursor-grid",
+      "settleMs": 800,
+      "recordVideo": false,
+      "actions": [
+        { "type": "long_press_drag", "x0": 0.35, "y0": 0.48, "x1": 0.65, "y1": 0.48, "holdMs": 480, "dragMs": 800, "release": false },
+        { "type": "blackout", "durationMs": 2500 },
+        { "type": "release_all" },
+        { "type": "sleep", "ms": 1200 }
+      ]
+    }
+  ]
+}
