@@ -278,6 +278,9 @@ fn main() {
                     builder.worker_threads(cores.get().min(4));
                 }
             }
+            // Cap blocking threads well below Tokio's default (512) so bursty
+            // spawn_blocking traffic cannot exhaust macOS default NOFILE (256).
+            builder.max_blocking_threads(64);
             let runtime = builder.enable_all().build().expect("tokio runtime");
             let code = runtime.block_on(multicc_gateway::daemon::serve(options));
             std::process::exit(code);

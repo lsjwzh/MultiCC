@@ -40,9 +40,53 @@ struct PooledReader {
     store: TaskStore,
 }
 
-std::thread_local! {
-    static TASK_READER_POOL: std::cell::RefCell<HashMap<PathBuf, PooledReader>> =
-        std::cell::RefCell::new(HashMap::new());
+#[cfg(unix)]
+const MAX_POOLED_READERS_PER_PATH: usize = 4;
+#[cfg(unix)]
+const MAX_POOLED_READERS_TOTAL: usize = 16;
+
+#[cfg(unix)]
+fn task_reader_pool() -> &'static std::sync::Mutex<HashMap<PathBuf, Vec<PooledReader>>> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, Vec<PooledReader>>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+#[cfg(unix)]
+fn take_pooled_reader(file: &Path, identity: StoreIdentity) -> Option<PooledReader> {
+    let mut map = task_reader_pool().lock().ok()?;
+    let matched = if let Some(bucket) = map.get_mut(file) {
+        let mut found = None;
+        while let Some(entry) = bucket.pop() {
+            if entry.identity == identity {
+                found = Some(entry);
+                break;
+            }
+        }
+        let empty = bucket.is_empty();
+        (found, empty)
+    } else {
+        return None;
+    };
+    if matched.1 {
+        map.remove(file);
+    }
+    matched.0
+}
+
+#[cfg(unix)]
+fn return_pooled_reader(file: &Path, entry: PooledReader) {
+    let Ok(mut map) = task_reader_pool().lock() else {
+        return;
+    };
+    let total: usize = map.values().map(Vec::len).sum();
+    if total >= MAX_POOLED_READERS_TOTAL {
+        return;
+    }
+    let bucket = map.entry(file.to_path_buf()).or_default();
+    if bucket.len() < MAX_POOLED_READERS_PER_PATH {
+        bucket.push(entry);
+    }
 }
 mod chat_delivery;
 mod context;
@@ -291,15 +335,7 @@ impl TaskStore {
         }
         let identity = store_identity(file);
         #[cfg(unix)]
-        let cached = identity.and_then(|id| {
-            TASK_READER_POOL.with(|pool| {
-                let mut map = pool.borrow_mut();
-                match map.remove(file) {
-                    Some(entry) if entry.identity == id => Some(entry),
-                    _ => None,
-                }
-            })
-        });
+        let cached = identity.and_then(|id| take_pooled_reader(file, id));
         #[cfg(not(unix))]
         let cached: Option<PooledReader> = None;
 
@@ -326,20 +362,17 @@ impl TaskStore {
         })();
         #[cfg(unix)]
         {
-            if entry
-                .store
-                .db
-                .as_ref()
-                .is_some_and(Connection::is_autocommit)
+            // Only reuse healthy connections; drop errored/half-open handles
+            // (e.g. EMFILE when lazily opening WAL) instead of caching them.
+            if result.is_ok()
+                && entry
+                    .store
+                    .db
+                    .as_ref()
+                    .is_some_and(Connection::is_autocommit)
                 && identity.is_some()
             {
-                TASK_READER_POOL.with(|pool| {
-                    let mut map = pool.borrow_mut();
-                    if map.len() >= 8 {
-                        map.clear();
-                    }
-                    map.insert(file.to_path_buf(), entry);
-                });
+                return_pooled_reader(file, entry);
             }
         }
         result.map(Some)
@@ -1208,5 +1241,84 @@ if !next.is_empty(){s.add_receipt(next,id)?;}},_=>()
             _ => return Err("invalid_task_store_command".into()),
         };
         Ok(out.to_string())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod reader_pool_tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Barrier,
+    };
+
+    fn unique_db(label: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "multicc-task-pool-{}-{}-{}.sqlite",
+            std::process::id(),
+            label,
+            id
+        ))
+    }
+
+    fn cleanup_db(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    fn pooled_count_for(path: &Path) -> usize {
+        task_reader_pool()
+            .lock()
+            .unwrap()
+            .get(path)
+            .map_or(0, Vec::len)
+    }
+
+    #[test]
+    fn pooled_reader_caps_per_path_and_drops_on_error() {
+        let path = unique_db("cap-and-err");
+        let _writer = TaskStore::open(path.to_str().unwrap()).unwrap();
+
+        // Trigger a query error with an empty pool: failed connection must not be cached.
+        let err: Result<()> = TaskStore::with_pooled_reader(&path, |_| Err("boom".into()))
+            .and_then(|opt| opt.unwrap_or(Ok(())));
+        assert!(err.is_err());
+        assert_eq!(pooled_count_for(&path), 0);
+
+        // Concurrent borrows from more threads than MAX_POOLED_READERS_PER_PATH.
+        let workers = MAX_POOLED_READERS_PER_PATH + 4;
+        let barrier = Arc::new(Barrier::new(workers));
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let p = path.clone();
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    TaskStore::with_pooled_reader(&p, |_store| {
+                        b.wait();
+                        Ok(())
+                    })
+                    .unwrap()
+                    .unwrap()
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(pooled_count_for(&path) <= MAX_POOLED_READERS_PER_PATH);
+        assert!(pooled_count_for(&path) > 0);
+
+        // Drain via error path: wait, each call checks out one pooled reader and drops it on error.
+        let before = pooled_count_for(&path);
+        let _ = TaskStore::with_pooled_reader(&path, |_| Err::<(), _>("drop me".into()));
+        assert_eq!(pooled_count_for(&path), before - 1);
+
+        // Clean up global pool entry for this temp file.
+        task_reader_pool().lock().unwrap().remove(&path);
+        cleanup_db(&path);
     }
 }

@@ -107,9 +107,53 @@ struct CachedReadDb {
     conn: Connection,
 }
 
-std::thread_local! {
-    static READ_DB_POOL: std::cell::RefCell<HashMap<PathBuf, CachedReadDb>> =
-        std::cell::RefCell::new(HashMap::new());
+#[cfg(unix)]
+const MAX_READ_DBS_PER_PATH: usize = 4;
+#[cfg(unix)]
+const MAX_READ_DBS_TOTAL: usize = 16;
+
+#[cfg(unix)]
+fn read_db_pool() -> &'static std::sync::Mutex<HashMap<PathBuf, Vec<CachedReadDb>>> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, Vec<CachedReadDb>>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+#[cfg(unix)]
+fn take_read_db(file: &Path, identity: ReadDbIdentity) -> Option<CachedReadDb> {
+    let mut map = read_db_pool().lock().ok()?;
+    let matched = if let Some(bucket) = map.get_mut(file) {
+        let mut found = None;
+        while let Some(entry) = bucket.pop() {
+            if entry.identity == identity {
+                found = Some(entry);
+                break;
+            }
+        }
+        let empty = bucket.is_empty();
+        (found, empty)
+    } else {
+        return None;
+    };
+    if matched.1 {
+        map.remove(file);
+    }
+    matched.0
+}
+
+#[cfg(unix)]
+fn return_read_db(file: &Path, entry: CachedReadDb) {
+    let Ok(mut map) = read_db_pool().lock() else {
+        return;
+    };
+    let total: usize = map.values().map(Vec::len).sum();
+    if total >= MAX_READ_DBS_TOTAL {
+        return;
+    }
+    let bucket = map.entry(file.to_path_buf()).or_default();
+    if bucket.len() < MAX_READ_DBS_PER_PATH {
+        bucket.push(entry);
+    }
 }
 
 fn read_db_identity(file: &Path) -> Result<Option<ReadDbIdentity>> {
@@ -145,14 +189,7 @@ fn with_read_only<T>(file: &Path, f: impl FnOnce(&Connection) -> Result<T>) -> R
         return Err(err("orchestration database not found"));
     };
     #[cfg(unix)]
-    let cached = READ_DB_POOL.with(|pool| {
-        let mut map = pool.borrow_mut();
-        match map.remove(file) {
-            Some(entry) if entry.identity == identity => Some(entry),
-            Some(_) => None,
-            None => None,
-        }
-    });
+    let cached = take_read_db(file, identity);
     #[cfg(not(unix))]
     let cached: Option<CachedReadDb> = None;
 
@@ -166,14 +203,10 @@ fn with_read_only<T>(file: &Path, f: impl FnOnce(&Connection) -> Result<T>) -> R
     let result = f(&entry.conn);
     #[cfg(unix)]
     {
-        if entry.conn.is_autocommit() {
-            READ_DB_POOL.with(|pool| {
-                let mut map = pool.borrow_mut();
-                if map.len() >= 8 {
-                    map.clear();
-                }
-                map.insert(file.to_path_buf(), entry);
-            });
+        // Only reuse healthy connections; drop errored/half-open handles
+        // (e.g. EMFILE when lazily opening WAL) instead of caching them.
+        if result.is_ok() && entry.conn.is_autocommit() {
+            return_read_db(file, entry);
         }
     }
     result
@@ -2290,6 +2323,63 @@ mod schedule_truth_tests {
             Some("D")
         );
 
+        let _ = store.request("close", &json!({}));
+        cleanup_sqlite(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_db_pool_caps_per_path_and_drops_on_error() {
+        use std::sync::Barrier;
+
+        let path = unique_temp_path("pool-cap-and-err");
+        let mut store =
+            Store::open(path.to_str().unwrap(), None, 1000, RetentionPolicy::default()).unwrap();
+
+        let count_for = |p: &Path| {
+            read_db_pool()
+                .lock()
+                .unwrap()
+                .get(p)
+                .map_or(0, Vec::len)
+        };
+
+        // Failed query must drop the connection instead of caching it.
+        let res: Result<()> = with_read_only(&path, |_| Err("boom".into()));
+        assert!(res.is_err());
+        assert_eq!(count_for(&path), 0);
+
+        // Concurrent borrows from more threads than MAX_READ_DBS_PER_PATH.
+        let workers = MAX_READ_DBS_PER_PATH + 4;
+        let barrier = Arc::new(Barrier::new(workers));
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let p = path.clone();
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    with_read_only(&p, |conn| {
+                        let _: i64 = conn
+                            .query_row("SELECT 1", [], |r| r.get(0))
+                            .map_err(err)?;
+                        b.wait();
+                        Ok(())
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(count_for(&path) <= MAX_READ_DBS_PER_PATH);
+        assert!(count_for(&path) > 0);
+
+        // A failing call must drop the checked-out connection rather than returning it.
+        let before = count_for(&path);
+        let _: Result<()> = with_read_only(&path, |_| Err("drop me".into()));
+        assert_eq!(count_for(&path), before - 1);
+
+        read_db_pool().lock().unwrap().remove(&path);
         let _ = store.request("close", &json!({}));
         cleanup_sqlite(&path);
     }
