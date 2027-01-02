@@ -252,6 +252,20 @@ fn trees_equal(worktree: &Path, left: &str, right: &str) -> bool {
     !left_tree.is_empty() && left_tree == right_tree
 }
 
+/// Code returned when the worktree tip moved while a synchronization was in
+/// flight (for example a concurrent commit from the session or user).
+const HEAD_MOVED: &str = "wake_sync_head_moved";
+
+/// The user or an agent can commit in the worktree at any time, independently
+/// of the repository lease. Never mutate a checkout whose live HEAD no longer
+/// matches the OID captured at the start of the synchronization.
+fn head_moved(worktree: &Path, expected: &str) -> bool {
+    match read(worktree, &["rev-parse", "--verify", "HEAD^{commit}"]) {
+        Ok(live) => live != expected,
+        Err(_) => true,
+    }
+}
+
 fn is_clean_merge_commit(worktree: &Path, commit: &str) -> bool {
     let Ok(line) = read(worktree, &["rev-list", "--parents", "-n", "1", commit]) else {
         return false;
@@ -331,6 +345,11 @@ fn all_ahead_equivalent_to_base(worktree: &Path, head: &str, base_oid: &str, ahe
         return false;
     };
     if all != local {
+        return false;
+    }
+    // `ahead` must describe exactly the commits in `base_oid..head`; otherwise
+    // it came from a different (stale) tip and the range is not trustworthy.
+    if all != ahead as usize {
         return false;
     }
     if !all_merges_clean(worktree, base_oid, head) {
@@ -425,6 +444,9 @@ fn align_equivalent_to_base(
     base_oid: &str,
     backup_namespace: &str,
 ) -> Result<String, String> {
+    if head_moved(worktree, head) {
+        return Err(HEAD_MOVED.to_owned());
+    }
     let namespace = if backup_namespace.is_empty() {
         "wake-backups"
     } else {
@@ -432,6 +454,9 @@ fn align_equivalent_to_base(
     };
     let backup = format!("refs/multicc/{namespace}/{branch}/{head}");
     read(worktree, &["update-ref", "--create-reflog", &backup, head])?;
+    if head_moved(worktree, head) {
+        return Err(HEAD_MOVED.to_owned());
+    }
     git(worktree, &["reset", "--keep", base_oid], &BTreeMap::new())?;
     verify_synced(worktree, base_oid)?;
     Ok(backup)
@@ -544,13 +569,17 @@ pub fn synchronize_with_mode(
             ))
         }
     };
+    // Count against the captured `head` OID, not the live `HEAD` ref: a commit
+    // landing between the snapshot and this read would otherwise mix two tips
+    // (wrong `ahead` paired with a stale `head`) and can trick the equivalence
+    // check into resetting away real local commits.
     let counts = read(
         worktree,
         &[
             "rev-list",
             "--left-right",
             "--count",
-            &format!("HEAD...{base_oid}"),
+            &format!("{head}...{base_oid}"),
         ],
     )?;
     let counts: Vec<_> = counts.split_whitespace().collect();
@@ -563,6 +592,16 @@ pub fn synchronize_with_mode(
     let behind = counts[1]
         .parse::<u64>()
         .map_err(|_| "wake_sync_git_failed".to_owned())?;
+    if head_moved(worktree, &head) {
+        return Ok(outcome(
+            "skipped",
+            Some(HEAD_MOVED),
+            None,
+            Some(base),
+            ahead,
+            behind,
+        ));
+    }
     if behind == 0 {
         if ahead > 0
             && read(
@@ -578,16 +617,26 @@ pub fn synchronize_with_mode(
             && trees_equal(worktree, &head, &base_oid)
             && all_ahead_equivalent_to_base(worktree, &head, &base_oid, ahead)
         {
-            let backup =
-                align_equivalent_to_base(worktree, branch, &head, &base_oid, backup_namespace)?;
-            return Ok(outcome(
-                "fast_forward",
-                None,
-                Some(backup),
-                Some(base),
-                ahead,
-                0,
-            ));
+            if head_moved(worktree, &head) {
+                return Ok(outcome(
+                    "skipped",
+                    Some(HEAD_MOVED),
+                    None,
+                    Some(base),
+                    ahead,
+                    0,
+                ));
+            }
+            return Ok(
+                match align_equivalent_to_base(worktree, branch, &head, &base_oid, backup_namespace)
+                {
+                    Ok(backup) => outcome("fast_forward", None, Some(backup), Some(base), ahead, 0),
+                    Err(err) if err == HEAD_MOVED => {
+                        outcome("skipped", Some(HEAD_MOVED), None, Some(base), ahead, 0)
+                    }
+                    Err(err) => return Err(err),
+                },
+            );
         }
         return Ok(outcome("current", None, None, Some(base), ahead, 0));
     }
@@ -622,6 +671,16 @@ pub fn synchronize_with_mode(
         ));
     }
     if ahead == 0 {
+        if head_moved(worktree, &head) {
+            return Ok(outcome(
+                "skipped",
+                Some(HEAD_MOVED),
+                None,
+                Some(base),
+                ahead,
+                behind,
+            ));
+        }
         git(
             worktree,
             &["merge", "--ff-only", &base_oid],
@@ -672,21 +731,47 @@ pub fn synchronize_with_mode(
     // idle), align cleanly to `base_oid` even in background `FastForwardOnly`
     // mode, saving a durable backup ref first.
     if all_ahead_equivalent_to_base(worktree, &head, &base_oid, ahead) {
-        let backup =
-            align_equivalent_to_base(worktree, branch, &head, &base_oid, backup_namespace)?;
-        return Ok(outcome(
-            "fast_forward",
-            None,
-            Some(backup),
-            Some(base),
-            ahead,
-            behind,
-        ));
+        if head_moved(worktree, &head) {
+            return Ok(outcome(
+                "skipped",
+                Some(HEAD_MOVED),
+                None,
+                Some(base),
+                ahead,
+                behind,
+            ));
+        }
+        return Ok(
+            match align_equivalent_to_base(worktree, branch, &head, &base_oid, backup_namespace) {
+                Ok(backup) => outcome(
+                    "fast_forward",
+                    None,
+                    Some(backup),
+                    Some(base),
+                    ahead,
+                    behind,
+                ),
+                Err(err) if err == HEAD_MOVED => {
+                    outcome("skipped", Some(HEAD_MOVED), None, Some(base), ahead, behind)
+                }
+                Err(err) => return Err(err),
+            },
+        );
     }
     if mode == SyncMode::FastForwardOnly {
         return Ok(outcome(
             "skipped",
             Some("auto_sync_ahead_requires_rebase"),
+            None,
+            Some(base),
+            ahead,
+            behind,
+        ));
+    }
+    if head_moved(worktree, &head) {
+        return Ok(outcome(
+            "skipped",
+            Some(HEAD_MOVED),
             None,
             Some(base),
             ahead,
@@ -701,6 +786,16 @@ pub fn synchronize_with_mode(
     };
     let backup = format!("refs/multicc/{namespace}/{branch}/{head}");
     read(worktree, &["update-ref", "--create-reflog", &backup, &head])?;
+    if head_moved(worktree, &head) {
+        return Ok(outcome(
+            "skipped",
+            Some(HEAD_MOVED),
+            Some(backup),
+            Some(base),
+            ahead,
+            behind,
+        ));
+    }
     // Only pass `--rebase-merges` when a merge commit in `base_oid..HEAD`
     // carries non-trivial merge edits; clean merges from an older `main`
     // topology linearize cleanly without leaving empty ghost merge commits.
@@ -1076,6 +1171,42 @@ mod tests {
         assert_eq!(
             fs::read_to_string(wt.join("local.txt")).unwrap(),
             "local-change\n"
+        );
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn stale_head_snapshot_cannot_align_away_a_concurrent_commit() {
+        let (repo, wt) = init_repo_with_worktree("stale-head", "multicc/stale");
+        let initial = git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        // The sync captured `head = initial` before this commit landed, while a
+        // live count against HEAD would report ahead = 1. The equivalence check
+        // must reject the inconsistent pair instead of reporting the empty
+        // `initial..initial` range as "equivalent".
+        fs::write(wt.join("feature.txt"), "feat\n").unwrap();
+        git_ok(&wt, &["add", "feature.txt"]);
+        git_ok(&wt, &["commit", "-m", "worktree feat"]);
+        let feature = git_ok(&wt, &["rev-parse", "HEAD"]);
+
+        assert!(!all_ahead_equivalent_to_base(&wt, &initial, &initial, 1));
+
+        // Alignment also refuses to touch a checkout whose live HEAD moved past
+        // the captured snapshot, keeping the commit reachable from the branch.
+        let err = align_equivalent_to_base(
+            &wt,
+            "multicc/stale",
+            &initial,
+            &initial,
+            "auto-sync-backups",
+        )
+        .unwrap_err();
+        assert_eq!(err, HEAD_MOVED);
+        assert_eq!(git_ok(&wt, &["rev-parse", "HEAD"]), feature);
+        assert_eq!(
+            git_ok(&wt, &["rev-list", "--left-right", "--count", "HEAD...main"]),
+            "1\t0"
         );
 
         let _ = fs::remove_dir_all(&repo);

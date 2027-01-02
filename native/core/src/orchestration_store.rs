@@ -122,23 +122,19 @@ fn read_db_pool() -> &'static std::sync::Mutex<HashMap<PathBuf, Vec<CachedReadDb
 #[cfg(unix)]
 fn take_read_db(file: &Path, identity: ReadDbIdentity) -> Option<CachedReadDb> {
     let mut map = read_db_pool().lock().ok()?;
-    let matched = if let Some(bucket) = map.get_mut(file) {
-        let mut found = None;
-        while let Some(entry) = bucket.pop() {
-            if entry.identity == identity {
-                found = Some(entry);
-                break;
-            }
+    let bucket = map.get_mut(file)?;
+    let mut found = None;
+    while let Some(entry) = bucket.pop() {
+        if entry.identity == identity {
+            found = Some(entry);
+            break;
         }
-        let empty = bucket.is_empty();
-        (found, empty)
-    } else {
-        return None;
-    };
-    if matched.1 {
+    }
+    let empty = bucket.is_empty();
+    if empty {
         map.remove(file);
     }
-    matched.0
+    found
 }
 
 #[cfg(unix)]
