@@ -371,7 +371,8 @@ pub(super) async fn prepare_turn(
             reference_seed.insert_str(0, &checkpoint.as_str_lossy());
         }
     } else if switched_agy_account {
-        let checkpoint = super::turn_execute::build_agy_recovery_checkpoint_prefix(
+        let checkpoint = super::turn_execute::build_native_recovery_checkpoint_prefix(
+            "agy".to_owned(),
             state.stored.history_path.clone(),
             state.stored.record.clone(),
             turn_id.clone(),

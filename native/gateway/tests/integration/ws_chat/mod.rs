@@ -273,6 +273,20 @@ while IFS= read -r line; do
         *'"type":"user"'*'"text":"fail"'*)
             printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["fixture upstream timeout"]}'
             ;;
+        *'"type":"user"'*'missing-resume-test'*)
+            if [ "$resume" = yes ]; then
+                printf '%s
+' '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found with session ID: 14416f6b-517b-462a-9014-de7a117be276"]}'
+                exit 1
+            fi
+            printf '%s' "$line" > "$HOME/claude-recovered-prompt"
+            printf '%s
+' '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"已新建 Claude 会话"}}}'
+            printf '%s
+' '{"type":"assistant","message":{"content":[{"type":"text","text":"已新建 Claude 会话"}]}}'
+            printf '%s
+' '{"type":"result","subtype":"success","is_error":false,"result":"已新建 Claude 会话","usage":{"input_tokens":7,"output_tokens":4}}'
+            ;;
         *'"type":"user"'*'"text":"session-in-use-test"'*)
             if [ "$resume" = no ]; then
                 printf 'Error: Session ID 14416f6b-517b-462a-9014-de7a117be276 is already in use.\n' >&2
@@ -1796,16 +1810,19 @@ async fn native_codex_chat_persists_the_thread_reconnects_and_cancels_without_no
     ] {
         native_frame(&mut missing, frame).await;
     }
-    let error = native_frame(&mut missing, "error").await;
-    assert!(error["error"]
+    let warning = native_frame(&mut missing, "system").await;
+    assert_eq!(warning["subtype"], "warning");
+    assert!(warning["message"]
         .as_str()
         .unwrap()
-        .contains("no rollout found for thread id"));
+        .contains("Codex 原生会话记录不存在或已失效"));
+    let assistant = native_frame(&mut missing, "assistant").await;
+    assert_eq!(assistant["message"]["content"][0]["text"], "首次回复");
     assert_eq!(
-        native_frame(&mut missing, "provider_route_event").await["routePhase"],
-        "failed"
+        until(&mut missing, "provider_route_event").await["routePhase"],
+        "succeeded"
     );
-    native_frame(&mut missing, "stream_end").await;
+    until(&mut missing, "stream_end").await;
     let records =
         multicc_core::durable_state::load_or_recover(&gateway.state.join("sessions.json"))
             .unwrap()
@@ -1817,7 +1834,7 @@ async fn native_codex_chat_persists_the_thread_reconnects_and_cancels_without_no
         .iter()
         .find(|record| record["id"] == "codex-missing")
         .unwrap();
-    assert_eq!(stored["cliSessionId"], "missing-fixture-thread");
+    assert_eq!(stored["cliSessionId"], "codex-fixture-thread");
 }
 
 #[cfg(unix)]
