@@ -29,6 +29,7 @@ use crate::egress_plugin::{parse_egress_binding, EgressBinding};
 use crate::provider_store;
 use crate::state_file;
 
+pub mod host_login;
 pub mod win_cred;
 
 const CLI: &str = "agy";
@@ -224,6 +225,8 @@ pub fn set_active(home: &Path, id: Option<&str>) -> Result<(), String> {
     let file = active_file(home);
     let id = id.map(str::trim).filter(|id| !id.is_empty());
     let Some(id) = id else {
+        // 切回本机 agy 登录：先把宿主终端登录恢复成切换前的样子，再清掉全局钉选。
+        host_login::activate(home, None)?;
         let _ = win_cred::activate_slot(&account_root(home), None);
         return remove_if_present(&file);
     };
@@ -235,6 +238,8 @@ pub fn set_active(home: &Path, id: Option<&str>) -> Result<(), String> {
         _ => return Err("unknown account".to_owned()),
     }
     if get_remote_account(home, id).is_none() {
+        // 本机隔离账号：同时切换宿主终端里 `agy` 使用的登录态。
+        host_login::activate(home, Some(id))?;
         let _ = win_cred::activate_slot(&account_root(home), Some(id));
     }
     state_file::write_json_atomic(&file, &json!({ "id": id })).map_err(|err| err.to_string())
@@ -249,6 +254,7 @@ pub fn active_home(home: &Path) -> Option<PathBuf> {
         return None;
     }
     prepare_account_storage(home, &id, &dir);
+    host_login::reconcile_if_needed(home, &id);
     Some(dir)
 }
 
@@ -682,7 +688,12 @@ pub fn mark_login_verified(home: &Path, id: &str, email: Option<&str>) -> Result
     if let Some(email) = email.map(str::trim).filter(|mail| !mail.is_empty()) {
         obj.insert("loginEmail".to_owned(), json!(email));
     }
-    state_file::write_json_atomic(&path, &record).map_err(|err| err.to_string())
+    state_file::write_json_atomic(&path, &record).map_err(|err| err.to_string())?;
+    // 当前账号重新登录/刷新后，宿主终端的登录副本也同步到最新凭据。
+    if active_id(home).as_deref() == Some(id) {
+        let _ = host_login::activate(home, Some(id));
+    }
+    Ok(())
 }
 
 /// Smart routing gives every agy account a line of its own, the way each
@@ -1414,6 +1425,11 @@ pub fn delete_account(home: &Path, id: &str) -> Result<(), String> {
     let meta = meta_file(home, id).ok_or("invalid account id")?;
     if !meta.is_file() && !dir.is_dir() {
         return Err("unknown account".to_owned());
+    }
+    if active_id(home).as_deref() == Some(id) {
+        // 先恢复宿主原有 agy 登录，避免终端停在已删除账号的凭据上。
+        host_login::activate(home, None)?;
+        let _ = win_cred::activate_slot(&account_root(home), None);
     }
     win_cred::release_deleted_owner(&account_root(home), id);
     if dir.is_dir() {

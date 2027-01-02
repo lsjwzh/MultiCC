@@ -222,16 +222,22 @@
       select.setAttribute('aria-label', cliName('agy'));
       const localOpt = make('option', t('airOfficialAcctAgyLocal'));
       localOpt.value = '__local__';
+      if (agyState.local && agyState.local.disabled) localOpt.disabled = true;
       select.append(localOpt);
       for (const acct of agyState.accounts || []) {
         const opt = make('option', acct.label || acct.email || acct.id.slice(0, 6));
         opt.value = acct.id;
         select.append(opt);
       }
-      select.value = activeId || '__local__';
+      let currentVal = activeId || '__local__';
+      select.value = currentVal;
       select.onchange = async () => {
-        if (select.value === '__local__') await onDeactivateAgy();
-        else await onActivateAgy(select.value);
+        const picked = select.value;
+        const ok = picked === '__local__'
+          ? await onDeactivateAgy()
+          : await onActivateAgy(picked);
+        if (ok === false) select.value = currentVal;
+        else currentVal = picked;
       };
       const agyHint = make('span', t(activeId ? 'airLocalCliHintDirect' : 'airLocalCliHintNative'), 'air-local-cli-hint');
       const agyPath = make('span', localCliPath(localCli, 'agy'), 'air-local-cli-path');

@@ -683,3 +683,186 @@ fn agy_account_lines_have_their_own_ids() {
     assert_eq!(line_account("agy-native:agy:not-an-account"), None);
     assert_eq!(line_account("claude-official-008c8b7ced2cdeb9"), None);
 }
+
+#[test]
+fn switching_active_account_syncs_host_terminal_login_and_restores_on_deactivate() {
+    let home = temp_home("host-sync");
+    // 宿主终端原有登录态。
+    write(
+        &home.join(".gemini/google_accounts.json"),
+        &json!({"active":"host@example.com"}),
+    );
+    write(
+        &home.join(".gemini/oauth_creds.json"),
+        &json!({"access_token":"host-token"}),
+    );
+    fs::create_dir_all(home.join(".gemini/antigravity-cli/cache")).unwrap();
+    fs::write(
+        home.join(".gemini/antigravity-cli/antigravity-oauth-token"),
+        b"{\"token\":\"host\"}",
+    )
+    .unwrap();
+    fs::write(
+        home.join(".gemini/antigravity-cli/cache/acp-auth-state.json"),
+        b"{\"methodId\":\"oauth-personal\"}",
+    )
+    .unwrap();
+
+    let read_json = |path: &Path| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+
+    let a = create_account(&home, "账号 A", "created").unwrap();
+    let a_id = a["id"].as_str().unwrap();
+    let a_dir = account_home(&home, a_id).unwrap();
+    write(
+        &a_dir.join(".gemini/google_accounts.json"),
+        &json!({"active":"a@example.com"}),
+    );
+    write(
+        &a_dir.join(".gemini/antigravity-cli/antigravity-oauth-token"),
+        &json!({"token":"a"}),
+    );
+
+    let b = create_account(&home, "账号 B", "created").unwrap();
+    let b_id = b["id"].as_str().unwrap();
+    let b_dir = account_home(&home, b_id).unwrap();
+    write(
+        &b_dir.join(".gemini/oauth_creds.json"),
+        &json!({"access_token":"b-token"}),
+    );
+
+    // 切到 A：宿主文件换成 A 的；A 没有的文件从宿主清掉，不残留旧账号登录。
+    set_active(&home, Some(a_id)).unwrap();
+    assert_eq!(
+        read_json(&home.join(".gemini/google_accounts.json"))["active"],
+        "a@example.com"
+    );
+    assert_eq!(
+        read_json(&home.join(".gemini/antigravity-cli/antigravity-oauth-token"))["token"],
+        "a"
+    );
+    assert!(!home.join(".gemini/oauth_creds.json").exists());
+    assert!(!home
+        .join(".gemini/antigravity-cli/cache/acp-auth-state.json")
+        .exists());
+    assert!(host_login::has_backup(&home));
+
+    // 再切到 B：备份仍是宿主原始登录，不被 A 覆盖。
+    set_active(&home, Some(b_id)).unwrap();
+    assert_eq!(
+        read_json(&home.join(".gemini/oauth_creds.json"))["access_token"],
+        "b-token"
+    );
+    assert!(!home.join(".gemini/google_accounts.json").exists());
+    assert!(host_login::has_backup(&home));
+
+    // 切回本机 agy 登录：宿主文件恢复原样，备份清除。
+    set_active(&home, None).unwrap();
+    assert_eq!(
+        read_json(&home.join(".gemini/google_accounts.json"))["active"],
+        "host@example.com"
+    );
+    assert_eq!(
+        read_json(&home.join(".gemini/oauth_creds.json"))["access_token"],
+        "host-token"
+    );
+    assert_eq!(
+        read_json(&home.join(".gemini/antigravity-cli/antigravity-oauth-token"))["token"],
+        "host"
+    );
+    assert!(home
+        .join(".gemini/antigravity-cli/cache/acp-auth-state.json")
+        .is_file());
+    assert!(!host_login::has_backup(&home));
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn switching_active_account_swaps_host_macos_keychain_and_restores_backup() {
+    let home = temp_home("host-kc-sync");
+    let kc_dir = home.join("Library/Keychains");
+    fs::create_dir_all(&kc_dir).unwrap();
+    let kc = kc_dir.join("login.keychain-db");
+    assert!(std::process::Command::new("/usr/bin/security")
+        .args(["create-keychain", "-p", ""])
+        .arg(&kc)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("/usr/bin/security")
+        .args(["unlock-keychain", "-p", ""])
+        .arg(&kc)
+        .status()
+        .unwrap()
+        .success());
+
+    let add = |target_home: &Path, secret: &str| {
+        let status = std::process::Command::new("/usr/bin/security")
+            .args([
+                "add-generic-password",
+                "-U",
+                "-s",
+                KEYCHAIN_SERVICE,
+                "-a",
+                KEYCHAIN_ACCOUNT,
+                "-w",
+                secret,
+            ])
+            .env("HOME", target_home)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    let read = |target_home: &Path| -> Option<String> {
+        let out = std::process::Command::new("/usr/bin/security")
+            .args([
+                "find-generic-password",
+                "-s",
+                KEYCHAIN_SERVICE,
+                "-a",
+                KEYCHAIN_ACCOUNT,
+                "-w",
+            ])
+            .env("HOME", target_home)
+            .output()
+            .unwrap();
+        if !out.status.success() {
+            return None;
+        }
+        Some(
+            String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(&['\r', '\n'][..])
+                .to_owned(),
+        )
+    };
+
+    add(&home, "go-keyring-base64:host-secret");
+    let a = create_account(&home, "账号 A", "created").unwrap();
+    let a_id = a["id"].as_str().unwrap();
+    let a_dir = account_home(&home, a_id).unwrap();
+    add(&a_dir, "go-keyring-base64:account-a");
+    let b = create_account(&home, "账号 B", "created").unwrap();
+    let b_id = b["id"].as_str().unwrap();
+    let b_dir = account_home(&home, b_id).unwrap();
+    add(&b_dir, "go-keyring-base64:account-b");
+
+    // 切到 A：宿主钥匙串换成 A 的凭据，A 自己的隔离钥匙串保持不变。
+    set_active(&home, Some(a_id)).unwrap();
+    assert_eq!(read(&home).as_deref(), Some("go-keyring-base64:account-a"));
+    assert_eq!(read(&a_dir).as_deref(), Some("go-keyring-base64:account-a"));
+
+    // 再切到 B：宿主钥匙串跟到 B。
+    set_active(&home, Some(b_id)).unwrap();
+    assert_eq!(read(&home).as_deref(), Some("go-keyring-base64:account-b"));
+
+    // 切回本机 agy 登录：恢复宿主原始钥匙串凭据。
+    set_active(&home, None).unwrap();
+    assert_eq!(
+        read(&home).as_deref(),
+        Some("go-keyring-base64:host-secret")
+    );
+    assert!(!host_login::has_backup(&home));
+    let _ = fs::remove_dir_all(&home);
+}
