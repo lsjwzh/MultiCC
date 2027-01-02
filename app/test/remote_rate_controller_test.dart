@@ -215,6 +215,10 @@ void main() {
     final c = RemoteRateController(clock: () => now);
     expect(c.tick(0), 2000);
     expect(c.fpsCapToSend(0), 30);
+    // 5 秒前的基线：准时到达，作为「时钟偏移 + 空链路」的零点。
+    for (var i = 0; i < 5; i++) {
+      _frame(c, i * 100 - 5000, 0, 1000);
+    }
     for (var i = 1; i <= 10; i++) {
       _frame(c, i * 100, 400, 50000);
     }
