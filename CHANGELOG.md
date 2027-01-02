@@ -7,7 +7,8 @@ All notable changes to MultiCC are documented in this file.
 - Fix missing voice panel CSS in the collapsed Air composer state that caused the page to clip into a large blue circle, align the Web Chat and Air voice composer HUD and refine panel styles with real-time streaming dictation, and restore missing terminal voice localization keys (`termVhInsertTitle`, `termInsert`, `voiceTranscribeDone`) in the generated i18n catalog.
 - Auto-align equivalent ghost divergence, drop clean ghost merges, and add a per-session `autoSync` toggle across the Rust core/gateway, Web Chat, and Flutter client (`2.50.37+241`).
 - Report live Air terminal session state and inject configured Claude provider settings into terminal launches.
-- Improve turn progress live tracing, settled history snapshots, and turn-explain summaries across the Rust core/gateway, Web Chat, and Flutter client (`2.50.37+241`).
+- Improve turn progress live tracing, settled history snapshots, turn-progress card presentation, and turn-explain summaries across the Rust core/gateway, Web Chat, and Flutter client (`2.50.37+241`).
+- Detect missing or expired native CLI sessions across supported CLIs and recover turn execution cleanly without dropping user turns.
 
 ## v2.27.33 - Remote screen control and queued message reliability (2027-01-01)
 
