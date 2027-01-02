@@ -377,7 +377,9 @@ fn build_user_prompt(ctx: &Value) -> String {
         .filter(|s| !s.is_empty())
     {
         if total == 0 && ctx["isStreaming"] != true {
-            out.push_str("\n（本轮无工具调用，请将下方最终回复提炼成非技术人员一眼看懂的几句话总结）\n");
+            out.push_str(
+                "\n（本轮无工具调用，请将下方最终回复提炼成非技术人员一眼看懂的几句话总结）\n",
+            );
         }
         out.push_str(&format!("\n【已有正文输出片段】\n{reply}\n"));
     }

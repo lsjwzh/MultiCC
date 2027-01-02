@@ -2025,7 +2025,9 @@ mod tests {
             }),
             1000.0,
         );
-        let settled = trace.settled_snapshot(1500.0, false).expect("settled snapshot");
+        let settled = trace
+            .settled_snapshot(1500.0, false)
+            .expect("settled snapshot");
         assert_eq!(settled["runningTools"], 0);
         assert_eq!(settled["completedTools"], 1);
         assert_eq!(settled["entries"][0]["status"], "done");
@@ -2055,6 +2057,9 @@ mod tests {
         assert_eq!(from_history["totalTools"], 1);
         assert_eq!(from_history["completedTools"], 1);
         assert_eq!(from_history["runningTools"], 0);
-        assert!(from_history["thought"].as_str().unwrap().contains("历史工具重建摘要"));
+        assert!(from_history["thought"]
+            .as_str()
+            .unwrap()
+            .contains("历史工具重建摘要"));
     }
 }
