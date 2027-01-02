@@ -92,6 +92,7 @@ pub(super) fn preview(mut row: Value) -> (Value, usize) {
         "partial",
         "cancelled",
         "error",
+        "turnProgress",
         "content",
         "tools",
     ] {

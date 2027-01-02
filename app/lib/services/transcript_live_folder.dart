@@ -567,9 +567,6 @@ class TranscriptLiveFolder {
   void finishStreaming() {
     if (currentMsg != null) {
       currentMsg!.isStreaming = false;
-      if (currentMsg!.content.trim().isNotEmpty) {
-        currentMsg!.turnProgress = null;
-      }
       for (final tc in currentMsg!.toolCalls) {
         tc.isDone = true;
       }

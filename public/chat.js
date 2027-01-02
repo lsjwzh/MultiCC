@@ -553,6 +553,10 @@ updateCwdDisplay(_cwd);
 // Pure state/usage planning lives outside the DOM host. The initial WS page is
 // accepted once; older pages are fetched by the host from the returned cursor.
 const chatHistoryStore = window.MultiCCChatHistoryStore.createHistoryStore();
+window.MultiCCChatTurnExplain?.configure?.({
+  getSessionId: () => _sessionName,
+  withToken,
+});
 const chatHistoryView = window.MultiCCChatHistoryView.createHistoryView({
   document,
   messagesEl,
