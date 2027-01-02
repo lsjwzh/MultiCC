@@ -454,14 +454,14 @@ impl EmployeeStore {
                     .map_err(|e| EmployeeError::Storage(format!("创建数据目录失败：{e}")))?;
             }
         }
-        // 只有全新物理库才入职默认员工；复用同一文件（重启、复查、归档后重开）
-        // 不再种子，避免用户删除的默认员工被复活。`:memory:` 路径视同内存库，不种。
-        let fresh_file = !path.exists() && path.as_os_str() != std::ffi::OsStr::new(":memory:");
+        // 对未打 `defaults_seeded_v1` 标记的物理库执行一次性默认员工补种；
+        // `:memory:` 路径视同内存库，不种。
+        let is_file_db = path.as_os_str() != std::ffi::OsStr::new(":memory:");
         let conn = Connection::open(path)
             .map_err(|e| EmployeeError::Storage(format!("打开 employees.sqlite 失败：{e}")))?;
-        let store = Self::init_conn(conn)?;
-        if fresh_file {
-            defaults::seed(&store.conn)?;
+        let mut store = Self::init_conn(conn)?;
+        if is_file_db {
+            defaults::seed_if_needed(&mut store.conn)?;
         }
         #[cfg(unix)]
         {
