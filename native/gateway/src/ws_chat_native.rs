@@ -380,7 +380,7 @@ impl Host {
             // which has no server id yet (or a composite shell id whose raw
             // half hasn't been written). Explain the running turn instead of
             // claiming there is nothing to explain.
-            return state.active.as_ref().map(|active| live_context(active));
+            return state.active.as_ref().map(live_context);
         };
         let row = &state.stored.messages[idx];
         let tools_val = row
