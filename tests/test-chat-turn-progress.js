@@ -148,9 +148,17 @@ test('turnProgress renders phase, thought, entries and outcomes without HTML par
     entries: [],
   }), '正在执行验证 · 运行 Rust 测试 (live_trace)');
 
-  // Settling with final text keeps the panel as the completed-turn summary.
+  // Settling with final text keeps the panel as a compact collapsed summary that expands on click.
   turnProgress.settleTurnProgress(doc, content, true);
-  assert.ok(content.querySelector('.turn-progress-live')?.classList.contains('is-settled'));
+  const settledPanel = content.querySelector('.turn-progress-live');
+  assert.ok(settledPanel?.classList.contains('is-settled'));
+  assert.ok(settledPanel?.classList.contains('is-collapsed'));
+  assert.equal(settledPanel.querySelector('.turn-progress-toggle')?.textContent, '▸');
+  settledPanel.querySelector('.turn-progress-head').onclick({});
+  assert.equal(settledPanel.classList.contains('is-collapsed'), false);
+  assert.equal(settledPanel.querySelector('.turn-progress-toggle')?.textContent, '▾');
+  settledPanel.querySelector('.turn-progress-head').onclick({});
+  assert.equal(settledPanel.classList.contains('is-collapsed'), true);
 });
 
 test('tool-stack summary stays running during streaming-dot even between tool calls, then settles on finishStreaming', () => {
@@ -396,6 +404,7 @@ test('history replay preserves settled summary card from turnProgress or tools, 
     });
     const histCard = withProgress.querySelector('.turn-progress-live');
     assert.ok(histCard?.classList.contains('is-settled'));
+    assert.ok(histCard?.classList.contains('is-collapsed'));
     assert.equal(histCard.querySelector('.turn-explain-btn')?.textContent, '说人话');
     assert.equal(withProgress.querySelector('.turn-explain-settled-row'), null, 'no duplicate button when progress card is shown');
 
@@ -411,6 +420,7 @@ test('history replay preserves settled summary card from turnProgress or tools, 
     });
     const fallbackCard = toolsOnly.querySelector('.turn-progress-live');
     assert.ok(fallbackCard?.classList.contains('is-settled'));
+    assert.ok(fallbackCard?.classList.contains('is-collapsed'));
     assert.equal(fallbackCard.querySelector('.turn-explain-btn')?.textContent, '说人话');
 
     // 3. Historical pure-text assistant message (no tools, no turnProgress) -> compact settled 说人话 row.

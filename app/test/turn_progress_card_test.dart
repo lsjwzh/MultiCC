@@ -211,6 +211,19 @@ void main() {
     expect(find.text('已完成项目检查。'), findsOneWidget);
     expect(find.text('执行过程摘要'), findsOneWidget);
     expect(find.text('说人话'), findsOneWidget);
+    // Settled card starts collapsed so it doesn't occupy vertical space.
+    expect(find.text('运行检查'), findsNothing);
+    expect(find.text('检查结果已汇总'), findsNothing);
+
+    // Tapping the header expands the details, and tapping again collapses them.
+    await tester.tap(find.text('执行过程摘要'));
+    await tester.pump();
+    expect(find.text('运行检查'), findsOneWidget);
+    expect(find.text('检查结果已汇总'), findsOneWidget);
+
+    await tester.tap(find.text('执行过程摘要'));
+    await tester.pump();
+    expect(find.text('运行检查'), findsNothing);
   });
 
   testWidgets('settled pure-text assistant bubble exposes 说人话 button and TranscriptLiveFolder preserves turnProgress', (

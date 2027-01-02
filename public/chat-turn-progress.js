@@ -98,9 +98,12 @@
       }
     }
 
+    const hasDetails = Boolean(p.thought || p.entries.length);
+    const collapsed = settled && hasDetails && panel.dataset?.settledUserExpanded !== '1';
     const classes = ['turn-progress-live', `phase-${p.phase || 'running'}`];
     if (p.failedTools > 0) classes.push('has-errors');
     if (settled) classes.push('is-settled');
+    if (collapsed) classes.push('is-collapsed');
     panel.className = classes.join(' ');
     panel._multiccProgress = p;
 
@@ -119,6 +122,29 @@
     head.appendChild(dot);
     head.appendChild(stage);
     if (meta.textContent) head.appendChild(meta);
+
+    let toggleEl = null;
+    if (settled && hasDetails) {
+      toggleEl = document.createElement('span');
+      toggleEl.className = 'turn-progress-toggle';
+      toggleEl.textContent = collapsed ? '▸' : '▾';
+      head.title = '点击展开或收起执行过程';
+      head.setAttribute?.('aria-expanded', collapsed ? 'false' : 'true');
+      head.onclick = (e) => {
+        const target = e?.target;
+        if (target && (target.classList?.contains('turn-explain-btn') || target.closest?.('.turn-explain-btn'))) {
+          return;
+        }
+        const nextCollapsed = !panel.classList.contains('is-collapsed');
+        panel.classList.toggle('is-collapsed', nextCollapsed);
+        if (panel.dataset) {
+          if (nextCollapsed) delete panel.dataset.settledUserExpanded;
+          else panel.dataset.settledUserExpanded = '1';
+        }
+        toggleEl.textContent = nextCollapsed ? '▸' : '▾';
+        head.setAttribute?.('aria-expanded', nextCollapsed ? 'false' : 'true');
+      };
+    }
 
     const explainApi = (typeof window !== 'undefined' && window.MultiCCChatTurnExplain)
       || (typeof globalThis !== 'undefined' && globalThis.MultiCCChatTurnExplain)
@@ -140,6 +166,7 @@
       });
       if (explainBtn) head.appendChild(explainBtn);
     }
+    if (toggleEl) head.appendChild(toggleEl);
     directChildByClass(contentEl, 'turn-explain-settled-row')?.remove();
 
     const children = [head];
