@@ -293,6 +293,24 @@ impl Active {
     }
 }
 
+/// Candidate raw message ids for a client-supplied message id.
+///
+/// Task-shell views address bubbles with a composite `<sourceSessionId>:<messageId>`
+/// id (see `ChatShellView.record` / `chat-shell-entry.js`), while persisted
+/// transcript rows only carry the raw `<messageId>`. Try the exact value first,
+/// then the part after the first colon.
+pub(crate) fn message_id_candidates(raw: &str) -> Vec<&str> {
+    let trimmed = raw.trim();
+    let mut out = vec![trimmed];
+    if let Some((_, tail)) = trimmed.split_once(':') {
+        let tail = tail.trim();
+        if !tail.is_empty() && tail != trimmed {
+            out.push(tail);
+        }
+    }
+    out
+}
+
 impl Host {
     pub(crate) async fn role_usage_snapshot(&self, id: &str) -> Option<Value> {
         self.role_snapshots.lock().await.get(id).cloned()
@@ -320,30 +338,36 @@ impl Host {
                 .unwrap_or_default()
         };
 
+        let live_context = |active: &Active| -> Value {
+            let mut ctx = active.live_trace.explain_context();
+            ctx["cli"] = json!(cli);
+            ctx["isStreaming"] = json!(true);
+            ctx["userPrompt"] = json!(latest_user_before(state.stored.messages.len()));
+            if !active.content.is_empty() || !active.delta.is_empty() {
+                let preview: String = format!("{}{}", active.content, active.delta)
+                    .chars()
+                    .take(400)
+                    .collect();
+                ctx["replyPreview"] = json!(preview);
+            }
+            ctx
+        };
+
         let target_id = message_id.map(str::trim).filter(|s| !s.is_empty());
         if target_id.is_none() {
             if let Some(active) = state.active.as_ref() {
-                let mut ctx = active.live_trace.explain_context();
-                ctx["cli"] = json!(cli);
-                ctx["isStreaming"] = json!(true);
-                ctx["userPrompt"] = json!(latest_user_before(state.stored.messages.len()));
-                if !active.content.is_empty() || !active.delta.is_empty() {
-                    let preview: String = format!("{}{}", active.content, active.delta)
-                        .chars()
-                        .take(400)
-                        .collect();
-                    ctx["replyPreview"] = json!(preview);
-                }
-                return Some(ctx);
+                return Some(live_context(active));
             }
         }
 
         let found_idx = if let Some(mid) = target_id {
-            state
-                .stored
-                .messages
-                .iter()
-                .rposition(|row| store::optional_text(row, "id").as_deref() == Some(mid))
+            message_id_candidates(mid)
+                .into_iter()
+                .find_map(|candidate| {
+                    state.stored.messages.iter().rposition(|row| {
+                        store::optional_text(row, "id").as_deref() == Some(candidate)
+                    })
+                })
         } else {
             state
                 .stored
@@ -351,7 +375,13 @@ impl Host {
                 .iter()
                 .rposition(|row| is_role(row, "assistant"))
         };
-        let idx = found_idx?;
+        let Some(idx) = found_idx else {
+            // The bubble isn't a persisted row: usually it's the live tail,
+            // which has no server id yet (or a composite shell id whose raw
+            // half hasn't been written). Explain the running turn instead of
+            // claiming there is nothing to explain.
+            return state.active.as_ref().map(|active| live_context(active));
+        };
         let row = &state.stored.messages[idx];
         let tools_val = row
             .get("tools")

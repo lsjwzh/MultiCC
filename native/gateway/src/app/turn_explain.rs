@@ -246,8 +246,13 @@ fn load_context_from_disk(
         return None;
     }
     let target_idx = if let Some(mid) = message_id {
-        rows.iter()
-            .rposition(|r| matches!(r.get("id"), Some(V::String(s)) if s.to_string_lossy() == mid))
+        crate::ws_chat_native::message_id_candidates(mid)
+            .into_iter()
+            .find_map(|candidate| {
+                rows.iter().rposition(|r| {
+                    matches!(r.get("id"), Some(V::String(s)) if s.to_string_lossy() == candidate)
+                })
+            })
     } else {
         rows.iter().rposition(
             |r| matches!(r.get("role"), Some(V::String(s)) if s.to_string_lossy() == "assistant"),
@@ -311,7 +316,10 @@ fn context_from_client_progress(progress: &Value) -> Value {
         "failedTools": progress["failedTools"],
         "thoughtSummary": progress["thought"],
         "thoughtDetail": progress["thought"],
-        "isStreaming": true,
+        "isStreaming": progress
+            .get("isStreaming")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
         "steps": steps,
     })
 }
@@ -637,5 +645,59 @@ mod tests {
         let prose = parse_explain_output("目前已经通过了全部单元测试，接下来会推送代码。", &ctx);
         assert!(prose.doing.contains("通过了全部单元测试"));
         assert_eq!(prose.verified, vec!["[通过] 运行 Rust 测试：12 passed"]);
+    }
+
+    #[test]
+    fn message_id_candidates_strip_shell_composite_prefix() {
+        assert_eq!(
+            crate::ws_chat_native::message_id_candidates("m_abc-123"),
+            vec!["m_abc-123"]
+        );
+        assert_eq!(
+            crate::ws_chat_native::message_id_candidates("task-726b6faa:m_abc-123"),
+            vec!["task-726b6faa:m_abc-123", "m_abc-123"]
+        );
+        assert_eq!(
+            crate::ws_chat_native::message_id_candidates("  s_shell_1:m_abc:extra  "),
+            vec!["s_shell_1:m_abc:extra", "m_abc:extra"]
+        );
+    }
+
+    #[test]
+    fn client_progress_context_maps_progress_and_respects_streaming_flag() {
+        let ctx = context_from_client_progress(&json!({
+            "phase": "verify",
+            "stageLabel": "正在执行验证",
+            "totalTools": 2,
+            "runningTools": 1,
+            "failedTools": 1,
+            "thought": "正在等测试结果",
+            "isStreaming": false,
+            "entries": [
+                {
+                    "toolName": "Bash",
+                    "category": "verify",
+                    "title": "运行核心单测",
+                    "status": "running",
+                    "outcome": "",
+                    "detail": "cargo test -p multicc-core"
+                }
+            ]
+        }));
+        assert_eq!(ctx["isStreaming"], false);
+        assert_eq!(ctx["totalTools"], 2);
+        assert_eq!(ctx["failedTools"], 1);
+        assert_eq!(ctx["thoughtSummary"], "正在等测试结果");
+        assert_eq!(ctx["steps"][0]["title"], "运行核心单测");
+        assert_eq!(
+            ctx["steps"][0]["inputPreview"],
+            "cargo test -p multicc-core"
+        );
+
+        let default_streaming = context_from_client_progress(&json!({
+            "phase": "running",
+            "entries": []
+        }));
+        assert_eq!(default_streaming["isStreaming"], true);
     }
 }

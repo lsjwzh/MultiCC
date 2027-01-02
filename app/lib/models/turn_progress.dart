@@ -29,6 +29,21 @@ class TurnProgressEntry {
   bool get isRunning => status == 'running';
   bool get isFailed => status == 'failed';
 
+  /// Wire shape accepted by `POST /api/sessions/:id/explain-progress`'s
+  /// `progress` payload (`context_from_client_progress` in turn_explain.rs).
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'kind': kind,
+        'category': category,
+        'toolName': toolName,
+        'title': title,
+        'detail': detail,
+        'outcome': outcome,
+        'status': status,
+        'count': count,
+        if (durationMs != null) 'durationMs': durationMs,
+      };
+
   static TurnProgressEntry? fromJson(dynamic raw) {
     if (raw is! Map) return null;
     final title = (raw['title'] ?? raw['toolName'] ?? '').toString().trim();
@@ -96,4 +111,20 @@ class TurnProgress {
       entries: entries,
     );
   }
+
+  /// Wire shape for the explain-progress `progress` fallback. When the server
+  /// cannot resolve the turn from its own live trace/transcript, it uses these
+  /// on-screen steps instead of returning an empty placeholder.
+  Map<String, dynamic> toJson({bool isStreaming = true}) => {
+        'phase': phase,
+        'stageLabel': stageLabel,
+        'totalTools': totalTools,
+        'completedTools': completedTools,
+        'runningTools': runningTools,
+        'failedTools': failedTools,
+        'thought': thought,
+        'activeSummary': activeSummary,
+        'isStreaming': isStreaming,
+        'entries': [for (final entry in entries) entry.toJson()],
+      };
 }

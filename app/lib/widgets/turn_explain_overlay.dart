@@ -2,12 +2,14 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../providers/chat_provider.dart';
+import '../services/chat_shell_view.dart' show shellMessageOwner;
 import '../services/session_service.dart';
 import '../services/settings_service.dart';
 
 typedef TurnExplainFetcher = Future<Map<String, dynamic>> Function({
   required String sessionId,
   String? messageId,
+  Map<String, dynamic>? progress,
 });
 
 /// Draggable, collapsible floating overlay that displays an Aux plain-language
@@ -25,11 +27,21 @@ class TurnExplainOverlay {
     BuildContext context, {
     String? sessionId,
     String? messageId,
+    Map<String, dynamic>? progress,
     TurnExplainFetcher? fetcher,
   }) {
-    final resolvedSessionId = (sessionId != null && sessionId.trim().isNotEmpty)
+    var resolvedSessionId = (sessionId != null && sessionId.trim().isNotEmpty)
         ? sessionId.trim()
         : (context.read<ChatProvider?>()?.executionSessionName ?? '');
+    // Task-shell bubbles carry a composite `<sourceSessionId>:<messageId>` id
+    // (see ChatShellView.record); split it so the backend can find the owner
+    // session and the raw persisted message id.
+    var resolvedMessageId = messageId?.trim();
+    if (resolvedMessageId != null && resolvedMessageId.isNotEmpty) {
+      final owner = shellMessageOwner(resolvedSessionId, resolvedMessageId);
+      if (owner.sessionId.isNotEmpty) resolvedSessionId = owner.sessionId;
+      resolvedMessageId = owner.messageId;
+    }
     final overlay = Overlay.maybeOf(context);
     if (overlay == null) return;
 
@@ -37,7 +49,8 @@ class TurnExplainOverlay {
     final entry = OverlayEntry(
       builder: (_) => _TurnExplainFloatingPanel(
         sessionId: resolvedSessionId,
-        messageId: messageId,
+        messageId: resolvedMessageId,
+        progress: progress,
         fetcher: fetcher,
         initialOffset: _savedOffset,
         onOffsetChanged: (offset) => _savedOffset = offset,
@@ -55,11 +68,16 @@ class TurnExplainButton extends StatelessWidget {
     super.key,
     this.sessionId,
     this.messageId,
+    this.progress,
     this.fetcher,
   });
 
   final String? sessionId;
   final String? messageId;
+
+  /// On-screen progress snapshot sent as a fallback so 说人话 still works when
+  /// the server cannot resolve the turn from its own trace.
+  final Map<String, dynamic>? progress;
   final TurnExplainFetcher? fetcher;
 
   @override
@@ -71,6 +89,7 @@ class TurnExplainButton extends StatelessWidget {
         context,
         sessionId: sessionId,
         messageId: messageId,
+        progress: progress,
         fetcher: fetcher,
       ),
       child: Container(
@@ -99,12 +118,14 @@ class _TurnExplainFloatingPanel extends StatefulWidget {
     required this.onOffsetChanged,
     required this.onClose,
     this.messageId,
+    this.progress,
     this.fetcher,
     this.initialOffset,
   });
 
   final String sessionId;
   final String? messageId;
+  final Map<String, dynamic>? progress;
   final TurnExplainFetcher? fetcher;
   final Offset? initialOffset;
   final ValueChanged<Offset> onOffsetChanged;
@@ -147,12 +168,14 @@ class _TurnExplainFloatingPanelState extends State<_TurnExplainFloatingPanel> {
           ? await widget.fetcher!(
               sessionId: widget.sessionId,
               messageId: widget.messageId,
+              progress: widget.progress,
             )
           : await SessionService(
                 settings: await SettingsService.getInstance(),
               ).explainProgress(
                 widget.sessionId,
                 messageId: widget.messageId,
+                progress: widget.progress,
               );
       if (!mounted) return;
       setState(() {

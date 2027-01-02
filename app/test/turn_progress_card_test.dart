@@ -110,6 +110,9 @@ void main() {
           },
         ],
       })!;
+      String? capturedSessionId;
+      String? capturedMessageId;
+      Map<String, dynamic>? capturedProgress;
 
       await tester.pumpWidget(
         MaterialApp(
@@ -117,15 +120,24 @@ void main() {
             body: Center(
               child: TurnProgressCard(
                 progress: progress,
-                explainFetcher: ({required sessionId, messageId}) async => {
-                  'ok': true,
-                  'source': 'aux',
-                  'model': 'gpt-4o-mini',
-                  'isStreaming': true,
-                  'headline': '正在验证发布前单测',
-                  'doing': '刚跑完核心单测，正在检查工作区状态。',
-                  'verified': ['Rust 单元测试 12 项通过'],
-                  'next': '准备提交发布',
+                explainFetcher: ({
+                  required String sessionId,
+                  String? messageId,
+                  Map<String, dynamic>? progress,
+                }) async {
+                  capturedSessionId = sessionId;
+                  capturedMessageId = messageId;
+                  capturedProgress = progress;
+                  return {
+                    'ok': true,
+                    'source': 'aux',
+                    'model': 'gpt-4o-mini',
+                    'isStreaming': true,
+                    'headline': '正在验证发布前单测',
+                    'doing': '刚跑完核心单测，正在检查工作区状态。',
+                    'verified': ['Rust 单元测试 12 项通过'],
+                    'next': '准备提交发布',
+                  };
                 },
               ),
             ),
@@ -139,6 +151,15 @@ void main() {
       expect(find.byKey(const ValueKey('turn-explain-pop')), findsOneWidget);
       expect(find.text('正在验证发布前单测'), findsWidgets);
       expect(find.text('Rust 单元测试 12 项通过'), findsOneWidget);
+      expect(capturedMessageId, isNull);
+      expect(capturedProgress, isNotNull);
+      expect(capturedProgress!['isStreaming'], isTrue);
+      expect(capturedProgress!['stageLabel'], '正在执行验证');
+      expect(
+        (capturedProgress!['entries'] as List).first['title'],
+        '运行 Rust 测试',
+      );
+      expect(capturedSessionId, isEmpty);
 
       // Drag the header handle.
       final before = tester.getTopLeft(
@@ -281,4 +302,70 @@ void main() {
     );
     expect(find.text('说人话'), findsOneWidget);
   });
+
+  testWidgets(
+    'task-shell composite message id is split into owner session and raw message id',
+    (tester) async {
+      String? capturedSessionId;
+      String? capturedMessageId;
+      final progress = TurnProgress.fromJson({
+        'phase': 'verify',
+        'stageLabel': '正在执行验证',
+        'totalTools': 1,
+        'completedTools': 1,
+        'runningTools': 0,
+        'failedTools': 0,
+        'entries': [
+          {
+            'id': 't1',
+            'kind': 'tool',
+            'category': 'verify',
+            'toolName': 'Bash',
+            'title': '运行单测',
+            'status': 'done',
+            'count': 1,
+          },
+        ],
+      })!;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: TurnProgressCard(
+                progress: progress,
+                settled: true,
+                messageId: 'task-abc:m_hist-1',
+                explainFetcher: ({
+                  required String sessionId,
+                  String? messageId,
+                  Map<String, dynamic>? progress,
+                }) async {
+                  capturedSessionId = sessionId;
+                  capturedMessageId = messageId;
+                  return {
+                    'ok': true,
+                    'source': 'local',
+                    'fallback': true,
+                    'isStreaming': false,
+                    'headline': '本轮已完成 1 步工具操作',
+                    'doing': '最近一步：运行单测。',
+                    'verified': ['[通过] 运行单测'],
+                    'next': '本轮执行已结束。',
+                  };
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.byKey(const ValueKey('turn-explain-btn')));
+      await tester.pumpAndSettle();
+
+      expect(capturedSessionId, 'task-abc');
+      expect(capturedMessageId, 'm_hist-1');
+      expect(find.text('本轮已完成 1 步工具操作'), findsWidgets);
+    },
+  );
 }
