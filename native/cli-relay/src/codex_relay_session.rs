@@ -184,7 +184,14 @@ pub fn handle_admitted_ws(
     public_port: u16,
     router_mcp: Option<RouterMcpSpec>,
 ) -> Response<Body> {
-    handle_admitted_ws_with_usage(request, response_headers, provider_id, public_port, router_mcp, None)
+    handle_admitted_ws_with_usage(
+        request,
+        response_headers,
+        provider_id,
+        public_port,
+        router_mcp,
+        None,
+    )
 }
 
 pub fn handle_admitted_ws_with_usage(
@@ -257,8 +264,9 @@ impl CodexRelayUsageAcc {
                 turns: 1,
                 requests_without_usage: 0,
             }
-        } else if let Some((fresh, cached, write, output)) =
-            self.latest_total.filter(|(f, c, w, o)| *f > 0 || *c > 0 || *w > 0 || *o > 0)
+        } else if let Some((fresh, cached, write, output)) = self
+            .latest_total
+            .filter(|(f, c, w, o)| *f > 0 || *c > 0 || *w > 0 || *o > 0)
         {
             RelayUsageDelta {
                 input_tokens: fresh,
@@ -1093,7 +1101,9 @@ mod usage_tests {
     #[test]
     fn codex_acc_sums_last_and_falls_back_to_latest_total() {
         let mut acc = CodexRelayUsageAcc::default();
-        acc.feed(&json!({"last": {"inputTokens": 1000, "cachedInputTokens": 800, "outputTokens": 50}}));
+        acc.feed(
+            &json!({"last": {"inputTokens": 1000, "cachedInputTokens": 800, "outputTokens": 50}}),
+        );
         acc.feed(&json!({"last": {"inputTokens": 1200, "cachedInputTokens": 900, "cacheWriteInputTokens": 10, "outputTokens": 70}}));
         let d = acc.finish();
         assert_eq!(d.input_tokens, 500);
@@ -1104,8 +1114,12 @@ mod usage_tests {
         assert_eq!(d.turns, 1);
 
         let mut total_only = CodexRelayUsageAcc::default();
-        total_only.feed(&json!({"total": {"inputTokens": 400, "cachedInputTokens": 100, "outputTokens": 20}}));
-        total_only.feed(&json!({"total": {"inputTokens": 900, "cachedInputTokens": 300, "outputTokens": 60}}));
+        total_only.feed(
+            &json!({"total": {"inputTokens": 400, "cachedInputTokens": 100, "outputTokens": 20}}),
+        );
+        total_only.feed(
+            &json!({"total": {"inputTokens": 900, "cachedInputTokens": 300, "outputTokens": 60}}),
+        );
         let d2 = total_only.finish();
         assert_eq!(d2.input_tokens, 600);
         assert_eq!(d2.cache_read, 300);

@@ -197,9 +197,7 @@ pub fn record_many(
     let file = root.join(LEDGER_FILE);
     let _file_lock = crate::provider_store::lock(&file)?;
     let mut ledger = read_ledger(root)?;
-    let days = ledger
-        .as_object_mut()
-        .ok_or("invalid relay usage ledger")?;
+    let days = ledger.as_object_mut().ok_or("invalid relay usage ledger")?;
     let day_entry = days.entry(day.to_owned()).or_insert_with(|| json!({}));
     if !day_entry.is_object() {
         return Err("invalid relay usage day group".into());
@@ -359,8 +357,7 @@ fn parse_day_key(day: &str) -> Option<NaiveDate> {
 }
 
 pub fn summarize(ledger: &Value, today: NaiveDate) -> Value {
-    let week_start =
-        today - chrono::Duration::days(today.weekday().num_days_from_monday().into());
+    let week_start = today - chrono::Duration::days(today.weekday().num_days_from_monday().into());
     let month_start = today.with_day(1).unwrap_or(today);
 
     let mut w_today = WindowAgg::default();
@@ -410,18 +407,27 @@ pub fn summarize(ledger: &Value, today: NaiveDate) -> Value {
                         continue;
                     }
                     win.totals.add_assign(&delta);
-                    win.by_model.entry(model.clone()).or_default().add_assign(&delta);
+                    win.by_model
+                        .entry(model.clone())
+                        .or_default()
+                        .add_assign(&delta);
                     let agg = win.by_share.entry(share_id.clone()).or_default();
                     agg.update_meta(share_id, share_obj);
                     agg.totals.add_assign(&delta);
-                    agg.by_model.entry(model.clone()).or_default().add_assign(&delta);
+                    agg.by_model
+                        .entry(model.clone())
+                        .or_default()
+                        .add_assign(&delta);
                 }
             }
         }
 
         if day_inclusive > 0 {
-            *by_day.entry(day.clone()).or_insert(0) =
-                by_day.get(day).copied().unwrap_or(0).saturating_add(day_inclusive);
+            *by_day.entry(day.clone()).or_insert(0) = by_day
+                .get(day)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(day_inclusive);
         }
         if day_fresh > 0 {
             *by_day_fresh.entry(day.clone()).or_insert(0) = by_day_fresh

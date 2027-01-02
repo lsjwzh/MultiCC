@@ -1784,12 +1784,14 @@ impl<S> RelayUsageTeeStream<S> {
         let day = relay_usage::local_day_today();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(move || {
-                if let Err(err) = relay_usage::record(&ctx.data_root, &day, &ctx.share, &model, delta)
+                if let Err(err) =
+                    relay_usage::record(&ctx.data_root, &day, &ctx.share, &model, delta)
                 {
                     eprintln!("[multicc-relay] relay usage write failed: {err}");
                 }
             });
-        } else if let Err(err) = relay_usage::record(&ctx.data_root, &day, &ctx.share, &model, delta)
+        } else if let Err(err) =
+            relay_usage::record(&ctx.data_root, &day, &ctx.share, &model, delta)
         {
             eprintln!("[multicc-relay] relay usage write failed: {err}");
         }
@@ -1883,7 +1885,9 @@ mod tests {
         let mut ledger = Value::Null;
         for _ in 0..40 {
             ledger = relay_usage::read_ledger(&dir).unwrap();
-            if ledger[&day]["share_tee"]["byModel"]["claude-sonnet-4"]["requests"].as_u64() == Some(1) {
+            if ledger[&day]["share_tee"]["byModel"]["claude-sonnet-4"]["requests"].as_u64()
+                == Some(1)
+            {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -1919,7 +1923,8 @@ mod tests {
         let mut ledger = Value::Null;
         for _ in 0..40 {
             ledger = relay_usage::read_ledger(&dir).unwrap();
-            if ledger[&day]["share_tee"]["byModel"]["claude-haiku"]["requests"].as_u64() == Some(1) {
+            if ledger[&day]["share_tee"]["byModel"]["claude-haiku"]["requests"].as_u64() == Some(1)
+            {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;

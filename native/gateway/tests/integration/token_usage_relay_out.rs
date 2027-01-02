@@ -103,13 +103,11 @@ impl Gateway {
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
-        self.client
-            .request(method, format!("{}{path}", self.base))
+        self.client.request(method, format!("{}{path}", self.base))
     }
 
     fn admin(&self, method: Method, path: &str) -> RequestBuilder {
-        self.request(method, path)
-            .header("x-access-token", ACCESS)
+        self.request(method, path).header("x-access-token", ACCESS)
     }
 
     fn log(&self) -> String {
@@ -183,8 +181,7 @@ fn decode_share_credential(share_resp: &Value) -> String {
         .unwrap()
         .strip_prefix("mcrelay1.")
         .unwrap();
-    let payload: Value =
-        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded).unwrap()).unwrap();
+    let payload: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded).unwrap()).unwrap();
     payload["authToken"].as_str().unwrap().to_owned()
 }
 
@@ -207,9 +204,7 @@ async fn relay_out_empty_options_head_and_auth() {
         .unwrap();
     assert!(opts.status().is_success());
     assert_eq!(
-        opts.headers()
-            .get("allow")
-            .and_then(|v| v.to_str().ok()),
+        opts.headers().get("allow").and_then(|v| v.to_str().ok()),
         Some("GET,HEAD")
     );
 
@@ -408,7 +403,10 @@ async fn relay_out_captures_proxy_usage_skips_count_tokens_and_local_codex() {
     assert_eq!(totals["cacheRead"], 900);
 
     let by_share = summary["windows"]["all"]["byShare"].as_array().unwrap();
-    let cs = by_share.iter().find(|s| s["shareId"] == claude_share_id).unwrap();
+    let cs = by_share
+        .iter()
+        .find(|s| s["shareId"] == claude_share_id)
+        .unwrap();
     assert_eq!(cs["label"], "Alice Claude");
     assert_eq!(cs["inputTokens"], 120);
     assert_eq!(cs["outputTokens"], 45);
@@ -416,7 +414,10 @@ async fn relay_out_captures_proxy_usage_skips_count_tokens_and_local_codex() {
     assert_eq!(cs["cacheRead"], 500);
     assert_eq!(cs["byModel"]["claude-sonnet-4"]["requests"], 1);
 
-    let xs = by_share.iter().find(|s| s["shareId"] == codex_share_id).unwrap();
+    let xs = by_share
+        .iter()
+        .find(|s| s["shareId"] == codex_share_id)
+        .unwrap();
     assert_eq!(xs["label"], "Bob Codex");
     assert_eq!(xs["inputTokens"], 600);
     assert_eq!(xs["cacheRead"], 400);

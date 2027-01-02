@@ -108,7 +108,14 @@ pub fn handle_admitted_ws(
     public_port: u16,
     router_mcp: Option<RouterMcpSpec>,
 ) -> Response<Body> {
-    handle_admitted_ws_with_usage(request, response_headers, provider_id, public_port, router_mcp, None)
+    handle_admitted_ws_with_usage(
+        request,
+        response_headers,
+        provider_id,
+        public_port,
+        router_mcp,
+        None,
+    )
 }
 
 pub fn handle_admitted_ws_with_usage(
@@ -498,7 +505,8 @@ pub async fn serve_claude_relay_session_with_usage<S>(
             let mut lines = BufReader::new(out).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if observed_model.is_none()
-                    && (line.contains("\"type\":\"system\"") || line.contains("\"type\": \"system\""))
+                    && (line.contains("\"type\":\"system\"")
+                        || line.contains("\"type\": \"system\""))
                 {
                     if let Ok(val) = serde_json::from_str::<Value>(&line) {
                         if val.get("type").and_then(Value::as_str) == Some("system") {
@@ -565,10 +573,11 @@ pub async fn serve_claude_relay_session_with_usage<S>(
         tokio::time::timeout(Duration::from_secs(2), &mut stdout_task),
         tokio::time::timeout(Duration::from_secs(2), &mut stderr_task)
     );
-    let (saw_result, result_event, observed_model) = stdout
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or((false, None, model.clone()));
+    let (saw_result, result_event, observed_model) =
+        stdout
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or((false, None, model.clone()));
     let stderr_text = stderr.ok().and_then(Result::ok).unwrap_or_default();
     if let Some(ctx) = usage_ctx {
         if saw_result {
@@ -585,10 +594,8 @@ pub async fn serve_claude_relay_session_with_usage<S>(
             };
             let day = multicc_core::relay_usage::local_day_today();
             tokio::task::spawn_blocking(move || {
-                let refs: Vec<(&str, multicc_core::relay_usage::RelayUsageDelta)> = entries
-                    .iter()
-                    .map(|(m, d)| (m.as_str(), *d))
-                    .collect();
+                let refs: Vec<(&str, multicc_core::relay_usage::RelayUsageDelta)> =
+                    entries.iter().map(|(m, d)| (m.as_str(), *d)).collect();
                 if let Err(err) =
                     multicc_core::relay_usage::record_many(&ctx.data_root, &day, &ctx.share, &refs)
                 {

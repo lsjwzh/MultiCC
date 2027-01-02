@@ -123,7 +123,14 @@ pub fn handle_admitted_ws(
     account_id: String,
     router_mcp: Option<RouterMcpSpec>,
 ) -> Response<Body> {
-    handle_admitted_ws_with_usage(request, response_headers, home, account_id, router_mcp, None)
+    handle_admitted_ws_with_usage(
+        request,
+        response_headers,
+        home,
+        account_id,
+        router_mcp,
+        None,
+    )
 }
 
 pub fn handle_admitted_ws_with_usage(
@@ -135,19 +142,11 @@ pub fn handle_admitted_ws_with_usage(
     usage_ctx: Option<multicc_core::relay_usage::RelayUsageContext>,
 ) -> Response<Body> {
     serve_admitted_ws(request, response_headers, move |socket| {
-        serve_relay_session_with_router_and_usage(
-            socket,
-            home,
-            account_id,
-            router_mcp,
-            usage_ctx,
-        )
+        serve_relay_session_with_router_and_usage(socket, home, account_id, router_mcp, usage_ctx)
     })
 }
 
-fn agy_usage_delta_from_value(
-    usage: Option<&Value>,
-) -> multicc_core::relay_usage::RelayUsageDelta {
+fn agy_usage_delta_from_value(usage: Option<&Value>) -> multicc_core::relay_usage::RelayUsageDelta {
     use multicc_core::relay_usage::RelayUsageDelta;
     let Some(u) = usage.filter(|v| v.is_object()) else {
         return RelayUsageDelta {
@@ -355,7 +354,8 @@ pub async fn serve_relay_session_with_router<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    serve_relay_session_with_router_and_usage(socket, host_home, account_id, router_mcp, None).await;
+    serve_relay_session_with_router_and_usage(socket, host_home, account_id, router_mcp, None)
+        .await;
 }
 
 pub async fn serve_relay_session_with_router_and_usage<S>(
@@ -769,7 +769,14 @@ mod usage_tests {
             r#"{"event":"step_update","conversation_id":"c1","step_update":{"step_index":2,"step_type":"agent_response","state":"DONE","usage":{"input_tokens":40,"output_tokens":10}}}"#,
             r#"{"event":"result","conversation_id":"c1","result":{"status":"SUCCESS","num_turns":2,"usage":{"input_tokens":9999,"output_tokens":9999}}}"#,
         ] {
-            feed_agy_line(&mut decoder, line, &mut saw_result, &mut model, &mut result_usage, &mut last_live);
+            feed_agy_line(
+                &mut decoder,
+                line,
+                &mut saw_result,
+                &mut model,
+                &mut result_usage,
+                &mut last_live,
+            );
         }
         assert!(saw_result);
         assert_eq!(model.as_deref(), Some("gemini-2.5-pro"));
