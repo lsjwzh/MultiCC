@@ -108,6 +108,7 @@ class _TurnProgressCardState extends State<TurnProgressCard> {
         const SizedBox(width: 6),
         TurnExplainButton(
           messageId: widget.messageId,
+          progress: progress.toJson(isStreaming: !settled),
           fetcher: widget.explainFetcher,
         ),
         if (settled && hasBody) ...[
