@@ -95,13 +95,7 @@ test('the current tracked tree satisfies the ratcheted budget', () => {
   // budget is a violation above, so this pins the declared set — a new god file
   // cannot be quietly parked here, and retiring an entry (by splitting the file
   // back under 3000) means shrinking this list in the same commit.
-  // run-config.js retired its debt in the smart-routing batch (2984 < 3000).
-  // tests/test-chat-event-controller.js retired its debt when the shared DOM
-  // fixture moved to tests/helpers/chat-controller-fixture.js (2993 < 3000) —
-  // chat_provider.dart and remote_screen_screen.dart remain ratcheted while
-  // their latest queue and remote-screen refits are split into smaller files.
   assert.deepEqual(result.debts.map(entry => entry.file), [
     'app/lib/providers/chat_provider.dart',
-    'app/lib/screens/remote_screen_screen.dart',
   ]);
 });

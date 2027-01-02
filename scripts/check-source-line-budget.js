@@ -23,12 +23,6 @@ const MIGRATION_DEBT = Object.freeze({
     byteCeiling: 120789,
     reason: 'chat queue and staged-send compatibility work, split pending',
   }),
-  'app/lib/screens/remote_screen_screen.dart': Object.freeze({
-    ceiling: 3048,
-    target: 3000,
-    byteCeiling: 101658,
-    reason: 'remote-screen interaction refit, split pending',
-  }),
 });
 
 // Reviewed third-party/generated assets are not first-party maintainability
@@ -50,8 +44,8 @@ const REVIEWED_EXEMPTIONS = Object.freeze({
     reason: 'vendored third-party ESM build of noVNC 1.7.0 (file-level MPL-2.0, unmodified)',
   }),
   'public/i18n-catalog.js': Object.freeze({
-    maxLines: 12378,
-    maxBytes: 818524,
+    maxLines: 12400,
+    maxBytes: 820075,
     reason: 'generated bilingual dictionary (scripts/generate-i18n.js) — data, not hand-written source',
   }),
   'scripts/macos-agent/MultiCCAgent.swift': Object.freeze({
