@@ -91,6 +91,7 @@ class RemoteScreenService {
   Timer? _handshakeTimeout;
   Timer? _pollTimer;
   bool _polling = false;
+  Duration _pollDelay = const Duration(milliseconds: 700);
   bool _disposed = false;
 
   // 同一 Wi‑Fi 直连：_lanOrigin 非空 = 远控请求都改走这个局域网 origin。
@@ -811,9 +812,8 @@ class RemoteScreenService {
     if (mode != RemoteScreenMode.fallback) {
       _setMode(RemoteScreenMode.fallback, null);
     }
-    _pollTimer ??= Timer.periodic(const Duration(milliseconds: 700), (_) {
-      unawaited(_pollFrame());
-    });
+    _pollTimer?.cancel();
+    _pollTimer = null;
     unawaited(_pollFrame());
   }
 
@@ -822,6 +822,7 @@ class RemoteScreenService {
     _polling = true;
     final epoch = _regionEpoch;
     final selected = region;
+    final started = DateTime.now();
     try {
       final headers = <String, String>{};
       if (settings.token.isNotEmpty) {
@@ -872,9 +873,30 @@ class RemoteScreenService {
     } finally {
       _polling = false;
       if (!_disposed &&
-          epoch != _regionEpoch &&
-          mode == RemoteScreenMode.fallback) {
+          mode == RemoteScreenMode.fallback &&
+          epoch != _regionEpoch) {
+        // A region change arrived while the previous request was in flight.
+        // The new fallback request was skipped by [_polling], so start it now.
         unawaited(_pollFrame());
+      } else if (!_disposed &&
+          epoch == _regionEpoch &&
+          mode == RemoteScreenMode.fallback) {
+        // Capture and network time are the useful signal for JPEG fallback.
+        // Schedule from completion so a slow request can never overlap the
+        // next one. Keep a small floor for responsiveness and a ceiling for
+        // a broken link, while smoothing one unusually slow capture.
+        final elapsed = DateTime.now().difference(started).inMilliseconds;
+        final desired = (elapsed * 1.5).round().clamp(300, 2000).toInt();
+        final smoothed = ((_pollDelay.inMilliseconds * 0.7) + (desired * 0.3))
+            .round()
+            .clamp(300, 2000)
+            .toInt();
+        _pollDelay = Duration(milliseconds: smoothed);
+        _pollTimer?.cancel();
+        _pollTimer = Timer(_pollDelay, () {
+          _pollTimer = null;
+          unawaited(_pollFrame());
+        });
       }
     }
   }

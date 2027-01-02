@@ -2517,7 +2517,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
     ];
   }
 
-  /// 「延迟 120ms · 1.8 / 2.0 Mbps · 中继」；RTT 还没回来时省掉延迟一格。
+  /// 「延迟 120ms · 1.8 / 2.0 Mbps · 目标 24fps · 中继」；RTT 还没回来时省掉延迟一格。
   String? _netLabel(RemoteRateStats? stats, RemoteLinkPath? path) {
     if (stats == null) return null;
     final recv = (stats.recvKbps / 1000).toStringAsFixed(1);
@@ -2532,6 +2532,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
       return t('rsNetStatsNoRtt', {
         'recv': recv,
         'target': target,
+        'fps': '${stats.targetFps}',
         'path': via,
       });
     }
@@ -2539,6 +2540,7 @@ class _RemoteScreenScreenState extends State<RemoteScreenScreen>
       'ms': '$rtt',
       'recv': recv,
       'target': target,
+      'fps': '${stats.targetFps}',
       'path': via,
     });
   }

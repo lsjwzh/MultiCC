@@ -21,6 +21,7 @@ import 'package:flutter/foundation.dart';
 class RemoteRateStats {
   const RemoteRateStats({
     required this.targetKbps,
+    this.targetFps = 30,
     this.recvKbps = 0,
     this.rttMs,
     this.appliedKbps = 0,
@@ -30,6 +31,10 @@ class RemoteRateStats {
 
   /// 控制器希望 Agent 使用的码率（kbps）。null 不会出现：未测量时是初始值。
   final int targetKbps;
+
+  /// 客户端请求的帧率上限。弱网时会先降帧率，再逐步恢复，避免视频队列
+  /// 抢占鼠标输入的带宽和解码时间。
+  final int targetFps;
 
   /// 最近 1 秒实际收到的视频字节折算成的码率（kbps）。
   final int recvKbps;
@@ -46,6 +51,7 @@ class RemoteRateStats {
 
   RemoteRateStats copyWith({
     int? targetKbps,
+    int? targetFps,
     int? recvKbps,
     int? rttMs,
     int? appliedKbps,
@@ -53,6 +59,7 @@ class RemoteRateStats {
     int? encodedHeight,
   }) => RemoteRateStats(
     targetKbps: targetKbps ?? this.targetKbps,
+    targetFps: targetFps ?? this.targetFps,
     recvKbps: recvKbps ?? this.recvKbps,
     rttMs: rttMs ?? this.rttMs,
     appliedKbps: appliedKbps ?? this.appliedKbps,
@@ -64,6 +71,7 @@ class RemoteRateStats {
   bool operator ==(Object other) =>
       other is RemoteRateStats &&
       other.targetKbps == targetKbps &&
+      other.targetFps == targetFps &&
       other.recvKbps == recvKbps &&
       other.rttMs == rttMs &&
       other.appliedKbps == appliedKbps &&
@@ -73,6 +81,7 @@ class RemoteRateStats {
   @override
   int get hashCode => Object.hash(
     targetKbps,
+    targetFps,
     recvKbps,
     rttMs,
     appliedKbps,
@@ -82,7 +91,8 @@ class RemoteRateStats {
 
   @override
   String toString() =>
-      'RemoteRateStats(target: $targetKbps, recv: $recvKbps, rtt: $rttMs, '
+      'RemoteRateStats(target: $targetKbps/$targetFps fps, recv: $recvKbps, '
+      'rtt: $rttMs, '
       'applied: $appliedKbps, ${encodedWidth}x$encodedHeight)';
 }
 
@@ -91,10 +101,15 @@ class RemoteRateController {
     int initialTargetKbps = 2000,
     this.minKbps = 300,
     this.maxKbps = 12000,
+    this.minFps = 8,
+    this.maxFps = 30,
     int Function()? clock,
   }) : _target = initialTargetKbps.toDouble(),
+       _targetFps = maxFps,
        _clock = clock {
-    _stats = ValueNotifier<RemoteRateStats>(RemoteRateStats(targetKbps: _target.round()));
+    _stats = ValueNotifier<RemoteRateStats>(
+      RemoteRateStats(targetKbps: _target.round(), targetFps: maxFps),
+    );
   }
 
   /// 排队延迟估计窗口：两端时钟偏移在这段时间内足够稳定。
@@ -119,11 +134,17 @@ class RemoteRateController {
 
   final int minKbps;
   final int maxKbps;
+  final int minFps;
+  final int maxFps;
   final int Function()? _clock;
 
   double _target;
+  int _targetFps;
+  bool _fpsSupported = true;
   int? _lastSentKbps;
   int? _lastSentMs;
+  int? _lastSentFps;
+  int? _lastSentFpsMs;
   int? _lastDownMs;
   int? _lowSinceMs;
   int _recvKbps = 0;
@@ -139,12 +160,25 @@ class RemoteRateController {
 
   late final ValueNotifier<RemoteRateStats> _stats;
 
-  /// 页面用它在状态栏显示「延迟 · 实收/目标 · 路径」。会话关闭后不再更新。
+  /// 页面用它在状态栏显示「延迟 · 实收/目标 · 目标帧率 · 路径」。会话关闭后不再更新。
   ValueListenable<RemoteRateStats> get stats => _stats;
 
   int get targetKbps => _target.round();
+  int get targetFps => _targetFps;
   int get recvKbps => _recvKbps;
   int? get rttMs => _rttMs;
+
+  /// 老 Agent 的 config 没有声明帧率控制。此时保持 30fps，避免 HUD 显示
+  /// 一个服务端实际上没有应用的目标值。
+  void setFpsSupported(bool supported) {
+    _fpsSupported = supported;
+    if (!supported) {
+      _targetFps = maxFps;
+      _lastSentFps = null;
+      _lastSentFpsMs = null;
+      _emit();
+    }
+  }
 
   /// 一帧到达：字节数进实收窗口，到达时刻与 pts 的差进排队窗口。
   void onFrame(int arrivalMs, int ptsUs, int bytes) {
@@ -184,6 +218,9 @@ class RemoteRateController {
     if (_target < floor) {
       _target = floor;
     }
+    _targetFps = maxFps;
+    _lastSentFps = null;
+    _lastSentFpsMs = null;
     _emit();
   }
 
@@ -209,6 +246,12 @@ class RemoteRateController {
             : _target * 0.85;
         final next = math.min(_target * 0.85, byRecv);
         _target = math.max(minKbps.toDouble(), math.min(_target, next));
+        if (_fpsSupported) {
+          _targetFps = math.max(
+            minFps,
+            math.min(_targetFps, (_targetFps * 0.8).round()),
+          ).toInt();
+        }
         _lastDownMs = nowMs;
       }
     } else if (queueMean < queueClearMs) {
@@ -225,6 +268,9 @@ class RemoteRateController {
             maxKbps.toDouble(),
             math.max(_target * 1.15, _target + 150),
           );
+          if (_fpsSupported) {
+            _targetFps = math.min(maxFps, _targetFps + 5).toInt();
+          }
           _lowSinceMs = nowMs;
         }
       } else {
@@ -232,6 +278,9 @@ class RemoteRateController {
         final appLimited = _recvKbps < 0.5 * _target;
         if (!appLimited && nowMs - since >= recoverHoldMs) {
           _target = math.min(maxKbps.toDouble(), _target * 1.1);
+          if (_fpsSupported) {
+            _targetFps = math.min(maxFps, _targetFps + 5).toInt();
+          }
           _lowSinceMs = nowMs;
         }
       }
@@ -241,6 +290,18 @@ class RemoteRateController {
 
     _emit();
     return _send(nowMs);
+  }
+
+  /// 每秒调用一次。帧率沿用与码率相同的节流策略，定期重发当前值，
+  /// 避免多个客户端换路后因为只重发 B 而遗失 F 上限。
+  int? fpsCapToSend(int nowMs) {
+    final last = _lastSentFps;
+    final since = _lastSentFpsMs == null ? 1 << 30 : nowMs - _lastSentFpsMs!;
+    if (last == _targetFps && since < 10000) return null;
+    if (last != null && since < 500) return null;
+    _lastSentFps = _targetFps;
+    _lastSentFpsMs = nowMs;
+    return _targetFps;
   }
 
   void dispose() => _stats.dispose();
@@ -313,7 +374,9 @@ class RemoteRateController {
 
   void _emit() {
     final next = RemoteRateStats(
-      targetKbps: _target.round(),      recvKbps: _recvKbps,
+      targetKbps: _target.round(),
+      recvKbps: _recvKbps,
+      targetFps: _targetFps,
       rttMs: _rttMs,
       appliedKbps: _appliedKbps,
       encodedWidth: _encodedWidth,

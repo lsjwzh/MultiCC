@@ -16,7 +16,8 @@ import 'remote_screen_source.dart';
 //     type 3 delta   payload = [pts µs u64 BE][Annex B]
 //     type 4 pong    payload = [token u32 BE][applied kbps u32 BE]
 // App → 服务端：'K'（1 字节，要关键帧）、'B' + kbps u32（本客户端码率上限，
-// 0 = 撤销）、'P' + token u32（ping）、RFB KeyEvent、RFB PointerEvent。
+// 0 = 撤销）、'F' + fps u8（声明支持后限制帧率）、'P' + token u32（ping）、
+// RFB KeyEvent、RFB PointerEvent。
 //
 // 码率自适应：隧道容量只有几十 KB/s，而 Agent 默认按屏幕像素给码率（约 4.2 Mbps），
 // 数据在各级缓冲排队越积越卡。RemoteRateController 用「到达时刻 − pts」的排队增量
@@ -37,6 +38,7 @@ const int h264Delta = 3;
 const int h264Pong = 4;
 const int h264ReqKey = 0x4B;
 const int h264Cap = 0x42;
+const int h264Fps = 0x46;
 const int h264Ping = 0x50;
 
 /// 单帧上限与桥一致（native/remote/src/h264.rs 的 max_frame_bytes）。
@@ -155,6 +157,7 @@ class RemoteScreenH264 with ScreenInputMixin implements ScreenSource {
   bool _closed = false;
   bool _gotFrame = false;
   bool _sawKey = false;
+  bool _fpsCapSupported = false;
   int _encodedWidth = 0;
   int _encodedHeight = 0;
   int _inputWidth = 0; // 指针坐标域（主屏逻辑点），来自 config.inputWidth
@@ -194,11 +197,14 @@ class RemoteScreenH264 with ScreenInputMixin implements ScreenSource {
     requestKeyFrame(force: true);
     // 心跳：每秒一个 'P'，Agent 立刻回 pong，用它量 RTT 并读回实际生效码率。
     _pingTimer = Timer.periodic(_pingInterval, (_) => _sendPing());
-    // 码率控制：每秒评估一次，需要变才发 'B'（另有 10 秒重发兜底）。
+    // 链路控制：每秒评估一次，按需发 'B'/'F'（另有 10 秒重发兜底）。
     _rateTimer = Timer.periodic(_rateInterval, (_) {
       if (_closed) return;
-      final kbps = _rate.tick(_clockMs());
+      final now = _clockMs();
+      final kbps = _rate.tick(now);
       if (kbps != null) _sendCap(kbps);
+      final fps = _rate.fpsCapToSend(now);
+      if (fps != null) _sendFpsCap(fps);
     });
     final checkInterval = _stallTimeout < const Duration(seconds: 1)
         ? _stallTimeout
@@ -287,6 +293,14 @@ class RemoteScreenH264 with ScreenInputMixin implements ScreenSource {
     _sendControl(m);
   }
 
+  /// 'F' + fps u8：本客户端的帧率上限。只有 config 明确声明支持时才发送，
+  /// 这样旧 Agent 仍保持原来的固定 30fps 行为。
+  void _sendFpsCap(int fps) {
+    if (_closed || !_fpsCapSupported) return;
+    final m = Uint8List.fromList([h264Fps, fps.clamp(1, 60).toInt()]);
+    _sendControl(m);
+  }
+
   /// 主动发一次当前目标码率（测试与「Agent 重启后恢复」用）。
   void sendRateCap([int? kbps]) => _sendCap(kbps ?? _rate.targetKbps);
 
@@ -328,6 +342,8 @@ class RemoteScreenH264 with ScreenInputMixin implements ScreenSource {
           // 旧 Agent 不发 input*：它们就是编码尺寸（以前的行为）。
           _inputWidth = (cfg['inputWidth'] as num?)?.toInt() ?? 0;
           _inputHeight = (cfg['inputHeight'] as num?)?.toInt() ?? 0;
+          _fpsCapSupported = cfg['fpsControl'] == true;
+          _rate.setFpsSupported(_fpsCapSupported);
           _rate.onConfig(_encodedWidth, _encodedHeight);
         }
       } catch (_) {
