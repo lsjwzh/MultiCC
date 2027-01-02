@@ -52,8 +52,9 @@ pub use self::normalize::{
     source_and_provider, NormalizeDeps, Outcome,
 };
 pub use self::patterns::{
-    is_session_id_in_use, no_session_regex, API_ERROR_SIGNATURES, CATEGORIES,
-    ERROR_ONLY_PREFIX_SOURCE, TEXT_FALLBACK_NO_SESSION_SOURCE, TRAILING_ERROR_ENVELOPE_SOURCE,
+    is_missing_native_session, is_session_id_in_use, no_session_regex, API_ERROR_SIGNATURES,
+    CATEGORIES, ERROR_ONLY_PREFIX_SOURCE, TEXT_FALLBACK_NO_SESSION_SOURCE,
+    TRAILING_ERROR_ENVELOPE_SOURCE,
 };
 pub use self::retry_decision::{decide, decide_outcome, metric_token, retry_notice};
 pub use self::retry_time::{

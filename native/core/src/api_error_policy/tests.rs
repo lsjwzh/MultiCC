@@ -259,6 +259,65 @@ fn is_session_id_in_use_matches_case_insensitively() {
 }
 
 #[test]
+fn is_missing_native_session_covers_all_cli_families_without_false_positives() {
+    for (cli, msg) in [
+        (
+            "claude",
+            "Claude Code process exited\nNo conversation found with session ID: 14416f6b-517b-462a-9014-de7a117be276",
+        ),
+        ("claude", "Invalid session ID. Must be a valid UUID."),
+        (
+            "codex",
+            "[codex-exp] no rollout found for thread id 019c1234-5678",
+        ),
+        (
+            "codex",
+            "Cannot change this thread's model provider from `openai` to `multicc_native` on resume.",
+        ),
+        (
+            "codex",
+            "thread uses model provider `legacy` which is no longer configured",
+        ),
+        (
+            "agy",
+            r#"error: conversation "09042d89-c49b-4f06-a1c7-ae62b5a4fe1f" not found"#,
+        ),
+        ("zcode", "RPC error: session sess_123 not found"),
+        ("zcode", "zcode_invalid_session_id: bad session"),
+        ("kimi", "Error: Session does not exist"),
+        ("qoder", "No conversation found with session ID q-123"),
+        ("codebuddy", "Failed to resume session cb-99"),
+        ("pi", "Session file pi-1 not found"),
+        ("dsh", "Unknown session ID d-1"),
+        ("commandcode", "Could not load conversation cc-1"),
+        ("opencode", "ACP session oc-1 not found"),
+    ] {
+        assert!(
+            is_missing_native_session(cli, msg),
+            "expected missing native session for {cli}: {msg}"
+        );
+    }
+
+    for (cli, msg) in [
+        ("claude", ""),
+        (
+            "claude",
+            "Error: Session ID 14416f6b-517b-462a-9014-de7a117be276 is already in use.",
+        ),
+        ("agy", "NOT_FOUND (code 404): model not found"),
+        ("codex", "authentication required"),
+        ("opencode", "404 Not Found"),
+        ("kimi", "file not found: /tmp/foo.txt"),
+        ("zcode", "tool not found: bash"),
+    ] {
+        assert!(
+            !is_missing_native_session(cli, msg),
+            "unexpected missing native session for {cli}: {msg}"
+        );
+    }
+}
+
+#[test]
 fn codex_missing_rollout_and_provider_mismatch_are_adapter_configuration() {
     let context = js_object(vec![
         ("phase", js("before_first_token")),
